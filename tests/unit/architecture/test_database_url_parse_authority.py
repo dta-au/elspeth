@@ -23,6 +23,7 @@ _STDLIB = {"urlparse", "urlsplit"}
 # check follow DSN parsing. All other calls operate on non-DSN inputs.
 _REVIEWED_CALLS = {
     "cli.py": ("_validate_existing_sqlite_db_url",),
+    "contracts/audited_url.py": ("_judge_url",),
     "contracts/credential_material.py": ("_parse_url",),
     "contracts/plugin_policy_audit.py": ("__post_init__",),
     "contracts/results.py": ("_require_no_artifact_uri_credentials",),
@@ -36,7 +37,6 @@ _REVIEWED_CALLS = {
     "engine/orchestrator/call_mode_session.py": ("verify_call",),
     "plugins/infrastructure/azure_auth.py": ("validate_account_url_https",),
     "plugins/infrastructure/clients/dataverse.py": ("for_source_read", "_https_origin", "__init__", "_validate_url_ssrf"),
-    "plugins/infrastructure/clients/fingerprinting.py": ("_judge_url",),
     "plugins/infrastructure/clients/http.py": ("_extract_provider",),
     "plugins/infrastructure/clients/power_automate.py": ("_verify_preflight",),
     "plugins/infrastructure/clients/retrieval/azure_search.py": ("_verify_preflight_request", "validate_auth"),

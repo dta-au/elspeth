@@ -17,20 +17,20 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tests.fixtures
-from elspeth.contracts.errors import FrameworkBugError
-from elspeth.core.security import secret_fingerprint
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
+from elspeth.contracts.audited_url import (
     MAX_AUDIT_QUERY_CHARS,
     MAX_AUDIT_QUERY_FIELDS,
     MAX_AUDIT_QUERY_FINGERPRINTS,
     SENSITIVE_HEADERS_EXACT,
     SENSITIVE_QUERY_PARAM_WORDS,
     AuditedURL,
-    assess_links,
     audited_url,
     fingerprint_url,
     is_sensitive_query_param,
 )
+from elspeth.contracts.errors import FrameworkBugError
+from elspeth.core.security import secret_fingerprint
+from elspeth.plugins.infrastructure.clients.fingerprinting import assess_links
 
 _KEY = "test-key-for-fingerprinting"
 _CASES = [json.loads(line) for line in Path(tests.fixtures.__path__[0], "audited_url_cases.jsonl").read_text().splitlines()]

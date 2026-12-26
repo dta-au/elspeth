@@ -17,67 +17,28 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
-from urllib.parse import SplitResult, parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import httpx
 
+from elspeth.contracts.audited_url import (
+    MAX_AUDIT_QUERY_CHARS,
+    MAX_AUDIT_QUERY_FIELDS,
+    NO_ADDRESS,
+    SENSITIVE_HEADER_WORDS,
+    SENSITIVE_HEADERS_EXACT,
+    AuditedURL,
+    audited_url,
+    fingerprint_url,
+    is_sensitive_query_param,
+    printable,
+    query_redaction_sentinel,
+    too_many_sensitive_query_params,
+)
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.http_header_values import is_admissible_http_header_value
 from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkHeader, LinkParseLimit, LinkValue, parse_link_header
 
-# Well-known sensitive headers (exact match, case-insensitive).
-# Checked first for O(1) lookup before falling back to word matching.
-SENSITIVE_HEADERS_EXACT = frozenset(
-    {
-        # Request headers
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "x-api-key",
-        "api-key",
-        "x-auth-token",
-        "x-access-token",
-        "x-csrf-token",
-        "x-xsrf-token",
-        "ocp-apim-subscription-key",
-        # Response headers
-        "set-cookie",
-        "www-authenticate",
-        "proxy-authenticate",
-    }
-)
-
-# Words that indicate sensitive content when they appear as complete
-# delimiter-separated segments in header names.
-# e.g. "X-Auth-Token" splits to {"x","auth","token"} → matches "auth","token"
-# but "X-Author" splits to {"x","author"} → no match (avoids false positives)
-SENSITIVE_HEADER_WORDS = frozenset(
-    {
-        "auth",
-        "authkey",
-        "authtoken",
-        "accesstoken",
-        "apikey",
-        "authorization",
-        "key",
-        "secret",
-        "token",
-        "password",
-        "credential",
-    }
-)
-
-SENSITIVE_QUERY_PARAM_WORDS = SENSITIVE_HEADER_WORDS | frozenset({"sig", "signature", "pwd", "pass", "sid"})
-
-# Query redaction is an audit-safety boundary, not an unbounded parser. These
-# budgets prevent attacker-controlled URLs and redirect Location values from
-# forcing one expensive fingerprint per query field before the HTTP call is
-# recorded.
-MAX_AUDIT_QUERY_FIELDS = 256
-MAX_AUDIT_QUERY_CHARS = 4096
-MAX_AUDIT_QUERY_FINGERPRINTS = 64
-_QUERY_REDACTION_SENTINEL_KEY = "__elspeth_query_redacted"
-_QUERY_REDACTION_SENTINEL_VALUE = "too_many_fields"
 _OPERATION_RESPONSE_HEADERS = frozenset({"azure-asyncoperation", "operation-location"})
 _URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"}) | _OPERATION_RESPONSE_HEADERS
 _HTTP_WHITESPACE = re.compile(r"[ \t\r\n\f\v]+")
@@ -232,24 +193,6 @@ def safe_link_header_for_audit(value: str, *, response: httpx.Response | None = 
     if assessment.exact:
         return assessment.audited
     return "<redacted-http-link>" if value.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE
-
-
-def _query_redaction_sentinel() -> dict[str, str | int | float]:
-    return {_QUERY_REDACTION_SENTINEL_KEY: _QUERY_REDACTION_SENTINEL_VALUE}
-
-
-def _query_redaction_sentinel_string() -> str:
-    return urlencode(_query_redaction_sentinel())
-
-
-def _too_many_sensitive_query_params(names: list[str]) -> bool:
-    sensitive_count = 0
-    for name in names:
-        if is_sensitive_query_param(name):
-            sensitive_count += 1
-            if sensitive_count > MAX_AUDIT_QUERY_FINGERPRINTS:
-                return True
-    return False
 
 
 def _param_payload_too_large(params: Mapping[str, str | int | float]) -> bool:
@@ -443,7 +386,7 @@ def audited_response_headers(
             exact = False
         elif is_url_header(name):
             address = (
-                _NO_ADDRESS if names_second_address(value) else audited_header_url(value, honor_development_mode=honor_development_mode)
+                NO_ADDRESS if names_second_address(value) else audited_header_url(value, honor_development_mode=honor_development_mode)
             )
             if address.rewritten and not address.withheld and name.lower() in _OPERATION_RESPONSE_HEADERS:
                 # A control character makes the address unusable, and replay repeats that.
@@ -470,7 +413,7 @@ def names_second_address(reference: str) -> bool:
 
     Some control characters count as whitespace, so the text is read with each as a separator, and without them.
     """
-    pieces = reference.split()[1:] + [_printable(piece) for piece in _HTTP_WHITESPACE.split(reference.strip())[1:]]
+    pieces = reference.split()[1:] + [printable(piece) for piece in _HTTP_WHITESPACE.split(reference.strip())[1:]]
     try:
         return any(parsed.scheme and parsed.netloc for parsed in map(urlsplit, pieces))
     except ValueError:
@@ -486,18 +429,7 @@ def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedUR
         # A remote response cannot force raw URL material into audit
         # evidence or mask the transport outcome when fingerprinting
         # configuration/parsing is unavailable.
-        return _NO_ADDRESS
-
-
-def is_sensitive_query_param(param_name: str) -> bool:
-    """Check if a query parameter name indicates sensitive content."""
-    lower_name = param_name.lower()
-    if lower_name in SENSITIVE_HEADERS_EXACT:
-        return True
-    segments = [seg for seg in re.split(r"[^a-z0-9]+", lower_name) if seg]
-    if any(seg in SENSITIVE_QUERY_PARAM_WORDS for seg in segments):
-        return True
-    return lower_name.startswith("x") and lower_name[1:] in SENSITIVE_QUERY_PARAM_WORDS
+        return NO_ADDRESS
 
 
 def fingerprint_params(
@@ -517,9 +449,9 @@ def fingerprint_params(
     if params is None:
         return None
     if len(params) > MAX_AUDIT_QUERY_FIELDS or _param_payload_too_large(params):
-        return _query_redaction_sentinel()
-    if _too_many_sensitive_query_params(list(params.keys())):
-        return _query_redaction_sentinel()
+        return query_redaction_sentinel()
+    if too_many_sensitive_query_params(list(params.keys())):
+        return query_redaction_sentinel()
 
     from elspeth.core.security import get_fingerprint_key, secret_fingerprint
 
@@ -550,160 +482,3 @@ def fingerprint_params(
         result[k] = v
 
     return result
-
-
-@dataclass(frozen=True, slots=True)
-class AuditedURL:
-    """A URL in the form that the audit record may hold.
-
-    With nothing hidden, ``value`` is the given URL byte for byte, without its
-    fragment, which no request contains. Otherwise it does not lead to the
-    resource: a part was ``withheld``, because it can hold a credential, or
-    ``rewritten``, because it has an unprintable character.
-    """
-
-    value: str
-    withheld: bool
-    rewritten: bool
-
-    @property
-    def hidden(self) -> bool:
-        return self.withheld or self.rewritten
-
-
-_NO_ADDRESS = AuditedURL("<redacted-http-url>", withheld=True, rewritten=False)
-
-
-def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
-    """Return a persistence-safe URL with sensitive query values fingerprinted."""
-    return audited_url(url, honor_development_mode=honor_development_mode).value
-
-
-def _query_fields(query: str) -> list[tuple[tuple[int, int], str, str]]:
-    """The decoded fields, each with its place in the query.
-
-    Some servers separate fields with ``;`` too, so a sensitive name after one starts a field.
-    """
-    fields = parse_qsl(query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
-    found: list[tuple[tuple[int, int], str, str]] = []
-    segments = ((place, raw) for place, raw in enumerate(query.split("&")) if raw)
-    for (place, raw), (name, value) in zip(segments, fields, strict=True):
-        parts = raw.split(";")
-        named = [
-            index for index, part in enumerate(parts) if "=" in part and is_sensitive_query_param(unquote_plus(part.partition("=")[0]))
-        ]
-        if is_sensitive_query_param(name) or not named:
-            found.append(((place, 0), name, value))
-            continue
-        # The rest belongs to the sensitive value, because a server may read it that way.
-        for start, part in ((0, parts[: named[0]]), (named[0], parts[named[0] :])):
-            found += [((place, start), *field) for field in parse_qsl(";".join(part), keep_blank_values=True)]
-    return found
-
-
-_USERINFO = (-1, 0)
-_WHOLE_QUERY = (-1, 1)
-# The URL parser removes these. Another control character in their place stays.
-_REMOVED_BY_PARSER = str.maketrans("\t\r\n", "\x1f" * 3)
-
-
-def _printable(text: str) -> str:
-    return text if text.isprintable() else "".join(filter(str.isprintable, text))
-
-
-@dataclass(frozen=True, slots=True)
-class _JudgedURL:
-    """The parts of a URL, and the places of those that the record must not hold.
-
-    ``address`` has no userinfo and no fragment. ``fields`` is None when the
-    query is too large to judge field by field. A place is the same with and
-    without unprintable characters, because none of them is a separator.
-    """
-
-    address: SplitResult
-    fields: tuple[tuple[tuple[int, int], str, str], ...] | None
-    withheld: frozenset[tuple[int, int]]
-    rewritten: bool
-
-
-def _judge_url(url: str) -> _JudgedURL:
-    parsed = urlsplit(url)
-    # A line break or tab is removed, and a query is written with each control
-    # or format character escaped. In the host or path such a character stays.
-    kept = parsed.netloc + parsed.path
-    rewritten = len(url) - len(_printable(url)) != len(kept) - len(_printable(kept))
-    # urlsplit().netloc includes ``userinfo@`` while hostname/port parsing can
-    # raise for malformed external input.  The last ``@`` is the RFC 3986
-    # authority delimiter, so removing the prefix is both bounded and preserves
-    # the original host/port spelling (including bracketed IPv6 literals).
-    _userinfo, at_sign, safe_netloc = parsed.netloc.rpartition("@")
-    withheld = {_USERINFO} if at_sign else set()
-    parsed = parsed._replace(netloc=safe_netloc)
-    try:
-        fields = _query_fields(parsed.query) if len(parsed.query) <= MAX_AUDIT_QUERY_CHARS else None
-    except ValueError:
-        fields = None
-    if fields is None or _too_many_sensitive_query_params([name for _place, name, _value in fields]):
-        return _JudgedURL(parsed, None, frozenset({*withheld, _WHOLE_QUERY}), rewritten)
-    withheld |= {place for place, name, _value in fields if is_sensitive_query_param(name)}
-    return _JudgedURL(parsed, tuple(fields), frozenset(withheld), rewritten)
-
-
-def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
-    """Hide what the audit record must not hold, and say whether there was anything.
-
-    Userinfo and fragments are never required to identify an HTTP resource in
-    audit/output metadata.  Both can carry credentials, so remove them before
-    handling the query string.
-
-    Query names are compared after decoding, so their spelling makes no
-    difference. A fragment is always left out. It is not a part of the request,
-    so it does not count. An unprintable character can divide a name or the
-    start of the host, so the URL is judged with and without it. Nothing of the
-    URL is kept if one of these judgements withholds a part that would stay.
-    """
-    url = url.partition("#")[0]
-    judged = _judge_url(url)
-    if not url.isprintable():
-        try:
-            forms = [_judge_url(form) for form in (url.translate(_REMOVED_BY_PARSER), _printable(url))]
-        except ValueError:
-            return _NO_ADDRESS
-        if any(form.withheld - judged.withheld for form in forms):
-            return _NO_ADDRESS
-    parsed = judged.address
-    hidden = bool(judged.withheld) or judged.rewritten
-    if judged.fields is None:
-        return AuditedURL(urlunsplit(parsed._replace(query=_query_redaction_sentinel_string())), withheld=True, rewritten=judged.rewritten)
-    if not parsed.query:
-        return AuditedURL(urlunsplit(parsed) if hidden else url, withheld=bool(judged.withheld), rewritten=judged.rewritten)
-
-    from elspeth.core.security import get_fingerprint_key, secret_fingerprint
-
-    allow_raw = honor_development_mode and os.environ.get("ELSPETH_ALLOW_RAW_SECRETS", "").lower() == "true"
-
-    try:
-        get_fingerprint_key()
-        have_key = True
-    except ValueError:
-        have_key = False
-
-    fingerprinted_query: list[tuple[str, str]] = []
-    for _place, k, v in judged.fields:
-        if is_sensitive_query_param(k):
-            if allow_raw:
-                continue
-            if have_key:
-                fp = secret_fingerprint(v)
-                fingerprinted_query.append((k, f"<fingerprint:{fp}>"))
-                continue
-            raise FrameworkBugError(
-                f"Sensitive URL query parameter '{k}' cannot be fingerprinted: "
-                f"ELSPETH_FINGERPRINT_KEY is not set and ELSPETH_ALLOW_RAW_SECRETS is not 'true'. "
-                f"Authenticated HTTP calls require a fingerprint key for audit integrity. "
-                f"Set ELSPETH_FINGERPRINT_KEY or ELSPETH_ALLOW_RAW_SECRETS=true for dev mode."
-            )
-        fingerprinted_query.append((k, v))
-
-    value = urlunsplit(parsed._replace(query=urlencode(fingerprinted_query))) if hidden else url
-    return AuditedURL(value, withheld=bool(judged.withheld), rewritten=judged.rewritten)

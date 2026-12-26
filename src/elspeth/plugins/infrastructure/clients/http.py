@@ -28,6 +28,8 @@ import structlog
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import validate_call_admission_outcome
+from elspeth.contracts.audited_url import audited_url
+from elspeth.contracts.audited_url import fingerprint_url as _fingerprint_url
 from elspeth.contracts.call_data import (
     CallPayload,
     HTTPCallError,
@@ -86,7 +88,6 @@ from elspeth.plugins.infrastructure.clients.deadline import (
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     AuditedHeaders,
     audited_response_headers,
-    audited_url,
     names_second_address,
     safe_http_error_text,
 )
@@ -95,9 +96,6 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     fingerprint_params as _fingerprint_params,
-)
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    fingerprint_url as _fingerprint_url,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     is_sensitive_header as _is_sensitive_header_fn,

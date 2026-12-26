@@ -13,21 +13,14 @@ import httpx
 import soupsieve
 from pydantic import BaseModel, Field, model_validator
 
+from elspeth.contracts.audited_url import MAX_AUDIT_QUERY_CHARS, MAX_AUDIT_QUERY_FIELDS, fingerprint_url, is_sensitive_query_param
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.contracts.uri import UriReference, UriReferenceLimit, parse_uri_reference, resolve_uri_reference
 from elspeth.core.security.web import contains_ascii_control_character
 from elspeth.plugins.infrastructure.clients import fingerprinting
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    MAX_AUDIT_QUERY_CHARS,
-    MAX_AUDIT_QUERY_FIELDS,
-    LinkRetention,
-    NotRetained,
-    Retained,
-    fingerprint_url,
-    is_sensitive_query_param,
-)
+from elspeth.plugins.infrastructure.clients.fingerprinting import LinkRetention, NotRetained, Retained
 from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkParseLimit
 from elspeth.plugins.transforms.web_scrape_html import parse_html
 from elspeth.plugins.transforms.web_scrape_links import parse_html_reference

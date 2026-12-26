@@ -400,6 +400,9 @@ hardcodes the fix; the plugin owns it.
   search term and page number. Complex links, credential-shaped parameters,
   and opaque cursor/capability parameters are redacted in the audit record and
   cannot be replayed as exact transport evidence.
+- A run of `web_scrape` or `blob_fetch` cannot be replayed from its record if the
+  address of a request has a credential-shaped query value, such as `api_key` or
+  `sig`. The record holds a fingerprint in the place of the value.
 
 ## Installation
 

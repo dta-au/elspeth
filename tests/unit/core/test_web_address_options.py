@@ -1,0 +1,155 @@
+"""The options that hold one web address: how the record and the identity of a step read them."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator, Mapping
+from typing import Any
+
+import pytest
+
+from elspeth.contracts.security import SecretFingerprintError
+from elspeth.core.config import (
+    _WEB_ADDRESS_OPTIONS,
+    _fingerprint_config_for_audit,
+    node_identity_config,
+    sanitize_node_config_for_audit,
+    sink_effect_target_config,
+)
+from elspeth.plugins.infrastructure.manager import PluginManager
+
+_ADDRESS = "https://records.example.org/people?group=staff"
+_CLEANED = pytest.mark.parametrize(("plugin", "option"), sorted(_WEB_ADDRESS_OPTIONS.items()))
+# These refuse a credential in the address, or like the database URL have a cleaner of their own.
+_OTHERS = {
+    "aws_s3.endpoint_url",
+    "azure_ai_search.endpoint",
+    "azure_blob.account_url",
+    "azure_content_safety.endpoint",
+    "azure_content_understanding.endpoint",
+    "azure_document_intelligence.endpoint",
+    "azure_prompt_shield.endpoint",
+    "database.url",
+    "llm.base_url",
+    "power_automate.allowed_origin",
+    "power_automate.trigger_url",
+    "web_scrape.auth.origin",
+}
+
+
+@pytest.fixture(autouse=True)
+def _key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "one-key")
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+
+
+def _options(schema: Mapping[str, Any], definitions: Mapping[str, Any], path: str = "", inside: tuple[str, ...] = ()) -> Iterator[str]:
+    if "$ref" in schema:
+        name = schema["$ref"].rsplit("/", 1)[-1]
+        if name not in inside:
+            yield from _options(definitions[name], definitions, path, (*inside, name))
+    for part in (part for kind in ("anyOf", "oneOf", "allOf") if kind in schema for part in schema[kind]):
+        yield from _options(part, definitions, path, inside)
+    if "items" in schema:
+        yield from _options(schema["items"], definitions, path, inside)
+    for name, value in (schema["properties"] if "properties" in schema else {}).items():
+        yield f"{path}{name}"
+        yield from _options(value, definitions, f"{path}{name}.", inside)
+
+
+def test_every_address_option_is_cleaned_or_known_to_refuse_a_credential() -> None:
+    manager = PluginManager()
+    manager.register_builtin_plugins()
+    found = set()
+    for plugin in (*manager.get_sources(), *manager.get_transforms(), *manager.get_sinks()):
+        schema = plugin.get_config_schema()
+        definitions = schema["$defs"] if "$defs" in schema else {}
+        found |= {
+            f"{plugin.name}.{option}"
+            for option in _options(schema, definitions)
+            if re.search(r"(^|[._])(url|uri|endpoint|origin)$", option) and not option.endswith((".resolve_url", "field_url"))
+        }
+    assert found == _OTHERS | {f"{plugin}.{option}" for plugin, option in _WEB_ADDRESS_OPTIONS.items()}
+
+
+@_CLEANED
+@pytest.mark.parametrize("nested", [False, True], ids=["step", "aggregation"])
+def test_the_record_and_the_identity_hold_no_credential_of_an_address(
+    monkeypatch: pytest.MonkeyPatch, plugin: str, option: str, nested: bool
+) -> None:
+    def config(address: str) -> dict[str, object]:
+        options: dict[str, object] = {option: address}
+        return {"options": options} if nested else options
+
+    def read(cleaned: Mapping[str, object]) -> object:
+        inner = cleaned["options"] if nested else cleaned
+        assert isinstance(inner, Mapping)
+        return inner[option]
+
+    first, second = (config(f"{_ADDRESS}&api_key={value}") for value in ("first", "second"))
+    forms = (sanitize_node_config_for_audit(first, plugin_name=plugin), node_identity_config(first, plugin_name=plugin))
+    for form in forms:
+        assert "first" not in str(form)
+        assert str(read(form)).startswith(_ADDRESS)
+    assert sanitize_node_config_for_audit(second, plugin_name=plugin) != forms[0]
+    assert node_identity_config(second, plugin_name=plugin) != forms[1]
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "another-key")
+    assert node_identity_config(first, plugin_name=plugin) != forms[1]
+    # The identity of a write reads neither the credential nor the key.
+    assert sink_effect_target_config(first, plugin_name=plugin) == sink_effect_target_config(second, plugin_name=plugin)
+
+    plain = config(_ADDRESS)
+    assert sanitize_node_config_for_audit(plain, plugin_name=plugin) == plain == node_identity_config(plain, plugin_name=plugin)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [f"{_ADDRESS}#token=first", "https://[first"],
+    ids=["fragment", "unreadable"],
+)
+def test_a_part_that_is_left_out_still_changes_the_identity(address: str) -> None:
+    config = {"url": address}
+    record = sanitize_node_config_for_audit(config, plugin_name="web_scrape")
+    identity = node_identity_config(config, plugin_name="web_scrape")
+    assert "first" not in f"{record}{identity}"
+    assert identity != node_identity_config({"url": address.replace("first", "second")}, plugin_name="web_scrape")
+
+
+@pytest.mark.parametrize("fields", [257, 2000], ids=["many-fields", "many-characters"])
+def test_a_long_query_is_read_whole(monkeypatch: pytest.MonkeyPatch, fields: int) -> None:
+    plain = "&".join(f"id{index}={index}" for index in range(fields))
+    config = {"url": f"{_ADDRESS}&{plain}&" + "&".join(["api_key=first"] * 65)}
+    for form in (sanitize_node_config_for_audit(config, plugin_name="web_scrape"), node_identity_config(config, plugin_name="web_scrape")):
+        assert "first" not in str(form)
+        assert str(form["url"]).startswith(f"{_ADDRESS}&{plain}&api_key=")
+
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
+    without = {"url": f"{_ADDRESS}&{plain}"}
+    assert (
+        sanitize_node_config_for_audit(without, plugin_name="web_scrape")
+        == without
+        == node_identity_config(without, plugin_name="web_scrape")
+    )
+
+
+def test_without_a_key_only_development_mode_records_such_an_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {"url": f"{_ADDRESS}&api_key=first"}
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
+    with pytest.raises(SecretFingerprintError, match="'url' of plugin 'web_scrape'") as refused:
+        sanitize_node_config_for_audit(config, plugin_name="web_scrape")
+    assert "first" not in str(refused.value)
+
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    for form in (sanitize_node_config_for_audit(config, plugin_name="web_scrape"), node_identity_config(config, plugin_name="web_scrape")):
+        assert set(form) == {"url"}
+        assert "first" not in str(form)
+
+
+@pytest.mark.parametrize("section", ["sources", "sinks", "transforms", "collectors", "aggregations"])
+def test_each_section_of_the_run_settings_cleans_its_addresses(section: str) -> None:
+    step = {"plugin": "dataverse", "options": {"environment_url": f"{_ADDRESS}&api_key=first"}}
+    recorded = _fingerprint_config_for_audit({section: {"one": step} if section in ("sources", "sinks") else [step]})[section]
+    options = (recorded["one"] if isinstance(recorded, dict) else recorded[0])["options"]
+    assert options == sanitize_node_config_for_audit(step["options"], plugin_name="dataverse")
+    assert options["environment_url"].startswith(_ADDRESS)
+    assert "first" not in str(recorded)

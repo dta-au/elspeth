@@ -53,6 +53,7 @@ Commands run with `--managed` load no `.env` file. The LiteLLM library has a
 Used to HMAC-hash API keys and passwords before storing them in the audit trail. This ensures secrets are never stored in plain text while still allowing verification of which credentials were used.
 
 Without this key, ELSPETH will refuse to run if your config contains API keys. This prevents accidental secret leakage to audit databases.
+The same holds for a fixed web address with a credential in its query, such as `?api_key=...` or `?sig=...` in the `url` of `web_scrape` or `blob_fetch`.
 
 ```bash
 # Generate and set a secure key, then persist it in the deployment secret store

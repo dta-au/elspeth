@@ -30,6 +30,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.audited_url import fingerprint_url, is_sensitive_query_param
 from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import (
     HTTPCallRequest,
@@ -74,12 +75,7 @@ from elspeth.core.security.web import (
 )
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.clients.deadline import http_deadline_scope
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    fingerprint_headers,
-    fingerprint_params,
-    fingerprint_url,
-    is_sensitive_query_param,
-)
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_params
 from elspeth.plugins.infrastructure.clients.http import (
     LOGICAL_URL_EXTENSION,
     AuditedHTTPClient,
@@ -909,7 +905,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:92c01df1cc7d4dcb"
+    source_file_hash: str | None = "sha256:71a60256729a8e8e"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
