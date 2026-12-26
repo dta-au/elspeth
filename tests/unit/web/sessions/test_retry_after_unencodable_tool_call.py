@@ -82,6 +82,18 @@ class _ScriptedTurns:
         )
 
 
+def _calls_shown(request: str) -> dict[str, str]:
+    """The exact argument text of every tool call in the transcript of one advisor request, by call id."""
+    contents = [message["content"] for message in json.loads(request)]
+    text = "\n".join(part if isinstance(part, str) else "".join(block["text"] for block in part) for part in contents)
+    transcript, _end = json.JSONDecoder().raw_decode(text, text.index('{"events": '))
+    return {
+        call["tool_call_id"]: call["effective_arguments"] if call["received_arguments"] is None else call["received_arguments"]
+        for event in transcript["events"]
+        for call in event.get("tool_calls", [])
+    }
+
+
 def _scripted_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, _ScriptedTurns]:
     app, service = _make_app(tmp_path)
     turns = _ScriptedTurns(app)
@@ -154,7 +166,7 @@ async def test_a_refused_tool_call_does_not_cost_the_turn_or_its_retry(
         assert turns.script == []
         # The advisor and its guard were both shown the whole refused call.
         assert len(turns.advisor_requests) == 1
-        assert "BEFORE-" in turns.advisor_requests[0] and "-AFTER" in turns.advisor_requests[0]
+        assert _calls_shown(turns.advisor_requests[0]) == {"call-refused": json.dumps(refused_call)}
         assert any(shown in document for document in turns.advisor_documents)
         replies = [row.content for row in await service.get_messages(UUID(session_id), limit=None) if row.role == "assistant"]
         assert replies[-1].startswith(_REPLY)

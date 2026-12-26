@@ -3,11 +3,13 @@ from __future__ import annotations
 from typing import Any, cast
 
 import pytest
+from pydantic import BaseModel
 
 from elspeth.web.catalog.knob_schema import (
     KnobSchema,
     KnobSchemaLoweringError,
     VisibilityPredicate,
+    lower_discriminated_to_knob_schema,
     validate_knob_schema,
 )
 
@@ -51,6 +53,39 @@ def test_missing_keys_rejected() -> None:
     ks = _ks_with_predicate({"field": "x"})
     with pytest.raises(KnobSchemaLoweringError):
         validate_knob_schema(ks, plugin_kind="t", plugin_name="p")
+
+
+@pytest.mark.parametrize("key", ["visible_when", "required_when"])
+@pytest.mark.parametrize(
+    "predicate", [{"field": "x", "equals": 1}, {"field": "x", "equals": True}, {"field": "x", "equals": None}, {"field": 1, "equals": "a"}]
+)
+def test_a_predicate_that_is_not_text_is_rejected(key: str, predicate: dict[str, Any]) -> None:
+    schema: Any = _ks_with_predicate({"field": "x", "equals": "a"})
+    gated = schema["fields"][1]
+    del gated["visible_when"]
+    gated[key] = predicate
+    with pytest.raises(KnobSchemaLoweringError) as exc:
+        validate_knob_schema(schema, plugin_kind="t", plugin_name="p")
+    assert exc.value.constraint == f"{key} has a 'field' or 'equals' that is not text"
+
+
+@pytest.mark.parametrize(("variant", "sound"), [("one", True), (1, False), (None, False)])
+def test_a_variant_is_named_with_text(variant: Any, sound: bool) -> None:
+    class Options(BaseModel):
+        size: int = 1
+
+    class Plugin:
+        @classmethod
+        def discriminated_variants(cls) -> tuple[str, dict[Any, type[BaseModel]]]:
+            return "mode", {variant: Options}
+
+    if sound:
+        schema = lower_discriminated_to_knob_schema(Plugin, plugin_kind="t", plugin_name="p")
+        assert schema["fields"][1]["visible_when"] == {"field": "mode", "equals": "one"}
+        return
+    with pytest.raises(KnobSchemaLoweringError) as exc:
+        lower_discriminated_to_knob_schema(Plugin, plugin_kind="t", plugin_name="p")
+    assert "variant key" in exc.value.constraint
 
 
 def test_forward_reference_rejected() -> None:
