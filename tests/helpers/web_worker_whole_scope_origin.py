@@ -26,7 +26,7 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # rejection category. The audit integrity handler names a damaged run record
 # in its answer. Worker construction, admission and return are unchanged.
 GRAMMARS = {
-    "_create_app": "1b7f731a55db38a32862a7702e65fa62d27ab719d524a297e05d1983b80bea9d",
+    "_create_app": "82bdb77cfd08cbb73bb4e96b819fb5784524fb8ff9426b731202138cf24944f3",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

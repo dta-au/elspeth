@@ -1187,6 +1187,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   came and exits with code 3. A cancelled web run is recorded as cancelled by
   the next recovery pass. What a stopped start had reserved does not affect
   the next one; the first purge after 10 minutes removes it.
+- A page that shows a run no longer holds a stop of the web server. With a
+  SQLite sessions database the server waited for the run's next event, also
+  when the page had been closed, and so for as long as a row was in work.
+- The page of a run shows its present state at once, however long the run has
+  been going. It was sent every earlier step first, on each connection.
 - A stop that ends a lock wait inside a row gives the row back to the queue,
   and a resume begins it again at once. The attempt that was cut off is
   recorded like that of any row a stop hands back: status `failed` with the

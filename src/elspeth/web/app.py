@@ -2641,7 +2641,7 @@ def _create_app(
     else:
         app.state.composer_progress_registry = ComposerProgressRegistry()
         app.state.websocket_ticket_store = WebSocketTicketStore()
-        app.state.run_progress_reader = None
+        app.state.run_progress_reader = RepositoryRunProgressReader(session_engine, runs_in_this_process=True)
         app.state.write_rate_limiter = ComposerRateLimiter(settings.write_rate_limit_per_minute)
         app.state.audit_readiness_rate_limiter = ComposerRateLimiter(settings.audit_readiness_rate_limit_per_minute)
         app.state.auth_rate_limiter = ComposerRateLimiter(settings.auth_rate_limit_per_minute)

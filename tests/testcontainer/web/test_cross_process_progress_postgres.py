@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -15,7 +16,7 @@ import pytest
 import structlog
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import create_engine, delete, insert, text
 from starlette.websockets import WebSocketDisconnect
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.unit.web.execution.test_websocket import FakeBroadcaster, FakeSettings
@@ -444,3 +445,63 @@ def test_websocket_route_streams_peer_commit_without_local_broadcast(
                 assert _receive(read) == ("closed", 4001, 1)
             reader.join(30)
             assert reader.exitcode == 0
+
+
+def test_a_listener_reads_the_same_after_1000_stored_events_as_after_10(
+    external_deployment_postgres_url: str, progress_identity: tuple[str, str]
+) -> None:
+    """Both its first read, which gives the present state, and each later look for something new."""
+    identity_id, _subject = progress_identity
+    engine = create_session_engine(external_deployment_postgres_url)
+    service = SessionServiceImpl(
+        engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.pg-progress"), owner_instance_id=f"progress-{uuid4()}"
+    )
+
+    def entries_read() -> int:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT pg_stat_clear_snapshot()"))
+            return conn.execute(
+                text(
+                    "SELECT (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes WHERE relname = 'run_events')"
+                    " + (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'run_events')"
+                )
+            ).scalar_one()
+
+    try:
+        run, _context = asyncio.run(_seed_run(service, identity_id))
+        costs: dict[int, int] = {}
+        have = 0
+        for stored in (10, 1000):
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(run_events_table),
+                    [
+                        {
+                            "id": str(uuid4()),
+                            "run_id": str(run.id),
+                            "sequence": sequence,
+                            "timestamp": datetime.now(UTC),
+                            "event_type": "progress",
+                            "data": _event_data("progress"),
+                        }
+                        for sequence in range(have + 1, stored + 1)
+                    ],
+                )
+            have = stored
+            # A short table is read as a whole otherwise. A backend that ends has reported what it read.
+            listener = create_engine(external_deployment_postgres_url, connect_args={"options": "-c enable_seqscan=off"})
+            engine.dispose()
+            before = entries_read()
+            reader = RepositoryRunProgressReader(listener)
+            newest = reader.read_newest(identity_id=identity_id, run_id=run.id, after_sequence=0)
+            assert newest is not None
+            assert [record.sequence for record in newest] == [stored - 1, stored]
+            assert reader.read_after(identity_id=identity_id, run_id=run.id, after_sequence=stored) == ()
+            listener.dispose()
+            deadline = time.monotonic() + 10
+            while (read := entries_read() - before) == 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            costs[stored] = read
+        assert 0 < costs[1000] == costs[10] < 10
+    finally:
+        engine.dispose()
