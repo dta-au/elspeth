@@ -198,12 +198,13 @@ def test_each_transform_is_built_once_per_request(condition: str, expected: list
     assert sorted(expressions) == [f"len(row['status']) + {i}" for i in range(8)]
 
 
+@pytest.mark.parametrize("zero", ["0", "-0"])
 @pytest.mark.parametrize("operator", ["/", "//", "%"])
-def test_constant_zero_divisor_is_reported_in_evaluation_order(operator: str) -> None:
-    (first,) = _diagnostics(_ONE_BAD_ROW, _gate(f"1 {operator} 0 == row['id'] + 1"))
+def test_constant_zero_divisor_is_reported_in_evaluation_order(operator: str, zero: str) -> None:
+    (first,) = _diagnostics(_ONE_BAD_ROW, _gate(f"1 {operator} {zero} == row['id'] + 1"))
     assert first["severity"] == "blocking" and first["evidence_locator"]["field"] is None
     assert "divides by zero" in first["message"] and "id: int" not in first["suggested_repair"]
-    (second,) = _diagnostics(_ONE_BAD_ROW, _gate(f"row['id'] + 1 == 1 {operator} 0"))
+    (second,) = _diagnostics(_ONE_BAD_ROW, _gate(f"row['id'] + 1 == 1 {operator} {zero}"))
     assert second["severity"] == "blocking" and second["evidence_locator"]["field"] == "id"
     assert "including id: int" in second["suggested_repair"]
 
@@ -297,17 +298,21 @@ def test_warnings_about_many_declared_fields_never_refuse_the_pipeline() -> None
     assert [d["severity"] for d in _request(state, blob) if d["code"] != "source_inspection_warning"] == ["warning"] * len(names)
 
 
-@pytest.mark.parametrize("through", ["queue", "queue and passthrough"])
-def test_an_output_behind_a_queue_is_not_refused_for_one_of_its_sources(through: str) -> None:
-    reads = "inbound"
-    nodes = [_node("inbound", "queue", "inbound")]
-    nodes.append(replace(_transform("passthrough", {"schema": {"mode": "observed"}}, reads=reads, on_success="out"), id="copy"))
-    if through == "queue":
-        nodes[-1] = _gate("True", reads=reads)
+@pytest.mark.parametrize("through", ["nothing", "queue", "queue and passthrough"])
+def test_an_output_of_two_sources_is_not_refused_for_one_of_them(through: str) -> None:
+    reads = "out" if through == "nothing" else "inbound"
+    nodes = {
+        "nothing": [],
+        "queue": [_node("inbound", "queue", "inbound"), _gate("True", reads=reads)],
+        "queue and passthrough": [
+            _node("inbound", "queue", "inbound"),
+            _transform("passthrough", {"schema": {"mode": "observed"}}, reads=reads, on_success="out"),
+        ],
+    }[through]
     numbers = SourceSpec(
-        plugin="json", on_success="inbound", options={"path": "n.json", "schema": {"mode": "observed"}}, on_validation_failure="discard"
+        plugin="json", on_success=reads, options={"path": "n.json", "schema": {"mode": "observed"}}, on_validation_failure="discard"
     )
-    state, blob = _source_and_blob(b"id\n5\n", *nodes, on_success="inbound", other_sources={"other": numbers})
+    state, blob = _source_and_blob(b"id\n5\n", *nodes, on_success=reads, other_sources={"other": numbers})
     options = {"path": "outputs/o.json", "schema": {"mode": "flexible", "fields": ["id: int"]}}
     state = replace(state, outputs=(replace(state.outputs[0], options=options),))
     assert [(d["code"], d["severity"]) for d in _request(state, blob) if d["severity"] != "info"] == [(_DECLARED, "warning")]
