@@ -173,8 +173,20 @@ def declared_json(document: object) -> str:
     which a pipeline declares its sources and branches decides what it computes,
     so a stored pipeline is written here and read with :func:`declared_json_loads`.
     A digest of this text covers the order.
+
+    Characters are written as they are, not as escapes. A document that UTF-8
+    cannot write is refused here, so every text of this function can be encoded.
+
+    Raises:
+        ValueError: If the document holds NaN, Infinity or half of a surrogate pair
     """
-    return json.dumps(document, separators=(",", ":"), allow_nan=False)
+    text = json.dumps(document, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # The encoder's own error carries the whole document, so it is not passed on.
+        raise ValueError("The document holds half of a surrogate pair, which UTF-8 cannot write") from None
+    return text
 
 
 def declared_json_loads(text: str) -> Any:

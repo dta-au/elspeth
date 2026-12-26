@@ -8,6 +8,7 @@ after another server took the run over, in the middle or before it started.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Callable
@@ -21,13 +22,14 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app as command_line
+from elspeth.contracts.hashing import declared_json
 from elspeth.core.config import ElspethSettings
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.sessions.models import run_execution_inputs_table, runs_table
-from tests.helpers.declared_order import AS_DECLARED, PLUGINS, ZETA_AS_DECLARED, lost_orders, reversed_names, written_rows
+from tests.helpers.declared_order import AS_DECLARED, OTHER_SCRIPTS, PLUGINS, ZETA_AS_DECLARED, lost_orders, reversed_names, written_rows
 from tests.integration.web.test_a_stopping_server_leaves_its_runs import _next_server, _queue_a_second_run, _stop_the_server, _stored
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
 
@@ -77,14 +79,19 @@ def _stored_orders_lost(run: _HeldRun, run_id: str, declared: dict[str, Any]) ->
     """Lost orders in every stored text of the run that is read back as a pipeline."""
     with run.session_engine.connect() as connection:
         text = connection.execute(select(runs_table.c.pipeline_yaml).where(runs_table.c.id == run_id)).scalar_one()
-        document = connection.execute(
-            select(run_execution_inputs_table.c.envelope).where(run_execution_inputs_table.c.run_id == run_id)
-        ).scalar_one()
+    document, _ = _stored_run_document(run, run_id)
     return [
         *lost_orders(declared, yaml.safe_load(text)),
         *lost_orders(declared, document["executable_config"]),
         *lost_orders(declared, document["audit_safe_config"]),
     ]
+
+
+def _stored_run_document(run: _HeldRun, run_id: str) -> tuple[dict[str, Any], str]:
+    columns = select(run_execution_inputs_table.c.envelope, run_execution_inputs_table.c.canonical_input_digest)
+    with run.session_engine.connect() as connection:
+        document, digest = connection.execute(columns.where(run_execution_inputs_table.c.run_id == run_id)).one()
+    return document, digest
 
 
 def _audited_branch_order(run: _HeldRun, run_id: str) -> list[str]:
@@ -114,6 +121,9 @@ async def test_a_started_run_gives_the_output_of_the_command_line(
         outputs = run.output_file.parent
         declared = yaml.safe_load(generate_yaml(reversed_names(run.settings.data_dir / "blobs" / run.session_id, outputs)))
         assert _stored_orders_lost(run, run.run_id, declared) == []
+        document, digest = _stored_run_document(run, run.run_id)
+        assert OTHER_SCRIPTS in declared_json(document)
+        assert hashlib.sha256(declared_json(document).encode("utf-8")).hexdigest() == digest
 
 
 @pytest.mark.integration
