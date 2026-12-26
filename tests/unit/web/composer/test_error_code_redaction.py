@@ -285,6 +285,10 @@ _TOKEN_EXCLUSIONS: tuple[tuple[SiteKey, str], ...] = (
         "Distinguishes an omitted explanation code from an explicit null",
     ),
     (
+        ("composer/tools/generation.py", "_explanation_by_code", "'error_code' in entry"),
+        "Checks a validation entry given as JSON for a code before looking up guidance",
+    ),
+    (
         ("sessions/models.py", "<module>", "Column('error_code', String, nullable=True)"),
         "Column name in the private rejection event table",
     ),

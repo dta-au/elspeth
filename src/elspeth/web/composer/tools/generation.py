@@ -2191,7 +2191,8 @@ def _explanation_by_code(error_text: str) -> tuple[str, str, str] | None:
     leading = _LEADING_CODE.match(text)
     code, message = text, text
     if type(entry) is dict and "error_code" in entry:
-        code, message = entry["error_code"], entry["message"] if "message" in entry else ""
+        code = entry["error_code"]
+        message = entry["message"] if "message" in entry else ""
     elif leading is not None:
         code = leading[1]
     if type(code) is not str or type(message) is not str:
