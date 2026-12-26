@@ -161,6 +161,11 @@ or an image.
   The JSON preview reports the number of new abandonment records in
   `forecast_abandoned_tokens`. A null value means no sweep would run.
   After execution, `abandoned_tokens` counts the entire run.
+- **Keep the passwords and `ELSPETH_FINGERPRINT_KEY` of a run until it has ended.** The ids of steps and the configuration
+  hashes of a run are made from the options, with a fingerprint in the place of each credential. A resume with another
+  password is refused, as before. A resume with another key is refused too if a step, source or output has an option under a
+  credential-like name, such as `api_key` or `customer_key`, or a database URL with a password. Setting a key for a run that
+  started without one counts as another key. The refusal names the steps, and with the old values the run goes on.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional

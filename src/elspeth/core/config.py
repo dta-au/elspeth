@@ -2846,16 +2846,20 @@ def _fingerprint_process_value(
     *,
     have_key: bool,
     fail_if_no_key: bool,
+    mark_without_key: bool = False,
 ) -> tuple[str, Any, bool]:
     """Process a single raw-options value, returning (new_key, new_value, was_secret)."""
     from elspeth.core.security import secret_fingerprint
 
     if isinstance(value, dict):
-        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key), False
+        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key, mark_without_key=mark_without_key), False
     elif isinstance(value, list):
         return (
             key,
-            [_fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key)[1] for item in value],
+            [
+                _fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key, mark_without_key=mark_without_key)[1]
+                for item in value
+            ],
             False,
         )
     elif isinstance(value, str) and is_secret_field(key):
@@ -2870,6 +2874,8 @@ def _fingerprint_process_value(
                 "ELSPETH_ALLOW_RAW_SECRETS=true for development "
                 "(not recommended for production)."
             )
+        elif mark_without_key:
+            return f"{key}_redacted", True, True
         else:
             # Dev mode: keep original value (user explicitly opted in)
             return key, value, False
@@ -2893,7 +2899,7 @@ def _fingerprint_process_value(
     test_ref="tests/unit/core/test_config.py::TestFingerprintSecretsBoundary::test_fingerprint_collision_raises",
     test_fingerprint="8c2d9016e282ea20471e25f39ae477b685c113b0d8bd44e3a584d0548407d753",
 )
-def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool) -> dict[str, Any]:
+def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool, mark_without_key: bool = False) -> dict[str, Any]:
     """Fingerprint every secret field in one raw-options mapping node."""
     # Detect collision: a secret field and its _fingerprint counterpart both present.
     # Without this check, the pre-existing _fingerprint value would silently overwrite
@@ -2909,7 +2915,9 @@ def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool) -> dict
                 )
     result = {}
     for key, value in d.items():
-        new_key, new_value, _was_secret = _fingerprint_process_value(key, value, have_key=have_key, fail_if_no_key=fail_if_no_key)
+        new_key, new_value, _was_secret = _fingerprint_process_value(
+            key, value, have_key=have_key, fail_if_no_key=fail_if_no_key, mark_without_key=mark_without_key
+        )
         result[new_key] = new_value
     return result
 
@@ -3128,47 +3136,72 @@ def sanitize_node_config_for_audit(
     return sanitized
 
 
-def _mark_secret_fields(options: Mapping[str, object]) -> dict[str, object]:
-    """Replace the value of each secret field by a marker that it is there."""
+def _without_credentials(options: Mapping[str, object]) -> dict[str, object]:
+    """Replace the value of each secret field, whatever its type, by a marker that it is there."""
 
-    def marked(value: object) -> object:
+    def cleaned(value: object) -> object:
         if type(value) is dict:
-            return _mark_secret_fields(value)
-        return [marked(item) for item in value] if type(value) is list else value
+            return _without_credentials(value)
+        return [cleaned(item) for item in value] if type(value) is list else value
 
     result: dict[str, object] = {}
     for key, value in options.items():
-        if is_secret_field(key) and value not in (None, "", {}, []):
-            result[f"{key}_redacted"] = True
+        if not is_secret_field(key) or value in (None, "", {}, []):
+            result[key] = cleaned(value)
         else:
-            result[key] = marked(value)
+            result[f"{key}_redacted"] = True
     return result
+
+
+def _clean_addresses(result: dict[str, object], options: Mapping[str, object], *, plugin_name: str | None, fingerprint: bool) -> None:
+    """Clean each address in ``result`` that holds its credential.
+
+    The rest of the address stays: the host, the database and the user, or
+    the storage account.
+    """
+    from elspeth.contracts.azure_storage import storage_endpoint
+    from elspeth.contracts.database_url import DatabaseURLRejection
+    from elspeth.core.security import secret_fingerprint
+
+    if plugin_name == "database" and "url" in options:
+        url = options["url"]
+        if type(url) is str:
+            address, _password_fingerprint, had_password = _sanitize_dsn(url, fail_if_no_key=False)
+            if had_password or address in {reason.marker for reason in DatabaseURLRejection}:
+                result["url"] = address
+                if fingerprint:
+                    result["url_fingerprint"] = secret_fingerprint(url)
+    if plugin_name == "azure_blob" and "connection_string" in options:
+        connection_string = options["connection_string"]
+        if type(connection_string) is str:
+            result["connection_string_account"] = storage_endpoint(connection_string)
 
 
 def sink_effect_target_config(options: Mapping[str, object], *, plugin_name: str) -> dict[str, object]:
     """Return the options of an output as the identity of its effects reads them.
 
     The identity says which target a write belongs to. It reads neither a
-    credential nor its fingerprint: with a new fingerprint key a resumed run
-    must still find what it wrote. The node of the output records the
-    fingerprint. An address that holds its credential keeps the rest of it: the
-    host, the database and the user, or the storage account.
+    credential nor its fingerprint, so it is the same under each fingerprint
+    key. The node of the output records the fingerprint.
     """
-    from elspeth.contracts.azure_storage import storage_endpoint
-    from elspeth.contracts.database_url import DatabaseURLRejection
+    result = _without_credentials(deep_thaw(options))
+    _clean_addresses(result, options, plugin_name=plugin_name, fingerprint=False)
+    return result
 
-    target = _mark_secret_fields(deep_thaw(options))
-    if plugin_name == "database" and "url" in options:
-        url = options["url"]
-        if type(url) is str:
-            address, _fingerprint, had_password = _sanitize_dsn(url, fail_if_no_key=False)
-            if had_password or address in {reason.marker for reason in DatabaseURLRejection}:
-                target["url"] = address
-    if plugin_name == "azure_blob" and "connection_string" in options:
-        connection_string = options["connection_string"]
-        if type(connection_string) is str:
-            target["connection_string_account"] = storage_endpoint(connection_string)
-    return target
+
+def node_identity_config(config: Mapping[str, object], *, plugin_name: str | None) -> dict[str, object]:
+    """Return the config of a node as its id and the hashes of a run read it.
+
+    It hides what the record of the node hides, so a resume notices every
+    other changed option. In developer mode without a fingerprint key a marker
+    says that the credential is there.
+    """
+    from elspeth.core.security import fingerprint_key_available
+
+    has_key = fingerprint_key_available()
+    result = _recurse(deep_thaw(config), have_key=has_key, fail_if_no_key=False, mark_without_key=True)
+    _clean_addresses(result, config, plugin_name=plugin_name, fingerprint=has_key)
+    return result
 
 
 def _fingerprint_config_for_audit(

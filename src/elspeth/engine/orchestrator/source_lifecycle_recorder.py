@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from elspeth.contracts.events import FieldResolutionApplied
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import stable_hash
+from elspeth.core.config import node_identity_config
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.ceremony import RunCeremony
@@ -169,7 +170,7 @@ class SourceLifecycleRecorder:
             source_node_id=source_id,
             source_name=source_name,
             plugin_name=active_source.name,
-            config_hash=stable_hash(active_source.config),
+            config_hash=stable_hash(node_identity_config(active_source.config, plugin_name=active_source.name)),
             source_schema_json=audited_source.source_schema_json
             if audited_source is not None
             else json.dumps(active_source.output_schema.model_json_schema()),

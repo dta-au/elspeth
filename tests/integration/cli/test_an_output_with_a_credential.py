@@ -20,6 +20,7 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
 from elspeth.core.landscape.schema import runs_table, sink_effects_table
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
 from elspeth.engine.orchestrator import audit_export_effects
@@ -133,24 +134,133 @@ def test_a_column_title_never_stops_an_output_or_its_fallback(tmp_path: Path, ti
         assert row["Customer Key" if name == titled else "customer_key"] == value
 
 
-def test_a_new_fingerprint_key_never_makes_a_resume_forget_the_rows_it_wrote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("changed", ["client_secret", "fingerprint_key"])
+def test_a_resume_needs_the_credential_and_the_key_of_the_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str) -> None:
+    settings = _with_a_client_secret(tmp_path)
+    at_the_start = settings.read_text()
+    assert _command(monkeypatch, tmp_path, settings, resume=False, answer_lost_at="b")[0] == 4
+
+    with monkeypatch.context() as other:
+        if changed == "client_secret":
+            settings.write_text(at_the_start.replace(_CREDENTIAL, "another-secret-Kp4"))
+        else:
+            other.setenv("ELSPETH_FINGERPRINT_KEY", "another-fingerprint-key")
+        code, output = _command(monkeypatch, tmp_path, settings, resume=True)
+    assert (code, _sent(tmp_path)) == (1, ["a", "b"]), output
+    told = " ".join(output.split())
+    assert "These steps are new or have other options than at the start: sink_out." in told
+    assert "Resume with the options, the passwords and the ELSPETH_FINGERPRINT_KEY that the run started with." in told
+    assert _CREDENTIAL not in output and "another-secret-Kp4" not in output
+
+    settings.write_text(at_the_start)
+    code, output = _command(monkeypatch, tmp_path, settings, resume=True)
+
+    assert code == 0, output
+    assert _sent(tmp_path) == list(_ROWS)
+    _assert_finished(tmp_path)
+
+
+@pytest.mark.parametrize("titled", [False, True], ids=["no_credential", "column_title"])
+def test_another_fingerprint_key_refuses_only_a_run_that_used_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, titled: bool) -> None:
     """The run made one of its two writes to the file before it was cut."""
+    root = tmp_path / "run"
+    settings = _start_directory(root, "csv", "write", None, None)
+    if titled:
+        source = root / "in.csv"
+        source.write_text(source.read_text().replace("id,name", "id,customer_key"))
+        config = yaml.safe_load(settings.read_text())
+        config["sources"]["rows"]["options"]["schema"]["fields"] = ["id: int", "customer_key: str"]
+        config["sinks"]["out"]["options"]["headers"] = _TITLES
+        settings.write_text(yaml.safe_dump(config))
+    command = ["resume", _cut_run(root, settings, _ONE_FINALIZED), "--settings", str(settings), "--execute"]
+
+    with monkeypatch.context() as other:
+        other.setenv("ELSPETH_FINGERPRINT_KEY", "another-fingerprint-key")
+        result = runner.invoke(app, command)
+    if titled:
+        assert result.exit_code == 1, result.output
+        assert "other options than at the start: sink_out." in " ".join(result.output.split())
+        result = runner.invoke(app, command)
+
+    assert result.exit_code == 0, result.output
+    rows = csv.DictReader((root / "out.csv").read_text().splitlines())
+    assert sorted(row["Customer Key" if titled else "name"] for row in rows) == [f"new{index}" for index in range(6)]
+
+
+@pytest.mark.parametrize("key", [None, "a-fingerprint-key"], ids=["no_key", "key"])
+def test_a_resume_notices_another_length_for_a_column(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str | None) -> None:
+    """The length below ``customer_key`` is a number, so the run needs no key."""
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
+    if key is not None:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
     root = tmp_path / "run"
     settings = _start_directory(root, "csv", "write", None, None)
     source = root / "in.csv"
     source.write_text(source.read_text().replace("id,name", "id,customer_key"))
     config = yaml.safe_load(settings.read_text())
     config["sources"]["rows"]["options"]["schema"]["fields"] = ["id: int", "customer_key: str"]
-    config["sinks"]["out"]["options"]["headers"] = _TITLES
+    lengths = {"customer_key": 50}
+    config["transforms"][0] |= {"plugin": "truncate", "options": {"schema": {"mode": "observed"}, "fields": lengths}}
     settings.write_text(yaml.safe_dump(config))
-    run_id = _cut_run(root, settings, _ONE_FINALIZED)
-    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "another-fingerprint-key")
+    command = ["resume", _cut_run(root, settings, _ONE_FINALIZED), "--settings", str(settings), "--execute"]
 
-    result = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+    lengths["customer_key"] = 2
+    settings.write_text(yaml.safe_dump(config))
+    refused = runner.invoke(app, command)
+    assert refused.exit_code == 1, refused.output
+    assert "other options than at the start: transform_pass." in " ".join(refused.output.split())
 
-    assert result.exit_code == 0, result.output
-    rows = csv.DictReader((root / "out.csv").read_text().splitlines())
-    assert sorted(row["Customer Key"] for row in rows) == [f"new{index}" for index in range(6)]
+    lengths["customer_key"] = 50
+    settings.write_text(yaml.safe_dump(config))
+    done = runner.invoke(app, command)
+    assert done.exit_code == 0, done.output
+
+
+def test_a_resume_with_an_added_step_names_it(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    settings = _start_directory(root, "csv", "write", None, None)
+    at_the_start = settings.read_text()
+    command = ["resume", _cut_run(root, settings, _ONE_FINALIZED), "--settings", str(settings), "--execute"]
+    config = yaml.safe_load(at_the_start)
+    added = {"name": "added", "plugin": "passthrough", "input": "to_added", "on_success": "out", "on_error": "discard"}
+    config["transforms"][0]["on_success"] = "to_added"
+    config["transforms"].append(added | {"options": {"schema": {"mode": "observed"}}})
+    settings.write_text(yaml.safe_dump(config))
+
+    refused = runner.invoke(app, command)
+
+    assert refused.exit_code == 1, refused.output
+    assert "These steps are new or have other options than at the start: transform_added." in " ".join(refused.output.split())
+    settings.write_text(at_the_start)
+    done = runner.invoke(app, command)
+    assert done.exit_code == 0, done.output
+
+
+def test_the_record_of_a_source_reads_its_credential_through_the_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each time the run records the source, also before the first row."""
+    settings = _column_settings(tmp_path, titled="out")
+    config = yaml.safe_load(settings.read_text())
+    config["sources"]["rows"]["options"]["field_mapping"] = {"customer_key": "customer"}
+    del config["sinks"]["out"]["options"]["headers"]
+    settings.write_text(yaml.safe_dump(config))
+    recorded: dict[str, list[str]] = {}
+    record = RunLifecycleRepository.record_run_source
+
+    def seen(self: RunLifecycleRepository, **values: Any) -> Any:
+        recorded[key].append(values["config_hash"])
+        return record(self, **values)
+
+    monkeypatch.setattr(RunLifecycleRepository, "record_run_source", seen)
+    for key in ("one-key", "another-key"):
+        recorded[key] = []
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        result = runner.invoke(app, ["run", "--settings", str(settings), "--execute"])
+        assert result.exit_code == 0, result.output
+
+    one, another = recorded.values()
+    assert len(one) == len(another) >= 2
+    assert len(set(one)) == len(set(another)) == 1
+    assert set(one).isdisjoint(another)
 
 
 def test_a_column_title_never_stops_an_audit_export_or_its_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

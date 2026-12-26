@@ -63,6 +63,7 @@ from elspeth.core.landscape.schema import (
     group_losses_table,
     group_records_table,
     node_states_table,
+    nodes_table,
     run_sources_table,
     run_start_admissions_table,
     runs_table,
@@ -914,7 +915,7 @@ class RecoveryManager:
 
         # Validate topological compatibility
         validator = CheckpointCompatibilityValidator()
-        topology_check = validator.validate(checkpoint, graph)
+        topology_check = validator.validate(checkpoint, graph, recorded_node_ids=self._recorded_node_ids(run_id))
         if not topology_check.can_resume:
             return topology_check
 
@@ -949,6 +950,10 @@ class RecoveryManager:
         self.verify_contract_integrity(run_id)
 
         return ResumeCheck(can_resume=True)
+
+    def _recorded_node_ids(self, run_id: str) -> frozenset[str]:
+        with self._db.read_only_connection() as conn:
+            return frozenset(conn.execute(select(nodes_table.c.node_id).where(nodes_table.c.run_id == run_id)).scalars())
 
     def get_resume_point(self, run_id: str, graph: ExecutionGraph) -> ResumePoint:
         """Get the resume point for a failed run.

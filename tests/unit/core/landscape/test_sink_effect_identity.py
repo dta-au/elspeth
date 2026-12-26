@@ -30,7 +30,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     _create_restricted_audit_export_snapshot_reader,
 )
-from elspeth.core.config import sink_effect_target_config
+from elspeth.core.config import node_identity_config, sanitize_node_config_for_audit, sink_effect_target_config
 from elspeth.core.landscape.execution import sink_effect_identity
 from elspeth.core.landscape.execution.sink_effect_identity import (
     MAX_LINEAGE_DEPTH,
@@ -673,6 +673,7 @@ def test_the_options_of_every_output_without_a_credential_are_read_as_they_are()
     assert {"azure_blob", "csv", "database", "dataverse", "json"} <= options.keys()
     for plugin, example in options.items():
         assert sink_effect_target_config(example, plugin_name=plugin) == example, plugin
+        assert node_identity_config(example, plugin_name=plugin) == example, plugin
 
 
 _SECRET = "only-in-the-settings-Zq7"
@@ -689,8 +690,9 @@ _SECRET = "only-in-the-settings-Zq7"
         ("database", {"url": f"postgresql+psycopg://records.example.org/results?user=writer&password={_SECRET}"}),
         ("csv", {"headers": {"customer_key": _SECRET}}),
         ("dataverse", {"lookups": {"customer_key": {"target_entity": "accounts", "target_field": _SECRET}}}),
+        ("csv", {"parts": [{"api_key": _SECRET}]}),
     ],
-    ids=["connection_string", "sas_token", "client_secret", "nested_client_secret", "url", "url_query", "column_title", "lookup"],
+    ids=["connection_string", "sas_token", "client_secret", "nested_client_secret", "url", "url_query", "column_title", "lookup", "list"],
 )
 def test_the_identity_holds_neither_a_credential_nor_its_fingerprint(
     monkeypatch: pytest.MonkeyPatch, plugin: str, changed: dict[str, object]
@@ -742,12 +744,64 @@ def test_the_identity_stays_when_only_the_credential_changes(plugin: str, option
         _ENDPOINT,
         "UseDevelopmentStorage=true",
         f"UseDevelopmentStorage=true;{_ACCOUNT}",
+        "AccountName=other;AccountKey=first;BlobEndpoint=http://127.0.0.1:10000/results",
     ],
 )
 def test_the_identity_names_the_endpoint_that_the_client_uses(connection_string: str) -> None:
     client = BlobServiceClient.from_connection_string(connection_string)
     used = client.url.partition("://")[2].partition("?")[0].rstrip("/")
     assert storage_endpoint(connection_string) == used
+
+
+@pytest.mark.parametrize("empty", [None, "", {}, []], ids=["none", "text", "mapping", "list"])
+def test_an_empty_value_is_no_credential_of_an_output(empty: object) -> None:
+    assert sink_effect_target_config({"client_secret": empty}, plugin_name="azure_blob") == {"client_secret": empty}
+
+
+_NODE_OPTIONS: dict[str, object] = {
+    "api_key": "first",
+    "fields": {"customer_key": 50, "id": 3},
+    "lookups": {"customer_key": {"target_entity": "accounts", "client_secret": "first"}},
+    "queries": [{"token": ["a", "b"], "password": "first"}],
+    "secret": True,
+}
+
+
+def test_the_identity_of_a_node_hides_what_its_record_hides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "one-key")
+    identity = node_identity_config(_NODE_OPTIONS, plugin_name="llm")
+    assert identity == sanitize_node_config_for_audit(_NODE_OPTIONS, plugin_name="llm")
+    assert "first" not in canonical_json(identity)
+
+
+@pytest.mark.parametrize("key", ["", "one-key"], ids=["no_key", "key"])
+def test_the_identity_of_a_node_reads_every_value_that_is_no_text(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+    changes: list[dict[str, object]] = [
+        {},
+        {"fields": {"customer_key": 2, "id": 3}},
+        {"lookups": {"customer_key": {"target_entity": "contacts", "client_secret": "first"}}},
+        {"queries": [{"token": ["a", "c"], "password": "first"}]},
+        {"secret": False},
+        {"secret": "true"},
+    ]
+    identities = {canonical_json(node_identity_config({**_NODE_OPTIONS, **change}, plugin_name="llm")) for change in changes}
+    assert len(identities) == len(changes)
+    assert "first" not in "".join(identities)
+
+
+def test_the_identity_of_a_node_changes_with_its_credential_and_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    def identity(plugin: str, option: str, value: str) -> str:
+        cleaned = canonical_json(node_identity_config({option: value}, plugin_name=plugin))
+        assert "first" not in cleaned and "second" not in cleaned
+        return cleaned
+
+    for plugin, option, address in (("azure_blob", "connection_string", _ACCOUNT), ("database", "url", _DATABASE)):
+        seen = set()
+        for key in ("one-key", "another-key"):
+            monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+            seen |= {identity(plugin, option, address), identity(plugin, option, address.replace("first", "second"))}
+        assert len(seen) == 4
 
 
 @pytest.mark.parametrize(
