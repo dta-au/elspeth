@@ -1755,7 +1755,11 @@ def _returns(call: Callable[[], None], *, within: float = 10.0) -> list[BaseExce
 class TestAnExporterWithAnErrorOfItsOwn:
     """Telemetry never decides about a run, and nobody waits for a thread that is gone."""
 
-    @pytest.mark.parametrize("error", [RuntimeError("own error"), SystemExit(1)], ids=lambda error: type(error).__name__)
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("own error"), TelemetryExporterError("broken", "own error"), SystemExit(1)],
+        ids=lambda error: type(error).__name__,
+    )
     @pytest.mark.parametrize("queued", [0, 1, 5])
     def test_the_end_of_the_run_comes_and_counts_what_was_lost(self, error: BaseException, queued: int) -> None:
         broken, healthy = _BrokenExporter(error), TelemetryTestExporter("healthy")

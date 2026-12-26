@@ -261,10 +261,6 @@ class TelemetryManager:
             return
         try:
             self._dispatch_to_exporters(event)
-        except TelemetryExporterError as e:
-            # Store for re-raise on flush() when fail_on_total=True
-            logger.error("Export loop failed unexpectedly", error_type=type(e).__name__)
-            self._stored_exception = e
         except TELEMETRY_TRANSPORT_ERRORS as e:
             # Transport failure escaping per-exporter isolation: the event
             # is lost, so record it in the declared drop accounting
@@ -426,9 +422,14 @@ class TelemetryManager:
             # Check if we should crash or disable
             if self._consecutive_total_failures >= self._max_consecutive_failures:
                 if self._config.fail_on_total_exporter_failure:
-                    raise TelemetryExporterError(
+                    # For flush() to raise. Not raised here, where an exporter's own error of this type arrives too.
+                    self._stored_exception = TelemetryExporterError(
                         "all",
                         f"All {len(self._exporters)} exporters failed {self._max_consecutive_failures} consecutive times.",
+                    )
+                    logger.error(
+                        "All telemetry exporters failed too often, and the settings make that an error of the command",
+                        consecutive_failures=self._consecutive_total_failures,
                     )
                 else:
                     logger.critical(
