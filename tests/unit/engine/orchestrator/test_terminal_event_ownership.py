@@ -85,6 +85,7 @@ def test_run_ceremony_emits_terminal_run_events() -> None:
         rows_quarantined=result.rows_quarantined,
         rows_sent_to_fallback=result.rows_sent_to_fallback,
         rows_split_or_combined=result.rows_split_or_combined,
+        rows_discarded_by_source=0,
         duration_seconds=1.25,
         exit_code=0,
         rows_routed_success=result.rows_routed_success,
@@ -142,6 +143,7 @@ def test_run_ceremony_emits_partial_summary_from_run_result(monkeypatch: pytest.
     ceremony.emit_partial_summary(
         run_id=result.run_id,
         result=result,
+        rows_discarded_by_source=4,
         start_time=40.0,
     )
 
@@ -156,6 +158,7 @@ def test_run_ceremony_emits_partial_summary_from_run_result(monkeypatch: pytest.
     assert summary.failed == 1
     assert summary.quarantined == 1
     assert summary.collector_groups_failed == 2
+    assert summary.discarded_by_source == 4
     assert summary.duration_seconds == 2.5
     assert summary.routed_success == 2
     assert summary.routed_failure == 1
@@ -184,6 +187,48 @@ def test_interrupted_summary_reads_durable_collector_failure_count() -> None:
         assert summary.status is RunCompletionStatus.INTERRUPTED
         assert summary.failed == 0
         assert summary.collector_groups_failed == 2
+    finally:
+        setup.db.close()
+
+
+def test_an_interrupted_run_whose_discarded_rows_cannot_be_read_announces_no_end_without_its_summary() -> None:
+    setup = make_diagnostic_recorder(run_id="run-interrupted-discards")
+    try:
+        event_bus, telemetry = RecordingEvents(), RecordingTelemetry()
+        with (
+            patch.object(setup.factory.run_status_projection, "count_rows_discarded_by_source", side_effect=RuntimeError("unreadable")),
+            pytest.raises(RuntimeError, match="unreadable"),
+        ):
+            RunCeremony(events=event_bus, telemetry=telemetry).emit_interrupted_ceremony(
+                setup.run_id,
+                setup.factory,
+                GracefulShutdownError(rows_processed=0, run_id=setup.run_id),
+                0.0,
+                finalization=RunFinalization(),
+                coordination_token=setup.coordination_token,
+            )
+
+        assert telemetry.events == []
+        assert event_bus.events == []
+        run = setup.factory.run_lifecycle.get_run(setup.run_id)
+        assert run is not None
+        assert run.status is RunStatus.INTERRUPTED
+    finally:
+        setup.db.close()
+
+
+def test_a_failed_run_names_the_rows_that_its_source_discarded() -> None:
+    setup = make_diagnostic_recorder(run_id="run-failed-discards")
+    try:
+        event_bus = RecordingEvents()
+        with patch.object(setup.factory.run_status_projection, "count_rows_discarded_by_source", return_value=3) as count_discarded:
+            RunCeremony(events=event_bus, telemetry=None).emit_failed_ceremony(
+                setup.run_id, setup.factory, 0.0, finalization=RunFinalization(), coordination_token=setup.coordination_token
+            )
+
+        count_discarded.assert_called_once_with(setup.run_id)
+        assert event_bus.events[-1].status is RunCompletionStatus.FAILED
+        assert event_bus.events[-1].discarded_by_source == 3
     finally:
         setup.db.close()
 

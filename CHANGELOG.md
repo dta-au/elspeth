@@ -29,23 +29,27 @@ or an image.
 
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
-  branches and sources, as the command line does. It used the order of their
-  names. Nothing changes if the names are in alphabetical order. Look at runs
-  of these pipelines, and start them again if you need the declared result:
+  branches and sources, as the command line does. Before, they were sorted by
+  name, as a program sorts text (`b10` before `b2`, capitals first). Nothing
+  changes if your names are declared in that order. Look at earlier runs of
+  these pipelines, and start them again if you need the declared result:
   - a coalesce with `merge: union` where several branches write the same field
     and `union_collision_policy` is `last_wins` (the default) or `first_wins`.
     The last (or first) branch by name won, and now the declared one wins. In
-    the audit database, `node_states.context_after_json` holds the order that a
-    merge used in `union_field_collisions`, and the branch that won in
-    `union_field_origins`. Compare the order with the pipeline. A field is
+    the audit database of the run, `node_states.context_after_json` holds the
+    order that a merge used in `union_field_collisions`, and the branch that won
+    in `union_field_origins`. Compare the order with the pipeline. A field is
     listed also when all branches wrote the same value;
   - several sources, if the order of their rows matters. The sources were read
-    in the order of their names. `nodes.sequence_in_pipeline` holds the order
-    that a run used.
-- **Share a pipeline again if its branches or sources are not in alphabetical
-  order.** A shared review and a copy imported from it now keep the declared
-  order. A copy that was imported before has the order of the names. Import it
-  again from a new link, or put its branches and sources in order.
+    in that sorted order. `nodes.sequence_in_pipeline` holds the order that a
+    run used.
+
+  This release does not open the audit database of an earlier one. Read it with
+  the release that wrote it, or with SQL.
+- **Share a pipeline again if its branches or sources are not declared in
+  sorted order.** A shared review and a copy imported from it now keep the
+  declared order. A copy that was imported before has them sorted by name.
+  Import it again from a new link, or put its branches and sources in order.
 - **Start `elspeth` from the folder that holds your `.env`, or name the file
   with `--env-file`.** The command line loads the `.env` of the folder it is
   started in and searches no other folder. If your `.env` is in a folder
@@ -549,6 +553,15 @@ or an image.
 - `elspeth-lints check` no longer accepts `--rule-set`. The option was parsed but had no effect; remove it from any
   command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
+- In an admitted Sessions store, a session with a source data-contract card from 0.8.19 or 0.8.20 stays readable but
+  cannot be used further; start a new session.
+- A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
+  where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
+  output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
+  output that takes the rejected rows.
+- A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
+  refused by `elspeth validate` and before a run. Remove the field from the schema.
+- The plugin hash of every source except `null` changed. Runs admitted before the change refuse to resume.
 
 #### Composer tool and planner codes
 
@@ -798,12 +811,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
-  could be read in another order, without a message. The command line was not concerned. See the upgrade notes.
+  could be read in another order, without a message. The command line was not affected. See the upgrade notes.
 - A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
   that order. Both had the order of the names, so the copy could compute other values than the original.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
   It refuses only a gate that is certain to fail the run.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
+- A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
+  `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
+- The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only

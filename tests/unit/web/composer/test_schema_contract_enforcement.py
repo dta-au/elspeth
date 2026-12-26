@@ -116,7 +116,7 @@ class TestTextSourceHeuristicEnforcement:
             Path(tmp_path).unlink(missing_ok=True)
 
     def test_text_source_preserves_explicit_guaranteed_fields(self) -> None:
-        """Explicit guaranteed_fields must not be overridden."""
+        """An explicit list, here an empty one, must not be extended by the column."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
             f.write("hello\n")
             tmp_path = f.name
@@ -125,14 +125,12 @@ class TestTextSourceHeuristicEnforcement:
             config: dict[str, Any] = {
                 "path": tmp_path,
                 "column": "text",
-                "schema": {"mode": "observed", "guaranteed_fields": ["custom_field"]},
+                "schema": {"mode": "observed", "guaranteed_fields": []},
                 "on_validation_failure": "quarantine",
             }
             source = TextSource(config)
 
-            guaranteed = source._schema_config.get_effective_guaranteed_fields()
-            assert "custom_field" in guaranteed, "Explicit guaranteed_fields must be preserved"
-            assert "text" not in guaranteed
+            assert source._schema_config.guaranteed_fields == (), "Explicit guaranteed_fields must be preserved"
             assert source.config == config, (
                 "Observed schemas with explicit guaranteed_fields must keep the "
                 "raw source config unchanged so source node IDs remain stable."

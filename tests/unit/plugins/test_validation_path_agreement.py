@@ -543,6 +543,36 @@ _SOURCE_REJECTION_CASES = [
         "origin_mismatch",
         id="power_automate-origin-mismatch",
     ),
+    # ── text and blob_rows sources ──────────────────────────────────────
+    pytest.param(
+        "text",
+        {
+            "path": "/tmp/test.txt",
+            "column": "line",
+            "schema": {"mode": "observed", "guaranteed_fields": ["colour"]},
+            "on_validation_failure": "quarantine",
+        },
+        "text source can never provide the guaranteed field.*'colour'.*only 'line'",
+        id="text-guarantee-of-another-field",
+    ),
+    pytest.param(
+        "blob_rows",
+        {
+            "blobs": [
+                {
+                    "blob_id": "11111111-1111-4111-8111-111111111111",
+                    "payload_ref": "a" * 64,
+                    "filename": "page.png",
+                    "mime_type": "image/png",
+                    "size_bytes": 1,
+                }
+            ],
+            "schema": {"mode": "observed", "guaranteed_fields": ["colour"]},
+            "on_validation_failure": "quarantine",
+        },
+        "blob_rows source can never provide the guaranteed field.*'colour'.*only 'blob_filename'",
+        id="blob_rows-guarantee-of-another-field",
+    ),
     # ── AWS S3 source ───────────────────────────────────────────────────
     pytest.param(
         "aws_s3",

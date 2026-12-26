@@ -122,6 +122,7 @@ def test_resume_finalize_asks_the_backstop_before_deriving_the_terminal_status()
     """Control and ordering pin: the backstop is called with the coordinator's
     db, the run id and the supplied graph, and it runs BEFORE derivation."""
     harness = _EarlyCompletionResume("run-backstop-order")
+    harness.factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
     order: list[str] = []
 
     def backstop(db: Any, run_id: str, graph: Any) -> None:
@@ -160,6 +161,22 @@ def test_resume_finalize_refuses_an_unsettled_bound_group_and_finalizes_failed()
     derive.assert_not_called()  # the verdict pre-empts the terminal-status derivation
     statuses = [call.args[0] for call in harness.factory.run_lifecycle.finalize_run.call_args_list]
     assert statuses == [RunStatus.FAILED], statuses  # the resume failure ceremony, never COMPLETED
+
+
+def test_a_resume_that_cannot_read_its_discarded_rows_is_not_recorded_as_completed() -> None:
+    harness = _EarlyCompletionResume("run-discards-unreadable")
+    projection = harness.factory.run_status_projection
+    projection.count_rows_discarded_by_source.side_effect = AuditIntegrityError("audit database cannot be read")
+    derive = MagicMock(
+        spec=derive_resume_terminal_status_from_audit,
+        return_value=(RunStatus.COMPLETED, ExecutionCounters(rows_processed=3, rows_succeeded=3)),
+    )
+
+    with pytest.raises(AuditIntegrityError, match="cannot be read"):
+        harness.drive(backstop=MagicMock(spec=assert_bound_groups_settled_from_audit), derive=derive)
+
+    statuses = [call.args[0] for call in harness.factory.run_lifecycle.finalize_run.call_args_list]
+    assert statuses == [RunStatus.FAILED], statuses
 
 
 def test_resume_final_heartbeat_failure_survives_release_and_flush() -> None:

@@ -149,7 +149,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:51b2c70fae74586b"
+    source_file_hash: str | None = "sha256:1c14b61f59ee53f4"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -571,6 +571,8 @@ class JSONSource(BaseSource):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=frozenset(),
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=prospective_resolution,

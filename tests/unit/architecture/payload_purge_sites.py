@@ -2361,7 +2361,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "web/execution/_rendered_pipeline_yaml.py": (
         ("_PlainSnapshot.copy", "filesystem", "self.copy(item, depth + 1)"),
-        ("_PlainSnapshot.copy", "filesystem", "self.copy(value[key], depth + 1)"),
+        ("_PlainSnapshot.copy", "filesystem", "self.copy(item, depth + 1)"),
         ("RenderedPipelineYaml.of_resolved", "filesystem", "_PlainSnapshot().copy(document, 1)"),
     ),
     # Parent for classification, file reads for output observations.
@@ -2552,7 +2552,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "ShareableReviewService.mark_ready_for_review",
             "grant value",
-            "run_sync_in_worker(self.grants.create, grant_id=str(event_id), scope=scope, expires_at=expires_at, snapshot=snapshot.canonical_bytes, files=tuple((frozen.content for frozen in frozen_files)))",
+            "run_sync_in_worker(self.grants.create, grant_id=str(event_id), scope=scope, expires_at=expires_at, snapshot=snapshot.snapshot_bytes, files=tuple((frozen.content for frozen in frozen_files)))",
         ),
         ("ShareableReviewService.mark_ready_for_review", "grant value", "run_sync_in_worker(self.grants.cleanup, limit=10)"),
         (
