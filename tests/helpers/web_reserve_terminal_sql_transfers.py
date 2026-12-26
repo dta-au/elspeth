@@ -26,7 +26,10 @@ GRAMMARS = {
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
 # _effective_gates_meta_of_head: two reads on the caller's connection, under the
 # caller's lock; it writes nothing and an unreadable review ends the batch.
-NAMESPACE_GRAMMAR = "bac58087f7cb1d454cd5b3bd35609dbf79f2ba4c1a8891e094d1b1ccc11b15a6"
+# _with_owed_decisions_of_head: one read of the head's metadata on the caller's
+# connection, under the caller's lock; it writes nothing, and a head without
+# readable metadata leaves the picked draft as it is.
+NAMESPACE_GRAMMAR = "891c9a89fe5ad38711941341c2ba9f49e7debc289a02d39db367088a27ee16f0"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

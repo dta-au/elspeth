@@ -1046,6 +1046,10 @@ def _state_response(
         sources_data = redacted["sources"]
 
     composer_meta_data = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
+    # The page shows what an author writes; the note of owed decisions stays with the stored draft.
+    metadata = deep_thaw(state.metadata_)
+    if type(metadata) is dict and "owed_decisions" in metadata:
+        del metadata["owed_decisions"]
 
     return CompositionStateResponse(
         id=str(state.id),
@@ -1055,7 +1059,7 @@ def _state_response(
         nodes=deep_thaw(state.nodes),
         edges=deep_thaw(state.edges),
         outputs=deep_thaw(state.outputs),
-        metadata=deep_thaw(state.metadata_),
+        metadata=metadata,
         is_valid=state.is_valid,
         validation_errors=composition_validation_error_responses(state.validation_errors),
         validation_warnings=_validation_entry_responses(live_validation.warnings) if live_validation is not None else None,

@@ -200,6 +200,8 @@ from elspeth.web.sessions.converters import (
     require_copyable_state,
     state_from_committed_record,
     state_from_record,
+    stored_metadata_after_decision,
+    with_owed_decisions_of,
 )
 from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.fork_custody import (
@@ -5876,6 +5878,12 @@ class SessionServiceImpl:
                 else:
                     raise AssertionError(f"unhandled InterpretationKind {kind!r}")
 
+                final_metadata = (
+                    stored_metadata_after_decision(state_record, node_id=event_row.affected_node_id, user_term=event_row.user_term)
+                    if kind is InterpretationKind.PIPELINE_DECISION
+                    else state_record.metadata_
+                )
+
                 # The live state can be invalid solely because an earlier
                 # finalisation/runtime-preflight pass saw the unresolved
                 # ``{{interpretation:<term>}}`` placeholder. Resolving the
@@ -5887,6 +5895,7 @@ class SessionServiceImpl:
                     source=None,
                     sources=final_sources,
                     nodes=final_nodes,
+                    metadata_=final_metadata,
                     is_valid=False,
                     validation_errors=None,
                 )
@@ -5985,7 +5994,7 @@ class SessionServiceImpl:
                             nodes=final_nodes,
                             edges=state_record.edges,
                             outputs=state_record.outputs,
-                            metadata_=state_record.metadata_,
+                            metadata_=final_metadata,
                             is_valid=patched_validation.is_valid,
                             validation_errors=patched_validation_errors,
                             composer_meta=state_record.composer_meta,
@@ -7033,6 +7042,26 @@ class SessionServiceImpl:
             prepared_events.append(prepared)
         return prepared_events
 
+    def _with_owed_decisions_of_head(self, conn: Connection, session_id: str, data: CompositionStateData) -> CompositionStateData:
+        """The draft the user picks, with the head's note of owed decisions.
+
+        A head that cannot be read has no note to give, and picking another
+        draft is the user's way out of it.
+        """
+        from elspeth.web.composer.state import CompositionRestoreError, PipelineMetadata
+
+        try:
+            stored = conn.execute(
+                select(composition_states_table.c.metadata_)
+                .where(composition_states_table.c.session_id == session_id)
+                .order_by(desc(composition_states_table.c.version))
+                .limit(1)
+            ).scalar_one_or_none()
+            left = PipelineMetadata.from_dict(self._unwrap_envelope(stored))
+        except (json.JSONDecodeError, RecursionError, AuditIntegrityError, KeyError, CompositionRestoreError):
+            return data
+        return with_owed_decisions_of(left, data)
+
     async def save_composition_state_with_interpretations(
         self,
         session_id: UUID,
@@ -7083,7 +7112,7 @@ class SessionServiceImpl:
                 self._insert_composition_checkpoint(
                     conn,
                     session_id=sid,
-                    state=state,
+                    state=self._with_owed_decisions_of_head(conn, sid, state) if provenance == "session_seed" else state,
                     provenance=provenance,
                     created_at=now,
                     state_id=state_id,
@@ -8969,7 +8998,7 @@ class SessionServiceImpl:
                 new_state_id = self._insert_composition_state(
                     conn,
                     session_id=sid,
-                    payload=StatePayload(data=data, derived_from_state_id=target_state_id),
+                    payload=StatePayload(data=self._with_owed_decisions_of_head(conn, sid, data), derived_from_state_id=target_state_id),
                     provenance="session_seed",
                     created_at=now,
                     session_operation_context=session_operation_context,

@@ -2220,17 +2220,16 @@ def _build_set_pipeline_candidate(
             )
         )
 
-    # PipelineMetadata's __init__ supplies its own defaults for ``name`` and
-    # ``description``; honour those by passing through only explicitly
-    # supplied fields.  ``validated.metadata`` is None when the LLM omitted
-    # the ``metadata`` key entirely.
-    meta_kwargs: dict[str, str] = {}
+    # PipelineMetadata supplies its own defaults for ``name`` and
+    # ``description``; only explicitly supplied fields replace them.
+    # ``validated.metadata`` is None when the LLM omitted the ``metadata``
+    # key entirely.
+    metadata_spec = PipelineMetadata()
     if validated.metadata is not None:
         if validated.metadata.name is not None:
-            meta_kwargs["name"] = validated.metadata.name
+            metadata_spec = replace(metadata_spec, name=validated.metadata.name)
         if validated.metadata.description is not None:
-            meta_kwargs["description"] = validated.metadata.description
-    metadata_spec = PipelineMetadata(**meta_kwargs)
+            metadata_spec = replace(metadata_spec, description=validated.metadata.description)
 
     # 5. Build new state
     new_state = CompositionState(

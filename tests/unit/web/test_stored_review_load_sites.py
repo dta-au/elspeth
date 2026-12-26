@@ -573,6 +573,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"state_from_record"}),
         Producer("record hydration helper; its caller is the site"),
     ),
+    "web/sessions/converters.py:stored_metadata_after_decision": (
+        frozenset({"state_from_committed_record"}),
+        RefusedByCaller(frozenset({_RESOLVE})),
+    ),
     "web/sessions/converters.py:state_from_record": (
         frozenset({"composition_payload_from_record"}),
         Producer("record hydration helper; its caller is the site"),
