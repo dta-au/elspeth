@@ -258,7 +258,7 @@ class TestDiscoveryTools:
         from elspeth.core.expression_parser import _SAFE_BUILTINS
 
         grammar = get_expression_grammar()
-        builtins_section = grammar.split("Built-in functions")[1].split("Type coercion functions")[0]
+        builtins_section = grammar.split("Built-in functions")[1].partition("\n\n")[0]
 
         for name in _SAFE_BUILTINS:
             assert f"{name}(" in builtins_section, f"builtin {name!r} undocumented"
