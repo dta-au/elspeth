@@ -138,6 +138,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "gate_fork_to_empty",
         "gate_fork_to_without_fork_route",
         "gate_missing_condition",
+        "gate_missing_on_error",
         "gate_missing_routes",
         "gate_on_error_unknown_sink",
         "gate_route_labels_mismatch",
@@ -530,8 +531,8 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "declared_input_type_mismatch_against_source_schema": "A transform or output declares a concrete non-string type for a field that flows unchanged from an observed-mode CSV source.",
         "gate_expression_preview_memory_exhaustion": "Evaluating the gate expression during source preview exhausted its memory budget.",
         "gate_expression_type_mismatch_against_source_schema": (
-            "The gate condition raises an evaluation error on sampled rows of an observed-mode CSV source. "
-            "With severity blocking the run is certain to fail; with severity warning it is not."
+            "The gate condition can fail for observed CSV rows. Blocking means no row can get through the gate. "
+            "Correct the field name or type. A warning does not stop the run. Rows that fail at the gate leave through on_error."
         ),
         "gate_expression_unbounded_string_amplification": "The gate expression can amplify a source string without a provable bound.",
         "source_inspection_failed": "Preview could not complete the required source inspection or source-backed proof.",

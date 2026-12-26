@@ -297,7 +297,7 @@ class TestAuthoritativeProofDiagnostics:
         blob_service.read_blob_content_prefix_verified.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_observed_csv_numeric_gate_after_declared_queue_is_rejected(
+    async def test_a_numeric_gate_after_a_queue_with_a_numeric_source_is_admitted(
         self,
         service: ExecutionServiceImpl,
         tmp_path: Path,
@@ -347,8 +347,9 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert result.is_valid is False
-        assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
+        assert result.is_valid is True
+        assert not result.errors
+        assert any(check.name == "proof_diagnostics" and check.passed for check in result.checks)
 
     @pytest.mark.asyncio
     async def test_more_than_256_blob_sources_blocks_instead_of_partially_passing(

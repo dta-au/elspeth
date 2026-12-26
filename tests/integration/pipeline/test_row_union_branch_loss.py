@@ -44,6 +44,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -59,6 +60,7 @@ gates:
   - name: control_filter
     input: control_staged
     condition: "row['id'] == 1"
+    on_error: discard
     routes:
       'true': discard
       'false': control_scored
@@ -202,6 +204,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output
@@ -211,6 +214,7 @@ gates:
   - name: split_variants
     input: union_out
     condition: "row['prompt_variant'] == 'control'"
+    on_error: discard
     routes:
       'true': dropped
       'false': output

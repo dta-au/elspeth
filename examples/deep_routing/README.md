@@ -1,6 +1,6 @@
 # Deep Routing Example
 
-Demonstrates a complex multi-level decision tree with 3 transforms, 5 chained gates, and 7 terminal sinks.
+Demonstrates a complex multi-level decision tree with 3 transforms, 5 chained gates, and 8 terminal sinks.
 
 ## What This Shows
 
@@ -18,6 +18,10 @@ source ─(raw)─> content_screen ─┬─(screened)─> normalize ─> trim_n
                                                                             └─ manual_review
 ```
 
+Each gate requires `on_error`. If a gate cannot choose a route, only that
+application goes to `gate_errors.csv`. It keeps the normalized fields.
+The content screen sends the original fields to `quarantine.csv`.
+
 ## Running
 
 ```bash
@@ -31,10 +35,11 @@ all 20 inputs still reach exactly one terminal sink.
 
 ## Output
 
-Each row reaches exactly one of 7 sinks in `output/`:
+Each row reaches exactly one of 8 sinks in `output/`:
 
 | Sink | Criteria |
 |------|----------|
+| `gate_errors.csv` | No route at a gate (none in this example, so the file is not written) |
 | `quarantine.csv` | Blocked content (passwords, confidential, etc.) |
 | `micro_loans.csv` | Amount < $5,000 |
 | `approved_other.csv` | Good credit, non-mortgage |

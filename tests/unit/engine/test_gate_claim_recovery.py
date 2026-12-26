@@ -22,7 +22,7 @@ def test_reclaimed_gate_claim_persists_second_attempt() -> None:
     """Real claim and recovery verbs feed a gate whose first audit write survived the lost lease."""
     setup = make_recorder_with_run(run_id="gate-claim-recovery", source_node_id="source", leader_worker_id="leader")
     gate_id = NodeID(register_test_node(setup.data_flow, setup.run_id, "gate", node_type=NodeType.GATE, plugin_name="gate"))
-    gate = GateSettings(name="gate", input="inbound", condition="True", routes={"true": "discard", "false": "discard"})
+    gate = GateSettings(name="gate", input="inbound", condition="True", on_error="discard", routes={"true": "discard", "false": "discard"})
     leader = leader_coordination_token(setup.factory, setup.run_id)
     follower = setup.factory.run_coordination.admit_follower(
         run_id=setup.run_id, worker_id="follower", config_hash=stable_hash({}), window_seconds=80

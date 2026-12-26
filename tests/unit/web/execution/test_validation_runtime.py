@@ -1090,6 +1090,7 @@ transforms:
 gates:
 - name: split
   condition: ${PROFILE_KEY}
+  on_error: discard
   routes: {"true": {secret_ref: PROFILE_KEY, secret_scope: server}}
 sinks: {}
 """
@@ -1125,6 +1126,7 @@ def test_a_profile_marker_alone_resolves_its_one_site_and_nothing_else() -> None
         {
             "name": "split",
             "condition": "${PROFILE_KEY}",
+            "on_error": "discard",
             "routes": {"true": {"secret_ref": "PROFILE_KEY", "secret_scope": "server"}},
         }
     ]

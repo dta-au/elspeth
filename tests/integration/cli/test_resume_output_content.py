@@ -135,6 +135,7 @@ gates:
   - name: split
     input: gate_in
     condition: "row['id'] % 2 == 1"
+    on_error: discard
     routes:
       'true': out
       'false': step

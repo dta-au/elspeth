@@ -296,7 +296,16 @@ def _lost_branch_settings(tmp_path: Path, pa_transform: dict[str, Any], *, sourc
             }
         },
         "concurrency": {"max_workers": 1},
-        "gates": [{"name": "g", "input": "rows", "condition": "True", "routes": {"true": "fork", "false": "out"}, "fork_to": ["pa", "pb"]}],
+        "gates": [
+            {
+                "name": "g",
+                "input": "rows",
+                "condition": "True",
+                "on_error": "discard",
+                "routes": {"true": "fork", "false": "out"},
+                "fork_to": ["pa", "pb"],
+            }
+        ],
         "transforms": [
             pa_transform,
             {

@@ -683,9 +683,8 @@ def build_execution_graph(
         gate_node_config = {
             "condition": gate_config.condition,
             "routes": dict(gate_config.routes),
+            "on_error": gate_config.on_error,
         }
-        if gate_config.on_error is not None:
-            gate_node_config["on_error"] = gate_config.on_error
         if gate_config.fork_to:
             gate_node_config["fork_to"] = list(gate_config.fork_to)
 
@@ -1709,12 +1708,10 @@ def build_execution_graph(
                 mode=RoutingMode.DIVERT,
             )
 
-    # Config-gate row-error edges. These are structural audit markers, not
-    # normal route labels: GateExecutor emits the DIVERT event only when this
-    # row's expression evaluation fails and a named policy sink is configured.
+    # DIVERT edges record rows the gate cannot route to a configured destination.
     for gate_config in gates:
         gate_on_error = gate_config.on_error
-        if gate_on_error is None or gate_on_error == "discard":
+        if gate_on_error == "discard":
             continue
         if SinkName(gate_on_error) not in sink_ids:
             if gate_on_error in closer_name_to_node:

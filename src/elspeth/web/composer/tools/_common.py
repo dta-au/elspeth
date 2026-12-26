@@ -2030,9 +2030,8 @@ def resolve_failure_route_choice(
             assert_never(intent)
     if route is None or not route.strip():
         raise FailureRouteChoiceError(
-            f"{field} requires an explicit non-empty failure choice for a new component. "
-            "Supply 'discard' or an eligible named route; null and empty values are not choices. "
-            "Omit the field only to preserve an existing component's choice."
+            f"{field} requires an explicit non-empty failure choice. "
+            "Supply 'discard' or an eligible named route; null and empty values are not choices."
         )
     destination = route.strip()
     return DiscardFailureRoute() if destination == "discard" else NamedFailureRoute(destination)
@@ -2280,9 +2279,9 @@ _STRUCTURAL_NODE_TYPE_GUIDANCE: Final[dict[str, str]] = {
         "'gate' is not a plugin — it is a built-in node_type that needs no plugin. Wire it as a node "
         "with node_type='gate', plugin=null, a `condition` row expression and routes={'true': ..., "
         "'false': ...}; route to 'fork' with fork_to=[...] to fan a row out to several branches. "
-        "Its optional node-level `on_error` handles expression-evaluation errors: ordinarily name 'discard' "
-        "or a declared sink; inside a valid bound region an eligible enclosing closer may receive loss diversion. "
-        "Required-control coverage still applies. Omit it for fail-fast behavior; never author it as an edge."
+        "Set the required node-level `on_error` to a declared sink or 'discard' for rows the gate cannot route. "
+        "Inside a valid bound region an eligible enclosing closer may receive loss diversion. "
+        "Required-control coverage still applies. Never author on_error as an edge."
     ),
     "row_union": (
         "'row_union' is not a plugin — it is a built-in node_type that needs no plugin. Wire it as a "

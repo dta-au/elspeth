@@ -1992,7 +1992,7 @@ class _PipelineNodeModel(BaseModel):
     (``X | None = None``) because the handler at
     :func:`_execute_set_pipeline` distinguishes "absent" from "operator-
     specified empty/default" for several of them (``plugin`` is None for
-    gates and coalesces; ordinary transform/aggregation ``on_error`` is
+    gates and coalesces; ``on_error`` for transforms, aggregations and gates is
     required by conditional semantic admission). ``options`` defaults to ``{}`` via
     :func:`Field(default_factory=dict)` (matches the handler's
     ``n.get("options", {})``).

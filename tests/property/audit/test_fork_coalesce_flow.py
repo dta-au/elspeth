@@ -280,6 +280,7 @@ class TestForkCoalesceFlow:
             name="fork_gate",
             input="to_gate",
             condition="True",  # Always fork
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["path_a", "path_b"],
         )
@@ -376,6 +377,7 @@ class TestForkCoalesceFlow:
             name="fork_gate",
             input="to_gate",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["path_a", "path_b"],
         )
@@ -446,6 +448,7 @@ class TestForkCoalesceFlow:
             name="fork_gate",
             input="to_gate",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["path_a", "path_b"],
         )
@@ -513,6 +516,7 @@ class TestForkCoalesceEdgeCases:
             name="fork_gate",
             input="to_gate",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["path_a", "path_b"],
         )
@@ -574,6 +578,7 @@ class TestForkCoalesceEdgeCases:
             name="fork_gate",
             input="to_gate",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["path_a", "path_b"],
         )

@@ -99,7 +99,7 @@ def _make_gate_pipeline() -> CompositionState:
                 plugin=None,
                 input="source_out",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['confidence'] >= 0.85",
                 routes={"high": "good_output", "low": "review_output"},
@@ -169,7 +169,7 @@ def _make_fork_coalesce_pipeline() -> CompositionState:
                 plugin=None,
                 input="source_out",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"all": "fork"},
@@ -217,7 +217,7 @@ def _make_row_union_pipeline() -> CompositionState:
                 plugin=None,
                 input="fork_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "discard"},
@@ -384,6 +384,7 @@ gates:
   condition: 'True'
   routes:
     all: fork
+  on_error: discard
   fork_to:
   - path_a
   - path_b
@@ -551,6 +552,7 @@ class TestGenerateYaml:
         assert len(parsed["gates"]) == 1
         g = parsed["gates"][0]
         assert g["name"] == "quality_check"
+        assert g["on_error"] == "discard"
         assert g["condition"] == "row['confidence'] >= 0.85"
         assert g["routes"]["high"] == "good_output"
         assert g["routes"]["low"] == "review_output"
@@ -574,10 +576,10 @@ class TestGenerateYaml:
         assert parsed["gates"][0]["on_error"] == "gate_errors"
         assert imported.nodes[0].on_error == "gate_errors"
 
-    def test_gate_on_error_is_omitted_when_not_configured(self) -> None:
-        yaml_str = generate_yaml(_make_gate_pipeline())
-
-        assert "on_error" not in yaml.safe_load(yaml_str)["gates"][0]
+    def test_gate_without_on_error_refuses_lowering(self) -> None:
+        state = _make_gate_pipeline()
+        with pytest.raises(PipelineLoweringError, match=r"Gate 'quality_check' has no on_error.*sink name.*'discard'"):
+            generate_yaml(replace(state, nodes=(replace(state.nodes[0], on_error=None),)))
 
     def test_gate_route_to_discard_is_exported_as_virtual_destination(self) -> None:
         from elspeth.config_loading import load_settings_from_yaml_string

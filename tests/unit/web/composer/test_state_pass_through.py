@@ -232,7 +232,7 @@ class TestPassThroughComposerParity:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},

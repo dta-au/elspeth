@@ -1738,7 +1738,7 @@ def _seed_real_follower_ready_item(
     db: Any,
     factory: Any,
     run_id: str,
-    row_data: dict[str, int],
+    row_data: dict[str, Any],
     target_node_id: str,
     target_step_index: int,
 ) -> str:

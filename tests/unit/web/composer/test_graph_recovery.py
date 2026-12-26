@@ -122,7 +122,10 @@ def test_missing_resources_credentials_reviews_and_topology_do_not_block_recover
         ),
         (replace(_empty_state(), nodes=(_draft_node(id="source"),)), "reserved_node_id"),
         (replace(_empty_state(), nodes=(_draft_node(id="bad node"),)), "node_id_invalid"),
-        (replace(_empty_state(), nodes=(_draft_node(node_type="gate", plugin="csv"),)), "structural_node_plugin_forbidden"),
+        (
+            replace(_empty_state(), nodes=(_draft_node(node_type="gate", on_error="discard", plugin="csv"),)),
+            "structural_node_plugin_forbidden",
+        ),
         (replace(_empty_state(), nodes=(_draft_node(node_type="queue", plugin=None),)), "queue_shape_invalid"),
         (replace(_empty_state(), edges=(EdgeSpec("e", "missing", "gone", "on_success", None),)), "edge_unknown_node"),
     ],

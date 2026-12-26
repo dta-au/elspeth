@@ -249,7 +249,7 @@ The recorded call remains intact.
 | **Transform (on row data)** | ❌ No | Receives validated data; wrong types = upstream bug. Rejected by a RETURNED `TransformResult.error(...)`; the row routes via `on_error`. Never raised |
 | **Transform (on external call response)** | ✅ Yes | External response is Tier 3 - validate/coerce immediately |
 | **Sink** | ❌ No | A row that does not fit the sink's schema is refused, not converted; it goes the sink's `on_write_failure` way and the run goes on |
-| **Gate** | ❌ No | Receives validated data. A condition that fails on a row routes it via the gate's `on_error`; with no `on_error` the run stops |
+| **Gate** | ❌ No | Every gate requires `on_error` (sink name or `discard`). If the condition fails or returns no matching route, only that row goes there. |
 | **Aggregation** | ❌ No | Receives validated data. A wrongly-typed row is rejected by a RETURNED error, which fails the WHOLE batch: every buffered row routes via the aggregation's `on_error` (a sink, or `discard`). Never raised |
 
 ## Operation Wrapping Rules

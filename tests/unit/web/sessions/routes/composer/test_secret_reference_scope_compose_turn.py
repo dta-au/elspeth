@@ -91,7 +91,9 @@ def _pipeline_yaml(condition: str) -> str:
                 },
             }
         ],
-        "gates": [{"name": "split", "input": "scored", "condition": condition, "routes": {"true": "a", "false": "b"}}],
+        "gates": [
+            {"name": "split", "input": "scored", "condition": condition, "on_error": "discard", "routes": {"true": "a", "false": "b"}}
+        ],
         "sinks": {
             name: {
                 "plugin": "json",

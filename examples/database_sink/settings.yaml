@@ -33,6 +33,8 @@ gates:
   routes:
     'true': high_value_db
     'false': standard
+  # The source requires an integer amount.
+  on_error: discard
 
 sinks:
   high_value_db:

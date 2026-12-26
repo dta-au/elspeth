@@ -466,7 +466,7 @@ class TestPluginContextNestedMutationRejected:
 # ── deep_freeze must leave dataclasses discriminable by ``type(x) is C`` ─────
 
 
-def _value_transform_node() -> Any:
+def _value_transform_node(operation: Mapping[str, Any] | None = None, **options: Any) -> Any:
     """A real value_transform NodeSpec whose options went through freeze_fields.
 
     Contracts keeps no module-level dependency on web, so the spec type is
@@ -482,7 +482,7 @@ def _value_transform_node() -> Any:
         input="in",
         on_success="out",
         on_error=None,
-        options={"operations": [{"target": "amount"}]},
+        options={"operations": [operation or {"target": "amount"}], **options},
         condition=None,
         routes=None,
         fork_to=None,
@@ -504,7 +504,7 @@ class TestDeepFreezeLeavesDataclassesDiscriminable:
     arm below pins the contrast that makes this load-bearing: for ``dict`` and
     ``list``, freezing REWRITES the runtime type, so ``type(x) is dict`` on
     anything below a frozen options bag is silently always-False — which is why
-    ``_value_transform_preserves_field`` must keep its ``isinstance`` guards.
+    the plugins are asked about the fields they write with thawed options.
 
     Contracts does not depend on web, so the consumer type is imported locally.
     """
@@ -536,8 +536,7 @@ class TestDeepFreezeLeavesDataclassesDiscriminable:
         Built through the REAL producer (``NodeSpec.__post_init__``), never a
         hand-built mapping handed straight to ``deep_freeze``: the hand-built
         form keeps passing if ``NodeSpec`` ever stops freezing its options,
-        which would leave ``_value_transform_preserves_field``'s guards dead
-        while this test stayed green (lane B50's false all-clear).
+        and the test below would then prove nothing about frozen input.
         """
         node = _value_transform_node()
 
@@ -549,16 +548,13 @@ class TestDeepFreezeLeavesDataclassesDiscriminable:
         assert type(operation) is not dict
         assert isinstance(operation, Mapping)
 
-    def test_value_transform_guard_reads_frozen_options_on_both_arms(self) -> None:
-        """The guard those ``isinstance`` checks protect, on real frozen input.
+    def test_a_plugin_asked_with_frozen_options_names_the_fields_it_writes(self) -> None:
+        """The preview's proof that a field is unchanged reads this answer."""
+        from elspeth.web.composer.tools.generation import _probe_written_field_types
 
-        Pins behaviour, not just types: a ``type(x) is dict`` conversion makes
-        the ``Mapping`` arm always-False, so every field would read as
-        preserved and the targeted-field arm below would flip to True.
-        """
-        from elspeth.web.composer.tools.generation import _value_transform_preserves_field
+        options = _value_transform_node({"target": "amount", "expression": "1"}, schema={"mode": "observed"}).options
 
-        node = _value_transform_node()
-
-        assert _value_transform_preserves_field(node, "amount") is False
-        assert _value_transform_preserves_field(node, "untouched") is True
+        proof = _probe_written_field_types("value_transform", options)
+        assert proof is not None
+        assert proof.written == {"amount": "int"}
+        assert proof.passes_through_input and not proof.removed_input_fields

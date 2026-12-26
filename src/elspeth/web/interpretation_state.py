@@ -2473,21 +2473,9 @@ def pipeline_decision_artifact_hash(
 def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
     """Material-scoped hash for the planner-authored gate-semantics review.
 
-    The review accepts a gate criterion the PLANNER chose rather than one the
-    user stated verbatim. The hash binds to exactly the three fabrication axes
-    the doctrine names:
-
-    - the ``condition`` expression, which carries both the threshold VALUE and
-      any category LITERAL compared against;
-    - the ``routes`` mapping, whose every destination is material — an inverted
-      route is the precise failure the "never invert stated routes" rule guards,
-      and it changes no other field;
-    - ``fork_to``, because a fork gate's route direction lives there rather than
-      in ``routes``; omitting it would leave that axis unpinned for fork gates.
-
-    ``options`` and ``on_error`` are deliberately excluded: neither changes the
-    criterion the reviewer adjudicated, so editing them should leave an accepted
-    review intact (the minimum-projection doctrine on this function).
+    The condition, route destinations and fork targets determine which rows
+    go where. The review also binds ``on_error`` because it determines whether
+    unroutable rows reach an output. Only ``options`` stays outside the review.
 
     Route insertion order is NOT material — ``stable_hash`` canonicalises the
     mapping by key, so re-ordering the routes cannot drift an accepted review.
@@ -2504,6 +2492,7 @@ class _GateDecisionMatter(TypedDict):
     condition: str | None
     routes: dict[str, str] | None
     fork_to: list[str] | None
+    on_error: str | None
 
 
 class _WebRequestIdentityMatter(TypedDict):
@@ -2524,6 +2513,7 @@ def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
     return {
         "review_kind": "gate_condition_authored",
         "gate_node_id": node.id,
+        "on_error": node.on_error,
         "condition": node.condition,
         "routes": dict(node.routes) if node.routes is not None else None,
         "fork_to": list(node.fork_to) if node.fork_to is not None else None,
@@ -2611,6 +2601,7 @@ DecisionFactName = Literal[
     "condition",
     "route",
     "fork_to",
+    "on_error",
     "abuse_contact",
     "scraping_reason",
     "allowed_hosts",
@@ -2655,10 +2646,13 @@ def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, us
             raise DecisionValuesMissingError(component_id=node.id, missing="condition")
         if not gate["routes"]:
             raise DecisionValuesMissingError(component_id=node.id, missing="routes for its rows")
+        if gate["on_error"] is None or not gate["on_error"].strip():
+            raise DecisionValuesMissingError(component_id=node.id, missing="place for the rows it cannot route (on_error)")
         return (
             DecisionFact("condition", gate["condition"]),
             *(DecisionFact("route", target, label) for label, target in sorted(gate["routes"].items())),
             *(DecisionFact("fork_to", target) for target in gate["fork_to"] or ()),
+            DecisionFact("on_error", gate["on_error"]),
         )
     if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         try:

@@ -10,6 +10,7 @@ gates:
   - name: select_failure_policy
     input: routing
     condition: "row['value'] >= 20"
+    on_error: discard
     routes: {"true": routed_error, "false": discard}
 transforms:
   - name: fail_selected

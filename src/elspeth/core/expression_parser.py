@@ -1098,10 +1098,8 @@ class ExpressionParser:
         """Check if the expression's result is statically guaranteed to be neither bool nor str.
 
         Gate conditions route on a bool result (-> "true"/"false") or a str result
-        (-> route label). An expression that provably returns a numeric value can
-        never produce a valid route label and would raise TypeError at row
-        execution (see GateExecutor). This lets GateSettings reject such configs at
-        validation time instead of deferring the failure to the first row.
+        (-> route label). GateSettings rejects a provably numeric expression
+        because every row would take the gate's error route.
 
         CONSERVATIVE by design: returns True only when there is no way the result is
         bool or str. Ambiguous shapes (string concatenation, str repetition/format,

@@ -212,6 +212,7 @@ describe("AcknowledgementCard — per-kind copy", () => {
         { name: "condition" as const, value: "row['score'] >= 50", label: null },
         { name: "route" as const, value: "discard", label: "false" },
         { name: "route" as const, value: "main", label: "true" },
+        { name: "on_error" as const, value: "failed_rows", label: null },
       ],
       llm_gave_text: true,
     };
@@ -231,6 +232,15 @@ describe("AcknowledgementCard — per-kind copy", () => {
       expect(within(facts).getByText("When false, rows go to").nextElementSibling).toHaveTextContent("discard");
       const words = screen.getByText("The LLM wrote: Use 80 as cutoff.");
       expect(facts.compareDocumentPosition(words) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it.each([
+      ["failed_rows", "failed_rows"],
+      ["discard", "no output (discard)"],
+    ])("says where rows go that the gate cannot route: %s", (value, shown) => {
+      const facts = [...GATE_MATTER.facts.slice(0, -1), { name: "on_error" as const, value, label: null }];
+      renderCard(gateEvent({ decision: { ...GATE_MATTER, facts } }), { showAmend: false });
+      expect(screen.getByText("Rows it cannot route go to").nextElementSibling).toHaveTextContent(shown);
     });
 
     it("says that the LLM gave no reason instead of showing the marker", () => {

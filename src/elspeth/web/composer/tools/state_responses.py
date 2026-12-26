@@ -533,11 +533,10 @@ def pipeline_state_changes(baseline: CompositionState, current: CompositionState
 
 
 def _require_set_pipeline_arguments(value: AuthoringStateResponse) -> None:
-    """Require the arguments of set_pipeline, apart from what a YAML import keeps unfit.
+    """Check set_pipeline arguments while keeping incomplete drafts readable.
 
-    The import stores an aggregation's trigger as the user wrote it and lets a gate
-    have an empty ``on_error``. Validation reports both. They stay in the response as
-    they are stored, and set_pipeline judges them when they are sent back.
+    A saved gate can have an empty ``on_error`` and an imported aggregation can
+    have an invalid trigger. Show both unchanged so the author can repair them.
     """
     nodes = []
     for node in value.nodes:

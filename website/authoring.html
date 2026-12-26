@@ -159,7 +159,7 @@
       </figure>
       <figure class="product-shot">
        <figcaption>
-        Select the gate and expand <strong>Connections &amp; schema</strong>. Amounts above 1,000 go to <code>high_values</code>. Amounts of 1,000 or less go to <code>output</code>. <a href="assurance.html#run-results">See the run results.</a>
+        Select the gate and expand <strong>Connections &amp; schema</strong>. Amounts above 1,000 go to <code>high_values</code>. Amounts of 1,000 or less go to <code>output</code>. The required <code>on_error</code> sends rows the gate cannot judge to <code>gate_errors</code>. <a href="assurance.html#run-results">See the run results.</a>
        </figcaption>
        <a href="images/composer-inspection.webp">
         <img alt="Gate inspector showing input gate_in, the condition row['amount'] &gt; 1000, and the true and false destinations high_values and output." height="916" loading="lazy" src="images/composer-inspection.webp" width="1440"/>

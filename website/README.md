@@ -66,12 +66,13 @@ Use a fresh local session with the User role to recreate the views.
 1. Under **Detail level**, select **Show technical detail** to reveal
    **Import YAML**. Upload the sample `input.csv` and bind it to the `primary`
    source when importing the example YAML. Change the sink paths to
-   `outputs/<session-id>/normal.csv` and `outputs/<session-id>/high_values.csv`
+   `outputs/<session-id>/normal.csv`, `outputs/<session-id>/high_values.csv`,
+   and `outputs/<session-id>/gate_errors.csv`
    using the session ID from the browser URL. Omit the CLI example's
    `landscape` section because the web service owns its audit store.
-2. Open **Workflow** with the conversation pane visible and all four nodes in
+2. Open **Workflow** with the conversation pane visible and all five nodes in
    view. Select **amount_threshold**, then expand **Connections & schema** to
-   see the condition and both destinations.
+   see the condition, both routes and the gate error sink.
 3. Close the inspector, choose **Run pipeline**, confirm the listed inputs and
    outputs, then open **Run**. The capture shows eight source rows, eight
    successful tokens, complete audit closure and both CSV files.

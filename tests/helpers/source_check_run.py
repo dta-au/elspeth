@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 
+from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.app import create_app
@@ -64,15 +66,21 @@ def _settings(tmp_path: Path) -> WebSettings:
         composer_rate_limit_per_minute=10,
         secret_key="x" * 32,
         shareable_link_signing_key=b"\x00" * 32,
-        plugin_allowlist=("transform:passthrough",),
+        plugin_allowlist=(
+            "transform:batch_stats",
+            "transform:passthrough",
+            "transform:truncate",
+            "transform:type_coerce",
+            "transform:value_transform",
+        ),
     )
 
 
-def _output(name: str, path: Path) -> OutputSpec:
+def _output(name: str, path: Path, schema: Mapping[str, Any]) -> OutputSpec:
     return OutputSpec(
         name=name,
         plugin="csv",
-        options={"path": str(path), "schema": {"mode": "observed"}},
+        options={"path": str(path), "schema": dict(schema)},
         on_write_failure="discard",
     )
 
@@ -85,8 +93,10 @@ async def validate_and_run(
     filename: str = "orders.csv",
     mime_type: str = "text/csv",
     options: dict[str, Any] | None = None,
+    second_csv: tuple[bytes, dict[str, Any]] | None = None,
     nodes: tuple[NodeSpec, ...] = (),
     output_names: tuple[str, ...] = ("rows",),
+    output_schema: Mapping[str, Any] | None = None,
     on_validation_failure: str = "discard",
     upload: bool = False,
 ) -> SourceRunOutcome:
@@ -108,6 +118,28 @@ async def validate_and_run(
         assert created.status_code == 201, created.text
         session_id = UUID(created.json()["id"])
         blob_service = app.state.blob_service
+
+        async def store(name: str, data: bytes, media_type: str) -> BlobRecord:
+            async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
+                stored: BlobRecord = await blob_service.create_blob(
+                    session_id,
+                    name,
+                    data,
+                    media_type,
+                    created_by="user",
+                    session_operation_context=create_context,
+                    origin=UserRequest(),
+                )
+            return stored
+
+        def bound(blob: BlobRecord, config: dict[str, Any]) -> SourceSpec:
+            return SourceSpec(
+                plugin=plugin,
+                on_success="rows",
+                options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": {"mode": "observed"}, **config},
+                on_validation_failure=on_validation_failure,
+            )
+
         if upload:
             uploaded = await client.post(
                 f"/api/sessions/{session_id}/blobs", headers=headers, files={"file": (filename, content, "application/json")}
@@ -117,29 +149,16 @@ async def validate_and_run(
                 blob = await blob_service.get_blob(UUID(uploaded.json()["id"]), session_operation_context=read_context)
             assert blob.mime_type == mime_type
         else:
-            async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
-                blob = await blob_service.create_blob(
-                    session_id,
-                    filename,
-                    content,
-                    mime_type,
-                    created_by="user",
-                    session_operation_context=create_context,
-                    origin=UserRequest(),
-                )
+            blob = await store(filename, content, mime_type)
+        sources = {"source": bound(blob, options or {})}
+        if second_csv is not None:
+            sources["second"] = bound(await store("second.csv", second_csv[0], "text/csv"), second_csv[1])
         output_dir = tmp_path / "outputs" / str(session_id)
         state = CompositionState(
-            sources={
-                "source": SourceSpec(
-                    plugin=plugin,
-                    on_success="rows",
-                    options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": {"mode": "observed"}, **(options or {})},
-                    on_validation_failure=on_validation_failure,
-                )
-            },
+            sources=sources,
             nodes=nodes,
             edges=(),
-            outputs=tuple(_output(name, output_dir / f"{name}.csv") for name in output_names),
+            outputs=tuple(_output(name, output_dir / f"{name}.csv", output_schema or {"mode": "observed"}) for name in output_names),
             metadata=PipelineMetadata(name="Source check against its run"),
             version=1,
         )

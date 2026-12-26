@@ -115,6 +115,7 @@ def test_gate_rejects_upstream_source_without_schema_contract() -> None:
         name="router",
         input="source_out",
         condition="True",
+        on_error="discard",
         routes={"true": "output", "false": "output"},
     )
 
@@ -379,7 +380,11 @@ def test_aggregation_on_error_naming_a_closer_is_an_unknown_sink() -> None:
             transforms=[],
             sinks={"output": as_sink(CollectSink("output"))},
             aggregations={"stats": (as_transform(stats), settings)},
-            gates=[GateSettings(name="splitter", input="stats_out", condition="'all'", routes={"all": "fork"}, fork_to=["p", "q"])],
+            gates=[
+                GateSettings(
+                    name="splitter", input="stats_out", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["p", "q"]
+                )
+            ],
             coalesce_settings=[
                 CoalesceSettings(name="merge", branches={"p": "p", "q": "q"}, policy="require_all", merge="union", on_success="output")
             ],

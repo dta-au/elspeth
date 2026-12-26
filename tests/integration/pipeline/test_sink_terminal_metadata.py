@@ -73,7 +73,15 @@ def test_gate_retention_binds_typed_join_default(
     config = PipelineConfig(
         sources={"primary": as_source(source)},
         transforms=[as_transform(join)],
-        gates=[GateSettings(name="quality", input="checked", condition="row['accepted']", routes={"true": "default", "false": "retained"})],
+        gates=[
+            GateSettings(
+                name="quality",
+                input="checked",
+                condition="row['accepted']",
+                on_error="discard",
+                routes={"true": "default", "false": "retained"},
+            )
+        ],
         sinks={"default": as_sink(CollectSink("default")), "retained": as_sink(retained)},
     )
     query = QueryRepository.get_sink_error_handoffs

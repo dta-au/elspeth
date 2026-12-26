@@ -204,6 +204,7 @@ def _build_prep_then_fork_graph(
         name="splitter",
         input="prepped",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "fork"},
         fork_to=["branch_a", "branch_b"],
     )
@@ -264,6 +265,7 @@ class TestGateGuaranteeTransparency:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "fork"},
             fork_to=["branch_a", "branch_b"],
         )

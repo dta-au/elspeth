@@ -306,7 +306,7 @@ def test_capability_coverage_is_exactly_derived_from_canonical_authorities() -> 
     assert "timeout_seconds" in actual_fields["node"]
 
 
-def test_gate_capability_documents_node_level_error_policy_and_fail_fast_omission() -> None:
+def test_gate_capability_requires_a_node_level_error_choice_and_explains_discard() -> None:
     core = load_pipeline_capability_core()
     gate_section = core.split("[capability-node:gate]", 1)[1].split("[capability-node:aggregation]", 1)[0]
 
@@ -314,7 +314,12 @@ def test_gate_capability_documents_node_level_error_policy_and_fail_fast_omissio
     assert "on_error" in gate_section
     assert "discard" in gate_section
     assert "sink" in gate_section
-    assert "fail-fast" in gate_section
+    assert "requires node-level `on_error`" in gate_section
+    assert "unknown route" in gate_section and "neither a boolean nor text" in gate_section
+    assert "null" in gate_section and "a number" in gate_section and "a list" in gate_section
+    assert "eligible enclosing closer" in gate_section
+    assert "send those rows to no output" in gate_section and "Ask the user" in gate_section
+    assert "fail-fast" not in gate_section
 
 
 def test_capability_field_extraction_detects_new_structural_field() -> None:

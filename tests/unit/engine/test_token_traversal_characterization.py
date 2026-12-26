@@ -247,7 +247,9 @@ class TestProcessSingleTokenOrchestration:
         _db, factory = _make_factory()
         source_node = NodeID("source-0")
         gate_node = NodeID("gate-1")
-        gate_config = GateSettings(name="router", input="default", condition="True", routes={"true": "error_sink", "false": "default"})
+        gate_config = GateSettings(
+            name="router", input="default", condition="True", on_error="discard", routes={"true": "error_sink", "false": "default"}
+        )
         processor = _make_processor(
             factory,
             node_step_map={source_node: 0, gate_node: 1},
@@ -278,7 +280,9 @@ class TestProcessSingleTokenOrchestration:
         _db, factory = _make_factory()
         source_node = NodeID("source-0")
         gate_node = NodeID("gate-1")
-        gate_config = GateSettings(name="router", input="default", condition="True", routes={"true": "error_sink", "false": "default"})
+        gate_config = GateSettings(
+            name="router", input="default", condition="True", on_error="discard", routes={"true": "error_sink", "false": "default"}
+        )
         processor = _make_processor(
             factory,
             node_step_map={source_node: 0, gate_node: 1},
@@ -305,7 +309,9 @@ class TestProcessSingleTokenOrchestration:
         _db, factory = _make_factory()
         source_node = NodeID("source-0")
         gate_node = NodeID("gate-1")
-        gate_config = GateSettings(name="passgate", input="default", condition="True", routes={"true": "default", "false": "default"})
+        gate_config = GateSettings(
+            name="passgate", input="default", condition="True", on_error="discard", routes={"true": "default", "false": "default"}
+        )
         processor = _make_processor(
             factory,
             source_on_success="terminal_sink",
@@ -516,7 +522,9 @@ class TestProcessSingleTokenOrchestration:
         _db, factory = _make_factory()
         source_node = NodeID("source-0")
         gate_node = NodeID("gate-1")
-        gate_config = GateSettings(name="jumper", input="default", condition="True", routes={"true": "default", "false": "default"})
+        gate_config = GateSettings(
+            name="jumper", input="default", condition="True", on_error="discard", routes={"true": "default", "false": "default"}
+        )
         processor = _make_processor(
             factory,
             node_step_map={source_node: 0, gate_node: 1},
