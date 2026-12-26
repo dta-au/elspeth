@@ -2606,6 +2606,26 @@ def test_an_owed_place_may_turn_out_to_stay_open(tmp_path: Path, ratchet_base: s
     assert "Owed in the base" not in both.stdout
 
 
+@pytest.mark.parametrize("written", ["dict[str, object]", "list[Any]"])
+@pytest.mark.parametrize("listed", ["reasons", "owed"])
+def test_an_owed_place_that_gets_a_reason_under_another_form_is_named(tmp_path: Path, ratchet_base: str, written: str, listed: str) -> None:
+    """Rewriting the annotation does not hide the judgement. A place that stays owed is not one."""
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM)
+    _write_ratchet_policy(tmp_path, owed=[_owed_entry()])
+    base = _repin_ratchet_head(tmp_path, ratchet_base, allow_added=True)
+
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM.replace("dict[str, Any]", written))
+    form = NESTED_FORM if written == "list[Any]" else written
+    whitelist = tmp_path / "config/cicd/contracts-whitelist.yaml"
+    whitelist.write_text(whitelist.read_text().replace(f"  - {_RATCHET_FILE}:added:value\n", ""))
+    _write_ratchet_policy(tmp_path, **{listed: [_ratchet_reason(form=form) if listed == "reasons" else _owed_entry(form=form)]})
+    assert _ratchet_cli(tmp_path, "--write-census").returncode == 0
+    result = _ratchet_cli(tmp_path, "--census-base", base)
+    line = f"Owed in the base, now open for a reason: {_RATCHET_FILE}: added param:value dict[str, Any] (1), now {form} (1)"
+    assert (line in result.stdout) is (listed == "reasons"), result.stdout + result.stderr
+    assert ("Owed in the base" in result.stdout) is (listed == "reasons")
+
+
 @pytest.mark.parametrize("listed", ["owed", "reason"])
 @pytest.mark.parametrize("other", ["typed", "judged", "untouched"])
 def test_a_row_cannot_go_behind_another_place_of_its_file(tmp_path: Path, ratchet_base: str, listed: str, other: str) -> None:
@@ -2704,7 +2724,8 @@ def test_a_place_that_moves_out_of_the_scope_is_reported(tmp_path: Path, ratchet
     result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
     assert result.returncode == 1, result.stdout + result.stderr
     for place in ("handler param:value", "existing annassign:previous"):
-        assert f"Moved out of the scope: {_RATCHET_FILE}: {place} dict[str, Any] is now in {moved}" in result.stdout
+        gone = f"Gone from the scope: {_RATCHET_FILE}: {place} dict[str, Any]; a place of the same name appeared in {moved}. If it moved,"
+        assert gone in result.stdout
 
     entries = [_owed_entry(file=moved, context="handler"), _owed_entry(file=moved, context="existing", position="annassign:previous")]
     merged = {**entries[0], "sites": [entry["sites"][0] for entry in entries]}
@@ -2731,7 +2752,7 @@ def test_a_move_out_of_the_scope_is_seen_when_the_form_changes(
     assert _ratchet_cli(tmp_path, "--write-census").returncode == 0
     result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
     assert result.returncode == expected, result.stdout + result.stderr
-    assert ("Moved out of the scope" in result.stdout) is bool(expected)
+    assert ("Gone from the scope" in result.stdout) is bool(expected)
     assert (f"+1 {moved}: handler param:{position} " in result.stdout) is (form != "int")
 
 
@@ -3071,6 +3092,13 @@ def test_every_scope_line_holds_its_files(tmp_path: Path, ratchet_base: str, lin
         ("Callable[[dict[str, Any]], int]", []),
         ("Callable[..., int]", [CALLABLE_FORM]),
         ("tuple[Callable[..., int], Callable[..., bool]]", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("Callable", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("typing.Callable | None", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("Callable[[Callable], int]", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("Callable[Concatenate[int, ...], str]", [CALLABLE_FORM]),
+        ("Callable[Concatenate[Any, ...], str]", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("Callable[Concatenate[int, P], str]", []),
+        ("type[Callable]", []),
         ("Callable[[tuple[int, ...]], int]", []),
         ("tuple[int, ...]", []),
         ("type[Any]", []),
@@ -3148,9 +3176,19 @@ def test_a_class_that_is_an_open_mapping_is_a_site(tmp_path: Path, bases: str, f
     ("made_for", "forms"),
     [("JsonValue", [BARE_JSON_FORM]), ("dict[str, Any]", ["dict[str, Any]"]), ("list[Any]", [NESTED_FORM]), ("int", []), ("Spec", [])],
 )
-def test_a_type_adapter_for_an_open_type_is_a_site(tmp_path: Path, made_for: str, forms: list[str]) -> None:
+@pytest.mark.parametrize(
+    "call",
+    [
+        "TypeAdapter({0})",
+        "TypeAdapter(type={0})",
+        "TypeAdapter(config=None, type={0})",
+        "TypeAdapter[{0}]({0})",
+        "pydantic.TypeAdapter[{0}](made)",
+    ],
+)
+def test_a_type_adapter_for_an_open_type_is_a_site(tmp_path: Path, call: str, made_for: str, forms: list[str]) -> None:
     module = tmp_path / "probe.py"
-    module.write_text(f"def read(raw: str) -> int:\n    return TypeAdapter({made_for}).validate_json(raw)\n")
+    module.write_text(f"def read(raw: str) -> int:\n    return {call.format(made_for)}.validate_json(raw)\n")
     assert census_file(module) == []
     found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
     assert found == [("read", ADAPTER_POSITION, form) for form in forms]

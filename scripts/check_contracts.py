@@ -1794,6 +1794,15 @@ def _annotation_name(expr: ast.expr) -> str | None:
     return None
 
 
+def _adapted_type(call: ast.Call) -> ast.expr | None:
+    """Return the type a ``TypeAdapter`` call is made for, else ``None``. The type in brackets is what its users see."""
+    if isinstance(call.func, ast.Subscript) and _annotation_name(call.func.value) == "TypeAdapter":
+        return call.func.slice
+    if _annotation_name(call.func) != "TypeAdapter":
+        return None
+    return next(iter([*call.args, *(keyword.value for keyword in call.keywords if keyword.arg == "type")]), None)
+
+
 def _no_aliases(expr: ast.expr) -> SoftForms | None:
     return None
 
@@ -1811,8 +1820,9 @@ def _count_data_of(
     Unions and containers are entered. A mapping with a column of its own is
     not: it is a site of its own. ``Callable`` and ``type`` hold no data, and
     ``Literal`` no types. With ``in_callable`` only what a ``Callable`` takes
-    or returns is looked at, and arguments written as ``...`` are open too. A recursive alias that is ``JsonValue`` under
-    another name counts as ``JsonValue``.
+    or returns is looked at, and arguments written as ``...`` are open too. A
+    bare ``Callable`` is ``Callable[..., Any]``. A recursive alias that is
+    ``JsonValue`` under another name counts as ``JsonValue``.
     """
     expr = _unquoted(expr)
 
@@ -1820,6 +1830,8 @@ def _count_data_of(
         return _count_data_of(part, names, enter_mappings=enter_mappings, aliases=scope, in_callable=callable_only)
 
     if isinstance(expr, ast.Name | ast.Attribute):
+        if _annotation_name(expr) == "Callable":
+            return 2 if in_callable else 0
         if _annotation_name(expr) in names or ("JsonValue" in names and aliases is not None and aliases.is_json_like(expr)):
             return int(not in_callable)
         expanded = aliases.expand(expr) if aliases is not None else None
@@ -1835,7 +1847,10 @@ def _count_data_of(
     if head == "Callable":
         if not in_callable:
             return 0
-        unchecked = isinstance(parts[0], ast.Constant) and parts[0].value is ...
+        taken = parts[0]
+        if isinstance(taken, ast.Subscript) and _annotation_name(taken.value) == "Concatenate" and isinstance(taken.slice, ast.Tuple):
+            taken = taken.slice.elts[-1]
+        unchecked = isinstance(taken, ast.Constant) and taken.value is ...
         return unchecked + sum(inside(part, callable_only=False) + inside(part) for part in parts)
     if head in ("type", "Literal"):
         return 0
@@ -2051,8 +2066,8 @@ def census_file(
             record(node.lineno, context_of(node), f"annassign:{_annassign_target(node)}", node.annotation, boundary=False)
         elif include_erasure and isinstance(node, ast.Call) and _annotation_name(node.func) == "cast" and node.args:
             record(node.lineno, context_of(node), CAST_POSITION, node.args[0], boundary=False)
-        elif include_erasure and isinstance(node, ast.Call) and _annotation_name(node.func) == "TypeAdapter" and node.args:
-            record(node.lineno, context_of(node), ADAPTER_POSITION, node.args[0], boundary=False)
+        elif include_erasure and isinstance(node, ast.Call) and (made_for := _adapted_type(node)) is not None:
+            record(node.lineno, context_of(node), ADAPTER_POSITION, made_for, boundary=False)
         elif include_erasure and isinstance(node, ast.ClassDef):
             own_context = context_of(node)
             context = f"{own_context}.{node.name}" if own_context != "<module>" else node.name
@@ -2567,7 +2582,7 @@ def check_unsorted(unsorted: Counter[CensusIdentity], policy: CensusPolicy, base
 def check_scope(
     added: Counter[CensusIdentity], removed: Counter[CensusIdentity], files: Iterable[str], policy: CensusPolicy, base: CensusPolicy | None
 ) -> list[str]:
-    """Return one line per scope line that is gone, and per open place that moved to a file outside the scope."""
+    """Return one line per scope line that is gone, and per open place that is gone while a file outside the scope has its name."""
     if base is None:
         return []
     lines = []
@@ -2583,16 +2598,35 @@ def check_scope(
     for site in sorted(removed):
         moved_to = outside.get((site.context, site.position))
         if moved_to and site.form in LISTED_FORMS and _scope_for(site.file, base.scopes) is not None:
-            lines.append(f"  Moved out of the scope: {site.describe()} is now in {', '.join(sorted(moved_to))}; add that file to the scope")
+            lines.append(
+                f"  Gone from the scope: {site.describe()}; a place of the same name appeared in {', '.join(sorted(moved_to))}. "
+                "If it moved, add that file to the scope; if not, give the new one another name"
+            )
     return lines
 
 
 def _judgement_lines(policy: CensusPolicy, base: CensusPolicy | None) -> list[str]:
-    """Return one line per owed place of the base that now has a reason: owed fell by a judgement, not by a type."""
+    """Return one line per owed place of the base that now has a reason: owed fell by a judgement, not by a type.
+
+    The form may change in the same step, so a place is known without it.
+    """
     if base is None:
         return []
-    judged = (base.owed - policy.owed) & (policy.reasoned - base.reasoned)
-    return [f"  Owed in the base, now open for a reason: {site.describe()} ({count})" for site, count in sorted(judged.items())]
+    owed: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
+    reasoned: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
+    for site, count in (base.owed - policy.owed).items():
+        owed[site.file, site.context, site.position][site.form] += count
+    for site, count in (policy.reasoned - base.reasoned).items():
+        reasoned[site.file, site.context, site.position][site.form] += count
+    return [
+        f"  Owed in the base, now open for a reason: {place[0]}: {place[1]} {place[2]} {_forms_line(owed[place])}"
+        + ("" if owed[place] == reasoned[place] else f", now {_forms_line(reasoned[place])}")
+        for place in sorted(owed.keys() & reasoned.keys())
+    ]
+
+
+def _forms_line(forms: Counter[str]) -> str:
+    return " + ".join(f"{form} ({count})" for form, count in sorted(forms.items()))
 
 
 def check_renamed_imports(src_dir: Path) -> list[str]:
