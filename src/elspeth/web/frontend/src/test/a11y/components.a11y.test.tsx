@@ -650,6 +650,7 @@ describe("InlineSourceCreatedTurn", () => {
       filename: "chat.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://example.gov.au",
+      previewCut: null,
       rowCount: 1,
       contentHash: "abc123def456789",
       provenance: "llm-generated",

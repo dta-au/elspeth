@@ -859,6 +859,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   `format` in use loses its rows, the call is refused and says what to send. Before, such a run could end without rows.
 - The Composer MCP server's record of a `set_pipeline` call keeps the order of the sources and of the branches of a merge,
   as the Web record does. Before, two calls that differ only in that order had the same record.
+- "Edit the list" tells the model when its message holds only the beginning of the file, how to read the rest, and to
+  save the changed list as a new file. Before, the message did not tell the model that the rest was missing.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
