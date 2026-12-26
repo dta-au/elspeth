@@ -40,7 +40,8 @@
         "node_type": "gate",
         "input": "assessed",
         "condition": "row['blue_amount'] >= 50",
-        "routes": {"true": "strong_blue", "false": "weak_blue"}
+        "routes": {"true": "strong_blue", "false": "weak_blue"},
+        "on_error": "discard"
       }
     ],
     "edges": [],

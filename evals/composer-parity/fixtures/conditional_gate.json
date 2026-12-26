@@ -23,7 +23,8 @@
         "node_type": "gate",
         "input": "numeric_rows",
         "condition": "row['price'] >= 100.0",
-        "routes": {"true": "high", "false": "low"}
+        "routes": {"true": "high", "false": "low"},
+        "on_error": "discard"
       }
     ],
     "edges": [],

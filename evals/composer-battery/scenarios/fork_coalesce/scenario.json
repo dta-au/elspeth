@@ -49,7 +49,8 @@
         "fork_to": [
           "path_a",
           "path_b"
-        ]
+        ],
+        "on_error": "discard"
       },
       {
         "id": "merge_results",
@@ -70,7 +71,8 @@
         "routes": {
           "true": "merged",
           "false": "merged"
-        }
+        },
+        "on_error": "discard"
       }
     ],
     "edges": [],
