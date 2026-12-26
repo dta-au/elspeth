@@ -54,11 +54,6 @@ open_types:
     count: 1
     data: The options of one node, walked for inline file markers.
     reason: The plugin's config model decides the keys. The walk looks for one marker shape at any depth.
-  - file: src/elspeth/web/sessions/prompt_file_review.py
-    type: PluginOptions
-    count: 2
-    data: The prompt options of one LLM node, copied into its review.
-    reason: Not typed yet. The five outer keys are ELSPETH's own and want a record; only the content of a prompt slot and of a query belongs to the plugin.
 owed:
   - data: The arguments of a create_blob call that its model refused.
     closes_with: The typing of the reads of received arguments.
@@ -983,6 +978,11 @@ owed:
       - {file: src/elspeth/web/composer/tools/sessions.py, context: 'rate_capped_reviews', position: 'param:list_events_fn', form: 'erasure:open callable', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_handle_request_interpretation_review', position: 'param:create_pending_interpretation_event', form: 'erasure:open callable', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_handle_request_interpretation_review', position: 'param:list_interpretation_events', form: 'erasure:open callable', boundary: false, count: 1}
+  - data: 'The prompt surface of a stored prompt review: five keys of ELSPETH around the prompt texts of an LLM node.'
+    closes_with: The typing of the session, preference and review records.
+    sites:
+      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptReviewSnapshot', position: 'annassign:authored_surface', form: 'Mapping[str, Any]', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptReviewSnapshotRecord', position: 'annassign:authored_surface', form: 'Mapping[str, Any]', boundary: false, count: 1}
 reasons:
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:
