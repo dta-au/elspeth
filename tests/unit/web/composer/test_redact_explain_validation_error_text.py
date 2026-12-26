@@ -1,13 +1,13 @@
 """``explain_validation_error.error_text`` must not persist verbatim.
 
-The tool description tells the planner to pass a validation entry's
-``message``, and validator messages echo authored option values (for example
+The tool takes a validation entry's ``message`` when the entry has no code,
+and validator messages echo authored option values (for example
 ``Invalid schema mode '<value>'``). The manifest used to declare the argument
 non-sensitive, so those option bytes reached ``chat_messages.tool_calls``
 unredacted while the response side summarised the same message text.
 
-The argument is now sensitive: a string that is exactly a closed validation
-``error_code`` is kept (a public catalogue constant); any other string becomes
+The argument is now sensitive: a string that is exactly an ``error_code`` of
+the inline catalogue is kept (a public constant); any other string becomes
 a fixed sentinel carrying only its length; a non-string becomes a value-free
 shape sentinel. The summariser never raises.
 """

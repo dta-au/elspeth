@@ -19,6 +19,7 @@ from sqlalchemy import Engine
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
@@ -2176,6 +2177,34 @@ def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
     return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
 
 
+_LEADING_CODE: Final = re.compile(r"(\w+):\s")
+
+
+def _explanation_by_code(error_text: str) -> tuple[str, str, str] | None:
+    """``(code, explanation, fix)`` when ``error_text`` is a code, one entry as JSON with its ``error_code``, or ``code: message``.
+
+    The code names the fault; the message can fit the explanation of another.
+    A code elsewhere in the text does not count: a node, a field or an option
+    value may have the name of one.
+    """
+    text = error_text.strip()
+    entry, _ = parse_json_strict(text)
+    leading = _LEADING_CODE.match(text)
+    code, message = text, text
+    if type(entry) is dict and "error_code" in entry:
+        code = entry["error_code"]
+        message = entry["message"] if "message" in entry else ""
+    elif leading is not None:
+        code = leading[1]
+    if type(code) is not str or type(message) is not str:
+        return None
+    guidance = _exact_validation_explanation(code)
+    if guidance is None:
+        return None
+    explanation, fix = guidance
+    return code, explanation, _augment_with_expected_hint(fix, message)
+
+
 # Static usage line, never per-request data. Live planners called
 # explain_validation_error with junk ({"error_text": "ValidationError"})
 # because nothing said the exact code string is the lookup key. Kept
@@ -2294,15 +2323,15 @@ def _execute_explain_validation_error(
                 "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
             ),
         )
-    exact = _exact_validation_explanation(error_text)
-    if exact is not None:
-        explanation, fix = exact
+    named = _explanation_by_code(error_text)
+    if named is not None:
+        named_code, explanation, fix = named
         return ToolResult(
             success=True,
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data=_explanation_with_code_payload(error_text, error_text, explanation, fix),
+            data=_explanation_with_code_payload(error_text, named_code, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2378,15 +2407,15 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
-    "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
-    "that is all you have. Returns the `error_text` echoed, an `explanation`, a "
+    "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
+    "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
     "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
     json_schema={
         "type": "object",
         "properties": {
             "error_text": {
                 "type": "string",
-                "description": "The validation error message to explain.",
+                "description": "The entry's exact error_code, or its full message when it has no code.",
             },
         },
         "required": ["error_text"],

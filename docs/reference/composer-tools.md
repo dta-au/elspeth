@@ -233,11 +233,11 @@ Get a human-readable explanation of a validation error with suggested fixes.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `error_text` | string | **Yes** | The exact validation error message to explain |
+| `error_text` | string | **Yes** | The `error_code` of the entry, or its full `message` when it has no code |
 
 **Returns:** Explanation of what the error means and how to fix it.
 
-**When to use:** When a mutation tool or export surface returns validation errors that aren't immediately clear. Pass the exact error text from the validation result.
+**When to use:** When a mutation tool or export surface returns validation errors that aren't immediately clear. Pass the entry's `error_code`. A message can fit more than one explanation. In `code: message`, or in one entry as JSON, the code decides.
 
 **Contract-aware behaviour:** Schema contract violations are recognised explicitly. For node contract failures, the guidance directs you to `preview_pipeline` plus `patch_source_options` / `patch_node_options`. For sink contract failures, it can also direct you to `patch_output_options`.
 

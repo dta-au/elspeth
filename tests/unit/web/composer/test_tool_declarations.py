@@ -418,15 +418,15 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("explain_validation_error") == {
             "name": "explain_validation_error",
             "description": "Get a human-readable explanation of a validation error "
-            "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
-            "that is all you have. Returns the `error_text` echoed, an `explanation`, a "
+            "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
+            "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
             "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "error_text": {
                         "type": "string",
-                        "description": "The validation error message to explain.",
+                        "description": "The entry's exact error_code, or its full message when it has no code.",
                     },
                 },
                 "required": ["error_text"],
