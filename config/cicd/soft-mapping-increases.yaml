@@ -249,6 +249,8 @@ owed:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_normalize_echoed_interpretation_requirements', position: 'annassign:normalized_rows', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_options_with_pending_requirement', position: 'annassign:next_requirements', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_options_with_pending_requirement', position: 'annassign:requirements', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_node_options', position: 'annassign:reconciled', form: 'Mapping[str, Any]', boundary: false, count: 1}
+      - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_source_options', position: 'annassign:reconciled', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: The plugin schemas ELSPETH adds to a refusal.
     closes_with: The typing of source, output and node edits.
     sites:
@@ -938,10 +940,6 @@ owed:
       - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptReviewSnapshot', position: 'annassign:authored_surface', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptReviewSnapshotRecord', position: 'annassign:authored_surface', form: 'Mapping[str, Any]', boundary: false, count: 1}
 reasons:
-  - reason: Compares a wire row with the row its producer lowered and never reads a key; any other value only gives False. The form of the lowered row is the producer's promise and is not checked here.
-    sites:
-      - {file: src/elspeth/contracts/prompt_guard.py, context: '_equals_lowered_message', position: 'param:lowered', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/contracts/prompt_guard.py, context: '_equals_lowered_message', position: 'param:message', form: 'erasure:object', boundary: false, count: 1}
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:
       - {file: src/elspeth/composer_mcp/audit.py, context: '_sidecar_variants', position: 'param:arguments_canonical', form: 'erasure:JsonValue', boundary: false, count: 1}
@@ -1021,6 +1019,10 @@ reasons:
   - reason: The options of the source plugin. The plugin decides the keys, so ELSPETH holds them as JSON values.
     sites:
       - {file: src/elspeth/contracts/composer_state.py, context: 'ReviewedSourceRecord', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Compares a wire row with the row its producer lowered and never reads a key; any other value only gives False. The form of the lowered row is the producer's promise and is not checked here.
+    sites:
+      - {file: src/elspeth/contracts/prompt_guard.py, context: '_equals_lowered_message', position: 'param:lowered', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/contracts/prompt_guard.py, context: '_equals_lowered_message', position: 'param:message', form: 'erasure:object', boundary: false, count: 1}
   - reason: The default value of one plugin option; the option's own type decides what it is.
     sites:
       - {file: src/elspeth/web/catalog/knob_schema.py, context: 'KnobField', position: 'annassign:default', form: 'erasure:JsonValue', boundary: false, count: 1}
@@ -1324,7 +1326,7 @@ reasons:
   - reason: A copy of the options of any plugin; the plugin decides the keys.
     sites:
       - {file: src/elspeth/web/composer/_validation_probe.py, context: 'prepare_validation_probe_options', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 2}
-  - reason: The options of a plugin with keys of ELSPETH among them, which this function reads, writes or removes by name (review rows, prompt parts, source authoring, file reference, operator profile). The plugin decides the rest, so the mapping stays open.
+  - reason: The options of a plugin with keys of ELSPETH among them, which this function reads, writes or removes by name (review rows, prompt parts, source authoring, file reference, operator profile). The plugin decides the rest, so the mapping stays open. Only moving these keys out of the options would close it.
     sites:
       - {file: src/elspeth/web/composer/_validation_probe.py, context: 'prepare_validation_probe_options', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/_validation_probe.py, context: 'prepare_validation_probe_options', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
@@ -1381,9 +1383,7 @@ reasons:
       - {file: src/elspeth/web/composer/tools/transforms.py, context: '_prepare_transform_candidate', position: 'param:existing_options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/transforms.py, context: '_prepare_transform_candidate', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_prompt_parts', position: 'param:options', form: 'Mapping[str, Any]', boundary: true, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_node_options', position: 'annassign:reconciled', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_node_options', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_source_options', position: 'annassign:reconciled', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_source_options', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_requirements', position: 'param:options', form: 'Mapping[str, Any]', boundary: true, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: '_source_authoring_metadata', position: 'param:options', form: 'Mapping[str, Any]', boundary: true, count: 1}
