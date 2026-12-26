@@ -186,6 +186,37 @@ def test_sequential_edits_and_utf8_limits() -> None:
     )
 
 
+def test_invalid_old_text_is_refused_before_matching() -> None:
+    from elspeth.web.composer.redaction import SubstringEditModel
+    from elspeth.web.composer.tools.transforms import _apply_exact_substring_edits
+
+    edit = SubstringEditModel(old="\ud800", replacement="x")
+    assert _apply_exact_substring_edits("one", [edit]) == (None, ("invalid_utf8", "Edit text must be valid UTF-8."))
+
+
+def test_replace_all_refuses_a_missing_substring() -> None:
+    from elspeth.web.composer.redaction import SubstringEditModel
+    from elspeth.web.composer.tools.transforms import _apply_exact_substring_edits
+
+    edit = SubstringEditModel(old="missing", replacement="x", replace_all=True)
+    assert _apply_exact_substring_edits("one", [edit]) == (None, ("substring_not_found", "Edit 1 matched no text."))
+
+
+def test_edit_fragment_limit_counts_both_sides_across_edits() -> None:
+    from elspeth.web.composer.redaction import SubstringEditModel
+    from elspeth.web.composer.tools.transforms import _apply_exact_substring_edits
+
+    middle = "é" * 16383
+    first = SubstringEditModel(old="a", replacement=middle)
+    at_limit = SubstringEditModel(old=middle, replacement="end")
+    over_limit = SubstringEditModel(old=middle, replacement="end!")
+    assert _apply_exact_substring_edits("a", [first, at_limit]) == ("end", 2)
+    assert _apply_exact_substring_edits("a", [first, over_limit]) == (
+        None,
+        ("edit_too_large", "Edit fragments exceed the allowed byte limit."),
+    )
+
+
 def test_prompt_part_edit_preserves_reference_and_refusal_is_local() -> None:
     assert "change_substring" in _MUTATION_TOOL_NAMES
     state = _approved_state(structured=True)

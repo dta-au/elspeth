@@ -32,6 +32,7 @@ from elspeth.web.composer.redaction import (
     InspectPromptTargetsArgumentsModel,
     PatchNodeOptionsArgumentsModel,
     SpliceTransformArgumentsModel,
+    SubstringEditModel,
     _JsonInteger,
     _NodeTriggerModel,
     _OmittableString,
@@ -1893,12 +1894,17 @@ def _rejection_subject_ref(component: str) -> str | None:
     return None
 
 
+type _SpliceErrorIdentity = (
+    tuple[Literal["contract"], str, str, str, tuple[str, ...], tuple[str, ...]] | tuple[Literal["entry"], str, str | None, str]
+)
+
+
 def _splice_error_identity(
     entry: ValidationEntry,
     *,
     predecessor_producer_id: str,
     inserted_node_id: str | None,
-) -> tuple[object, ...]:
+) -> _SpliceErrorIdentity:
     """The identity a splice compares an error by, before and after the insertion.
 
     A splice turns the edge ``predecessor -> successor`` into
@@ -1923,6 +1929,7 @@ def _splice_error_identity(
     contract = entry.contract
     if (
         contract is not None
+        and entry.error_code is not None
         and entry.error_code in _SPLICE_COMPLETE_CONTRACT_DETAIL_CODES
         and (contract.missing_fields or contract.extra_fields)
     ):
@@ -2566,7 +2573,7 @@ def _utf8_bytes(value: str) -> bytes | None:
         return None
 
 
-def _apply_exact_substring_edits(text: str, edits: Sequence[Any]) -> tuple[str, int] | tuple[None, tuple[str, str]]:
+def _apply_exact_substring_edits(text: str, edits: Sequence[SubstringEditModel]) -> tuple[str, int] | tuple[None, tuple[str, str]]:
     """Build the complete result in memory; overlapping starts count for uniqueness."""
     fragments = 0
     total_replacements = 0

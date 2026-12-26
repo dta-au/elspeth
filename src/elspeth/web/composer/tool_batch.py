@@ -29,7 +29,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, ToolCallRecord, ToolResultMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
-from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, carries_audit_integrity_failure
+from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, FrameworkBugError, carries_audit_integrity_failure
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.prompt_guard import PromptGuardToolArgumentParts
@@ -53,6 +53,7 @@ from elspeth.web.composer._compose_loop_carriers import (
     _PluginCrash,
     _ToolBatchCancellationRequested,
     _ToolOutcome,
+    _ToolOutcomeResponse,
 )
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.advisor_request import advisor_feedback_payload
@@ -183,7 +184,7 @@ from elspeth.web.composer.tools._registry import resolve_tool_effects, response_
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.declarations import EffectDomain
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
-from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, _admit_source_proof_claims
+from elspeth.web.composer.tools.generation import GetPluginSchemaArgumentsModel, MalformedSourceProofClaim, _admit_source_proof_claims
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel, SetPipelineCandidate
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments, encode_semantic_arguments
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
@@ -1225,13 +1226,13 @@ async def run_tool_batch(
 
         def _append_tool_outcome(
             *,
-            response: Any,
+            response: _ToolOutcomeResponse,
             error_class: str | None,
             error_category: ToolArgumentErrorCategory | None,
             error_message: str | None,
             post_version: int,
             _tool_outcomes: list[_ToolOutcome] = tool_outcomes,
-            _tool_call: Any = tool_call,
+            _tool_call: _AdmittedToolCall = tool_call,
             _pre_version: int = pre_version,
             _wire: _CallWireFacts = call_wire_facts,
             _state: CompositionState = state,
@@ -1885,7 +1886,7 @@ async def run_tool_batch(
         unapplied_admission: _UnappliedAdmission | None = None
         candidate_prior_validation: ValidationSummary | None = None
         candidate_context: ToolContext | None = None
-        candidate: Any = None
+        candidate: SetPipelineCandidate | None = None
         pipeline_custody_result: Literal["not_required", "ready"] = "not_required"
         preallocated_proposal_id: UUID | None = None
         reviewed_arguments: ReviewedPipelineArguments | None = None
@@ -3368,7 +3369,7 @@ async def run_tool_batch(
             _prepared_discovery: PreparedDiscovery | None = prepared_discovery,
             _unapplied_admission: _UnappliedAdmission | None = unapplied_admission,
             _preproposal_exception: BaseException | None = preproposal_exception,
-        ) -> Any:
+        ) -> ToolResult | AdmittedDiscoveryResult:
             nonlocal diff_baseline, diff_baseline_kind, diff_baseline_resolved
             if _preproposal_exception is not None:
                 raise _preproposal_exception
@@ -3525,7 +3526,7 @@ async def run_tool_batch(
             return _arg_error_payload(_exc, _tool_name)
 
         def _version_after(
-            _result: Any,
+            _result: ToolResult | AdmittedDiscoveryResult,
             _unapplied_admission: _UnappliedAdmission | None = unapplied_admission,
             _state: CompositionState = state,
         ) -> int:
@@ -3536,7 +3537,7 @@ async def run_tool_batch(
                 return _state.version
             if isinstance(_result, AdmittedDiscoveryResult):
                 return _result.result.updated_state.version
-            return cast(int, _result.updated_state.version)
+            return _result.updated_state.version
 
         try:
             outcome = await dispatch_with_audit(
@@ -3748,8 +3749,13 @@ async def run_tool_batch(
         # The audited handler return already records SUCCESS or FAILED.
         # Update loop-local state from the result before appending feedback.
         version_before_tool = state.version
-        admitted_result = outcome.result if isinstance(outcome.result, AdmittedDiscoveryResult) else None
-        result = admitted_result.result if admitted_result is not None else outcome.result
+        dispatched = outcome.result
+        if isinstance(dispatched, AdmittedDiscoveryResult):
+            admitted_result: AdmittedDiscoveryResult | None = dispatched
+            result = dispatched.result
+        else:
+            admitted_result = None
+            result = dispatched
         if (
             unapplied_admission is None
             and is_mutation_tool(tool_name)
@@ -3802,11 +3808,10 @@ async def run_tool_batch(
         # lift-and-shift into ``dispatch_tools`` when the parallel
         # ``_compose_loop`` decomposition lands".
         if tool_name == "get_plugin_schema" and result.success:
-            ctx.schema_disclosure.mark_plugin_schema_loaded(
-                session_id,
-                str(arguments["plugin_type"]),
-                str(arguments["name"]),
-            )
+            schema_arguments = prepared_discovery.bound.arguments if prepared_discovery is not None else None
+            if not isinstance(schema_arguments, GetPluginSchemaArgumentsModel):
+                raise FrameworkBugError("Successful schema discovery lacks its admitted arguments")
+            ctx.schema_disclosure.mark_plugin_schema_loaded(session_id, schema_arguments.plugin_type, schema_arguments.name)
         # §7.7 anchor tracking. A completed dispatch's audit status
         # follows ToolResult.success. For anchor purposes, set_pipeline
         # returning a validation rejection is the dominant pattern
