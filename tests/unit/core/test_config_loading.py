@@ -1,9 +1,159 @@
 """Configuration loading, normalization, resolution, and expansion tests."""
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
+
+
+class TestSettingsFileSelection:
+    @pytest.fixture
+    def named_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        start = tmp_path / "start"
+        start.mkdir()
+        monkeypatch.chdir(start)
+        path = Path("pipeline/settings.yaml")
+        path.parent.mkdir()
+        path.write_text("""\
+sources: {primary: {plugin: csv, on_success: output}}
+sinks: {output: {plugin: csv, on_write_failure: discard}}
+retry: {max_attempts: 5, initial_delay_seconds: 2}
+""")
+        return path
+
+    def test_program_parent_does_not_take_precedence(self, named_file: Path, tmp_path: Path) -> None:
+        # Dynaconf uses the outermost stack frame's filename, not sys.argv[0].
+        program = tmp_path / "installation/bin/program.py"
+        program.parent.mkdir(parents=True)
+        other = program.parent.parent / named_file
+        other.parent.mkdir()
+        other.write_text(named_file.read_text().replace("max_attempts: 5", "max_attempts: 9"))
+        program.write_text(
+            "from pathlib import Path\n"
+            "from elspeth.config_loading import load_settings\n"
+            "print(load_settings(Path('pipeline/settings.yaml')).retry.max_attempts)\n"
+        )
+        root = Path(__file__).resolve().parents[3]
+        result = subprocess.run(
+            [sys.executable, str(program)],
+            cwd=Path.cwd(),
+            env={"PYTHONPATH": os.pathsep.join(map(str, (root / "src", root / "elspeth-lints/src")))},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == "5"
+
+    @pytest.mark.parametrize("sibling", ["settings.local.yaml", ".secrets.yaml"])
+    def test_ignores_sibling(self, named_file: Path, sibling: str) -> None:
+        from elspeth.config_loading import load_settings
+
+        named_file.with_name(sibling).write_text("retry: {max_attempts: 9}")
+        assert load_settings(named_file).retry.max_attempts == 5
+
+    def test_prompt_relative_to_symlink_target(self, named_file: Path) -> None:
+        from elspeth.config_loading import load_settings
+
+        with named_file.open("a") as stream:
+            stream.write("""\
+transforms:
+  - name: step
+    plugin: llm
+    input: source_out
+    on_success: output
+    on_error: discard
+    options: {provider: openrouter, model: test, system_prompt_file: prompt.txt}
+""")
+        named_file.with_name("prompt.txt").write_text("target prompt")
+        Path("prompt.txt").write_text("other prompt")
+        link = Path("linked.yaml")
+        link.symlink_to(named_file)
+        assert load_settings(link).transforms[0].options["system_prompt"] == "target prompt"
+
+    @pytest.mark.parametrize(
+        "variable",
+        [
+            "INCLUDES_FOR_DYNACONF",
+            "SECRETS_FOR_DYNACONF",
+            "PRELOAD_FOR_DYNACONF",
+            "SETTINGS_FILE_FOR_DYNACONF",
+            "ENVVAR_FOR_DYNACONF",
+            "DYNACONF_DYNACONF_INCLUDE",
+            "DYNACONF_INCLUDES_FOR_DYNACONF",
+            "ELSPETH_DYNACONF_INCLUDE",
+            "ELSPETH_INCLUDES_FOR_DYNACONF",
+        ],
+    )
+    def test_ignores_other_settings_files(self, named_file: Path, variable: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.config_loading import load_settings
+
+        # A preload only contributes fields absent from the named file.
+        other = Path.cwd() / "other.yaml"
+        other.write_text("retry: {max_delay_seconds: 90}")
+        if variable == "ENVVAR_FOR_DYNACONF":
+            monkeypatch.setenv(variable, "OTHER_SETTINGS_PATH")
+            variable = "OTHER_SETTINGS_PATH"
+        monkeypatch.setenv(variable, str(other))
+        assert load_settings(named_file).retry.max_delay_seconds == 60
+
+    @pytest.mark.parametrize("variable", ["ROOT_PATH_FOR_DYNACONF", "PROJECT_ROOT_FOR_DYNACONF", "PROJECT_ROOT"])
+    def test_ignores_search_root(self, named_file: Path, variable: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.config_loading import load_settings
+
+        other = tmp_path / "alternate" / named_file
+        other.parent.mkdir(parents=True)
+        other.write_text(named_file.read_text().replace("max_attempts: 5", "max_attempts: 9"))
+        monkeypatch.setenv(variable, str(tmp_path / "alternate"))
+        assert load_settings(named_file).retry.max_attempts == 5
+
+    def test_yaml_include_is_still_an_unknown_key(self, named_file: Path) -> None:
+        from elspeth.config_loading import load_settings
+
+        named_file.with_name("other.yaml").write_text("invalid: [")
+        with named_file.open("a") as stream:
+            stream.write("dynaconf_include: other.yaml\n")
+        with pytest.raises(ValueError, match=r"Unknown configuration keys.*dynaconf_include"):
+            load_settings(named_file)
+
+    @pytest.mark.parametrize(
+        ("variable", "value"),
+        [
+            ("CORE_LOADERS_FOR_DYNACONF", "['JSON']"),
+            ("LOADERS_FOR_DYNACONF", "false"),
+            ("ENVVAR_PREFIX_FOR_DYNACONF", "OTHER"),
+            ("NESTED_SEPARATOR_FOR_DYNACONF", "@@"),
+            ("DYNACONF_RETRY__INITIAL_DELAY_SECONDS", "8"),
+            ("SKIP_FILES_FOR_DYNACONF", None),
+        ],
+    )
+    def test_nested_override_keeps_sibling(
+        self, named_file: Path, monkeypatch: pytest.MonkeyPatch, variable: str, value: str | None
+    ) -> None:
+        from elspeth.config_loading import load_settings
+
+        monkeypatch.setenv(variable, value if value is not None else str(named_file.resolve()))
+        monkeypatch.setenv("ELSPETH_RETRY__MAX_ATTEMPTS", "7")
+        retry = load_settings(named_file).retry
+        assert (retry.max_attempts, retry.initial_delay_seconds) == (7, 2)
+
+    def test_override_of_a_whole_section_keeps_its_other_values(self, named_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.config_loading import load_settings
+
+        monkeypatch.setenv("ELSPETH_RETRY", "{max_attempts=7}")
+        retry = load_settings(named_file).retry
+        assert (retry.max_attempts, retry.initial_delay_seconds) == (7, 2)
+
+    def test_missing_relative_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.config_loading import load_settings
+
+        monkeypatch.chdir(tmp_path)
+        missing = Path("pipeline/missing.yaml")
+        with pytest.raises(FileNotFoundError) as error:
+            load_settings(missing)
+        assert str(error.value) == f"Config file not found: {missing}"
 
 
 class TestLoadSettings:

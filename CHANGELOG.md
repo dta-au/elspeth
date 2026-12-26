@@ -27,6 +27,10 @@ or an image.
 
 ### Upgrade notes
 
+- **Only the settings file you name is read.** A `settings.local.yaml` beside it was merged without a message, and so were
+  `DYNACONF_*` variables and files named in `*_FOR_DYNACONF` variables. Move such values into the settings file or into
+  `ELSPETH_*` variables. If the settings file is a symbolic link, `elspeth run` now looks for prompt and template files
+  beside the target of the link, as `elspeth resume` already did.
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by
@@ -813,6 +817,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
+  relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
   could be read in another order, without a message. The command line was not affected. See the upgrade notes.
