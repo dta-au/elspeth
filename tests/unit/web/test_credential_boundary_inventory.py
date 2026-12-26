@@ -665,6 +665,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__.state_from_record": "interpretation_internal",
+    "src/elspeth/web/sessions/pending_interpretation.py:_find_node_spec_from_state_record.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/_helpers.py:_open_decision_matters._state_from_record": "authenticated_state_response",

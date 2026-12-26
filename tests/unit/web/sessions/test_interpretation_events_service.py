@@ -3699,7 +3699,7 @@ async def test_a_decision_about_a_draft_that_cannot_be_read_fails_that_call_only
             composer_skill_hash="a" * 64,
         )
 
-    without = {"output": "on_write_failure", "step": "merge"}[damaged]
+    without = {"output": "on_write_failure", "step": "node_type"}[damaged]
     kept = {key: value for key, value in (output if damaged == "output" else node).items() if key != without}
     with pytest.raises(AuditIntegrityError, match="cannot be restored"):
         await ask([node] if damaged == "output" else [kept], [kept] if damaged == "output" else [output])
