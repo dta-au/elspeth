@@ -17,6 +17,7 @@ from elspeth.web.execution import _validation_authoring as authoring
 from elspeth.web.execution import _validation_diagnostics as diagnostics
 from elspeth.web.execution import service as execution_service
 from elspeth.web.execution import validation as validation_facade
+from elspeth.web.execution.schemas import ValidationWarning
 
 
 def _edge_error(
@@ -268,6 +269,18 @@ def test_proof_blocker_is_labelled_with_the_node_kind_the_detector_recorded(node
     assert [error.component_type for error in merged.errors] == [node_kind]
     assert [blocker.component_type for blocker in merged.readiness.blockers] == [node_kind]
     assert [error.component_id for error in merged.errors] == ["summarize"]
+
+
+def test_a_proof_warning_already_reported_by_state_validation_appears_once() -> None:
+    code = "gate_expression_type_mismatch_against_source_schema"
+    message = "The condition fails on every sampled row."
+    diagnostic = _proof_diagnostic(code=code, evidence={"node_id": "check"}) | {"severity": "warning", "message": message}
+    result = _valid_result()
+    warning = ValidationWarning(component_id="check", component_type="gate", warning_code=code, message=message, suggestion=None)
+    result.warnings.append(warning)
+    merged = execution_service._merge_authoritative_proof_diagnostics(result, ProofEvaluated((diagnostic,)))
+    assert merged.is_valid and merged.readiness == result.readiness
+    assert merged.warnings == [warning]
 
 
 def test_proof_blocker_falls_back_to_the_code_when_no_kind_was_recorded() -> None:
