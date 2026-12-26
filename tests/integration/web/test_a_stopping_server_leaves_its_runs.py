@@ -130,7 +130,7 @@ def _hold_the_step(run: _HeldRun, monkeypatch: pytest.MonkeyPatch, step: str) ->
     return reached, go_on
 
 
-async def _queue_a_second_run(run: _HeldRun) -> tuple[str, Path]:
+async def _queue_a_second_run(run: _HeldRun, pipeline: Callable[[Path, Path], CompositionState] | None = None) -> tuple[str, Path]:
     """A run of another session, waiting for the one worker that the held run occupies; its id and output file."""
     created = await run.client.post("/api/sessions", headers=run.headers, json={"title": "queued behind"})
     assert created.status_code == 201, created.text
@@ -139,7 +139,7 @@ async def _queue_a_second_run(run: _HeldRun) -> tuple[str, Path]:
     blobs.mkdir(parents=True)
     shutil.copy(TEST_CSV, blobs / "input.csv")
     output_file = run.settings.data_dir / "outputs" / session_id / "result.csv"
-    state = CompositionState(
+    declared = CompositionState(
         source=SourceSpec(
             plugin="csv",
             on_success="primary",
@@ -153,7 +153,11 @@ async def _queue_a_second_run(run: _HeldRun) -> tuple[str, Path]:
         ),
         metadata=PipelineMetadata(name="Queued behind", description="CSV passthrough"),
         version=1,
-    ).to_dict()
+    )
+    if pipeline is not None:
+        declared = pipeline(blobs, output_file.parent)
+        output_file = Path(declared.outputs[0].options["path"])
+    state = declared.to_dict()
     await _save_composition_state_with_compose_authority(
         run.app.state.session_service,
         UUID(session_id),

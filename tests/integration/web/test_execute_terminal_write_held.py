@@ -325,6 +325,8 @@ async def _run_with_a_held_write(
     deployment: ActivationTarget | None = None,
     snapshot_for_resume: bool = False,
     through_a_transform: bool = False,
+    pipeline: Callable[[Path, Path], CompositionState] | None = None,
+    plugins: tuple[str, ...] = (),
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
 
@@ -337,6 +339,8 @@ async def _run_with_a_held_write(
     The run's lease keeps its ordinary length for the same reason; a test that
     needs it short shortens it on the held run (``_HeldRun.shorten_lease``).
     ``through_a_transform`` puts one ``passthrough`` step between input and output.
+    ``pipeline`` builds the pipeline to run instead, from the session's input and
+    output folders; its first output is ``output_file``. ``plugins`` are allowed beside.
     """
     for name in ("blobs", "outputs", "runs"):
         (tmp_path / name).mkdir()
@@ -354,7 +358,7 @@ async def _run_with_a_held_write(
         composer_boot_probe_enabled=False,
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=b"\x00" * 32,
-        plugin_allowlist=("transform:passthrough",) if through_a_transform else (),
+        plugin_allowlist=("transform:passthrough", *plugins) if through_a_transform else plugins,
     )
     scenario_failures: list[BaseException] = []
     async with _preserve_first_failure(scenario_failures), AsyncExitStack() as app_lifetime:
@@ -381,7 +385,7 @@ async def _run_with_a_held_write(
         source_options: dict[str, Any] = {"path": str(blob_dir / "input.csv"), "schema": _SCHEMA}
         if snapshot_for_resume:
             source_options["snapshot_for_resume"] = True
-        state = CompositionState(
+        declared = CompositionState(
             source=SourceSpec(
                 plugin="csv",
                 on_success="rows" if through_a_transform else "primary",
@@ -413,7 +417,11 @@ async def _run_with_a_held_write(
             ),
             metadata=PipelineMetadata(name="Held write", description="CSV passthrough"),
             version=1,
-        ).to_dict()
+        )
+        if pipeline is not None:
+            declared = pipeline(blob_dir, output_file.parent)
+            output_file = Path(declared.outputs[0].options["path"])
+        state = declared.to_dict()
         session_service = app.state.session_service
         await _save_composition_state_with_compose_authority(
             session_service,

@@ -8498,7 +8498,7 @@ class SessionServiceImpl:
         await self._run_sync(RepositoryGlobalRunRecoveryAuthority(self._engine).verify_recoverable_start_permit, run)
 
     async def get_run_execution_input(self, run_id: UUID) -> RunExecutionInput | None:
-        from elspeth.web.execution.envelope import RunExecutionInput
+        from elspeth.web.execution.envelope import RunExecutionInput, write_run_document
 
         def _sync() -> RunExecutionInput | None:
             with self._engine.connect() as conn:
@@ -8509,7 +8509,7 @@ class SessionServiceImpl:
                     return None
                 return RunExecutionInput(
                     schema_version=row.schema_version,
-                    envelope_json=json.dumps(row.envelope, sort_keys=True, separators=(",", ":")),
+                    envelope_json=write_run_document(row.envelope),
                     canonical_input_digest=row.canonical_input_digest,
                     topology_digest=row.topology_digest,
                     source_manifest_digest=row.source_manifest_digest,

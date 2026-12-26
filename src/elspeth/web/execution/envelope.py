@@ -207,6 +207,16 @@ class CancelledExecutionEnvelope:
         freeze_fields(self, "audit_safe_config")
 
 
+def write_run_document(document: object) -> str:
+    """The text of the stored run document, every mapping in the order it is given.
+
+    The pipeline in it is read back and run after a takeover, and the order in
+    which it declares its sources and branches is part of it. The run row keeps
+    a digest of this text, so its writer and its reader both write it here.
+    """
+    return json.dumps(document, separators=(",", ":"), allow_nan=False)
+
+
 def read_cancelled_execution_envelope(execution_input: RunExecutionInput) -> CancelledExecutionEnvelope:
     """Cancellation needs admitted identity, without resolving executable inputs.
 
@@ -428,7 +438,7 @@ def capture_execution_envelope(
     document["plugin_snapshot"]["available"] = sorted(
         document["plugin_snapshot"]["available"], key=lambda plugin: (plugin["kind"], plugin["name"])
     )
-    return ExecutionEnvelope(json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False))
+    return ExecutionEnvelope(write_run_document(document))
 
 
 def _credential_is_away(
