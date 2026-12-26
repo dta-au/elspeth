@@ -2,8 +2,8 @@
 
 Writes rows to a database table using SQLAlchemy Core.
 
-IMPORTANT: Sinks use allow_coercion=False to enforce that transforms
-output correct types. Wrong types = upstream bug = crash.
+Sinks use allow_coercion=False: a row with a wrong type is refused, never
+converted, and goes the output's on_write_failure way.
 """
 
 import hashlib
@@ -292,8 +292,8 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         effect_ledger: Operator-provisioned exactly-once ledger table (required)
 
     Input validation is always enabled. Incoming rows are validated against
-    the schema before INSERT — wrong types indicate an upstream plugin bug
-    and will crash the pipeline (Tier 2 contract).
+    the schema before INSERT. A row that does not fit is refused and goes
+    the on_write_failure way.
 
     The schema can be:
         - Observed: {"mode": "observed"} - any table
@@ -307,7 +307,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4765503cbb104530"
+    source_file_hash: str | None = "sha256:2cf60c65dbcf3df6"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -427,12 +427,12 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         # DataPluginConfig ensures schema_config is not None
         self._schema_config = cfg.schema_config
 
-        # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
+        # allow_coercion=False: a row with a wrong type is refused, never converted
         # Sinks receive PIPELINE DATA (already validated by source)
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
             "DatabaseRowSchema",
-            allow_coercion=False,  # Sinks reject wrong types (upstream bug)
+            allow_coercion=False,
         )
 
         # Set input_schema for protocol compliance
