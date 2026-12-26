@@ -23,7 +23,7 @@ from elspeth.contracts.engine import BufferEntry
 from elspeth.contracts.errors import CapacityError, LimiterWaitExceeded, PluginRetryableError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.generation import MalformedGenerationError
-from elspeth.contracts.limiter_wait import bind_limiter_waits, exclude_limiter_waits
+from elspeth.contracts.limiter_wait import bind_limiter_waits, exclude_limiter_waits, limiter_cancellations, waiting_for_service
 from elspeth.contracts.node_state_context import PoolExecutionContext
 from elspeth.plugins.infrastructure.pooling.config import PoolConfig
 from elspeth.plugins.infrastructure.pooling.reorder_buffer import ReorderBuffer
@@ -441,11 +441,12 @@ class PooledExecutor:
         wait(futures)
 
     def _is_interrupted(self, batch_cancel_event: Event | None = None, shutdown_event: Event | None = None) -> bool:
-        """Return True when executor-wide or batch-local shutdown has been requested."""
+        """Return True when a shutdown was requested or the engine no longer waits for the row."""
         return (
             self._shutdown_event.is_set()
             or (batch_cancel_event is not None and batch_cancel_event.is_set())
             or (shutdown_event is not None and shutdown_event.is_set())
+            or any(signal.is_set() for signal in limiter_cancellations())
         )
 
     def _wait_interruptibly(
@@ -534,6 +535,13 @@ class PooledExecutor:
                 retryable=False,
             )
 
+        if any(signal.is_set() for signal in limiter_cancellations()):
+            # Nobody reads this result: the row's claim is lost or its time is over.
+            return TransformResult.error(
+                {"reason": "shutdown_requested", "error": "The engine no longer waits for this row"},
+                retryable=False,
+            )
+
         raise RuntimeError("Interrupted result requested without shutdown or batch cancellation")
 
     def _wait_for_dispatch_gate(self, batch_cancel_event: Event | None = None, shutdown_event: Event | None = None) -> bool:
@@ -609,9 +617,9 @@ class PooledExecutor:
     ) -> tuple[int, TransformResult]:
         """Execute single row with capacity error retry and timeout.
 
-        Capacity errors trigger AIMD and have a time budget. After a
-        generation rejection the attempt cap also applies to all dispatches
-        for this query, including any intervening capacity errors.
+        Capacity errors trigger AIMD and have a time budget. The attempt cap
+        counts only rejected generations: a service that is away between two
+        of them does not use up the query's chances to give a valid answer.
 
         Semaphore is acquired at the start of this method (not in execute_batch)
         to prevent deadlock: if acquire happened in execute_batch, the main thread
@@ -642,6 +650,7 @@ class PooledExecutor:
             return (buffer_idx, self._build_interrupted_result(None, batch_cancel_event, shutdown_event))
         holding_semaphore = True
         attempts = 0
+        rejections = 0
 
         try:
             while True:
@@ -673,6 +682,7 @@ class PooledExecutor:
                     return (buffer_idx, TransformResult.error(refusal.to_transform_error_reason(), retryable=False))
                 except MalformedGenerationError as error:
                     generation_failure = error.exhausted(attempts)
+                    rejections += 1
                     retryable_error = error
                 except PluginRetryableError as e:
                     if not e.retryable:
@@ -702,9 +712,9 @@ class PooledExecutor:
 
                 if generation_failure is not None:
                     generation_failure["attempts"] = attempts
-                    if attempts >= max_attempts:
-                        return (buffer_idx, TransformResult.error(generation_failure, retryable=False))
                 if isinstance(retryable_error, MalformedGenerationError):
+                    if generation_failure is not None and rejections >= max_attempts:
+                        return (buffer_idx, TransformResult.error(generation_failure, retryable=False))
                     # Re-enter the normal dispatch gate without feeding AIMD.
                     continue
                 if time.monotonic() >= max_time:
@@ -723,7 +733,8 @@ class PooledExecutor:
                 if retry_delay_ms > 0:
                     remaining_retry_budget_s = max(0.0, max_time - time.monotonic())
                     retry_sleep_s = min(retry_delay_ms / 1000, remaining_retry_budget_s)
-                    interrupted, waited_ms = self._wait_interruptibly(retry_sleep_s, batch_cancel_event, shutdown_event)
+                    with waiting_for_service():
+                        interrupted, waited_ms = self._wait_interruptibly(retry_sleep_s, batch_cancel_event, shutdown_event)
                     self._throttle.record_throttle_wait(waited_ms)
                     if interrupted:
                         return (buffer_idx, self._build_interrupted_result(retryable_error, batch_cancel_event, shutdown_event))

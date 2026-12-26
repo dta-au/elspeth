@@ -12,7 +12,8 @@ def item_stall_seconds(plugins: Iterable[object]) -> float:
     """Seconds past its lease after which a living worker's row goes to another worker.
 
     A worker renews the lease between plugin calls and while it waits for the
-    local rate limiter or for its next attempt, never inside a call. So the
+    local rate limiter, for its next attempt or for a service that is away,
+    never inside a request. A plugin's stated time includes its own waits. So the
     longest stretch without a renewal is the longest call that a configured
     transform states, plus the engine's own work around it, for which the
     default budget is the margin.

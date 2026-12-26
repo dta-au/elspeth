@@ -11,7 +11,12 @@ import pytest
 
 from elspeth.contracts import ExceptionResult, TokenInfo, TransformResult
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, SchedulerLeaseLostError
-from elspeth.contracts.limiter_wait import exclude_limiter_waits, measuring_limiter_wait, renew_claim_during_limiter_waits
+from elspeth.contracts.limiter_wait import (
+    exclude_limiter_waits,
+    measuring_limiter_wait,
+    renew_claim_during_limiter_waits,
+    waiting_for_service,
+)
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.rate_limit import RateLimiter
 from elspeth.engine.admission import admit_work
@@ -165,6 +170,18 @@ def test_the_engine_renews_the_claim_only_while_a_worker_waits_for_the_limiter()
     ):
         assert waiter.wait(waits=waits).status == "success"
     assert seen == ["poll", "renew", "poll", "renew", "poll", "poll", "poll"]
+
+
+def test_a_wait_for_a_service_renews_the_claim_and_leaves_the_clocks_alone() -> None:
+    now = 0.0
+    with patch("elspeth.contracts.limiter_wait.time", SimpleNamespace(monotonic=lambda: now)), exclude_limiter_waits() as waits:
+        assert not waits.holds_claim()
+        with waiting_for_service():
+            now = 40.0
+            assert waits.holds_claim()
+            # It has a limit of its own, and a stop finds no unfinished record.
+            assert (waits.waited_seconds(), waits.monotonic(), waits.needs_shutdown_drain()) == (0, 40, False)
+        assert not waits.holds_claim()
 
 
 def test_a_claim_lost_during_the_limiter_wait_leaves_no_waiter() -> None:

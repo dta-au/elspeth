@@ -258,7 +258,7 @@ class SharedBatchAdapter(BatchCompletionSink):
                 self._take_waiter(key, abandoned=not drain)
                 raise InterruptedError(f"Shutdown requested while waiting for token {token_id} (state {state_id})")
 
-            if renew_claim is not None and waits is not None and waits.waiting():
+            if renew_claim is not None and waits is not None and waits.holds_claim():
                 try:
                     renew_claim()
                 except Exception:

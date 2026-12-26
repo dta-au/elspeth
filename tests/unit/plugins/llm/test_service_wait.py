@@ -1,0 +1,266 @@
+"""A step that asks a model waits while the service is away, and one bad request does not hold the worker as long."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterator
+from itertools import chain, repeat
+from threading import Event, Timer
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+
+from elspeth.contracts import TokenInfo, TransformResult
+from elspeth.contracts.errors import SchedulerLeaseLostError
+from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
+from elspeth.contracts.limiter_wait import renew_claim_during_limiter_waits
+from elspeth.contracts.token_usage import TokenUsage
+from elspeth.engine.admission import admit_work
+from elspeth.engine.executors import TransformExecutor
+from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, NetworkError, RateLimitError, ServerError
+from elspeth.plugins.transforms.llm.provider import LLMQueryResult
+from tests.fixtures.executors import _make_factory, _make_span_factory
+from tests.fixtures.factories import make_context
+from tests.unit.engine.conftest import make_test_step_resolver
+from tests.unit.plugins.llm.test_transform import _make_config, _make_ctx, _make_row, _make_transform_with_mock_provider
+
+_QUERY = {"input_fields": {"text": "text"}}
+_WAYS: dict[str, dict[str, Any]] = {"one-question": {}, "one-after-the-other": {"queries": {"target": _QUERY}}}
+# The pause of the parallel way begins with one second here, as in the other two.
+_EVERY_WAY = {**_WAYS, "parallel": {"queries": {"target": _QUERY}, "pool_size": 2, "recovery_step_ms": 1000}}
+
+type Outcome = LLMClientError | str
+
+
+def _away() -> LLMClientError:
+    return RateLimitError("busy")
+
+
+def _broken() -> LLMClientError:
+    return ServerError("500")
+
+
+class _Clock:
+    """Time that passes only in a pause or in a request."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.pauses: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    found = _Clock()
+    monkeypatch.setattr(time, "monotonic", lambda: found.now)
+    monkeypatch.setattr(time, "sleep", found.sleep)
+    return found
+
+
+def _answers(provider: Mock, outcomes: Iterator[Outcome], *, before: Callable[[], None] = lambda: None) -> None:
+    def reply(*_args: Any, **_kwargs: Any) -> LLMQueryResult:
+        before()
+        outcome = next(outcomes)
+        if isinstance(outcome, LLMClientError):
+            raise outcome
+        return LLMQueryResult(content=outcome, model="test", usage=TokenUsage.unknown())
+
+    provider.execute_query.side_effect = reply
+
+
+def _row(outcomes: Iterator[Outcome], *, before: Callable[[], None] = lambda: None, **options: Any) -> tuple[TransformResult, int]:
+    transform, provider = _make_transform_with_mock_provider(_make_config(**options))
+    _answers(provider, outcomes, before=before)
+    try:
+        return transform._process_row(_make_row(), _make_ctx()), provider.execute_query.call_count
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("way", _WAYS)
+def test_a_row_waits_until_the_service_is_back(clock: _Clock, way: str) -> None:
+    result, calls = _row(chain((_away() for _ in range(40)), ["ready"]), **_WAYS[way])
+    assert (result.status, calls) == ("success", 41)
+    assert clock.pauses == [1, 2, 4, 8, 16, *[30] * 35]
+
+
+@pytest.mark.parametrize("way", _WAYS)
+def test_the_limit_of_the_step_ends_the_wait_and_only_the_row(clock: _Clock, way: str) -> None:
+    result, calls = _row((_away() for _ in repeat(None)), **_WAYS[way])
+    assert result.status == "error" and not result.retryable and result.reason is not None
+    assert (result.reason["reason"], result.reason["elapsed_seconds"], result.reason["max_seconds"]) == ("retry_timeout", 3600, 3600)
+    # Six tries in the 31 seconds of the growing pauses, 118 more at every 30 seconds, and the last one at the limit.
+    assert calls == 125
+
+
+@pytest.mark.parametrize("way", _WAYS)
+@pytest.mark.parametrize("failure", [ServerError("500"), NetworkError("no answer in time")], ids=["server-error", "no-answer"])
+def test_a_failure_that_can_belong_to_the_request_has_a_short_limit(clock: _Clock, way: str, failure: LLMClientError) -> None:
+    result, _calls = _row(repeat(failure), **_WAYS[way])
+    assert result.reason is not None
+    assert (result.reason["reason"], result.reason["elapsed_seconds"], result.reason["max_seconds"]) == ("retry_timeout", 600, 600)
+
+
+@pytest.mark.parametrize("way", _WAYS)
+@pytest.mark.parametrize(("limit", "calls_made"), [(3600, 3), (500, 2)], ids=["short-limit", "limit-of-the-step"])
+def test_a_slow_request_has_three_tries_within_the_limit_of_the_step(clock: _Clock, way: str, limit: int, calls_made: int) -> None:
+    def slow() -> None:
+        clock.now += 400
+
+    result, calls = _row(repeat(NetworkError("no answer in time")), before=slow, max_capacity_retry_seconds=limit, **_WAYS[way])
+    assert result.reason is not None and result.reason["reason"] == "retry_timeout"
+    assert calls == calls_made
+    assert result.reason["max_seconds"] == (600 if limit == 3600 else limit)
+
+
+@pytest.mark.parametrize("way", _WAYS)
+def test_the_long_limit_holds_once_the_service_says_that_it_is_away(clock: _Clock, way: str) -> None:
+    away = ServerError("503")
+    away.service_away = True
+    outcomes = chain([_broken(), _broken(), away], (_broken() for _ in repeat(None)))
+    result, _calls = _row(outcomes, **_WAYS[way])
+    assert result.reason is not None and result.reason["elapsed_seconds"] == 3600
+
+
+def test_each_query_has_the_short_limit_for_itself(clock: _Clock) -> None:
+    requests = iter(range(1000))
+
+    def slow_first() -> None:
+        if next(requests) == 0:
+            clock.now += 700
+
+    queries = {"first": _QUERY, "second": _QUERY}
+    result, _calls = _row(chain(["ready"], (_broken() for _ in repeat(None))), before=slow_first, queries=queries)
+    assert result.reason is not None and result.reason["failed_query_name"] == "second"
+    assert (result.reason["elapsed_seconds"], result.reason["max_seconds"]) == (1300, 1300)
+
+
+@pytest.mark.parametrize("way", _WAYS)
+def test_a_refused_request_does_not_wait(clock: _Clock, way: str) -> None:
+    result, calls = _row(iter([ContentPolicyError("refused")]), **_WAYS[way])
+    assert (result.status, calls, clock.pauses) == ("error", 1, [])
+
+
+def test_a_malformed_answer_after_a_wait_goes_to_the_engine(clock: _Clock) -> None:
+    """The engine counts these. The wait before it is no attempt of the row."""
+    with pytest.raises(MalformedGenerationError):
+        _row(iter([_away(), "no JSON"]), output_fields=[{"suffix": "score", "type": "integer"}])
+    assert clock.pauses == [1]
+
+
+def test_a_later_failure_does_not_carry_the_earlier_one(clock: _Clock) -> None:
+    """The kind of a failure is read from its chain, so the chain must hold nothing of the try before."""
+    failures = [_away(), _away()]
+    transform, provider = _make_transform_with_mock_provider(_make_config(max_capacity_retry_seconds=1))
+    _answers(provider, iter(failures))
+    try:
+        transform._process_row(_make_row(), _make_ctx())
+    finally:
+        transform.close()
+    assert provider.execute_query.call_count == 2
+    assert [failure.__context__ for failure in failures] == [None, None]
+
+
+class _Engine:
+    """The part of the engine that gives a row to the step and waits for it."""
+
+    def __init__(self, way: str) -> None:
+        factory = _make_factory()
+        self._executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            make_test_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        self.transform, self.provider = _make_transform_with_mock_provider(_make_config(**_EVERY_WAY[way]))
+        self.transform.node_id = "llm"
+        self._executor._get_batch_adapter(self.transform)
+
+    def invoke(self, *, shutdown: Event, renew: Callable[[], None]) -> TransformResult:
+        token = TokenInfo(row_id="row", token_id="token", row_data=_make_row())
+        ctx = make_context(token=token, state_id="attempt")
+        ctx.shutdown_event = shutdown
+        admitted = admit_work(shutdown)
+        assert admitted is not None
+        with renew_claim_during_limiter_waits(renew):
+            return self._executor._invoke_transform(
+                permit=admitted, transform=self.transform, batch_runtime=self.transform, token=token, ctx=ctx, state_id="attempt"
+            )
+
+
+@pytest.fixture
+def engine(request: pytest.FixtureRequest) -> Iterator[_Engine]:
+    found = _Engine(request.param)
+    try:
+        yield found
+    finally:
+        found.transform.close()
+
+
+_THREE_WAYS = pytest.mark.parametrize("engine", _EVERY_WAY, indirect=True)
+
+
+def _away_for(engine: _Engine, requests: int, *, before: Callable[[], None]) -> None:
+    """The service always comes back, so a step that misses its signal ends the test red and not after an hour."""
+    _answers(engine.provider, chain((_away() for _ in range(requests)), repeat("ready")), before=before)
+
+
+@_THREE_WAYS
+def test_the_claim_is_renewed_while_the_step_waits_for_the_service(engine: _Engine) -> None:
+    asked = Event()
+    renewals: list[str] = []
+    _away_for(engine, 1, before=asked.set)
+    result = engine.invoke(shutdown=Event(), renew=lambda: renewals.append("renewed") if asked.is_set() else None)
+    assert result.status == "success"
+    assert renewals, "The engine did not renew the claim in any pause"
+
+
+@_THREE_WAYS
+def test_a_claim_lost_in_the_wait_ends_the_tries_too(engine: _Engine) -> None:
+    asked, asked_again = Event(), Event()
+
+    def before() -> None:
+        (asked_again if asked.is_set() else asked).set()
+
+    def renew() -> None:
+        raise SchedulerLeaseLostError(work_item_id="item", lease_owner="worker", run_id="run")
+
+    _away_for(engine, 3, before=before)
+    with pytest.raises(SchedulerLeaseLostError):
+        engine.invoke(shutdown=Event(), renew=renew)
+    assert not asked_again.wait(2.5), "A step without its claim still asks the service"
+
+
+@_THREE_WAYS
+def test_a_stop_ends_the_wait_at_once(engine: _Engine) -> None:
+    """The engine then decides by the cause of the stop. The step makes no further request."""
+    shutdown, asked_again = Event(), Event()
+    stops: list[Timer] = []
+
+    def before() -> None:
+        if shutdown.is_set():
+            asked_again.set()
+        if not stops:
+            stops.append(Timer(0.2, shutdown.set))
+            stops[0].start()
+
+    _away_for(engine, 3, before=before)
+    started = time.monotonic()
+    try:
+        # The step can deliver its own words for the stop before the engine sees the signal.
+        result = engine.invoke(shutdown=shutdown, renew=lambda: None)
+    except InterruptedError:
+        pass
+    else:
+        assert result.reason is not None and result.reason["reason"] == "shutdown_requested"
+    finally:
+        for stop in stops:
+            stop.join()
+    assert time.monotonic() - started < 2
+    assert not asked_again.wait(2.5), "A stopped step still asks the service"

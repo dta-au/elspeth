@@ -1282,7 +1282,23 @@ Options common to all providers:
 | `max_dispatch_delay_ms` | int | No | `5000` | Ceiling for the delay between dispatches |
 | `backoff_multiplier` | float | No | `2.0` | Delay multiplier applied on a capacity error; must be > 1 |
 | `recovery_step_ms` | int | No | `50` | Delay reduction applied after a success |
-| `max_capacity_retry_seconds` | int | No | `3600` | Per-row ceiling on retrying capacity errors |
+| `max_capacity_retry_seconds` | int | No | `3600` | How long one row may wait for a model service that is busy or away |
+
+**When the model service gives no answer**, the row waits in this step and asks
+again. Other rows stay where they are, and the run goes on afterwards.
+
+- The service is busy or away (429, 502, 503, 529, or it cannot be reached): the
+  row waits up to `max_capacity_retry_seconds`.
+- Any other server error, or no answer in time: this can be the fault of one
+  request. The step tries at least three times and stops after ten minutes,
+  unless the service also reports that it is away. With `pool_size` above 1
+  the row waits up to `max_capacity_retry_seconds` here too.
+- With `pool_size: 1` the pauses grow from one second to 30 seconds.
+
+A row that is still without an answer goes to `on_error` with the reason
+`retry_timeout`. `retry.max_attempts` does not limit these tries. It counts
+answers that the step cannot use, such as text where JSON was asked for.
+Stopping the run ends the wait at once.
 
 Pipeline Jinja templates reject power expressions (`**`). An `{% autoescape %}`
 block accepts only a literal `true` or `false`; an expression in that position
