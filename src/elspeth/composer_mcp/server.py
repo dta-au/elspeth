@@ -57,6 +57,7 @@ from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure, is_confined_to_session_state
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
@@ -459,7 +460,7 @@ def _checked_session_id(selector: SessionSelectorArguments) -> str:
 
 def _dispatch_session_tool(
     tool_name: str,
-    arguments: Mapping[str, JsonValue],
+    arguments: UnparsedObject,
     state: CompositionState,
     manager: SessionManager,
     active_checkout_ref: list[SessionCheckout | None],

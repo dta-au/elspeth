@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast
+from typing import TypedDict, cast
 
 from pydantic import BaseModel, JsonValue
 
@@ -30,6 +30,11 @@ type _Path = tuple[str | int, ...]
 type _Supplied = JsonValue | BaseModel | Sequence[BaseModel] | Mapping[str, BaseModel]
 
 
+class AdmittedArgumentsWire(TypedDict):
+    values: dict[str, JsonValue]
+    supplied_paths: list[list[str | int]]
+
+
 @dataclass(frozen=True, slots=True)
 class AdmittedArguments:
     """Detached effective values and the path of every model field the call supplied."""
@@ -40,9 +45,12 @@ class AdmittedArguments:
     def __post_init__(self) -> None:
         freeze_fields(self, "values")
 
-    def to_dict(self) -> dict[str, JsonValue]:
+    def to_dict(self) -> AdmittedArgumentsWire:
         """Return a fresh private document for the scoped operation preimage."""
-        return {"values": encode_response_json(self.values), "supplied_paths": encode_response_json(self.supplied_paths)}
+        return {
+            "values": {key: encode_response_json(value) for key, value in self.values.items()},
+            "supplied_paths": [list(path) for path in self.supplied_paths],
+        }
 
 
 def _supplied_paths(value: _Supplied, prefix: _Path = ()) -> Iterator[_Path]:

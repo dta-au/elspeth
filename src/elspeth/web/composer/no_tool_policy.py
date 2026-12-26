@@ -1353,21 +1353,43 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
     return False
 
 
-def _completed_invocation_payload(invocation: ComposerToolInvocation) -> object:
+@dataclass(frozen=True, slots=True)
+class _CompletedInvocationFacts:
+    succeeded: bool
+    approval_required: bool
+    refusal_detail: str | None
+
+
+def _completed_invocation_facts(invocation: ComposerToolInvocation) -> _CompletedInvocationFacts | None:
     if invocation.status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) and invocation.result_canonical is not None:
-        return canonical_json_loads(invocation.result_canonical)
+        payload = canonical_json_loads(invocation.result_canonical)
+        succeeded = type(payload) is dict and "success" in payload and payload["success"] is True
+        match payload:
+            case {"success": True, "data": {"status": "APPROVAL_REQUIRED"}}:
+                approval_required = True
+            case _:
+                approval_required = False
+        refusal_detail = None
+        if (
+            invocation.status is ComposerToolStatus.FAILED
+            and type(payload) is dict
+            and "success" in payload
+            and payload["success"] is False
+        ):
+            refusal_detail = _tool_failure_detail(payload)
+        return _CompletedInvocationFacts(succeeded, approval_required, refusal_detail)
     return None
 
 
-def _failed_invocation_blocker(invocation: ComposerToolInvocation, payload: object) -> str | None:
+def _failed_invocation_blocker(invocation: ComposerToolInvocation, facts: _CompletedInvocationFacts | None) -> str | None:
     if invocation.status is ComposerToolStatus.ARG_ERROR:
         return f"{invocation.tool_name} failed before mutation ({invocation.error_class}: {invocation.error_message})."
     if invocation.status is ComposerToolStatus.PLUGIN_CRASH:
         return f"{invocation.tool_name} crashed before a safe mutation completed ({invocation.error_class}: {invocation.error_message})."
     if invocation.status is ComposerToolStatus.FAILED:
-        if type(payload) is not dict or "success" not in payload or payload["success"] is not False:
+        if facts is None or facts.refusal_detail is None:
             raise AuditIntegrityError("Failed composer invocation is missing its refusal payload")
-        return f"{invocation.tool_name} returned success=false{_tool_failure_detail(payload)}"
+        return f"{invocation.tool_name} returned success=false{facts.refusal_detail}"
     return None
 
 
@@ -1376,11 +1398,10 @@ def failed_composition_blocker(tool_invocations: tuple[ComposerToolInvocation, .
     for invocation in reversed(tool_invocations):
         if is_discovery_tool(invocation.tool_name):
             continue
-        payload = _completed_invocation_payload(invocation)
-        match payload:
-            case {"success": True, "data": {"status": "APPROVAL_REQUIRED"}} if invocation.status is ComposerToolStatus.SUCCESS:
-                continue
-        blocker = _failed_invocation_blocker(invocation, payload)
+        facts = _completed_invocation_facts(invocation)
+        if facts is not None and facts.approval_required and invocation.status is ComposerToolStatus.SUCCESS:
+            continue
+        blocker = _failed_invocation_blocker(invocation, facts)
         if blocker is not None:
             return blocker
     return None
@@ -1395,16 +1416,11 @@ def blocking_result_from_tool_invocations(tool_invocations: tuple[ComposerToolIn
         # Cause and mask the failed build/edit call before it.
         if is_discovery_tool(invocation.tool_name):
             continue
-        payload = _completed_invocation_payload(invocation)
-        blocker = _failed_invocation_blocker(invocation, payload)
+        facts = _completed_invocation_facts(invocation)
+        blocker = _failed_invocation_blocker(invocation, facts)
         if blocker is not None:
             return blocker
-        if (
-            type(payload) is dict
-            and "success" in payload
-            and payload["success"] is True
-            and invocation.version_after == invocation.version_before
-        ):
+        if facts is not None and facts.succeeded and invocation.version_after == invocation.version_before:
             return f"{invocation.tool_name} succeeded without mutating CompositionState (version stayed {invocation.version_before})."
     return "the model ended the turn without calling any build/edit tool."
 
