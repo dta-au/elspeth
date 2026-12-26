@@ -36,12 +36,14 @@ class OutputStreamGraph:
 
     ``sources_by_stream`` names the sources that publish to a stream. A source
     is no node, so no other index holds it; :func:`producers_into` counts it.
+    ``joins`` names every coalesce and row_union, see :func:`_node_output_streams`.
     """
 
     producers_by_stream: Mapping[str, tuple[NodeSpec, ...]]
     queue_predecessors: Mapping[str, tuple[NodeSpec, ...]]
     consumers_by_stream: Mapping[str, tuple[NodeSpec, ...]]
     sources_by_stream: Mapping[str, tuple[str, ...]]
+    joins: frozenset[str]
 
     def __post_init__(self) -> None:
         freeze_fields(self, "producers_by_stream", "queue_predecessors", "consumers_by_stream", "sources_by_stream")
@@ -112,6 +114,7 @@ class ControlCoverageFinding:
 def build_output_stream_graph(nodes: Sequence[NodeSpec], sources: Mapping[str, SourceSpec]) -> OutputStreamGraph:
     """Build insertion-order-independent queue-aware stream indexes."""
     queue_ids = {node.id for node in nodes if node.node_type == "queue"}
+    joins = frozenset(_connection_name(node.id) for node in nodes if node.node_type in ("coalesce", "row_union"))
     ordinary: dict[str, dict[str, NodeSpec]] = {}
     queue_predecessors: dict[str, dict[str, NodeSpec]] = {queue_id: {} for queue_id in queue_ids}
     consumers: dict[str, dict[str, NodeSpec]] = {}
@@ -138,7 +141,7 @@ def build_output_stream_graph(nodes: Sequence[NodeSpec], sources: Mapping[str, S
         register_first(ordinary, stream, producer)
 
     for node in nodes:
-        for stream in _node_output_streams(node):
+        for stream in _node_output_streams(node, joins):
             register(stream, node)
         for stream in _node_input_streams(node):
             register_first(consumers, stream, node)
@@ -158,6 +161,7 @@ def build_output_stream_graph(nodes: Sequence[NodeSpec], sources: Mapping[str, S
         queue_predecessors={queue_id: tuple(entries[key] for key in sorted(entries)) for queue_id, entries in queue_predecessors.items()},
         consumers_by_stream={stream: tuple(entries[key] for key in sorted(entries)) for stream, entries in consumers.items()},
         sources_by_stream={stream: tuple(names) for stream, names in sources_by_stream.items()},
+        joins=joins,
     )
 
 
@@ -485,7 +489,7 @@ def control_coverage_findings(
                 )
         else:
             protected_fields = _llm_output_fields(node)
-            outputs = _node_output_streams(node)
+            outputs = _node_output_streams(node, graph.joins - sink_streams)
             # Same predicate as before, evaluated per stream instead of through
             # a short-circuiting all(): ``covered`` is still "every authored
             # output stream is post-dominated by the control". The helpers are
@@ -506,11 +510,11 @@ def control_coverage_findings(
             if not outputs or uncovered:
                 # Diagnosis only. The node's own on_error edge is singled out
                 # when it is the SOLE uncovered stream, because that case has
-                # exactly one authorable repair (on_error must name a sink or
-                # 'discard' — engine invariant, core/dag/builder.py:1108 — so
-                # no control can be interposed on an error branch). An
-                # on_error of 'discard' is no output stream and therefore never
-                # lands in ``uncovered``, so a failure elsewhere in the graph
+                # exactly one authorable repair (on_error must name a sink,
+                # 'discard' or the join of its own branch — engine invariant,
+                # core/dag/builder.py — so no control can be interposed on an
+                # error branch). Of these only a sink is an output stream; the
+                # other two never land in ``uncovered``, so a failure elsewhere in the graph
                 # keeps the general reason even when on_error is set.
                 error_route = _connection_name(node.on_error) if node.on_error else None
                 names_error_route = error_route is not None and error_route != _published_name(node) and uncovered == (error_route,)
@@ -685,13 +689,19 @@ def _published_name(node: NodeSpec) -> str | None:
     return published if published is None or node.node_type == "queue" else _connection_name(published)
 
 
-def _node_output_streams(node: NodeSpec) -> tuple[str, ...]:
+def _node_output_streams(node: NodeSpec, joins: frozenset[str] = frozenset()) -> tuple[str, ...]:
     """Every name the step sends rows to, as a run reads it.
 
     ``on_error: discard`` drops the row at every kind of step, also beside an
     output of that name, and the gate route ``fork`` stands for the fork
     branches: neither is a name. A gate route ``discard`` can be one, see
     :func:`_gate_route_drops`.
+
+    ``joins`` are the names of joins that are no output. A step or gate on a
+    branch may name the join that closes it in ``on_error``: a run ends the
+    failed row there as with ``discard``, and the join never gets it. The graph
+    check of a run refuses the name of any other join, and of a join at an
+    aggregation.
     """
     # ``published_success_connection`` is the statement of this rule: an
     # aggregation, a queue or a coalesce without ``on_success`` publishes under
@@ -702,7 +712,8 @@ def _node_output_streams(node: NodeSpec) -> tuple[str, ...]:
         streams.append(published)
     if node.on_error:
         error_route = _connection_name(node.on_error)
-        if error_route != _DISCARD:
+        ends_at_its_join = error_route in joins and node.node_type in ("transform", "gate")
+        if error_route != _DISCARD and not ends_at_its_join:
             streams.append(error_route)
     if node.routes:
         streams.extend(destination for destination in node.routes.values() if destination != _FORK or not node.fork_to)
@@ -1013,7 +1024,7 @@ def _consumer_proves_output_control(
     )
     if translated_fields is None:
         return False
-    outputs = _node_output_streams(consumer)
+    outputs = _node_output_streams(consumer, graph.joins - sink_streams)
     return bool(outputs) and all(
         _gate_route_drops(consumer, stream, graph, sink_streams)
         or _stream_proves_output_control(

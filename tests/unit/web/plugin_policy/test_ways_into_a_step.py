@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 import pytest
+from tests.integration.web.test_execute_stored_workflow_required_control import _accepted
 
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
@@ -16,16 +17,24 @@ from elspeth.core.dynaconf_normalization import lowercase_schema_keys, output_na
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.required_controls import required_control_refusal
-from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
+from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
+    model_choice_artifact_hash,
+    prompt_review_anchor_hash_from_options,
+)
 from elspeth.web.plugin_policy.coverage import (
     ControlCoverageFinding,
     _node_input_streams,
     _node_output_streams,
     build_output_stream_graph,
     control_coverage_findings,
+    direct_queue_sources_text,
+    producers_into,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.validation import _control_coverage_finding
@@ -535,16 +544,20 @@ def test_a_gate_route_counts_as_written(name: str) -> None:
         _run_settings(state)
 
 
-def _errors_before_a_run(state: CompositionState, data_dir: Path) -> list[str | None]:
-    """The steps the check before a run names for the required control, for a draft as it is read from the store."""
-    result = validate_pipeline_for_trained_operator(
+def _check_before_a_run(state: CompositionState, data_dir: Path) -> ValidationResult:
+    """The answer of the check before a run, for a draft as it is read from the store."""
+    return validate_pipeline_for_trained_operator(
         CompositionState.from_dict(state.to_dict()),
         SimpleNamespace(data_dir=data_dir),
         yaml_generator,
         plugin_snapshot=_snapshot_that_requires(SAFETY),
         session_id="session",
     )
-    return [error.component_id for error in result.errors if error.error_code == "required_control_coverage"]
+
+
+def _errors_before_a_run(state: CompositionState, data_dir: Path) -> list[str | None]:
+    """The steps that check names for the required control."""
+    return [error.component_id for error in _check_before_a_run(state, data_dir).errors if error.error_code == "required_control_coverage"]
 
 
 @pytest.mark.parametrize("name", ["side", "discard\n", "safe_in\n", "stop\n"])
@@ -567,6 +580,84 @@ def test_the_check_before_a_run_counts_an_output_written_in_capitals(tmp_path: P
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
 
     assert _errors_before_a_run(_answers_sent_to("discard", "gate_route", "DISCARD"), tmp_path) == ["model"]
+
+
+def _failed_rows_to_the_closer(
+    kind: JoinKind, closer: str, *, inside: bool = True, outputs: tuple[str, ...] = ("main",)
+) -> CompositionState:
+    """The LLM step stands on a branch of the join or before the fork, and its ``on_error`` names the join."""
+    model = replace(_llm("a", "a_out") if inside else _llm("rows", "answers"), on_error=closer)
+    fork = _gate("rows" if inside else "answers", fork_to=("a", "b"), routes={"true": "fork", "false": "fork"})
+    other = (_plain("plain_b", "b", "b_out"),) if inside else (_plain("plain_a", "a", "a_out"), _plain("plain_b", "b", "b_out"))
+    join = replace(_join(kind, {"a": "a_out", "b": "b_out"}, "a"), id=closer)
+    after = _safety(closer if kind == "coalesce" else "joined", "main")
+    return _draft({"source": "rows"}, model, fork, join, after, *other, outputs=outputs)
+
+
+def _errors_of_a_ready_draft(state: CompositionState, data_dir: Path) -> list[str]:
+    """Every error of the check before a run, once the reviews of the LLM step are accepted and the files are in place."""
+    rows = data_dir / "blobs" / "session" / "rows.csv"
+    rows.parent.mkdir(parents=True, exist_ok=True)
+    rows.write_text("text\nhello\n")
+    (data_dir / "outputs" / "session").mkdir(parents=True, exist_ok=True)
+    sources = {name: replace(source, options={**source.options, "path": str(rows)}) for name, source in state.sources.items()}
+    outputs = tuple(
+        replace(output, options={**output.options, "path": str(data_dir / "outputs" / "session" / f"{output.name}.jsonl")})
+        for output in state.outputs
+    )
+    options = {key: value for key, value in _llm("rows").options.items() if key != "api_key"}
+    options |= {"provider": "bedrock", "model": "bedrock/example.model-v1:0"}
+    prompt_hash = prompt_review_anchor_hash_from_options(options)
+    assert prompt_hash is not None
+    options[INTERPRETATION_REQUIREMENTS_KEY] = [
+        _accepted("llm_prompt_template", options["prompt_template"], prompt_hash),
+        _accepted("llm_model_choice", options["model"], model_choice_artifact_hash(options["model"])),
+    ]
+    nodes = tuple(replace(node, options=options) if node.id == "model" else node for node in state.nodes)
+    ready = replace(state, sources=sources, nodes=nodes, outputs=outputs)
+    return [error.message for error in _check_before_a_run(ready, data_dir).errors]
+
+
+def _ways_into(node_id: str, state: CompositionState) -> list[str | None]:
+    [node] = [node for node in state.nodes if node.id == node_id]
+    return [way.id if way else None for way in producers_into(node, build_output_stream_graph(state.nodes, state.sources))]
+
+
+@JOINS
+@pytest.mark.parametrize("closer", ["stop", "union"])
+def test_failed_rows_that_end_at_the_closer_of_their_branch_need_no_control(
+    kind: JoinKind, closer: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
+    state = _failed_rows_to_the_closer(kind, closer)
+
+    assert control_coverage_findings(state, SAFETY) == ()
+    assert _errors_of_a_ready_draft(state, tmp_path) == []
+    assert _ways_into(closer, state) == ["model", "plain_b"]
+    assert _ways_into("safety", state) == [closer]
+    # The answers themselves still need it, and so do failed rows that reach an output.
+    unsafe = tuple(replace(node, plugin="passthrough", options=OBSERVED) if node.id == "safety" else node for node in state.nodes)
+    assert control_coverage_findings(replace(state, nodes=unsafe), SAFETY) != ()
+    assert control_coverage_findings(_failed_rows_to_the_closer(kind, closer, outputs=("main", closer)), SAFETY) != ()
+
+
+@JOINS
+def test_failed_rows_sent_to_a_closer_from_outside_its_branches_are_refused_by_the_graph(
+    kind: JoinKind, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
+
+    [message] = _errors_of_a_ready_draft(_failed_rows_to_the_closer(kind, "union", inside=False), tmp_path)
+
+    assert "'model' is not inside that closer's bound region" in message
+
+
+@pytest.mark.parametrize(("node_type", "may_end_there"), [("transform", True), ("gate", True), ("aggregation", False)])
+def test_a_step_and_a_gate_may_name_a_closer_and_an_aggregation_may_not(node_type: NodeType, may_end_there: bool) -> None:
+    """At an aggregation a run knows only outputs, so the name stays one that needs the control."""
+    node = replace(_plain("step", "a", "a_out"), node_type=node_type, on_error="union")
+
+    assert ("union" not in _node_output_streams(node, frozenset({"union"}))) is may_end_there
 
 
 def test_a_queue_fed_by_sources_alone_is_not_covered() -> None:
@@ -664,7 +755,11 @@ def test_a_step_nothing_feeds_is_not_covered(steps: tuple[NodeSpec, ...]) -> Non
     ],
 )
 def test_error_and_quarantine_routes_cannot_lead_back_into_the_graph(state: CompositionState) -> None:
-    """Coverage does not ask about these ways, because no such draft is valid."""
+    """Coverage does not ask about these ways, because no such draft is valid.
+
+    ``on_error`` may name an output or the join that closes the branches the
+    step stands on. At that join the failed row ends and goes no further.
+    """
     assert any("on_error" in message or "on_validation_failure" in message for message in _wiring_errors(state))
 
 
@@ -778,6 +873,13 @@ def test_the_finding_names_a_few_sources_and_counts_the_rest() -> None:
 
     assert message.count("into queue 'q'") == 3
     assert "and 6 more" in message
+
+
+def test_a_queue_and_source_that_two_steps_report_are_named_once() -> None:
+    text = direct_queue_sources_text([("q", "direct"), ("q", "other"), ("q", "direct")])
+
+    assert text.count("source 'direct' into queue 'q'") == text.count("source 'other' into queue 'q'") == 1
+    assert "more" not in text
 
 
 def test_an_edit_that_adds_such_a_source_is_refused_with_both_names() -> None:

@@ -93,7 +93,7 @@ or an image.
   it again. A credential that is only missing ends no run: the run waits and
   continues once the credential is back, or until its user cancels it.
 - **Where the prompt shield is required, send every source that feeds a queue before an LLM step through it,** or put
-  one shield behind the queue. The run is refused otherwise, and the message names the queue and the source.
+  one shield behind the queue. The run is refused otherwise. The message names up to three pairs of queue and source.
 - **Names of sources, queues and outputs, and the labels and destinations of gate routes, may not end with a line
   break.** Such a settings file is refused.
 - **Where content safety is required, every output that the answers of an LLM step reach needs it.** The run is
