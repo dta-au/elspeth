@@ -524,7 +524,7 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "web_scrape_private_network_not_allowed": "The deployment does not allow authoring private-network access for web_scrape.",
         # Preview's bounded source proof.
         "aggregation_numeric_value_field_type_mismatch_against_source_schema": (
-            "A plugin's numeric value_field receives strings unchanged from an observed-mode CSV source. "
+            "An observed-mode CSV source delivers text for the numeric value_field of a plugin, and a row that arrives with text fails there. "
             "With severity blocking no row can get through; with severity warning other rows may."
         ),
         "csv_duplicate_headers": "The CSV header row or declared columns repeat an identical value before normalization.",
@@ -532,7 +532,8 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "csv_source_blob_header_mismatch": "The bound CSV header has no matching column for a required field, and the source discards rows that fail validation.",
         "csv_source_field_resolution_error": "CSV inspection, header normalization, or field mapping failed, or the source schema declaration could not be parsed.",
         "declared_input_type_mismatch_against_source_schema": (
-            "A transform or output declares a concrete non-string type for a field that flows unchanged from an observed-mode CSV source. "
+            "A transform or output declares a concrete non-string type for a field that an observed-mode CSV source delivers as text, "
+            "and a row that arrives with text fails there. "
             "With severity blocking no row can get through; with severity warning other rows may."
         ),
         "gate_expression_preview_memory_exhaustion": "Evaluating the gate expression during source preview exhausted its memory budget.",

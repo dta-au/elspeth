@@ -36,6 +36,7 @@ _NO_SUCH_COLUMN = [
     pytest.param(_FILE, {"field_mapping": {"Order Status": "state"}}, id="the header as written, not its name in the run"),
     pytest.param(_FILE, {"field_mapping": {"id": "order_status"}}, id="two columns get one name"),
     pytest.param(b"1,ok\n", {"columns": ["id", "status"], "field_mapping": {"nope": "x"}}, id="declared columns"),
+    pytest.param(b'\xef\xbb\xbf"last, first",who\n1,a\n', {"field_mapping": {"nope": "x"}}, id="byte order mark before a quoted name"),
     pytest.param(
         _FILE,
         {"field_mapping": {"nope": "x"}, "schema": {"mode": "flexible", "fields": ["id: str?"]}},
@@ -76,3 +77,51 @@ async def test_a_mapping_of_a_column_of_the_file_runs(tmp_path: Path) -> None:
     assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202)
     assert outcome.run is not None and outcome.run["status"] == "completed", outcome.run
     assert outcome.values("rows", "state") == ["ok", "late"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", [None, "utf-8", "utf-8-sig"])
+async def test_a_byte_order_mark_before_a_quoted_name_is_no_part_of_it(tmp_path: Path, encoding: str | None) -> None:
+    options: dict[str, Any] = {"field_mapping": {"last_first": "person"}} | ({} if encoding is None else {"encoding": encoding})
+
+    outcome = await validate_and_run(tmp_path, b'\xef\xbb\xbf"last, first",who\n1,a\n', options=options)
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202)
+    assert outcome.run is not None and outcome.run["status"] == "completed", outcome.run
+    assert outcome.values("rows", "person") == ["1"]
+
+
+def _behind_a_long_line(header: bytes) -> bytes:
+    """The check reads 8,192 bytes, of which the last five are the first five of ``header``."""
+    return b"x" * 8_186 + b"\n" + header + b"\n1,2\n"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_name_that_the_check_reads_only_in_part_is_not_a_repeated_one(tmp_path: Path) -> None:
+    outcome = await validate_and_run(tmp_path, _behind_a_long_line(b"id,id2"), options={"skip_rows": 1})
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202)
+    assert outcome.run is not None and outcome.run["status"] == "completed", outcome.run
+    assert outcome.values("rows", "id2") == ["2"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checked", [True, False])
+async def test_a_repeated_name_that_the_check_reads_whole_ends_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checked: bool
+) -> None:
+    if not checked:
+        monkeypatch.setattr(generation, "compute_proof_diagnostics", lambda state, *, context: generation.ProofEvaluated(()))
+
+    outcome = await validate_and_run(tmp_path, b"x\nid,id\n1,2\n", options={"skip_rows": 1})
+
+    if checked:
+        assert (outcome.validation["is_valid"], outcome.execute_status) == (False, 422)
+        assert "csv_duplicate_headers" in outcome.blocking_codes
+    else:
+        assert outcome.run is not None and outcome.run["status"] == "empty", outcome.run
+        assert outcome.run["accounting"]["source"]["rows_rejected"] == 1
+        assert not any(outcome.outputs.values())

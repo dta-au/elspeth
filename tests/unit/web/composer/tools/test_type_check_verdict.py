@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from dataclasses import replace
+from functools import partial
 from typing import Any
 from unittest.mock import patch
 
@@ -64,9 +66,42 @@ def _found(
     typed_output: bool = False,
     plugin: str = "csv",
     on_success: str = "rows",
-    budget: generation._DeclaredInputTypeProofBudget | None = None,
+    filename: str = "a.csv",
 ) -> list[tuple[str, str]]:
     """``(step or output, severity)`` of each type finding over ``content``."""
+    found = []
+    for finding in _diagnostics(
+        content,
+        *nodes,
+        other_sources=other_sources,
+        on_validation_failure=on_validation_failure,
+        typed_output=typed_output,
+        plugin=plugin,
+        on_success=on_success,
+        filename=filename,
+    ):
+        if finding["code"] in _CODES:
+            locator = finding["evidence_locator"]
+            blocks = finding["severity"] == "blocking"
+            assert ("the run cannot succeed" in finding["message"]) is blocks
+            assert ("does not stop the run" in finding["message"]) is not blocks
+            found.append((locator["output_name"] if "output_name" in locator else locator["node_id"], finding["severity"]))
+        else:
+            assert finding["severity"] != "blocking", finding
+    return found
+
+
+def _diagnostics(
+    content: bytes,
+    *nodes: NodeSpec,
+    other_sources: Mapping[str, SourceSpec] | None = None,
+    on_validation_failure: str = "discard",
+    typed_output: bool = False,
+    plugin: str = "csv",
+    on_success: str = "rows",
+    filename: str = "a.csv",
+) -> tuple[Mapping[str, Any], ...]:
+    """Everything that the check says about a pipeline over ``content``."""
     source = SourceSpec(
         plugin=plugin,
         on_success=on_success,
@@ -88,7 +123,7 @@ def _found(
     digest = hashlib.sha256(content).hexdigest()
     metadata: Any = {
         "id": _BLOB_ID,
-        "filename": "a.csv",
+        "filename": filename,
         "mime_type": "text/csv",
         "status": "ready",
         "content_hash": digest,
@@ -97,26 +132,9 @@ def _found(
     blob = generation.ResolvedProofBlob(
         metadata=metadata, verified_prefix=content[: 8 * 1024], verified_content_hash=digest, total_size_bytes=len(content)
     )
-    diagnostics = generation._compute_proof_diagnostics_for_source(
-        state,
-        walks=generation._ProofWalks(state),
-        source_name="main",
-        source=source,
-        blob_id=_BLOB_ID,
-        blob_resolver=lambda _blob_id: blob,
-        declared_input_type_budget=budget or generation._DeclaredInputTypeProofBudget(),
-    )
-    findings = []
-    for found in diagnostics:
-        if found["code"] in _CODES:
-            locator = found["evidence_locator"]
-            blocks = found["severity"] == "blocking"
-            assert ("the run cannot succeed" in found["message"]) is blocks
-            assert ("does not stop the run" in found["message"]) is not blocks
-            findings.append((locator["output_name"] if "output_name" in locator else locator["node_id"], found["severity"]))
-        else:
-            assert found["severity"] != "blocking", found
-    return findings
+    result = generation.compute_proof_diagnostics(state, context=generation._AuthoritativeProofContext(resolve=lambda _: blob))
+    assert isinstance(result, generation.ProofEvaluated)
+    return result.diagnostics
 
 
 @pytest.mark.parametrize("content", [_FILE, _LONGER_THAN_THE_SAMPLE])
@@ -254,17 +272,74 @@ def test_a_circle_of_steps_ends_the_search() -> None:
     assert _found(_LONGER_THAN_THE_SAMPLE, *nodes) == [("typed", "blocking")]
 
 
-def test_another_source_over_a_csv_file_has_no_columns_of_text() -> None:
-    assert _found(_FILE, _typed(), plugin="text") == []
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [("a.csv", b"id,ID\n3,4\n5\n"), ("a.json", b"[{"), ("a.jsonl", b"{}\n1\n"), ("a.txt", b"id\n3\n")],
+)
+def test_a_text_source_reads_lines_whatever_the_file_is_called(filename: str, content: bytes) -> None:
+    assert _diagnostics(content, _typed(), plugin="text", filename=filename) == ()
+
+
+@pytest.mark.parametrize("condition", ["row['status']", "len(row['status'])"])
+def test_a_row_whose_result_names_no_route_ends_at_the_gate(condition: str) -> None:
+    gate = replace(_gate(condition, "to_typed", "rest"), routes={"ok": "to_typed", "never": "rest"})
+    assert _found(_FILE, gate, _typed("to_typed")) == [("typed", "blocking")]
+
+
+def test_each_label_leads_to_its_own_route() -> None:
+    gate = replace(_gate("row['status']", "", ""), routes={"ok": "left", "late": "right"})
+    assert _found(_FILE, gate, _typed("left"), _step("copy", "right", "rest")) == [("typed", "warning")]
+    assert _found(_FILE, replace(gate, routes={"never": "right", "ok": "left"}), _typed("left"), _step("copy", "right", "rest")) == [
+        ("typed", "blocking")
+    ]
+
+
+@pytest.mark.parametrize("content", [_FILE, _LONGER_THAN_THE_SAMPLE])
+@pytest.mark.parametrize(("condition", "severity"), [("True", "blocking"), ("False", "warning"), ("row['id'] != 'none'", None)])
+def test_a_constant_condition_sends_each_row_the_same_way(content: bytes, condition: str, severity: str | None) -> None:
+    unknown = "blocking" if content == _FILE else "warning"
+    assert _found(content, _gate(condition, "to_typed", "rest"), _typed("to_typed")) == [("typed", severity or unknown)]
+
+
+def _numbers(count: int) -> tuple[bytes, list[str]]:
+    names = [f"f{number}" for number in range(count)]
+    return ("id," + ",".join(names) + "\n" + "x," + ",".join("5" for _ in names) + "\n").encode(), names
+
+
+def _wide(names: list[str], reads: str, to: str) -> NodeSpec:
+    return _step("wide", reads, to, schema={"mode": "flexible", "fields": [f"{name}: int" for name in names]})
 
 
 @pytest.mark.parametrize(("condition", "severity"), [("row['f0'] == 'never'", "warning"), ("row['f0'] != 'never'", "blocking")])
-def test_only_blocking_findings_count_towards_their_limit(condition: str, severity: str) -> None:
-    limit = generation._MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS
-    names = [f"f{number}" for number in range(limit + 1)]
-    content = (",".join(names) + "\n" + ",".join("5" for _ in names) + "\n").encode()
-    step = _step("typed", "to_typed", "out", schema={"mode": "flexible", "fields": [f"{name}: int" for name in names]})
-    budget = generation._DeclaredInputTypeProofBudget()
-    assert _found(content, _gate(condition, "to_typed", "rest"), step, budget=budget) == [("typed", severity)] * limit
-    blocks = severity == "blocking"
-    assert (budget.exhausted, budget.diagnostics_remaining) == (blocks, 0 if blocks else limit)
+def test_the_list_is_short_and_says_how_much_it_leaves_out(condition: str, severity: str) -> None:
+    content, names = _numbers(generation._MAX_LISTED_TYPE_FINDINGS + 3)
+    nodes = (_gate(condition, "to_wide", "rest"), _wide(names, "to_wide", "out"))
+    assert _found(content, *nodes) == [("wide", severity)] * generation._MAX_LISTED_TYPE_FINDINGS
+    messages = [finding["message"] for finding in _diagnostics(content, *nodes) if finding["code"] in _CODES]
+    assert [message.endswith(" Further findings of this kind, not listed: 3.") for message in messages] == [False] * 15 + [True]
+
+
+def test_what_refuses_the_pipeline_is_listed_before_what_may_not_happen() -> None:
+    content, names = _numbers(generation._MAX_LISTED_TYPE_FINDINGS)
+    nodes = (
+        _gate("True", "fork", "fork", fork_to=("a", "b")),
+        _step("convert", "a", "both", plugin="type_coerce", conversions=[{"field": name, "to": "int"} for name in names]),
+        _step("copy", "b", "both"),
+        _node("both", "queue", "both"),
+        _wide(names, "both", "next"),
+        _typed("next"),
+    )
+    assert _found(content, *nodes) == [("wide", "warning")] * (len(names) - 1) + [("typed", "blocking")]
+
+
+@pytest.mark.parametrize(("limit", "complete"), [(2, False), (3, True)])
+def test_a_check_that_stops_at_its_limit_says_so_and_refuses_nothing_for_it(
+    monkeypatch: pytest.MonkeyPatch, limit: int, complete: bool
+) -> None:
+    monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", partial(generation._DeclaredInputTypeProofBudget, limit))
+    content, names = _numbers(3)
+    convert = _step("convert", "rows", "next", plugin="type_coerce", conversions=[{"field": name, "to": "int"} for name in names])
+    diagnostics = _diagnostics(content, convert, _wide(names, "next", "out"))
+    assert not [finding for finding in diagnostics if finding["severity"] == "blocking"]
+    stopped = [finding for finding in diagnostics if finding["evidence_locator"]["source"] == "pipeline"]
+    assert [(finding["code"], finding["severity"]) for finding in stopped] == ([] if complete else [("source_inspection_warning", "info")])

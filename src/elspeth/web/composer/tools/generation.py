@@ -68,6 +68,7 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
     inspect_json_source_content,
+    inspect_text_source_content,
     runtime_resolved_observed_headers,
 )
 from elspeth.web.composer.state import (
@@ -2891,8 +2892,14 @@ _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 _MAX_PROOF_BLOB_SOURCES: Final[int] = 256
-_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS: Final[int] = 256
-_MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS: Final[int] = 16
+_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS: Final[int] = 10_000
+_MAX_LISTED_TYPE_FINDINGS: Final[int] = 16
+_TYPE_FINDING_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "aggregation_numeric_value_field_type_mismatch_against_source_schema",
+        "declared_input_type_mismatch_against_source_schema",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3627,15 +3634,16 @@ def _probe_written_field_types(plugin: str, options: Mapping[str, Any]) -> _Tran
 
 
 class _ProofWalks:
-    """Share the graph and each configured transform's answer across one request."""
+    """Share the graph and the answers of each transform and each field walk across one request."""
 
-    __slots__ = ("resolver", "transforms")
+    __slots__ = ("fields", "resolver", "transforms")
 
     def __init__(self, state: CompositionState) -> None:
         self.resolver = ProducerResolver.build(
             source=None, sources=state.sources, nodes=state.nodes, sink_names=frozenset(output.name for output in state.outputs)
         )
         self.transforms: dict[str, _TransformProof | None] = {}
+        self.fields: dict[tuple[str, str, _FieldProof], tuple[Callable[..., bool], Callable[..., bool]]] = {}
 
 
 # "some_value": at least one way delivers the source's own value.
@@ -3663,6 +3671,9 @@ def _field_preservation_walker(
     overwrite, delete, or synthesize the field, so the proof step abstains
     instead of emitting a false positive.
     """
+    walk = (source_name, field_name, proof)
+    if walk in walks.fields:
+        return walks.fields[walk]
     resolver = walks.resolver
     target_source_id = source_producer_id(source_name)
     # One producer has one field-preservation answer for this walker (the
@@ -3738,7 +3749,8 @@ def _field_preservation_walker(
             return False
         return _producer_preserves_field(producer, visiting=visiting)
 
-    return _producer_preserves_field, _connection_preserves_field
+    walks.fields[walk] = (_producer_preserves_field, _connection_preserves_field)
+    return walks.fields[walk]
 
 
 def _source_field_reaches_connection_without_type_change(
@@ -3958,7 +3970,10 @@ def _no_row_gets_past(
             if reader.id in steps:
                 continue
             if reader.node_type == "gate":
-                targets = _gate_targets(reader, row, parsers[reader.id]) if row is not None and reader.id in parsers else None
+                parser = parsers[reader.id] if reader.id in parsers else None
+                # A constant condition reads no row, so any row shows what it does with an unknown one.
+                known = sample.rows[0] if row is None and parser is not None and parser.is_constant_expression() else row
+                targets = _gate_targets(reader, known, parser) if known is not None and parser is not None else None
                 pending.extend((target, row) for target in (_all_gate_targets(reader) if targets is None else targets))
                 continue
             published = published_success_connection(reader)
@@ -3990,7 +4005,8 @@ def _gate_targets(gate: NodeSpec, row: PipelineRow, parser: ExpressionParser) ->
     label = ("true" if result else "false") if type(result) is bool else result
     routes = gate.routes or {}
     if type(label) is not str or label not in routes:
-        return None
+        # The gate counts a result that names no route as a failed condition.
+        return ()
     return tuple(gate.fork_to or ()) if routes[label] == "fork" else (routes[label],)
 
 
@@ -4016,10 +4032,9 @@ class _DeclaredConcreteFields:
 
 @dataclass(slots=True)
 class _DeclaredInputTypeProofBudget:
-    """Request-wide bounds for the observed-CSV declared-input proof arm."""
+    """How many declared input types one request compares with the CSV text; the number was measured (0.6 s at most)."""
 
     checks_remaining: int = _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS
-    diagnostics_remaining: int = _MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS
     exhausted: bool = False
 
 
@@ -4119,11 +4134,6 @@ def _declared_input_type_diagnostics_for_observed_csv(
             severity = _csv_field_severity(walks, node.input, source_name=source_name, field_name=field_def.name)
             if severity is None:
                 continue
-            if severity == "blocking":
-                if budget.diagnostics_remaining == 0:
-                    budget.exhausted = True
-                    return diagnostics
-                budget.diagnostics_remaining -= 1
             diagnostics.append(
                 _mismatch_diagnostic(
                     component_kind="Transform",
@@ -4147,11 +4157,6 @@ def _declared_input_type_diagnostics_for_observed_csv(
             severity = _csv_field_severity(walks, output.name, source_name=source_name, field_name=field_def.name, sink=True)
             if severity is None:
                 continue
-            if severity == "blocking":
-                if budget.diagnostics_remaining == 0:
-                    budget.exhausted = True
-                    return diagnostics
-                budget.diagnostics_remaining -= 1
             diagnostics.append(
                 _mismatch_diagnostic(
                     component_kind="Output",
@@ -4257,7 +4262,16 @@ def _compute_proof_diagnostics_for_source(
         total_size_bytes=total_size_bytes,
     )
     json_inspection: ConfiguredJsonInspection | None = None
-    if source.plugin == "csv":
+    if source.plugin == "text":
+        # It reads the lines of any file, also of one whose name promises columns or records.
+        facts = inspect_text_source_content(
+            content=content,
+            filename=blob["filename"],
+            mime_type=blob["mime_type"],
+            content_hash=blob["content_hash"],
+            total_size_bytes=total_size_bytes,
+        )
+    elif source.plugin == "csv":
         # ``source.options`` is composer/user-authored config re-read from
         # persisted session state — Tier-3 origin (see the long note on the
         # ``get_raw_schema_config`` catch below). ``_csv_source_delimiter`` /
@@ -4494,7 +4508,6 @@ def _compute_proof_diagnostics_for_source(
                 rows=rows,
                 inferred_types=facts.inferred_types,
             )
-            blockers_left = declared_input_type_budget.diagnostics_remaining
             declared_findings = _declared_input_type_diagnostics_for_observed_csv(
                 state,
                 source_name,
@@ -4504,12 +4517,7 @@ def _compute_proof_diagnostics_for_source(
                 inferred_types=facts.inferred_types,
                 budget=declared_input_type_budget,
             )
-            findings = _with_run_verdict([*batch_findings, *declared_findings], state=state, source=source, sample=sample)
-            if not any(finding["severity"] == "blocking" for finding in findings):
-                # The limit is one of blockers, so what became a warning does not count.
-                declared_input_type_budget.diagnostics_remaining = blockers_left
-                declared_input_type_budget.exhausted = declared_input_type_budget.checks_remaining == 0
-            diagnostics.extend(findings)
+            diagnostics.extend(_with_run_verdict([*batch_findings, *declared_findings], state=state, source=source, sample=sample))
 
     # 3. Warn about links in text when no compatible HTTP fetcher is downstream.
     #    Each line is valid text. Only the request tells us whether to fetch the page.
@@ -4554,10 +4562,7 @@ def _compute_proof_diagnostics_for_source(
     #    re-uploaded. Explicit unique ``columns`` are a valid alternative only
     #    when the repeated first row is data from a genuinely headerless file.
     for warning in facts.warnings:
-        if warning.startswith("csv_duplicate_headers:"):
-            if source.plugin != "csv":
-                # Another source, such as text, reads a .csv file in its own way.
-                continue
+        if source.plugin == "csv" and warning.startswith("csv_duplicate_headers:"):
             # Do not relay the warning verbatim. ``facts`` comes from bounded
             # source bytes, and a malformed/headerless CSV can make its first
             # data row look like headers. Recompute only structural facts at
@@ -4635,6 +4640,21 @@ def _compute_proof_diagnostics_for_source(
         )
 
     return diagnostics
+
+
+def _with_listed_type_findings(diagnostics: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Shorten the list of type findings after the verdict, those that refuse the pipeline first, and say how many are left out."""
+    found = [index for index, diagnostic in enumerate(diagnostics) if diagnostic["code"] in _TYPE_FINDING_CODES]
+    left_out = set(sorted(found, key=lambda index: diagnostics[index]["severity"] != "blocking")[_MAX_LISTED_TYPE_FINDINGS:])
+    if not left_out:
+        return diagnostics
+    last = max(set(found) - left_out)
+    note = f" Further findings of this kind, not listed: {len(left_out)}."
+    return [
+        {**diagnostic, "message": diagnostic["message"] + note} if index == last else diagnostic
+        for index, diagnostic in enumerate(diagnostics)
+        if index not in left_out
+    ]
 
 
 def _attribute_proof_diagnostic_to_source(
@@ -4765,23 +4785,20 @@ def compute_proof_diagnostics(
             declared_input_type_budget=declared_input_type_budget,
         )
         diagnostics.extend(_attribute_proof_diagnostic_to_source(diagnostic, source_name=source_name) for diagnostic in source_diagnostics)
-        if declared_input_type_budget.exhausted:
-            diagnostics.append(
-                _blocking_diagnostic(
-                    code="source_inspection_failed",
-                    message=("Declared-input type proof exceeded its bounded request budget; no partial proof was admitted."),
-                    suggested_repair=(
-                        "Reduce the number of observed CSV sources or concretely typed consumer fields, "
-                        "partition the pipeline, then re-run preview_pipeline."
-                    ),
-                    evidence_locator={
-                        "source": "pipeline",
-                        "max_declared_input_type_checks": _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS,
-                        "max_declared_input_type_diagnostics": _MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS,
-                    },
-                )
-            )
-            break
+    diagnostics = _with_listed_type_findings(diagnostics)
+    if declared_input_type_budget.exhausted:
+        diagnostics.append(
+            {
+                "code": "source_inspection_warning",
+                "severity": "info",
+                "message": (
+                    f"The first {_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS} declared input types were compared with the CSV text; "
+                    "the other steps and outputs were not. This does not stop the run."
+                ),
+                "suggested_repair": None,
+                "evidence_locator": {"source": "pipeline", "max_declared_input_type_checks": _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS},
+            }
+        )
     if any(d["code"] == "source_blob_unavailable" and d["severity"] == "blocking" for d in diagnostics):
         return ProofUnavailable(tuple(diagnostics))
     return ProofEvaluated(tuple(diagnostics))

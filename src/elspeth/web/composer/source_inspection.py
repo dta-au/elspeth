@@ -237,6 +237,17 @@ def inspect_csv_source_content(
     )
 
 
+def inspect_text_source_content(
+    *, content: bytes, filename: str, mime_type: str, content_hash: str | None, total_size_bytes: int
+) -> SourceInspectionFacts:
+    """Inspect blob bytes as the text source reads them: lines, whatever the file's name and type say."""
+    inspected = content[:_MAX_BYTES]
+    identity = _redacted_identity(
+        filename=filename, mime_type=mime_type, byte_size=total_size_bytes, blob_id=None, content_hash=content_hash
+    )
+    return _inspect_text(inspected, identity, (0, len(inspected)))
+
+
 @dataclass(frozen=True, slots=True)
 class ConfiguredJsonInspection:
     """Selected runtime records, without promoting a sampled key union to a guarantee."""
@@ -623,7 +634,7 @@ def _inspect_csv(
         text, bom_encoding = _decode_csv_sample(sample)
     else:
         try:
-            text = sample.decode(encoding, errors="replace")
+            text = sample.decode(decoding_codec(encoding), errors="replace")
         except LookupError as exc:
             raise ValueError("CSV source encoding is unknown") from exc
         bom_encoding = None
@@ -766,7 +777,9 @@ def _inspect_csv(
     # the blob metadata-only boundary in a warning copied to model diagnostics
     # or persisted in inspection state. Do not fabricate a
     # disambiguated key here.
-    if len(set(headers)) < len(headers):
+    # A name that the prefix cuts is not known, so it repeats none.
+    header_is_cut = columns is None and rows[0] is uncertain_tail
+    if not header_is_cut and len(set(headers)) < len(headers):
         counts = Counter(headers)
         duplicate_values = {name for name, count in counts.items() if count > 1}
         duplicate_positions = [index for index, name in enumerate(headers, start=1) if name in duplicate_values]

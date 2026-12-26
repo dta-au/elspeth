@@ -469,13 +469,7 @@ def test_text_source_with_csv_named_blob_does_not_require_csv_header_normalizati
 
         diagnostics = data["proof_diagnostics"]
         assert _HEADER_RESOLUTION_ERROR_CODE not in [item["code"] for item in diagnostics]
-        advisory = [
-            item
-            for item in diagnostics
-            if item["code"] == "source_inspection_warning" and item["message"].startswith("csv_field_normalization_failed:")
-        ]
-        assert len(advisory) == 1
-        assert advisory[0]["severity"] == "info"
+        assert [item for item in diagnostics if item["code"] == "source_inspection_warning"] == []
         assert data["preview_is_valid"] is True
     finally:
         engine.dispose()

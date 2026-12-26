@@ -937,3 +937,21 @@ reasons:
     count: 1
     reason: >-
       Overrides PluginContext.record_validation_error, which takes any rejected value. The sample reads no field of it.
+  - file: src/elspeth/web/composer/tools/generation.py
+    context: _with_listed_type_findings
+    position: param:diagnostics
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to one type for every finding of the preview. The list also holds the findings
+      of the checks that build plain mappings; the type findings among them are already built as _DiagnosticPayload.
+  - file: src/elspeth/web/composer/tools/generation.py
+    context: _with_listed_type_findings
+    position: return
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to one type for every finding of the preview. The same list as the parameter,
+      shortened.

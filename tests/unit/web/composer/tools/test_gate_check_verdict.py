@@ -282,7 +282,7 @@ def test_queue_inputs_warn_only_for_unchanged_csv_values(code: str, other_csv: b
 
 
 def test_warnings_about_many_declared_fields_never_refuse_the_pipeline() -> None:
-    names = [f"n{number}" for number in range(generation._MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS + 1)]
+    names = [f"n{number}" for number in range(generation._MAX_LISTED_TYPE_FINDINGS + 1)]
     content = (",".join(names) + "\n" + ",".join("5" for _ in names) + "\n").encode()
     schema = {"mode": "flexible", "fields": [f"{name}: int" for name in names]}
     copy = replace(_transform("passthrough", {"schema": schema}, reads="inbound", on_success="out"), id="copy")
@@ -295,7 +295,9 @@ def test_warnings_about_many_declared_fields_never_refuse_the_pipeline() -> None
     state, blob = _source_and_blob(
         content, _node("inbound", "queue", "inbound"), copy, on_success="inbound", other_sources={"other": numbers}
     )
-    assert [d["severity"] for d in _request(state, blob) if d["code"] != "source_inspection_warning"] == ["warning"] * len(names)
+    findings = [d for d in _request(state, blob) if d["code"] != "source_inspection_warning"]
+    assert [d["severity"] for d in findings] == ["warning"] * generation._MAX_LISTED_TYPE_FINDINGS
+    assert findings[-1]["message"].endswith(" Further findings of this kind, not listed: 1.")
 
 
 @pytest.mark.parametrize("through", ["nothing", "queue", "queue and passthrough"])
