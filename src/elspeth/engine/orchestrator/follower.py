@@ -93,8 +93,9 @@ Stop conditions and invariants are documented inline.
 from __future__ import annotations
 
 import logging
+import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
@@ -109,14 +110,15 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError, RunMembershipLostError, RunWorkerEvictedError
 from elspeth.contracts.plugin_context import PluginContext
-from elspeth.core.landscape.held_locks import RunLockWaits
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.engine._tier_1_chain import tier_1_error_in_chain
 from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.run_finalization import settle_staged_payloads
+from elspeth.engine.orchestrator.shutdown import interrupt_context
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from sqlalchemy.engine import Engine
 
@@ -244,6 +246,7 @@ class FollowerProcessor:
         # The terminal status the last _run_is_terminal() read; None until a
         # terminal read, and None when the run row was absent.
         self._observed_terminal_status: RunStatus | None = None
+        self._heartbeat: RunHeartbeatThread | None = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -281,9 +284,32 @@ class FollowerProcessor:
         Any other exception stops the heartbeat, departs the worker, and
         propagates unchanged through the common teardown seam.
         """
+        with self._interrupted_by_one_signal(ctx):
+            return self._run(ctx)
+
+    @contextmanager
+    def _interrupted_by_one_signal(self, ctx: PluginContext) -> Iterator[None]:
+        """Let one Ctrl-C end a wait for a held lock as it ends the drain. The departure then asks once, and else within ordinary limits."""
+        if self._engine is None:
+            yield
+            return
+        stop = threading.Event() if ctx.shutdown_event is None else ctx.shutdown_event
+        waits = RunLockWaits(self._engine, run_id=self._token.run_id, stop=stop, check_authority=self._check_membership)
+        try:
+            with interrupt_context(stop, ends_waits=waits.second_signal), waits.at_work(), waits.stopped_by(stop):
+                yield
+        except LockWaitStopped as stopped:
+            raise KeyboardInterrupt from stopped
+
+    def _check_membership(self) -> None:
+        """Raise when the beats found that this worker has left the run."""
+        if self._heartbeat is not None:
+            self._heartbeat.check_and_raise()
+
+    def _run(self, ctx: PluginContext) -> RunStatus | None:
         heartbeat: RunHeartbeatThread | None = None
         try:
-            heartbeat = RunHeartbeatThread(
+            heartbeat = self._heartbeat = RunHeartbeatThread(
                 self._run_coordination,
                 member_token=self._token,
                 # A follower sweeps nobody, so nothing reads this record.
@@ -297,6 +323,8 @@ class FollowerProcessor:
                 return self._run_bound(ctx, heartbeat)
         finally:
             # Admission predates trace binding and heartbeat startup.
+            if self._engine is not None:
+                limit_waits(self._engine)
             try:
                 self._best_effort_depart()
             finally:
@@ -312,13 +340,7 @@ class FollowerProcessor:
         tier_1_links: tuple[BaseException | None, BaseException | None, bool] = (None, None, False)
         try:
             heartbeat.start()
-            # Ctrl-C ends a wait as it ends the drain. The departure after it keeps ordinary limits.
-            with (
-                nullcontext()
-                if self._engine is None
-                else RunLockWaits(self._engine, stop=ctx.shutdown_event, check_authority=heartbeat.check_and_raise).at_work()
-            ):
-                self._drain_loop(ctx, heartbeat)
+            self._drain_loop(ctx, heartbeat)
         except RunMembershipLostError as exc:
             # A drain pass can lose membership mid-pass when the leader's
             # complete_run departed our run_workers row in the SAME txn that
@@ -367,7 +389,7 @@ class FollowerProcessor:
                 terminal_exit = True
                 return self._observed_terminal_status
             raise
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, LockWaitStopped):
             logger.info(
                 "follower %r: SIGINT received — departing from run %r",
                 self._token.worker_id,

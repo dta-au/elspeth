@@ -434,8 +434,9 @@ If the holder does not finish, find it as in step 1. To end the wait, stop
 the process: Ctrl-C, or a stop of the web server. The run then waits for up to
 80 seconds more, so that its finished rows are written if the lock is released
 by then. After that nothing of the waiting write has run, and each write that
-ends the run asks once, for about 5 seconds. A second Ctrl-C skips the rest of
-the 80 seconds. The run is recorded as interrupted if the database can be
+ends the run asks once, for half a second or a little more. A second Ctrl-C
+skips the rest of the 80 seconds, and the command ends after about ten seconds.
+A third one ends the process at once. The run is recorded as interrupted if the database can be
 written by then. Otherwise its record keeps the status `running`, and you resume
 the run when the lock is released.
 
@@ -445,8 +446,11 @@ released. Then it decides the row in work, writes its finished rows and ends
 as cancelled.
 
 On PostgreSQL only a payload step and the start, takeover and join of a run
-report the wait and see a stop. Every other write of a run waits inside the
-server without a message, and a stop takes effect when the server answers.
+report the wait. Every other write of a run waits inside the server without a
+message. A stop ends such a wait too, by the same rules: ELSPETH finds the
+session of the run by its name in `pg_stat_activity` and cancels the waiting
+statement. See [Database URLs](../reference/configuration.md#database-urls)
+for the name.
 
 The start of a run, a resume and a join wait in the same way. If you stop
 one of these, the command does not wait for the lock. It says how far the

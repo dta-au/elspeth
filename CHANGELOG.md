@@ -31,6 +31,11 @@ or an image.
   a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
   place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
   library itself, such as `@jinja {{ this.current_env }}`, is no longer filled in.
+- **On PostgreSQL, the audit database sessions of a run have a name of their own.** It is
+  `elspeth:<run id>:<process>`, for example `elspeth:4f0c…:9ab31c07`, and replaces an
+  `application_name` in the database URL while the run uses the session. Change a filter or
+  an alert that looks for your own name. See
+  [Database URLs](docs/reference/configuration.md#database-urls).
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by
@@ -731,13 +736,14 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   (`snapshot_for_resume: true`); a run that stopped in the middle of a source
   without one cannot be resumed, and the report then says how many rows were
   in work and why a fresh run is needed. A second signal still ends the
-  process at once, except while another program holds the database. With a
-  SQLite database, a second Ctrl-C then ends the wait, the writes that end the
-  run ask once each, and the command ends after about half a minute at most. A
-  third Ctrl-C ends the process. With PostgreSQL, most writes wait inside the
-  server, and a Ctrl-C takes effect only when the lock is released; after a
-  second one the run is then recorded as `failed`. A follower started with `elspeth join` leaves its row to
-  the run, as before. A cancel in the Web interface stays final.
+  process at once, except while another program holds the database. A second
+  Ctrl-C then ends the wait, on SQLite and on PostgreSQL, and the command ends
+  after about ten seconds. The run is recorded as `interrupted` if the lock is
+  free by then. Otherwise its record stays `running`, as after a lost process.
+  It is not recorded as `failed`. A third Ctrl-C ends the process. A follower
+  started with `elspeth join` leaves its row to the run, as before, and one
+  Ctrl-C ends it also while it waits for the database. A cancel in the Web
+  interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
@@ -1164,8 +1170,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Ctrl-C, a termination signal or a stop of the web server that finds a run in
   such a wait leaves the lock up to 80 seconds more, so that the finished rows
   are written if it is released by then. After that the writes that end the run
-  ask once each, about 5 seconds long. On SQLite a stop can thus take about
-  two minutes while another program holds the database. A run whose end could
+  ask once each, for half a second or a little more. A write that waits inside
+  a PostgreSQL server follows the same rule. A stop can thus take about a minute
+  and a half while another program holds the database. A run whose end could
   not be written stays `running` in its record until it is resumed.
 - A cancel in the Web interface does not end that wait. The run stays at
   "cancelling" until the lock is released; then it decides the row in work,

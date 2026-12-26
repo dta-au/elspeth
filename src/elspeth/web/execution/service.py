@@ -810,7 +810,7 @@ def _waits_of_a_start(
 ) -> Iterator[None]:
     """Wait for a lock that is held as long as the start is wanted. The orchestrator does the same from its first step on."""
     try:
-        with RunLockWaits(db.engine, stop=stop, check_authority=check_authority).at_work():
+        with RunLockWaits(db.engine, run_id=run_id, stop=stop, check_authority=check_authority).at_work():
             yield
     except LockWaitStopped as stopped:
         raise RunStartStoppedError(run_id, stage="activation" if prepared else "start") from stopped

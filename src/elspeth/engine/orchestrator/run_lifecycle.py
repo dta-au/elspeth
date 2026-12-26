@@ -845,7 +845,7 @@ class RunLifecycleCoordinator:
 
         # From here on the run waits for a lock that is held, until a stop. The
         # end of a run that did not complete is written with ordinary limits.
-        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=_check_authority_while_waiting)
+        lock_waits = RunLockWaits(self._db.engine, run_id=run_id, stop=shutdown_event, check_authority=_check_authority_while_waiting)
         with ExitStack() as startup_failure:
             startup_failure.push(partial(self._report_stopped_start, run_id))
             lock_waits.start()
@@ -960,7 +960,7 @@ class RunLifecycleCoordinator:
                 )
             )
             with (
-                stop_signal_context(shutdown_event, stop_cause) as (active_event, active_cause),
+                stop_signal_context(shutdown_event, stop_cause, ends_waits=lock_waits.second_signal) as (active_event, active_cause),
                 lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits),
             ):
                 result = execute_run(

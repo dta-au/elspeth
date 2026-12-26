@@ -108,6 +108,9 @@ interrupted = False
 try:
     with shutdown_handler_context() as (event, cause):
         watched.append(event)
+        # A worker of the run that pauses until the stop. The process does not end before it does.
+        threading.Thread(target=event.wait).start()
+        time.sleep(0.2)
         sys.setprofile(at_return)
         event.wait(timeout=20)
 except KeyboardInterrupt:
@@ -165,8 +168,8 @@ def test_a_second_interrupt_while_the_event_is_being_set_interrupts_the_process(
 
 
 @pytest.mark.parametrize("first", ["SIGTERM", "SIGINT"])
-def test_a_second_interrupt_that_leaves_the_events_lock_held_still_ends_the_run(first: str) -> None:
-    """Nobody can set the event any more, so the end of the run must not wait for the thread that tries to."""
+def test_a_second_interrupt_while_the_main_thread_takes_the_events_lock_still_ends_the_process(first: str) -> None:
+    """It must not leave the lock taken: a worker that waits on the event would then never end, nor would the process."""
     ended = _in_a_process_of_its_own(_INTERRUPTED_WITH_THE_LOCK_OF_THE_EVENT_HELD, first)
 
     assert (ended.returncode, ended.stdout.strip()) == (0, "sent=True interrupted=True"), ended.stderr[-3000:]

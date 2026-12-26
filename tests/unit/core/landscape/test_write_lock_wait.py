@@ -21,12 +21,12 @@ from sqlalchemy import Connection, create_engine, event, select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
-from elspeth.contracts.errors import RunLeadershipLostError
+from elspeth.contracts.errors import HeartbeatUnansweredError, RunLeadershipLostError
 from elspeth.core.landscape import database
 from elspeth.core.landscape.auth_audit_repository import AuthAuditRepository
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
 from elspeth.core.landscape.errors import LandscapeRecordError
-from elspeth.core.landscape.held_locks import LockStillHeld, RunLockWaits
+from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.run_coordination_repository import (
     BestEffortEventOutcome,
     RunCoordinationRepository,
@@ -100,6 +100,12 @@ def write_lock_held(
         released = not timer.is_alive() and not holder.in_transaction
         holder.close()
         assert released
+
+
+def _set_standing_wait(engine: Tier1Engine, milliseconds: int) -> None:
+    @event.listens_for(engine, "checkout")
+    def lengthen(dbapi_connection: sqlite3.Connection, record: object, proxy: object) -> None:
+        dbapi_connection.execute(f"PRAGMA busy_timeout={milliseconds}")
 
 
 def _opener(kind: str, engine: Tier1Engine, leader: CoordinationToken) -> AbstractContextManager[Connection]:
@@ -190,6 +196,48 @@ def test_a_write_that_asks_once_says_that_the_lock_is_still_held(engine: Tier1En
         pytest.fail("entered")
 
 
+def test_a_wait_that_a_stop_ended_is_a_held_lock_for_a_write_that_asks_once(engine: Tier1Engine, leader: CoordinationToken) -> None:
+    """The end of a run goes on without this write, as with any other held lock."""
+    for one_try, ending in ((True, LockStillHeld), (False, LockWaitStopped)):
+        with (
+            pytest.raises(ending),
+            fenced_member_transaction(engine, member_token=leader.membership, verb="probe", one_try=one_try),
+        ):
+            raise LockWaitStopped("stopped")
+
+
+def _stop_ends_the_wait_of(engine: Tier1Engine, start: str) -> None:
+    @event.listens_for(engine, "before_cursor_execute")
+    def cut(conn: Connection, cursor: object, statement: str, parameters: object, context: object, executemany: bool) -> None:
+        if statement.startswith(start):
+            raise LockWaitStopped("stopped")
+
+
+def test_a_heartbeat_whose_wait_a_stop_ended_got_no_answer(engine: Tier1Engine, leader: CoordinationToken) -> None:
+    """The thread that beats goes on: the run still has its last writes to do."""
+
+    _stop_ends_the_wait_of(engine, "UPDATE run_workers")
+    with pytest.raises(HeartbeatUnansweredError) as unanswered:
+        RunCoordinationRepository(engine).worker_heartbeat(
+            member_token=leader.membership, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+        )
+    assert unanswered.value.reason == "lock"
+
+
+def test_a_note_whose_wait_a_stop_ended_is_only_lost(engine: Tier1Engine, leader: CoordinationToken) -> None:
+    """The thread that beats writes one when it gets no answer. Its error would take the place of the run's own end."""
+    _stop_ends_the_wait_of(engine, "INSERT INTO run_coordination_events")
+    outcome = _record_best_effort_event(
+        engine,
+        run_id=RUN_ID,
+        event_type="heartbeat_degraded",
+        worker_id=leader.worker_id,
+        leader_epoch=None,
+        recorded_at=datetime.now(UTC),
+    )
+    assert outcome is BestEffortEventOutcome.LOST_TO_DB_FAULT
+
+
 @pytest.mark.parametrize("one_try", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True], ids=["as it is", "inside a record error"])
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR], ids=["busy", "disk full", "disk error"])
@@ -211,13 +259,34 @@ def test_only_a_held_lock_is_called_one(engine: Tier1Engine, leader: Coordinatio
 @pytest.mark.parametrize("stopped", [False, True], ids=["no-stop", "stopped"])
 def test_an_interrupt_in_the_work_of_a_write_is_not_one_of_its_wait(engine: Tier1Engine, stopped: bool) -> None:
     stop = threading.Event()
-    waits = RunLockWaits(engine, stop=None)
+    waits = RunLockWaits(engine, run_id="a-run", stop=None)
     with waits.at_work(), waits.stopped_by(stop):
         if stopped:
             stop.set()
         with pytest.raises(KeyboardInterrupt), begin_write(engine):
             raise KeyboardInterrupt
     assert not waits.gave_up
+
+
+@pytest.mark.parametrize("own_budget", [False, True], ids=["standing wait", "own budget"])
+def test_a_run_that_gave_up_waiting_asks_shortly_and_once(engine: Tier1Engine, own_budget: bool) -> None:
+    """Its last writes together must not hold a stop for another standing wait each."""
+    _set_standing_wait(engine, 5000)
+    stop = threading.Event()
+    waits = RunLockWaits(engine, run_id="a-run", stop=stop)
+    with waits.at_work():
+        stop.set()
+        waits.give_up()
+        waits.limit()
+        with write_lock_held(engine, 2 * _HOLD_SECONDS):
+            started = time.monotonic()
+            with (
+                pytest.raises(OperationalError, match="database is locked"),
+                begin_write(engine, sqlite_busy_timeout_ms=(lambda: 5000) if own_budget else None),
+            ):
+                pytest.fail("entered without the lock")
+            waited = time.monotonic() - started
+    assert waited < 1.5 * _HOLD_SECONDS
 
 
 def test_the_standing_wait_of_a_connection_is_unchanged(engine: Tier1Engine, leader: CoordinationToken) -> None:

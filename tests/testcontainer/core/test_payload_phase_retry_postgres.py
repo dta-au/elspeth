@@ -279,7 +279,7 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
 
         started = monotonic()
         with (
-            RunLockWaits(ledger_db.engine, stop=stop).at_work(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop).at_work(),
             patch.object(module, "claim_on", side_effect=endless),
             pytest.raises(LockWaitStopped),
         ):
@@ -304,7 +304,7 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
 
         deadline = OperationDeadline(monotonic() + 2.0)
         with (
-            RunLockWaits(ledger_db.engine, stop=None).at_work() if at_work else nullcontext(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=None).at_work() if at_work else nullcontext(),
             patch.object(module, "claim_on", side_effect=loses),
             pytest.raises(PayloadContentionError) as failure,
         ):

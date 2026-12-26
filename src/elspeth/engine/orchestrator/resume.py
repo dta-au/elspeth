@@ -1167,7 +1167,9 @@ class ResumeCoordinator:
             caller_authority.check()
 
         # The same wait policy as a fresh run, from the takeover on.
-        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=check_authority_while_waiting)
+        lock_waits = RunLockWaits(
+            self._db.engine, run_id=resume_point.checkpoint.run_id, stop=shutdown_event, check_authority=check_authority_while_waiting
+        )
         lock_waits.start()
         try:
             state = self.reconstruct_resume_state(
@@ -1229,7 +1231,7 @@ class ResumeCoordinator:
             prior_follower_results.update(factory.scheduler.reads.follower_results(run_id=run_id))
             # The token reaches each fenced collaborator by value (ADR-048 §3).
             resume_checkpoint_id = resume_point.checkpoint.checkpoint_id
-            shutdown_ctx = stop_signal_context(shutdown_event, stop_cause)
+            shutdown_ctx = stop_signal_context(shutdown_event, stop_cause, ends_waits=lock_waits.second_signal)
 
             durable_run = factory.run_lifecycle.get_run(run_id)
             if durable_run is None:

@@ -27,7 +27,14 @@ from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerErro
 from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, RunPayloadPolicy, deadline_end
 from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy, _shared_connection_lock, sqlite_busy_timeout, sqlite_result_code
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.held_locks import HeldLockWait, LockWaitStopped, bound_server_waits, run_is_registered, stop_is_asked
+from elspeth.core.landscape.held_locks import (
+    HeldLockWait,
+    LockWaitStopped,
+    bound_server_waits,
+    run_is_registered,
+    stop_is_asked,
+    wait_was_ended_in_server,
+)
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.refused_sessions import session_refused
 from elspeth.core.landscape.schema import payload_purge_intents_table as intents
@@ -227,6 +234,8 @@ def transient_reason(exc: DBAPIError, engine: Engine) -> _Reason | None:
         return "serialization"
     if isinstance(cause, errors.IdleInTransactionSessionTimeout):
         return "idle_timeout"
+    if isinstance(cause, errors.QueryCanceled) and wait_was_ended_in_server(engine):
+        return "lock"
     # 57014 is also a cancellation by a user. It is the statement limit that
     # this thread's attempt set only when that limit has run out since it was
     # set; an earlier cancellation stays the original error.

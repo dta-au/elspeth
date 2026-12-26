@@ -117,7 +117,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("SessionManager._atomic_write", "filesystem", "tmp_path.replace(path)"),
         ("SessionManager._atomic_write", "filesystem", "tmp_path.unlink(missing_ok=True)"),
     ),
-    "config_loading.py": (("load_settings", "filesystem", "open(config_path)"),),
+    "config_loading.py": (("_merge_file_and_variables", "filesystem", "open(config_path, encoding='utf-8')"),),
     "contracts/plugin_context.py": (
         ("PluginContext", "bind", "payload_store: PayloadStore | None = None"),
         ("PluginContext.__init__", "capability", "PayloadStore | None"),

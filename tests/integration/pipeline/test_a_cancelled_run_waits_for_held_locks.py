@@ -360,46 +360,95 @@ app()
 """
 
 
-@pytest.mark.parametrize(("at_most", "ends"), [(2, {3}), (60, {130, -signal.SIGINT})], ids=["twice", "every-second"])
-def test_a_second_ctrl_c_ends_the_wait_of_a_command_and_a_further_one_the_command(tmp_path: Path, at_most: int, ends: set[int]) -> None:
-    """In a real process, with the shipped limits and a lock that nobody releases. No signal records the run as failed."""
-    config = yaml.safe_load(waits.write_settings(tmp_path).read_text())
-    config["sources"]["rows"]["on_success"] = "buffered"
-    config["transforms"] = yaml.safe_load(_LIFT.replace("{{", "{").replace("}}", "}"))["transforms"]
-    (tmp_path / "settings.yaml").write_text(yaml.dump(config))
-    said = tmp_path / "said.txt"
-    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+class CommandThatWaits:
+    """A real ``elspeth run`` with the shipped limits, stopped in its second row where somebody holds the lock."""
 
-    def until(reached: Callable[[], bool], seconds: float) -> None:
+    def __init__(self, folder: Path, holder: Holder, *, landscape: dict[str, str] | None = None) -> None:
+        self._folder, self._holder, self._said = folder, holder, folder / "said.txt"
+        config = yaml.safe_load(waits.write_settings(folder).read_text())
+        config["sources"]["rows"]["on_success"] = "buffered"
+        config["transforms"] = yaml.safe_load(_LIFT.replace("{{", "{").replace("}}", "}"))["transforms"]
+        config["landscape"] = landscape or config["landscape"]
+        (folder / "settings.yaml").write_text(yaml.dump(config))
+        with self._said.open("w") as output:
+            self.process = subprocess.Popen(
+                [sys.executable, "-c", _STOPPED_AT_THE_SECOND_ROW, str(folder)],
+                stdout=output,
+                stderr=output,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            )
+
+    @property
+    def said(self) -> str:
+        return self._said.read_text()
+
+    def __enter__(self) -> CommandThatWaits:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(10)
+        self._holder.end()
+
+    def until(self, reached: Callable[[], bool], seconds: float) -> None:
         deadline = time.monotonic() + seconds
         while not reached():
-            assert command.poll() is None and time.monotonic() < deadline, said.read_text()
+            assert self.process.poll() is None and time.monotonic() < deadline, self.said
             time.sleep(0.05)
 
-    with said.open("w") as output:
-        command = subprocess.Popen(
-            [sys.executable, "-c", _STOPPED_AT_THE_SECOND_ROW, str(tmp_path)],
-            stdout=output,
-            stderr=output,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-        )
-    try:
-        until((tmp_path / "reached").exists, 60)
-        holder.take(None)
-        (tmp_path / "go").touch()
-        until(lambda: "The run is waiting for the SQLite write lock" in said.read_text(), 60)
-        # Alone, the first one waits for 80 s.
-        deadline = time.monotonic() + 60
-        for _ in range(at_most):
-            command.send_signal(signal.SIGINT)
+    def waits(self, seen: Callable[[], bool]) -> None:
+        """Take the lock before the second row and let the run come to it."""
+        self.until((self._folder / "reached").exists, 60)
+        self._holder.take(None)
+        (self._folder / "go").touch()
+        self.until(seen, 60)
+
+    def press(self, times: int, *, apart: float) -> None:
+        self.process.send_signal(signal.SIGINT)
+        for _ in range(times - 1):
             with suppress(subprocess.TimeoutExpired):
-                command.wait(2 if at_most == 2 else 1)
+                self.process.wait(apart)
                 break
-        assert command.wait(max(1.0, deadline - time.monotonic())) in ends, said.read_text()
+            self.process.send_signal(signal.SIGINT)
+
+
+#: A second Ctrl-C ends the wait within this time. The first one alone leaves the lock 80 s.
+SOON = 20.0
+
+
+def two_ctrl_c_end_the_wait(
+    command: CommandThatWaits, holder: Holder, status: Callable[[], list[str]], *, apart: float, released: bool
+) -> None:
+    """The run is recorded as interrupted if the lock is free by then. Otherwise it stays open for a resume."""
+    command.press(2, apart=apart)
+    if released:
+        holder.release.set()
+    started = time.monotonic()
+    assert command.process.wait(60) == 3, command.said
+    assert time.monotonic() - started < SOON
+    assert holder.release.is_set() == released
+    holder.end()
+    assert status() == [RunStatus.INTERRUPTED.value if released else RunStatus.RUNNING.value], command.said
+
+
+# Both within one request for the lock, and the second one after the first was noticed.
+@pytest.mark.parametrize("apart", [0.2, 6.0])
+@pytest.mark.parametrize("released", [False, True], ids=["held", "released"])
+def test_a_second_ctrl_c_ends_the_wait_of_a_command(tmp_path: Path, apart: float, released: bool) -> None:
+    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+    with CommandThatWaits(tmp_path, holder) as command:
+        command.waits(lambda: "The run is waiting for the SQLite write lock" in command.said)
+        two_ctrl_c_end_the_wait(command, holder, lambda: waits._status(tmp_path), apart=apart, released=released)
+
+
+def test_a_third_ctrl_c_ends_the_command(tmp_path: Path) -> None:
+    """With a lock that nobody releases. No signal records the run as failed."""
+    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+    with CommandThatWaits(tmp_path, holder) as command:
+        command.waits(lambda: "The run is waiting for the SQLite write lock" in command.said)
+        command.press(60, apart=0.3)
+        assert command.process.wait(1) in {130, -signal.SIGINT}, command.said
         assert not holder.release.is_set()
-    finally:
-        if command.poll() is None:
-            command.kill()
-            command.wait(10)
         holder.end()
-    assert waits._status(tmp_path) == [RunStatus.RUNNING.value]
+        assert waits._status(tmp_path) == [RunStatus.RUNNING.value]

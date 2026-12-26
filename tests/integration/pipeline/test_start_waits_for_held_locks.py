@@ -109,7 +109,7 @@ def _interrupted(settings: Path, recorded: Callable[[], dict[str, str]], monkeyp
         raise LockWaitStopped("a stop ended the wait")
 
     @contextmanager
-    def stoppable(*_callers: None) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
+    def stoppable(*_callers: None, ends_waits: Callable[[], bool]) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
         # As a signal to the process does it.
         yield stop, lambda: StopCause.HOST
 

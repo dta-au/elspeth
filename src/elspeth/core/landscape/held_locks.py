@@ -15,12 +15,16 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from queue import Empty, SimpleQueue
 from time import monotonic
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy import event
+from sqlalchemy.engine import Connection, Engine, ExceptionContext
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.core.landscape.server_lock_waits import end_waits, longest_wait, name_sessions
 
 __all__ = [
     "START_STOPS",
@@ -30,8 +34,10 @@ __all__ = [
     "RunLockWaits",
     "bound_server_waits",
     "limit_waits",
+    "report_ended_waits_as_stops",
     "run_is_registered",
     "stop_is_asked",
+    "wait_was_ended_in_server",
 ]
 
 logger = logging.getLogger(__name__)
@@ -44,6 +50,14 @@ _AFTER_A_STOP_SECONDS = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
 # One wait inside a PostgreSQL server, which sees no stop. Provisional until measured.
 _SERVER_WAIT = "SET LOCAL lock_timeout = '5000ms'"
+
+# How often a stopped run looks for its waits inside a PostgreSQL server, and
+# how long each write that ends the run may wait there once the run gave up.
+# Before the stop it asks nothing. Provisional until measured.
+_LOOKS_EVERY_SECONDS = 0.5
+
+# How long the thread that receives the signals waits for the answer of the server.
+_ANSWER_SECONDS = 2.0
 
 
 class LockWaitStopped(BaseException):
@@ -68,8 +82,12 @@ START_STOPS = (LockWaitStopped, KeyboardInterrupt)
 class RunLockWaits:
     """The wait policy of one run on its own engine, from :meth:`start` to :meth:`end`."""
 
-    def __init__(self, engine: Engine, *, stop: threading.Event | None, check_authority: Callable[[], None] | None = None) -> None:
+    def __init__(
+        self, engine: Engine, *, run_id: str, stop: threading.Event | None, check_authority: Callable[[], None] | None = None
+    ) -> None:
         self._engine = engine
+        self._run_id = run_id
+        self._server_name: str | None = None
         self._stop = stop
         self._stop_ends_waits: Callable[[], bool] | None = None
         self._check_authority = check_authority
@@ -79,11 +97,15 @@ class RunLockWaits:
         self._interrupted = False
         self._gave_up = threading.Event()
         self._previous: RunLockWaits | None = None
+        #: The transactions that have asked for a lock and do not have it yet.
+        self.waiting: WeakSet[HeldLockWait] = WeakSet()
+        self._server: _ServerWatch | None = None
 
     def start(self) -> None:
         with _REGISTERED_GUARD:
             self._previous = _REGISTERED.get(self._engine)
             _REGISTERED[self._engine] = self
+        self._server_name = name_sessions(self._engine, self._run_id)
 
     def limit(self) -> None:
         """Give every wait its caller's own limit again. The run is ending, and only its end is still written."""
@@ -91,6 +113,9 @@ class RunLockWaits:
 
     def end(self) -> None:
         self.limit()
+        if self._server is not None:
+            self._server.end()
+            self._server = None
         with _REGISTERED_GUARD:
             if _REGISTERED.get(self._engine) is not self:
                 return
@@ -122,6 +147,8 @@ class RunLockWaits:
         it would have with the lock free.
         """
         previous, self._stop, self._stop_ends_waits, self._reads_rows = self._stop, stop, ends_waits, True
+        if self._server_name is not None and self._server is None:
+            self._server = _ServerWatch(self, self._engine, self._server_name)
         try:
             yield
         finally:
@@ -162,9 +189,86 @@ class RunLockWaits:
         self.give_up()
         return True
 
+    def second_signal(self) -> bool:
+        """End the waits of a stopped run, for whoever receives the signals of the process.
+
+        False means that the run waits for no lock, or that this was done
+        before: the signal then has its ordinary effect on the process.
+        """
+        if self._interrupted or not self.stopping:
+            return False
+        if self.waiting:
+            self.give_up()
+        elif self._server is None or not self._server.ends_a_wait():
+            return False
+        self._interrupted = True
+        return True
+
+    @property
+    def ended_in_server(self) -> bool:
+        """Whether waits inside a PostgreSQL server were ended because the run is stopped."""
+        return self._server is not None and self._server.ended_waits
+
     def check_authority(self) -> None:
         if self._check_authority is not None:
             self._check_authority()
+
+
+class _ServerWatch:
+    """Ends the waits of a stopped run inside a PostgreSQL server, which sees no stop itself.
+
+    One stop leaves a held lock the same time as a wait in this process does.
+    A second signal ends the wait at once. What ends the run is written after
+    that: each of those writes gets one look's time.
+    """
+
+    def __init__(self, run: RunLockWaits, engine: Engine, name: str) -> None:
+        self._run, self._engine, self._name = run, engine, name
+        self.ended_waits = False
+        self._requests: SimpleQueue[SimpleQueue[bool] | None] = SimpleQueue()
+        self._thread = threading.Thread(target=self._watch, name="elspeth-server-waits", daemon=True)
+        self._thread.start()
+
+    def end(self) -> None:
+        self._requests.put(None)
+        self._thread.join(timeout=_ANSWER_SECONDS)
+
+    def ends_a_wait(self) -> bool:
+        """End a wait of the run in the server now. False: there is none, or the server does not answer."""
+        answer: SimpleQueue[bool] = SimpleQueue()
+        self._requests.put(answer)
+        try:
+            return answer.get(timeout=_ANSWER_SECONDS)
+        except Empty:
+            return False
+
+    def _watch(self) -> None:
+        seen_since: float | None = None
+        while True:
+            asked: SimpleQueue[bool] | None = None
+            try:
+                asked = self._requests.get(timeout=_LOOKS_EVERY_SECONDS)
+                if asked is None:
+                    return
+            except Empty:
+                if not self._run.gave_up and not self._run.stopping:
+                    continue
+            waits = False
+            try:
+                with self._engine.connect() as conn:
+                    waits = longest_wait(conn, self._name) is not None
+                    now = monotonic()
+                    seen_since = None if not waits else seen_since or now
+                    if waits and (asked is not None or (seen_since is not None and now - seen_since >= _AFTER_A_STOP_SECONDS)):
+                        self._run.give_up()
+                    if waits and self._run.gave_up:
+                        self.ended_waits = True
+                        end_waits(conn, self._name, at_least=0.0 if asked is not None else _LOOKS_EVERY_SECONDS)
+            except SQLAlchemyError as exc:
+                # The run's own statement finds a database that is away.
+                logger.debug("The lock waits of a stopped run could not be read: %s", type(exc).__name__)
+            if asked is not None:
+                asked.put(waits)
 
 
 _REGISTERED: WeakKeyDictionary[Engine, RunLockWaits] = WeakKeyDictionary()
@@ -203,6 +307,34 @@ def bound_server_waits(conn: Connection, *, one_try: bool = False) -> None:
         conn.exec_driver_sql(_SERVER_WAIT)
 
 
+def wait_was_ended_in_server(engine: Engine) -> bool:
+    """Whether a cancelled PostgreSQL statement of this engine is a wait for a lock that a stopped run ended."""
+    with _REGISTERED_GUARD:
+        run = _REGISTERED.get(engine)
+    return run is not None and run.ended_in_server
+
+
+def report_ended_waits_as_stops(engine: Engine) -> None:
+    """A PostgreSQL statement whose wait was ended for a stop raises :class:`LockWaitStopped`, as a wait in this process does.
+
+    Not while the end of the run is written: each of those writes fails by
+    itself, as one that asked for a held lock.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    cancelled = engine.dialect.loaded_dbapi.errors.QueryCanceled
+
+    @event.listens_for(engine, "handle_error")
+    def stopped(context: ExceptionContext) -> BaseException | None:
+        if not isinstance(context.original_exception, cancelled):
+            return None
+        with _REGISTERED_GUARD:
+            run = _REGISTERED.get(engine)
+        if run is None or run.limited or not run.ended_in_server:
+            return None
+        return LockWaitStopped("Stopped while waiting for a lock of the Landscape database. The waiting transaction saved nothing.")
+
+
 class HeldLockWait:
     """One transaction's wait for a lock. Create it before the lock is first asked for.
 
@@ -224,6 +356,8 @@ class HeldLockWait:
     @contextmanager
     def asking(self) -> Iterator[None]:
         """One request for the lock. An interrupt that only ends the waits ends here, and the caller asks once more."""
+        if self._registered is not None:
+            self._registered.waiting.add(self)
         try:
             yield
         except KeyboardInterrupt:
@@ -233,6 +367,8 @@ class HeldLockWait:
     def granted(self) -> None:
         """The caller has the lock. An interrupt from now on is one in its work."""
         self._granted = True
+        if self._registered is not None:
+            self._registered.waiting.discard(self)
 
     @property
     def asks_once(self) -> bool:
@@ -257,6 +393,9 @@ class HeldLockWait:
         """Whether a run at work may start the transaction again. Raise when it lost its authority or a stop ends the wait."""
         run = self._run
         if run is None or run.limited:
+            registered = self._registered
+            if registered is not None and registered.gave_up and not registered.limited:
+                raise self._stopped()
             return False
         run.check_authority()
         if run.stopping:
@@ -265,12 +404,16 @@ class HeldLockWait:
                 self._stopped_since = now
             if run.outlasts_a_stop:
                 if now - self._stopped_since < _AFTER_A_STOP_SECONDS and not run.gave_up:
+                    run.waiting.add(self)
                     return True
                 run.give_up()
-            raise LockWaitStopped(
-                f"Stopped after {monotonic() - self._since:.0f} s of waiting for {self._lock}. The waiting transaction did not run."
-            )
+            raise self._stopped()
+        run.waiting.add(self)
         return True
+
+    def _stopped(self) -> LockWaitStopped:
+        waited = monotonic() - self._since
+        return LockWaitStopped(f"Stopped after {waited:.0f} s of waiting for {self._lock}. The waiting transaction did not run.")
 
     def goes_on(self) -> bool:
         """Whether the lock, which is held, may be asked for again without a limit.

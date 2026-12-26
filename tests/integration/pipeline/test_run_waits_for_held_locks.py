@@ -219,7 +219,7 @@ def test_a_stop_ends_the_wait_after_some_time_and_leaves_an_interrupted_run(
     stop = threading.Event()
 
     @contextmanager
-    def stoppable(*_callers: None) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
+    def stoppable(*_callers: None, ends_waits: Callable[[], bool]) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
         # As a signal to the process does it.
         yield stop, lambda: StopCause.HOST
 
