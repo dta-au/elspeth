@@ -845,10 +845,6 @@ owed:
     sites:
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_node_state_error_envelope', position: 'param:payload', form: 'erasure:nested Any', boundary: true, count: 1}
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_summarize_error_payload_for_llm', position: 'param:error_payload', form: 'erasure:nested Any', boundary: true, count: 1}
-  - data: The form payload of a plugin. No code uses the class.
-    closes_with: Deleting the class.
-    sites:
-      - {file: src/elspeth/web/catalog/knob_schema.py, context: 'SchemaFormPayload', position: 'annassign:prefilled', form: 'dict[str, object]', boundary: false, count: 1}
   - data: The identity of a splice error, one of two fixed tuples.
     closes_with: The typing of source, output and node edits.
     sites:
@@ -949,11 +945,6 @@ owed:
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
       - {file: src/elspeth/web/composer/tools/_common.py, context: 'ToolResultAugmentations', position: 'annassign:runtime_preflight', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - data: The value a knob predicate compares with. It is text.
-    closes_with: The typing of the reads of the draft.
-    sites:
-      - {file: src/elspeth/web/catalog/knob_schema.py, context: 'VisibilityPredicate', position: 'annassign:equals', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/planner_authoring_aids.py, context: '_collapse_uniform_variant_fields', position: 'annassign:variant', form: 'erasure:object', boundary: false, count: 1}
   - data: Validation entries of the composition state. ValidationEntryDict decides the keys.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -3022,7 +3013,7 @@ reasons:
     sites:
       - {file: src/elspeth/web/sessions/interpretation_validation.py, context: '_assert_closed_plugin_identity', position: 'param:kind', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/interpretation_validation.py, context: '_assert_closed_plugin_identity', position: 'param:name', form: 'erasure:object', boundary: false, count: 1}
-  - reason: The outcome of required work of any kind. Only its state and identity are read.
+  - reason: The outcome of required work of any kind. Its state, identity and errors are read, its result is not.
     sites:
       - {file: src/elspeth/web/sessions/manual_proposal_failure.py, context: '_TicketCustody', position: 'annassign:future', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/manual_proposal_failure.py, context: '_TicketCustody', position: 'annassign:handoff', form: 'erasure:nested Any', boundary: false, count: 1}

@@ -250,7 +250,8 @@ def test_planner_plugin_contract_is_deeply_frozen_and_thaws_only_on_export() -> 
                     "name": "enabled",
                     "kind": "boolean",
                     "required": True,
-                    "visible_when": {"field": "mode", "equals": {"one_of": ["active"]}},
+                    "enum": ["active"],
+                    "visible_when": {"field": "mode", "equals": "active"},
                 }
             ]
         },
@@ -270,15 +271,14 @@ def test_planner_plugin_contract_is_deeply_frozen_and_thaws_only_on_export() -> 
     assert isinstance(knob_fields, tuple)
     visible_when = knob_fields[0]["visible_when"]  # type: ignore[index]
     assert isinstance(visible_when, MappingProxyType)
-    assert isinstance(visible_when["equals"], MappingProxyType)
-    one_of = visible_when["equals"]["one_of"]
-    assert isinstance(one_of, tuple)
+    choices = knob_fields[0]["enum"]  # type: ignore[index]
+    assert isinstance(choices, tuple)
     with pytest.raises(TypeError):
         knob_fields[0] = {"name": "replacement"}  # type: ignore[index]
     with pytest.raises(TypeError):
-        one_of[0] = "inactive"  # type: ignore[index]
+        choices[0] = "inactive"  # type: ignore[index]
     with pytest.raises(TypeError):
-        visible_when["equals"] = {"one_of": ["inactive"]}  # type: ignore[index]
+        visible_when["equals"] = "inactive"  # type: ignore[index]
     exported = contract.to_dict()
     exported["json_schema"]["type"] = "string"  # type: ignore[index]
     assert contract.schema_hash == original_hash
@@ -352,13 +352,12 @@ def test_contract_knob_schema_keeps_repeats_whose_discriminator_is_not_projected
     assert len(fields) == 2
 
 
-def test_contract_knob_schema_keeps_repeats_predicated_on_a_non_string() -> None:
-    """A non-string ``equals`` matches no member of a projected enum."""
-    projected = _contract_knob_schema(_variant_knobs(["azure", "bedrock"], ["azure", {"one_of": ["bedrock"]}]))
-    fields = projected["fields"]
-    assert isinstance(fields, list)
-
-    assert len(fields) == 3
+@pytest.mark.parametrize("value", [{"one_of": ["bedrock"]}, 1, None])
+@pytest.mark.parametrize("key", ["visible_when", "required_when"])
+def test_contract_knob_schema_refuses_a_predicate_that_compares_with_anything_but_text(key: str, value: object) -> None:
+    knob = {"name": "region", "kind": "text", "required": False, key: {"field": "provider", "equals": value}}
+    with pytest.raises(planner_authoring_aids.SchemaContractProjectionUnsupported):
+        _contract_knob_schema({"fields": [knob]})
 
 
 def test_contract_knob_schema_keeps_repeats_when_the_discriminator_enum_disagrees() -> None:

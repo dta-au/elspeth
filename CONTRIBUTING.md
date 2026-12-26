@@ -278,7 +278,8 @@ which keys it has. In the `scope` folders each fixed key read out of `x.value` o
 `x.to_wire()`, directly or through one local, is therefore an open place too
 (position `read`, form `key read`), counted per function. Handing the whole object
 on needs no row. The check does not follow a copy (`dict(x.value)`) or a call. It
-also does not count `Callable[..., T]`, or an alias defined under `if TYPE_CHECKING`.
+also does not count `Callable[..., T]`, a `NewType`, or an alias defined under
+`if TYPE_CHECKING`.
 
 Outside the `scope` folders a new soft site shows only in the pinned counts. The
 account runs with `--census-base`, so CI applies it and the commit hook does not.

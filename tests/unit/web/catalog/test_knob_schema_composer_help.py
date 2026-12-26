@@ -238,7 +238,9 @@ def test_required_when_target_must_exist() -> None:
         validate_knob_schema(schema, plugin_kind="sink", plugin_name="fixture")
 
 
-@pytest.mark.parametrize("value", [42, "mode", {"field": "mode"}, {"field": "mode", "equals": "write", "or": 1}])
+@pytest.mark.parametrize(
+    "value", [42, "mode", {"field": "mode"}, {"field": "mode", "equals": 1}, {"field": "mode", "equals": "write", "or": 1}]
+)
 def test_malformed_composer_required_when_crashes_at_lowering(value: object) -> None:
     """A malformed extra is our own mistake in a model we author — crash, never degrade."""
     model_cls: type[BaseModel] = type(

@@ -773,7 +773,6 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/catalog/knob_schema.py:
     Mapping[str, Any]: 1
-    dict[str, object]: 1
   src/elspeth/web/catalog/policy_view.py:
     Mapping[str, object]: 1
     dict[str, object]: 1
@@ -1189,7 +1188,7 @@ totals:
   UnparsedObject: 0
   boundary: 66
   dict[str, Any]: 818
-  dict[str, object]: 387
+  dict[str, object]: 386
   mapping[str, JsonValue]: 222
   mapping[str, wider Any]: 18
-  soft: 2235
+  soft: 2234
