@@ -40,10 +40,12 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.plugins.infrastructure.config_base import validate_text_encoding
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.blobs.sniff import json_layout
+from elspeth.web.composer.csv_source_sample import can_read_csv_prefix
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 
@@ -633,10 +635,23 @@ def _inspect_csv(
     if encoding is None:
         text, bom_encoding = _decode_csv_sample(sample)
     else:
+        codec = validate_text_encoding(encoding)
+        if not can_read_csv_prefix(codec, cut=sample_truncated):
+            return SourceInspectionFacts(
+                source_kind="csv",
+                redacted_identity=redacted_identity,
+                byte_range_inspected=byte_range,
+                sample_row_count=0,
+                observed_headers=None,
+                inferred_types=None,
+                url_candidates=(),
+                warnings=("The CSV header was not checked because this encoding needs the whole file.",),
+            )
         try:
-            text = sample.decode(decoding_codec(encoding), errors="replace")
-        except LookupError as exc:
-            raise ValueError("CSV source encoding is unknown") from exc
+            text = decode_leading_text(sample, codec, complete=not sample_truncated)
+        except UnicodeDecodeError:
+            # A bad byte in a data row does not invalidate an earlier header.
+            text = decode_leading_text(sample, codec, complete=not sample_truncated, errors="replace")
         bom_encoding = None
     decode_replacements = _count_replacement_chars(text)
     stream = io.StringIO(text, newline="")
@@ -685,7 +700,7 @@ def _inspect_csv(
             observed_headers=None,
             inferred_types=None,
             url_candidates=(),
-            warnings=("csv content is empty",),
+            warnings=("The CSV header was not checked because the file continues." if sample_truncated else "csv content is empty",),
         )
 
     if skip_rows:

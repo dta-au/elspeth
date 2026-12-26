@@ -10,15 +10,19 @@ import hashlib
 from collections.abc import Mapping
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from elspeth.core.expression_parser import ExpressionEvaluationError, ExpressionParser
+from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.web.composer.csv_source_sample import sample_csv_source
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import generation
+from elspeth.web.composer.tools._generation_responses import ProofDiagnostic
+from tests.fixtures.factories import make_context
 
 _BLOB_ID = "11111111-1111-4111-8111-111111111111"
 _CODES = ("aggregation_numeric_value_field_type_mismatch_against_source_schema", "declared_input_type_mismatch_against_source_schema")
@@ -100,20 +104,31 @@ def _diagnostics(
     plugin: str = "csv",
     on_success: str = "rows",
     filename: str = "a.csv",
+    outputs: tuple[OutputSpec, ...] = (),
+    main_last: bool = False,
+    encoding: str = "utf-8",
+    mapping: Mapping[str, str] | None = None,
 ) -> tuple[Mapping[str, Any], ...]:
     """Everything that the check says about a pipeline over ``content``."""
     source = SourceSpec(
         plugin=plugin,
         on_success=on_success,
-        options={"blob_ref": _BLOB_ID, "path": "blobs/a.csv", "schema": {"mode": "observed"}},
+        options={
+            "blob_ref": _BLOB_ID,
+            "path": "blobs/a.csv",
+            "schema": {"mode": "observed"},
+            "encoding": encoding,
+            **({"field_mapping": mapping} if mapping else {}),
+        },
         on_validation_failure=on_validation_failure,
     )
     schema = {"mode": "flexible", "fields": ["id: int"]} if typed_output else {"mode": "observed"}
     state = CompositionState(
-        sources={"main": source, **(other_sources or {})},
+        sources={**(other_sources or {}), "main": source} if main_last else {"main": source, **(other_sources or {})},
         nodes=nodes,
         edges=(),
-        outputs=(
+        outputs=outputs
+        or (
             OutputSpec(name="out", plugin="json", options={"path": "outputs/o.json", "schema": schema}, on_write_failure="discard"),
             OutputSpec(name="rest", plugin="json", options={"path": "outputs/r.json"}, on_write_failure="discard"),
         ),
@@ -134,6 +149,8 @@ def _diagnostics(
     )
     result = generation.compute_proof_diagnostics(state, context=generation._AuthoritativeProofContext(resolve=lambda _: blob))
     assert isinstance(result, generation.ProofEvaluated)
+    for item in result.diagnostics:
+        ProofDiagnostic.model_validate(item)
     return result.diagnostics
 
 
@@ -231,7 +248,8 @@ def test_a_failure_that_the_run_may_not_repeat_leaves_every_way_open(error: Exce
     )
     row = sample_csv_source(source, content=_FILE, total_size_bytes=len(_FILE)).rows[0]
     with patch.object(ExpressionParser, "evaluate", side_effect=error):
-        assert generation._gate_targets(gate, row, ExpressionParser(str(gate.condition))) is None
+        probe = generation._GateProbe(str(gate.condition), generation._DeclaredInputTypeProofBudget())
+        assert generation._gate_targets(gate, row, probe) is None
 
 
 _ADDS_A_FIELD = _step("between", "rows", "next", plugin="value_transform", operations=[{"target": "size", "expression": "1"}])
@@ -343,3 +361,217 @@ def test_a_check_that_stops_at_its_limit_says_so_and_refuses_nothing_for_it(
     assert not [finding for finding in diagnostics if finding["severity"] == "blocking"]
     stopped = [finding for finding in diagnostics if finding["evidence_locator"]["source"] == "pipeline"]
     assert [(finding["code"], finding["severity"]) for finding in stopped] == ([] if complete else [("source_inspection_warning", "info")])
+
+
+def _output(name: str, fields: list[str]) -> OutputSpec:
+    schema = {"mode": "flexible", "fields": [f"{field}: int" for field in fields]} if fields else {"mode": "observed"}
+    return OutputSpec(name=name, plugin="csv", options={"path": f"outputs/{name}.csv", "schema": schema}, on_write_failure="discard")
+
+
+def _csv(to: str) -> SourceSpec:
+    return SourceSpec(
+        plugin="csv",
+        on_success=to,
+        options={"path": "blobs/a.csv", "blob_ref": _BLOB_ID, "schema": {"mode": "observed"}, "encoding": "utf-8"},
+        on_validation_failure="discard",
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unrelated_sources_spend_no_comparisons(monkeypatch: pytest.MonkeyPatch, reverse: bool) -> None:
+    budget = generation._DeclaredInputTypeProofBudget(500)
+    monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", lambda: budget)
+    content, names = _numbers(200)
+    others = {f"side{i}": _csv("plain") for i in range(49)}
+    convert = _step("convert", "rows", "converted", plugin="type_coerce", conversions=[{"field": name, "to": "int"} for name in names])
+    nodes = (convert, _wide(names, "converted", "out"))
+    outputs = (_output("out", ["id", *names] if reverse else [*names, "id"]), _output("plain", []))
+    result = _diagnostics(
+        content,
+        *(nodes[::-1] if reverse else nodes),
+        other_sources=others,
+        main_last=not reverse,
+        outputs=outputs[::-1] if reverse else outputs,
+    )
+    assert not any(item["evidence_locator"]["source"] == "pipeline" for item in result)
+    # 401 comparisons plus the walks through the two steps.
+    assert 400 < 500 - budget.checks_remaining < 450
+    assert [
+        (item["severity"], item["evidence_locator"]["field"], item["evidence_locator"]["source_name"])
+        for item in result
+        if item["code"] in _CODES
+    ] == [("warning", "id", "main")]
+
+
+def test_reordering_fields_does_not_change_which_details_fit() -> None:
+    content, names = _numbers(20)
+
+    def fields(order: list[str]) -> set[str]:
+        result = _diagnostics(content, _wide(order, "rows", "out"))
+        return {item["evidence_locator"]["field"] for item in result if item["severity"] == "blocking"}
+
+    assert len(fields(names)) == 16
+    assert fields(names) == fields(names[::-1])
+
+
+@pytest.mark.parametrize("branches", [2, 18])
+def test_every_blocking_step_and_output_is_listed(branches: int) -> None:
+    content, names = _numbers(17)
+    targets = [f"dest{i}" for i in range(branches - 1)]
+    split = _gate("True", "fork", "fork", fork_to=("wide_in", *targets))
+    outputs = (_output("plain", []), *(_output(name, ["id"]) for name in targets))
+    result = _diagnostics(content, split, _wide(names, "wide_in", "plain"), outputs=outputs)
+    found = [item for item in result if item["code"] in _CODES]
+    assert [item["severity"] for item in found] == ["blocking"] * max(16, branches)
+    assert {item["evidence_locator"]["output_name"] for item in found if "output_name" in item["evidence_locator"]} == set(targets)
+    assert found[0]["evidence_locator"]["node_id"] == "wide"
+    assert found[-1]["message"].endswith(f"not listed: {17 + len(targets) - len(found)}.")
+
+
+def test_only_an_unsafe_cut_skips_the_header(tmp_path: Path) -> None:
+    full = ("aé\n" + "x" * 8188 + "\n").encode("punycode")
+    result = _diagnostics(full, encoding="punycode", mapping={"aé": "z"}, on_success="out")
+    assert [(item["code"], item["severity"]) for item in result] == [("source_inspection_warning", "info")]
+    assert "header was not checked" in result[0]["message"]
+    for encoding, data in (("punycode", "aé\nx\n".encode("punycode")), ("idna", b"x\na")):
+        refused = _diagnostics(data, encoding=encoding, mapping={"missing": "z"}, on_success="out")
+        assert [item["code"] for item in refused if item["severity"] == "blocking"] == ["csv_source_field_resolution_error"]
+        path = tmp_path / "source.csv"
+        path.write_bytes(data)
+        reader = CSVSource(
+            {
+                "path": str(path),
+                "encoding": encoding,
+                "field_mapping": {"missing": "z"},
+                "schema": {"mode": "observed"},
+                "on_validation_failure": "discard",
+            }
+        )
+        try:
+            with pytest.raises(ValueError, match="field_mapping"):
+                list(reader.load(make_context()))
+        finally:
+            reader.close()
+
+
+def test_a_queue_cycle_has_the_same_warning_in_both_orders() -> None:
+    nodes = (
+        _node("rows", "queue", "rows"),
+        _gate("row['id'] == 'b'", "rows", "kept", node_id="a"),
+        _gate("row['id'] > 0", "out", "rest", reads="kept", node_id="b"),
+    )
+    for order in (nodes, nodes[::-1]):
+        result = _diagnostics(b"id\na\n", *order)
+        assert [(item["evidence_locator"]["node_id"], item["severity"]) for item in result] == [("b", "warning")]
+
+
+def test_identical_sources_share_gate_samples() -> None:
+    evaluate = ExpressionParser.evaluate
+    with patch.object(ExpressionParser, "evaluate", autospec=True, side_effect=evaluate) as calls:
+        result = _diagnostics(
+            _FILE, _node("rows", "queue", "rows"), _gate("row['id'] > 0", "out", "rest"), other_sources={"second": _csv("rows")}
+        )
+    assert [(item["evidence_locator"]["source_name"], item["severity"]) for item in result if item["severity"] != "info"] == [
+        ("main", "warning"),
+        ("second", "warning"),
+    ]
+    assert calls.call_count == 2
+
+
+def test_a_shared_blob_keeps_distinct_readers_and_one_probe_per_configuration() -> None:
+    remapped = replace(_csv("rows"), options={**_csv("rows").options, "field_mapping": {"id": "number"}})
+    nodes = (_node("rows", "queue", "rows"), _step("one", "rows", "next"), _step("two", "next", "out"))
+    with patch.object(generation, "_probe_written_field_types", wraps=generation._probe_written_field_types) as probes:
+        result = _diagnostics(_FILE, *nodes, other_sources={"second": remapped}, typed_output=True)
+    assert [item["evidence_locator"]["source_name"] for item in result if item["code"] in _CODES] == ["main"]
+    assert probes.call_count == 1
+
+
+def test_routing_uses_the_sampled_gate_result() -> None:
+    with patch.object(ExpressionParser, "evaluate", autospec=True, side_effect=ExpressionParser.evaluate) as calls:
+        result = _found(_FILE, _gate("row['id'] != ''", "typed_in", "rest"), _typed("typed_in"))
+    assert result == [("typed", "blocking")]
+    assert calls.call_count == 2
+
+
+def test_a_long_chain_of_ordinary_gates_is_checked_to_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    budget = generation._DeclaredInputTypeProofBudget()
+    monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", lambda: budget)
+    gates = tuple(
+        _gate("row['id'] != ''", "out" if i == 499 else f"c{i + 1}", "rest", node_id=f"g{i}", reads="rows" if not i else f"c{i}")
+        for i in range(500)
+    )
+    result = _diagnostics(b"id\n" + b"x\n" * 100, *gates, typed_output=True)
+    assert [(item["code"], item["severity"]) for item in result] == [(_CODES[1], "blocking")]
+    assert 0 < budget.checks_remaining < 12500
+
+
+@pytest.mark.parametrize("phase", ["sample", "field", "verdict"])
+def test_partial_walk_never_gives_a_verdict(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
+    # An interrupted gate sample, a long path to a typed input, or many rows through a short path.
+    monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", partial(generation._DeclaredInputTypeProofBudget, 4))
+    if phase == "sample":
+        nodes = (_gate("row['id'] > 0", "out", "rest"),)
+    else:
+        copies = 40 if phase == "field" else 2
+        nodes = (*(_step(f"step{i}", "rows" if not i else f"c{i}", f"c{i + 1}") for i in range(copies)), _typed(f"c{copies}"))
+    result = _diagnostics(b"id\nx\n" if phase == "field" else b"id\n" + b"x\n" * 100, *nodes)
+    assert all(item["severity"] == "info" for item in result)
+    (notice,) = [item for item in result if item["evidence_locator"]["source"] == "pipeline"]
+    assert "not checked" in notice["message"]
+
+
+def test_rejected_rows_do_not_suggest_an_ordinary_output() -> None:
+    for content in (b"id\na\nb,c\n", _LONGER_THAN_THE_SAMPLE):
+        result = _diagnostics(content, _typed(), on_validation_failure="rest")
+        (item,) = [finding for finding in result if finding["code"] in _CODES]
+        assert item["severity"] == "warning"
+        assert "rejection output" in item["message"] and "Other rows may get through" not in item["message"]
+
+
+def test_last_comparison_and_first_omission_are_distinct() -> None:
+    # Twenty-five independent outputs, each with a thousand matching names.
+    content, names = _numbers(1000)
+    others = {f"input{i}": _csv(f"out{i}") for i in range(24)}
+    outputs = tuple(_output(f"out{i}", names) for i in range(24))
+    for extra in (False, True):
+        result = _diagnostics(
+            content, on_success="last", other_sources=others, outputs=(*outputs, _output("last", [*names, "id"] if extra else names))
+        )
+        notices = [item for item in result if item["evidence_locator"]["source"] == "pipeline"]
+        assert len(notices) == int(extra)
+        if not extra:
+            listed = [item for item in result if item["code"] in _CODES]
+            assert len(listed) == 16 and listed[-1]["message"].endswith("not listed: 24984.")
+
+
+def test_repeated_field_walks_charge_each_step_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    budget = generation._DeclaredInputTypeProofBudget(500)
+    monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", lambda: budget)
+    content, names = _numbers(16)
+    nodes = tuple(replace(_wide(names, "rows" if not i else f"c{i}", f"c{i + 1}" if i < 24 else "out"), id=f"wide{i}") for i in range(25))
+    result = _diagnostics(content, *nodes)
+    assert len([item for item in result if item["severity"] == "blocking"]) == 25
+    assert 400 < 500 - budget.checks_remaining <= 450
+
+
+def test_output_only_exhaustion_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", partial(generation._DeclaredInputTypeProofBudget, 2))
+    content, names = _numbers(3)
+    result = _diagnostics(content, on_success="out", outputs=(_output("out", names),))
+    assert [
+        (item["code"], item["severity"], item["evidence_locator"]["source"])
+        for item in result
+        if item["severity"] != "info" or item["evidence_locator"]["source"] == "pipeline"
+    ] == [("source_inspection_warning", "info", "pipeline")]
+
+
+@pytest.mark.parametrize(("steps", "width"), [(25, 400), (100, 100), (500, 40)])
+def test_each_step_is_checked_even_in_reverse_order(steps: int, width: int) -> None:
+    content, names = _numbers(width)
+    nodes = tuple(
+        replace(_wide(names, "rows" if not i else f"c{i}", f"c{i + 1}" if i < steps - 1 else "out"), id=f"wide{i}") for i in range(steps)
+    )
+    result = _diagnostics(content, *reversed(nodes))
+    assert not any(item["evidence_locator"]["source"] == "pipeline" for item in result)
+    assert {item["evidence_locator"]["node_id"] for item in result if item["severity"] == "blocking"} == {node.id for node in nodes}

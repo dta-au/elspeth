@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hmac
+import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -47,13 +48,7 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
-from elspeth.web.composer._producer_resolver import (
-    ProducerEntry,
-    ProducerResolver,
-    is_source_producer_id,
-    published_success_connection,
-    source_producer_id,
-)
+from elspeth.web.composer._producer_resolver import ProducerResolver, published_success_connection, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
 from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
@@ -2892,7 +2887,7 @@ _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 _MAX_PROOF_BLOB_SOURCES: Final[int] = 256
-_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS: Final[int] = 10_000
+_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS: Final[int] = 25_000
 _MAX_LISTED_TYPE_FINDINGS: Final[int] = 16
 _TYPE_FINDING_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -3268,6 +3263,30 @@ class _GateSampleFailure:
     kind: ExpressionEvaluationKind
 
 
+class _GateProbe:
+    """One gate's verdict on each immutable sample row, shared with the route walk."""
+
+    def __init__(self, condition: str, budget: _DeclaredInputTypeProofBudget) -> None:
+        self.parser = ExpressionParser(condition)
+        self.fields = _row_fields_referenced_by_condition(condition)
+        self.amplifies = self.parser.has_string_amplification_risk()
+        self.constant = self.parser.is_constant_expression()
+        self.budget = budget
+        self.results: dict[PipelineRow, tuple[str | None, ExpressionEvaluationKind | None]] = {}
+
+    def evaluate(self, row: PipelineRow) -> tuple[str | None, ExpressionEvaluationKind | None]:
+        if row not in self.results:
+            self.budget.visit(4 + len(self.parser.expression) // 20)
+            try:
+                result = self.parser.evaluate(row)
+            except ExpressionEvaluationError as exc:
+                self.results[row] = None, exc.kind
+            else:
+                label = ("true" if result else "false") if type(result) is bool else result
+                self.results[row] = label if type(label) is str else None, None
+        return self.results[row]
+
+
 def _gate_expression_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
@@ -3280,10 +3299,12 @@ def _gate_expression_type_diagnostics_for_observed_csv(
     diagnostics: list[Mapping[str, Any]] = []
     for node in state.nodes:
         condition = node.condition
-        if node.node_type != "gate" or condition is None or _validate_gate_expression(condition) is not None:
+        if node.node_type != "gate" or condition is None or node.input not in walks.connections(source_name):
             continue
-        fields = _row_fields_referenced_by_condition(condition)
-        parser = ExpressionParser(condition)
+        probe = walks.gate(node)
+        if probe is None:
+            continue
+        fields = probe.fields
         can_sample = bool(fields) and all(
             _source_field_reaches_connection_without_type_change(
                 walks,
@@ -3295,7 +3316,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
             for name in fields
         )
         field = fields[0] if fields else None
-        if can_sample and parser.has_string_amplification_risk():
+        if can_sample and probe.amplifies:
             # THREAT-001: str repetition / printf-formatting over observed
             # (string-typed) fields allocates output linear in the literal,
             # per sampled row, inside the web process. Diagnose IN PLACE OF
@@ -3329,9 +3350,9 @@ def _gate_expression_type_diagnostics_for_observed_csv(
         failures: list[_GateSampleFailure] = []
         for row_index, row in enumerate(rows if can_sample else ()):
             try:
-                parser.evaluate(row)
-            except ExpressionEvaluationError as exc:
-                failures.append(_GateSampleFailure(row_index=row_index, kind=exc.kind))
+                _, failure = probe.evaluate(row)
+                if failure is not None:
+                    failures.append(_GateSampleFailure(row_index=row_index, kind=failure))
             except MemoryError:
                 # Belt-and-braces behind the amplification predicate: a
                 # resource event must not receive the schema-typing repair.
@@ -3633,176 +3654,158 @@ def _probe_written_field_types(plugin: str, options: Mapping[str, Any]) -> _Tran
         transform.close()
 
 
-class _ProofWalks:
-    """Share the graph and the answers of each transform and each field walk across one request."""
-
-    __slots__ = ("fields", "resolver", "transforms")
-
-    def __init__(self, state: CompositionState) -> None:
-        self.resolver = ProducerResolver.build(
-            source=None, sources=state.sources, nodes=state.nodes, sink_names=frozenset(output.name for output in state.outputs)
-        )
-        self.transforms: dict[str, _TransformProof | None] = {}
-        self.fields: dict[tuple[str, str, _FieldProof], tuple[Callable[..., bool], Callable[..., bool]]] = {}
+class _ProofLimit(Exception):
+    """Leave an unfinished CSV type check without giving a verdict."""
 
 
-# "some_value": at least one way delivers the source's own value.
-# "text": every way delivers the source's column, still as text.
-# "absent": every way delivers rows of the source, still without the field.
+@dataclass(slots=True)
+class _DeclaredInputTypeProofBudget:
+    """Share work across sources. Count sixteen graph visits as one comparison.
+
+    A gate sample costs four visits plus one for each twenty characters of
+    the condition. These weights leave room for 500 steps with 40 fields
+    or 500 simple gates over 100 rows.
+    """
+
+    checks_remaining: int = _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS
+    exhausted: bool = False
+    visits: int = 0
+
+    def spend(self, cost: int = 1) -> None:
+        if self.checks_remaining < cost:
+            raise _ProofLimit
+        self.checks_remaining -= cost
+
+    def visit(self, count: int = 1) -> None:
+        self.visits += count
+        if self.visits >= 16:
+            cost, self.visits = divmod(self.visits, 16)
+            self.spend(cost)
+
+
 _FieldProof = Literal["some_value", "text", "absent"]
 
 
-def _field_preservation_walker(
-    walks: _ProofWalks,
-    *,
-    source_name: str,
-    field_name: str,
-    proof: _FieldProof = "text",
-) -> tuple[Callable[..., bool], Callable[..., bool]]:
-    """Build the shared field-preservation walk over one composition.
+class _ProofWalks:
+    """Index readers once. Sources entering the same queue have the same downstream paths."""
 
-    A plugin declares every field it writes, so a pass-through step changes no
-    other field. It may still add a field to a row that lacks it by a name that
-    only the data holds, so only passthrough and value_transform prove absence.
+    def __init__(self, state: CompositionState) -> None:
+        self.budget = _DeclaredInputTypeProofBudget()
+        self.sources = state.sources
+        self.sinks = frozenset(output.name for output in state.outputs)
+        self.resolver = ProducerResolver.build(source=None, sources=state.sources, nodes=state.nodes, sink_names=self.sinks)
+        self.readers: dict[str, list[NodeSpec]] = {}
+        self.required: dict[str, int] = {}
+        for node in state.nodes:
+            if node.node_type == "queue":
+                continue
+            inputs = set(_coalesce_branch_connections(node.branches)) if node.node_type in ("coalesce", "row_union") else {node.input}
+            self.required[node.id] = len(inputs)
+            for connection in inputs:
+                self.readers.setdefault(connection, []).append(node)
+        self.parents: dict[str, int] = {}
+        self.transforms: dict[str, _TransformProof | None] = {}
+        self.fields: dict[tuple[str, str, _FieldProof | None], set[str]] = {}
+        self.configured: dict[tuple[str, str], _TransformProof | None] = {}
+        self.inspections: dict[tuple[str, str], SourceInspectionFacts] = {}
+        self.samples: dict[tuple[str, str, str], CSVSourceSample] = {}
+        self.gates: dict[str, _GateProbe | None] = {}
 
-    The walk intentionally recognises only field-preserving nodes. Declared
-    queues traverse their predecessor set source-by-source; unrelated fan-in
-    never stands in for the target source. Unknown transforms may coerce,
-    overwrite, delete, or synthesize the field, so the proof step abstains
-    instead of emitting a false positive.
-    """
-    walk = (source_name, field_name, proof)
-    if walk in walks.fields:
-        return walks.fields[walk]
-    resolver = walks.resolver
-    target_source_id = source_producer_id(source_name)
-    # One producer has one field-preservation answer for this walker (the
-    # source and field are fixed above).  Queue fan-in can make the same
-    # upstream producer reachable through many paths, so retain completed
-    # answers instead of expanding that shared subgraph once per path.
-    producer_results: dict[str, bool] = {}
+    def gate(self, node: NodeSpec) -> _GateProbe | None:
+        condition = node.condition
+        if condition is None:
+            return None
+        if node.id not in self.gates:
+            self.gates[node.id] = _GateProbe(condition, self.budget) if _validate_gate_expression(condition) is None else None
+        return self.gates[node.id]
 
-    def _producer_preserves_field(
-        producer: ProducerEntry,
-        *,
-        visiting: frozenset[str],
-    ) -> bool:
-        if is_source_producer_id(producer.producer_id):
-            return producer.producer_id == target_source_id
-        if producer.producer_id in visiting:
-            return False
-        if producer.producer_id in producer_results:
-            return producer_results[producer.producer_id]
-        node = resolver.get_node(producer.producer_id)
-        if node is None:
-            return False
-        next_visiting = visiting | {producer.producer_id}
-        if node.node_type == "queue":
-            predecessors = resolver.queue_predecessors(node.id)
-            check = any if proof == "some_value" else all
-            result = bool(predecessors) and check(_producer_preserves_field(p, visiting=next_visiting) for p in predecessors)
-        elif node.node_type == "gate":
-            result = _connection_preserves_field(node.input, visiting=next_visiting)
-        elif node.node_type in ("coalesce", "row_union"):
-            # A merged/released row's field value comes from exactly one branch
-            # payload, so the field is provably preserved only when EVERY
-            # branch delivers it from the target source unchanged (unanimity —
-            # the true path is always among those considered, so an extra
-            # branch can only force abstention, never a wrong positive). A
-            # nested-merge coalesce rewrites the top level to branch names, so
-            # no top-level source field survives it.
-            if proof == "absent" or (node.node_type == "coalesce" and node.merge == "nested"):
-                result = False
+    def parent_count(self, connection: str) -> int:
+        if connection not in self.parents:
+            if connection in self.sinks:
+                self.parents[connection] = len({p.producer_id for p in self.resolver.sink_producers(connection)})
             else:
-                branch_connections = _coalesce_branch_connections(node.branches)
-                result = bool(branch_connections) and all(
-                    _connection_preserves_field(connection, visiting=next_visiting) for connection in branch_connections
-                )
-        elif (
-            node.node_type == "transform"
-            and node.plugin is not None
-            and (node.plugin in ("passthrough", "value_transform") or proof != "absent")
-        ):
-            if node.id not in walks.transforms:
-                walks.transforms[node.id] = (
+                self.parents[connection] = len(self.resolver.queue_predecessors(connection)) or 1
+        return self.parents[connection]
+
+    def preserves(self, node: NodeSpec, field: str, proof: _FieldProof) -> bool:
+        if node.node_type == "gate":
+            return True
+        if node.node_type in ("coalesce", "row_union"):
+            return proof != "absent" and not (node.node_type == "coalesce" and node.merge == "nested")
+        if node.node_type != "transform" or node.plugin is None:
+            return False
+        if proof == "absent" and node.plugin not in ("passthrough", "value_transform"):
+            return False
+        if node.id not in self.transforms:
+            key = node.plugin, json.dumps(deep_thaw(node.options))
+            if key not in self.configured:
+                self.configured[key] = (
                     _probe_written_field_types(node.plugin, node.options) if node.plugin in _pass_through_transform_plugin_names() else None
                 )
-            transform = walks.transforms[node.id]
-            unchanged = (
-                transform is not None
-                and transform.passes_through_input
-                and (field_name not in transform.written or (proof == "text" and transform.written[field_name] == "str"))
-            )
-            result = unchanged and _connection_preserves_field(node.input, visiting=next_visiting)
-        else:
-            result = False
-        producer_results[producer.producer_id] = result
-        return result
+            self.transforms[node.id] = self.configured[key]
+        transform = self.transforms[node.id]
+        return (
+            transform is not None
+            and transform.passes_through_input
+            and (field not in transform.written or (proof == "text" and transform.written[field] == "str"))
+        )
 
-    def _connection_preserves_field(
-        current: str,
-        *,
-        visiting: frozenset[str],
-    ) -> bool:
-        producer = resolver.find_producer_for(current)
-        if producer is None:
-            return False
-        return _producer_preserves_field(producer, visiting=visiting)
+    def connections(self, source_name: str, field: str = "", proof: _FieldProof | None = None) -> set[str]:
+        """Propagate only established facts. No provisional negative can survive a cycle.
 
-    walks.fields[walk] = (_producer_preserves_field, _connection_preserves_field)
-    return walks.fields[walk]
+        Without a field proof, index structural reachability. A single producer
+        suffices for a sample, but all producers must agree for a certainty.
+        A merge needs every branch for either field proof.
+        """
+        start = self.sources[source_name].on_success
+        key = (start, field, proof)
+        if key in self.fields:
+            return self.fields[key]
+        reached: set[str] = set()
+        arrivals: Counter[str] = Counter()
+        branches: Counter[str] = Counter()
+        pending = [start]
+        while pending:
+            connection = pending.pop()
+            if connection in reached or connection in self.resolver.duplicate_connections:
+                continue
+            if proof in ("text", "absent"):
+                arrivals[connection] += 1
+                if arrivals[connection] < self.parent_count(connection):
+                    continue
+            reached.add(connection)
+            if connection not in self.readers:
+                continue
+            for node in self.readers[connection]:
+                self.budget.visit()
+                if proof is not None:
+                    branches[node.id] += 1
+                    if branches[node.id] != self.required[node.id] or not self.preserves(node, field, proof):
+                        continue
+                elif node.id in branches:
+                    continue
+                else:
+                    branches[node.id] = 1
+                targets: set[str | None] = {*_all_gate_targets(node)} if node.node_type == "gate" else {published_success_connection(node)}
+                if node.on_error is not None and node.on_error in self.sinks:
+                    targets.add(node.on_error)
+                if len(targets) > 1:
+                    self.budget.visit(len(targets) - 1)
+                pending.extend(target for target in targets if target is not None)
+        self.fields[key] = reached
+        return reached
 
 
 def _source_field_reaches_connection_without_type_change(
-    walks: _ProofWalks,
-    connection_name: str,
-    *,
-    source_name: str,
-    field_name: str,
-    proof: _FieldProof = "text",
+    walks: _ProofWalks, connection_name: str, *, source_name: str, field_name: str, proof: _FieldProof = "text"
 ) -> bool:
-    """Return True when a source field flows to a connection unchanged."""
-    _producer_preserves, connection_preserves = _field_preservation_walker(
-        walks,
-        source_name=source_name,
-        field_name=field_name,
-        proof=proof,
-    )
-    return connection_preserves(connection_name, visiting=frozenset())
+    return connection_name in walks.connections(source_name, field_name, proof)
 
 
-def _source_field_reaches_sink_without_type_change(
-    walks: _ProofWalks,
-    sink_name: str,
-    *,
-    source_name: str,
-    field_name: str,
-    proof: _FieldProof,
-) -> bool:
-    """Check direct sink producers, which are outside the connection map."""
-    producer_preserves, _connection_preserves = _field_preservation_walker(
-        walks,
-        source_name=source_name,
-        field_name=field_name,
-        proof=proof,
-    )
-    producers = walks.resolver.sink_producers(sink_name)
-    if not producers:
-        return False
-    # Two route labels from one gate onto one sink are two registration-order
-    # entries for the same producer; dedupe on producer_id before the vote.
-    unique_producers = {producer.producer_id: producer for producer in producers}
-    check = any if proof == "some_value" else all
-    return check(producer_preserves(producer, visiting=frozenset()) for producer in unique_producers.values())
-
-
-def _csv_field_severity(
-    walks: _ProofWalks, target: str, *, source_name: str, field_name: str, sink: bool = False
-) -> Literal["blocking", "warning"] | None:
-    reaches = _source_field_reaches_sink_without_type_change if sink else _source_field_reaches_connection_without_type_change
-    if reaches(walks, target, source_name=source_name, field_name=field_name, proof="text"):
+def _csv_field_severity(walks: _ProofWalks, target: str, *, source_name: str, field_name: str) -> Literal["blocking", "warning"] | None:
+    if target in walks.connections(source_name, field_name, "text"):
         return "blocking"
-    if reaches(walks, target, source_name=source_name, field_name=field_name, proof="some_value"):
+    if target in walks.connections(source_name, field_name, "some_value"):
         return "warning"
     return None
 
@@ -3831,7 +3834,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
     """
     diagnostics: list[_DiagnosticPayload] = []
     for node in state.nodes:
-        if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS:
+        if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS or node.input not in walks.connections(source_name):
             continue
         options, _owner = get_aggregation_contract_options(node.options, owner=f"node:{node.id}")
         # ``options`` is the external-origin (composer/user-authored) node
@@ -3843,6 +3846,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
             continue
         if rows[0].contract.find_field(value_field) is None:
             continue
+        walks.budget.spend()
         severity = _csv_field_severity(walks, node.input, source_name=source_name, field_name=value_field)
         if severity is None:
             continue
@@ -3898,26 +3902,26 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
 
 
 def _with_run_verdict(
-    findings: list[_DiagnosticPayload], *, state: CompositionState, source: SourceSpec, sample: CSVSourceSample
+    findings: list[_DiagnosticPayload], *, walks: _ProofWalks, source: SourceSpec, sample: CSVSourceSample
 ) -> list[_DiagnosticPayload]:
     """Keep the certain type findings as blocking only when no row can get past them, and warn otherwise."""
     certain = [finding for finding in findings if finding["severity"] == "blocking"]
     if not certain:
         return findings
     places = [finding["evidence_locator"] for finding in certain]
-    blocks = _no_row_gets_past(
+    reason = _reason_to_warn(
         steps=frozenset(place["node_id"] for place in places if "node_id" in place),
         outputs=frozenset(place["output_name"] for place in places if "output_name" in place),
-        state=state,
+        walks=walks,
         source=source,
         sample=sample,
     )
     verdict = (
         " No row of the source gets through, so the run cannot succeed."
-        if blocks
-        else " Other rows may get through, so this finding does not stop the run."
+        if reason is None
+        else f" {reason}, so this finding does not stop the run."
     )
-    emit = _blocking_diagnostic if blocks else _warning_diagnostic
+    emit = _blocking_diagnostic if reason is None else _warning_diagnostic
     return [
         emit(
             code=finding["code"],
@@ -3931,60 +3935,57 @@ def _with_run_verdict(
     ]
 
 
-def _no_row_gets_past(
-    *, steps: frozenset[str], outputs: frozenset[str], state: CompositionState, source: SourceSpec, sample: CSVSourceSample
-) -> bool:
-    """Whether each row of the only source is certain to end at one of the steps and outputs.
+def _reason_to_warn(
+    *, steps: frozenset[str], outputs: frozenset[str], walks: _ProofWalks, source: SourceSpec, sample: CSVSourceSample
+) -> str | None:
+    """Return None only when every row must fail.
 
     Of a file that was read to its end the rows themselves are followed. Of a
     longer one nothing is known about the later rows: no way may lead past, and
     a row that the source refuses must not go to an output. A row that a step
     or gate sends to its ``on_error`` output counts as failed, as in the run.
     """
-    if len(state.sources) != 1:
-        return False
-    parsers: dict[str, ExpressionParser] = {}
-    readers: dict[str, list[NodeSpec]] = {}
-    for node in state.nodes:
-        if node.node_type in ("coalesce", "row_union"):
-            for connection in _coalesce_branch_connections(node.branches):
-                readers.setdefault(connection, []).append(node)
-        elif node.node_type != "queue":
-            # A queue's id is the connection its producers write to and its reader reads from.
-            readers.setdefault(node.input, []).append(node)
-        if node.node_type == "gate" and node.condition is not None and _validate_gate_expression(node.condition) is None:
-            parsers[node.id] = ExpressionParser(node.condition)
+    if len(walks.sources) != 1:
+        return "This check covers only one source"
+    readers = walks.readers
 
-    def may_get_past(first_row: PipelineRow | None) -> bool:
+    def way_past(first_row: PipelineRow | None) -> str | None:
         """Follow one row, or any row for None, along each way that it can take."""
         pending: list[tuple[str, PipelineRow | None]] = [(source.on_success, first_row)]
         seen: set[tuple[str, bool]] = set()
         while pending:
+            walks.budget.visit()
             connection, row = pending.pop()
             if connection in outputs or (connection, row is None) in seen:
                 continue
             seen.add((connection, row is None))
+            if connection in walks.sinks:
+                return "Other rows may get through"
             if connection not in readers or len(readers[connection]) != 1:
-                return True
+                return "The route is unclear"
             reader = readers[connection][0]
             if reader.id in steps:
                 continue
             if reader.node_type == "gate":
-                parser = parsers[reader.id] if reader.id in parsers else None
+                probe = walks.gate(reader)
                 # A constant condition reads no row, so any row shows what it does with an unknown one.
-                known = sample.rows[0] if row is None and parser is not None and parser.is_constant_expression() else row
-                targets = _gate_targets(reader, known, parser) if known is not None and parser is not None else None
+                known = sample.rows[0] if row is None and probe is not None and probe.constant else row
+                targets = _gate_targets(reader, known, probe) if known is not None and probe is not None else None
                 pending.extend((target, row) for target in (_all_gate_targets(reader) if targets is None else targets))
                 continue
             published = published_success_connection(reader)
             if published is None:
-                return True
+                return "The route is unclear"
             pending.append((published, row if reader.plugin == "passthrough" else None))
-        return False
+        return None
 
     if sample.is_every_row:
-        return not any(may_get_past(row) for row in sample.rows)
-    return source.on_validation_failure == "discard" and not may_get_past(None)
+        return next((reason for row in sample.rows if (reason := way_past(row)) is not None), None)
+    if way_past(None) is not None:
+        return "The check cannot tell where later rows go"
+    if source.on_validation_failure != "discard":
+        return "Rows the source refuses go to a rejection output"
+    return None
 
 
 def _all_gate_targets(gate: NodeSpec) -> tuple[str, ...]:
@@ -3993,16 +3994,16 @@ def _all_gate_targets(gate: NodeSpec) -> tuple[str, ...]:
     return tuple(target for target in routes if target != "fork") + (tuple(gate.fork_to or ()) if "fork" in routes else ())
 
 
-def _gate_targets(gate: NodeSpec, row: PipelineRow, parser: ExpressionParser) -> tuple[str, ...] | None:
+def _gate_targets(gate: NodeSpec, row: PipelineRow, probe: _GateProbe) -> tuple[str, ...] | None:
     """The connections the gate sends the row to, none when the row fails its condition, and None when that is not known."""
-    if parser.has_string_amplification_risk():
+    if probe.amplifies:
         return None
     try:
-        result = parser.evaluate(row)
-    except (ExpressionEvaluationError, MemoryError) as exc:
-        # Only a failure that the values of the row cause is certain to come in the run too.
-        return () if type(exc) is ExpressionEvaluationError and exc.kind != "unexpected_error" else None
-    label = ("true" if result else "false") if type(result) is bool else result
+        label, failure = probe.evaluate(row)
+    except MemoryError:
+        return None
+    if failure == "unexpected_error":
+        return None
     routes = gate.routes or {}
     if type(label) is not str or label not in routes:
         # The gate counts a result that names no route as a failed condition.
@@ -4030,14 +4031,6 @@ class _DeclaredConcreteFields:
         return self.schema_unparseable or not self.fields
 
 
-@dataclass(slots=True)
-class _DeclaredInputTypeProofBudget:
-    """How many declared input types one request compares with the CSV text; the number was measured (0.6 s at most)."""
-
-    checks_remaining: int = _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS
-    exhausted: bool = False
-
-
 def _declared_input_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
@@ -4046,7 +4039,6 @@ def _declared_input_type_diagnostics_for_observed_csv(
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
     rows: tuple[PipelineRow, ...],
-    budget: _DeclaredInputTypeProofBudget,
 ) -> list[_DiagnosticPayload]:
     """Check declared transform and output inputs against runtime CSV names."""
     diagnostics: list[_DiagnosticPayload] = []
@@ -4120,54 +4112,34 @@ def _declared_input_type_diagnostics_for_observed_csv(
             },
         )
 
-    for node in state.nodes:
-        if node.node_type != "transform":
-            continue
-        declared = _declared_concrete_fields(node.options, owner=f"node:{node.id}")
+    reachable = walks.connections(source_name)
+    consumers = [
+        ("Transform", node.id, node.input, node.plugin, node.options)
+        for node in state.nodes
+        if node.node_type == "transform" and node.input in reachable
+    ]
+    consumers.extend(
+        ("Output", output.name, output.name, output.plugin, output.options) for output in state.outputs if output.name in reachable
+    )
+    for kind, name, connection, plugin, options in consumers:
+        step = kind == "Transform"
+        declared = _declared_concrete_fields(options, owner=f"node:{name}" if step else f"output:{name}")
         if declared.abstains:
             continue
         for field_def in declared.fields:
-            if budget.checks_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.checks_remaining -= 1
-            severity = _csv_field_severity(walks, node.input, source_name=source_name, field_name=field_def.name)
-            if severity is None:
-                continue
-            diagnostics.append(
-                _mismatch_diagnostic(
-                    component_kind="Transform",
-                    component_id=node.id,
-                    plugin=node.plugin,
-                    field_def=field_def,
-                    severity=severity,
-                    extra_evidence={"node_id": node.id},
+            walks.budget.spend()
+            severity = _csv_field_severity(walks, connection, source_name=source_name, field_name=field_def.name)
+            if severity is not None:
+                diagnostics.append(
+                    _mismatch_diagnostic(
+                        component_kind=kind,
+                        component_id=name,
+                        plugin=plugin,
+                        field_def=field_def,
+                        severity=severity,
+                        extra_evidence={"node_id": name} if step else {"output_name": name},
+                    )
                 )
-            )
-
-    for output in state.outputs:
-        declared = _declared_concrete_fields(output.options, owner=f"output:{output.name}")
-        if declared.abstains:
-            continue
-        for field_def in declared.fields:
-            if budget.checks_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.checks_remaining -= 1
-            severity = _csv_field_severity(walks, output.name, source_name=source_name, field_name=field_def.name, sink=True)
-            if severity is None:
-                continue
-            diagnostics.append(
-                _mismatch_diagnostic(
-                    component_kind="Output",
-                    component_id=output.name,
-                    plugin=output.plugin,
-                    field_def=field_def,
-                    severity=severity,
-                    extra_evidence={"output_name": output.name},
-                )
-            )
-
     return diagnostics
 
 
@@ -4181,52 +4153,12 @@ def _compute_proof_diagnostics_for_source(
     blob_resolver: Callable[[str], ResolvedProofBlob | UnresolvedClaimedProofBlob | None],
     declared_input_type_budget: _DeclaredInputTypeProofBudget,
 ) -> list[Mapping[str, Any]]:
-    """Compute machine-readable proof diagnostics for one blob-backed source.
+    """Check one verified prefix for header, schema, gate and consumer findings.
 
-    Promotes ``preview_pipeline`` from a "state validates" check into a
-    "state is plausibly runnable against observed input" proof. Returns a
-    machine-readable list of diagnostics — each entry has::
-
-        {
-            "code": "csv_fixed_schema_omits_observed_columns",
-            "severity": "blocking" | "warning" | "info",
-            "message": "human-readable description",
-            "suggested_repair": "tool/options the LLM should call",
-            "evidence_locator": {"source": "...", "node_id": "...", ...},
-        }
-
-    Diagnostics surfaced:
-
-      * ``csv_fixed_schema_omits_observed_columns`` — fixed CSV schema +
-        on_validation_failure=discard + at least one observed column
-        absent from declared fields. The combination silently discards
-        every row, which is the #1 historical convergence-failure mode.
-      * ``csv_source_blob_header_mismatch`` — CSV source with required
-        declared fields but no overlap with the parsed blob header. This
-        catches headerless CSV/list inputs before the first row is consumed
-        as a header and every data row is discarded.
-      * ``csv_source_field_resolution_error`` — CSVSource-style header
-        normalization or field_mapping resolution failed before schema
-        comparison could proceed.
-      * ``text_source_url_without_web_scrape`` — warns when a text source
-        contains URL candidates and no compatible HTTP fetch transform
-        is wired downstream from that source.
-      * ``gate_expression_unbounded_string_amplification`` refuses a gate
-        condition that repeats or formats a CSV string.
-      * ``gate_expression_type_mismatch_against_source_schema`` reports
-        sampled failures and unavoidable errors in a gate condition.
-      * ``aggregation_numeric_value_field_type_mismatch_against_source_schema``
-        and ``declared_input_type_mismatch_against_source_schema`` report
-        CSV text reaching a consumer that requires another type. A path
-        carrying unchanged values warrants a warning. Blocking requires
-        proof that all paths deliver text.
-      * ``source_inspection_warning`` — advisory inspection warnings are
-        mirrored here at ``info`` severity. Definite CSV normalization
-        failures and duplicate headers instead produce blocking diagnostics.
-
-    Bounded I/O: exactly one attempted blob resolution per call, bounded by
-    ``inspect_blob_content``'s 8 KiB / 100 row caps.
+    A source's own header check is independent of the shared CSV work budget.
+    Keep gate findings separate from the run verdict for typed consumers.
     """
+
     diagnostics: list[Mapping[str, Any]] = []
 
     resolved_blob = blob_resolver(blob_id)
@@ -4254,16 +4186,17 @@ def _compute_proof_diagnostics_for_source(
     content = resolved_blob.verified_prefix
     total_size_bytes = resolved_blob.total_size_bytes
 
-    facts = inspect_blob_content(
-        content=content,
-        filename=blob["filename"],
-        mime_type=blob["mime_type"],
-        content_hash=blob["content_hash"],
-        total_size_bytes=total_size_bytes,
-    )
+    def unconfigured_facts() -> SourceInspectionFacts:
+        return inspect_blob_content(
+            content=content,
+            filename=blob["filename"],
+            mime_type=blob["mime_type"],
+            content_hash=blob["content_hash"],
+            total_size_bytes=total_size_bytes,
+        )
+
     json_inspection: ConfiguredJsonInspection | None = None
     if source.plugin == "text":
-        # It reads the lines of any file, also of one whose name promises columns or records.
         facts = inspect_text_source_content(
             content=content,
             filename=blob["filename"],
@@ -4272,47 +4205,25 @@ def _compute_proof_diagnostics_for_source(
             total_size_bytes=total_size_bytes,
         )
     elif source.plugin == "csv":
-        # ``source.options`` is composer/user-authored config re-read from
-        # persisted session state — Tier-3 origin (see the long note on the
-        # ``get_raw_schema_config`` catch below). ``_csv_source_delimiter`` /
-        # ``_csv_source_skip_rows`` / ``_csv_source_columns`` each re-validate a
-        # persisted external-origin option and raise a raw ``ValueError`` on a
-        # malformed value (non-single-char delimiter, non-int/negative skip_rows,
-        # non-sequence/non-str columns). ``compute_proof_diagnostics`` is called
-        # UNWRAPPED from ``_execute_preview_pipeline`` and the forced-repair gate,
-        # and the tool dispatcher only catches ``ToolArgumentError`` — so an
-        # unhandled ``ValueError`` here would escape and crash the preview_pipeline
-        # tool over recoverable bad external input. Wrap the whole inspect call,
-        # turn the failure into a per-blob blocking diagnostic (quarantine-
-        # equivalent), and early-return: every downstream diagnostic section
-        # (schema-mismatch, gate/aggregation type checks, text-URL, inspection
-        # warnings) depends on ``facts``, which we could not compute, so there is
-        # no independent diagnostic left to produce for this blob. The early
-        # return also makes the later ``columns`` use safe-by-construction —
-        # reaching it means ``columns`` already parsed here, so it is parsed
-        # once and reused rather than re-parsed outside this guard.
+        # Parse the persisted options inside the same error boundary as the header.
+        # Key by the exact options so different readings of one blob stay separate.
         try:
-            columns = _csv_source_columns(source.options)
-            facts = inspect_csv_source_content(
-                content=content,
-                filename=blob["filename"],
-                mime_type=blob["mime_type"],
-                delimiter=_csv_source_delimiter(source.options),
-                skip_rows=_csv_source_skip_rows(source.options),
-                columns=columns,
-                content_hash=blob["content_hash"],
-                total_size_bytes=total_size_bytes,
-                encoding=source.options["encoding"] if "encoding" in source.options else "utf-8",
-            )
-        except ValueError as exc:
-            diagnostics.append(
-                _csv_source_field_resolution_error_diagnostic(
-                    blob_id=blob_id,
-                    facts=facts,
-                    exc=exc,
+            csv_key = blob_id, json.dumps(deep_thaw(source.options))
+            if csv_key not in walks.inspections:
+                walks.inspections[csv_key] = inspect_csv_source_content(
+                    content=content,
+                    filename=blob["filename"],
+                    mime_type=blob["mime_type"],
+                    delimiter=_csv_source_delimiter(source.options),
+                    skip_rows=_csv_source_skip_rows(source.options),
+                    columns=_csv_source_columns(source.options),
+                    content_hash=blob["content_hash"],
+                    total_size_bytes=total_size_bytes,
+                    encoding=source.options["encoding"] if "encoding" in source.options else "utf-8",
                 )
-            )
-            return diagnostics
+            facts = walks.inspections[csv_key]
+        except ValueError as exc:
+            return [_csv_source_field_resolution_error_diagnostic(blob_id=blob_id, facts=unconfigured_facts(), exc=exc)]
 
     elif source.plugin == "json":
         try:
@@ -4346,6 +4257,9 @@ def _compute_proof_diagnostics_for_source(
                 )
             )
             return diagnostics
+
+    else:
+        facts = unconfigured_facts()
 
     # The source resolves its columns before it reads a row, whatever its schema says.
     field_mapping: dict[str, str] | None = None
@@ -4495,29 +4409,39 @@ def _compute_proof_diagnostics_for_source(
                             }
                         )
 
-    if source.plugin == "csv" and _source_schema_mode(source) == "observed":
-        sample = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
-        rows = sample.rows
-        if rows:
-            diagnostics.extend(_gate_expression_type_diagnostics_for_observed_csv(state, source_name, walks, blob_id=blob_id, rows=rows))
-            batch_findings = _numeric_aggregation_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                walks,
-                blob_id=blob_id,
-                rows=rows,
-                inferred_types=facts.inferred_types,
-            )
-            declared_findings = _declared_input_type_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                walks,
-                blob_id=blob_id,
-                rows=rows,
-                inferred_types=facts.inferred_types,
-                budget=declared_input_type_budget,
-            )
-            diagnostics.extend(_with_run_verdict([*batch_findings, *declared_findings], state=state, source=source, sample=sample))
+    if source.plugin == "csv" and not declared_input_type_budget.exhausted and _source_schema_mode(source) == "observed":
+        walks.budget = declared_input_type_budget
+        sample_key = (*csv_key, source.on_validation_failure)
+        if sample_key not in walks.samples:
+            walks.samples[sample_key] = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
+        sample = walks.samples[sample_key]
+        if rows := sample.rows:
+            try:
+                diagnostics.extend(
+                    _gate_expression_type_diagnostics_for_observed_csv(state, source_name, walks, blob_id=blob_id, rows=rows)
+                )
+                findings = _numeric_aggregation_diagnostics_for_observed_csv(
+                    state,
+                    source_name,
+                    walks,
+                    blob_id=blob_id,
+                    rows=rows,
+                    inferred_types=facts.inferred_types,
+                )
+                findings.extend(
+                    _declared_input_type_diagnostics_for_observed_csv(
+                        state,
+                        source_name,
+                        walks,
+                        blob_id=blob_id,
+                        rows=rows,
+                        inferred_types=facts.inferred_types,
+                    )
+                )
+                diagnostics.extend(_with_run_verdict(findings, walks=walks, source=source, sample=sample))
+            except _ProofLimit:
+                # No verdict from a partial walk. Independent header findings still stand.
+                declared_input_type_budget.exhausted = True
 
     # 3. Warn about links in text when no compatible HTTP fetcher is downstream.
     #    Each line is valid text. Only the request tells us whether to fetch the page.
@@ -4645,10 +4569,32 @@ def _compute_proof_diagnostics_for_source(
 def _with_listed_type_findings(diagnostics: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """Shorten the list of type findings after the verdict, those that refuse the pipeline first, and say how many are left out."""
     found = [index for index, diagnostic in enumerate(diagnostics) if diagnostic["code"] in _TYPE_FINDING_CODES]
-    left_out = set(sorted(found, key=lambda index: diagnostics[index]["severity"] != "blocking")[_MAX_LISTED_TYPE_FINDINGS:])
+    if len(found) <= _MAX_LISTED_TYPE_FINDINGS:
+        return diagnostics
+
+    def priority(index: int) -> tuple[bool, str, str, str, str]:
+        item = diagnostics[index]
+        place = item["evidence_locator"]
+        key = "node_id" if "node_id" in place else "output_name"
+        return item["severity"] != "blocking", key, place[key], place["field"], place["source_name"]
+
+    # Choose by identity, then report in the pipeline's order.
+    found.sort(key=priority)
+    first: dict[tuple[str, str], int] = {}
+    for index in found:
+        warning, kind, name, _, _ = priority(index)
+        if warning:
+            break
+        first.setdefault((kind, name), index)
+    keep = set(first.values())
+    for index in found:
+        if len(keep) >= _MAX_LISTED_TYPE_FINDINGS:
+            break
+        keep.add(index)
+    left_out = set(found) - keep
     if not left_out:
         return diagnostics
-    last = max(set(found) - left_out)
+    last = max(keep)
     note = f" Further findings of this kind, not listed: {len(left_out)}."
     return [
         {**diagnostic, "message": diagnostic["message"] + note} if index == last else diagnostic
@@ -4772,8 +4718,8 @@ def compute_proof_diagnostics(
         return resolved_by_blob_id[resolved_blob_id]
 
     diagnostics: list[Mapping[str, Any]] = []
-    declared_input_type_budget = _DeclaredInputTypeProofBudget()
     walks = _ProofWalks(state)
+    declared_input_type_budget = walks.budget
     for source_name, source, blob_id in blob_sources:
         source_diagnostics = _compute_proof_diagnostics_for_source(
             state,
@@ -4792,8 +4738,8 @@ def compute_proof_diagnostics(
                 "code": "source_inspection_warning",
                 "severity": "info",
                 "message": (
-                    f"The first {_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS} declared input types were compared with the CSV text; "
-                    "the other steps and outputs were not. This does not stop the run."
+                    "The CSV check reached its work limit. Some gate conditions, paths and input types were not checked. "
+                    "This does not stop the run."
                 ),
                 "suggested_repair": None,
                 "evidence_locator": {"source": "pipeline", "max_declared_input_type_checks": _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS},

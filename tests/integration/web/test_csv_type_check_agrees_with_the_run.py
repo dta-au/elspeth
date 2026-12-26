@@ -244,6 +244,7 @@ async def test_the_verdict_counts_findings_that_are_not_listed(tmp_path: Path, w
 
     if second_needs_number:
         assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (False, [_DECLARED] * 16, 422)
+        assert {error["component_id"] for error in outcome.validation["errors"]} == {"wide_step", "narrow_step"}
     else:
         assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202)
         assert outcome.values("other", "id") == ["2"]
@@ -260,3 +261,42 @@ async def test_a_pipeline_with_findings_that_are_not_listed_delivers_no_row(tmp_
 
     assert outcome.run is not None and outcome.run["status"] in ("failed", "completed_with_failures"), outcome.run
     assert not any(outcome.outputs.values())
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("encoding", "header", "value"),
+    [("punycode", "aé", "x" * 8188), ("idna", "x", "a")],
+)
+async def test_the_reader_can_deliver_a_mapped_column(tmp_path: Path, encoding: str, header: str, value: str) -> None:
+    outcome = await validate_and_run(
+        tmp_path, f"{header}\n{value}\n".encode(encoding), options={"encoding": encoding, "field_mapping": {header: "z"}}
+    )
+    assert (outcome.blocking_codes, outcome.execute_status) == ([], 202)
+    assert outcome.run is not None and outcome.run["status"] == "completed"
+    assert outcome.values("rows", "z") == [value]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_only_a_later_row_gets_through(tmp_path: Path) -> None:
+    content = b"id,status\n" + b"1,ok\n" * 100 + b"2,late\n"
+    outcome = await validate_and_run(
+        tmp_path, content, nodes=(_split("row['status'] == 'ok'", "typed"), _typed("typed")), output_names=("matched", "other")
+    )
+    assert outcome.execute_status == 202 and outcome.values("other", "id") == ["2"]
+    (warning,) = [item for item in outcome.validation["warnings"] if item["warning_code"] == _DECLARED]
+    assert "later rows" in warning["message"] and "Other rows may get through" not in warning["message"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_the_rejection_output_is_not_an_ordinary_delivery(tmp_path: Path) -> None:
+    outcome = await validate_and_run(
+        tmp_path, b"id\na\nb,c\n", output_names=("rows", "rejected"), output_schemas={"rows": _NUMBER}, on_validation_failure="rejected"
+    )
+    assert outcome.execute_status == 202 and outcome.run is not None
+    assert not outcome.values("rows", "id") and outcome.outputs["rejected"]
+    (warning,) = [item for item in outcome.validation["warnings"] if item["warning_code"] == _DECLARED]
+    assert "rejection output" in warning["message"] and "Other rows may get through" not in warning["message"]

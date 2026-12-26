@@ -853,6 +853,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- CSV preview reads IDNA files and skips the header check when the sample is too short to decode the column names.
 - A CSV file with a batch step that needs numbers is refused only when no row can get through the pipeline. Before, one
   path to the step was enough, also when no row took it.
 - The same holds for a step or output that declares a number for a column that arrives as text.

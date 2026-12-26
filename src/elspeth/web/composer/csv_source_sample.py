@@ -20,6 +20,10 @@ from elspeth.web.composer.state import SourceSpec
 _NOT_READABLE_IN_PARTS = "punycode"
 
 
+def can_read_csv_prefix(encoding: str, *, cut: bool) -> bool:
+    return not cut or codecs.lookup(encoding).name != _NOT_READABLE_IN_PARTS
+
+
 @dataclass(frozen=True, slots=True)
 class CSVSourceSample:
     """Valid rows from the head of a file; ``is_every_row`` when the run hands on no other row."""
@@ -75,7 +79,7 @@ def sample_csv_source(source: SourceSpec, *, content: bytes, total_size_bytes: i
 
     prefix = content[: 8 * 1024]
     cut = total_size_bytes > len(prefix)
-    if cut and codecs.lookup(reader._encoding).name == _NOT_READABLE_IN_PARTS:
+    if not can_read_csv_prefix(reader._encoding, cut=cut):
         reader.close()
         return refused
     is_every_row = not cut
