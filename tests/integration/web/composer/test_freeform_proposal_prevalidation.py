@@ -2916,6 +2916,43 @@ async def test_identical_canonical_candidate_returns_unchanged_without_proposal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trust_mode", ("explicit_approve", "auto_commit"))
+async def test_each_replacement_of_one_batch_is_applied_from_its_own_candidate(tmp_path: Path, trust_mode: str) -> None:
+    """Approval mode refuses the batch as a whole, so only auto-commit holds two candidates."""
+    harness = _harness(tmp_path)
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode=trust_mode, density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    llm = _ScriptedLLM(
+        _fake_llm_response(
+            tool_calls=tuple(
+                {"id": f"call_{name}", "name": "set_pipeline", "arguments": _valid_pipeline_args(tmp_path, metadata_name=name)}
+                for name in ("first", "second")
+            )
+        )
+    )
+    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm), _record_phase3_outcomes(harness.service) as batches:
+        result = await harness.service.compose(
+            "Write the values to a file.",
+            [],
+            _incremental_base_state(tmp_path),
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+        )
+    responses = [outcome.response for outcome in batches[0]]
+    stored = [json.loads(_persisted_tool_content(harness, call_id)) for call_id in ("call_first", "call_second")]
+    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
+    if trust_mode == "explicit_approve":
+        assert [[error.error_code for error in response.validation.errors] for response in responses] == [["approval_batch_not_atomic"]] * 2
+        assert [content["version"] for content in stored] == [1, 1]
+        return
+    assert [(response.success, response.updated_state.metadata.name) for response in responses] == [(True, "first"), (True, "second")]
+    assert [content["version"] for content in stored] == [2, 3]
+    assert result.state is responses[1].updated_state
+
+
+@pytest.mark.asyncio
 async def test_auto_equal_shaped_candidate_with_profile_objection_retains_validation_precedence(tmp_path: Path) -> None:
     harness = _harness(tmp_path)
     await harness.sessions.update_composer_preferences(
