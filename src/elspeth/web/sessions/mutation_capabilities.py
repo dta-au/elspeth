@@ -40,6 +40,7 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.proposal_authority import (
     _classify_authoritative_composition_proposal,
     _pipeline_public_metadata,
+    _PipelineCreatedEventPayload,
     _proposal_event_record_from_row,
     _proposal_record_from_row,
     _tool_proposal_created_payload,
@@ -225,7 +226,7 @@ class _SessionComposerMutations:
         arguments_redacted_json: Mapping[str, Any],
         actor: str,
         normalized_provenance: Mapping[str, str | None],
-        payload: Mapping[str, Any],
+        payload: _PipelineCreatedEventPayload,
         user_message_id: UUID | None,
     ) -> CompositionProposalRecord:
         service, connection, session_id, _now = self.__state._require_exact()

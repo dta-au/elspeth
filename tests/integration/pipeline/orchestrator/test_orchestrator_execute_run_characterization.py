@@ -29,6 +29,7 @@ from elspeth.core.config import AggregationSettings, SourceSettings, TriggerConf
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.core import _RunFailedWithPartialResultError
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -194,6 +195,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 
@@ -224,6 +226,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 
@@ -262,6 +265,7 @@ class TestExecuteRunCharacterization:
                 payload_store=payload_store,
                 shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
             )
 
@@ -294,6 +298,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 
@@ -330,6 +335,7 @@ class TestExecuteRunCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 
@@ -392,6 +398,7 @@ class TestExecuteRunCharacterization:
                 payload_store=payload_store,
                 shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
             )
         assert isinstance(exc_info.value.original_error, RuntimeError)
@@ -479,6 +486,7 @@ class TestResumePathCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 
@@ -506,6 +514,7 @@ class TestResumePathCharacterization:
                 payload_store=payload_store,
                 shutdown_event=threading.Event(),
                 coordination_token=leader_coordination_token(factory, run_id),
+                answered_beats=AnsweredBeats(),
                 check_coordination_latch=None,
                 stop_cause=None,
             )
@@ -646,6 +655,7 @@ class TestAggregationCharacterization:
             # Slice 3 (ADR-030 §E.2): journal-first barrier intake requires
             # the run's leader token (begin_run minted the epoch-1 seat).
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 
@@ -671,6 +681,7 @@ class TestAggregationCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 
@@ -705,6 +716,7 @@ class TestAggregationCharacterization:
             payload_store=payload_store,
             shutdown_event=threading.Event(),
             coordination_token=leader_coordination_token(factory, run_id),
+            answered_beats=AnsweredBeats(),
             check_coordination_latch=None,
         )
 

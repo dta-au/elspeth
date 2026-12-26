@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, ReadOnly, TypedDict
 
 from elspeth.contracts.composer_audit import (
     ComposerArgErrorPayload,
@@ -440,8 +440,8 @@ class _DispatchOutcome:
 class StoredToolCallFunction(TypedDict):
     """The tool a stored call names, and its redacted arguments as JSON text."""
 
-    name: str
-    arguments: str
+    name: ReadOnly[str]
+    arguments: ReadOnly[str]
 
 
 class StoredAssistantToolCall(TypedDict):
@@ -452,11 +452,11 @@ class StoredAssistantToolCall(TypedDict):
     under. Both are always present, and null when not applicable.
     """
 
-    id: str
-    type: Literal["function"]
-    function: StoredToolCallFunction
-    strict_sent: bool | None
-    wire_conformant: bool | None
+    id: ReadOnly[str]
+    type: ReadOnly[Literal["function"]]
+    function: ReadOnly[StoredToolCallFunction]
+    strict_sent: ReadOnly[bool | None]
+    wire_conformant: ReadOnly[bool | None]
 
 
 @dataclass(frozen=True, slots=True)

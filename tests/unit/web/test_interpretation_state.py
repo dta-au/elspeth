@@ -2790,6 +2790,16 @@ def test_coerce_requirement_rejects_non_string_event_id() -> None:
         _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "pending", "event_id": 123})
 
 
+@pytest.mark.parametrize("accepted_value", [5, True, ["yes"], {"value": "yes"}])
+def test_coerce_requirement_rejects_a_pending_row_with_an_accepted_value_that_is_not_text(accepted_value: object) -> None:
+    from elspeth.web.interpretation_state import _coerce_requirement
+
+    row = _vague_requirement()
+    assert _coerce_requirement(row)["accepted_value"] is None
+    with pytest.raises(TypeError, match="accepted_value must be a string or None"):
+        _coerce_requirement({**row, "accepted_value": accepted_value})
+
+
 def test_coerce_requirement_rejects_resolved_without_string_accepted_value() -> None:
     """The control that lets _render_prompt_parts read accepted_value nominally.
 

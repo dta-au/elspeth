@@ -2941,6 +2941,13 @@ class ProofNotApplicable:
     """No source claims scalar blob content; no proof was performed."""
 
 
+def _require_complete_diagnostics(diagnostics: tuple[ProofDiagnosticPayload, ...]) -> None:
+    """A held diagnostic has every field its type names, and its evidence says where it points."""
+    for diagnostic in diagnostics:
+        if diagnostic.keys() != ProofDiagnosticPayload.__annotations__.keys() or "source" not in diagnostic["evidence_locator"]:
+            raise AuditIntegrityError("A source proof diagnostic lacks a required field")
+
+
 @final
 @dataclass(frozen=True, slots=True)
 class ProofEvaluated:
@@ -2949,6 +2956,7 @@ class ProofEvaluated:
     diagnostics: tuple[ProofDiagnosticPayload, ...]
 
     def __post_init__(self) -> None:
+        _require_complete_diagnostics(self.diagnostics)
         freeze_fields(self, "diagnostics")
 
 
@@ -2960,6 +2968,7 @@ class ProofUnavailable:
     diagnostics: tuple[ProofDiagnosticPayload, ...]
 
     def __post_init__(self) -> None:
+        _require_complete_diagnostics(self.diagnostics)
         if not any(d["code"] == "source_blob_unavailable" and d["severity"] == "blocking" for d in self.diagnostics):
             raise AuditIntegrityError("Unavailable source proof requires a blocking availability diagnostic")
         freeze_fields(self, "diagnostics")
@@ -3950,7 +3959,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
         # guaranteed to carry every observed header, so a missing key must
         # crash (subscript), never coerce to None.
         inferred_type = inferred_types[field_def.name] if inferred_types is not None else None
-        evidence: ProofEvidencePayload = {
+        observed: ProofEvidencePayload = {
             "source": "blob",
             "blob_id": blob_id,
             "plugin": plugin,
@@ -3961,10 +3970,9 @@ def _declared_input_type_diagnostics_for_observed_csv(
             "source_runtime_type": "str",
             "source_schema_mode": "observed",
         }
-        if component_kind == "Output":
-            evidence["output_name"] = component_id
-        else:
-            evidence["node_id"] = component_id
+        evidence: ProofEvidencePayload = (
+            {**observed, "output_name": component_id} if component_kind == "Output" else {**observed, "node_id": component_id}
+        )
         return _blocking_diagnostic(
             code="declared_input_type_mismatch_against_source_schema",
             message=(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 
 from sqlalchemy import Connection, func, or_, select
 
@@ -36,6 +37,7 @@ from elspeth.core.landscape.schema import payload_pins_table as pins
 from elspeth.core.landscape.schema import payload_publications_table as publications
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.admission import run_header_publication_keys
+from elspeth.core.payload_ledger.arbitration import start_transaction
 from elspeth.core.payload_ledger.authority import _utc, renew_staging_on
 from elspeth.core.payload_ledger.durability import durable_transaction
 from elspeth.core.payload_ledger.pins import (
@@ -316,7 +318,7 @@ def prepare_source_pin(db: LandscapeDB, *, admission: RunPayloadAdmission, sourc
             and _empty_on(conn, binding, source, header)
         )
 
-    with durable_transaction(db, confirm=confirmed) as conn:
+    with durable_transaction(db, transaction=partial(start_transaction, db), confirm=confirmed) as conn:
         if _source_on(conn, source_run_id, lock=True) != source:
             raise PayloadPinError("The source RUN changed while its pin was drafted")
         # Same order as lock_source_and_target_on, before a pin exists.
@@ -366,7 +368,7 @@ def release_source_pin(db: LandscapeDB, *, admission: RunPayloadAdmission, pin: 
     def confirmed(conn: Connection) -> bool:
         return _matches_target_on(conn, admission, staging=False) and matches_release_on(conn, pin)
 
-    with durable_transaction(db, confirm=confirmed) as conn:
+    with durable_transaction(db, transaction=partial(start_transaction, db), confirm=confirmed) as conn:
         lock_source_and_target_on(conn, admission.binding, pin, target=admission.staging.holder)
         if not _matches_target_on(conn, admission, staging=False):
             raise PayloadPinError("Unknown target reservation")

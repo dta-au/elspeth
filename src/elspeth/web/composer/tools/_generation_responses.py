@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Literal, Required, Self, TypedDict, cast
+from typing import Annotated, Literal, ReadOnly, Required, Self, TypedDict, cast
 
 from pydantic import (
     BaseModel,
@@ -208,51 +208,51 @@ class ProofEvidencePayload(TypedDict, total=False):
     outcome holds them frozen, as tuples.
     """
 
-    source: Required[Literal["blob", "pipeline"]]
-    blob_id: str
-    source_name: str
-    node_id: str
-    output_name: str
-    node_type: str
-    plugin: str | None
-    field: str | None
-    fields: Sequence[str]
-    declared_type: str
-    observed_type: str
-    inferred_sample_type: str
-    source_runtime_type: str
-    source_schema_mode: str
-    source_plugin: str
-    error_class: str
-    observed_header_count: int
-    observed_headers_redacted: bool
-    declared_required_fields: Sequence[str]
-    missing_column_count: int
-    observed_column_count: int
-    observed_columns_redacted: bool
-    sample_row_index: int
-    url_candidates: Sequence[str]
-    duplicate_header_class_count: int
-    duplicate_header_column_count: int
-    duplicate_header_positions: Sequence[int]
-    header_values_redacted: bool
-    blob_source_count: int
-    max_blob_sources: int
-    max_declared_input_type_checks: int
-    max_declared_input_type_diagnostics: int
-    selected_record_count: int
-    sample_extra_record_count: int
-    all_rows_inspected: bool
+    source: Required[ReadOnly[Literal["blob", "pipeline"]]]
+    blob_id: ReadOnly[str]
+    source_name: ReadOnly[str]
+    node_id: ReadOnly[str]
+    output_name: ReadOnly[str]
+    node_type: ReadOnly[str]
+    plugin: ReadOnly[str | None]
+    field: ReadOnly[str | None]
+    fields: ReadOnly[Sequence[str]]
+    declared_type: ReadOnly[str]
+    observed_type: ReadOnly[str]
+    inferred_sample_type: ReadOnly[str]
+    source_runtime_type: ReadOnly[str]
+    source_schema_mode: ReadOnly[str]
+    source_plugin: ReadOnly[str]
+    error_class: ReadOnly[str]
+    observed_header_count: ReadOnly[int]
+    observed_headers_redacted: ReadOnly[bool]
+    declared_required_fields: ReadOnly[Sequence[str]]
+    missing_column_count: ReadOnly[int]
+    observed_column_count: ReadOnly[int]
+    observed_columns_redacted: ReadOnly[bool]
+    sample_row_index: ReadOnly[int]
+    url_candidates: ReadOnly[Sequence[str]]
+    duplicate_header_class_count: ReadOnly[int]
+    duplicate_header_column_count: ReadOnly[int]
+    duplicate_header_positions: ReadOnly[Sequence[int]]
+    header_values_redacted: ReadOnly[bool]
+    blob_source_count: ReadOnly[int]
+    max_blob_sources: ReadOnly[int]
+    max_declared_input_type_checks: ReadOnly[int]
+    max_declared_input_type_diagnostics: ReadOnly[int]
+    selected_record_count: ReadOnly[int]
+    sample_extra_record_count: ReadOnly[int]
+    all_rows_inspected: ReadOnly[bool]
 
 
 class ProofDiagnosticPayload(TypedDict):
     """One finding of the source proof, as its detector builds it and the preview answers it."""
 
-    code: str
-    severity: Literal["blocking", "warning", "info"]
-    message: str
-    suggested_repair: str | None
-    evidence_locator: ProofEvidencePayload
+    code: ReadOnly[str]
+    severity: ReadOnly[Literal["blocking", "warning", "info"]]
+    message: ReadOnly[str]
+    suggested_repair: ReadOnly[str | None]
+    evidence_locator: ReadOnly[ProofEvidencePayload]
 
 
 class StructuralCheckPayload(TypedDict):

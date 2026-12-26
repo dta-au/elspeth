@@ -579,7 +579,11 @@ class ToolCallCapEvidence:
 @final
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ContextBudgetEvidence:
-    """The size of a request that ELSPETH did not send; ``request_bytes`` is wire bytes, the measure both ceilings are judged on."""
+    """The size of a request that ELSPETH did not send, in wire bytes, the measure both ceilings are judged on.
+
+    ``request_bytes`` can include the room kept for the notice of left out
+    history, so it is an upper bound of what would have been sent.
+    """
 
     ceiling: ContextBudgetCeiling
     estimated_tokens: int
@@ -604,6 +608,18 @@ class ProviderSizeEvidence:
 
 
 type ConvergenceEvidence = ToolCallCapEvidence | ContextBudgetEvidence | ProviderSizeEvidence
+
+
+def _require_evidence_of_reason(reason: ComposerProgressReason | None, evidence: ConvergenceEvidence | None) -> None:
+    """Two reasons carry evidence, each its own record; no other reason carries any."""
+    if reason == "tool_call_cap_exceeded":
+        if type(evidence) is not ToolCallCapEvidence:
+            raise TypeError("a tool-call cap refusal carries what the turn asked for and the cap")
+    elif reason == "context_budget_exceeded":
+        if type(evidence) is not ContextBudgetEvidence and type(evidence) is not ProviderSizeEvidence:
+            raise TypeError("a context budget refusal carries the measured size of its request")
+    elif evidence is not None:
+        raise TypeError("only a cap refusal or a context budget refusal carries evidence")
 
 
 class ComposerConvergenceError(ComposerServiceError):
@@ -653,9 +669,7 @@ class ComposerConvergenceError(ComposerServiceError):
         # reply, while the END gate re-validates, so the timeout wording claims
         # only what every timeout has in common. A context budget refusal is
         # neither: it is refused before the provider call and says so.
-        size_measured = type(evidence) is ContextBudgetEvidence or type(evidence) is ProviderSizeEvidence
-        if size_measured is not (reason == "context_budget_exceeded"):
-            raise TypeError("a context budget refusal, and no other, carries the measured size of its request")
+        _require_evidence_of_reason(reason, evidence)
         if reason == "context_budget_exceeded":
             # The gateway's own rejection is reported as the gateway's, not as
             # ELSPETH's budget, and by its typed reason: over the model's context

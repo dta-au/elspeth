@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+from sqlalchemy import create_engine
+
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import LeaderInfo, WorkerMembershipToken
 from elspeth.contracts.enums import RunStatus
@@ -38,6 +40,7 @@ class _RunLifecycle:
 
 class _RunCoordination:
     def __init__(self) -> None:
+        self.engine = create_engine("sqlite://")
         self.departed: list[str] = []
 
     def seat_holder(self, *, run_id: str) -> LeaderInfo:
@@ -49,6 +52,9 @@ class _RunCoordination:
             seat_live=True,
         )
 
+    def leader_gone(self, *, run_id: str) -> bool:
+        return not self.seat_holder(run_id=run_id).seat_live
+
     def depart_worker(self, *, member_token: WorkerMembershipToken) -> None:
         self.departed.append(member_token.worker_id)
 
@@ -58,6 +64,9 @@ class _Heartbeat:
 
     def raise_fatal_failure(self) -> None:
         """This span fixture models a healthy heartbeat."""
+
+    def check_and_raise(self) -> None:
+        """Nor has it lost its authority."""
 
     def start(self) -> None:
         pass

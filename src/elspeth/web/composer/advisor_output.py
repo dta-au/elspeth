@@ -105,7 +105,7 @@ def parse_advisor_abandonment_response(text: str) -> AdvisorAbandonmentResponse 
         return None
 
 
-def advisor_abandonment_response_format() -> dict[str, object]:
+def advisor_abandonment_response_format() -> AdvisorResponseFormat:
     return {
         "type": "json_schema",
         "json_schema": {
@@ -155,7 +155,7 @@ def parse_advisor_checkpoint_response(text: str, *, phase: AdvisorCheckpointPhas
 class AdvisorJSONSchemaFormat(TypedDict):
     """Owned provider schema specification."""
 
-    name: Literal["advisor_checkpoint_response", "advisor_end_response"]
+    name: Literal["advisor_checkpoint_response", "advisor_end_response", "advisor_abandonment_response"]
     strict: Literal[True]
     schema: dict[str, object]
 

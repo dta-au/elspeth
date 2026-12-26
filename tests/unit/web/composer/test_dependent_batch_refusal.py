@@ -341,6 +341,13 @@ def test_dependency_projection_ignores_malformed_fields_without_inventing_resour
     assert referenced_resources(tool, malformed) == frozenset()
 
 
+@pytest.mark.parametrize("tool", ["set_source", "set_source_from_blob", "set_source_from_blobs"])
+def test_only_an_omitted_source_name_promises_the_default_source(tool: str) -> None:
+    assert promised_resources(tool, {}) == {("component", "source"), ("source", "source")}
+    assert promised_resources(tool, {"source_name": None}) == frozenset()
+    assert promised_resources(tool, {"source_name": 7}) == frozenset()
+
+
 def test_every_declared_resource_kind_reports_a_missing_prerequisite():
     kinds = get_args(ResourceKind.__value__)
     assert kinds

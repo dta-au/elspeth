@@ -1,21 +1,25 @@
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from types import UnionType
+from typing import Annotated, Any, ReadOnly, Required, TypeAliasType, Union, get_args, get_origin, get_type_hints
 from unittest.mock import patch
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistanceExample
+from elspeth.web.composer._compose_loop_carriers import StoredAssistantToolCall, StoredToolCallFunction
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import _generation_responses as responses
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import diff_states
+from elspeth.web.composer.tools.generation import ProofEvaluated, ProofUnavailable
 from tests.unit.web.composer.test_state_response_contracts import state_cases
 from tests.unit.web.composer.test_tools import (
     _empty_state,
@@ -404,17 +408,69 @@ def test_raw_diff_refuses_unchecked_in_memory_component_identity(identity: str, 
         diff_states(baseline, current, baseline_validation=validation, current_validation=validation)
 
 
-@pytest.mark.parametrize(
-    ("built", "admitted"),
-    [
-        (responses.ProofEvidencePayload, responses.ProofEvidence),
-        (responses.ProofDiagnosticPayload, responses.ProofDiagnostic),
-        (responses.StructuralCheckPayload, responses.StructuralCheck),
-        (responses.StructuralErrorPayload, responses.StructuralError),
-        (responses.StructuralPreviewPayload, responses.StructuralPreview),
-    ],
-)
-def test_a_built_preview_record_has_the_keys_its_admission_expects(built: Any, admitted: Any) -> None:
+_ADMITTED_AS: dict[Any, Any] = {
+    responses.ProofEvidencePayload: responses.ProofEvidence,
+    responses.ProofDiagnosticPayload: responses.ProofDiagnostic,
+    responses.StructuralCheckPayload: responses.StructuralCheck,
+    responses.StructuralErrorPayload: responses.StructuralError,
+    responses.StructuralPreviewPayload: responses.StructuralPreview,
+}
+
+
+def _value_types(annotation: Any) -> frozenset[Any]:
+    """The types a field takes, without what only one form has: its qualifiers, its validator, list or tuple."""
+    if type(annotation) is TypeAliasType:
+        return _value_types(annotation.__value__)
+    origin, arguments = get_origin(annotation), get_args(annotation)
+    if origin in (ReadOnly, Required, Annotated):
+        return _value_types(arguments[0])
+    if origin in (Union, UnionType):
+        return frozenset().union(*map(_value_types, arguments))
+    if origin in (list, tuple, Sequence):
+        return frozenset({("several", _value_types(arguments[0]))})
+    return frozenset({_ADMITTED_AS.get(annotation, annotation)})
+
+
+@pytest.mark.parametrize(("built", "admitted"), _ADMITTED_AS.items())
+def test_a_built_preview_record_has_the_fields_its_admission_expects(built: Any, admitted: Any) -> None:
     assert tuple(built.__annotations__) == tuple(admitted.model_fields)
-    required, _optional = resolve_payload_schema_key_sets(built)
+    required, optional = resolve_payload_schema_key_sets(built)
     assert required == {name for name, field in admitted.model_fields.items() if field.is_required()}
+    absent = {type(None)}  # The admission holds None for a key that was left out.
+    built_types = {name: _value_types(hint) for name, hint in get_type_hints(built, include_extras=True).items()}
+    assert {name: types | absent if name in optional else types for name, types in built_types.items()} == {
+        name: _value_types(field.annotation) for name, field in admitted.model_fields.items()
+    }
+    assert {name for name in optional if absent <= built_types[name]} == ({"plugin", "field"} if optional else set())
+
+
+@pytest.mark.parametrize(
+    "record",
+    [responses.ProofEvidencePayload, responses.ProofDiagnosticPayload, StoredToolCallFunction, StoredAssistantToolCall],
+)
+def test_a_record_that_is_held_frozen_declares_every_field_read_only(record: Any) -> None:
+    hints = get_type_hints(record, include_extras=True)
+    outside_required = {name: get_args(hint)[0] if get_origin(hint) is Required else hint for name, hint in hints.items()}
+    assert {name for name, hint in outside_required.items() if get_origin(hint) is not ReadOnly} == set()
+
+
+def _proof_diagnostic(**changed: Any) -> dict[str, Any]:
+    return {
+        "code": "source_blob_unavailable",
+        "severity": "blocking",
+        "message": "Not available.",
+        "suggested_repair": None,
+        "evidence_locator": {"source": "blob"},
+    } | changed
+
+
+@pytest.mark.parametrize("outcome", [ProofEvaluated, ProofUnavailable])
+@pytest.mark.parametrize("missing", [*responses.ProofDiagnosticPayload.__annotations__, "source"])
+def test_a_proof_outcome_refuses_an_incomplete_diagnostic(outcome: Any, missing: str) -> None:
+    sound = _proof_diagnostic()
+    assert len(outcome((sound,)).diagnostics) == 1
+    damaged = (
+        {name: value for name, value in sound.items() if name != missing} if missing != "source" else _proof_diagnostic(evidence_locator={})
+    )
+    with pytest.raises(AuditIntegrityError, match="lacks a required field"):
+        outcome((sound, damaged))

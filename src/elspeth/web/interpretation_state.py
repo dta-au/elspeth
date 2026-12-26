@@ -2249,6 +2249,8 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
     accepted_value = value["accepted_value"] if "accepted_value" in value else None
     if status == "resolved" and not isinstance(accepted_value, str):
         raise TypeError("resolved interpretation requirement must carry accepted_value")
+    if accepted_value is not None and not isinstance(accepted_value, str):
+        raise TypeError("interpretation requirement accepted_value must be a string or None")
     accepted_artifact_hash = value["accepted_artifact_hash"] if "accepted_artifact_hash" in value else None
     if accepted_artifact_hash is not None and not isinstance(accepted_artifact_hash, str):
         raise TypeError("interpretation requirement accepted_artifact_hash must be a string or None")

@@ -31,6 +31,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     _record_best_effort_event,
 )
 from elspeth.core.landscape.schema import run_coordination_events_table, run_workers_table
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from tests.helpers.run_coordination import register_run_leader
 from tests.unit.core.landscape.test_run_coordination_liveness import RUN_ID, _seed_run
@@ -106,7 +107,9 @@ def _expiry(store: Store) -> datetime:
 
 def test_the_heartbeat_thread_outlives_a_held_write_lock(store: Store, leader: CoordinationToken) -> None:
     before = _expiry(store)
-    thread = RunHeartbeatThread(RunCoordinationRepository(store.db.engine), member_token=leader.membership, heartbeat_seconds=0.01)
+    thread = RunHeartbeatThread(
+        RunCoordinationRepository(store.db.engine), member_token=leader.membership, heartbeat_seconds=0.01, answered_beats=AnsweredBeats()
+    )
     with store.write_lock_held():
         thread.start()
         # Past the threshold, so the degraded event was asked for and lost as well.
@@ -130,7 +133,9 @@ def test_busy_beats_are_recorded_as_degraded_at_the_threshold(store: Store, lead
             held.close()
             super().record_heartbeat_degraded(member_token=member_token, failures=failures, now=now)
 
-    thread = RunHeartbeatThread(FreedBeforeTheEvent(store.db.engine), member_token=leader.membership, degraded_threshold=3)
+    thread = RunHeartbeatThread(
+        FreedBeforeTheEvent(store.db.engine), member_token=leader.membership, degraded_threshold=3, answered_beats=AnsweredBeats()
+    )
     counted = []
     with held:
         held.enter_context(store.write_lock_held())
@@ -149,7 +154,7 @@ def test_a_storage_failure_still_ends_the_run(store: Store, leader: Coordination
     def refuse_writes(dbapi_connection: sqlite3.Connection, record: object, proxy: object) -> None:
         dbapi_connection.execute("PRAGMA query_only=ON")
 
-    thread = RunHeartbeatThread(RunCoordinationRepository(store.db.engine), member_token=leader.membership)
+    thread = RunHeartbeatThread(RunCoordinationRepository(store.db.engine), member_token=leader.membership, answered_beats=AnsweredBeats())
     thread._step_beat()
     assert thread._consecutive_busy == 0
     with pytest.raises(store.storage_error, match="readonly database"):

@@ -212,7 +212,7 @@ async def _surface_reverted_interpretation_reviews(
     service: SessionServiceProtocol,
     *,
     session_id: UUID,
-    state_record: Any,
+    state_record: CompositionStateRecord,
     method: str = "POST",
     route: str | None = None,
 ) -> None:

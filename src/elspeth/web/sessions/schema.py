@@ -11,8 +11,9 @@ from __future__ import annotations
 from threading import Lock
 from typing import Any, NoReturn, final
 
-from sqlalchemy import CheckConstraint, Connection, Engine, UniqueConstraint, insert, inspect, text
+from sqlalchemy import CheckConstraint, Connection, Engine, Index, UniqueConstraint, insert, inspect, text
 from sqlalchemy.engine.reflection import Inspector
+from sqlalchemy.sql.elements import ClauseElement
 
 from elspeth.core.schema_identity import (
     SCHEMA_IDENTITY_APPLICATION_ID,
@@ -692,7 +693,7 @@ def _validate_partial_index_dialect_symmetry() -> None:
                 )
 
 
-def _dialect_where(index: Any, dialect_key: str) -> Any:
+def _dialect_where(index: Index, dialect_key: str) -> ClauseElement | None:
     """Return the ``where`` predicate for ``dialect_key`` on ``index``, or
     ``None`` when the index declared no kwargs for that dialect or the
     dialect declared no ``where`` predicate.
@@ -708,7 +709,8 @@ def _dialect_where(index: Any, dialect_key: str) -> Any:
     options = index.dialect_options[dialect_key]
     if "where" not in options:
         return None
-    return options["where"]
+    where: ClauseElement | None = options["where"]
+    return where
 
 
 def _schema_error(detail: str, *, expected: object | None = None, actual: object | None = None) -> NoReturn:

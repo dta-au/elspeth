@@ -118,7 +118,9 @@ class PermitCases:
         assert context.store._policy is first
         with ledger_db.read_only_connection() as conn:
             row = conn.execute(select(holders)).one()
-            assert row.created_at < row.expires_at <= row.created_at + first.staging_duration
+            # The stage itself is progress and may have renewed the end already. The first end stays on record.
+            assert row.created_at < row.reserved_until <= row.created_at + first.staging_duration
+            assert row.reserved_until <= row.expires_at < row.created_at + 2 * first.staging_duration
         second = replace(first, staging_duration=timedelta(minutes=20), max_members=1)
         restored = web.stage_for_permit(ledger_db, root=root, permit=_PERMIT, policy=second)
         assert restored.store._policy is second and restored.admission == context.admission

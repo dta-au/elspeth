@@ -21,6 +21,7 @@ from time import monotonic
 from uuid import uuid4
 
 from sqlalchemy import Connection, select
+from sqlalchemy.exc import DBAPIError
 
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.payload_admission import PayloadAdmissionError, RunPayloadAdmission, SealedAttempt
@@ -63,7 +64,7 @@ from elspeth.core.payload_ledger.admission import (
     resolve_run_authority_on,
     run_header_publication_keys,
 )
-from elspeth.core.payload_ledger.arbitration import _transaction
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, PhaseWaits, _transaction
 from elspeth.core.payload_ledger.attempts import require_holder_attempt_dispositions_on, require_seal_on, require_seals_on
 from elspeth.core.payload_ledger.authority import require_authority_on, reserve_holder_on, retire_staging_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -91,9 +92,6 @@ from elspeth.core.payload_ledger.store import LedgerStore
 _ROLE_PAGE = 100
 # Payloads of one write whose contents are held in memory and staged together.
 _ACQUIRE_PAGE = 100
-
-# A peer can replace the same digest once per writer while a local file
-# is being verified. Charge each reopen against one absolute time budget.
 
 
 def _policy(db: LandscapeDB, policy: RunPayloadPolicy | None) -> RunPayloadPolicy:
@@ -458,11 +456,10 @@ class RunPayloadStore:
         require_no_active_transaction(self.db.engine)
         if type(content) is not bytes:
             raise TypeError("Expected bytes for payload storage")
-        deadline = self._policy.deadline()
         key = sha256(content).hexdigest()
         association = PayloadAssociation(field_name, key, critical)
         if self.authority.active_run:
-            self._receipts.remember(self._ledger.acquire(content, deadline=deadline, deferred=True))
+            self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline(), deferred=True))
             return key
         # A staged digest can occur under multiple roles. Promotion must
         # cover every staged attempt and exactly one seal per digest.
@@ -471,7 +468,7 @@ class RunPayloadStore:
                 if self.retrieve(key) != content:
                     raise IntegrityError("Staged payload differs from the supplied bytes")
             else:
-                self._receipts.remember(self._ledger.acquire(content, deadline=deadline))
+                self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline()))
             self._receipts.associate(association)
         return key
 
@@ -487,21 +484,37 @@ class RunPayloadStore:
     def _unheld(self, key: str) -> None:
         """Only an authoritative absence can become a miss on this port."""
         inline.settle_naming(self._ledger, (key,), deadline=self._policy.deadline())
-        with _transaction(self.db, self._policy.limits, self._policy.deadline()) as conn:
+
+        def require_present(conn: Connection) -> None:
             self._ledger._authorize(conn)
             state = conn.scalar(select(digests.c.state).where(digests.c.namespace == self.binding.namespace, digests.c.sha256 == key))
             absent = state is None or state == PayloadDigestState.DELETED
             if absent and not has_live_sources_on(conn, self.binding, (key,)):
                 raise PayloadNotFoundError(key)
+
+        self._check(self._policy.deadline(), require_present)
         raise PayloadAuthorityError("No verified payload hold for this RUN")
+
+    def _check[T](self, deadline: float, ledger_step: Callable[[Connection], T]) -> T:
+        """Take the locks of one check, and take them again in a new transaction after a wait. It writes at most a later end."""
+        waits = PhaseWaits(self.db, deadline, "check")
+        while True:
+            try:
+                with _transaction(self.db, self._policy.limits, deadline) as conn:
+                    return ledger_step(conn)
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                waits.absorb(exc)
 
     def _check_pin(self, pin: UsePin, page: tuple[PinMember, ...], deadline: float) -> tuple[PayloadAssociation, ...]:
         """Require one page of the source pin, renew both holds, and return the roles that the source gave these members."""
-        with _transaction(self.db, self._policy.limits, deadline) as conn:
+
+        def require_page(conn: Connection) -> tuple[PayloadAssociation, ...]:
             lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
             self._ledger._authorize(conn)
             require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=page)
             return source_roles_on(conn, pin, page)
+
+        return self._check(deadline, require_page)
 
     def require_inherited(self, ref: str, *, source_run_id: str, field_name: str) -> None:
         """Validate one exact inherited role and hold it under the current caller."""
@@ -519,9 +532,9 @@ class RunPayloadStore:
 
     def _require_inherited_page(self, roles: frozenset[tuple[str, str]], source_run_id: str) -> None:
         refs = sorted({ref for ref, _ in roles})
-        deadline = self._policy.deadline()
         pin = self._source_pin
-        with _transaction(self.db, self._policy.limits, deadline) as conn:
+
+        def inherited(conn: Connection) -> dict[str, tuple[int, str | None]]:
             if pin is not None:
                 members = tuple(member for ref in refs if (member := _pinned(pin, ref)) is not None)
                 if pin.holder.holder_id != source_run_id or len(members) != len(refs):
@@ -531,24 +544,25 @@ class RunPayloadStore:
                 require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=members, contiguous=False)
                 if not roles <= {(role.sha256, role.field_name) for role in source_roles_on(conn, pin, members)}:
                     raise PayloadAuthorityError("Missing inherited role from this source")
-                held: dict[str, tuple[int, str | None]] = {member.sha256: (member.incarnation, None) for member in members}
-            else:
-                self._active_only()
-                self._ledger._authorize(conn)
-                held = {**inherited_members_on(conn, self.binding, self.authority, roles=roles, source_run_id=source_run_id)}
+                return {member.sha256: (member.incarnation, None) for member in members}
+            self._active_only()
+            self._ledger._authorize(conn)
+            return {**inherited_members_on(conn, self.binding, self.authority, roles=roles, source_run_id=source_run_id)}
+
+        held = self._check(self._policy.deadline(), inherited)
         with self._receipts.lock:
             if pin is not None and any((field_name, ref) not in self._receipts.roles for ref, field_name in roles):
                 raise PayloadAuthorityError("Role is absent from staging")
-        self._hold_incarnations(held, deadline)
+        self._hold_incarnations(held)
 
     def require_current(self, ref: str, *, incarnation: int) -> None:
         """Hold the exact member of a publication independently checked by its owner."""
         require_no_active_transaction(self.db.engine)
         self._active_only()
         _check_version(ref, incarnation)
-        self._hold_incarnations({ref: (incarnation, None)}, self._policy.deadline())
+        self._hold_incarnations({ref: (incarnation, None)})
 
-    def _hold_incarnations(self, held: Mapping[str, tuple[int, str | None]], deadline: float) -> None:
+    def _hold_incarnations(self, held: Mapping[str, tuple[int, str | None]]) -> None:
         """Hold exact incarnations. An attempt is named when the caller has just read its live claim under this authority."""
         with self._receipts.lock:
             unproven: list[SealedAttempt] = []
@@ -558,7 +572,7 @@ class RunPayloadStore:
                     # A new leader must acquire its own fresh attempt, even for
                     # an independently protected, already published dependency.
                     self._active_only()
-                    sealed = self._ledger.adopt(ref, deadline=deadline, deferred=True)
+                    sealed = self._ledger.adopt(ref, deadline=self._policy.deadline(), deferred=True)
                 else:
                     sealed = self._receipts.by_digest[ref]
                     if sealed.attempt_id != proven:
@@ -601,11 +615,14 @@ class RunPayloadStore:
         if pin is None or not members:
             # A newly supplied staging input need not belong to the source.
             return
-        with _transaction(self.db, self._policy.limits, self._policy.deadline()) as conn:
+
+        def require_members(conn: Connection) -> None:
             # Preflight may read every payload of a large source. Each page keeps both the pin and the reservation.
             lock_source_and_target_on(conn, self.binding, pin, target=self.authority.holder)
             self._ledger._authorize(conn)
             require_source_pin_page_on(conn, self.binding, pin, owner_id=self.authority.reservation_id, page=members, contiguous=False)
+
+        self._check(self._policy.deadline(), require_members)
 
     @contextmanager
     def reading_page(self) -> Iterator[None]:
@@ -775,7 +792,6 @@ class RunPayloadStore:
 
     def _prepare_seals(self, keys: set[str]) -> tuple[SealedAttempt, ...]:
         """Recheck exact seals, acquiring fresh coverage for unmatched members."""
-        deadline = self._policy.deadline()
         chosen: list[SealedAttempt] = []
         with self._receipts.lock:
             cached = self._receipts.by_digest
@@ -788,7 +804,8 @@ class RunPayloadStore:
                         chosen.append(existing)
                         keys.difference_update(held)
         for batch in batched(sorted(keys), self._policy.max_members, strict=False):
-            fresh = self._ledger.acquire_many(supplied=(), adopt=batch, deadline=deadline, deferred=True)
+            # Each batch is one operation. A step may name any number of payloads.
+            fresh = self._ledger.acquire_many(supplied=(), adopt=batch, deadline=self._policy.deadline(), deferred=True)
             self._receipts.remember(fresh)
             chosen.append(fresh)
         return tuple(chosen)

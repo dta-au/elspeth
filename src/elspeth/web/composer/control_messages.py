@@ -7,12 +7,12 @@ records the provider role needed to reconstruct the exact outbound message.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.open_mappings import UnparsedObject
 
 COMPOSER_CONTROL_MESSAGE_KIND = "composer_control_message"
 COMPOSER_CONTROL_MESSAGE_SCHEMA = "composer.control-message.v2"
@@ -87,7 +87,7 @@ def replay_composer_control_message(
     stored_role: str,
     writer_principal: str,
     content: str,
-    tool_calls: Sequence[Mapping[str, Any]] | None,
+    tool_calls: Sequence[UnparsedObject] | None,
 ) -> UserMessage | None:
     """Decode a durable control row without granting human authorship.
 

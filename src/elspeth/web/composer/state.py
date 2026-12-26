@@ -15,7 +15,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from pathlib import PurePosixPath
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, TypeGuard, cast, get_args
 
 from jinja2 import TemplateSyntaxError
@@ -51,6 +51,7 @@ from elspeth.contracts.field_spelling import (
 )
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.contracts.guarantee_propagation import compose_propagation
+from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.plugin_protocols import SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
@@ -98,7 +99,7 @@ from elspeth.core.dag.bound_regions import BOUND_REGION_EXIT_RULE, nested_collec
 from elspeth.core.dag.coalesce_merge import merge_coalesce_schema, merge_guaranteed_fields
 from elspeth.core.dag.guarantees import ResolutionMode
 from elspeth.core.dag.models import GraphValidationError
-from elspeth.core.expression_types import UNRESOLVED, ResultKinds, SchemaFieldType, expression_kinds, input_kinds
+from elspeth.core.expression_types import UNRESOLVED, ResultKinds, SchemaFieldType, Unresolved, expression_kinds, input_kinds
 from elspeth.core.templates import PromptTemplateRefusal, extract_jinja2_field_usage
 from elspeth.plugins.infrastructure.base import aggregation_trigger_count_cap_error
 from elspeth.plugins.infrastructure.templates import TemplateError, create_sandboxed_environment, find_runtime_unbound_variables
@@ -377,15 +378,10 @@ def _label_message(value: str, *, field_label: str) -> str | None:
 
 @trust_boundary(
     tier=3,
-    source="NodeSpec fields (branches, routes, fork_to, connections) admitted un-typed from persisted session payloads via NodeSpec.from_dict",
+    source="NodeSpec.from_dict accepts only text labels, but directly constructed nodes can contain non-text branch entries.",
     source_param="nodes",
     suppresses=("R5",),
-    invariant=(
-        "returns label-rule ValidationEntry diagnostics for well-typed label values only; a non-string "
-        "branch name or connection yields no entry from this advisory rule and the value's shape rejection "
-        "is owned by the intrinsic node-shape checks in CompositionState.validate "
-        "(row_union_branch_invalid / coalesce_branches_invalid); never raises"
-    ),
+    invariant="Label validation skips non-text branch names and connections so the coalesce and row_union shape checks can report them.",
     non_raising=True,
 )
 def _routing_label_errors(
@@ -415,23 +411,7 @@ def _routing_label_errors(
     def add(component: str, message: str, code: str = "connection_label_invalid") -> None:
         found.append(ValidationEntry(component, message, "high", code))
 
-    @trust_boundary(
-        tier=3,
-        source="a source/node label value (on_success, route, branch, connection) admitted un-typed from persisted session payloads",
-        source_param="value",
-        suppresses=("R5",),
-        invariant=(
-            "a non-string value yields no label entry (malformed shapes are owned by the intrinsic "
-            "node-shape checks); only well-typed labels are checked; never raises"
-        ),
-        non_raising=True,
-    )
-    def label(component: str, value: object, field_label: str) -> None:
-        # Malformed external values (a non-string branch value from a
-        # persisted payload) are owned by the intrinsic node-shape checks;
-        # this rule only speaks to well-typed labels.
-        if not isinstance(value, str):
-            return
+    def label(component: str, value: str, field_label: str) -> None:
         message = _label_message(value, field_label=field_label)
         if message is not None:
             add(component, message)
@@ -509,10 +489,7 @@ def _routing_label_errors(
         elif node.node_type in ("coalesce", "row_union"):
             kind = "Coalesce" if node.node_type == "coalesce" else "row_union"
             raw_branches = node.branches
-            # A persisted payload can carry a non-string branch name or
-            # connection that ``NodeSpec.from_dict`` admits; the intrinsic
-            # node-shape checks own that rejection, so this rule keeps only
-            # the well-typed pairs and walks nothing else.
+            # The coalesce and row_union shape checks report non-text branch entries in directly constructed nodes.
             items: list[tuple[str, str]]
             if isinstance(raw_branches, Mapping):
                 items = [
@@ -913,7 +890,7 @@ class NodeSpec:
     branches: CoalesceBranches | None
     policy: str | None
     merge: str | None
-    trigger: Mapping[str, Any] | None = None
+    trigger: UnparsedObject | None = None
     output_mode: str | None = None
     expected_output_count: int | None = None
     timeout_seconds: int | float | None = None
@@ -1163,7 +1140,7 @@ def _project_text_array(value: object, field: str) -> list[str]:
         "int is caught, so this boundary never raises"
     ),
 )
-def _timeout_seconds_is_invalid(value: object) -> bool:
+def _timeout_seconds_is_invalid(value: int | float) -> bool:
     """Return whether a structural barrier timeout violates runtime bounds.
 
     Persisted session payloads reach this helper through ``NodeSpec.from_dict``
@@ -2077,7 +2054,7 @@ def _batch_aware_placement_error(
     node_type: str,
     plugin_name: str | None,
     output_mode: str | None,
-    trigger: Mapping[str, Any] | None,
+    trigger: UnparsedObject | None,
 ) -> str | None:
     """Reject a batch-aware transform from a node kind it cannot run in.
 
@@ -2481,7 +2458,7 @@ class ValidationProbeCache:
     def __enter__(self) -> ValidationProbeCache:
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> None:
         self.close()
 
     def transform(self, plugin: str, holder: NodeSpec | ProducerEntry) -> TransformProtocol:
@@ -4220,7 +4197,7 @@ def aggregation_trigger_error_detail(error: PydanticValidationError) -> str:
     return "; ".join(details)
 
 
-def _parse_aggregation_trigger(node_id: str, trigger: Mapping[str, Any]) -> tuple[TriggerConfig | None, ValidationEntry | None]:
+def _parse_aggregation_trigger(node_id: str, trigger: UnparsedObject) -> tuple[TriggerConfig | None, ValidationEntry | None]:
     """Parse a composer-authored aggregation trigger at the Tier-3 boundary.
 
     ``node.trigger`` is composer/LLM/user-authored config read back from session
@@ -5065,7 +5042,7 @@ def _bind_composer_value_transforms(
     attempted: set[str] = set()
     visiting: set[str] = set()
 
-    def input_producer(connection: str) -> ProducerEntry | None | object:
+    def input_producer(connection: str) -> ProducerEntry | None | Unresolved:
         seen: set[str] = set()
         while connection not in seen:
             seen.add(connection)
@@ -5083,7 +5060,7 @@ def _bind_composer_value_transforms(
             return producer
         return None
 
-    def field_type(producer: ProducerEntry, name: str, seen: frozenset[str] = frozenset()) -> str | None | object:
+    def field_type(producer: ProducerEntry, name: str, seen: frozenset[str] = frozenset()) -> str | None | Unresolved:
         if producer.producer_id in seen:
             return None
         if is_source_producer_id(producer.producer_id):
@@ -5169,7 +5146,7 @@ def _bind_composer_value_transforms(
                 return UNRESOLVED
             return None
         upstream = input_producer(node.input)
-        if upstream is UNRESOLVED:
+        if isinstance(upstream, Unresolved):
             return UNRESOLVED
         if upstream is None:
             return None
@@ -5190,14 +5167,14 @@ def _bind_composer_value_transforms(
             unresolved_inputs: set[str] = set()
             reads = {name for operation in transform._operations for name in operation.get_parser().static_field_reads().fields}
             for name in sorted(reads - authored.keys()):
-                if producer is UNRESOLVED:
-                    resolved: str | None | object = UNRESOLVED
+                if isinstance(producer, Unresolved):
+                    resolved: str | None | Unresolved = UNRESOLVED
                 elif producer is None:
                     resolved = None
                 else:
                     assert isinstance(producer, ProducerEntry)
                     resolved = field_type(producer, name)
-                if resolved is UNRESOLVED:
+                if isinstance(resolved, Unresolved):
                     unresolved_inputs.add(name)
                 elif isinstance(resolved, str):
                     bound[name] = FieldDefinition(name=name, field_type=cast("SchemaFieldType", resolved), required=True, nullable=True)
@@ -9659,14 +9636,7 @@ class CompositionState:
                         )
                     )
                 if node.branches is not None:
-                    # Mirror of the row_union arm's per-branch type rejection
-                    # (row_union_branch_invalid below): a persisted payload can
-                    # carry a non-string branch name/connection that
-                    # NodeSpec.from_dict admits, _routing_label_errors abstains
-                    # on (well-typed labels only), and the runtime's
-                    # CoalesceSettings would reject at settings_load — so
-                    # without this check the shape validated green here and
-                    # died there (valid-but-not-runnable).
+                    # Direct construction can supply non-text branch names or connections that NodeSpec.from_dict rejects.
                     for branch_name, connection_name in zip(
                         _coalesce_branch_names(node.branches),
                         _coalesce_branch_connections(node.branches),

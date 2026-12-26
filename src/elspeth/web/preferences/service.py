@@ -19,12 +19,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
 
 from opentelemetry import metrics
-from sqlalchemy import String, select
+from sqlalchemy import Row, Select, String, select
 from sqlalchemy import cast as sql_cast
+from sqlalchemy.dialects.postgresql import Insert as PostgreSQLInsert
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import Insert as SQLiteInsert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Engine
 
@@ -135,7 +136,10 @@ def prior_read_is_serialised(dialect_name: str) -> bool:
     return dialect_name == "sqlite"
 
 
-def _select_preferences_for_user(user_id: str) -> Any:
+type PreferencesColumns = tuple[datetime | None, str | None, str | None, str | None, str | None, str | None, bool, datetime]
+
+
+def _select_preferences_for_user(user_id: str) -> Select[PreferencesColumns]:
     """Select preferences with tutorial timestamp kept as raw text.
 
     SQLAlchemy's SQLite DateTime result processor raises before the
@@ -220,17 +224,11 @@ class PreferencesService:
 
         return await run_sync_in_worker(_sync)
 
-    def _row_to_prefs(self, row: Any, user_id: str) -> ComposerPreferences:
+    def _row_to_prefs(self, row: Row[PreferencesColumns], user_id: str) -> ComposerPreferences:
         """Convert a DB row to the response model with a Tier-1 read guard.
 
         A stored tutorial stage outside the validated set is a fault we
         caused (bug, tampering, or DB corruption).
-
-        ``row: Any`` matches the established sessions/service.py
-        convention (see lines 326, 346, 1945, 2836) and avoids
-        ``type: ignore[attr-defined]`` noise on every column access.
-        SQLAlchemy ``Row`` objects don't have a useful static type for
-        the column attributes the engine exposes via dot access.
         """
         tutorial_completed_at = _decode_tutorial_completed_at(user_id, row.tutorial_completed_at)
         stage = row.tutorial_stage
@@ -399,7 +397,7 @@ class PreferencesService:
                     **resolved_progress,
                 }
                 dialect = conn.dialect.name
-                stmt: Any
+                stmt: SQLiteInsert | PostgreSQLInsert
                 if dialect == "sqlite":
                     stmt = sqlite_insert(user_preferences_table).values(**values)
                 elif dialect == "postgresql":

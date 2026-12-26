@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 from typing import Any
 
@@ -206,6 +207,46 @@ class TestNodeStateGuard:
 
         factory.execution.begin_node_state.assert_called_once()
         factory.execution.complete_node_state.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "refusal",
+        ["none", "lock still held", "disk full", "disk full inside the write", "another record error"],
+        ids=lambda refusal: refusal.replace(" ", "-"),
+    )
+    def test_a_stopped_lock_wait_ends_the_attempt_unless_that_cannot_be_written(self, refusal: str) -> None:
+        from sqlalchemy.exc import OperationalError
+
+        from elspeth.core.landscape.errors import LandscapeRecordError
+        from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped
+        from elspeth.engine.executors.state_guard import NodeStateGuard
+
+        factory = _make_factory()
+        guard = NodeStateGuard(
+            factory.execution,
+            token_id="tok_1",
+            node_id="node_1",
+            member_token=make_context(run_id="run_1").require_member_token(),
+            step_index=1,
+            input_data={"v": 1},
+            auto_fail_phase="transform_execution",
+        )
+        full = OperationalError("UPDATE", {}, sqlite3.OperationalError("database or disk is full"))
+        record = LandscapeRecordError("refused")
+        if refusal == "disk full inside the write":
+            record.__cause__ = full
+        faults: dict[str, Exception | None] = {"none": None, "lock still held": LockStillHeld("held"), "disk full": full}
+        factory.execution.complete_node_state.side_effect = faults.get(refusal, record)
+        stopped = LockWaitStopped("Stopped.")
+        with pytest.raises(LandscapeRecordError if refusal == "another record error" else LockWaitStopped), guard:
+            raise stopped
+        factory.execution.complete_node_state.assert_called_once()
+        request = factory.execution.complete_node_state.call_args.kwargs
+        assert (request["status"], request["one_try"]) == (NodeStateStatus.FAILED, True)
+        assert (request["error"].exception_type, request["error"].phase) == ("StartedWorkHandedBack", "transform_execution")
+        # Only a lock that is still held is called one. Any other fault of the database keeps its name.
+        assert stopped.lock_still_held is (refusal == "lock still held")
+        notes = " ".join(vars(stopped).get("__notes__", []))
+        assert ("stays open" in notes and "OperationalError" in notes) is refusal.startswith("disk full")
 
     def test_empty_exception_message_still_records_failed(self) -> None:
         """A bare `raise ValueError()` must not abort terminal persistence.

@@ -102,8 +102,7 @@ files:
     dict[str, object]: 2
   src/elspeth/contracts/prompt_guard.py:
     Mapping[str, Any]: 3
-    Mapping[str, object]: 1
-    dict[str, object]: 2
+    Mapping[str, object]: 2
   src/elspeth/contracts/recorded_error.py:
     mapping[str, JsonValue]: 6
   src/elspeth/contracts/results.py:
@@ -791,55 +790,54 @@ files:
   src/elspeth/web/composer/_producer_resolver.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/_schema_response_grammar.py:
+    JsonSchemaNode: 1
     dict[str, object]: 1
-    mapping[str, JsonValue]: 2
+    mapping[str, JsonValue]: 1
   src/elspeth/web/composer/_state_json.py:
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/_validation_probe.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 1
   src/elspeth/web/composer/advisor_checkpoint.py:
-    dict[str, Any]: 5
-  src/elspeth/web/composer/advisor_content.py:
-    Mapping[str, Any]: 3
+    dict[str, Any]: 4
   src/elspeth/web/composer/advisor_context.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 1
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/advisor_output.py:
-    dict[str, object]: 2
+    dict[str, object]: 1
   src/elspeth/web/composer/advisor_request.py:
     Mapping[str, object]: 1
-    dict[str, object]: 3
+    dict[str, object]: 1
   src/elspeth/web/composer/advisor_transcript.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 1
   src/elspeth/web/composer/audit.py:
     Mapping[str, Any]: 5
   src/elspeth/web/composer/audit_storage.py:
-    Mapping[str, Any]: 1
+    Mapping[str, Any]: 2
     dict[str, Any]: 1
   src/elspeth/web/composer/authority_hashing.py:
     Mapping[str, Any]: 4
     mapping[str, JsonValue]: 7
   src/elspeth/web/composer/batch_dependencies.py:
-    mapping[str, JsonValue]: 5
+    UnparsedObject: 2
+    boundary: 3
   src/elspeth/web/composer/boot_probe.py:
     Mapping[str, Any]: 1
-    dict[str, Any]: 3
   src/elspeth/web/composer/bounded_json.py:
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/call_arguments.py:
     Mapping[str, Any]: 6
     dict[str, Any]: 2
   src/elspeth/web/composer/capability_skill.py:
-    Mapping[str, Any]: 7
+    Mapping[str, Any]: 6
   src/elspeth/web/composer/context_budget_apply.py:
     Mapping[str, object]: 1
   src/elspeth/web/composer/context_budget_history.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/control_messages.py:
-    Mapping[str, Any]: 1
+    UnparsedObject: 1
   src/elspeth/web/composer/diagnostic_evidence.py:
     mapping[str, JsonValue]: 7
   src/elspeth/web/composer/hint_projection.py:
@@ -851,7 +849,6 @@ files:
     Mapping[str, Any]: 2
   src/elspeth/web/composer/inventory_response_contracts.py:
     Mapping[str, object]: 1
-    mapping[str, JsonValue]: 1
   src/elspeth/web/composer/llm_response_parsing.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 1
@@ -869,10 +866,9 @@ files:
     Mapping[str, Any]: 2
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/pipeline_planner.py:
-    Mapping[str, Any]: 12
-    dict[str, Any]: 11
-    dict[str, object]: 2
-    mapping[str, JsonValue]: 1
+    Mapping[str, Any]: 6
+    UnparsedObject: 1
+    dict[str, Any]: 3
   src/elspeth/web/composer/pipeline_proposal.py:
     Mapping[str, Any]: 9
     dict[str, Any]: 1
@@ -892,16 +888,8 @@ files:
     Mapping[str, object]: 1
   src/elspeth/web/composer/provider_context.py:
     mapping[str, JsonValue]: 2
-  src/elspeth/web/composer/provider_discovery_response.py:
-    mapping[str, JsonValue]: 2
-  src/elspeth/web/composer/provider_gateway.py:
-    Mapping[str, Any]: 2
-    dict[str, Any]: 6
-    dict[str, object]: 1
   src/elspeth/web/composer/provider_telemetry.py:
     Mapping[str, object]: 1
-  src/elspeth/web/composer/reasoning.py:
-    dict[str, object]: 1
   src/elspeth/web/composer/received_arguments.py:
     Mapping[str, Any]: 4
     dict[str, Any]: 2
@@ -926,13 +914,14 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 5
   src/elspeth/web/composer/state.py:
-    Mapping[str, Any]: 17
+    Mapping[str, Any]: 14
+    UnparsedObject: 3
     dict[str, object]: 2
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/stored_tool_invocation.py:
     mapping[str, JsonValue]: 7
   src/elspeth/web/composer/tool_batch.py:
-    Mapping[str, Any]: 2
+    Mapping[str, Any]: 3
     dict[str, Any]: 1
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/tool_dictionary/yaml_contracts.py:
@@ -950,6 +939,7 @@ files:
     dict[str, object]: 1
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/tools/_generation_schema_response.py:
+    JsonSchemaNode: 1
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/tools/_naming_disclosure.py:
     Mapping[str, Any]: 3
@@ -1097,9 +1087,6 @@ files:
     Mapping[str, object]: 1
   src/elspeth/web/secrets/user_store.py:
     dict[str, Any]: 1
-  src/elspeth/web/sessions/_auto_title.py:
-    Mapping[str, Any]: 1
-    dict[str, Any]: 1
   src/elspeth/web/sessions/_persist_payload.py:
     Mapping[str, Any]: 1
   src/elspeth/web/sessions/archive_quarantine.py:
@@ -1122,7 +1109,7 @@ files:
   src/elspeth/web/sessions/interpretation_validation.py:
     dict[str, object]: 1
   src/elspeth/web/sessions/mutation_capabilities.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 3
   src/elspeth/web/sessions/operation_receipts.py:
     dict[str, Any]: 1
   src/elspeth/web/sessions/pending_interpretation.py:
@@ -1136,9 +1123,8 @@ files:
   src/elspeth/web/sessions/prompt_file_approval.py:
     Mapping[str, Any]: 3
   src/elspeth/web/sessions/prompt_file_review.py:
-    Mapping[str, Any]: 3
+    Mapping[str, Any]: 5
     MutableMapping[str, Any]: 1
-    PluginOptions: 2
   src/elspeth/web/sessions/proposal_authority.py:
     Mapping[str, Any]: 4
   src/elspeth/web/sessions/proposal_blob_refs.py:
@@ -1151,7 +1137,6 @@ files:
     Mapping[str, object]: 2
   src/elspeth/web/sessions/routes/_helpers.py:
     Mapping[str, Any]: 3
-    dict[str, Any]: 1
     mapping[str, JsonValue]: 2
   src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:
     Mapping[str, object]: 3
@@ -1173,22 +1158,20 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 1
     mapping[str, wider Any]: 1
-  src/elspeth/web/shareable_reviews/file_manifest.py:
-    dict[str, object]: 1
   src/elspeth/web/shareable_reviews/models.py:
     mapping[str, JsonValue]: 4
   src/elspeth/web/shareable_reviews/service.py:
-    dict[str, object]: 1
+    mapping[str, JsonValue]: 1
 totals:
-  JsonSchemaNode: 3
-  Mapping[str, Any]: 652
-  Mapping[str, object]: 345
+  JsonSchemaNode: 5
+  Mapping[str, Any]: 638
+  Mapping[str, object]: 346
   MutableMapping[str, Any]: 9
-  PluginOptions: 3
-  UnparsedObject: 0
-  boundary: 66
-  dict[str, Any]: 818
-  dict[str, object]: 386
-  mapping[str, JsonValue]: 222
+  PluginOptions: 1
+  UnparsedObject: 7
+  boundary: 69
+  dict[str, Any]: 798
+  dict[str, object]: 375
+  mapping[str, JsonValue]: 213
   mapping[str, wider Any]: 18
-  soft: 2234
+  soft: 2197

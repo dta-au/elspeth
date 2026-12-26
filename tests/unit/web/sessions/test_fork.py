@@ -61,6 +61,7 @@ from elspeth.web.sessions.protocol import (
     SessionForkSettlementCommand,
 )
 from elspeth.web.sessions.routes import create_session_router
+from elspeth.web.sessions.routes.sessions import _copied_blob_for_inline_marker
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -72,6 +73,25 @@ from tests.helpers.session_fences import acquire_compose_context, create_blob_un
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
+
+
+@pytest.mark.parametrize(
+    ("blob_ref", "refusal"),
+    [
+        (42, "inline_content blob_ref type int"),
+        ("not-a-uuid", "non-UUID inline_content blob_ref"),
+        ("6f0c2f8e-3f0b-4c53-9d0b-0d6a4a3f1c11", "the source blob was not copied"),
+    ],
+)
+def test_inline_marker_reports_a_wrong_blob_ref_before_a_missing_sha256(blob_ref: object, refusal: str) -> None:
+    with pytest.raises(AuditIntegrityError, match=refusal):
+        _copied_blob_for_inline_marker(
+            {"mode": "inline_content", "blob_ref": blob_ref},
+            {},
+            composition_state_id=uuid.uuid4(),
+            new_session_id=uuid.uuid4(),
+            field_path="nodes[0].options",
+        )
 
 
 @pytest.fixture

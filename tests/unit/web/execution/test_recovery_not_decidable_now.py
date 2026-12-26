@@ -20,6 +20,7 @@ import pytest
 import structlog
 from sqlalchemy import Engine, create_engine, select
 from sqlalchemy.exc import DatabaseError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
@@ -29,6 +30,7 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.unanswered import store_unanswered_reason
 from elspeth.web import app as app_module
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, RunSagaState
@@ -601,6 +603,21 @@ def test_refused_connect_is_no_answer_as_raised_and_one_hop_down() -> None:
     wrapped, engine = _wrapped_by_a_repository_read()
     assert isinstance(wrapped.__cause__, OperationalError)
     assert audit_store_did_not_answer(wrapped, engine) is True
+
+
+def test_a_pool_without_a_free_connection_is_no_answer_as_the_engine_judges_it(tmp_path: Path) -> None:
+    """The engine leaves a run for it. A worker that called it an answer would log that run as failed."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'audit.db'}", pool_size=1, max_overflow=0, pool_timeout=0)
+    try:
+        with engine.connect(), pytest.raises(PoolTimeoutError) as raised:
+            engine.connect()
+        assert store_unanswered_reason(raised.value) == "pool_timeout"
+        assert audit_store_did_not_answer(raised.value, engine) is True
+        wrapped = LandscapeRecordError("a repository read")
+        wrapped.__cause__ = raised.value
+        assert audit_store_did_not_answer(wrapped, engine) is True
+    finally:
+        engine.dispose()
 
 
 def test_no_chain_longer_than_one_hop_is_walked() -> None:

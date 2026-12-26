@@ -32,6 +32,7 @@ from elspeth.core.landscape.run_coordination_repository import (
 )
 from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from elspeth.core.payload_ledger import arbitration
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from tests.helpers.postgres_startup import startup_server
 from tests.helpers.run_coordination import register_run_leader
@@ -57,7 +58,9 @@ def _engine(driver: str, *, host: str = "127.0.0.1", port: int = 1) -> Engine:
 
 def _beat_on_a_new_session(driver: str, *, host: str = "127.0.0.1", port: int = 1) -> RunHeartbeatThread:
     engine = _engine(driver, host=host, port=port)
-    thread = RunHeartbeatThread(RunCoordinationRepository(Tier1Engine(engine)), member_token=_MEMBER, degraded_threshold=2)
+    thread = RunHeartbeatThread(
+        RunCoordinationRepository(Tier1Engine(engine)), member_token=_MEMBER, degraded_threshold=2, answered_beats=AnsweredBeats()
+    )
     try:
         thread._step_beat()
     finally:
@@ -96,7 +99,9 @@ def _beat_on_a_session(
         yield _Session(engine.dialect, fail_later)
 
     monkeypatch.setattr(run_coordination_repository, "begin_write", opened)
-    thread = RunHeartbeatThread(RunCoordinationRepository(engine), member_token=_MEMBER, degraded_threshold=2)
+    thread = RunHeartbeatThread(
+        RunCoordinationRepository(engine), member_token=_MEMBER, degraded_threshold=2, answered_beats=AnsweredBeats()
+    )
     thread._step_beat()
     return thread
 
@@ -158,7 +163,9 @@ def test_a_lost_connection_is_unanswered(postgres: Tier1Engine, monkeypatch: pyt
 
 
 def test_a_refused_tcp_connect_is_unanswered(postgres: Tier1Engine, caplog: pytest.LogCaptureFixture) -> None:
-    thread = RunHeartbeatThread(RunCoordinationRepository(postgres), member_token=_MEMBER, degraded_threshold=2)
+    thread = RunHeartbeatThread(
+        RunCoordinationRepository(postgres), member_token=_MEMBER, degraded_threshold=2, answered_beats=AnsweredBeats()
+    )
     thread._step_beat()
     _assert_unanswered(thread, caplog)
 
@@ -276,7 +283,9 @@ def _refusing(db: LandscapeDB, code: int) -> Iterator[None]:
     ],
 )
 def test_only_a_held_lock_is_unanswered_on_sqlite(sqlite_db: LandscapeDB, code: int, unanswered: bool) -> None:
-    thread = RunHeartbeatThread(RunCoordinationRepository(sqlite_db.engine), member_token=_leader(sqlite_db, 80.0).membership)
+    thread = RunHeartbeatThread(
+        RunCoordinationRepository(sqlite_db.engine), member_token=_leader(sqlite_db, 80.0).membership, answered_beats=AnsweredBeats()
+    )
     with _refusing(sqlite_db, code):
         thread._step_beat()
     if unanswered:
@@ -288,7 +297,9 @@ def test_only_a_held_lock_is_unanswered_on_sqlite(sqlite_db: LandscapeDB, code: 
 
 def test_an_error_without_a_result_code_is_reported_itself(sqlite_db: LandscapeDB) -> None:
     """Python's own checks raise a sqlite3 error that carries no SQLite result code."""
-    thread = RunHeartbeatThread(RunCoordinationRepository(sqlite_db.engine), member_token=_leader(sqlite_db, 80.0).membership)
+    thread = RunHeartbeatThread(
+        RunCoordinationRepository(sqlite_db.engine), member_token=_leader(sqlite_db, 80.0).membership, answered_beats=AnsweredBeats()
+    )
 
     def close_the_session(conn: Connection) -> None:
         driver = conn.connection.driver_connection
@@ -307,7 +318,9 @@ def test_an_error_without_a_result_code_is_reported_itself(sqlite_db: LandscapeD
 def test_a_leader_replaced_after_unanswered_beats_writes_nothing_more_and_stops(tmp_path: Path, sqlite_db: LandscapeDB) -> None:
     window = 1.0
     token = _leader(sqlite_db, window)
-    thread = RunHeartbeatThread(RunCoordinationRepository(sqlite_db.engine), member_token=token.membership, window_seconds=window)
+    thread = RunHeartbeatThread(
+        RunCoordinationRepository(sqlite_db.engine), member_token=token.membership, window_seconds=window, answered_beats=AnsweredBeats()
+    )
 
     def authority() -> list[object]:
         with other.engine.connect() as conn:

@@ -229,13 +229,15 @@ def test_resolution_replaces_the_contract_row_and_keeps_its_identity_and_neighbo
             "display_title": f"Title of {row_id}",
         }
 
-    neighbour = pending("neighbour", InterpretationKind.VAGUE_TERM, "recent")
+    before = pending("before", InterpretationKind.VAGUE_TERM, "recent")
+    after = pending("after", InterpretationKind.VAGUE_TERM, "large")
     state_dict = _uploaded_state_dict("upload.csv", required=["colour"])
     state_dict["sources"]["source"]["options"] = {
         **state_dict["sources"]["source"]["options"],
         INTERPRETATION_REQUIREMENTS_KEY: [
+            before,
             pending("chosen-id", InterpretationKind.SOURCE_DATA_CONTRACT, SOURCE_DATA_CONTRACT_USER_TERM),
-            neighbour,
+            after,
         ],
     }
     record = CompositionStateRecord(
@@ -275,7 +277,7 @@ def test_resolution_replaces_the_contract_row_and_keeps_its_identity_and_neighbo
         "resolved_prompt_template_hash": None,
         "display_title": "Title of chosen-id",
     }
-    assert json.dumps(sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY]) == json.dumps([resolved, neighbour])
+    assert json.dumps(sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY]) == json.dumps([before, resolved, after])
 
 
 @pytest.mark.asyncio

@@ -1,5 +1,6 @@
 """Private argument meaning at the registered handler boundary."""
 
+import json
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
@@ -46,6 +47,31 @@ def test_all_registered_models_have_a_canonical_projection() -> None:
         assert document["supplied_paths"] == [list(path) for path in projection.supplied_paths]
         assert canonical_json(document)
         assert model.model_dump(exclude_unset=True) == before
+
+
+def test_admitted_arguments_wire_text_and_fresh_containers() -> None:
+    class Item(BaseModel):
+        count: int
+
+    class Arguments(BaseModel):
+        sent: int = 1
+        omitted: int = 2
+        nested: list[Item]
+
+    admitted = project_admitted_arguments(Arguments(sent=1, nested=[Item(count=3)]))
+    first = admitted.to_dict()
+    second = admitted.to_dict()
+    assert json.dumps(first) == (
+        '{"values": {"sent": 1, "omitted": 2, "nested": [{"count": 3}]}, "supplied_paths": [["sent"], ["nested"], ["nested", 0, "count"]]}'
+    )
+    assert first == second and first is not second
+    assert first["values"] is not second["values"]
+    left, right = first["values"]["nested"], second["values"]["nested"]
+    assert isinstance(left, list) and isinstance(right, list)
+    assert left is not right and left[0] is not right[0]
+    assert first["supplied_paths"] is not second["supplied_paths"]
+    for path, other in zip(first["supplied_paths"], second["supplied_paths"], strict=True):
+        assert path is not other
 
 
 def test_nested_option_arrays_and_maps_are_frozen_but_each_export_is_detached() -> None:
