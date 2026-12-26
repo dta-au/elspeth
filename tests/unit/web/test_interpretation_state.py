@@ -2869,11 +2869,13 @@ def test_validate_pipeline_decision_semantics_rejects_malformed_http_mapping() -
 
 
 def test_web_scrape_http_identity_artifact_hash_rejects_malformed_http_mapping() -> None:
-    from elspeth.web.interpretation_state import _web_scrape_http_identity_artifact_hash
+    from elspeth.web.interpretation_state import _web_scrape_http_identity_artifact_hash, _web_scrape_http_identity_matter
 
     node = _web_scrape("scrape", input_stream="rows", on_success="inbound")
     node = replace(node, options={"http": "not-a-mapping"})
 
+    with pytest.raises(ValueError, match=r"requires options\.http"):
+        _web_scrape_http_identity_matter(node=node)
     with pytest.raises(ValueError, match=r"requires options\.http"):
         _web_scrape_http_identity_artifact_hash(node=node)
 

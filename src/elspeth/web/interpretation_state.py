@@ -2541,7 +2541,7 @@ def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
     "abuse_contact/scraping_reason fields are missing or non-string; never substitutes a default for a "
     "present-but-malformed field",
     test_ref="tests/unit/web/test_interpretation_state.py::test_web_scrape_http_identity_artifact_hash_rejects_malformed_http_mapping",
-    test_fingerprint="57fc3b74a14f0820f42cc7735a67a824da839a868c12c6ae960772b83678d154",
+    test_fingerprint="e78273a816e376e45a84a7978a02212f6a467c3542bcc791c68c6cff17023abc",
 )
 def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatter:
     """What the web_scrape HTTP identity review is about."""
