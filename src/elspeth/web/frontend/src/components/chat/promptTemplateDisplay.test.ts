@@ -451,6 +451,40 @@ describe("promptSlotStatus", () => {
     });
   });
 
+  it.each(["category ", "\u0085category\u001f"])("matches the review name %j and keeps the definition's spaces", (userTerm) => {
+    // The wording edit in test_carry_terms_card_evidence.py, with fixed event ids.
+    const review = snapshot({
+      system_prompt: "You classify each input row. Reply with one category label.",
+      prompt_template: "Sort {{ row.text }} into  billing categories .",
+      prompt_template_parts: [
+        { kind: "text", text: "Sort {{ row.text }} into " },
+        { kind: "interpretation_ref", requirement_id: "category:classify" },
+        { kind: "text", text: "." },
+      ],
+      interpretation_requirements: [{ id: "category:classify", event_id: "answer", user_term: userTerm }],
+    }, { node_id: "classify" });
+    const answer = event("answer", "accepted_as_drafted", {
+      affected_node_id: "classify", user_term: "category", accepted_value: " billing categories ",
+    });
+    const rendered = promptReviewDisplay("evt-1", review);
+    expect(rendered.reviewAvailable).toBe(true);
+    const views = (entry: InterpretationEvent) => promptSlotViews(rendered, review, "classify", {}, [entry]);
+    expect(views(answer)).toEqual({
+      failure: null,
+      slots: [{ kind: "definition", userTerm: "category", value: " billing categories ", choice: "accepted_as_drafted" }],
+    });
+    expect(views({ ...answer, user_term: " category " })).toEqual(views(answer));
+    expect(views({ ...answer, user_term: "Category" }).failure).toContain("does not match");
+    expect(views({ ...answer, user_term: "\ufeffcategory" }).failure).toContain("does not match");
+    expect(views({ ...answer, id: "another-answer" }).failure).toContain("not loaded");
+    expect(views({ ...answer, accepted_value: "billing categories" }).failure).toContain("do not match the wording");
+  });
+
+  it("matches an unlinked slot by the same term name as a linked slot", () => {
+    const pending = event("e1", "pending", { user_term: " punchy " });
+    expect(promptSlotStatus(unlinked, "node-1", { e1: pending }, [])).toBe("pending");
+  });
+
   it("checks the term at every slot that names the same event", () => {
     const review = snapshot({
       prompt_template: "short and direct or short and direct",

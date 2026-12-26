@@ -99,6 +99,7 @@ from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NOTE_KEY,
     _file_inject_node_option_error,
     _llm_authored_inline_prompt_surface_error,
+    _prompt_and_reviews_unchanged,
     _PromptReplacement,
     _structured_prompt_template_refusal,
     _whole_prompt_text_replacement,
@@ -886,13 +887,13 @@ def _execute_upsert_node(
     # stored prompt (see _whole_prompt_text_replacement). Every refusal below
     # still returns the untouched ``state``, and reviews reconcile against it.
     replacement: _PromptReplacement | None = None
-    prompt_unchanged_node_ids: tuple[str, ...] = ()
+    resent_prompt: NodeSpec | None = None
     if plugin == "llm" and existing_node is not None and existing_node.plugin == "llm":
         # The stored prompt's own text replaces nothing, whatever the parts key says.
         kept_options = _written_options_keeping_an_unchanged_prompt(existing_node.options, node_options, merge_patch=False)
         if kept_options is not None:
             node_options = kept_options
-            prompt_unchanged_node_ids = (node_id,)
+            resent_prompt = existing_node
         replacement = _whole_prompt_text_replacement(existing_node.options, node_options)
     if replacement is not None:
         # A stored row that is already non-canonical is refused first, so the
@@ -1122,11 +1123,11 @@ def _execute_upsert_node(
         # The replaced prompt's vague-term reviews, named so the model can tell
         # the user which definitions no longer apply.
         data["superseded_review_ids"] = list(replacement.superseded_review_ids)
-    if prompt_unchanged_node_ids:
-        # The write carried the stored prompt's own text without its parts, so
-        # the stored prompt structure and reviews were kept.
-        data[PROMPT_UNCHANGED_NODE_IDS_KEY] = list(prompt_unchanged_node_ids)
-        data[PROMPT_UNCHANGED_NOTE_KEY] = PROMPT_UNCHANGED_NOTE
+    if resent_prompt is not None:
+        reconciled_node = next(candidate for candidate in new_state.nodes if candidate.id == node_id)
+        if _prompt_and_reviews_unchanged(resent_prompt, reconciled_node):
+            data[PROMPT_UNCHANGED_NODE_IDS_KEY] = [node_id]
+            data[PROMPT_UNCHANGED_NOTE_KEY] = PROMPT_UNCHANGED_NOTE
     return _mutation_result(new_state, affected, data=data or None)
 
 
@@ -2341,10 +2342,8 @@ def _apply_guarded_node_option_patch(
     # reconcile against it.
     # The stored prompt's own text replaces nothing, whatever the parts key says.
     kept_patch = _written_options_keeping_an_unchanged_prompt(current.options, patch, merge_patch=True) if current.plugin == "llm" else None
-    prompt_unchanged_node_ids: tuple[str, ...] = ()
     if kept_patch is not None:
         patch = kept_patch
-        prompt_unchanged_node_ids = (node_id,)
     replacement = _whole_prompt_text_replacement(current.options, patch) if current.plugin == "llm" else None
     if replacement is not None:
         # A stored row that is already non-canonical is refused first, so the
@@ -2552,10 +2551,8 @@ def _apply_guarded_node_option_patch(
         # The replaced prompt's vague-term reviews, named so the model can tell
         # the user which definitions no longer apply.
         data["superseded_review_ids"] = list(replacement.superseded_review_ids)
-    if prompt_unchanged_node_ids:
-        # The patch carried the stored prompt's own text with a null parts key,
-        # so the stored prompt structure and reviews were kept.
-        data[PROMPT_UNCHANGED_NODE_IDS_KEY] = list(prompt_unchanged_node_ids)
+    if kept_patch is not None and _prompt_and_reviews_unchanged(current, reconciled_node):
+        data[PROMPT_UNCHANGED_NODE_IDS_KEY] = [node_id]
         data[PROMPT_UNCHANGED_NOTE_KEY] = PROMPT_UNCHANGED_NOTE
     return _mutation_result(new_state, (node_id,), data=data or None)
 

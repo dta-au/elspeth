@@ -90,6 +90,7 @@ from elspeth.web.composer.redaction import (
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import (
     CompositionState,
+    NodeSpec,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
@@ -132,6 +133,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
     VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
+    _requirements_by_id,
     reconcile_authoritative_reviews,
     serialize_authoring_review_options,
     vague_term_wiring_count,
@@ -1393,6 +1395,14 @@ PROMPT_UNCHANGED_NODE_IDS_KEY: Final = "prompt_unchanged_node_ids"
 PROMPT_UNCHANGED_NOTE_KEY: Final = "prompt_unchanged_note"
 
 
+def _prompt_and_reviews_unchanged(before: NodeSpec, after: NodeSpec) -> bool:
+    """Check the receipt against the reconciled node, including drafts in pending slots."""
+    keys = ("prompt_template", PROMPT_TEMPLATE_PARTS_KEY, "system_prompt", "queries", "approved_prompt_artifact_hash")
+    previous = {key: before.options[key] for key in keys if key in before.options}
+    current = {key: after.options[key] for key in keys if key in after.options}
+    return previous == current and _requirements_by_id(before.options) == _requirements_by_id(after.options)
+
+
 def _texts_of_the_stored_prompt(stored_options: Mapping[str, JsonValue]) -> frozenset[str]:
     """The two renderings the server hands out for a node's stored prompt.
 
@@ -1426,10 +1436,9 @@ def _written_options_keeping_an_unchanged_prompt(
     """The write with the stored structured prompt kept, when it re-sends that prompt's own text.
 
     Text equal to a rendering the server hands out for the stored prompt (see
-    ``_texts_of_the_stored_prompt``) never changes the prompt's structure or
-    reviews, whatever the write says about ``prompt_template_parts`` (null, or
-    no key at all): identical text replaces nothing. Equal means the same
-    string; a re-typed prompt that differs by one space is a change.
+    ``_texts_of_the_stored_prompt``) keeps the prompt's structure when
+    ``prompt_template_parts`` is null or absent. A single space counts as a
+    change. The receipt depends on the reviews after reconciliation.
 
     A merge patch loses its ``prompt_template`` and its null parts key, so the
     stored prompt is not touched and the export's placeholder words are never

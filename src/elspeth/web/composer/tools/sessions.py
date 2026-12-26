@@ -149,6 +149,7 @@ from elspeth.web.composer.tools.blobs import (
     _persist_prepared_blob_create,
     _prepare_blob_create,
     _PreparedBlobCreate,
+    _prompt_and_reviews_unchanged,
     _PromptReplacement,
     _resolve_blob_quota_bytes,
     _structured_prompt_template_refusal,
@@ -1592,7 +1593,7 @@ def _build_set_pipeline_candidate(
     canonical_node_options: dict[int, Mapping[str, Any]] = {}
     current_nodes = {node.id: node for node in state.nodes}
     superseded_review_ids: list[str] = []
-    prompt_unchanged_node_ids: list[str] = []
+    resent_prompt_node_ids: set[str] = set()
     for node_index, node in enumerate(validated.nodes):
         node_id = node.id
         node_ref = f"node:{node_id}"
@@ -1775,7 +1776,7 @@ def _build_set_pipeline_candidate(
             kept_options = _written_options_keeping_an_unchanged_prompt(current_nodes[node_id].options, node_options, merge_patch=False)
             if kept_options is not None:
                 node_options = kept_options
-                prompt_unchanged_node_ids.append(node_id)
+                resent_prompt_node_ids.add(node_id)
             replacement = _whole_prompt_text_replacement(current_nodes[node_id].options, node_options)
         if replacement is not None:
             # A stored row that is already non-canonical is refused first, so
@@ -2401,11 +2402,14 @@ def _build_set_pipeline_candidate(
         # the user which definitions no longer apply.
         superseded_payload = {"superseded_review_ids": list(superseded_review_ids)}
         data = superseded_payload if data is None else {**data, **superseded_payload}
+    prompt_unchanged_node_ids = [
+        node.id
+        for node in new_state.nodes
+        if node.id in resent_prompt_node_ids and _prompt_and_reviews_unchanged(current_nodes[node.id], node)
+    ]
     if prompt_unchanged_node_ids:
-        # Nodes whose write carried the stored prompt's own text without its
-        # parts: their stored prompt structure and reviews were kept.
         kept_payload = {
-            PROMPT_UNCHANGED_NODE_IDS_KEY: list(prompt_unchanged_node_ids),
+            PROMPT_UNCHANGED_NODE_IDS_KEY: prompt_unchanged_node_ids,
             PROMPT_UNCHANGED_NOTE_KEY: PROMPT_UNCHANGED_NOTE,
         }
         data = kept_payload if data is None else {**data, **kept_payload}

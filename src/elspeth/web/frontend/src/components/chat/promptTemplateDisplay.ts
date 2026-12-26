@@ -103,6 +103,17 @@ function readableSurface(surface: Record<string, unknown>): Record<string, unkno
   return readable;
 }
 
+/** Match Python str.strip() on review names. Both a snapshot and a requested event can keep edge spaces. */
+function reviewTermName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const space = /[\p{White_Space}\u001c-\u001f]/u;
+  let start = 0;
+  let end = value.length;
+  while (start < end && space.test(value[start])) start++;
+  while (end > start && space.test(value[end - 1])) end--;
+  return start === end ? null : value.slice(start, end);
+}
+
 /**
  * The frozen skeleton of a structured prompt: `prompt_template_parts` (text
  * parts and `interpretation_ref` parts) plus the `interpretation_requirements`
@@ -119,7 +130,7 @@ function slotSegmentsFromSurface(surface: Record<string, unknown>): PromptSegmen
     if (!isJsonObject(requirement) || typeof requirement.id !== "string") return null;
     byId.set(requirement.id, {
       eventId: typeof requirement.event_id === "string" ? requirement.event_id : null,
-      userTerm: typeof requirement.user_term === "string" && requirement.user_term !== "" ? requirement.user_term : null,
+      userTerm: reviewTermName(requirement.user_term),
     });
   }
   const segments: PromptSegment[] = [];
@@ -576,7 +587,7 @@ export function promptSlotStatus(
   } else {
     if (nodeId === null || slot.userTerm === null) return "unknown";
     const matches = [...events.values()].filter(
-      (event) => event.kind === "vague_term" && event.affected_node_id === nodeId && event.user_term === slot.userTerm,
+      (event) => event.kind === "vague_term" && event.affected_node_id === nodeId && reviewTermName(event.user_term) === slot.userTerm,
     );
     if (matches.length !== 1) return "unknown";
     review = matches[0];
@@ -711,7 +722,7 @@ export function promptSlotViews(
       break;
     }
     const definition = termDefinition(event);
-    if (definition === null || event.user_term !== slot.userTerm) {
+    if (definition === null || slot.userTerm === null || reviewTermName(event.user_term) !== slot.userTerm) {
       failure = definitionMismatch(slot.userTerm);
       break;
     }
