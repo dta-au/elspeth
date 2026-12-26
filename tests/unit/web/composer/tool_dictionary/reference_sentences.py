@@ -221,9 +221,11 @@ SENTENCES: Mapping[str, tuple[Fact, ...]] = MappingProxyType(
             _gives("strip(row['x'], 'z')", "az a", x="zaz az"),
             _fails("strip(1)"),
         ),
-        "casefold()  Aggressive lowercase for caseless matching": (
+        "casefold()  For comparing without case": (
             _gives("casefold('Straße') == casefold('STRASSE')", True),
             _gives("lower('Straße') == lower('STRASSE')", False),
+            # Its result is no lowercase text. Some letters come out as capitals.
+            _gives("casefold('\uab70')", "\u13a0"),
         ),
         "starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes": (
             _gives("starts_with('Ab', 'A')", True),
@@ -264,14 +266,22 @@ SENTENCES: Mapping[str, tuple[Fact, ...]] = MappingProxyType(
             _gives("lower(row['x'])", "a", x="A"),
             _refuses("row['x'].lower()", "row['x'].startswith('a')", "row['x'].split()", "row['x'][:1]", "row['x'][0:1]"),
         ),
-        "Type coercion functions (int, str, float, bool) are NOT available.": (_refuses("int('1')", "str(1)", "float(1)", "bool(1)"),),
-        "Types come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.": (
+        "int(), str(), float() and bool() are NOT available.": (_refuses("int('1')", "str(1)", "float(1)", "bool(1)"),),
+        "Types come from upstream (source, conversions, authored outputs).": (
             _target_type("row['n']", "int", n="int"),
             _target_type("row['n']", "str", n="str"),
             _conversion_declares_a_type,
             _authored_output_keeps_its_type,
+        ),
+        "No field is cast, but text % x formats x, and True/False count as 1/0.": (
             _gives("row['n'] == 1", False, n="1"),
             _fails("row['n'] + 1", n="2"),
+            _fails("row['n'] + 'a'", n=2),
+            _gives("'%s' % row['n']", "7", n=7),
+            _gives("'%d' % row['n']", "3", n=3.9),
+            _gives("row['b'] + 1", 2, b=True),
+            _gives("abs(row['b'])", 1, b=True),
+            _gives("row['b'] == 0", True, b=False),
         ),
         "A stored value_transform result cannot be a set: use a list.": (_no_stored_set,),
         "Its target type is derived when the expression is provable over declared inputs; otherwise it is any.": (

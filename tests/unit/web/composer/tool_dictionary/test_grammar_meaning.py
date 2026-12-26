@@ -101,7 +101,7 @@ def test_examples_and_forbidden_constructs_match_the_language(grammar: str) -> N
 def test_missing_fields_methods_and_conversions(grammar: str) -> None:
     assert "row['field_name']" in grammar and "row.get('field_name')" in grammar
     assert "NO default argument allowed" in grammar
-    assert "Type coercion functions (int, str, float, bool) are NOT available." in grammar
+    assert "int(), str(), float() and bool() are NOT available." in grammar
     assert "row['x'].lower(), .startswith(), .split() and slices are rejected" in grammar
     with pytest.raises(ExpressionEvaluationError) as missing:
         ExpressionParser("row['field_name']").evaluate({})
