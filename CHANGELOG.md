@@ -80,6 +80,8 @@ or an image.
   break.** Such a settings file is refused.
 - **Where content safety is required, every output that the answers of an LLM step reach needs it.** The run is
   refused otherwise.
+- **`keyword_filter` with `fields: all` also scans inside objects and lists, including the keys inside them.** The names
+  of the fields themselves are not searched. Name the fields if you want to scan only some.
 - **Give each output its own path.** Settings in which two outputs write to one
   file or object are refused before the run starts. Local outputs may share a
   path if each uses `append_or_create` or `auto_increment`; appending needs one

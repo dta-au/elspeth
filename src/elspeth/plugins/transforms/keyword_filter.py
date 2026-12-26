@@ -7,13 +7,13 @@ from pydantic import Field, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import TransformSuccessReason
+from elspeth.contracts.errors import TransformErrorReason, TransformSuccessReason
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms.safety_utils import get_fields_to_scan, unscanned_field_warnings
+from elspeth.plugins.transforms.safety_utils import get_fields_to_scan, value_text
 from elspeth.plugins.transforms.safety_utils import validate_fields_not_empty as _validate_fields
 
 # ReDoS detection: patterns with nested quantifiers cause catastrophic backtracking
@@ -157,14 +157,20 @@ class KeywordFilterConfig(TransformDataConfig):
     """Configuration for keyword filter transform.
 
     Requires:
-        fields: Field name(s) to scan, or 'all' for all string fields
+        fields: Field name(s) to scan, or 'all' for all text in the row, also
+            inside objects and lists, including the keys inside them. The names of the
+            fields themselves are not searched. Numbers, true, false and null are not searched.
         blocked_patterns: Regex patterns that trigger blocking
         schema: Schema configuration for input/output validation
     """
 
     fields: str | list[str] = Field(
         ...,  # Required, no default
-        description="Field name(s) to scan, or 'all' for all string fields",
+        description=(
+            "Field name(s) to scan, or 'all' for all text in the row, also inside objects and lists, "
+            "including the keys inside them. The names of the fields themselves are not searched. "
+            "Numbers, true, false and null are not searched."
+        ),
     )
     blocked_patterns: list[str] = Field(
         ...,  # Required, no default
@@ -201,7 +207,9 @@ class KeywordFilter(BaseTransform):
     are routed to the on_error sink; rows without matches pass through.
 
     Config options:
-        fields: Field name(s) to scan, or 'all' for all string fields (required)
+        fields: Field name(s) to scan, or 'all' for all text in the row, also
+            inside objects and lists, including the keys inside them (required). The names of the
+            fields themselves are not searched. Numbers, true, false and null are not searched.
         blocked_patterns: Regex patterns that trigger blocking (required)
         schema: Schema configuration (required)
         on_error: Sink for blocked rows (required when patterns might match)
@@ -222,7 +230,7 @@ class KeywordFilter(BaseTransform):
     name = "keyword_filter"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:39874b3665a1552f"
+    source_file_hash: str | None = "sha256:9432ded7bf249f7c"
     config_model = KeywordFilterConfig
     usage_when_to_use: str = (
         "Use for regex content screening when a pattern match must return an error for the node's "
@@ -256,7 +264,9 @@ class KeywordFilter(BaseTransform):
                 summary="Blocks rows whose configured string fields match regex patterns.",
                 composer_hints=(
                     ComposerHint(
-                        "Set fields to explicit string field names when possible; fields='all' scans only string values.",
+                        "Set fields to explicit string field names when possible; fields='all' scans all text in the row, "
+                        "also inside objects and lists, including the keys inside them. The names of the fields themselves "
+                        "are not searched. Numbers, true, false and null are not searched.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
@@ -282,7 +292,7 @@ class KeywordFilter(BaseTransform):
         self._initialize_declared_input_fields(cfg)
         self._fields = cfg.fields
         # Explicitly named scan fields fail the row closed when missing or
-        # non-string; "all" mode skips non-strings instead, so it makes no
+        # non-string; "all" mode takes the text of any value, so it makes no
         # static type claim (elspeth-b19dfe41fb). A single named field is
         # declared exactly like a one-element list.
         if isinstance(self._fields, list):
@@ -329,67 +339,88 @@ class KeywordFilter(BaseTransform):
             TransformResult.success(row) if no patterns match
             TransformResult.error(reason) if any pattern matches
         """
-        fields_to_scan = get_fields_to_scan(self._fields, row)
-        named_fields = self._fields != "all"
+        if self._fields == "all":
+            return self._process_whole_row(row)
 
-        for field_name in fields_to_scan:
+        for field_name in get_fields_to_scan(self._fields, row):
             # Use PipelineRow access semantics so configured fields can be either
             # original names or normalized names from the contract.
             if field_name not in row:
-                if named_fields:
-                    return TransformResult.error(
-                        {
-                            "reason": "missing_scan_field",
-                            "field": field_name,
-                            "message": f"Configured scan field '{field_name}' not found in row",
-                        },
-                        retryable=False,
-                    )
-                continue
-
-            value = row[field_name]
+                return TransformResult.error(
+                    {
+                        "reason": "missing_scan_field",
+                        "field": field_name,
+                        "message": f"Configured scan field '{field_name}' not found in row",
+                    },
+                    retryable=False,
+                )
 
             # Non-string values in explicitly named fields must fail-closed.
             # The operator configured this field for scanning — if the value
             # isn't scannable, the row must be quarantined, not passed through.
-            # In "all" mode, non-strings are already excluded by _get_fields_to_scan.
+            value = row[field_name]
             if not isinstance(value, str):
-                if named_fields:
-                    return TransformResult.error(
-                        {
-                            "reason": "non_string_field",
-                            "field": field_name,
-                            "actual_type": type(value).__name__,
-                        },
-                        retryable=False,
-                    )
+                return TransformResult.error(
+                    {
+                        "reason": "non_string_field",
+                        "field": field_name,
+                        "actual_type": type(value).__name__,
+                    },
+                    retryable=False,
+                )
+
+            blocked = self._blocked(field_name, value)
+            if blocked is not None:
+                return blocked
+
+        return self._passed(row, [])
+
+    def _process_whole_row(self, row: PipelineRow) -> TransformResult:
+        """Scan all text of the row, each text by itself so that no pattern matches across two values."""
+        warnings: list[str] = []
+        for field_name in row:
+            texts, nested, unread_type = value_text(row[field_name])
+            for text in texts:
+                blocked = self._blocked(field_name, text, nested=nested)
+                if blocked is not None:
+                    return blocked
+            # Name what was not scanned, so the audit record does not read as
+            # a whole-row verdict. The name and the type only, never the value.
+            if unread_type is not None:
+                place = "a value inside it" if nested else "its value"
+                warnings.append(f"field {field_name!r} not scanned: {place} is no text (actual_type={unread_type})")
+        return self._passed(row, warnings)
+
+    def _blocked(self, field_name: str, text: str, *, nested: bool = False) -> TransformResult | None:
+        """The error for the first pattern that matches ``text``; None without a match."""
+        for pattern_str, compiled_pattern in self._compiled_patterns:
+            match = compiled_pattern.search(text)
+            if match is None:
                 continue
+            reason: TransformErrorReason = {
+                "reason": "blocked_content",
+                "field": field_name,
+                "matched_pattern": pattern_str,
+                "match_length": match.end() - match.start(),
+            }
+            if nested:
+                # A position counts from the start of a field's own text, which an object or list has not.
+                reason["message"] = "The match is in a key or text inside the object or list this field holds"
+            else:
+                reason["match_position"] = match.start()
+                reason["field_length"] = len(text)
+            return TransformResult.error(reason, retryable=False)
+        return None
 
-            # Check each pattern
-            for pattern_str, compiled_pattern in self._compiled_patterns:
-                match = compiled_pattern.search(value)
-                if match:
-                    return TransformResult.error(
-                        {
-                            "reason": "blocked_content",
-                            "field": field_name,
-                            "matched_pattern": pattern_str,
-                            "match_position": match.start(),
-                            "match_length": match.end() - match.start(),
-                            "field_length": len(value),
-                        },
-                        retryable=False,
-                    )
+    def _passed(self, row: PipelineRow, warnings: list[str]) -> TransformResult:
+        """Pass the row through unchanged, under the node's declared contract.
 
-        # No matches - pass through unchanged, under the node's declared
-        # contract: the ONE stamp writes the operator's declared fields onto
-        # it (ADR-050 Decision 2). In "all" mode, name the non-string fields
-        # that were never scanned so the audit record does not read as a
-        # whole-row verdict.
+        The ONE stamp writes the operator's declared fields onto it (ADR-050
+        Decision 2).
+        """
         success_reason: TransformSuccessReason = {"action": "filtered"}
-        unscanned = unscanned_field_warnings(self._fields, row)
-        if unscanned:
-            success_reason["validation_warnings"] = unscanned
+        if warnings:
+            success_reason["validation_warnings"] = warnings
         return TransformResult.success(
             PipelineRow(row.to_dict(), self._align_output_contract(self._apply_declared_output_field_contracts(row.contract))),
             success_reason=success_reason,
