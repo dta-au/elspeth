@@ -5719,6 +5719,8 @@ async def _plan_pipeline_inner(
                 await emit_progress(lifecycle.progress, tool_completed_progress_event(call.name, information_available))
         if next(discovery_results, None) is not None:
             raise AuditIntegrityError("planner discovery produced an unowned result")
+        # The attempt names nothing for such a call, so its record says why.
+        unread_codes = tuple(call.wire_error.code for call in calls if call.wire_error is not None)
         if consecutive_argument_failures >= _MAX_CONSECUTIVE_ARGUMENT_REJECTIONS:
             # The first three errors earn the shared structural hint. Three
             # more identical errors without progress exhaust this repair
@@ -5728,6 +5730,7 @@ async def _plan_pipeline_inner(
                 ComposerPlannerAttemptOutcome.GUARD_FIRED,
                 planner_code=ComposerPlannerCode.DISCOVERY_CYCLE,
                 led_to=ComposerPlannerAttemptLedTo.HATCH if _hatch_available() else ComposerPlannerAttemptLedTo.TERMINAL,
+                codes=unread_codes,
                 tool_calls=len(calls),
             )
             argument_cycle_error = _planner_error(
@@ -5757,8 +5760,7 @@ async def _plan_pipeline_inner(
             ComposerPlannerAttemptPhase.DISCOVERY,
             ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED,
             led_to=ComposerPlannerAttemptLedTo.CONTINUE,
-            # The attempt names nothing for such a call, so its record says why.
-            codes=tuple(call.wire_error.code for call in calls if call.wire_error is not None),
+            codes=unread_codes,
             tool_calls=len(calls),
             new_information=tuple(new_information),
         )

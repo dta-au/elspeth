@@ -148,6 +148,10 @@ async def test_six_identical_argument_rejections_stop_before_global_budget(tmp_p
     assert caught.value.code == "discovery_cycle"
     assert len(completion.requests) == len(recorder.invocations) == 6
     assert all(invocation.status.value == "arg_error" for invocation in recorder.invocations)
+    # A record that names no request says why. The attempt that ends planning says it like the five before it.
+    records = [(attempt.requested_information, attempt.rejection_codes) for attempt in recorder.planner_attempts]
+    assert records == [((), ("invalid_wire_envelope",))] * 6
+    assert [attempt.planner_code for attempt in recorder.planner_attempts] == [None] * 5 + ["discovery_cycle"]
 
 
 @pytest.mark.asyncio
