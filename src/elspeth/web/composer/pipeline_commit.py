@@ -7,9 +7,9 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, TypedDict, cast
+from typing import Literal, TypedDict, cast
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -101,8 +101,8 @@ def _validate_pipeline_authority_binding(
     *,
     arguments_canonical: str,
     arguments_hash: str,
-    authority_arguments_canonical: object,
-    authority_arguments_hash: object,
+    authority_arguments_canonical: str | None,
+    authority_arguments_hash: str | None,
 ) -> tuple[str, dict[str, JsonValue]]:
     _validate_exact_canonical_json(arguments_canonical)
     if hashlib.sha256(arguments_canonical.encode("utf-8")).hexdigest() != arguments_hash:
@@ -219,7 +219,7 @@ class PipelineDispatchAuditBinding:
         test_ref="tests/unit/web/composer/test_row_union_authority_hashing.py::test_persisted_set_pipeline_binding_rejects_recomputed_authority_member_tampering",
         test_fingerprint="fbc853564ee7b848aca899183ec179fa4417dbdf1dac7309cde36afada3a7ab6",
     )
-    def from_persisted_envelope(cls, envelope: Mapping[str, Any]) -> PipelineDispatchAuditBinding:
+    def from_persisted_envelope(cls, envelope: StoredToolInvocationEnvelope) -> PipelineDispatchAuditBinding:
         """Restore the binding from the exact redacted envelope written to chat audit."""
         return cls.from_stored_invocation(StoredToolInvocation.from_envelope(envelope))
 
