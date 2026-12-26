@@ -781,8 +781,8 @@ class ExecutionLeaseReleaseRegistry:
         # Sessions whose ended run lease the last recovery pass had to leave, with the class of the store's answer.
         self._ended_run_leases_left: dict[str, str] = {}
         self._recovery_requested = False
-        self._given_up_unreported = 0
-        self._given_up_reported_at: float | None = None
+        # For each session whose given-up lease was reported within the last interval: when, and how many followed.
+        self._given_up_reports: dict[UUID, tuple[float, int]] = {}
 
     @property
     def executor_finalizer(self) -> ApplicationFinalizerCapability | None:
@@ -1022,15 +1022,22 @@ class ExecutionLeaseReleaseRegistry:
             self._settle(obligation, ExecutionSettlement.GIVEN_UP if given_up else ExecutionSettlement.FAILED)
             self._retire_settled_if_complete(obligation)
 
-    def take_given_up_report(self, now: float, *, every_seconds: float) -> int:
-        """Count one given-up lease; return how many are to be reported now, or 0 when the last report is too recent."""
+    def take_given_up_report(self, session_id: UUID, now: float, *, every_seconds: float) -> dict[UUID, int]:
+        """Count one given-up lease; return how many are to be reported now, by session, or nothing when its last report is too recent.
+
+        Another session is among them when its own last report is as old and it
+        gave up more leases since: its entry is dropped here, so its count is
+        said here.
+        """
         with self._lock:
-            self._given_up_unreported += 1
-            if self._given_up_reported_at is not None and now - self._given_up_reported_at < every_seconds:
-                return 0
-            self._given_up_reported_at = now
-            unreported, self._given_up_unreported = self._given_up_unreported, 0
-            return unreported
+            reported_at, followed = self._given_up_reports[session_id] if session_id in self._given_up_reports else (now - every_seconds, 0)
+            if now - reported_at < every_seconds:
+                self._given_up_reports[session_id] = (reported_at, followed + 1)
+                return {}
+            recent = {session: report for session, report in self._given_up_reports.items() if now - report[0] < every_seconds}
+            unsaid = {session: report[1] for session, report in self._given_up_reports.items() if session not in recent and report[1]}
+            self._given_up_reports = {**recent, session_id: (now, 0)}
+            return {**unsaid, session_id: followed + 1}
 
     def ended_run_leases_left(self, left: Mapping[str, str], stays: Collection[str]) -> dict[str, str]:
         """Take the sessions whose ended run lease the recovery pass just had to leave, each with the class of the store's answer.

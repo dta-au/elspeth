@@ -71,6 +71,18 @@ class WorkerProbe:
             await asyncio.sleep(_POLL_SECONDS)
 
 
+async def answer_during_probe[T, U](probe: WorkerProbe, awaitable: Awaitable[T], other: Callable[[], Awaitable[U]]) -> tuple[T, U]:
+    """Await ``awaitable`` and, while its probed call waits, the whole of ``other``; the call is released only after it."""
+    task = asyncio.ensure_future(awaitable)
+    try:
+        await probe.wait_entered()
+        answered = await other()
+    finally:
+        probe.released.set()
+        await asyncio.wait({task})
+    return task.result(), answered
+
+
 async def run_with_probe[T](probe: WorkerProbe, awaitable: Awaitable[T]) -> T:
     """Await ``awaitable`` while a loop task releases ``probe`` once it is entered.
 

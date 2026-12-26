@@ -468,7 +468,7 @@ def create_library_router() -> APIRouter:
         except LibraryAuthorityRefusal as exc:
             raise _refused(exc) from exc
         try:
-            source_state = composition_state_from_runtime_yaml(source.payload_yaml)
+            source_state = await run_sync_in_worker(composition_state_from_runtime_yaml, source.payload_yaml)
         except RuntimeYamlImportError as exc:
             raise HTTPException(
                 status_code=400,
@@ -478,7 +478,8 @@ def create_library_router() -> APIRouter:
         env_ref_names = (
             frozenset(item.name for item in secret_service.list_refs(user.user_id)) if secret_service is not None else frozenset()
         )
-        require_no_credential_material_in_state(
+        await run_sync_in_worker(
+            require_no_credential_material_in_state,
             source_state,
             surface="composer_library_fork_state",
             env_ref_names=env_ref_names,

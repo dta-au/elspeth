@@ -559,8 +559,11 @@ export function ChatPanelContent({
   }, [activeSessionId]);
 
   // A refresh can clear the transcript without changing the active session.
+  // The reloaded one is jumped to: the in-between offsets of a smooth scroll
+  // read as "scrolled up" and would show the button meanwhile.
   useEffect(() => {
     if (messages.length === 0) {
+      instantFollowPendingRef.current = true;
       lastFollowPositionRef.current = null;
       setShowScrollButton(false);
     }
