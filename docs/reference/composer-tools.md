@@ -95,6 +95,7 @@ Supply
 `content`, `encoding`, `offset_chars`, `total_chars`, `next_offset_chars`, and
 `sha256`; pass `next_offset_chars` as the next offset and `sha256` as
 `expected_sha256`. A continuation with a missing or mismatched hash is refused.
+JSON content keeps the order in which the pipeline names its parts.
 Each response discloses at most 32,768 bytes. A structural view or partial page
 does not claim complete graph coverage.
 For a node, use `/input` or `/options/system_prompt`; for an output, use

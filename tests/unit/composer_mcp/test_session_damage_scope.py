@@ -493,7 +493,7 @@ def _named(name: str) -> str:
         ('{"version":' + "9" * 5_000 + "}", "invalid JSON"),
         (_named("\ud800"), "not canonical JSON"),
         (json.dumps({**_stored(None), "version": 10**30}), "not canonical JSON"),
-        (json.dumps(_stored(None)).replace('"observed"', "NaN"), "not canonical JSON"),
+        (json.dumps(_stored(None)).replace('"observed"', "NaN"), "invalid JSON"),
     ],
     ids=["deep-array", "deep-object", "long-integer", "lone-surrogate", "large-version", "not-a-number"],
 )
