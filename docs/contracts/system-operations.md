@@ -161,7 +161,7 @@ gates:
     routes:
       "true": continue          # Continue to next node
       "false": review_sink      # Route to named sink
-    on_error: gate_errors        # Optional row-expression failure sink or "discard"
+    on_error: gate_errors        # Required sink name or "discard"
 
   - name: tier_router
     condition: "row['amount'] > 2500 and 'premium' or (row['amount'] > 1000 and 'high' or 'normal')"
@@ -169,6 +169,7 @@ gates:
       premium: premium_sink
       high: high_value_sink
       normal: continue
+    on_error: gate_errors
 ```
 
 #### Evaluation Flow
@@ -187,20 +188,21 @@ ExpressionParser(condition)
 Result conversion:
     bool  → "true" / "false"
     str   → use as route label directly
-    other → raise TypeError (unsupported route value)
+    other → on_error (including null)
     │
     ▼
 Route resolution:
     Look up label in gate.routes
+    → unknown label: on_error
     → "continue": token continues to next node
     → "fork": create child tokens (see Fork section)
     → "discard": token stops with audited gate_discarded terminal outcome
     → sink_name: token routed to sink
 
-Expression evaluation failure:
+Condition failed or result has no route:
     → named on_error sink: failed gate state, DIVERT event, on_error_routed
     → on_error "discard": failed gate state, gate_error_discarded
-    → on_error omitted: exception propagates and the run fails fast
+    → continue with the other rows
 ```
 
 #### Expression Language Reference
@@ -243,7 +245,7 @@ An expression like `"__import__('os').system('rm -rf /')"` is rejected at config
 |------------|------|----------|
 | `ExpressionSyntaxError` | Expression is not valid Python syntax | Pipeline fails at config validation (before any rows) |
 | `ExpressionSecurityError` | Forbidden construct in expression | Pipeline fails at config validation (before any rows) |
-| `ExpressionEvaluationError` | Runtime row error (missing field, invalid arithmetic, incompatible types) | If `on_error` names a sink, record a failed gate state and DIVERT only that row; if it is `discard`, record `(failure, gate_error_discarded)`; if omitted, propagate and fail fast |
+| `ExpressionEvaluationError` | Missing field, invalid arithmetic, incompatible types, unknown route, or unsupported result such as null | Record a failed gate state. The required `on_error` diverts only that row to a named sink or records `(failure, gate_error_discarded)` for `discard`. |
 
 ### Gate Execution Contract
 
@@ -289,6 +291,7 @@ gates:
       - sentiment_path
       - entity_path
       - summary_path
+    on_error: discard
 
 # Parallel paths defined separately
 paths:

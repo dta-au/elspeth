@@ -611,7 +611,9 @@ elspeth run -s examples/boolean_routing/settings.yaml --execute
 ```
 
 **Input:** CSV with `approved` column (true/false)
-**Output:** Separate CSVs for approved and rejected rows
+**Output:** Separate CSVs for approved and rejected rows.
+The required `on_error: gate_errors` keeps any row the gate cannot route
+in `gate_errors.csv`. All ten example rows have a route.
 
 **Verify:**
 ```bash
@@ -629,7 +631,9 @@ elspeth run -s examples/threshold_gate/settings.yaml --execute
 ```
 
 **Input:** CSV with `amount` column
-**Output:** High values (>1000) and normal values in separate files
+**Output:** High values (>1000) and normal values in separate files.
+The gate sends only rows it cannot judge to `gate_errors.csv`. All eight
+example rows have numeric amounts.
 
 **Verify:**
 ```bash

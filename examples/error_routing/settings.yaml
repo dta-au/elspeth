@@ -69,6 +69,7 @@ gates:
   routes:
     'true': high_value
     'false': standard
+  on_error: quarantine
 
 # Gate 2: High-value deals split by category
 - name: category_gate
@@ -77,6 +78,7 @@ gates:
   routes:
     'true': enterprise
     'false': commercial
+  on_error: quarantine
 
 sinks:
   enterprise:

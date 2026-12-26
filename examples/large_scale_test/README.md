@@ -175,12 +175,14 @@ gates:
     routes:
       "true": high_value
       "false": continue
+    on_error: discard
 
   - name: category_filter
     condition: "row['category'] in ['A', 'B']"
     routes:
       "true": priority_categories
       "false": continue
+    on_error: discard
 ```
 
 ### Add Aggregation

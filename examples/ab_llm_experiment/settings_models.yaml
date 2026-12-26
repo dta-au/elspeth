@@ -42,6 +42,7 @@ gates:
   fork_to:
   - arm_a
   - arm_b
+  on_error: discard
 
 transforms:
 # ARM A — the incumbent model.

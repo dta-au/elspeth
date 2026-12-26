@@ -44,6 +44,8 @@ gates:
   routes:
     'true': active
     'false': other
+  # The source requires a text status.
+  on_error: discard
 
 sinks:
   active:

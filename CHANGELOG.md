@@ -27,6 +27,25 @@ or an image.
 
 ### Upgrade notes
 
+- **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
+  before anything runs. Search for `^gates:` across settings files, then run
+  `elspeth validate --settings <file>` to name each gate missing the field.
+  Name a sink to keep the row's original values, or choose `discard` to
+  lose the content and keep the outcome and reason in the audit trail.
+
+  ```yaml
+  gates:
+    - name: amount_threshold
+      input: gate_in
+      condition: "row['amount'] > 1000"
+      routes: {"true": high_values, "false": output}
+      on_error: gate_errors  # Added here. Define gate_errors under sinks.
+  ```
+
+  A saved Web draft with a missing choice opens and shows the problem.
+  Nothing changes automatically. Name the sink or choose `discard` in the
+  draft before running it.
+
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by
@@ -663,6 +682,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   retires or reserves anything, so no run has to wait for it.
 
 ### Changed
+
+- **Breaking change.** Every gate requires `on_error`. Without it, one row
+  that a gate could not judge used to end the whole run. A condition that
+  fails on a row or returns an unknown route or null now sends only that
+  row to `on_error`. Other rows continue. If some succeed, the run ends
+  `completed_with_failures` (exit code 1).
 
 - An output write makes at most one checkpoint, however many rows it holds.
   Before, `checkpoint.frequency: every_row` made one after every row and

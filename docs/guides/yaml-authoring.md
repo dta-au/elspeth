@@ -387,10 +387,14 @@ Expressions use a restricted grammar, not arbitrary Python: comparisons,
 arithmetic, boolean operators, conditional expressions, subscripts, and approved
 builtins. Use `row['amount']` rather than arbitrary attribute access or imports.
 See [Expression Syntax](../reference/configuration.md#expression-syntax).
-Every possible result needs a route. A route to `discard` is an intentional,
-audited successful decision to end that branch. A gate's `on_error: discard`
-records a failed expression evaluation. Omitting gate `on_error` preserves
-fail-fast behavior for row-scoped evaluation failures.
+Give every gate an `on_error`. If a field is missing, a division fails, or the
+result has no route (including null), only that row goes there. Other rows
+continue. With some successes, the run ends `completed_with_failures` (exit 1).
+
+Name a sink to keep the row as the gate received it. Use `on_error: discard`
+only to lose the content deliberately. The audit keeps the reason and the
+failure (`gate_error_discarded`). A route to `discard` records a successful
+decision (`gate_discarded`).
 
 ### Forks and coalesce: one row, several analyses, one merged result
 
@@ -408,6 +412,7 @@ gates:
     condition: "True"
     routes: {"true": fork, "false": output}
     fork_to: [left, right]
+    on_error: discard  # True reads no fields and cannot fail on row data.
 
 transforms:
   - name: analyze_left
@@ -625,7 +630,7 @@ sinks:
 | --- | --- | --- |
 | Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. A rejected row that does not fit the quarantine sink's own schema goes that sink's `on_write_failure` way, and the run goes on. |
 | Transform `on_error` | A row cannot be processed | Named sink, or `discard`; inside a bound region the appropriate closer can also be a valid structural destination. |
-| Gate `on_error` | A valid expression fails on a particular row | Named sink, `discard`, or omit to stop the run. Invalid expression syntax always fails configuration validation. |
+| Gate `on_error` | The condition fails on a row or returns no matching route | Required sink name or `discard`. Invalid syntax is refused before the run. |
 | Aggregation `on_error` | A batch flush fails | Named sink or `discard`, applied to every original batch input row. |
 | Sink `on_write_failure` | A routable per-row write failure | `discard`, or a failsink backed by `csv` or `json`. Other sink plugins are not eligible failsinks. |
 

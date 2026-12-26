@@ -41,11 +41,11 @@ These examples run locally with no credentials or external services.
 
 | Example | What It Demonstrates |
 |---------|---------------------|
-| [`threshold_gate`](threshold_gate/) | Simplest gate — one numeric threshold, two sinks |
+| [`threshold_gate`](threshold_gate/) | Simplest gate — one numeric threshold, two routes and a gate error sink |
 | [`boolean_routing`](boolean_routing/) | Gate routing based on a string field value |
 | [`explicit_routing`](explicit_routing/) | Declarative `on_success`/`input` wiring pattern |
 | [`error_routing`](error_routing/) | `on_error` diversion to quarantine sinks |
-| [`deep_routing`](deep_routing/) | 5 chained gates, 3 transforms, 7 sinks — complex decision tree |
+| [`deep_routing`](deep_routing/) | 5 chained gates, 3 transforms, 8 sinks — complex decision tree |
 | [`fork_coalesce`](fork_coalesce/) | Fork/join DAG pattern — parallel paths merged with configurable policy (includes ARCH-15 per-branch transforms variant) |
 | [`row_union_ab_experiment`](row_union_ab_experiment/) | Fork-based A/B experiment — `row_union` releases both variant branches as one correlated group in long format; variants cover pooled and paired statistics, screening with reject routing, and list-form branches |
 | [`ab_llm_experiment`](ab_llm_experiment/) | The same A/B barrier with real LLM calls in the arms — one case study forked to two assessments, `row_union` releasing the pair. `settings.yaml` varies the prompt, `settings_models.yaml` varies the model, and `settings_arm_loss.yaml` shows what a lost arm costs: the whole row, including a completed sibling assessment |
@@ -209,7 +209,7 @@ A fresh checkout has no such artifacts and needs no reset.
 | **Named source roots** | [`multi_source_queue`](multi_source_queue/) — two sources feeding one queue |
 | **Independent flows in one run** | [`multi_flow`](multi_flow/) — two source→transform→sink branches with shared audit |
 | **Simple routing** | [`threshold_gate`](threshold_gate/) or [`boolean_routing`](boolean_routing/) |
-| **Complex decision trees** | [`deep_routing`](deep_routing/) — 5 gates, 7 sinks, 8-node-deep DAG |
+| **Complex decision trees** | [`deep_routing`](deep_routing/) — 5 gates, 8 sinks, 8-node-deep DAG |
 | **Fork/join patterns** | [`fork_coalesce`](fork_coalesce/) — parallel paths with merge policies |
 | **Fork/union patterns (A/B)** | [`row_union_ab_experiment`](row_union_ab_experiment/) — both branches kept as separate correlated rows for cross-variant statistics |
 | **A/B testing two prompts or two models** | [`ab_llm_experiment`](ab_llm_experiment/) — each arm is a real LLM call; one config varies the prompt, the other the model |

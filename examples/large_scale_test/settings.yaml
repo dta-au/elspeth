@@ -20,6 +20,8 @@ gates:
   routes:
     'true': high_value
     'false': output
+  # The source requires a numeric value.
+  on_error: discard
 sinks:
   output:
     plugin: csv

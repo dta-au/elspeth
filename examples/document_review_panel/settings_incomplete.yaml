@@ -219,6 +219,7 @@ gates:
   fork_to:
   - arm_a
   - arm_b
+  on_error: discard
 
 coalesce:
 # LEVEL 1 — THE PAGE. N-to-1: the two reviewer tokens become ONE page row.

@@ -300,6 +300,7 @@ gates:
   routes:
     'true': shortlist
     'false': remaining
+  on_error: discard
 ```
 
 - `value_field` names the numeric column to rank by. The source declares it
