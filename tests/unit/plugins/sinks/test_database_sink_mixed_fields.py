@@ -160,6 +160,10 @@ def test_only_the_row_with_a_field_the_table_does_not_have_is_refused(engine: En
     reasons = {diversion.row_index: diversion.reason for diversion in sink._get_diversions()}
     assert sorted(reasons) == refused
     assert reasons[position] == "Row contains fields the database table does not have: colour, shape"
+    kinds = {diversion.row_index: diversion.kind.value for diversion in sink._get_diversions()}
+    assert kinds[position] == "output_schema_mismatch"
+    if duplicate:
+        assert kinds[3] == "output_constraint_failed"
 
 
 def test_a_write_whose_rows_all_have_unknown_fields_stores_nothing(engine: Engine) -> None:

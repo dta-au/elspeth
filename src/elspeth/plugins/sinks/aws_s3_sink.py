@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import ArtifactDescriptor, CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
@@ -296,8 +296,9 @@ class S3ObjectSizeLimitError(RuntimeError):
 class S3RecordSerializationError(ValueError):
     """A row cannot be represented without exposing its value in the error."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, kind: OutputRefusalKind = OutputRefusalKind.ENCODING) -> None:
         super().__init__("S3 output record could not be serialized safely.")
+        self.kind = kind
 
 
 class S3RecordSizeLimitError(S3RecordSerializationError):
@@ -305,6 +306,7 @@ class S3RecordSizeLimitError(S3RecordSerializationError):
 
     def __init__(self) -> None:
         ValueError.__init__(self, "S3 output record exceeds configured character limit.")
+        self.kind = OutputRefusalKind.SCHEMA
 
 
 class S3HeaderSerializationError(ValueError):
@@ -558,7 +560,7 @@ def _serialize_rows_to_spool(
                 text_writer.fail_as(S3RecordSerializationError)
             for row in rows:
                 if set(row) - set(fieldnames):
-                    raise S3RecordSerializationError
+                    raise S3RecordSerializationError(kind=OutputRefusalKind.SCHEMA)
                 values = [_csv_scalar_text(row[field] if field in row else None) for field in fieldnames]
                 if _csv_record_chars(values, csv_options.delimiter) > max_record_chars:
                     raise S3RecordSizeLimitError
@@ -735,7 +737,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:887af0646cf7315a"
+    source_file_hash: str | None = "sha256:a7d4887f9ec91f9c"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -1020,15 +1022,15 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
                     max_record_chars=self._max_record_chars,
                     header_fields=probe_header,
                 )
-            except S3RecordSizeLimitError:
+            except S3RecordSizeLimitError as exc:
                 reason = "record exceeds configured character limit"
-                self._divert_row(row, row_index=member.ordinal, reason=reason)
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=exc.kind)
                 diverted.append(member.ordinal)
                 diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
                 diverted_keys.add((member.token_id, member.row_id))
-            except S3RecordSerializationError:
+            except S3RecordSerializationError as exc:
                 reason = "CSV record could not be encoded safely" if self._format == "csv" else "JSON record could not be serialized safely"
-                self._divert_row(row, row_index=member.ordinal, reason=reason)
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=exc.kind)
                 diverted.append(member.ordinal)
                 diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
                 diverted_keys.add((member.token_id, member.row_id))

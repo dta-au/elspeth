@@ -25,7 +25,7 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
@@ -107,7 +107,7 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:74c112e74aa4179d"
+    source_file_hash: str | None = "sha256:1b1928823511d70b"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -256,7 +256,7 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
         # applied in one place below so every diversion side effect — the
         # failsink write, the ordinal partition, and the audit attribution —
         # happens together and cannot drift apart.
-        pending_diversions: list[tuple[dict[str, Any], int, str]] = []
+        pending_diversions: list[tuple[dict[str, Any], int, str, OutputRefusalKind]] = []
 
         if publishable:
             snapshot_member = emitted_members[0]
@@ -269,8 +269,10 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
             value = row[self._field] if self._field in row else missing
             reason: str | None = None
             if type(value) is not str:
+                kind = OutputRefusalKind.MISSING_FIELD if value is missing else OutputRefusalKind.WRONG_TYPE
                 reason = f"Document field {self._field!r} must be a string"
             elif not value:
+                kind = OutputRefusalKind.SCHEMA
                 # An accepted row that stages zero bytes is reported accepted
                 # but does not reliably produce a file: with no predecessor the
                 # shared helper classes the plan NO_PUBLICATION/"virtual" and
@@ -289,11 +291,12 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
                     # separator is appended — the file is the value.
                     payload = value.encode(self._encoding)
                 except UnicodeEncodeError:
+                    kind = OutputRefusalKind.ENCODING
                     reason = f"Document value is not representable in configured codec {self._encoding}"
             if reason is not None:
                 if current_member is None:
                     raise ValueError(f"Predecessor document snapshot is incompatible: {reason}")
-                pending_diversions.append((row, current_member.ordinal, reason))
+                pending_diversions.append((row, current_member.ordinal, reason, kind))
                 payload = None
             elif current_member is not None:
                 accepted.append(current_member.ordinal)
@@ -315,12 +318,18 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
             # publishes for a delivery it can already see is larger than one.
             reason = f"Document sinks publish exactly one value per file; this output received {row_count_seen} rows. {_ONE_VALUE_REMEDY}"
             for member in sorted(members, key=lambda candidate: candidate.ordinal):
-                pending_diversions.append((deep_thaw(member.row), member.ordinal, reason))
+                pending_diversions.append((deep_thaw(member.row), member.ordinal, reason, OutputRefusalKind.SCHEMA))
 
         diverted: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []
-        for diverted_row, ordinal, diverted_reason in pending_diversions:
-            self._divert_row(diverted_row, row_index=ordinal, reason=diverted_reason)
+        for diverted_row, ordinal, diverted_reason, refusal_kind in pending_diversions:
+            self._divert_row(
+                diverted_row,
+                row_index=ordinal,
+                reason=diverted_reason,
+                kind=refusal_kind,
+                type_fields=(self._field,) if refusal_kind is OutputRefusalKind.WRONG_TYPE else (),
+            )
             diverted.append(ordinal)
             diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=diverted_reason))
 

@@ -38,7 +38,7 @@ from elspeth.contracts import ArtifactDescriptor, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.database_dialect import DATABASE_DRIVERS
 from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
@@ -307,7 +307,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2cf60c65dbcf3df6"
+    source_file_hash: str | None = "sha256:0180d1cb9e126c54"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -862,7 +862,8 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             # If no on_write_failure policy is configured this raises inside
             # the outer transaction, rolling everything back (fail closed) —
             # exactly mirroring the streaming write path.
-            self._divert_row(row, row_index=ordinal, reason=reason)
+            kind = OutputRefusalKind.SCHEMA if refusal is not None else OutputRefusalKind.CONSTRAINT
+            self._divert_row(row, row_index=ordinal, reason=reason, kind=kind)
             diverted_ordinals.append(ordinal)
             diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=reason))
         return accepted_rows, tuple(accepted_ordinals), tuple(diverted_ordinals), tuple(diversion_attribution)

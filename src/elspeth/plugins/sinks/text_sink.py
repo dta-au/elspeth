@@ -11,7 +11,7 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
@@ -88,7 +88,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d94387c80c0aff59"
+    source_file_hash: str | None = "sha256:ffa49eb2f01fac7e"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -244,18 +244,27 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
                 reason: str | None = None
                 encoded: bytes | None = None
                 if type(value) is not str:
+                    kind = OutputRefusalKind.MISSING_FIELD if value is missing else OutputRefusalKind.WRONG_TYPE
                     reason = f"Text field {self._field!r} must be a string"
                 elif "\r" in value or "\n" in value:
+                    kind = OutputRefusalKind.SCHEMA
                     reason = "Text values cannot contain CR or LF record separators"
                 else:
                     try:
                         encoded = (value + "\n").encode(self._encoding)
                     except UnicodeEncodeError:
+                        kind = OutputRefusalKind.ENCODING
                         reason = f"Text value is not representable in configured codec {self._encoding}"
                 if reason is not None:
                     if current_member is None:
                         raise ValueError(f"Predecessor text snapshot is incompatible: {reason}")
-                    self._divert_row(row, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(
+                        row,
+                        row_index=current_member.ordinal,
+                        reason=reason,
+                        kind=kind,
+                        type_fields=(self._field,) if kind is OutputRefusalKind.WRONG_TYPE else (),
+                    )
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue

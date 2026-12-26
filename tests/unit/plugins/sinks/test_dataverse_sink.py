@@ -1063,6 +1063,7 @@ class TestValueFreeEffectReasons:
 
         (refused,) = sink._get_diversions()
         assert refused.row_index == 1
+        assert refused.kind.value == "output_schema_mismatch"
         assert refused.reason == (
             "Dataverse alternate key column 'emailaddress1' has the same value as an earlier row of this write; the row was not sent"
         )
@@ -1074,6 +1075,7 @@ class TestValueFreeEffectReasons:
         self._prepare(sink, ({"email": 918273645, "name": self._SENTINEL},))
 
         (refused,) = sink._get_diversions()
+        assert (refused.kind.value, refused.type_fields) == ("output_type_mismatch", ("email",))
         assert refused.reason == (
             "alternate_key field 'email' has a non-string value (type int) — cannot construct PATCH URL for entity 'contacts'"
         )
@@ -1122,3 +1124,4 @@ class TestValueFreeEffectReasons:
         self._prepare(sink, (row, {"email": "b@example.com", "name": "b"}))
 
         assert [(refused.row_index, refused.reason) for refused in sink._get_diversions()] == [(0, reason)]
+        assert sink._get_diversions()[0].kind.value == "output_missing_field"

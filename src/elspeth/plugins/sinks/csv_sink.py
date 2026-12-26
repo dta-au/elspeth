@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
@@ -304,7 +304,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:56288e3f1d9a3cb7"
+    source_file_hash: str | None = "sha256:7f73e3a30ffe9dd6"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -573,10 +573,18 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             self._path = resolve_output_collision_path(self._requested_path, self._collision_policy)
         return inspect_local_effect(target_path=self._path, request=request)
 
-    def _divert_row(self, row_data: dict[str, object], *, row_index: int, reason: str) -> None:
+    def _divert_row(
+        self,
+        row_data: dict[str, object],
+        *,
+        row_index: int,
+        reason: str,
+        kind: OutputRefusalKind = OutputRefusalKind.REJECTED,
+        type_fields: tuple[str, ...] = (),
+    ) -> None:
         if self._require_all_rows:
             raise CSVRowRejectedError(f"CSV row {row_index} refused with require_all_rows=true: {reason}") from None
-        super()._divert_row(row_data, row_index=row_index, reason=reason)
+        super()._divert_row(row_data, row_index=row_index, reason=reason, kind=kind, type_fields=type_fields)
 
     def prepare_effect(
         self,
@@ -687,7 +695,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     )
                     if current_member is None:
                         raise ValueError(f"Predecessor CSV snapshot is incompatible: {reason}")
-                    self._divert_row(row, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(row, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
@@ -710,6 +718,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                         row,
                         row_index=current_member.ordinal,
                         reason=reason,
+                        kind=OutputRefusalKind.ENCODING,
                     )
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
@@ -718,7 +727,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     reason = "CSV serialization failed: csv.Error"
                     if current_member is None:
                         raise ValueError(f"Predecessor CSV snapshot is incompatible: {reason}") from None
-                    self._divert_row(row, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(row, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue

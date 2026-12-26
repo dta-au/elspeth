@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism, PluginSchema
 from elspeth.contracts.contexts import LifecycleContext, SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
@@ -179,8 +179,18 @@ _EXAMPLE_ENVIRONMENT_URL = "https://tenant.crm.dynamics.com"
 SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENVIRONMENT_URL})
 
 
+class _Refusal(NamedTuple):
+    reason: str
+    kind: OutputRefusalKind
+    type_fields: tuple[str, ...]
+
+
 class _RowRefusedError(ValueError):
     """This row's own content cannot be sent; its message is the recorded reason."""
+
+    def __init__(self, reason: str, *, kind: OutputRefusalKind = OutputRefusalKind.SCHEMA, type_fields: tuple[str, ...] = ()) -> None:
+        super().__init__(reason)
+        self.refusal = _Refusal(reason, kind, type_fields)
 
 
 class _PlannedRow(NamedTuple):
@@ -189,7 +199,7 @@ class _PlannedRow(NamedTuple):
     ordinal: int
     member_effect_id: str | None
     payload: dict[str, object] | None
-    refusal: str | None
+    refusal: _Refusal | None
     target_hash: str | None
 
     @property
@@ -410,7 +420,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0c114c659c2571ba"
+    source_file_hash: str | None = "sha256:179fa519208844aa"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -604,7 +614,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
             # A field the schema requires is enforced before the sink sees the
             # row. Any other mapped field may be absent from a single row.
             if pipeline_field not in row:
-                raise _RowRefusedError(f"mapped field '{pipeline_field}' is missing from the row")
+                raise _RowRefusedError(f"mapped field '{pipeline_field}' is missing from the row", kind=OutputRefusalKind.MISSING_FIELD)
             value = row[pipeline_field]
 
             # Check if this field has a lookup binding
@@ -657,12 +667,14 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         if key_field is None:  # pragma: no cover - config validator establishes it
             raise FrameworkBugError("Dataverse alternate-key pipeline field was not resolved")
         if key_field not in member.row:
-            raise _RowRefusedError(f"alternate_key field '{key_field}' is missing from the row")
+            raise _RowRefusedError(f"alternate_key field '{key_field}' is missing from the row", kind=OutputRefusalKind.MISSING_FIELD)
         key_value = member.row[key_field]
         if not isinstance(key_value, str):
             raise _RowRefusedError(
                 f"alternate_key field '{key_field}' has a non-string value "
-                f"(type {type(key_value).__name__}) — cannot construct PATCH URL for entity '{self._entity}'"
+                f"(type {type(key_value).__name__}) — cannot construct PATCH URL for entity '{self._entity}'",
+                kind=OutputRefusalKind.WRONG_TYPE,
+                type_fields=(key_field,),
             )
         if not key_value.strip():
             raise _RowRefusedError(
@@ -694,7 +706,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                 )
             payload = self._map_row(row)
         except _RowRefusedError as exc:
-            return _PlannedRow(member.ordinal, member.member_effect_id, None, str(exc), target_hash)
+            return _PlannedRow(member.ordinal, member.member_effect_id, None, exc.refusal, target_hash)
         keys_to_send.add(key_value)
         return _PlannedRow(member.ordinal, member.member_effect_id, payload, None, target_hash)
 
@@ -774,9 +786,15 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
                 continue
             row = deep_thaw(member.row)
             assert isinstance(row, dict)
-            self._divert_row(row, row_index=member.ordinal, reason=planned.refusal)
+            self._divert_row(
+                row,
+                row_index=member.ordinal,
+                reason=planned.refusal.reason,
+                kind=planned.refusal.kind,
+                type_fields=planned.refusal.type_fields,
+            )
             diverted_ordinals.append(member.ordinal)
-            diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=planned.refusal))
+            diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=planned.refusal.reason))
         # When every row is refused there is no request to make, so the plan says
         # that nothing is published and no attempt is expected.
         publishes = bool(accepted_ordinals)
@@ -890,7 +908,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
             assert isinstance(row, dict)
             # Live diversion log BEFORE the durable result: fails closed with
             # FrameworkBugError when no on_write_failure policy is configured.
-            self._divert_row(row, row_index=member.ordinal, reason=reason)
+            self._divert_row(row, row_index=member.ordinal, reason=reason, kind=OutputRefusalKind.REJECTED)
             attribution = build_diversion_attribution(ordinal=member.ordinal, reason=reason)
             return SinkEffectCommitResult(
                 descriptor=descriptor,

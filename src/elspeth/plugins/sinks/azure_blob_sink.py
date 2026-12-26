@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import ArtifactDescriptor, CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
@@ -104,6 +104,10 @@ class AzureBlobRecordSerializationError(ValueError):
     character, json's ``ValueError`` the non-finite float), with the cause
     suppressed so an uncaught one prints no value either.
     """
+
+    def __init__(self, message: str, *, kind: OutputRefusalKind = OutputRefusalKind.ENCODING) -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 # Characters of JSON-array text batched into one streamed body chunk.
@@ -377,7 +381,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3d190ff56b047a5a"
+    source_file_hash: str | None = "sha256:22f1bf9362a19b9c"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -681,7 +685,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
                     if self._format == "csv"
                     else f"JSON serialization failed: {exc}"
                 )
-                self._divert_row(row, row_index=member.ordinal, reason=reason)
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=exc.kind)
                 diverted.append(member.ordinal)
                 diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
                 diverted_keys.add((member.token_id, member.row_id))
@@ -945,7 +949,8 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
                     # propagates uncaught, because preflight already vetted
                     # every accepted row.
                     raise AzureBlobRecordSerializationError(
-                        f"AzureBlobSink CSV row {i} has fields the fixed schema does not declare: {extra}."
+                        f"AzureBlobSink CSV row {i} has fields the fixed schema does not declare: {extra}.",
+                        kind=OutputRefusalKind.SCHEMA,
                     )
 
         output = io.StringIO()

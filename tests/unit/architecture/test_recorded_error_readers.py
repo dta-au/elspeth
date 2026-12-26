@@ -193,6 +193,9 @@ _REVIEWED = {
         "record.error_details_json",
         "read_transform_verdict(record.error_details_json)",
     ),
+    # CLI completion groups terminal failures by validated transform verdict or closed output refusal kind.
+    "core/landscape/completion_failures.py:_transform_reason": ("read_transform_verdict(text)",),
+    "core/landscape/completion_failures.py:_failures": ("deciding.c.error_details_json", "states.c.error_json"),
     "web/execution/diagnostics.py:load_run_diagnostics_from_db": (
         _NODE,
         _NODE,
