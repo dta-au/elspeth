@@ -99,7 +99,7 @@ def _facts(card: dict[str, Any]) -> list[tuple[str, str | None, str]]:
 
 
 def _gate_facts(condition: str) -> list[tuple[str, str | None, str]]:
-    return [("condition", None, condition), ("route", "false", "discard"), ("route", "true", "main")]
+    return [("condition", None, condition), ("route", "false", "discard"), ("route", "true", "main"), ("on_error", None, "discard")]
 
 
 async def _gate_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, *, decided: bool) -> _Harness:
@@ -125,7 +125,8 @@ async def test_gate_review_follows_the_failure_choice(tmp_path: Path, monkeypatc
     cards = await _open_cards(harness)
     if choice == "main":
         assert row["status"] == "pending"
-        assert len(cards) == 1
+        [card] = cards
+        assert ("on_error", None, "main") in _facts(card)
         assert type(materialize_state_for_execution(head)) is InterpretationReviewPending
     else:
         assert row["status"] == "resolved"
@@ -496,4 +497,4 @@ async def test_card_values_are_read_from_the_draft_of_the_card(tmp_path: Path, m
     matters = await _open_decision_matters(_Drafts(), harness.session_id, [open_card])
 
     assert asked == [open_card.composition_state_id]
-    assert [fact.value for fact in matters[open_card.id].facts] == [UPPER, "discard", "main"]
+    assert [fact.value for fact in matters[open_card.id].facts] == [UPPER, "discard", "main", "discard"]

@@ -121,7 +121,7 @@ async def validate_and_run(
 
         async def store(name: str, data: bytes, media_type: str) -> BlobRecord:
             async with acquire_operation_context(app.state.session_service, session_id, SessionOperationKind.CREATE) as create_context:
-                return await blob_service.create_blob(
+                stored: BlobRecord = await blob_service.create_blob(
                     session_id,
                     name,
                     data,
@@ -130,6 +130,7 @@ async def validate_and_run(
                     session_operation_context=create_context,
                     origin=UserRequest(),
                 )
+            return stored
 
         def bound(blob: BlobRecord, config: dict[str, Any]) -> SourceSpec:
             return SourceSpec(

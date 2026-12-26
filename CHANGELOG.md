@@ -704,8 +704,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - **Breaking change.** Every gate requires `on_error`. Without it, one row
   that a gate could not judge used to end the whole run. A condition that
   fails on a row or returns an unknown route or null now sends only that
-  row to `on_error`. Other rows continue. If some succeed, the run ends
-  `completed_with_failures` (exit code 1).
+  row to `on_error`. That includes a blank cell in the column that the
+  condition reads, and a value that no route names. Other rows continue. If
+  some succeed, the run ends `completed_with_failures` (exit code 1).
 
 - An output write makes at most one checkpoint, however many rows it holds.
   Before, `checkpoint.frequency: every_row` made one after every row and

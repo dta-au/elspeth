@@ -5112,6 +5112,15 @@ class TestFieldPreservationWalk:
         )
         assert self._walk(state, "merged", "price") is False
 
+    def test_a_field_that_a_step_names_without_a_type_is_no_proof(self) -> None:
+        from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+
+        [scrape] = [plugin for plugin in get_shared_plugin_manager().get_transforms() if plugin.name == "web_scrape"]
+        state = self._observed_csv_state().with_node(self._node("scrape", plugin="web_scrape", options=scrape.probe_config()))
+        for proof in ("some_value", "text"):
+            assert self._walk(state, "done", "fetch_status", proof) is False
+            assert self._walk(state, "done", "price", proof) is True
+
     def test_one_queue_input_is_a_reason_to_sample_but_no_proof(self) -> None:
         """The second input may bring a number or no such field."""
         state = self._observed_csv_state().with_node(self._node("copy", on_success="inbound"))

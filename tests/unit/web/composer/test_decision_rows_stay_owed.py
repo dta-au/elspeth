@@ -334,11 +334,13 @@ def _facts(state: CompositionState, node_id: str, user_term: str) -> list[tuple[
     return [(fact.name, fact.label, fact.value) for fact in pipeline_decision_facts(node, state.nodes, user_term=user_term)]
 
 
-def test_facts_of_a_gate_are_its_condition_and_every_route() -> None:
-    assert _facts(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM) == [
+@pytest.mark.parametrize("choice", ["main", "discard"])
+def test_facts_of_a_gate_are_its_condition_every_route_and_the_place_of_failed_rows(choice: str) -> None:
+    assert _facts(_state(replace(_gate(), on_error=choice)), "g", GATE_CONDITION_AUTHORED_USER_TERM) == [
         ("condition", None, GATE["condition"]),
         ("route", "false", "discard"),
         ("route", "true", "main"),
+        ("on_error", None, choice),
     ]
 
 
@@ -368,6 +370,15 @@ def test_facts_of_a_shield_decision_are_the_llm_step_and_the_steps_before_it() -
         pytest.param(replace(_gate(), condition=" "), GATE_CONDITION_AUTHORED_USER_TERM, "condition", id="blank_condition"),
         pytest.param(replace(_gate(), routes=None), GATE_CONDITION_AUTHORED_USER_TERM, "routes for its rows", id="no_routes"),
         pytest.param(replace(_gate(), routes={}), GATE_CONDITION_AUTHORED_USER_TERM, "routes for its rows", id="empty_routes"),
+        *(
+            pytest.param(
+                replace(_gate(), on_error=choice),
+                GATE_CONDITION_AUTHORED_USER_TERM,
+                "place for the rows it cannot route (on_error)",
+                id=f"on_error_{choice!r}",
+            )
+            for choice in (None, " ")
+        ),
         pytest.param(
             _node("g", "web_scrape", {"http": {"scraping_reason": "Synthetic test page"}}),
             WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
@@ -493,7 +504,7 @@ def test_gate_added_in_a_later_turn_does_not_inherit_the_decision() -> None:
 
 def test_new_gate_without_an_error_route_is_no_decision() -> None:
     """A setting that is merely missing was not decided by anyone."""
-    after = _apply(_state(), ("upsert_node", {key: value for key, value in GATE.items() if key != "on_error"}))
+    after = reconcile_authoritative_reviews(_state(), _state(replace(_gate(), on_error=None)), turn_start=None)
 
     assert _owed(after) == set()
 

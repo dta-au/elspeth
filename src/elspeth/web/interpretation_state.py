@@ -2601,6 +2601,7 @@ DecisionFactName = Literal[
     "condition",
     "route",
     "fork_to",
+    "on_error",
     "abuse_contact",
     "scraping_reason",
     "allowed_hosts",
@@ -2645,10 +2646,13 @@ def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, us
             raise DecisionValuesMissingError(component_id=node.id, missing="condition")
         if not gate["routes"]:
             raise DecisionValuesMissingError(component_id=node.id, missing="routes for its rows")
+        if gate["on_error"] is None or not gate["on_error"].strip():
+            raise DecisionValuesMissingError(component_id=node.id, missing="place for the rows it cannot route (on_error)")
         return (
             DecisionFact("condition", gate["condition"]),
             *(DecisionFact("route", target, label) for label, target in sorted(gate["routes"].items())),
             *(DecisionFact("fork_to", target) for target in gate["fork_to"] or ()),
+            DecisionFact("on_error", gate["on_error"]),
         )
     if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         try:
