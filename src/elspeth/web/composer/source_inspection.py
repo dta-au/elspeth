@@ -29,7 +29,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
@@ -1124,12 +1124,21 @@ def _inspect_text(
     )
 
 
-def facts_to_dict(facts: SourceInspectionFacts) -> dict[str, Any]:
-    """Serialize facts into a JSON-safe dict for tool results / proof diagnostics.
+class SourceInspectionWire(TypedDict):
+    source_kind: SourceKind
+    redacted_identity: dict[str, str]
+    byte_range_inspected: list[int]
+    sample_row_count: int
+    observed_headers: list[str] | None
+    inferred_types: dict[str, InferredType] | None
+    url_candidates: list[str]
+    warnings: list[str]
+    runtime_headers: list[str] | None
+    field_name_mapping: dict[str, str] | None
 
-    Used by ``inspect_source`` MCP tool and by ``preview_pipeline``'s proof
-    step so consumers can iterate without depending on the dataclass shape.
-    """
+
+def facts_to_dict(facts: SourceInspectionFacts) -> SourceInspectionWire:
+    """Write the facts out as fresh JSON containers, for the ``inspect_source`` answer."""
     return {
         "source_kind": facts.source_kind,
         "redacted_identity": dict(facts.redacted_identity),

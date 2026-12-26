@@ -912,7 +912,7 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/composer/source_inspection.py:
     Mapping[str, Any]: 1
-    dict[str, Any]: 5
+    dict[str, Any]: 4
   src/elspeth/web/composer/state.py:
     Mapping[str, Any]: 14
     UnparsedObject: 3
@@ -936,7 +936,7 @@ files:
     Mapping[str, Any]: 7
     dict[str, Any]: 1
   src/elspeth/web/composer/tools/_generation_responses.py:
-    dict[str, object]: 1
+    dict[str, object]: 4
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/tools/_generation_schema_response.py:
     JsonSchemaNode: 1
@@ -948,15 +948,14 @@ files:
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/tools/blobs.py:
     boundary: 4
-    dict[str, Any]: 3
-    mapping[str, JsonValue]: 22
+    dict[str, Any]: 1
+    mapping[str, JsonValue]: 21
   src/elspeth/web/composer/tools/declarations.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/tools/generation.py:
     Mapping[str, Any]: 2
     boundary: 4
     dict[str, Any]: 1
-    dict[str, object]: 2
   src/elspeth/web/composer/tools/mutation_responses.py:
     Mapping[str, object]: 1
   src/elspeth/web/composer/tools/outputs.py:
@@ -972,7 +971,7 @@ files:
     mapping[str, JsonValue]: 5
   src/elspeth/web/composer/tools/sources.py:
     Mapping[str, Any]: 31
-    dict[str, Any]: 3
+    dict[str, Any]: 2
   src/elspeth/web/composer/tools/state_inspection.py:
     mapping[str, JsonValue]: 3
   src/elspeth/web/composer/tools/state_responses.py:
@@ -1171,8 +1170,8 @@ totals:
   PluginOptions: 2
   UnparsedObject: 7
   boundary: 69
-  dict[str, Any]: 798
-  dict[str, object]: 377
-  mapping[str, JsonValue]: 212
+  dict[str, Any]: 794
+  dict[str, object]: 378
+  mapping[str, JsonValue]: 211
   mapping[str, wider Any]: 18
-  soft: 2199
+  soft: 2196

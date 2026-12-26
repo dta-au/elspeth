@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -21,6 +22,9 @@ from elspeth.web.composer.tools.blob_mutation_responses import (
     ReadyBlob,
 )
 from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
+from tests.unit.web.composer import test_blob_inline_tools as inline
+
+blob_env = inline.blob_env
 
 _BLOB = {
     "blob_id": "2ba4cb31-12d8-443e-a83b-43241dce5b25",
@@ -71,6 +75,31 @@ def test_secret_wiring_never_has_handler_data(success: bool) -> None:
     for payload in ({}, {"name": "example"}, _INLINE):
         with pytest.raises(FrameworkBugError):
             WIRE_SECRET_REF_RESPONSE.admit(success=success, data=payload)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+def test_inline_marker_order_and_notes_without_reviews(blob_env: dict[str, Any], encoding: str) -> None:
+    blob = inline._create_blob(blob_env, content="inline replacement")
+    assert blob.success, blob.to_dict()
+    path = "source.options.schema.description"
+    result = inline.execute_tool(
+        "wire_blob_inline_ref",
+        {"field_path": path, "blob_id": blob.data["blob_id"], "encoding": encoding},
+        inline._inline_ref_state(),
+        inline._catalog(),
+        data_dir=blob_env["data_dir"],
+        session_engine=blob_env["engine"],
+        session_id=blob_env["session_id"],
+        session_operation_context=blob_env["operation"],
+        session_operation_authority=blob_env["authority"],
+    )
+    assert result.success, result.to_dict()
+    marker = result.updated_state.sources["source"].options["schema"]["description"]
+    expected = [("blob_ref", blob.data["blob_id"]), ("mode", "inline_content"), ("sha256", blob.data["content_hash"])]
+    if encoding == "latin-1":
+        expected.append(("encoding", "latin-1"))
+    assert list(marker.items()) == expected
+    assert result.data == {"field_path": path}
 
 
 def test_plural_binding_detaches_its_ordered_receipts_from_both_wire_copies() -> None:

@@ -152,15 +152,35 @@ def _example(value: object, info: ValidationInfo) -> PluginAssistanceExample:
     return PluginAssistanceExample(title=title, before=parsed_before, after=parsed_after)
 
 
-def _encode_example(value: PluginAssistanceExample) -> JsonValue:
+class _PluginAssistanceExamplePayload(TypedDict):
+    title: str
+    # Open plugin config; the selected response contract admits the JSON leaves.
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+def _encode_example_side(example: PluginAssistanceExample, side: Literal["before", "after"]) -> dict[str, object] | None:
+    """Recheck one frozen side of an example and write it out as fresh JSON."""
+    label = f"Cached assistance example {side}"
+    admitted = parse_frozen_response_json(example.before if side == "before" else example.after, label=label)
+    if admitted is None:
+        return None
+    if not isinstance(admitted, Mapping):
+        raise FrameworkBugError(f"{label} is neither an object nor null")
+    return {key: encode_response_json(item) for key, item in admitted.items()}
+
+
+def _encode_example(value: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     return {
         "title": value.title,
-        "before": encode_response_json(parse_frozen_response_json(value.before, label="Cached assistance example before")),
-        "after": encode_response_json(parse_frozen_response_json(value.after, label="Cached assistance example after")),
+        "before": _encode_example_side(value, "before"),
+        "after": _encode_example_side(value, "after"),
     }
 
 
-type AssistanceExample = Annotated[PluginAssistanceExample, PlainValidator(_example), PlainSerializer(_encode_example)]
+type AssistanceExample = Annotated[
+    PluginAssistanceExample, PlainValidator(_example), PlainSerializer(_encode_example, return_type=JsonValue)
+]
 
 
 class AssistanceResponse(_ResponseRecord):

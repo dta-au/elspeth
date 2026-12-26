@@ -1504,6 +1504,16 @@ def _execute_set_source_from_blob(
     return replace(bound, approval_notes=tuple(caution.text for caution in cautions))
 
 
+class SourceBlobRowsEntry(TypedDict):
+    """One ``blob_rows`` file entry, in ``_resolve_source_blobs``'s shape."""
+
+    blob_id: str
+    payload_ref: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+
+
 def _resolve_source_blobs(
     *,
     blob_ids: Sequence[str],
@@ -1568,7 +1578,7 @@ def _resolve_source_blobs(
         seen_ids.add(normalized)
         canonical_ids.append(normalized)
 
-    entries: list[dict[str, Any]] = []
+    entries: list[SourceBlobRowsEntry] = []
     payloads: list[SourceBlobPayload] = []
     seen_hashes: dict[str, str] = {}
     for blob_id in canonical_ids:

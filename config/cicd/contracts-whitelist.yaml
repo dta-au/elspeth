@@ -803,15 +803,12 @@ allowed_dict_patterns:
   # validated marker grammar lives in contracts/blobs_inline.py.
   - "src/elspeth/web/composer/tools/blobs.py:_set_nested_option:container"
   - "src/elspeth/web/composer/tools/blobs.py:_set_nested_option:return"
-  - "src/elspeth/web/composer/tools/blobs.py:_apply_inline_blob_marker:marker"
   # Recipe slot validation — operator-supplied slot dicts (Tier-3) and the
   # set_pipeline-shaped args dict each recipe builds. Both shapes are
   # documented contracts but inherently dynamic key spaces; capturing them
   # in a TypedDict per recipe would duplicate the SlotSpec table.
-  # Source inspection — operator-supplied JSON sample objects (Tier-3) and
-  # the JSON-safe dict returned to the LLM tool channel.
+  # Source inspection — operator-supplied JSON sample objects (Tier-3).
   - "src/elspeth/web/composer/source_inspection.py:_facts_from_objects:objects (list)"
-  - "src/elspeth/web/composer/source_inspection.py:facts_to_dict:return"
   # The JSON object of a tool call's arguments or result, as a typed holder
   # writes it out. The tool's own schema or response decides its keys.
   - "src/elspeth/web/composer/audit_storage.py:RecordedObject.to_wire:return"

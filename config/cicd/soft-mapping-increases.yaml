@@ -304,10 +304,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_execute_get_pipeline_state', position: 'annassign:data', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_is_full_state_component_alias', position: 'param:component', form: 'erasure:Any', boundary: false, count: 1}
-  - data: The response of a file tool.
-    closes_with: The typing of file reads and file changes.
-    sites:
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_execute_wire_blob_inline_ref', position: 'annassign:data', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: Interpretation review rows that ELSPETH wrote.
     closes_with: The typing of file reads and file changes.
     sites:
@@ -357,7 +353,6 @@ owed:
       - {file: src/elspeth/web/composer/tools/_common.py, context: 'ToolResult', position: 'annassign:data', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_ToolResultDataField', position: 'annassign:data', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_ToolResultDataField', position: 'annassign:data', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_encode_example', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_encode_audit_info', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_encode_expression_grammar', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/mutation_responses.py, context: 'MutationResponseContract.admit', position: 'param:data', form: 'erasure:nested Any', boundary: false, count: 1}
@@ -631,10 +626,6 @@ owed:
     closes_with: The typing of file reads and file changes.
     sites:
       - {file: src/elspeth/web/composer/source_inspection.py, context: 'facts_from_dict', position: 'param:d', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/source_inspection.py, context: 'facts_to_dict', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_apply_inline_blob_marker', position: 'param:marker', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_execute_wire_blob_inline_ref', position: 'annassign:marker', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/sources.py, context: '_resolve_source_blobs', position: 'annassign:entries', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: A record of the MCP server or of an advisor tool.
     closes_with: The typing of the MCP and advisor tools.
     sites:
@@ -790,7 +781,7 @@ owed:
   - data: The marker that binds an inline file, written by ELSPETH.
     closes_with: The typing of file reads and file changes.
     sites:
-      - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_state_with_imported_inline_blobs', position: 'annassign:marker', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_state_with_imported_inline_blobs', position: 'annassign:patch_marker', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/sessions.py, context: '_copied_blob_for_inline_marker', position: 'param:marker', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: The name of a plugin, text or nothing.
     closes_with: The typing of source, output and node edits.
@@ -2725,8 +2716,9 @@ reasons:
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_set_nested_option', position: 'param:value', form: 'erasure:Any', boundary: false, count: 1}
   - reason: A configuration example of a plugin. The plugin decides the keys.
     sites:
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_PluginAssistanceExamplePayload', position: 'annassign:after', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_PluginAssistanceExamplePayload', position: 'annassign:before', form: 'dict[str, object]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_PluginAssistanceExamplePayload', position: 'annassign:after', form: 'dict[str, object]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_PluginAssistanceExamplePayload', position: 'annassign:before', form: 'dict[str, object]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_encode_example_side', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
   - reason: Takes the built answer, gives the typed record or refuses.
     sites:
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_admit_audit_info', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
