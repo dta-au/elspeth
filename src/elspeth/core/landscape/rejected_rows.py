@@ -1,10 +1,13 @@
-"""Which rows their source rejected and their output then refused.
+"""Which rows their source rejected: those it discarded, and those their output then refused.
 
 A row its source rejected keeps that end in every count, also when the output
 it was sent to refused it, and the fallback of that output took it or it was
 discarded. Its stored outcome then only says where it went, so the counts read
 the other half here: the token's FAILED state at its own source. The run
 totals, the web accounting and the MCP diagnosis all use this one query.
+
+A row that its source discarded has no token and is in none of those counts.
+The closing line of a run and the web pages name it by one condition.
 """
 
 from __future__ import annotations
@@ -12,11 +15,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import Select, exists, select
+from sqlalchemy import ColumnElement, Select, and_, exists, select
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.enums import TerminalPath
-from elspeth.core.landscape.schema import node_states_table, rows_table, token_outcomes_table, tokens_table
+from elspeth.core.landscape.schema import node_states_table, rows_table, token_outcomes_table, tokens_table, validation_errors_table
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +32,15 @@ class RefusedRejectedRows:
 
     on_fallback: int
     discarded: int
+
+
+def discarded_by_source(run_ids: Sequence[str]) -> ColumnElement[bool]:
+    """Match the ``validation_errors`` records of the rows that a source of these runs discarded.
+
+    A rejected row that went to an output has a record too, but it names that
+    output, and the row is counted by its token.
+    """
+    return and_(validation_errors_table.c.run_id.in_(run_ids), validation_errors_table.c.destination == "discard")
 
 
 def refused_rejected_rows(run_ids: Sequence[str]) -> Select[tuple[str, str, str]]:

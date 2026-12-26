@@ -1551,11 +1551,9 @@ def _resolve_source_data_contract(
       long after bind), so a pending row need not pre-exist on the source.
 
     Resolution stamps the demand into ``schema.guaranteed_fields`` (observed
-    mode preserved — participate-but-open), which is what ADR-016's
-    ``SourceGuaranteedFieldsContract`` then enforces per-row at runtime. A
-    valid source row that breaks the producer guarantee records a FAILED token
-    and source-node state before the Tier-1 violation aborts the run. Rows
-    quarantined during source validation never reach that boundary check.
+    mode preserved — participate-but-open), which the source then enforces
+    per row: a row without a promised field is rejected like any invalid row
+    of that source, and the run goes on (ADR-016).
     """
     reviewed_fields = parse_source_data_contract_accepted_fields(llm_draft)
     source_name = source_name_from_component_id(affected_node_id)

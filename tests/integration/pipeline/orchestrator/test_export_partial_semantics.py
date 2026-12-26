@@ -11,8 +11,9 @@ Covers bead scug.2:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +24,7 @@ from elspeth.contracts import (
     RunStatus,
     SinkEffectExecutionPurpose,
     SinkEffectRuntimeBinding,
+    SourceRow,
 )
 from elspeth.contracts.audit_export import AuditExportContentStoreResolver
 from elspeth.contracts.coordination import CoordinationToken
@@ -133,6 +135,13 @@ def _make_export_enabled_settings() -> ElspethSettings:
     )
 
 
+class _DiscardsTwoRowsSource(ListSource):
+    def load(self, ctx: Any) -> Iterator[SourceRow]:
+        for value in ("a", "b"):
+            ctx.record_validation_error(row={"value": value}, error="not a number", schema_mode="observed", destination="discard")
+        yield from super().load(ctx)
+
+
 def _capture_orchestrator_events() -> tuple[EventBus, list[object]]:
     """Attach handlers for phase and summary events and return the event list."""
     event_bus = EventBus()
@@ -164,7 +173,7 @@ class TestExportFailurePartialRunSemantics:
         db = make_landscape_db()
         event_bus, events = _capture_orchestrator_events()
 
-        source = ListSource([{"value": 1}], on_success="default")
+        source = _DiscardsTwoRowsSource([{"value": 1}], on_success="default")
         sink = CollectSink("default")
         config = PipelineConfig(
             sources={"primary": as_source(source)},
@@ -238,6 +247,7 @@ class TestExportFailurePartialRunSemantics:
         assert summary.status == RunCompletionStatus.PARTIAL
         assert summary.exit_code == 1
         assert summary.total_rows == 1
+        assert summary.discarded_by_source == 2
 
         export_started_idx = _event_index(
             events,

@@ -691,7 +691,7 @@ Keep the same routing.</pre>
     <div class="tier t2"><h3>Tier 2 — your rows, once validated</h3><p>Types are trusted downstream and never coerced. A wrong type there is an <strong>upstream bug to fix</strong>; meanwhile that row (at a batch node, the whole batch) fails through its error route instead of stopping the run.</p></div>
     <div class="tier t1"><h3>Tier 1 — ELSPETH's own audit records</h3><p>Fully trusted, so any anomaly <strong>crashes</strong>. "Silently coercing bad audit data would be evidence tampering."</p></div>
   </div>
-  <div class="alert info" style="margin-top:16px">Source validation uses its configured failure route so other rows can continue. A row that contradicts an acknowledged producer guarantee instead records failed boundary evidence and stops the run.</div>
+  <div class="alert info" style="margin-top:16px">Source validation uses its configured failure route so other rows can continue. That includes a row without a column that you promised on a data-contract card.</div>
   <div class="quote" style="font-size:18px;margin-top:16px">A CSV with garbage in row 500 should not crash a 10,000-row pipeline. A corrupted audit record should crash immediately.<span class="cite">README.md — Data Trust Model</span></div>
   <aside class="notes"><p>One nuance worth saying: tiers follow the data flow, not the plugin. An LLM in the middle of your graph creates a fresh Tier-3 boundary the moment the model answers.</p></aside>
 </section>

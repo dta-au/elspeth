@@ -37,18 +37,19 @@ if TYPE_CHECKING:
     from elspeth.engine.orchestrator.run_finalization import RunFinalization
 
 
-def _failed_result_from_audit(factory: RecorderFactory, run_id: str) -> RunResult | None:
-    """Derive a FAILED run's outcome counts from the durable audit, or None.
+def _failed_result_from_audit(factory: RecorderFactory, run_id: str) -> tuple[RunResult, int] | None:
+    """Derive a FAILED run's outcome counts and its rows discarded by a source from the durable audit, or None.
 
     Sink-bound outcomes enter the audit only at sink finalization, so the live
     result can include rows that never reached their sink. ``None`` means the
     derive failed and the counts are unknown. ``best_effort`` re-raises Tier-1
     errors, exactly as a ``finalize_run`` failure propagates.
     """
-    derived: RunResult | None = None
+    derived: tuple[RunResult, int] | None = None
     with best_effort("Failed run audit summary derive", run_id=run_id):
         _, audit_counters = derive_terminal_status_from_audit(factory, run_id, allow_finalization_abandonment=True)
-        derived = audit_counters.to_run_result(run_id, RunStatus.FAILED)
+        discarded = factory.run_status_projection.count_rows_discarded_by_source(run_id)
+        derived = audit_counters.to_run_result(run_id, RunStatus.FAILED), discarded
     return derived
 
 
@@ -112,6 +113,7 @@ class RunCeremony:
         rows_quarantined: int,
         rows_sent_to_fallback: int,
         rows_split_or_combined: bool,
+        rows_discarded_by_source: int,
         duration_seconds: float,
         exit_code: int,
         rows_routed_success: int = 0,
@@ -136,6 +138,7 @@ class RunCeremony:
                 quarantined=rows_quarantined,
                 sent_to_fallback=rows_sent_to_fallback,
                 rows_split_or_combined=rows_split_or_combined,
+                discarded_by_source=rows_discarded_by_source,
                 duration_seconds=duration_seconds,
                 exit_code=exit_code,
                 routed_success=rows_routed_success,
@@ -152,6 +155,7 @@ class RunCeremony:
         *,
         run_id: str,
         result: RunResult,
+        rows_discarded_by_source: int,
         start_time: float,
     ) -> None:
         """Emit a PARTIAL summary for post-completion failures such as export."""
@@ -165,6 +169,7 @@ class RunCeremony:
             rows_quarantined=result.rows_quarantined,
             rows_sent_to_fallback=result.rows_sent_to_fallback,
             rows_split_or_combined=result.rows_split_or_combined,
+            rows_discarded_by_source=rows_discarded_by_source,
             duration_seconds=total_duration,
             exit_code=1,
             rows_routed_success=result.rows_routed_success,
@@ -288,6 +293,7 @@ class RunCeremony:
 
         summary_status, exit_code = cli_completion_for(RunStatus.INTERRUPTED)
         collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
+        rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run_id)
 
         self.emit_run_finished(
             run_id=run_id,
@@ -304,6 +310,7 @@ class RunCeremony:
             rows_quarantined=shutdown_exc.rows_quarantined,
             rows_sent_to_fallback=shutdown_exc.rows_sent_to_fallback,
             rows_split_or_combined=shutdown_exc.rows_split_or_combined,
+            rows_discarded_by_source=rows_discarded_by_source,
             duration_seconds=total_duration,
             exit_code=exit_code,
             rows_routed_success=shutdown_exc.rows_routed_success,
@@ -351,10 +358,10 @@ class RunCeremony:
         live_rows_processed = None if result is None else result.rows_processed
         # A Tier-1 error from this derive ends the ceremony here, before
         # RunFinished, as a Tier-1 ``finalize_run`` error does.
-        failed_result = _failed_result_from_audit(factory, run_id)
+        audit_result = _failed_result_from_audit(factory, run_id)
         summary_status, exit_code = cli_completion_for(RunStatus.FAILED)
 
-        if failed_result is None:
+        if audit_result is None:
             # The FAILED stamp is durable but the outcome counts are unknown;
             # the summary says so rather than reporting zero as confirmed.
             # Without a live result the rows processed are unknown too.
@@ -374,12 +381,14 @@ class RunCeremony:
                 rows_quarantined=0,
                 rows_sent_to_fallback=0,
                 rows_split_or_combined=False,
+                rows_discarded_by_source=0,
                 duration_seconds=total_duration,
                 exit_code=exit_code,
                 outcome_counts_known=False,
                 rows_processed_known=live_rows_processed is not None,
             )
             return
+        failed_result, rows_discarded_by_source = audit_result
         rows_processed = failed_result.rows_processed if live_rows_processed is None else live_rows_processed
         self.emit_run_finished(
             run_id=run_id,
@@ -396,6 +405,7 @@ class RunCeremony:
             rows_quarantined=failed_result.rows_quarantined,
             rows_sent_to_fallback=failed_result.rows_sent_to_fallback,
             rows_split_or_combined=failed_result.rows_split_or_combined,
+            rows_discarded_by_source=rows_discarded_by_source,
             duration_seconds=total_duration,
             exit_code=exit_code,
             rows_routed_success=failed_result.rows_routed_success,

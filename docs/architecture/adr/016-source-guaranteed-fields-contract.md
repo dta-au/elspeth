@@ -4,6 +4,7 @@
 **Date:** 2026-04-20
 **Supersedes:** none
 **Depends on:** ADR-010
+**Amended:** 2026-12-26 (the source rejects an incomplete row; see the amendment)
 
 ## Context
 
@@ -76,3 +77,29 @@ Each carries field-name lists, not row samples, config dicts, or free-form
 payloads. No scrubber extension is required in this ADR. Forbidden payload
 keys for this contract include `raw_schema_config`, `config_dict`, `options`,
 and `sample_row`.
+
+## Amendment 2026-12-26: the source rejects an incomplete row
+
+A guarantee over outside data is a promise about data that ELSPETH does not
+own. Whether a row has the field is a property of that row, so its absence
+costs the row and not the run. This follows the rule that only a fault in our
+own code ends a run.
+
+- **What the source does.** `admit_source_row`, which every source calls for
+  every row, rejects a row that lacks a guaranteed field. The row follows
+  `on_validation_failure`, with the missing field as its reason, exactly like a
+  row that fails a declared schema. It fixes no field type or name for the rows
+  after it. A null or empty value counts as present.
+- **What a source writes itself.** Each source names the fields that its own
+  code writes (`source_written_fields`). They are left out of this check. For
+  `text`, `blob_rows` and `llm` these are all fields of the row; the `llm`
+  source rejects an incomplete model answer earlier, when it reads the answer.
+- **What the engine's check is for.** `SourceGuaranteedFieldsContract` is
+  unchanged and ends the run. It now sees a missing field only if plugin code
+  drops a field that it writes, skips the shared admission, or emits a row whose
+  contract and data disagree.
+- **Guarantees that no row can meet.** A source with a closed list of fields
+  refuses, before a run, a guarantee of a field outside that list.
+
+This replaces the first consequence above for rows of outside data. The other
+decisions stand.

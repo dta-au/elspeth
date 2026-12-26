@@ -195,6 +195,8 @@ For example, guaranteeing only `id` does not prove that a sink can require
 `colour`, even if the data also contains it. With no observed guarantees,
 some sink requirements are deferred to per-row validation; consumers with
 explicit build-time input requirements still need a sufficient producer contract.
+A source rejects each row that lacks a guaranteed field and sends it where
+`on_validation_failure` says; the other rows go on.
 
 CSV headers are normalized (`First Name` becomes `first_name`, `Amount`
 becomes `amount`). Use those carried names in schema declarations, field

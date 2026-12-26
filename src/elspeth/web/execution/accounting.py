@@ -14,7 +14,7 @@ from elspeth.contracts.audit import _TERMINAL_PAIR_FIELD_CONSTRAINTS, DISCARD_SI
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, _NON_TERMINAL_PATHS, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.rejected_rows import refused_rejected_rows
+from elspeth.core.landscape.rejected_rows import discarded_by_source, refused_rejected_rows
 from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
@@ -25,7 +25,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.landscape.terminal_transform_failures import failed_collector_groups
 from elspeth.web.config import WebSettings
-from elspeth.web.execution.discard_summary import DISCARD_DESTINATION, _sqlite_database_file_missing, _unique_run_ids
+from elspeth.web.execution.discard_summary import _sqlite_database_file_missing, _unique_run_ids
 from elspeth.web.execution.schemas import (
     RunAccounting,
     RunAccountingCorruption,
@@ -346,8 +346,7 @@ def load_run_accounting_map_from_db(
                     ),
                 )
             )
-            .where(validation_errors_table.c.run_id.in_(present_run_ids))
-            .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+            .where(discarded_by_source(present_run_ids))
             .group_by(validation_errors_table.c.run_id, rejected_source_name)
         )
         for run_id, rejected_source, count in conn.execute(rejected_stmt):

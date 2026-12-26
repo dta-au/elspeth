@@ -24,7 +24,7 @@ import re
 from collections.abc import Iterator
 from typing import Annotated, Any, ClassVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.blobs import STORAGE_MIME_TYPES
@@ -38,7 +38,7 @@ from elspeth.contracts.schema_contract_factory import create_contract_from_confi
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
-from elspeth.plugins.sources._schema_admission import admit_source_row
+from elspeth.plugins.sources._schema_admission import admit_source_row, refuse_unmeetable_guarantees
 
 _PAYLOAD_REF_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _BLOB_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -49,6 +49,7 @@ _MAX_BLOBS = 1_000
 # builds each row with exactly these keys, and callers that declare what the
 # source guarantees read the set from here.
 _ROW_FIELDS = ("blob_id", "blob_ref", "blob_filename", "blob_mime_type", "blob_size_bytes")
+_WRITTEN_FIELDS = frozenset(_ROW_FIELDS)
 
 
 class BlobRowsEntry(BaseModel):
@@ -116,6 +117,11 @@ class BlobRowsSourceConfig(DataPluginConfig):
             raise ValueError("blobs entries must have unique payload_ref values")
         return v
 
+    @model_validator(mode="after")
+    def _refuse_unmeetable_guarantees(self) -> BlobRowsSourceConfig:
+        refuse_unmeetable_guarantees(self.schema_config, source_name="blob_rows", source_written_fields=_WRITTEN_FIELDS)
+        return self
+
 
 class BlobRowsSource(BaseSource):
     """Emit one five-field custody row per configured managed blob.
@@ -133,7 +139,7 @@ class BlobRowsSource(BaseSource):
     name = "blob_rows"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b860260c0754c05a"
+    source_file_hash: str | None = "sha256:b1a4e80bc61a9a6b"
     config_model = BlobRowsSourceConfig
     # DESIGN DEVIATION (recorded for adjudication): the approved design lists
     # ``creates_tokens = True``, but that attribute exists only on the
@@ -294,6 +300,8 @@ class BlobRowsSource(BaseSource):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=_WRITTEN_FIELDS,
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=None,
