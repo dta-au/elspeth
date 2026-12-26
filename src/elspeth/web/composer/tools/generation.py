@@ -3589,7 +3589,6 @@ def _pass_through_transform_plugin_names() -> frozenset[str]:
 class _TransformProof:
     written: Mapping[str, str | None]
     passes_through_input: bool
-    removed_input_fields: frozenset[str]
 
     def __post_init__(self) -> None:
         freeze_fields(self, "written")
@@ -3611,7 +3610,7 @@ def _probe_written_field_types(plugin: str, options: Mapping[str, Any]) -> _Tran
         written = dict.fromkeys(transform.declared_created_fields) | {
             definition.name: None if definition.nullable else definition.field_type for definition in declaring.created_output_fields()
         }
-        return _TransformProof(written, transform.passes_through_input, transform.removed_input_fields)
+        return _TransformProof(written, transform.passes_through_input)
     finally:
         transform.close()
 
@@ -3710,7 +3709,6 @@ def _field_preservation_walker(
             unchanged = (
                 transform is not None
                 and transform.passes_through_input
-                and field_name not in transform.removed_input_fields
                 and (field_name not in transform.written or (proof == "text" and transform.written[field_name] == "str"))
             )
             result = unchanged and _connection_preserves_field(node.input, visiting=next_visiting)
