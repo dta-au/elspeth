@@ -793,7 +793,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
-  could be read in another order, without a message. The command line was not concerned. See the upgrade notes.
+  could be read in another order, without a message. The command line was not affected. See the upgrade notes.
 - A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
   that order. Both had the order of the names, so the copy could compute other values than the original.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.

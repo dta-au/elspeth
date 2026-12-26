@@ -5,16 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Iterator
-from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 import yaml
-from sqlalchemy import insert, text
+from sqlalchemy import text
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.declared_order import lost_orders, reversed_names
 from tests.helpers.postgres_target import postgres_test_target
+from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import _service
 
 from elspeth.web.composer.yaml_generator import generate_yaml
@@ -24,7 +24,7 @@ from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import composition_states_table
+from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.schema import initialize_session_schema
 
 pytestmark = pytest.mark.testcontainer
@@ -75,17 +75,13 @@ def test_the_run_document_comes_back_with_its_order_and_its_digest(postgres_url:
 
         async def start_and_read_back() -> None:
             session = await sessions.create_session("alice", "stored run document", "local")
-            state_id = uuid4()
-            with engine.begin() as connection:
-                connection.execute(
-                    insert(composition_states_table).values(
-                        id=str(state_id), session_id=str(session.id), version=1, provenance="session_seed", created_at=datetime.now(UTC)
-                    )
-                )
+            state = await _save_composition_state_with_compose_authority(
+                sessions, session.id, CompositionStateData(is_valid=True), provenance="session_seed"
+            )
             execute = authority.acquire(
                 session_id=session.id, operation_kind=SessionOperationKind.EXECUTE, owner_instance_id=owner, lease_seconds=120
             )
-            run = await sessions.create_run(session.id, state_id, session_operation_context=execute, execution_input=admitted)
+            run = await sessions.create_run(session.id, state.id, session_operation_context=execute, execution_input=admitted)
             assert await sessions.get_run_execution_input(run.id) == admitted
             assert ExecutionEnvelope(admitted.envelope_json).digest == admitted.canonical_input_digest
             with engine.connect() as connection:

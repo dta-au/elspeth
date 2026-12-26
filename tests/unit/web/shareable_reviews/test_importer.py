@@ -1347,6 +1347,12 @@ def test_a_shared_pipeline_keeps_its_declared_order_for_the_viewer_and_in_the_co
         del source["options"]["path"], source["options"]["blob_ref"]
     assert lost_orders(shown_to_owner, yaml.safe_load(seen.json()["yaml"])) == []
     assert lost_orders(declared["sources"], seen.json()["composition_snapshot"]["sources"]) == []
-    assert lost_orders(declared["nodes"], seen.json()["composition_snapshot"]["nodes"]) == []
     assert lost_orders(declared["sources"], deep_thaw(copied.sources)) == []
-    assert lost_orders(declared["nodes"], deep_thaw(copied.nodes)) == []
+    # The import regroups the list of nodes by kind, so each node is compared with the one of the same id.
+    declared_nodes = {node["id"]: node for node in declared["nodes"]}
+    for nodes in (seen.json()["composition_snapshot"]["nodes"], deep_thaw(copied.nodes)):
+        by_id = {node["id"]: node for node in nodes}
+        assert by_id.keys() == declared_nodes.keys()
+        assert lost_orders(declared_nodes, {node_id: by_id[node_id] for node_id in declared_nodes}) == []
+        assert list(by_id["merge"]["branches"]) == ["b", "a"]
+        assert list(by_id["union"]["branches"]) == ["d", "c"]
