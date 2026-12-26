@@ -818,21 +818,27 @@ DIAGNOSTIC_CASES = (
     # The routed half of ADR-014: the reason is its message plus the promised names.
     _message_case(
         errors.SchemaPromiseUnmetByRowViolation,
-        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1},
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
         "component",
         (("Transform 'alpha_component'", "Transform 'alpha_component'"), ("Collector transform 'omega'", "Collector transform 'omega'")),
     ),
     _message_case(
         errors.SchemaPromiseUnmetByRowViolation,
-        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1},
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
         "absent_fields",
         ((("alpha_field",), "['alpha_field']"), (("omega_one", "omega_two"), "['omega_one', 'omega_two']")),
     ),
     _message_case(
         errors.SchemaPromiseUnmetByRowViolation,
-        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1},
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
         "unnamed_field_count",
         ((3, "3 field(s)"), (14, "14 field(s)")),
+    ),
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
+        "several_inputs",
+        ((False, "the data brought none"), (True, "not every input row brought them")),
     ),
     *_structured_cases(
         errors.DeclaredOutputTypeViolation,

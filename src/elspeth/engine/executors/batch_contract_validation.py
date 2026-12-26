@@ -198,7 +198,7 @@ def validate_success_outputs(
 
     Three checks, all Tier 2: the promises of the author's schema options
     that the batch's data broke (ADR-014, ``verify_schema_promises_of_batch``;
-    a fault of the plugin's code is left to the declaration contracts), the
+    at an aggregation a fault of the plugin's code is left to the declaration contracts), the
     declared output schema (pydantic strict, which types nothing for an
     observed output model), then the ADR-050 VALUE check — every created field (``declared_output_fields`` and
     ``created_output_fields()``) whose stamped type is concrete, against the

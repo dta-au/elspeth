@@ -2465,20 +2465,24 @@ class SchemaPromiseUnmetByRowViolation(PluginContractViolation):
 
     Value-free and row-invariant: the message names the step and the promised
     names from the options. Names that come from the data are counted, not
-    shown. No row id, no value, no batch position.
+    shown. No row id, no value, no batch position. With ``several_inputs`` the
+    same text is the reason of every member of a batch, also of those that
+    brought the field.
     """
 
-    def __init__(self, *, component: str, absent_fields: tuple[str, ...], unnamed_field_count: int) -> None:
+    def __init__(self, *, component: str, absent_fields: tuple[str, ...], unnamed_field_count: int, several_inputs: bool) -> None:
         if not absent_fields and unnamed_field_count < 1:
             raise ValueError("SchemaPromiseUnmetByRowViolation requires an absent field or an unnamed one")
         self.component = component
         self.absent_fields = absent_fields
         self.unnamed_field_count = unnamed_field_count
+        self.several_inputs = several_inputs
+        brought = "not every input row brought them" if several_inputs else "the data brought none"
         problems: list[str] = []
         if absent_fields:
             problems.append(
                 f"the schema of {component} promises field(s) {list(absent_fields)} on every row (guaranteed_fields, or fields "
-                "without '?'), and the data brought none. Where rows may lack them, take them out of guaranteed_fields or mark "
+                f"without '?'), and {brought}. Where rows may lack them, take them out of guaranteed_fields or mark "
                 "them optional ('name: type?'); where every row should carry them, correct the data or the step that creates them"
             )
         if unnamed_field_count:

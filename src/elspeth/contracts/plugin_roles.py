@@ -165,6 +165,7 @@ def require_author_promised_output_fields(plugin: object) -> frozenset[str]:
     Asked when an emission breaks its schema, not per row.
     """
     promised = cast(AuthorPromisingPlugin, plugin).author_promised_output_fields()
+    _require_contractable_plugin(plugin)
     return _validated_string_frozenset(promised, owner_name=type(plugin).__name__, attr_name="author_promised_output_fields()")
 
 

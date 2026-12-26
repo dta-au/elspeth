@@ -21,6 +21,7 @@ from elspeth.contracts import TransformResult
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape.schema import node_states_table, token_outcomes_table, transform_errors_table
 from elspeth.plugins.transforms.batch_rank import BatchRank
+from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.plugins.transforms.value_transform import ValueTransform
@@ -116,7 +117,7 @@ def test_only_the_row_without_the_promised_field_leaves_through_on_error(tmp_pat
     assert _ids(tmp_path, "bad") == [2]
     (reason,) = _reasons(tmp_path)
     assert reason["reason"] == "missing_field" and reason["fields"] == ["amount"]
-    assert "guaranteed_fields" in reason["error"]
+    assert "guaranteed_fields" in reason["error"] and "the data brought none" in reason["error"]
 
 
 def test_the_first_row_may_be_the_one_without_the_field(tmp_path: Path) -> None:
@@ -176,6 +177,23 @@ def test_a_batch_with_such_a_row_fails_alone(tmp_path: Path, plugin: str, option
     assert sorted(_ids(tmp_path, "bad")) == [1, 2, 3]
     copies = options["default_copies"] if "default_copies" in options else 1
     assert sorted(_ids(tmp_path, "out")) == sorted([4, 5, 6] * copies)
+
+
+def test_a_quarantined_row_of_a_batch_does_not_count(tmp_path: Path) -> None:
+    """The first batch has such a row beside a quarantined one; in the second only the quarantined row lacks the field."""
+    rows = [
+        {"id": 1, "amount": 1, "copies": 1},
+        {"id": 2, "copies": 1},
+        {"id": 3, "amount": 1, "copies": 0},
+        {"id": 4, "amount": 1, "copies": 1},
+        {"id": 5, "copies": 0},
+        {"id": 6, "amount": 1, "copies": 1},
+    ]
+    result = _run(tmp_path, rows, aggregations=_batch("batch_replicate", {"schema": _AMOUNT, "copies_field": "copies"}, "transform"))
+    assert result.exit_code == 1, result.output
+    assert sorted(_ids(tmp_path, "bad")) == [1, 2, 3]
+    assert sorted(_ids(tmp_path, "out")) == [4, 6]
+    assert all("not every input row brought them" in reason["error"] for reason in _reasons(tmp_path))
 
 
 @pytest.mark.parametrize("reader", ["none", "step", "output"])
@@ -289,6 +307,15 @@ def test_a_batch_that_loses_a_field_ends_the_run(
     _plant(monkeypatch, BatchRank, lambda position, made: _without(made, lost) if position in positions else made)
     rows = [{"amount": 1, **row, "score": float(row["id"])} if complete else {**row, "score": float(row["id"])} for row in _rows()]
     result = _run(tmp_path, rows, aggregations=_batch("batch_rank", {"schema": _AMOUNT, "value_field": "score"}, output_mode))
+    _assert_the_run_ended(tmp_path, result, rows=3)
+
+
+def test_a_batch_that_loses_a_field_ends_the_run_although_a_quarantined_row_lacked_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _plant(monkeypatch, BatchReplicate, lambda _position, row: _without(row, "amount"))
+    rows = [{"id": 1, "amount": 1, "copies": 1}, {"id": 2, "copies": 0}, {"id": 3, "amount": 1, "copies": 1}]
+    result = _run(tmp_path, rows, aggregations=_batch("batch_replicate", {"schema": _AMOUNT, "copies_field": "copies"}, "transform"))
     _assert_the_run_ended(tmp_path, result, rows=3)
 
 

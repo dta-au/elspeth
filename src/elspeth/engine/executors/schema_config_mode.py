@@ -32,8 +32,8 @@ is never split.
 raise the row side (``SchemaPromiseUnmetByRowViolation``, routed). At a step
 the check runs AFTER the declaration contracts, so that any fault they find
 wins, and ``post_emission_check`` stands back for an emission that is the
-row's alone. At a batch it has to run BEFORE them, because a violation there
-has already written each member's outcome; it therefore leaves alone what
+row's alone. At an aggregation it has to run BEFORE them, because a violation
+there has already written each member's outcome; it therefore leaves alone what
 ``batch_flush_check`` or the pass-through contract will refuse, and
 ``batch_flush_check`` itself stands back for nothing.
 """
@@ -74,7 +74,7 @@ from elspeth.contracts.schema_contract import (
     SchemaContract,
 )
 from elspeth.contracts.schema_contract_factory import expected_runtime_output_contract, field_definition_python_type
-from elspeth.engine.aggregation_result import validated_quarantined_indices
+from elspeth.engine.aggregation_result import readable_quarantined_indices
 
 _CANONICAL_RUNTIME_MODES = frozenset({"FIXED", "FLEXIBLE", "OBSERVED"})
 
@@ -240,35 +240,29 @@ def row_side_miss(
     return SchemaPromiseMiss(absent_fields=tuple(sorted(absent)), unnamed_field_count=len(unnamed))
 
 
-def _refuse_row_side_miss(
-    *,
-    transform: TransformProtocol | BatchTransformProtocol,
-    component: str,
-    emitted_rows: Sequence[PipelineRow],
-    arrived: Sequence[frozenset[str]],
-) -> None:
-    miss = row_side_miss(plugin=transform, emitted_rows=emitted_rows, arrived=arrived)
-    if miss is not None:
-        raise SchemaPromiseUnmetByRowViolation(
-            component=component, absent_fields=miss.absent_fields, unnamed_field_count=miss.unnamed_field_count
-        )
-
-
 def verify_schema_promises_of_row(
     *,
     transform: TransformProtocol,
     input_row: PipelineRow,
     emitted_rows: Sequence[PipelineRow],
 ) -> None:
-    """Per-row seam, after the declaration contracts: refuse the row whose data breaks the author's options."""
+    """Per-row seam, after the declaration contracts: refuse the row whose data breaks the author's options.
+
+    An emission that breaks them for any other reason was refused by
+    ``post_emission_check`` before. If one gets here, the two disagree, and
+    the run ends rather than release it.
+    """
     config = transform._output_schema_config
     if config is None or _holds_the_named_fields(config, emitted_rows):
         return
-    _refuse_row_side_miss(
-        transform=transform,
+    miss = row_side_miss(plugin=transform, emitted_rows=emitted_rows, arrived=(frozenset(input_row),) * len(emitted_rows))
+    if miss is None:
+        raise OrchestrationInvariantError(f"Transform {transform.name!r} broke its output schema and no declaration contract refused it.")
+    raise SchemaPromiseUnmetByRowViolation(
         component=f"Transform '{transform.name}'",
-        emitted_rows=emitted_rows,
-        arrived=(frozenset(input_row),) * len(emitted_rows),
+        absent_fields=miss.absent_fields,
+        unnamed_field_count=miss.unnamed_field_count,
+        several_inputs=False,
     )
 
 
@@ -290,7 +284,7 @@ def verify_schema_promises_of_batch(
     some inputs carried and that the step dropped is therefore not seen as the
     step's fault (ADR-009, note of 2026-09-26).
 
-    Returns without a word where the batch's own checks end the run: a
+    Returns without a word where an aggregation's own checks end the run: a
     quarantine record that contradicts the emission, a passthrough result of
     another shape, a field lost by a pass-through step, a declared output
     field that was not written.
@@ -298,9 +292,8 @@ def verify_schema_promises_of_batch(
     config = transform._output_schema_config
     if config is None or _holds_the_named_fields(config, emitted_rows):
         return
-    try:
-        quarantined = validated_quarantined_indices(result, buffered_token_count=len(input_rows), aggregation_name=transform.name)
-    except OrchestrationInvariantError:
+    quarantined = readable_quarantined_indices(result, buffered_token_count=len(input_rows))
+    if quarantined is None:
         return
     emitting = [frozenset(row) for index, row in enumerate(input_rows) if index not in quarantined]
     if one_row_per_input:
@@ -315,7 +308,14 @@ def verify_schema_promises_of_batch(
         owed = transform.declared_output_fields | came if transform.passes_through_input else transform.declared_output_fields
         if owed - derive_effective_input_fields(emitted):
             return
-    _refuse_row_side_miss(transform=transform, component=component, emitted_rows=emitted_rows, arrived=arrived)
+    miss = row_side_miss(plugin=transform, emitted_rows=emitted_rows, arrived=arrived)
+    if miss is not None:
+        raise SchemaPromiseUnmetByRowViolation(
+            component=component,
+            absent_fields=miss.absent_fields,
+            unnamed_field_count=miss.unnamed_field_count,
+            several_inputs=True,
+        )
 
 
 def verify_schema_config_mode(

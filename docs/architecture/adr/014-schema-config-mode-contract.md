@@ -32,8 +32,8 @@
 > `verify_schema_promises_of_row` raises right after the dispatch, so a fault that any contract finds wins. A step that
 > makes several rows fails its one input row and releases none. At an aggregation and a collector
 > `verify_schema_promises_of_batch` runs in the shared output check, before the dispatch, because a violation there has
-> already written the members' outcomes. It leaves the batch alone when the declaration contracts will end the run, and
-> `batch_flush_check` is unchanged. The whole batch or group fails.
+> already written the members' outcomes. At an aggregation it leaves the batch alone when the declaration contracts will
+> end the run, and `batch_flush_check` is unchanged. The whole batch or group fails.
 >
 > **Known limits.** (1) A promised field that the step before guaranteed, that the step before did emit, and that is
 > gone on arrival, is our fault but counts as data here: this check has no proof entry for the author's output promises.

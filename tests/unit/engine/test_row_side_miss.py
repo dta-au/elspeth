@@ -7,10 +7,15 @@ from typing import Any
 import pytest
 
 from elspeth.contracts import TransformResult
-from elspeth.contracts.errors import SchemaPromiseUnmetByRowViolation
+from elspeth.contracts.errors import OrchestrationInvariantError, SchemaPromiseUnmetByRowViolation
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
-from elspeth.engine.executors.schema_config_mode import SchemaPromiseMiss, row_side_miss, verify_schema_promises_of_batch
+from elspeth.engine.executors.schema_config_mode import (
+    SchemaPromiseMiss,
+    row_side_miss,
+    verify_schema_promises_of_batch,
+    verify_schema_promises_of_row,
+)
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.plugins.transforms.value_transform import ValueTransform
@@ -129,17 +134,33 @@ def test_a_name_on_any_surface_of_the_plugin_is_the_plugins_promise(monkeypatch:
 
 
 def test_the_reason_names_the_options_and_counts_the_names_of_the_data() -> None:
-    both = SchemaPromiseUnmetByRowViolation(component="Transform 'work'", absent_fields=("amount",), unnamed_field_count=2)
+    both = SchemaPromiseUnmetByRowViolation(
+        component="Transform 'work'", absent_fields=("amount",), unnamed_field_count=2, several_inputs=False
+    )
     reason = both.to_transform_error_reason()
     assert (reason["reason"], reason["fields"]) == ("missing_field", ["amount"])
     assert "'work'" in reason["error"] and "2 field(s)" in reason["error"]
-    extra = SchemaPromiseUnmetByRowViolation(component="Transform 'work'", absent_fields=(), unnamed_field_count=1)
+    extra = SchemaPromiseUnmetByRowViolation(component="Transform 'work'", absent_fields=(), unnamed_field_count=1, several_inputs=False)
     assert extra.to_transform_error_reason() == {"reason": "contract_violation", "error": str(extra)}
+
+
+def test_the_reason_of_a_batch_is_true_for_a_row_that_brought_the_field() -> None:
+    with pytest.raises(SchemaPromiseUnmetByRowViolation) as caught:
+        _check_batch([_WITH, _LACKS], [_WITH, _LACKS])
+    assert "not every input row brought them" in str(caught.value)
+    assert "brought none" not in str(caught.value)
+
+
+def test_a_row_that_breaks_the_promise_for_another_reason_is_never_released() -> None:
+    # The declaration contract refuses this emission before; the check does not rely on that.
+    step = PassThrough({"schema": {"mode": "observed", "guaranteed_fields": ["amount"]}})
+    with pytest.raises(OrchestrationInvariantError, match="no declaration contract refused it"):
+        verify_schema_promises_of_row(transform=step, input_row=_row("id", "amount"), emitted_rows=[_row("id")])
 
 
 def test_a_violation_without_a_finding_cannot_be_made() -> None:
     with pytest.raises(ValueError, match="requires"):
-        SchemaPromiseUnmetByRowViolation(component="Transform 'work'", absent_fields=(), unnamed_field_count=0)
+        SchemaPromiseUnmetByRowViolation(component="Transform 'work'", absent_fields=(), unnamed_field_count=0, several_inputs=False)
 
 
 def _check_batch(
