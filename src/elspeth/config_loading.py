@@ -23,6 +23,8 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.config import (
     _DYNACONF_INTERNAL_KEYS,
     ElspethSettings,
+    LandscapeSettings,
+    PayloadStoreSettings,
     TemplateOptionMaterializer,
     _expand_config_templates,
     _expand_env_vars,
@@ -35,6 +37,8 @@ from elspeth.core.config import (
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
 if TYPE_CHECKING:
+    from dynaconf.base import Settings
+
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive, PowerAutomateNonliveConstruction
 
 
@@ -369,33 +373,10 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
         "empty mapping) or carries unknown top-level keys; never coerces a non-mapping document"
     ),
     test_ref="tests/unit/core/test_config.py::TestLoadSettingsYamlDocumentShape::test_falsy_non_mapping_yaml_file_rejected",
-    test_fingerprint="6630775a55fe8121574e8df12084ed45b8e357b21888df810f9e50599584bac4",
+    test_fingerprint="c30d16246c0b43218ae510eacd3a69f39a2d3417fd3f8ddbe41d4deb07c8dcf6",
 )
-def load_settings(
-    config_path: Path,
-    *,
-    source_settings: object | None = None,
-    power_automate_archive: PowerAutomateArchive | None = None,
-) -> ElspethSettings:
-    """Load settings from YAML file with environment variable overrides.
-
-    Uses Dynaconf for multi-source loading with precedence:
-    1. Environment variables (ELSPETH_*) - highest priority
-    2. Config file (settings.yaml)
-    3. Defaults from Pydantic schema - lowest priority
-
-    Environment variable format: ELSPETH_DATABASE__URL for nested keys.
-
-    Args:
-        config_path: Path to YAML configuration file
-
-    Returns:
-        Validated ElspethSettings instance
-
-    Raises:
-        ValidationError: If configuration fails Pydantic validation
-        FileNotFoundError: If config file doesn't exist
-    """
+def _merge_file_and_variables(config_path: Path) -> Settings:
+    """Read the settings file and lay the ``ELSPETH_*`` variables over it. Nothing is expanded yet."""
     from dynaconf.base import Settings
     from dynaconf.loaders import env_loader
     from dynaconf.vendor.ruamel import yaml as dynaconf_yaml
@@ -446,9 +427,51 @@ def load_settings(
         sections = {str(key).upper(): value for key, value in dynaconf_yaml.safe_load(contents).items()}
         dynaconf_settings.update(sections, loader_identifier=str(config_path))
     env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
-    raw_config = _lowercase_schema_keys(dynaconf_settings.as_dict())
+    return dynaconf_settings
+
+
+def load_store_settings(config_path: Path) -> tuple[LandscapeSettings, PayloadStoreSettings]:
+    """Say where the audit database and the payloads of :func:`load_settings` are, before any secret is loaded.
+
+    A ``${VAR}`` in a value is still text here.
+    """
+    merged = _lowercase_schema_keys(_merge_file_and_variables(config_path).as_dict())
+    return (
+        LandscapeSettings.model_validate(merged.get("landscape", {})),
+        PayloadStoreSettings.model_validate(merged.get("payload_store", {})),
+    )
+
+
+def load_settings(
+    config_path: Path,
+    *,
+    source_settings: object | None = None,
+    power_automate_archive: PowerAutomateArchive | None = None,
+) -> ElspethSettings:
+    """Load settings from YAML file with environment variable overrides.
+
+    Uses Dynaconf for multi-source loading with precedence:
+    1. Environment variables (ELSPETH_*) - highest priority
+    2. Config file (settings.yaml)
+    3. Defaults from Pydantic schema - lowest priority
+
+    Environment variable format: ELSPETH_DATABASE__URL for nested keys.
+
+    Args:
+        config_path: Path to YAML configuration file
+
+    Returns:
+        Validated ElspethSettings instance
+
+    Raises:
+        ValidationError: If configuration fails Pydantic validation
+        FileNotFoundError: If config file doesn't exist
+    """
+    raw_config = _lowercase_schema_keys(_merge_file_and_variables(config_path).as_dict())
+    config_path = config_path.absolute()
 
     # Filter Dynaconf internals (now safe — all non-known keys are Dynaconf's)
+    known_fields = ElspethSettings.model_fields
     raw_config = {k: v for k, v in raw_config.items() if k in known_fields}
     from elspeth.plugins.infrastructure.power_automate_nonlive import has_power_automate_components, project_power_automate_nonlive
 

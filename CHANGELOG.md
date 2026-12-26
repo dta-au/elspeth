@@ -828,6 +828,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- `elspeth resume` makes its first check of a run in the database that the resume itself uses, also when
+  `ELSPETH_LANDSCAPE__URL` names it or the settings file writes `LANDSCAPE` in capitals. It read another database then, so
+  a run whose payloads were purged was refused later, or a run that can be resumed was refused.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

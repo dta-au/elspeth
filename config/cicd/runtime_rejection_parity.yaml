@@ -66,6 +66,32 @@ sites:
     It rejects effective settings changes beyond run_mode, replay_from and the deliberate serial worker
     invocation. Composer YAML has no run_mode or replay_from surface and supplies no archive; these are
     run invocation concerns explicitly refused by yaml_importer and the web runtime loader.
+- key: 5076010af9143d9f
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: FileNotFoundError
+  message: 'Config file not found: {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: The file and variable part of load_settings, the CLI loader. Composer Stage 2 uses load_settings_from_yaml_string
+    and never touches a config path.
+- key: d78a6e11a862677c
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: 'Configuration file {} must be a YAML mapping (key: value), not {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read as the entry above; the composer path never reads a settings file.
+- key: 3d22c5f419677ea7
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: 'Unknown configuration keys in {}: {}. Check for typos. Valid top-level keys: {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read; the unknown-key check reads the YAML file from disk, which the composer
+    path never provides.
 - key: fe6f2834f0f46258
   path: src/elspeth/config_loading.py
   qualname: _reject_sensitive_plugin_env_placeholders_before_expansion
@@ -149,23 +175,6 @@ sites:
   note: This YAML-string loader requires a supplied PowerAutomateArchive and is a nonlive invocation path.
     Composer authoring uses load_settings_from_yaml_string without an archive and generate_yaml always
     serializes a mapping; it cannot select this entry point or supply a non-mapping generated document.
-- key: d4c584dc8e39ee9b
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: FileNotFoundError
-  message: 'Config file not found: {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: load_settings is the Dynaconf/file CLI loader. Composer Stage 2 uses load_settings_from_yaml_string
-    (validation.py:222) and never touches a config path.
-- key: 16b3eec7848c2216
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: ValueError
-  message: 'Configuration file {} must be a YAML mapping (key: value), not {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: Same CLI-only file loader (config.py:2908); the composer path never reads a settings file (validation.py:221-223).
 - key: bfc5095fd105e6bd
   path: src/elspeth/config_loading.py
   qualname: load_settings
@@ -175,15 +184,6 @@ sites:
   disposition: not_authorable
   note: load_settings is the CLI file loader. The rejected Power Automate replay or verify invocation
     requires archived evidence; composer authoring neither loads a file nor emits run_mode or replay_from.
-- key: 82c333f93d15d482
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: ValueError
-  message: 'Unknown configuration keys in {}: {}. Check for typos. Valid top-level keys: {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: Same CLI-only file loader (config.py:2912); the unknown-key check reads the YAML file from disk,
-    which the composer path never provides (validation.py:221-223).
 - key: 76fae481860b23b9
   path: src/elspeth/config_loading.py
   qualname: load_settings_from_config_dict

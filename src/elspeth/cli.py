@@ -26,7 +26,7 @@ import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
 from elspeth.cli_output import machine_document, reserve_stdout
 from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
-from elspeth.config_loading import load_settings
+from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
@@ -857,7 +857,6 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
     from elspeth.core.payload_ledger.inspection import run_is_marked
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
@@ -866,8 +865,10 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     mode = _raw_run_mode_before_secrets(raw_config)
     if mode is not RunMode.LIVE:
         raise ValueError("Replay/verify runs cannot be resumed until mode-aware resume is implemented")
-    raw_landscape = raw_config.get("landscape", {})
-    landscape = LandscapeSettings.model_validate(raw_landscape)
+    if any(name.upper().startswith("ELSPETH_LANDSCAPE") for name in _parse_raw_secrets_config(raw_config).mapping):
+        return  # A secret names the database. The resume checks the run there, once it is loaded.
+    # The resume itself opens the stores that the variables and the file name together.
+    landscape, payloads = load_store_settings(settings_path)
     if database is not None:
         database_path = Path(database).expanduser().resolve()
         if not database_path.exists():
@@ -877,7 +878,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
         if "${" in landscape.url:
             raise ValueError("Resume requires a literal Landscape URL before secret resolution")
         db_url = landscape.url
-    admit_pipeline_stores(landscape, PayloadStoreSettings.model_validate(raw_config.get("payload_store", {})))
+    admit_pipeline_stores(landscape, payloads)
     try:
         db = LandscapeDB.from_url(
             db_url,
