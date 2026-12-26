@@ -776,7 +776,12 @@ def test_the_identity_of_a_node_hides_what_its_record_hides(monkeypatch: pytest.
 
 @pytest.mark.parametrize("key", ["", "one-key"], ids=["no_key", "key"])
 def test_the_identity_of_a_node_reads_every_value_that_is_no_text(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
-    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+    if key:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    else:
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
     changes: list[dict[str, object]] = [
         {},
         {"fields": {"customer_key": 2, "id": 3}},
@@ -787,7 +792,10 @@ def test_the_identity_of_a_node_reads_every_value_that_is_no_text(monkeypatch: p
     ]
     identities = {canonical_json(node_identity_config({**_NODE_OPTIONS, **change}, plugin_name="llm")) for change in changes}
     assert len(identities) == len(changes)
-    assert "first" not in "".join(identities)
+    if key:
+        assert "first" not in "".join(identities)
+    else:
+        assert "first" in "".join(identities)
 
 
 def test_the_identity_of_a_node_changes_with_its_credential_and_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -802,6 +810,28 @@ def test_the_identity_of_a_node_changes_with_its_credential_and_the_key(monkeypa
             monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
             seen |= {identity(plugin, option, address), identity(plugin, option, address.replace("first", "second"))}
         assert len(seen) == 4
+
+
+@pytest.mark.parametrize("key", [None, "one-key"], ids=["developer_mode", "fingerprinted"])
+def test_database_node_identity_records_password_presence_without_the_password(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str | None,
+) -> None:
+    if key is None:
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    else:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+
+    with_password = node_identity_config({"url": _DATABASE}, plugin_name="database")
+    without_password = node_identity_config({"url": _DATABASE.replace(":first@", "@")}, plugin_name="database")
+
+    assert with_password != without_password
+    assert "first" not in canonical_json(with_password)
+    if key is None:
+        assert with_password == sanitize_node_config_for_audit({"url": _DATABASE}, plugin_name="database")
+        assert with_password["url_password_redacted"] is True
 
 
 @pytest.mark.parametrize(

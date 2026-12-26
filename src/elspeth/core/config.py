@@ -2848,20 +2848,16 @@ def _fingerprint_process_value(
     *,
     have_key: bool,
     fail_if_no_key: bool,
-    mark_without_key: bool = False,
 ) -> tuple[str, Any, bool]:
     """Process a single raw-options value, returning (new_key, new_value, was_secret)."""
     from elspeth.core.security import secret_fingerprint
 
     if isinstance(value, dict):
-        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key, mark_without_key=mark_without_key), False
+        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key), False
     elif isinstance(value, list):
         return (
             key,
-            [
-                _fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key, mark_without_key=mark_without_key)[1]
-                for item in value
-            ],
+            [_fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key)[1] for item in value],
             False,
         )
     elif isinstance(value, str) and is_secret_field(key):
@@ -2876,8 +2872,6 @@ def _fingerprint_process_value(
                 "ELSPETH_ALLOW_RAW_SECRETS=true for development "
                 "(not recommended for production)."
             )
-        elif mark_without_key:
-            return f"{key}_redacted", True, True
         else:
             # Dev mode: keep original value (user explicitly opted in)
             return key, value, False
@@ -2901,7 +2895,7 @@ def _fingerprint_process_value(
     test_ref="tests/unit/core/test_config.py::TestFingerprintSecretsBoundary::test_fingerprint_collision_raises",
     test_fingerprint="8c2d9016e282ea20471e25f39ae477b685c113b0d8bd44e3a584d0548407d753",
 )
-def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool, mark_without_key: bool = False) -> dict[str, Any]:
+def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool) -> dict[str, Any]:
     """Fingerprint every secret field in one raw-options mapping node."""
     # Detect collision: a secret field and its _fingerprint counterpart both present.
     # Without this check, the pre-existing _fingerprint value would silently overwrite
@@ -2917,9 +2911,7 @@ def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool, mark_wi
                 )
     result = {}
     for key, value in d.items():
-        new_key, new_value, _was_secret = _fingerprint_process_value(
-            key, value, have_key=have_key, fail_if_no_key=fail_if_no_key, mark_without_key=mark_without_key
-        )
+        new_key, new_value, _was_secret = _fingerprint_process_value(key, value, have_key=have_key, fail_if_no_key=fail_if_no_key)
         result[new_key] = new_value
     return result
 
@@ -3104,8 +3096,8 @@ def _sanitize_dsn_option_for_audit(
         options[redacted_name] = True
 
 
-# The options that hold one web address in which a plugin takes a query with a
-# credential. Every other address option refuses such a query.
+# Each entry names the option that holds one web address whose query the plugin
+# accepts and records through the shared address cleaner.
 _WEB_ADDRESS_OPTIONS: Mapping[str, str] = MappingProxyType(
     {"blob_fetch": "url", "dataverse": "environment_url", "llm": "endpoint", "web_scrape": "url"}
 )
@@ -3241,6 +3233,8 @@ def _clean_addresses(result: dict[str, object], options: Mapping[str, object], *
                 result["url"] = address
                 if fingerprint:
                     result["url_fingerprint"] = secret_fingerprint(url)
+                elif had_password:
+                    result["url_password_redacted"] = True
     if plugin_name == "azure_blob" and "connection_string" in options:
         connection_string = options["connection_string"]
         if type(connection_string) is str:
@@ -3251,8 +3245,9 @@ def _clean_addresses(result: dict[str, object], options: Mapping[str, object], *
             found = _web_address(place, plugin_name)
             if found is not None:
                 name, address = found
-                place[name] = _clean_web_address(address, lambda _name, _value: "<redacted>").value
-                if fingerprint and place[name] != address:
+                cleaned = _clean_web_address(address, lambda _name, _value: "<redacted>")
+                place[name] = cleaned.value
+                if fingerprint and cleaned.hidden:
                     place[f"{name}_fingerprint"] = secret_fingerprint(address)
 
 
@@ -3271,14 +3266,15 @@ def sink_effect_target_config(options: Mapping[str, object], *, plugin_name: str
 def node_identity_config(config: Mapping[str, object], *, plugin_name: str | None) -> dict[str, object]:
     """Return the config of a node as its id and the hashes of a run read it.
 
-    It hides what the record of the node hides, so a resume notices every
-    other changed option. In developer mode without a fingerprint key a marker
-    says that the credential is there.
+    It reads each option as the node record reads it. In developer mode without
+    a fingerprint key, credential-named options remain in the identity, while a
+    database URL records only that its password is present; changing only that
+    password is therefore not noticed during resume.
     """
     from elspeth.core.security import fingerprint_key_available
 
     has_key = fingerprint_key_available()
-    result = _recurse(deep_thaw(config), have_key=has_key, fail_if_no_key=False, mark_without_key=True)
+    result = _recurse(deep_thaw(config), have_key=has_key, fail_if_no_key=False)
     _clean_addresses(result, config, plugin_name=plugin_name, fingerprint=has_key)
     return result
 

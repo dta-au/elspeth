@@ -24,14 +24,17 @@ _IN_THE_QUERY = "in the query"
 class _Options:
     """The recorded options of one step.
 
-    Each credential stands apart under its place, with its fingerprint, or None if it was recorded without a key.
+    Each credential stands apart under its place, with its fingerprint, or None
+    if it was recorded without a key. Raw recorded values are retained only to
+    compare them while building the value-free message.
     """
 
     plain: Mapping[str, object]
     credentials: Mapping[tuple[str, ...], str | None]
+    unfingerprinted: Mapping[tuple[str, ...], str]
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "plain", "credentials")
+        freeze_fields(self, "plain", "credentials", "unfingerprinted")
 
     def option_at(self, place: tuple[str, ...]) -> str:
         return place[0] if place[-1] == _IN_THE_QUERY else ".".join(place)
@@ -40,6 +43,7 @@ class _Options:
 def _read(config: Mapping[str, object], plugin_name: str) -> _Options:
     plain: dict[str, object] = {}
     credentials: dict[tuple[str, ...], str | None] = {}
+    unfingerprinted: dict[tuple[str, ...], str] = {}
 
     def without_credentials(value: object, path: tuple[str, ...]) -> object:
         if type(value) is list:
@@ -53,7 +57,10 @@ def _read(config: Mapping[str, object], plugin_name: str) -> _Options:
                 rest[key] = without_credentials(item, (*path, key))
             else:
                 name, fingerprint = credential
-                credentials[(*path, name)] = fingerprint
+                place = (*path, name)
+                credentials[place] = fingerprint
+                if fingerprint is None and key == name and type(item) is str:
+                    unfingerprinted[place] = item
         return rest
 
     # The node of an aggregation or collector holds the options of its plugin one level down.
@@ -68,7 +75,7 @@ def _read(config: Mapping[str, object], plugin_name: str) -> _Options:
         cleaned = without_credentials({option: value}, ())
         if type(cleaned) is dict:
             plain.update(cleaned)
-    return _Options(plain, credentials)
+    return _Options(plain, credentials, unfingerprinted)
 
 
 def _step(node_id: str) -> str:
@@ -129,6 +136,9 @@ def describe_changes(recorded: Mapping[str, Mapping[str, object]], graph: Execut
         for place in both:
             before, after = old.credentials[place], now.credentials[place]
             if before == after:
+                if before is None and old.unfingerprinted.get(place) != now.unfingerprinted.get(place):
+                    other_options = True
+                    options.add(now.option_at(place))
                 continue
             key_added = key_added or before is None
             key_removed = key_removed or after is None

@@ -95,6 +95,17 @@ def test_without_a_key_the_id_reads_a_number_below_such_a_name(tmp_path: Path, m
     assert _ids(tmp_path, {"customer_key": 50})[kind] != _ids(tmp_path, {"customer_key": 2})[kind]
 
 
+@pytest.mark.parametrize("kind", _KINDS)
+def test_developer_mode_id_reads_text_below_a_credential_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    assert _ids(tmp_path, {"customer_key": "Title One"})[kind] != _ids(tmp_path, {"customer_key": "Title Two"})[kind]
+
+
 def test_a_credential_beside_its_own_fingerprint_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "one-key")
     with pytest.raises(GraphValidationError, match="both 'api_key' and 'api_key_fingerprint'") as refused:

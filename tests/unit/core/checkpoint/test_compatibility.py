@@ -89,7 +89,7 @@ def test_the_topology_hash_notices_each_changed_option(monkeypatch: pytest.Monke
     assert compute_full_topology_hash(_graph(checkpoint_config=_options_with(path, "changed"))) != start
 
 
-def test_the_topology_hash_reads_a_credential_only_through_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_topology_hash_reads_fingerprinted_and_developer_mode_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     def hashed(options: dict[str, object]) -> str:
         return compute_full_topology_hash(_graph(checkpoint_config=options))
 
@@ -109,9 +109,22 @@ def test_the_topology_hash_reads_a_credential_only_through_the_key(monkeypatch: 
             outputs.add(compute_full_topology_hash(graph))
     assert len(outputs) == 4
 
-    # Without a key only the presence of a credential counts.
+    # Developer mode records the named option itself, so its value enters the hash.
     monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
-    assert hashed(_ID_OPTIONS) == hashed(_options_with(("api_key",), "changed")) != hashed({"model": "m"})
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    assert len({hashed(_ID_OPTIONS), hashed(_options_with(("api_key",), "changed")), hashed({"model": "m"})}) == 3
+
+
+def test_developer_mode_refuses_resume_after_a_raw_named_option_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    original = _graph(checkpoint_config={"headers": {"customer_key": "Title One"}})
+    changed = _graph(checkpoint_config={"headers": {"customer_key": "Title Two"}})
+
+    result = CheckpointCompatibilityValidator().validate(_checkpoint_for_graph(original), changed)
+
+    assert result.can_resume is False
+    assert result.cause is ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED
 
 
 class _Rows(_TestSourceBase):

@@ -150,3 +150,12 @@ def test_another_key_and_another_option_are_both_told(monkeypatch: pytest.Monkey
     text = _told(monkeypatch, (_ONE, {_NESTED: {"api_key": "kept", "lines": 1}}), (_OTHER, {_NESTED: {"api_key": "kept", "lines": 2}}))
     assert "sink 'out' (api_key, lines). " in text
     assert [sentence for sentence in _TOLD if sentence in text] == [_EITHER, _PUT_BACK]
+
+
+def test_developer_mode_names_a_changed_raw_credential_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    before: _Steps = {_NESTED: {"headers": {"customer_key": "Title One"}}}
+    after: _Steps = {_NESTED: {"headers": {"customer_key": "Title Two"}}}
+
+    text = _told(monkeypatch, (None, before), (None, after))
+
+    assert text == "Changed since the start: sink 'out' (headers.customer_key). Put the old steps and options back to resume the run. "

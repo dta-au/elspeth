@@ -161,13 +161,16 @@ or an image.
   The JSON preview reports the number of new abandonment records in
   `forecast_abandoned_tokens`. A null value means no sweep would run.
   After execution, `abandoned_tokens` counts the entire run.
-- **Keep the passwords and `ELSPETH_FINGERPRINT_KEY` of a run until it has ended.** The ids of steps and the configuration
-  hashes of a run are made from the options, with a fingerprint in the place of each credential. A resume with another
-  password is refused. A resume with another key is refused too if a step, source or output has an option under a
+- **Keep the passwords and `ELSPETH_FINGERPRINT_KEY` of a fingerprinted run until it has ended.** The ids of steps and the
+  configuration hashes of a run are made from the options, with a fingerprint in the place of each credential. A resume
+  with another password for which a fingerprint was recorded is refused. A resume with another key is refused too if a
+  step, source or output has an option under a
   credential-like name, such as `api_key` or `customer_key`, a database URL with a password, or a web address with a
   credential in its query. Setting a key for a run that started without one counts as another key. The refusal names the
   steps and options, and with the old values `elspeth resume` finishes the run. A Web run that the server would continue
-  with another password or key ends and has to be run again. Before you change the key, let interrupted runs finish.
+  with another password for which a fingerprint was recorded, or another key, ends and has to be run again. Before you
+  change the key, let interrupted runs finish. In developer mode without a fingerprint key, a changed password in a
+  database URL is not noticed during resume.
 - **Set `ELSPETH_FINGERPRINT_KEY` for a fixed address with a credential in its query.** The run settings and the step
   configuration record the `url` of `web_scrape` and `blob_fetch`, the `endpoint` of an Azure `llm` step and the
   `environment_url` of Dataverse as the steps record their requests: the host and the path stay readable, and a

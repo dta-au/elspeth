@@ -8,7 +8,9 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.enums import NodeType
 from elspeth.contracts.security import SecretFingerprintError
+from elspeth.core.canonical import compute_full_topology_hash
 from elspeth.core.config import (
     _WEB_ADDRESS_OPTIONS,
     _fingerprint_config_for_audit,
@@ -17,6 +19,8 @@ from elspeth.core.config import (
     sink_effect_target_config,
 )
 from elspeth.plugins.infrastructure.manager import PluginManager
+from tests.fixtures.pipeline import build_linear_pipeline
+from tests.fixtures.plugins import PassTransform
 
 _ADDRESS = "https://records.example.org/people?group=staff"
 _CLEANED = pytest.mark.parametrize(("plugin", "option"), sorted(_WEB_ADDRESS_OPTIONS.items()))
@@ -41,6 +45,14 @@ def _function_key() -> str:
     value = ("aB3-" * 13) + "xy"
     assert len(value) == 54
     return value + "=="
+
+
+def _step_id_and_topology(plugin: str, address: str) -> tuple[str, str]:
+    transform = PassTransform(name=plugin)
+    transform.config = {**transform.config, "url": address}
+    _source, _transforms, _sinks, graph = build_linear_pipeline([{"value": 1}], transforms=[transform])
+    step_id = next(str(node.node_id) for node in graph.get_nodes() if node.node_type is NodeType.TRANSFORM)
+    return step_id, compute_full_topology_hash(graph)
 
 
 @pytest.fixture(autouse=True)
@@ -108,17 +120,48 @@ def test_the_record_and_the_identity_hold_no_credential_of_an_address(
     assert sanitize_node_config_for_audit(plain, plugin_name=plugin) == plain == node_identity_config(plain, plugin_name=plugin)
 
 
-@pytest.mark.parametrize(
-    "address",
-    [f"{_ADDRESS}#token=first", "https://[first"],
-    ids=["fragment", "unreadable"],
-)
-def test_a_part_that_is_left_out_still_changes_the_identity(address: str) -> None:
+def test_an_unreadable_address_still_changes_the_identity() -> None:
+    address = "https://[first"
     config = {"url": address}
     record = sanitize_node_config_for_audit(config, plugin_name="web_scrape")
     identity = node_identity_config(config, plugin_name="web_scrape")
     assert "first" not in f"{record}{identity}"
     assert identity != node_identity_config({"url": address.replace("first", "second")}, plugin_name="web_scrape")
+
+
+@pytest.mark.parametrize("plugin", ["blob_fetch", "web_scrape"])
+def test_a_fragment_changes_neither_the_step_id_nor_the_topology_hash(
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+) -> None:
+    assert sanitize_node_config_for_audit({"url": f"{_ADDRESS}#top"}, plugin_name=plugin) == {"url": _ADDRESS}
+    found = set()
+    for key in ("key-a", "key-b", None):
+        if key is None:
+            monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        else:
+            monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        found |= {_step_id_and_topology(plugin, address) for address in (_ADDRESS, f"{_ADDRESS}#top", f"{_ADDRESS}#another-place")}
+    assert len(found) == 1
+
+
+@pytest.mark.parametrize("plugin", ["blob_fetch", "web_scrape"])
+@pytest.mark.parametrize(
+    "address",
+    [f"{_ADDRESS}&api_key=first", f"{_ADDRESS}\x01"],
+    ids=["credential", "unprintable"],
+)
+def test_a_hidden_or_rewritten_address_enters_the_step_identity_by_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+    address: str,
+) -> None:
+    found = []
+    for key in ("key-a", "key-b"):
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        found.append(_step_id_and_topology(plugin, address))
+    assert len({step_id for step_id, _topology in found}) == 2
+    assert len({topology for _step_id, topology in found}) == 2
 
 
 @pytest.mark.parametrize("fields", [257, 2000], ids=["many-fields", "many-characters"])
