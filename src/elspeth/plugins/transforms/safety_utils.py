@@ -1,8 +1,4 @@
-"""Shared utilities for security transforms (keyword filter, Azure safety).
-
-Provides common functions for field selection and validation used across
-all security-oriented transforms.
-"""
+"""Shared text collection and configuration validation for safety transforms."""
 
 from __future__ import annotations
 
@@ -13,30 +9,10 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 from elspeth.contracts.freeze import FrozenJsonArray
-from elspeth.contracts.schema_contract import PipelineRow
-
-
-def get_fields_to_scan(fields_config: str | list[str], row: PipelineRow) -> list[str]:
-    """Determine which fields to scan based on config.
-
-    Args:
-        fields_config: 'all' for all string fields, a single field name,
-            or a list of field names.
-        row: The pipeline row to inspect.
-
-    Returns:
-        List of field names to scan.
-    """
-    if fields_config == "all":
-        return [field_name for field_name in row if isinstance(row[field_name], str)]
-    elif isinstance(fields_config, str):
-        return [fields_config]
-    else:
-        return fields_config
 
 
 class ValueText(NamedTuple):
-    """The text of one row value, and what of the value was not read.
+    """All strings in one row value, and the first value that was not read.
 
     ``nested`` says that the value is an object or a list. ``unread_type`` is the
     type of a value that is no text, or of the first value inside an object or
@@ -49,11 +25,14 @@ class ValueText(NamedTuple):
 
 
 def value_text(value: object) -> ValueText:
-    """Collect every string in a row value, in order: a string itself, and the keys and values inside objects and lists.
+    """Collect every string in one value, including ordered object keys.
 
     Numbers, true, false and null hold no text. Anything else inside, such as
     bytes, is reported by its type, so that the caller can say it was not read.
-    Works without recursion, so the depth of a record does not matter.
+    Empty strings are retained. Keyword filtering searches each collected string
+    separately; Azure safety joins the strings of one object or list with line
+    breaks. The traversal is iterative, so record depth does not consume the
+    Python call stack.
     """
     match value:
         case str():
@@ -84,26 +63,12 @@ def value_text(value: object) -> ValueText:
     return ValueText(tuple(texts), nested=True, unread_type=unread_type)
 
 
-def unscanned_field_warnings(fields_config: str | list[str], row: PipelineRow) -> list[str]:
-    """Name every field that ``fields: all`` leaves unscanned, for the audit trail.
-
-    'all' mode scans only top-level string values, so a field holding a
-    dict, list or other non-string value — including text nested inside
-    a container — is never scanned. A security transform reporting success
-    must say so, or the audit record reads as though the whole row was
-    checked. Each warning carries the field name and value type only, never
-    the value. Explicitly named fields fail closed instead, so they produce
-    no warnings here.
-    """
-    if fields_config != "all":
-        return []
-    scanned = frozenset(get_fields_to_scan(fields_config, row))
-    return [
-        f"field {field_name!r} not scanned: fields='all' scans only top-level string values "
-        f"(actual_type={row_value_type_name(row[field_name])})"
-        for field_name in row
-        if field_name not in scanned
-    ]
+def unscanned_value_warning(field_name: str, collected: ValueText) -> str | None:
+    """Name unread content without retaining its value, or return no warning."""
+    if collected.unread_type is None:
+        return None
+    place = "a value inside it" if collected.nested else "its value"
+    return f"field {field_name!r} not scanned: {place} is no text (actual_type={collected.unread_type})"
 
 
 # deep_freeze (contracts/freeze.py) turns an authored dict into a

@@ -65,7 +65,9 @@ class AzureContentSafetyConfig(BaseAzureSafetyConfig):
     Requires:
         endpoint: Azure Content Safety endpoint URL
         api_key: Azure Content Safety API key
-        fields: Field name(s) to analyze, or 'all' for all string fields
+        fields: Field name(s) to analyze, or 'all' for all text in the row,
+            including keys and text inside objects and lists. A text over
+            10,000 characters fails its row.
         thresholds: Per-category severity thresholds (0-6)
         schema: Schema configuration
 
@@ -165,7 +167,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1ee1ba28cbb8697c"
+    source_file_hash: str | None = "sha256:41b7ceb82ef45e7e"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
