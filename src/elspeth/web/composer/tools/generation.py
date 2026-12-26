@@ -4386,7 +4386,7 @@ def _compute_proof_diagnostics_for_source(
                     field_resolution_failed = True
 
             missing_declared: tuple[str, ...] = ()
-            if not field_resolution_failed and facts.source_kind == "csv":
+            if not field_resolution_failed and source.plugin == "csv":
                 try:
                     missing_declared = derive_required_header_mismatch_risk(
                         facts,
@@ -4511,7 +4511,7 @@ def _compute_proof_diagnostics_for_source(
                             }
                         )
 
-    if facts.source_kind == "csv" and source.plugin == "csv" and _source_schema_mode(source) == "observed":
+    if source.plugin == "csv" and _source_schema_mode(source) == "observed":
         sample = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
         rows = sample.rows
         if rows:
@@ -4585,6 +4585,9 @@ def _compute_proof_diagnostics_for_source(
     #    when the repeated first row is data from a genuinely headerless file.
     for warning in facts.warnings:
         if warning.startswith("csv_duplicate_headers:"):
+            if source.plugin != "csv":
+                # Another source, such as text, reads a .csv file in its own way.
+                continue
             # Do not relay the warning verbatim. ``facts`` comes from bounded
             # source bytes, and a malformed/headerless CSV can make its first
             # data row look like headers. Recompute only structural facts at
