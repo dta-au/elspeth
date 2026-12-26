@@ -29,7 +29,7 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
-from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
+from elspeth.web.compartments import CompositionIngressRecord, compartment_ingress_record, compartment_marking_header
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
@@ -206,6 +206,12 @@ class SharedImportMetaUpdates(TypedDict):
 
 
 ComposerSeedMetaUpdates = LibraryForkMetaUpdates | SharedImportMetaUpdates
+
+
+class SeedIngressUpdate(TypedDict):
+    library_fork: NotRequired[LibraryForkFacts]
+    shared_import: NotRequired[SharedImportFacts]
+    ingress: CompositionIngressRecord
 
 
 async def _surface_reverted_interpretation_reviews(
@@ -1625,7 +1631,9 @@ async def seed_state_from_runtime_yaml(
                 composer_skill_hash=None,
             )
             ingress = compartment_ingress_record(body.yaml, own_compartment_id=request.app.state.settings.compartment_id)
-            seed_meta_updates = {"ingress": ingress} if composer_meta_updates is None else {**composer_meta_updates, "ingress": ingress}
+            seed_meta_updates: SeedIngressUpdate = (
+                {"ingress": ingress} if composer_meta_updates is None else {**composer_meta_updates, "ingress": ingress}
+            )
             state_data = replace(
                 state_data,
                 composer_meta=merge_composer_meta_updates(state_data.composer_meta, seed_meta_updates),

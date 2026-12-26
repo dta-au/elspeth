@@ -14,8 +14,23 @@ from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLIN
 from elspeth.web.sessions.inline_blob_preflight import (
     InlinePreflightState,
     SessionInlineBlobSnapshot,
+    _inline_discovery_config,
     prepare_session_inline_blob_snapshot,
 )
+
+
+def test_inline_discovery_uses_last_output_with_dict_options() -> None:
+    state = InlinePreflightState(
+        sources={},
+        nodes=[],
+        outputs=[
+            {"name": "out", "options": {"path": "first.csv"}},
+            {"name": "out", "options": {"path": "last.csv"}},
+            {"name": "invalid", "options": []},
+        ],
+    )
+
+    assert _inline_discovery_config(state)["outputs"] == {"out": {"options": {"path": "last.csv"}}}
 
 
 def _record(blob_id: UUID, session_id: UUID, content: bytes) -> BlobRecord:

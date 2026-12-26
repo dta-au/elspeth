@@ -28,10 +28,12 @@ from elspeth.contracts.blobs import BlobServiceProtocol
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.secrets import DeferredSecretValueValidation, SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.compartments import compartment_ingress_record
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_generator import PUBLIC_EXPORT_REBIND_GUIDANCE, PUBLIC_EXPORT_REDACTION_HEADER
@@ -52,6 +54,8 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.routes import create_session_router
+from elspeth.web.sessions.routes._helpers import merge_composer_meta_updates
+from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, LibraryForkFacts, SeedIngressUpdate, SharedImportFacts
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -72,6 +76,98 @@ from tests.unit.web.sessions.test_routes import (
     _save_test_composition_state,
 )
 from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
+
+
+def test_merge_composer_meta_replaces_gates_in_place_and_thaws_opaque_values() -> None:
+    from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
+    from elspeth.web.execution.completion_gates import CompletionGateFacts, completion_gates_meta_from_facts
+
+    blocked = completion_gates_meta_from_facts(
+        CompletionGateFacts(
+            advisor_signoff=AdvisorSignoffGateFact(
+                detail="Sign-off unavailable", for_graph="a" * 64, note=None, suggestion=None, cause=AdvisorBlockCause.UNAVAILABLE
+            )
+        )
+    )
+    frozen = deep_freeze({"opaque": {"nested": [1, 2]}, "completion_gates": blocked, "validation_lane": "strict"})
+    merged = merge_composer_meta_updates(frozen, {"completion_gates": {"schema_version": 2}})
+
+    assert list(merged.items()) == [
+        ("opaque", {"nested": [1, 2]}),
+        ("completion_gates", {"schema_version": 2}),
+        ("validation_lane", "strict"),
+    ]
+    assert merged["opaque"] is not frozen["opaque"]
+    assert "advisor_signoff" in frozen["completion_gates"]
+
+
+def test_merge_composer_meta_empty_update_and_fresh_envelope() -> None:
+    empty = merge_composer_meta_updates(None, {})
+    assert empty == {}
+    assert empty is not merge_composer_meta_updates(None, {})
+    assert merge_composer_meta_updates(None, {"completion_gates": {"schema_version": 2}}) == {"completion_gates": {"schema_version": 2}}
+    frozen = deep_freeze({"opaque": {"nested": [1]}, "extra": True})
+    merged = merge_composer_meta_updates(frozen, {})
+    assert list(merged.items()) == [("opaque", {"nested": [1]}), ("extra", True)]
+    assert merged["opaque"] is not frozen["opaque"]
+
+
+def test_merge_composer_meta_seed_order() -> None:
+    ingress = compartment_ingress_record("draft", own_compartment_id=None)
+    library: LibraryForkFacts = {
+        "entry_id": "entry",
+        "payload_digest": "a" * 64,
+        "published_from_session_id": None,
+        "compartment_id": "local",
+        "version": 1,
+    }
+    shared: SharedImportFacts = {
+        "payload_digest": "b" * 64,
+        "shared_by_user_id": "alice",
+        "shared_by_username": "alice",
+        "shared_from_session_id": str(uuid.uuid4()),
+        "shared_from_state_id": str(uuid.uuid4()),
+        "files": [],
+    }
+    frozen = deep_freeze({"opaque": 1})
+    cases: list[tuple[ComposerSeedMetaUpdates | None, list[tuple[str, object]]]] = [
+        (None, [("opaque", 1), ("ingress", ingress)]),
+        ({"library_fork": library}, [("opaque", 1), ("library_fork", library), ("ingress", ingress)]),
+        ({"shared_import": shared}, [("opaque", 1), ("shared_import", shared), ("ingress", ingress)]),
+    ]
+    for composer_meta_updates, expected in cases:
+        seed_meta_updates: SeedIngressUpdate = (
+            {"ingress": ingress} if composer_meta_updates is None else {**composer_meta_updates, "ingress": ingress}
+        )
+        merged = merge_composer_meta_updates(frozen, seed_meta_updates)
+        assert list(merged.items()) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [({}, "has no plugin"), ({"plugin": ""}, "plugin must be a non-empty string"), ({"plugin": 17}, "plugin must be a non-empty string")],
+)
+def test_plugin_policy_source_refusals(source: dict[str, object], reason: str) -> None:
+    from elspeth.web.catalog.policy_view import PolicyCatalogView
+    from elspeth.web.sessions.routes._helpers import _plugin_policy_findings
+
+    state = CompositionStateRecord(
+        id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        version=1,
+        sources={"primary": source},
+        nodes=None,
+        edges=None,
+        outputs=None,
+        metadata_=None,
+        is_valid=False,
+        validation_errors=None,
+        created_at=datetime.now(UTC),
+        derived_from_state_id=None,
+    )
+    with pytest.raises(AuditIntegrityError) as exc:
+        _plugin_policy_findings(state, MagicMock(spec=PolicyCatalogView))
+    assert str(exc.value) == f"persisted plugin policy source 'primary' {reason}"
 
 
 class TestStateRoutes:
