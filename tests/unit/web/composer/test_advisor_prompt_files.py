@@ -680,17 +680,17 @@ _ANCHOR_QUERY_LIST = [{"name": name, **entry} for name, entry in _ANCHOR_QUERY_M
 @pytest.mark.parametrize(
     ("queries", "pinned"),
     [
-        (_ANCHOR_QUERY_MAPPING, "0224801495805f77a97ac3ac7efed8b1357c8c31ddb29380eac238058138d3b5"),
-        (_ANCHOR_QUERY_LIST, "73e0f60540dce22aa972cc768cba03a94dc4cc2c0a173534242eeb4bc02dae51"),
+        (_ANCHOR_QUERY_MAPPING, "a5e97768b44c4849e86291dffdcf99581d13cc1126f96be1920867ed68cebf58"),
+        (_ANCHOR_QUERY_LIST, "d5bf492b56b2d153769ef68ca37f9610bbd2009bc0842935acfaac0a46f3da8a"),
     ],
     ids=["mapping", "list"],
 )
 def test_file_held_query_templates_keep_the_stored_review_anchor_byte_identical(queries: Any, pinned: str) -> None:
     """Resolved prompt reviews are matched by this anchor; a change reports drift on every turn.
 
-    The literals were computed on 1b3724e24 (the base this change was cut
-    from), so this passes there and here. The control shows the instrument
-    sees a template change at all.
+    The literals belong to ``llm_prompt_surface/v2``, which also covers the
+    fields each query reads. The control shows the instrument sees a template
+    change at all.
     """
     from elspeth.web.interpretation_state import prompt_review_anchor_hash_from_options
 

@@ -74,6 +74,7 @@ from elspeth.web.interpretation_state import (
     _validate_model_choice_review,
     materialize_state_for_execution,
 )
+from elspeth.web.sessions import pending_interpretation
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.inline_blob_preflight import SessionInlineBlobSnapshot
@@ -2521,31 +2522,55 @@ async def test_06_resolve_raises_when_node_removed_since_surfacing(service) -> N
         )
 
 
-@pytest.mark.asyncio
-async def test_07_resolve_raises_when_placeholder_absent(service) -> None:
-    """Spec test 7: prompt_template missing the {{interpretation:<term>}} placeholder."""
-    session_id = uuid4()
-    bad_node = _llm_node(prompt_template="No placeholder here at all.")
-    state = await _seed_state_with_llm_node(service, session_id=session_id, node=bad_node)
-    event = (
-        await service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=state.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="call_42",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="A draft",
-            model_identifier="anthropic/claude-opus-4-7",
-            model_version="2026-05-01",
-            provider="anthropic",
-            composer_skill_hash="a" * 64,
-        )
-    ).event
+async def _create_term_card(service: SessionServiceImpl, state: CompositionStateRecord) -> InterpretationEventRecord:
+    created = await service.create_pending_interpretation_event(
+        session_id=state.session_id,
+        composition_state_id=state.id,
+        affected_node_id="llm_transform_1",
+        tool_call_id="call_42",
+        user_term="cool",
+        kind=InterpretationKind.VAGUE_TERM,
+        llm_draft="A draft",
+        model_identifier="anthropic/claude-opus-4-7",
+        model_version="2026-05-01",
+        provider="anthropic",
+        composer_skill_hash="a" * 64,
+    )
+    return created.event
 
-    with pytest.raises(ValueError, match=r"placeholder|interpretation"):
+
+async def _save_prompt_without_the_term(service: SessionServiceImpl, session_id: UUID) -> None:
+    node = _llm_node(prompt_template="No placeholder here at all.")
+    data = CompositionStateData(nodes=[node], metadata_={"name": "Phase 5b Test", "description": ""}, is_valid=True)
+    await _save_composition_state(service, session_id, data, provenance="tool_call")
+
+
+def _term_card_row_and_versions(service: SessionServiceImpl, event: InterpretationEventRecord) -> tuple[Any, int]:
+    with service._engine.begin() as conn:
+        row = conn.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(event.id))).one()
+        states = conn.execute(
+            select(composition_states_table).where(composition_states_table.c.session_id == str(event.session_id))
+        ).fetchall()
+    return row, len(states)
+
+
+@pytest.mark.asyncio
+async def test_07_resolve_raises_when_placeholder_absent(service, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec test 7: the live prompt_template no longer holds the {{interpretation:<term>}} placeholder.
+
+    The write that takes the term out closes its card, so the card is left
+    open here by a write that does not look for the term.
+    """
+    event = await _create_term_card(service, await _seed_state_with_llm_node(service, session_id=uuid4()))
+    with monkeypatch.context() as earlier_rule:
+        earlier_rule.setattr(pending_interpretation, "_vague_term_placeholders", lambda *_args, **_kwargs: [object()])
+        await _save_prompt_without_the_term(service, event.session_id)
+
+    with pytest.raises(
+        InterpretationPlaceholderConsumedError, match=r"^resolve_interpretation_event: .* no longer holds the reviewed term"
+    ):
         await service.resolve_interpretation_event(
-            session_id=session_id,
+            session_id=event.session_id,
             event_id=event.id,
             choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
             amended_value=None,
@@ -2554,14 +2579,33 @@ async def test_07_resolve_raises_when_placeholder_absent(service) -> None:
             runtime_model_version=None,
         )
 
-    # No interpretation_events row may have been updated to resolved, and no
-    # new composition_states row may have been written.
-    with service._engine.begin() as conn:
-        row = conn.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(event.id))).one()
-        states = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).fetchall()
+    row, versions = _term_card_row_and_versions(service, event)
     assert row.choice == "pending"
     assert row.accepted_value is None
-    assert len(states) == 1, "resolve must short-circuit before writing a new state"
+    assert versions == 2, "resolve must short-circuit before writing a new state"
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_takes_the_term_out_closes_its_card(service) -> None:
+    event = await _create_term_card(service, await _seed_state_with_llm_node(service, session_id=uuid4()))
+
+    await _save_prompt_without_the_term(service, event.session_id)
+
+    row, versions = _term_card_row_and_versions(service, event)
+    assert (row.choice, row.accepted_value, versions) == ("superseded", None, 2)
+
+
+@pytest.mark.asyncio
+async def test_no_card_is_created_for_a_term_the_prompt_does_not_hold(service) -> None:
+    node = _llm_node(prompt_template="No placeholder here at all.")
+    state = await _seed_state_with_llm_node(service, session_id=uuid4(), node=node)
+
+    with pytest.raises(
+        InterpretationPlaceholderConsumedError, match=r"^create_pending_interpretation_event: .* no longer holds the reviewed term"
+    ):
+        await _create_term_card(service, state)
+
+    assert await service.list_interpretation_events(state.session_id, status="all") == []
 
 
 @pytest.mark.asyncio

@@ -331,6 +331,7 @@ from elspeth.web.sessions.prompt_file_approval import (
     record_prompt_file_card_approvals,
 )
 from elspeth.web.sessions.prompt_file_review import (
+    PROMPT_SURFACE_OPTION_KEYS,
     PromptFileReviewStale,
     PromptReviewSnapshot,
     prompt_file_binding_paths,
@@ -6089,11 +6090,7 @@ class SessionServiceImpl:
                 require_empty_source_column(current.source)
                 current_node = next((node for node in unwrap_state_column(current.nodes) if node["id"] == snapshot.node_id), None)
                 current_surface = (
-                    {
-                        key: current_node["options"][key]
-                        for key in ("prompt_template", "system_prompt", "queries")
-                        if key in current_node["options"]
-                    }
+                    {key: current_node["options"][key] for key in PROMPT_SURFACE_OPTION_KEYS if key in current_node["options"]}
                     if current_node is not None
                     else None
                 )
@@ -6107,7 +6104,7 @@ class SessionServiceImpl:
                     and current_surface
                     == {
                         key: deep_thaw(snapshot.authored_surface[key])
-                        for key in ("prompt_template", "system_prompt", "queries")
+                        for key in PROMPT_SURFACE_OPTION_KEYS
                         if key in snapshot.authored_surface
                     },
                 }

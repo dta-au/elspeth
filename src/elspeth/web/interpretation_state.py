@@ -12,6 +12,7 @@ states can be opened and resolved during the migration window.
 from __future__ import annotations
 
 import heapq
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
@@ -2882,7 +2883,7 @@ def prompt_structure_hash_from_options(options: Mapping[str, Any]) -> str | None
 # the anchor can never collide with a single-prompt ``stable_hash(prompt_template)``
 # or a ``prompt_structure_hash`` skeleton, and so a future widening of the
 # surface is a visible domain bump rather than a silent redefinition.
-PROMPT_SURFACE_HASH_DOMAIN: Final[str] = "llm_prompt_surface/v1"
+PROMPT_SURFACE_HASH_DOMAIN: Final[str] = "llm_prompt_surface/v2"
 # The ``llm_draft`` wire field is bounded (``sessions/schemas.py``
 # ``InterpretationEventResponse.llm_draft``: 8192 chars). Nothing on the write
 # path checks it — the pending event row is a ``Text`` column — so an
@@ -2902,6 +2903,9 @@ _PROMPT_SURFACE_TEMPLATE_DISPLAY_MIN_CHARS: Final[int] = 200
 _PROMPT_SURFACE_NODE_TEMPLATE_USERS_PREFIX: Final[str] = "Node-level prompt_template, used by queries without their own template: "
 _PROMPT_SURFACE_NODE_TEMPLATE_UNUSED_LINE: Final[str] = "Node-level prompt_template: not used (every query supplies its own template)."
 _PROMPT_SURFACE_NODE_TEMPLATE_UNUSED_WITH_INVALID_LINE: Final[str] = "Node-level prompt_template: not used (no query falls back to it)."
+_PROMPT_SURFACE_ORDERED_LINE: Final[str] = (
+    "The queries run in the order below, and a field a query reads can be the answer of an earlier query."
+)
 _PROMPT_SURFACE_INVALID_QUERY_TEMPLATE_TEXT: Final[str] = "(template value is not text; plugin validation rejects this node)"
 
 
@@ -2936,6 +2940,38 @@ class InheritedPromptFile:
     encoding: str
 
 
+class QueryRequestAnchor(TypedDict):
+    """The part of the review anchor that one query's request settings fill."""
+
+    input_fields: dict[str, str] | None
+
+
+@dataclass(frozen=True, slots=True)
+class QueryRequestSettings:
+    """What one query sends besides its template.
+
+    ``input_fields`` pairs each template variable with the row field behind
+    it, sorted by variable; ``None`` stands for a present value that is not
+    such a mapping. A further setting that decides what the model receives
+    gets a field here, its place in :meth:`anchor_payload` and its line in
+    :meth:`review_lines`.
+    """
+
+    input_fields: tuple[tuple[str, str], ...] | None
+
+    def anchor_payload(self) -> QueryRequestAnchor:
+        return QueryRequestAnchor(input_fields=None if self.input_fields is None else dict(self.input_fields))
+
+    def review_lines(self) -> list[str]:
+        if self.input_fields is None:
+            return ["Reads: (input_fields does not map names to fields; plugin validation rejects this node)"]
+        if not self.input_fields:
+            return []
+        # Names and fields are free text; JSON quoting keeps each inside its own place on the line.
+        pairs = (f"row.{variable} = {json.dumps(field, ensure_ascii=False)}" for variable, field in self.input_fields)
+        return ["Reads: " + ", ".join(pairs)]
+
+
 @dataclass(frozen=True, slots=True)
 class MultiQueryPromptSurface:
     """The complete prompt surface a multi-query LLM node sends the model.
@@ -2957,6 +2993,10 @@ class MultiQueryPromptSurface:
     node_prompt_structure_hash: str | None
     system_prompt: str | None
     queries: tuple[tuple[str, str | InvalidQueryTemplate | None], ...]
+    # One entry per query, in the order of ``queries``.
+    query_settings: tuple[QueryRequestSettings, ...]
+    # ``query_input_mode: ordered``: a field may name an earlier query's answer.
+    ordered: bool
     # Set only when the node-level template is a file marker that some query
     # falls back to; ``node_prompt_template`` is then ``None``.
     node_prompt_file: InheritedPromptFile | None = None
@@ -3001,6 +3041,8 @@ class MultiQueryPromptSurface:
                 [name, {"invalid_template": override.reason} if isinstance(override, InvalidQueryTemplate) else override]
                 for name, override in self.queries
             ],
+            "query_settings": [settings.anchor_payload() for settings in self.query_settings],
+            "query_input_mode": "ordered" if self.ordered else "upstream",
         }
         if self.node_prompt_file is None:
             return stable_hash(surface)
@@ -3066,11 +3108,11 @@ class MultiQueryPromptSurface:
         lines.extend(self._tail_lines(display, omitted_count=len(omitted), listed=listed, listed_users=listed_users))
         return lines
 
-    @staticmethod
-    def _head_lines(display: list[str | None]) -> list[str]:
+    def _head_lines(self, display: list[str | None]) -> list[str]:
         system_display = display[0]
         return [
             "Multi-query LLM node: for every row the model receives one call per query below.",
+            *([_PROMPT_SURFACE_ORDERED_LINE] if self.ordered else []),
             "",
             "System prompt (sent with every query):",
             system_display if system_display is not None else "(none)",
@@ -3078,13 +3120,14 @@ class MultiQueryPromptSurface:
 
     def _query_lines(self, display: list[str | None], position: int, *, omitted: bool) -> list[str]:
         name, override = self.queries[position]
+        settings = self.query_settings[position].review_lines()
         if override is None:
-            return ["", f"Query '{name}': uses the node-level prompt_template (below)."]
+            return ["", f"Query '{name}': uses the node-level prompt_template (below).", *settings]
         if isinstance(override, InvalidQueryTemplate):
-            return ["", f"Query '{name}': {_PROMPT_SURFACE_INVALID_QUERY_TEMPLATE_TEXT}"]
+            return ["", f"Query '{name}': {_PROMPT_SURFACE_INVALID_QUERY_TEMPLATE_TEXT}", *settings]
         if omitted:
-            return ["", f"Query '{name}': (template of {len(override)} chars not shown; the review attests the full text)"]
-        return ["", f"Query '{name}':", display[position + 1] or ""]
+            return ["", f"Query '{name}': (template of {len(override)} chars not shown; the review attests the full text)", *settings]
+        return ["", f"Query '{name}':", *settings, display[position + 1] or ""]
 
     def _tail_lines(self, display: list[str | None], *, omitted_count: int, listed: int, listed_users: int) -> list[str]:
         """Count lines (only when something is omitted or unlisted) and the
@@ -3119,7 +3162,7 @@ class MultiQueryPromptSurface:
         if unlisted:
             lines.append(
                 f"Queries not listed in this draft: the last {unlisted} of {len(self.queries)}; "
-                "the review attests their names and templates in full."
+                "the review attests their names, fields and templates in full."
             )
         return lines
 
@@ -3199,7 +3242,8 @@ class MultiQueryPromptSurface:
         # query that falls back to the node-level template appears twice), so
         # render_for_review measures the actual draft before returning it and
         # engages whole-entry omission when it is still too long.
-        return 160 + sum(len(name) + 64 for name, _override in self.queries) + 160
+        settings_chars = sum(_appended_lines_chars(settings.review_lines()) for settings in self.query_settings)
+        return 160 + sum(len(name) + 64 for name, _override in self.queries) + settings_chars + 160
 
     @staticmethod
     def _bounded_texts(texts: list[str | None], budget: int) -> list[str | None]:
@@ -3259,7 +3303,8 @@ def _appended_lines_chars(lines: list[str]) -> int:
         "MultiQueryPromptSurface from string values and the file marker's identity only, "
         "reading a non-string system_prompt as absent, an absent query template as a fallback to the "
         "node-level template, and a present non-string query template as an InvalidQueryTemplate that "
-        "is neither a template nor a fallback; raises only the TypeError, ValueError or KeyError that "
+        "is neither a template nor a fallback, and an input_fields value that is not a text-to-text mapping as None; "
+        "raises only the TypeError, ValueError or KeyError that "
         "prompt_structure_hash_from_options raises on malformed prompt_template_parts"
     ),
 )
@@ -3307,7 +3352,17 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
         prompt_template = None
     raw_system_prompt = options["system_prompt"] if "system_prompt" in options else None
     queries: list[tuple[str, str | InvalidQueryTemplate | None]] = []
+    query_settings: list[QueryRequestSettings] = []
     for name, entry in entries:
+        raw_fields = entry["input_fields"] if "input_fields" in entry else {}
+        # Sorted, because the order means nothing and the draft must read the same after a reload.
+        input_fields = (
+            tuple(sorted(raw_fields.items()))
+            if isinstance(raw_fields, Mapping)
+            and all(type(variable) is str and type(field) is str for variable, field in raw_fields.items())
+            else None
+        )
+        query_settings.append(QueryRequestSettings(input_fields=input_fields))
         override = entry["template"] if "template" in entry else None
         if override is None or isinstance(override, str):
             queries.append((name, override))
@@ -3318,6 +3373,8 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
         node_prompt_structure_hash=prompt_structure_hash_from_options(options),
         system_prompt=raw_system_prompt if isinstance(raw_system_prompt, str) else None,
         queries=tuple(queries),
+        query_settings=tuple(query_settings),
+        ordered="query_input_mode" in options and options["query_input_mode"] == "ordered",
         node_prompt_file=node_prompt_file,
     )
 

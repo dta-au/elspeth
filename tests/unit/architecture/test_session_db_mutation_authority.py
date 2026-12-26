@@ -6001,12 +6001,15 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     # event, its stored prompt_review_snapshots row and two composition_states
     # node rows with select() only; 16e9add9d added the prompt-text liveness
     # comparison (computed in Python). The connection stays in the closure.
+    # That comparison reads every setting the prompt review shows. No statement
+    # was added, it follows the last read on the same connection, and every
+    # refusal is unchanged.
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
         symbol="SessionServiceImpl.get_prompt_review_snapshot._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1fcac72cea1872de",
+        fingerprint="c95f4667d5c643b3",
         ordinal=1,
         authority=None,
         connection_escape=False,

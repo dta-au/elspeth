@@ -2825,15 +2825,14 @@ async def test_backend_and_non_vague_rows_do_not_consume_the_day_budget(service:
 async def test_09_per_session_day_rate_cap_after_ten_calls(service: SessionServiceImpl) -> None:
     """Spec test 9: 11th call with distinct user_terms raises (per-day cap)."""
     session_id = uuid4()
-    state_id = await _seed_session(service, session_id)
+    template = "Rate " + ", ".join(f"{{{{interpretation:term_{i}}}}}" for i in range(11)) + " in this row."
+    node = _llm_node(prompt_template=template)
+    state_id = await _seed_node_session(service, session_id, node=node)
 
     # 10 successful calls with distinct user_terms — the per-term cap is 3,
-    # so distinct terms exhaust only the per-day budget. Each iteration's
-    # node carries a placeholder for the iteration's term so the
-    # _assert_affected_llm_node boundary check passes.
+    # so distinct terms exhaust only the per-day budget. The stored prompt
+    # holds every term: a card is created only for a term that stands there.
     for i in range(10):
-        node = _llm_node(prompt_template=f"Rate how {{{{interpretation:term_{i}}}}} this row is.")
-        per_iter_state = _state_with(node)
         await _handle_request_interpretation_review(
             arguments={
                 "affected_node_id": "rate_node",
@@ -2841,7 +2840,7 @@ async def test_09_per_session_day_rate_cap_after_ten_calls(service: SessionServi
                 "user_term": f"term_{i}",
                 "llm_draft": f"Draft {i}",
             },
-            state=per_iter_state,
+            state=_state_with(node),
             session_id=session_id,
             composition_state_id=state_id,
             tool_call_id=f"call_{i}",
@@ -2853,7 +2852,6 @@ async def test_09_per_session_day_rate_cap_after_ten_calls(service: SessionServi
             **_provenance_kwargs(),
         )
 
-    node = _llm_node(prompt_template="Rate how {{interpretation:term_10}} this row is.")
     with pytest.raises(ToolArgumentError, match=r"per UTC day|fall back"):
         await _handle_request_interpretation_review(
             arguments={

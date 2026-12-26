@@ -725,12 +725,25 @@ async def test_prompt_snapshot_route_refuses_non_owner_before_read(test_client: 
 @pytest.mark.asyncio
 async def test_08b_resolve_existing_event_with_consumed_placeholder_returns_422(
     test_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A real patch failure must not be laundered as "event not found"."""
-    seeded = await _seed_session_with_pending_event(
-        test_client,
-        node=_llm_node(user_term="cool") | {"options": {"prompt_template": "No interpretation placeholder remains."}},
-    )
+    """Resolution rejects a pending card whose placeholder is missing from the current prompt."""
+    from elspeth.web.sessions import pending_interpretation
+
+    seeded = await _seed_session_with_pending_event(test_client)
+    service: SessionServiceImpl = test_client.app.state.session_service
+    session_id = seeded["session_id"]
+    node = _llm_node()
+    node["options"]["prompt_template"] = "No interpretation placeholder remains."
+    draft = CompositionStateData(nodes=[node], metadata_=seeded["state"].metadata_, is_valid=True)
+    # Keep the card open for resolution when this save removes its placeholder.
+    with monkeypatch.context() as save:
+        save.setattr(pending_interpretation, "_vague_term_placeholders", lambda *_args, **_kwargs: [object()])
+        await _save_composition_state(service, session_id, draft, provenance="tool_call")
+
+    (event,) = await service.list_interpretation_events(session_id, status="all")
+    assert event.id == seeded["event"].id
+    assert event.choice is InterpretationChoice.PENDING
 
     response = await _post(
         test_client,

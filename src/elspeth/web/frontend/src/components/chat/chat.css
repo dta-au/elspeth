@@ -1932,6 +1932,16 @@
   margin: 0;
 }
 
+/* The settings a proposal changes, one per line. A first draft can list many
+   steps, so the list scrolls and the Accept button stays in reach. */
+.proposal-change-list {
+  margin: var(--space-xs) 0 0;
+  padding-left: var(--space-md);
+  max-height: 40vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
 /* Structured field-level argument rendering — the fallback surface when no
    before/after projection is derivable (stale/resolved proposals, unknown
    tools). One row per top-level argument. */

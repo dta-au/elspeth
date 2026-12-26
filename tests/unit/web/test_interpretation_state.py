@@ -2982,7 +2982,7 @@ def test_multi_query_review_anchor_covers_every_prompt_the_model_receives() -> N
     assert prompt_review_anchor_hash_from_options(_multi_query_options(prompt_template="Different dead prompt.")) != base
     # Order-insensitive to unrelated keys, deterministic across calls.
     assert prompt_review_anchor_hash_from_options(_multi_query_options(model="x")) == base
-    assert PROMPT_SURFACE_HASH_DOMAIN == "llm_prompt_surface/v1"
+    assert PROMPT_SURFACE_HASH_DOMAIN == "llm_prompt_surface/v2"
 
 
 def test_multi_query_review_draft_shows_the_live_prompts_and_marks_the_dead_slot() -> None:
@@ -3009,13 +3009,12 @@ def test_multi_query_review_draft_shows_the_live_prompts_and_marks_the_dead_slot
 
 
 def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
-    """Captured from the code BEFORE the invalid-template state was added
-    (HEAD 818d04577 + round-2 working set, 2026-09-14): a well-formed surface's
-    anchor must never move, or every resolved multi-query review reopens."""
+    """A moved anchor reopens every resolved multi-query review, so it moves only
+    with what the review covers. Measured when each query's input fields joined it."""
     from elspeth.web.interpretation_state import prompt_review_anchor_hash_from_options
 
     assert (
-        prompt_review_anchor_hash_from_options(_multi_query_options()) == "18a8f2c191fa96d7b5eca1f1afb6d79533be2d484b5bcc9e62f73e82d00ed014"
+        prompt_review_anchor_hash_from_options(_multi_query_options()) == "31c044c6bc26fec877b13017206c21eb314b45077c06a033d8deccd4e39db72c"
     )
     queries = {
         "good_pair": {
@@ -3026,7 +3025,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
     }
     assert (
         prompt_review_anchor_hash_from_options(_multi_query_options(queries=queries))
-        == "e50b5fc7d96ac7bc5bf8baaca8b9d7ee18c55b14c9bd26d0b2b48792622e9f80"
+        == "beabf92fc305061b24127e8e360b497fd082bf28be65f9f0a0246768c81d2333"
     )
     list_form = {
         "prompt_template": "Dead node prompt",
@@ -3035,7 +3034,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
             {"name": "two", "input_fields": {"a": "b"}},
         ],
     }
-    assert prompt_review_anchor_hash_from_options(list_form) == "4a07d052ce6efd9ef81ec3075b17eb861105935380c0070a7efbc75a3b6946f8"
+    assert prompt_review_anchor_hash_from_options(list_form) == "0b489b36418b4e0a4bb4840a38f30e589f2754a7e4ea7933d6dac55d155feb50"
 
 
 @pytest.mark.parametrize("bad_template", [["not", "text"], 7, {"nested": "x"}])
@@ -3087,6 +3086,62 @@ def test_multi_query_review_draft_invalid_template_beside_a_fallback_query() -> 
     draft = surface.render_for_review()
     assert "Node-level prompt_template, used by queries without their own template: good_pair\n" in draft
     assert "Query 'hex_code': (template value is not text; plugin validation rejects this node)" in draft
+
+
+def test_multi_query_review_covers_the_field_behind_each_variable() -> None:
+    from elspeth.web.interpretation_state import (
+        multi_query_prompt_surface_from_options,
+        prompt_review_anchor_hash_from_options,
+        prompt_review_draft_from_options,
+    )
+
+    def options(fields: object, **more: object) -> dict[str, object]:
+        queries = [
+            {"name": "own", "input_fields": fields, "template": "Is this kind? {{ row.text }}"},
+            {"name": "shared", "input_fields": {"text": "note"}},
+        ]
+        return _multi_query_options(prompt_template="Is this clear? {{ row.text }}", queries=queries, **more)
+
+    base = options({"text": "note", "about": 'a "b"\nc'})
+    draft = prompt_review_draft_from_options(base)
+    assert draft is not None
+    assert 'Query \'own\':\nReads: row.about = "a \\"b\\"\\nc", row.text = "note"\nIs this kind? {{ row.text }}\n' in draft
+    assert "Query 'shared': uses the node-level prompt_template (below).\nReads: row.text = \"note\"\n" in draft
+
+    # Another field behind the same text is another review; the order of the pairs is not.
+    anchor = prompt_review_anchor_hash_from_options(base)
+    assert prompt_review_anchor_hash_from_options(options({"text": "private_note", "about": 'a "b"\nc'})) != anchor
+    turned = options({"about": 'a "b"\nc', "text": "note"})
+    assert (prompt_review_anchor_hash_from_options(turned), prompt_review_draft_from_options(turned)) == (anchor, draft)
+
+    ordered = options({"text": "note", "about": 'a "b"\nc'}, query_input_mode="ordered")
+    assert prompt_review_anchor_hash_from_options(ordered) != anchor
+    ordered_draft = prompt_review_draft_from_options(ordered)
+    assert ordered_draft is not None
+    assert "can be the answer of an earlier query." in ordered_draft
+    assert "can be the answer of an earlier query." not in draft
+    assert prompt_review_anchor_hash_from_options(options({"text": "note", "about": 'a "b"\nc'}, query_input_mode="upstream")) == anchor
+
+    # A value that is no such mapping is said to be one and is no other review.
+    broken = {repr(value): options(value) for value in (["text"], {"text": 1}, "note")}
+    for malformed in broken.values():
+        assert "Reads: (input_fields does not map names to fields; plugin validation rejects this node)" in str(
+            prompt_review_draft_from_options(malformed)
+        )
+        assert prompt_review_anchor_hash_from_options(malformed) not in (anchor, prompt_review_anchor_hash_from_options(options({})))
+    surface = multi_query_prompt_surface_from_options(base)
+    assert surface is not None and len(surface.query_settings) == len(surface.queries)
+
+
+def test_multi_query_review_draft_with_many_input_fields_stays_under_the_wire_bound() -> None:
+    from elspeth.web.interpretation_state import PROMPT_SURFACE_REVIEW_MAX_CHARS, prompt_review_draft_from_options
+
+    fields = {f"variable_{n}": f"field_{n}" for n in range(60)}
+    queries = {f"q{n}": {"input_fields": fields, "template": f"Q{n} " + "x" * 300} for n in range(12)}
+    draft = prompt_review_draft_from_options(_multi_query_options(queries=queries))
+    assert draft is not None
+    assert len(draft) <= PROMPT_SURFACE_REVIEW_MAX_CHARS
+    assert "the review attests their names, fields and templates in full." in draft
 
 
 def test_multi_query_review_draft_stays_under_the_wire_bound_and_says_what_it_cut() -> None:
@@ -3166,28 +3221,28 @@ def _byte_stability_options(name: str) -> dict[str, object]:
     raise AssertionError(f"unknown byte-stability fixture {name!r}")
 
 
-# (len, sha256) of ``render_for_review()`` captured from the pre-fix code for
-# inputs it terminated on and fitted under the bound. The draft is the review's
+# (len, sha256) of ``render_for_review()`` for inputs that fit under the bound,
+# measured when each query's input fields joined the draft. The draft is the review's
 # idempotency key, so a moved byte re-stages every such review.
-_PRE_FIX_REVIEW_DRAFTS: dict[str, tuple[int, str]] = {
-    "base": (446, "ef7ad5702eed2184a6b1f894d5c7ea1fb13eddb7eb30923d732c81183cf60ae6"),
-    "single_long": (5370, "afff75e694d255c141419d60690600c47e9e0ebf1f43daf2172e9818368da675"),
-    "six_x_3000": (6879, "2b2291236c7907742cdad092cc431761f3892166bedc1e7743606b639f3a84a5"),
-    "mix": (7351, "49998c97e1262561a9981b53be06bfae90465dff81374d62af535939c83fa130"),
-    "ten_x_1000": (7009, "6ff7c7511a4a0b6cd2f0f012af74a5d100d13fc49bf2edd93f07f616b8799da4"),
-    "twenty_four_x_250": (6603, "8a989c7bf760791f810f466e4cbb24bb0c8cf652596dc1f420e82ad95dd50c6c"),
-    "twenty_three_x_300": (6652, "0ca8a997fbc0f3f9a55fedb7465b8b91adb3948d0ab22d1c2a4dee51c79c425a"),
+_FITTING_REVIEW_DRAFTS: dict[str, tuple[int, str]] = {
+    "base": (504, "196bde4f9eb86c3d2b340b1d90f9d7bffc26da6270c722159e364a08bbc1db55"),
+    "single_long": (5399, "9adad0bcf2eb3b242d555ca433b70fabfc801aacd2e9b32acfbd331f7df15de2"),
+    "six_x_3000": (7053, "efe9b95e725511edfd726fddcaa75c6be0c9ee170d7d833c7646027e18b9ae79"),
+    "mix": (7467, "e6ca05c9b698a32f39dbab1b73617fcf210fb5663cf9d3d4ce7a1dccd378c8ca"),
+    "ten_x_1000": (7299, "72c9a3eeae58952becf1f629ed07ea7e67b55d94093baef8606204341ef14ce8"),
+    "twenty_four_x_250": (7299, "fd41d11668a49de8d02d4b015a0ebfa8e416652b8398a83b95fd62f7513143ff"),
+    "twenty_three_x_300": (7281, "a5741e37006655be31e7f6d0dde7f51e96287db8fd52ea2a4c6227eb0bf5d187"),
 }
 
 
-@pytest.mark.parametrize("name", sorted(_PRE_FIX_REVIEW_DRAFTS))
-def test_multi_query_review_draft_is_byte_identical_to_the_pre_fix_render_that_fit(name: str) -> None:
+@pytest.mark.parametrize("name", sorted(_FITTING_REVIEW_DRAFTS))
+def test_multi_query_review_draft_that_fits_keeps_its_bytes(name: str) -> None:
     from elspeth.web.interpretation_state import multi_query_prompt_surface_from_options
 
     surface = multi_query_prompt_surface_from_options(_byte_stability_options(name))
     assert surface is not None
     draft = surface.render_for_review()
-    assert (len(draft), hashlib.sha256(draft.encode()).hexdigest()) == _PRE_FIX_REVIEW_DRAFTS[name]
+    assert (len(draft), hashlib.sha256(draft.encode()).hexdigest()) == _FITTING_REVIEW_DRAFTS[name]
 
 
 def _limit_review_draft_shortening_steps(monkeypatch: pytest.MonkeyPatch, *, text_count: int) -> list[int]:
@@ -3234,7 +3289,7 @@ def test_multi_query_review_draft_terminates_when_every_template_sits_at_the_flo
     assert len(draft) <= PROMPT_SURFACE_REVIEW_MAX_CHARS
     # A 250-char template cannot shrink (its shortened form is longer), so it
     # is shown in full; the floor alone fits this surface, so nothing is omitted.
-    assert "Query 'q24':\n" + _exact_length_template("Q24", 250) in draft
+    assert "Query 'q24':\nReads: row.colour = \"colour\"\n" + _exact_length_template("Q24", 250) in draft
     assert "not shown in this draft" not in draft
     assert "not listed in this draft" not in draft
 
@@ -3261,7 +3316,7 @@ def test_multi_query_review_draft_omits_whole_templates_from_the_end_when_the_fl
     assert f"Query templates not shown in this draft: {omitted} of 60; the review attests every template in full." in draft
     # From the END: the last query is a fact line, the first is shown in full.
     assert "Query 'q59': (template of 250 chars not shown; the review attests the full text)" in draft
-    assert "Query 'q0':\n" + _exact_length_template("Q0", 250) in draft
+    assert "Query 'q0':\nReads: row.colour = \"colour\"\n" + _exact_length_template("Q0", 250) in draft
     assert "not listed in this draft" not in draft
     # The anchor still covers an omitted template.
     changed = dict(queries)

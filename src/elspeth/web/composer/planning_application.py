@@ -669,6 +669,8 @@ class PlanningApplication:
             arguments=arguments,
             redacted_arguments=redacted_arguments,
         )
+        if plan.candidate_state is not None:
+            summary = summary.with_changes("set_pipeline", state, plan.candidate_state)
         sessions = self._sessions_service
         current_preferences = await sessions.get_composer_preferences(session_id)
         auto_commit_authorized = preferences.trust_mode == "auto_commit" and current_preferences.trust_mode == "auto_commit"
@@ -744,7 +746,7 @@ class PlanningApplication:
                     sessions.create_pipeline_composition_proposal(
                         session_id=session_id,
                         plan=plan,
-                        summary=summary.summary,
+                        summary=summary.shown_text,
                         rationale=summary.rationale,
                         affects=summary.affects,
                         arguments_redacted_json=summary.arguments_redacted_json,
@@ -794,7 +796,7 @@ class PlanningApplication:
             handoff = await sessions.create_pipeline_composition_proposal_finish_once(
                 session_id=session_id,
                 plan=plan,
-                summary=summary.summary,
+                summary=summary.shown_text,
                 rationale=summary.rationale,
                 affects=summary.affects,
                 arguments_redacted_json=redacted_pipeline_arguments,

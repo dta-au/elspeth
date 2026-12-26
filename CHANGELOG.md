@@ -853,6 +853,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The card for a term closes when an edit takes the term out of the prompt.
+- A proposal lists every setting that it changes, with the old and the new value, beside Accept and in the chat. Of
+  options it says only that they change. The proposal of one node shows its routes and trigger as a whole pipeline does.
+- The prompt review of an LLM step with several queries shows which row field stands behind each variable of a query. It
+  comes up again when that or `query_input_mode` changes.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
   reply, and a proposal it makes can be accepted. If another tab saves the

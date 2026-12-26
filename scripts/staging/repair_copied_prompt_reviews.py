@@ -24,7 +24,8 @@ Safety properties (named by tests in
   is written to a database.
 * Before resolving a review it checks: the review is live; its surface holds
   only prompt text slots (``prompt_template``, ``system_prompt``,
-  ``queries``), each inline text or an ``inline_content`` file marker -- a
+  ``queries``), each inline text or an ``inline_content`` file marker, and
+  the settings beside them (``input_fields``, ``query_input_mode``) -- a
   structured (``prompt_template_parts``) or otherwise unshowable surface is
   refused; the surface equals the node's current prompt options; its bindings
   are exactly the file markers in that surface; each bound file downloads from
@@ -34,7 +35,7 @@ Safety properties (named by tests in
   prompt surface of the same node in the source session. Any mismatch stops
   the run with nothing resolved for that review.
 * The operator sees the full text of every slot the review covers, inline and
-  file alike, and must type ``approve`` for each review; anything else stops
+  file alike, with the settings beside them, and must type ``approve`` for each review; anything else stops
   the run with nothing resolved for that review.
 * Graph content and chat history must be unchanged afterwards.
 * A run resumes only from a checkpoint that is complete and valid for the same
@@ -51,6 +52,7 @@ import argparse
 import copy
 import getpass
 import hashlib
+import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -79,7 +81,7 @@ from scripts.staging.opslib import (
     sign_in,
 )
 
-PROMPT_KEYS = ("prompt_template", "system_prompt", "queries")
+PROMPT_KEYS = ("prompt_template", "system_prompt", "queries", "query_input_mode")
 INLINE_CONTENT = "inline_content"
 CHECKPOINT_KEYS = frozenset({"version", "session_id", "source_session_id", "before", "history_before", "resolved"})
 CHECKPOINT_VERSION = 2
@@ -210,6 +212,17 @@ def surface_slots(surface: Mapping[str, Any]) -> list[tuple[str, Any]]:
     return slots
 
 
+def surface_settings(surface: Mapping[str, Any]) -> list[JsonObject]:
+    """What a review covers beside its texts: the field behind each variable of a query, and the order of the queries."""
+    settings = {"query_input_mode": surface["query_input_mode"]} if "query_input_mode" in surface else {}
+    if "queries" in surface:
+        queries = surface["queries"]
+        for name, entry in queries.items() if type(queries) is dict else enumerate(queries):
+            if "input_fields" in entry:
+                settings[f"queries.{name}.input_fields"] = entry["input_fields"]
+    return [{"field_path": path, "form": "setting", "text": json.dumps(value, ensure_ascii=False)} for path, value in settings.items()]
+
+
 def _is_file_marker(value: object) -> bool:
     return type(value) is dict and "blob_ref" in value
 
@@ -302,6 +315,7 @@ def check_review(
                     "text": text_by_target_blob[binding["blob_id"]],
                 }
             )
+    shown.extend(surface_settings(surface))
     return ReviewEvidence(event_id=event["id"], node_id=node_id, anchor=prompt["anchor"], slots=tuple(shown))
 
 
@@ -309,7 +323,11 @@ def show_review(evidence: ReviewEvidence) -> None:
     """Print a review's full text, every slot, to stderr for the operator; stdout stays a JSON event stream."""
     print(f"\n=== Prompt review {evidence.event_id} on node {evidence.node_id} ===", file=sys.stderr)
     for item in evidence.slots:
-        where = f"file {item['filename']}  sha256 {item['sha256']}" if item["form"] == "file" else "inline text"
+        where = (
+            f"file {item['filename']}  sha256 {item['sha256']}"
+            if item["form"] == "file"
+            else {"inline": "inline text", "setting": "setting"}[item["form"]]
+        )
         print(f"--- {item['field_path']}  {where}", file=sys.stderr)
         print(item["text"], file=sys.stderr)
     print("=== end of review ===", file=sys.stderr)

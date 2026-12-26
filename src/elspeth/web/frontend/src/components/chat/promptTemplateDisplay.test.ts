@@ -227,6 +227,19 @@ describe("promptReviewDisplay — multi-query prompt surface", () => {
     expect(result.reviewAvailable).toBe(true);
   });
 
+  it("names the row field behind each variable, as the backend draft does", () => {
+    // Expected text produced by the backend on the same options.
+    const backendDraft =
+      "Multi-query LLM node: for every row the model receives one call per query below.\nThe queries run in the order below, and a field a query reads can be the answer of an earlier query.\n\nSystem prompt (sent with every query):\n(none)\n\nQuery 'one':\nReads: row.a = \"b\", row.z = \"note \\\"x\\\"\"\nOne {{ row.a }}\n\nQuery 'two': uses the node-level prompt_template (below).\nReads: row.a = \"b\"\n\nQuery 'three': uses the node-level prompt_template (below).\nReads: (input_fields does not map names to fields; plugin validation rejects this node)\n\nNode-level prompt_template, used by queries without their own template: two, three\nShared.";
+    const queries = [
+      { name: "one", input_fields: { z: 'note "x"', a: "b" }, template: "One {{ row.a }}" },
+      { name: "two", input_fields: { a: "b" } },
+      { name: "three", input_fields: { a: 1 } },
+    ];
+    expect(display({ prompt_template: "Shared.", queries, query_input_mode: "ordered" }).text).toBe(backendDraft);
+    expect(display({ prompt_template: "Shared.", queries }).text).not.toContain("earlier query");
+  });
+
   it("shows all 40 queries, in order, each with its complete template", () => {
     const queries: Record<string, unknown> = {};
     const templates: string[] = [];

@@ -210,6 +210,8 @@ def _entry_hash(name: str, entry: ToolRedaction) -> dict[str, Any]:
             canon_payload["known_argument_keys"] = sorted(policy.known_argument_keys)
         if policy.redact_unknown_argument_keys:
             canon_payload["redact_unknown_argument_keys"] = True
+        if policy.shown_argument_model is not None:
+            canon_payload["shown_argument_model"] = [_canonicalise_node(n) for n in walk_model_schema(policy.shown_argument_model)]
         sensitive_path_count = len(policy.sensitive_argument_keys) + len(policy.sensitive_response_keys)
 
     canon = json.dumps(canon_payload, sort_keys=True, separators=(",", ":"))

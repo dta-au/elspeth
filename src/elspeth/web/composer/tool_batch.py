@@ -2347,6 +2347,9 @@ async def run_tool_batch(
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
             approval_notes: tuple[str, ...] = ()
+            proposed_state: CompositionState | None = (
+                finalized_candidate_result.updated_state if tool_name == "set_pipeline" and redacted_arguments is not None else None
+            )
             preview_incremental = False
             if redacted_arguments is not None and tool_name != "set_pipeline":
                 try:
@@ -2427,6 +2430,7 @@ async def run_tool_batch(
                         )
                         proposal_redacted_arguments = None
                     approval_notes = preview_result.approval_notes
+                    proposed_state = preview_result.updated_state
                 except BaseException as exc:
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
@@ -2444,6 +2448,8 @@ async def run_tool_batch(
                     arguments=arguments,
                     redacted_arguments=proposal_redacted_arguments,
                 ).with_notes(approval_notes)
+                if proposed_state is not None:
+                    proposal_summary = proposal_summary.with_changes(tool_name, state, proposed_state)
                 try:
                     if tool_name == "set_pipeline":
                         proposal_base = (
@@ -2476,7 +2482,7 @@ async def run_tool_batch(
                                     provider=ctx.provenance.provider or "unknown",
                                     admission=capture.operation,
                                 ),
-                                summary=proposal_summary.summary,
+                                summary=proposal_summary.shown_text,
                                 rationale=proposal_summary.rationale,
                                 affects=proposal_summary.affects,
                                 arguments_redacted_json=proposal_summary.arguments_redacted_json,
@@ -2500,7 +2506,7 @@ async def run_tool_batch(
                                 session_operation_context=ctx.session_operation_context,
                                 tool_call_id=tool_call.id,
                                 tool_name=tool_name,
-                                summary=proposal_summary.summary,
+                                summary=proposal_summary.shown_text,
                                 rationale=proposal_summary.rationale,
                                 affects=proposal_summary.affects,
                                 arguments_json=arguments,
@@ -2563,7 +2569,7 @@ async def run_tool_batch(
                         status="APPROVAL_REQUIRED",
                         proposal_id=str(proposal.id),
                         tool_name=tool_name,
-                        summary=proposal.summary,
+                        summary=proposal_summary.summary,
                         message=(
                             "The proposal is recorded and awaits human approval; it has not been applied. This result's "
                             "validation describes the unchanged current pipeline and does not validate the proposed change. "

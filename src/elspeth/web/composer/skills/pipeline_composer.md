@@ -1089,7 +1089,9 @@ It has ONE compatible `system_prompt`, shared by every query, plus one user prom
 node-level `prompt_template`, which is optional when every query has its own
 template). Use a named queries list and `query_input_mode: ordered` when later
 queries consume earlier validated outputs; bind those exact published names in
-the later query's `input_fields`. Keep separate nodes where different system
+the later query's `input_fields`. The prompt review shows each query's
+`input_fields`, so another field behind a variable, or a change of
+`query_input_mode`, puts the prompt before the user again. Keep separate nodes where different system
 roles, model settings, intervening checks or error/checkpoint boundaries are
 required. Grouping still makes a separate model call for each query.
 The system prompt states the LLM's role and task constraints. The user template

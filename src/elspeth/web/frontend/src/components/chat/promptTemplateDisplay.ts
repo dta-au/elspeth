@@ -161,12 +161,16 @@ interface SurfaceQuery {
   selector: string;
   /** Own template text; null = uses the node-level template; or not text. */
   override: string | null | typeof INVALID_QUERY_TEMPLATE;
+  /** Which row field stands behind each template variable; null when the value is no such mapping. */
+  inputFields: [string, string][] | null;
 }
 
 interface MultiQuerySurface {
   /** The optional shared template; null when omitted or null in the options. */
   nodePromptTemplate: string | null;
   systemPrompt: string | null;
+  /** `query_input_mode: ordered`: a field may name an earlier query's answer. */
+  ordered: boolean;
   queries: SurfaceQuery[];
 }
 
@@ -242,6 +246,28 @@ function wellFormedQueryEntries(
   return [];
 }
 
+/** Reads `input_fields` as interpretation_state.py `multi_query_prompt_surface_from_options` does: sorted pairs, none when absent. */
+function queryInputFields(entry: Record<string, unknown>): [string, string][] | null {
+  const raw = entry.input_fields;
+  if (raw === undefined) return [];
+  if (!isJsonObject(raw)) return null;
+  const pairs: [string, string][] = [];
+  for (const [variable, field] of Object.entries(raw)) {
+    if (typeof field !== "string") return null;
+    pairs.push([variable, field]);
+  }
+  return pairs.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+/** Mirrors interpretation_state.py `QueryRequestSettings.review_lines`. */
+function querySettingLines(query: SurfaceQuery): string[] {
+  if (query.inputFields === null) {
+    return ["Reads: (input_fields does not map names to fields; plugin validation rejects this node)"];
+  }
+  if (query.inputFields.length === 0) return [];
+  return [`Reads: ${query.inputFields.map(([variable, field]) => `row.${variable} = ${JSON.stringify(field)}`).join(", ")}`];
+}
+
 /**
  * The multi-query prompt surface, mirroring interpretation_state.py
  * `multi_query_prompt_surface_from_options`: null unless a `queries` value
@@ -266,12 +292,14 @@ function multiQuerySurfaceFromOptions(
   if (entries.length === 0) return null;
   const queries = entries.map(([name, entry, selector]): SurfaceQuery => {
     const override = entry.template;
+    const inputFields = queryInputFields(entry);
     if (override === undefined || override === null) {
-      return { name, selector, override: null };
+      return { name, selector, inputFields, override: null };
     }
     return {
       name,
       selector,
+      inputFields,
       override: typeof override === "string" ? override : INVALID_QUERY_TEMPLATE,
     };
   });
@@ -279,6 +307,7 @@ function multiQuerySurfaceFromOptions(
   return {
     nodePromptTemplate: typeof promptTemplate === "string" ? promptTemplate : null,
     systemPrompt: typeof systemPrompt === "string" ? systemPrompt : null,
+    ordered: options.query_input_mode === "ordered",
     queries,
   };
 }
@@ -288,7 +317,8 @@ function multiQuerySurfaceFromOptions(
  *
  * Covers exactly what the review anchor covers
  * (`MultiQueryPromptSurface.anchor_hash`): the system prompt, every query's
- * name and template override in order, and the node-level template. Labels
+ * name, input fields and template override in order, and the node-level
+ * template. Labels
  * are the backend `render_for_review` wording, with two deliberate
  * differences: nothing is shortened or omitted (the draft is bounded to 8000
  * chars while the anchor covers every query), and the node-level template's
@@ -306,21 +336,26 @@ function renderMultiQuerySurface(
   };
   const lines: string[] = [
     "Multi-query LLM node: for every row the model receives one call per query below.",
+    ...(surface.ordered
+      ? ["The queries run in the order below, and a field a query reads can be the answer of an earlier query."]
+      : []),
     "",
     "System prompt (sent with every query):",
     ...fileLine("system_prompt"),
     surface.systemPrompt !== null ? surface.systemPrompt : "(none)",
   ];
-  for (const { name, selector, override } of surface.queries) {
+  for (const query of surface.queries) {
+    const { name, selector, override } = query;
     lines.push("");
     if (override === null) {
-      lines.push(`Query '${name}': uses the node-level prompt_template (below).`);
+      lines.push(`Query '${name}': uses the node-level prompt_template (below).`, ...querySettingLines(query));
     } else if (override === INVALID_QUERY_TEMPLATE) {
       lines.push(
         `Query '${name}': (template value is not text; plugin validation rejects this node)`,
+        ...querySettingLines(query),
       );
     } else {
-      lines.push(`Query '${name}':`, ...fileLine(`queries.${selector}.template`), override);
+      lines.push(`Query '${name}':`, ...fileLine(`queries.${selector}.template`), ...querySettingLines(query), override);
     }
   }
   lines.push("");

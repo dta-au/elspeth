@@ -6,6 +6,7 @@ The repository supplies locked immutable state and remains the sole DML owner.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -438,6 +439,12 @@ def _has_matching_vague_term_requirement(
     return found
 
 
+def _vague_term_placeholders(prompt_template: str, *, user_term: str) -> list[re.Match[str]]:
+    """The ``{{interpretation:<term>}}`` places of one term, for the open card and for its accept alike."""
+    term = user_term.strip()
+    return [match for match in INTERPRETATION_PLACEHOLDER_RE.finditer(prompt_template) if match.group(1).strip() == term]
+
+
 def _reviewed_content_identity(
     state_record: CompositionStateRecord,
     *,
@@ -567,6 +574,10 @@ def _reviewed_content_identity(
             prompt_template = options["prompt_template"] if "prompt_template" in options else None
             if type(prompt_template) is not str:
                 raise InterpretationPlaceholderConsumedError(f"{context}: legacy vague-term review requires options.prompt_template")
+            # Without a requirement row the placeholder is the only thing the
+            # review can settle. A prompt that no longer holds it is not a site.
+            if not _vague_term_placeholders(prompt_template, user_term=user_term):
+                raise InterpretationPlaceholderConsumedError(f"{context}: options.prompt_template no longer holds the reviewed term")
             domain["legacy_prompt_hash"] = stable_hash(prompt_template)
         return stable_hash(domain)
 
@@ -951,7 +962,7 @@ def _patch_llm_transform_prompt(
             patched_nodes.append(patched_node)
             continue
 
-        placeholder_matches = [match for match in INTERPRETATION_PLACEHOLDER_RE.finditer(template) if match.group(1).strip() == user_term]
+        placeholder_matches = _vague_term_placeholders(template, user_term=user_term)
         placeholder = f"{{{{interpretation:{user_term}}}}}"
         if not placeholder_matches:
             raise InterpretationPlaceholderConsumedError(

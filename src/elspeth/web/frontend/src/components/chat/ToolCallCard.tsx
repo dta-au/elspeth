@@ -4,6 +4,7 @@ import type { CompositionProposal, CompositionState, ToolCall } from "@/types/ap
 import { Button } from "@/components/ui";
 import { ArgumentFields, buildProposalDiff, ProposalChanges } from "./ProposalDiff";
 import { proposalEffectLabel } from "./proposalEffectLabel";
+import { ProposalSummaryText } from "./ProposalSummaryText";
 import { proposalBaseChanged } from "./actionableProposals";
 import {
   TOOL_CALL_DESCRIPTIONS,
@@ -171,7 +172,7 @@ export function ToolCallCard({
           </code>
         )}
       </header>
-      <p className="tool-call-summary">{proposal.summary}</p>
+      <ProposalSummaryText summary={proposal.summary} className="tool-call-summary" />
       <p className="tool-call-rationale">
         <strong>Why:</strong> {proposal.rationale}
       </p>

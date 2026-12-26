@@ -38,7 +38,7 @@ PROMPT_FILE_CHANGED_MESSAGE = "This prompt file changed since it was reviewed; r
 # The prompt text a card shows.  A structured node's surface also carries the
 # frozen parts skeleton and the requirement linkage of each slot (never a slot
 # value, status, draft or accepted value); the anchor covers all of it.
-_TEXT_SURFACE_KEYS = ("prompt_template", "system_prompt", "queries")
+PROMPT_SURFACE_OPTION_KEYS = ("prompt_template", "system_prompt", "queries", "query_input_mode")
 _PART_KEYS = {"text": {"kind", "text"}, "interpretation_ref": {"kind", "requirement_id"}}
 _REQUIREMENT_SKELETON_KEYS = {"id", "event_id", "user_term"}
 
@@ -171,7 +171,7 @@ def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapsh
         # A snapshot from before the skeleton existed has neither key and verifies.
         if has_parts:
             _verify_review_skeleton(surface[PROMPT_TEMPLATE_PARTS_KEY], surface[INTERPRETATION_REQUIREMENTS_KEY])
-        resolved_surface = {key: deep_thaw(slot) for key, slot in value["authored_surface"].items() if key in _TEXT_SURFACE_KEYS}
+        resolved_surface = {key: deep_thaw(slot) for key, slot in value["authored_surface"].items() if key in PROMPT_SURFACE_OPTION_KEYS}
         marker_paths = {path for path, slot in _surface_slots(value["authored_surface"]) if is_widened_blob_ref(slot) is not None}
         if marker_paths != {binding.field_path for binding in bindings}:
             raise ValueError("prompt review binding set does not match authored markers")
@@ -323,7 +323,7 @@ def resolve_prompt_review_snapshot(
     with no bindings, so every prompt card has a snapshot whose anchor its
     approval must name.
     """
-    authored_surface = {key: deep_thaw(options[key]) for key in _TEXT_SURFACE_KEYS if key in options}
+    authored_surface = {key: deep_thaw(options[key]) for key in PROMPT_SURFACE_OPTION_KEYS if key in options}
     parts = _prompt_parts(options)
     if parts is not None:
         part_rows, requirement_rows = _review_skeleton(parts, parse_interpretation_requirements(options))
