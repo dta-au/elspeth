@@ -78,7 +78,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:df8a01be9589e5c5"
+    source_file_hash: str | None = "sha256:cfe8b477fa6b7b9e"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -290,6 +290,8 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=frozenset(),
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=prospective_resolution,

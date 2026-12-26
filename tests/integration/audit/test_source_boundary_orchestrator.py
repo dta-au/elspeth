@@ -17,7 +17,11 @@ from tests.fixtures.stores import MockPayloadStore
 
 
 def test_orchestrator_records_source_boundary_failure_before_reraising() -> None:
-    """Source boundary violations must be enforced on the production path."""
+    """The engine's check is the net under the sources: a plugin that emits an incomplete row as valid ends the run.
+
+    This source is built by hand and skips ``admit_source_row``, where a real
+    source rejects such a row and goes on (ADR-016).
+    """
     db = LandscapeDB.in_memory()
     payload_store = MockPayloadStore()
 

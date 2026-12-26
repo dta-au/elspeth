@@ -53,11 +53,14 @@ def _loaded_source(
     policy: str,
     fields: list[str] | None = None,
     field_mapping: dict[str, str] | None = None,
+    guaranteed_fields: list[str] | None = None,
 ) -> Iterator[tuple[SourceProtocol, Iterator[SourceRow]]]:
     adapter, format = layout
     schema: dict[str, Any] = {"mode": mode}
     if mode in {"flexible", "fixed"}:
         schema["fields"] = fields if fields is not None else ["known: int"]
+    if guaranteed_fields is not None:
+        schema["guaranteed_fields"] = guaranteed_fields
     options = {"schema": schema, "on_validation_failure": policy}
     if field_mapping is not None:
         options["field_mapping"] = field_mapping

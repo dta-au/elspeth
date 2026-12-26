@@ -317,7 +317,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:71aed896a06f61cd"
+    source_file_hash: str | None = "sha256:21d526724ddda9c3"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -1103,6 +1103,8 @@ class DataverseSource(BaseSource):
                         admitted = admit_source_row(
                             validated,
                             schema_config=self._schema_config,
+                            guaranteed_fields=self.declared_guaranteed_fields,
+                            source_written_fields=frozenset(),
                             builder=self._contract_builder,
                             contract=self.get_schema_contract(),
                             resolution=prospective_resolution,
