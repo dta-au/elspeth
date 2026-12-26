@@ -9,6 +9,10 @@ strings and are ignored; plugin, node type, edge type, coalesce ``policy``
 and ``merge``, and node cardinality are exact. Option values are ignored
 unless an ``option_assertion`` names them.
 
+**A gate's ``on_error`` is left open.** Every gate must name one, but no prompt
+says which, so any choice matches: it draws no edge, and an output that only
+gates' ``on_error`` names is not counted. A transform's ``on_error`` is exact.
+
 **The ``condition_literal`` pseudo-option.** A gate's stratum-defining value
 (``row['amount'] > 1000``) lives in the node's ``condition`` string, not in its
 ``options`` — a committed gate node carries ``options: {}`` — so a plain option
@@ -78,6 +82,23 @@ def _node_extras(node: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(extras))
 
 
+def _outputs_only_for_gate_errors(
+    source: Mapping[str, Any], nodes: Sequence[Mapping[str, Any]], outputs: Sequence[Mapping[str, Any]]
+) -> set[str]:
+    """The names that a gate's ``on_error`` gives and nothing else in the pipeline does."""
+    gate_errors = {str(n["on_error"]) for n in nodes if n.get("node_type") == "gate" and n.get("on_error") is not None}
+    named: set[str] = {str(source.get(key)) for key in ("on_success", "on_validation_failure")}
+    named.update(str(o.get("on_write_failure")) for o in outputs)
+    for n in nodes:
+        named.add(str(n.get("on_success")))
+        if n.get("node_type") != "gate":
+            named.add(str(n.get("on_error")))
+        if isinstance(n.get("routes"), Mapping):
+            named.update(str(conn) for conn in n["routes"].values())
+        named.update(str(conn) for conn in n.get("fork_to") or [])
+    return gate_errors - named
+
+
 def topology_from_pipeline(doc: Mapping[str, Any]) -> Topology:
     """Project args (``source``/``sink_name``) or state (``sources``/``name``) into a Topology."""
     if "sources" in doc and isinstance(doc["sources"], Mapping) and doc["sources"]:
@@ -92,8 +113,11 @@ def topology_from_pipeline(doc: Mapping[str, Any]) -> Topology:
     for n in nodes_in:
         tnodes.append(TNode(str(n.get("node_type")), n.get("plugin"), _node_extras(n)))
     output_index_by_name: dict[str, int] = {}
+    left_open = _outputs_only_for_gate_errors(source_spec, nodes_in, outputs_in)
     for o in outputs_in:
         name = o.get("sink_name") if "sink_name" in o else o.get("name")
+        if str(name) in left_open:
+            continue
         output_index_by_name[str(name)] = len(tnodes)
         tnodes.append(TNode("output", o.get("plugin"), ()))
 
@@ -131,8 +155,9 @@ def topology_from_pipeline(doc: Mapping[str, Any]) -> Topology:
             edges.append((producer_of[str(n["input"])], i, "on_success"))  # id-addressed producer (coalesce → consumer)
         for t in targets(n.get("on_success")):
             edges.append((i, t, "on_success"))
-        for t in targets(n.get("on_error")):
-            edges.append((i, t, "on_error"))
+        if n.get("node_type") != "gate":
+            for t in targets(n.get("on_error")):
+                edges.append((i, t, "on_error"))
         routes = n.get("routes")
         if isinstance(routes, Mapping):
             for conn in routes.values():

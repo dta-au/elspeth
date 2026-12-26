@@ -66,7 +66,7 @@
           "true": "high_value",
           "false": "standard"
         },
-        "on_error": "discard"
+        "on_error": "quarantine"
       },
       {
         "id": "category_gate",
@@ -77,7 +77,7 @@
           "true": "enterprise",
           "false": "commercial"
         },
-        "on_error": "discard"
+        "on_error": "quarantine"
       }
     ],
     "edges": [],

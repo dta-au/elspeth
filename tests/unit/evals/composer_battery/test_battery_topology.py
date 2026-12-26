@@ -134,6 +134,59 @@ def test_sink_plugin_swap_fails() -> None:
     assert not topologies_match(topology_from_pipeline(args), topology_from_pipeline(bad)).ok
 
 
+def _screened_gate_args() -> dict[str, Any]:
+    """One screened gate: a transform and an output for its errors, and two outputs for the gate's routes."""
+    return {
+        "source": {"plugin": "csv", "on_success": "in", "on_validation_failure": "discard", "options": {"path": "r.csv"}},
+        "nodes": [
+            {"id": "t", "node_type": "transform", "plugin": "passthrough", "input": "in", "on_success": "g", "on_error": "errors"},
+            {
+                "id": "g1",
+                "node_type": "gate",
+                "input": "g",
+                "condition": "True",
+                "routes": {"true": "a", "false": "b"},
+                "on_error": "discard",
+            },
+        ],
+        "outputs": [{"sink_name": name, "plugin": "csv", "on_write_failure": "discard"} for name in ("a", "b", "errors")],
+    }
+
+
+def _with_gate_error_output(plugin: str) -> dict[str, Any]:
+    args = _screened_gate_args()
+    args["nodes"][1]["on_error"] = "unroutable"
+    args["outputs"].append({"sink_name": "unroutable", "plugin": plugin, "on_write_failure": "discard"})
+    return args
+
+
+def test_the_choice_for_rows_a_gate_cannot_route_is_left_open() -> None:
+    """No prompt says where they go: discarding them, an existing output and one more output are all right."""
+    expected = topology_from_pipeline(_screened_gate_args())
+    existing = _screened_gate_args()
+    existing["nodes"][1]["on_error"] = "errors"
+    for chosen in (existing, _with_gate_error_output("csv"), _with_gate_error_output("json")):
+        for shape in (chosen, _as_state(chosen)):
+            result = topologies_match(expected, topology_from_pipeline(shape))
+            assert result.ok, result.reason
+
+
+def test_only_the_gates_own_choice_is_left_open() -> None:
+    expected = topology_from_pipeline(_screened_gate_args())
+    transform_discards = _screened_gate_args()
+    transform_discards["nodes"][0]["on_error"] = "discard"
+    unused_output = _with_gate_error_output("csv")
+    unused_output["nodes"][1]["on_error"] = "discard"
+    also_a_route = _with_gate_error_output("csv")
+    also_a_route["nodes"][1]["routes"]["false"] = "unroutable"
+    also_for_the_transform = _with_gate_error_output("csv")
+    also_for_the_transform["nodes"][0]["on_error"] = "unroutable"
+    also_for_the_source = _with_gate_error_output("csv")
+    also_for_the_source["source"]["on_validation_failure"] = "unroutable"
+    for wrong in (transform_discards, unused_output, also_a_route, also_for_the_transform, also_for_the_source):
+        assert not topologies_match(expected, topology_from_pipeline(wrong)).ok
+
+
 def test_swapped_route_wiring_between_two_gates_fails() -> None:
     """Two same-typed gates, three distinguishable sinks; which gate reaches which typed sink is structure.
     (Renaming connection names alone is NOT a different graph — that would be a label test.)"""
