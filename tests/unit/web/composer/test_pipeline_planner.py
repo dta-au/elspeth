@@ -115,7 +115,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code
-from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
+from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema, canonical_set_pipeline_validator
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
 from elspeth.web.composer.visible_tool_event import visible_response_gap
 from elspeth.web.config import WebSettings
@@ -1190,6 +1190,74 @@ def test_planner_palette_is_pinned_read_only_and_terminal_schema_is_exact() -> N
     serialized = canonical_json(terminal)
     assert "rationale" not in serialized
     assert '"base"' not in serialized
+
+
+@pytest.mark.parametrize(
+    ("aids", "expected_aids"),
+    [
+        ((), {}),
+        (("model.catalog",), {"model_catalog": "authoring_aids"}),
+        (("expression.grammar",), {"expression_grammar": "authoring_aids"}),
+        (("model.catalog", "expression.grammar"), {"model_catalog": "authoring_aids", "expression_grammar": "authoring_aids"}),
+    ],
+    ids=["neither", "catalog", "grammar", "both"],
+)
+def test_planner_information_provider_payload(aids: tuple[str, ...], expected_aids: dict[str, str]) -> None:
+    manifest = pipeline_planner.PlannerInformationManifest(supplied=frozenset({"pipeline.current", "catalog.selection", *aids}))
+    unresolved = [f"plugin.schema:transform/{name}" for name in ("a", "b", "c", "d", "e", "f", "g", "h")]
+    payload = manifest.provider_payload(
+        discoverable_classes=("plugin.schema", "plugin.assistance"),
+        unresolved_keys=frozenset(reversed(unresolved)),
+    )
+    expected = {
+        "supplied": {"pipeline_state": "current_projection", "plugin_selection": "policy_snapshot", **expected_aids},
+        "discoverable_classes": ["plugin.schema", "plugin.assistance"],
+        "unresolved": unresolved,
+        "discovery_usage": (
+            "Batch independent discovery calls. For pages of one blob, follow returned next_offset_chars "
+            "with expected_content_hash sequentially; never guess later offsets."
+        ),
+    }
+    assert payload == expected
+    assert json.dumps(payload) == json.dumps(expected)
+
+
+def test_terminal_call_not_alone_feedback_exact_json() -> None:
+    feedback = pipeline_planner._terminal_call_not_alone_feedback()
+    assert json.dumps(feedback) == (
+        '{"success": false, "error_code": "terminal_call_not_alone", "message": "emit_pipeline_proposal must be the only tool call '
+        'in its turn. No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone."}'
+    )
+    assert canonical_json(feedback) == (
+        '{"error_code":"terminal_call_not_alone","message":"emit_pipeline_proposal must be the only tool call in its turn. '
+        'No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone.","success":false}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"provider": "example/", "limit": 2}, ('model.catalog.list:["example/",2]', 'model.catalog.complete:"example/"')),
+        ({"provider": "example/", "limit": 1}, ('model.catalog.list:["example/",1]',)),
+        ({}, ("model.catalog.summary",)),
+        ({"provider": "openrouter/"}, ('model.catalog.list:["openrouter",50]', 'model.catalog.complete:"openrouter"')),
+    ],
+    ids=["complete", "truncated", "omitted-provider", "openrouter"],
+)
+def test_resolved_model_discovery_information_keys(
+    arguments: dict[str, object], expected: tuple[str, ...], tool_context: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from elspeth.web.composer.tools import generation
+    from tests.unit.web.composer.test_admitted_arguments import _bind
+
+    monkeypatch.setattr(generation, "read_litellm_model_list", lambda: ["example/a", "example/b", "openrouter/example/c"])
+    monkeypatch.setattr(generation, "get_catalog_values", lambda _catalog: frozenset({"example/c"}))
+    result = call_declared_tool("list_models", arguments, _empty_state(), tool_context)
+    assert result.success
+    admitted = admit_discovery_result("list_models", result)
+    projection = _bind("list_models", arguments).admitted_arguments
+    assert projection is not None
+    assert pipeline_planner._resolved_discovery_information_keys("list_models", projection, admitted) == expected
 
 
 def test_whole_attachment_discovery_is_audited_as_blob_content() -> None:
@@ -4755,6 +4823,25 @@ def test_structural_schema_feedback_never_echoes_authored_keys_or_values(tmp_pat
     encoded = canonical_json(violations)
     assert canary not in encoded
     assert "PRIVATE_REJECTED_VALUE" not in encoded
+
+
+def test_required_schema_errors_name_their_fields_in_plain_json_containers() -> None:
+    validator = canonical_set_pipeline_validator()
+    assert json.loads(json.dumps(validator.schema)) == validator.schema
+
+    errors = [error for error in validator.iter_errors({"nodes": [{}]}) if error.validator == "required"]
+
+    assert {tuple(error.absolute_path) for error in errors} == {(), ("nodes", 0)}
+    assert all(type(error.validator_value) is list and type(error.instance) is dict for error in errors)
+    violations, withheld = pipeline_planner._structural_schema_violations(errors)
+    assert [violation["path"] for violation in violations] == [
+        "nodes/index/id",
+        "nodes/index/node_type",
+        "nodes/index/input",
+        "edges",
+        "outputs",
+    ]
+    assert withheld == 0
 
 
 def test_required_schema_feedback_deduplicates_missing_names_and_counts_omissions(tmp_path: Path) -> None:

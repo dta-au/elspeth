@@ -869,10 +869,9 @@ files:
     Mapping[str, Any]: 2
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/pipeline_planner.py:
-    Mapping[str, Any]: 12
-    dict[str, Any]: 11
-    dict[str, object]: 2
-    mapping[str, JsonValue]: 1
+    Mapping[str, Any]: 10
+    UnparsedObject: 1
+    dict[str, Any]: 10
   src/elspeth/web/composer/pipeline_proposal.py:
     Mapping[str, Any]: 9
     dict[str, Any]: 1
@@ -891,8 +890,6 @@ files:
   src/elspeth/web/composer/protocol.py:
     Mapping[str, object]: 1
   src/elspeth/web/composer/provider_context.py:
-    mapping[str, JsonValue]: 2
-  src/elspeth/web/composer/provider_discovery_response.py:
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/provider_gateway.py:
     Mapping[str, Any]: 2
@@ -1181,14 +1178,14 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 653
+  Mapping[str, Any]: 651
   Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
   PluginOptions: 3
-  UnparsedObject: 0
+  UnparsedObject: 1
   boundary: 66
-  dict[str, Any]: 818
-  dict[str, object]: 386
-  mapping[str, JsonValue]: 222
+  dict[str, Any]: 817
+  dict[str, object]: 384
+  mapping[str, JsonValue]: 219
   mapping[str, wider Any]: 18
-  soft: 2235
+  soft: 2231
