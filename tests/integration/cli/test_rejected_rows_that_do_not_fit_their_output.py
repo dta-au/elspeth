@@ -309,6 +309,26 @@ def test_an_output_that_must_keep_every_row_ends_the_run_and_drops_none(tmp_path
     assert "sink_discarded" not in _errors_by_end(root)
 
 
+def test_a_later_output_that_ends_the_run_is_named_after_an_earlier_one_discarded_a_row(tmp_path: Path) -> None:
+    """``bad`` discards the rejected row, then ``out`` refuses a row it must keep: the report names that and counts both rows."""
+    root = tmp_path / "run"
+    settings = _settings(root, "csv", fallback=None)
+    (root / "in.jsonl").write_text('{"name": "no id"}\n{"id": null, "name": "accepted"}\n', encoding="utf-8")
+    config = yaml.safe_load(settings.read_text(encoding="utf-8"))
+    config["sources"]["rows"]["options"]["schema"] = {"mode": "observed", "guaranteed_fields": ["id"]}
+    config["sinks"]["out"]["options"] |= {"require_all_rows": True, "schema": _TYPED}
+    # The outputs are written in the order of the settings.
+    config["sinks"] = {name: config["sinks"][name] for name in ("bad", "out")}
+    settings.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    result = runner.invoke(app, ["run", "--settings", str(settings), "--execute", "--format", "json"])
+
+    assert (result.exit_code, _status(root)) == (4, "failed"), result.output
+    assert "require_all_rows=true" in result.output
+    completed = [json.loads(line) for line in result.output.splitlines() if line.startswith("{") and "run_completed" in line]
+    assert [(event["total_rows"], event["failed"], event["quarantined"]) for event in completed] == [(2, 1, 1)]
+
+
 def test_a_field_in_header_spelling_is_a_wrong_setting_and_no_misfit(tmp_path: Path) -> None:
     """The rejected row carries ``id``, ``bad`` asks for ``Id``: dropping every such row would hide the mistake."""
     root = tmp_path / "run"
