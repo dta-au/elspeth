@@ -3206,10 +3206,12 @@ def _always_evaluated(node: ast.AST) -> Iterator[ast.AST]:
 def _fields_that_prevent_evaluation(tree: ast.Expression, row: PipelineRow) -> Iterator[tuple[str | None, ExpressionEvaluationKind]]:
     for node in _always_evaluated(tree.body):
         match node:
-            case ast.BinOp(left=left, op=ast.Div() | ast.FloorDiv() | ast.Mod(), right=right) if _is_number(left) and _is_number(right):
-                divisor = right.operand if isinstance(right, ast.UnaryOp) else right
-                if isinstance(divisor, ast.Constant) and divisor.value == 0:
-                    yield None, "division_by_zero"
+            case ast.BinOp(
+                left=left,
+                op=ast.Div() | ast.FloorDiv() | ast.Mod(),
+                right=ast.Constant(value=0) | ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=ast.Constant(value=0)),
+            ) if _is_number(left):
+                yield None, "division_by_zero"
             case ast.Subscript():
                 name = _row_field_name(node)
                 if name is not None and name not in row:
@@ -3588,6 +3590,9 @@ class _TransformProof:
     written: Mapping[str, str | None]
     passes_through_input: bool
     removed_input_fields: frozenset[str]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "written")
 
 
 def _probe_written_field_types(plugin: str, options: Mapping[str, Any]) -> _TransformProof | None:
