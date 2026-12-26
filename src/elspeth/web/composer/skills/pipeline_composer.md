@@ -1253,7 +1253,8 @@ a gate:
   term is valid only on a gate. Changing the condition, route destinations,
   fork targets or `on_error` reopens the review. Leaving
   the requirement out of a later write does not settle it; only the user does,
-  on the card.
+  on the card. When you make another kind of step out of a decided step, leave
+  its decision row out: the write is refused with it.
 - State the gate's condition and each route's destination in your stage reply,
   in the user's terms, so the routing decision is visible before review.
 

@@ -877,6 +877,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a batch and that its `on_error` output refused. They still leave out a row that failed at a gate.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
+- With PostgreSQL and the `psycopg2` driver (an audit database URL that begins with `postgresql://` or `postgresql+psycopg2://`),
+  a run no longer fails when one output takes more than 1,000 rows in one write. It ended with exit code 4 before that write
+  reached the output, and so did its resume. The `psycopg` driver was not affected.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.
@@ -1500,6 +1503,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An import refuses, with status 400 and the name of the component, a pipeline decision review whose term is not
   registered, and a review block on a sink. Such a pipeline was saved, and the session then refused to load or to
   change it.
+- A gate, web request identity or prompt shield decision stays on its own kind of step: a Composer change that makes
+  another kind of step out of that one is taken only without the decision's `interpretation_requirements` entry.
 - An upload whose file name holds a NUL character is refused with the answer for an invalid file name. It ended as a
   server error.
 - `elspeth-composer` names the extras it needs, `mcp` and `webui`, when one of them is not installed. The guide named
