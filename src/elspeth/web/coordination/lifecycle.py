@@ -649,15 +649,24 @@ def _report_given_up(
     obligation: ExecutionAcquisitionObligation, *, at: Literal["start", "close"], error: BaseException, look: _StoreLook
 ) -> None:
     unreported = obligation.registry.take_given_up_report(obligation.session_id, time.monotonic(), every_seconds=_GIVEN_UP_REPORT_SECONDS)
-    if unreported:
+    for session_id, count in unreported.items():
+        if session_id != obligation.session_id:
+            slog.error(
+                "session_operation.execution_lease_given_up",
+                session_id=str(session_id),
+                at="earlier",
+                given_up_since_last_report=count,
+                operator_action="the last line about this session names the cause",
+            )
+            continue
         # exc_info is deliberately omitted: SQLAlchemy cause chains carry the
         # database URL.
         slog.error(
             "session_operation.execution_lease_given_up",
-            session_id=str(obligation.session_id),
+            session_id=str(session_id),
             at=at,
             exc_class=type(error).__name__,
-            given_up_since_last_report=unreported,
+            given_up_since_last_report=count,
             look="answered" if look.answered else "unanswered",
             operator_action=(
                 "check the session store: it can be read, but a run's lease statement got no usable answer"

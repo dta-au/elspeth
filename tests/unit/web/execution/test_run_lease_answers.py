@@ -1385,14 +1385,45 @@ async def test_a_given_up_lease_is_reported_with_its_session_and_once_a_minute_f
             # The minute is over for the first session.
             monkeypatch.setattr(lifecycle, "_GIVEN_UP_REPORT_SECONDS", 0.0)
             await give_up(first)
+            monkeypatch.setattr(lifecycle, "_GIVEN_UP_REPORT_SECONDS", 60.0)
+            await give_up(first)
+            monkeypatch.setattr(lifecycle, "_GIVEN_UP_REPORT_SECONDS", 0.0)
+            await give_up(other)
         reports = [entry for entry in logs if entry["event"] == "session_operation.execution_lease_given_up"]
         assert [(entry["log_level"], entry["at"], entry["session_id"], entry["given_up_since_last_report"]) for entry in reports] == [
             ("error", "start", str(first), 1),
             ("error", "start", str(other), 1),
             ("error", "start", str(first), 2),
+            # Given up within its minute, and said once that is over and another session reports.
+            ("error", "earlier", str(first), 1),
+            ("error", "start", str(other), 1),
         ]
-        assert registry._given_up_reports.keys() == {first}
+        assert registry._given_up_reports.keys() == {other}
         assert registry._failures == [] and not _recovery_requested(registry)
+
+
+@pytest.mark.asyncio
+async def test_a_sessions_given_up_leases_are_all_counted_when_another_session_reports_first(
+    execution_fixture: ExecutionTestCustody,
+) -> None:
+    """A session's minute is over and another one reports: what the first still has to say is said then, and its entry goes."""
+    first, other = uuid4(), uuid4()
+    async with _registry(execution_fixture) as registry:
+        told = [
+            registry.take_given_up_report(session_id, now, every_seconds=60.0)
+            for session_id, now in (
+                (first, 0.0),
+                (first, 10.0),
+                (other, 61.0),
+                (first, 62.0),
+                (first, 63.0),
+                (first, 122.0),
+                (other, 300.0),
+            )
+        ]
+        assert told == [{first: 1}, {}, {first: 1, other: 1}, {first: 1}, {}, {first: 2}, {other: 1}]
+        # Nothing stays of a session whose minute is over.
+        assert registry._given_up_reports.keys() == {other}
 
 
 # ---- no free worker -----------------------------------------------------------------------------
