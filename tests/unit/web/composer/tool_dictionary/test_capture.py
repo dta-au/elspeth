@@ -14,30 +14,19 @@ from scripts.cicd.composer_tool_page import PAGE_PATH
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, parse_entry_text
+from tests.unit.web.composer.tool_dictionary.binder import BYTE_TEST, FRAMING_TESTS
 from tests.unit.web.composer.tool_dictionary.capture import audit_observations, write_candidate
-from tests.unit.web.composer.tool_dictionary.test_base import _REPLACED_ENTRY, _WITNESS_PATH, _envelope, _git, _repo
+from tests.unit.web.composer.tool_dictionary.test_base import _WITNESS_PATH, _envelope, _git, _repo, _stated_case, _with_cases
 
 _TOOL = ToolId("set_metadata")
 _CASE = "empty_patch"
 _VARIANT = "direct.default"
 _RAW = _envelope(_VARIANT)
-_CLAIM = _REPLACED_ENTRY.replace(
-    "    cases: []",
-    """    cases:
-      - id: empty_patch
-        recipe: ready
-        assertion: metadata_empty_patch
-        inputs:
-          semantic_json: '{}'
-        observation_bindings:
-          - case_id: empty_patch
-            variant_id: direct.default""",
-)
+_CLAIM = _with_cases(_stated_case(_CASE, _VARIANT), f"      - id: {_CASE}\n")
 
 
-def test_dictionary_command_checks_the_index_and_approved_cases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def _checkout(tmp_path: Path) -> tuple[Path, Path]:
+    """A repository with the real claims, approved files and page, and with the code and the tests that they cite."""
     root = Path(__file__).resolve().parents[5]
     repo, _ = _repo(tmp_path, baseline=None)
     config = Path("config/cicd")
@@ -49,7 +38,7 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     composer = Path("src/elspeth/web/composer")
     shutil.copytree(root / composer, repo / composer, ignore=shutil.ignore_patterns("__pycache__"))
     texts = [entry.read_text(encoding="utf-8") for entry in (root / config / "composer-tool-contracts").rglob("*.yaml")]
-    tests = {path for text in texts for path in re.findall(r"tests/[\w/]+\.py", text)}
+    tests = {BYTE_TEST.partition("::")[0], FRAMING_TESTS} | {path for text in texts for path in re.findall(r"tests/[\w/]+\.py", text)}
     modules = {f"src/{name.replace('.', '/')}.py" for text in texts for name in re.findall(r"module: (elspeth\.[\w.]+)", text)}
     for cited in sorted(tests | modules):
         (repo / cited).parent.mkdir(parents=True, exist_ok=True)
@@ -57,10 +46,17 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     public = repo / PAGE_PATH
     public.parent.mkdir(parents=True)
     shutil.copyfile(root / PAGE_PATH, public)
-    monkeypatch.setattr(sys, "path", sys.path.copy())
     # Reviewed claims name the placeholder that they replaced, so that the base has to hold the dictionary.
-    _git(repo, "add", "--", str(config))
+    _git(repo, "add", "--", str(config), "tests/fixtures")
     _git(repo, "commit", "-qm", "reviewed claims")
+    return repo, public
+
+
+def test_dictionary_command_checks_the_index_and_approved_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, public = _checkout(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
     assert main(args) == 0
     capsys.readouterr()
@@ -82,11 +78,47 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     assert "orphan" in capsys.readouterr().err
     orphan.unlink()
     assert main(args) == 0
-    shared = repo / config / "composer-tool-contracts/shared.yaml"
+    # Without these two tests the approved files and the shared exception are held to nothing.
+    for name, test in ((BYTE_TEST, "test_an_approved_file_shows"), (FRAMING_TESTS, "test_identifiable_framing")):
+        path = repo / name.partition("::")[0]
+        whole = path.read_text(encoding="utf-8")
+        for changed in (
+            None,
+            whole.replace(f"def {test}", "def test_nothing"),
+            whole.replace(f"async def {test}", f"@pytest.mark.skip\nasync def {test}"),
+        ):
+            assert changed != whole
+            path.unlink() if changed is None else path.write_text(changed, encoding="utf-8")
+            assert main(args) == 1
+            assert re.search(r"names a test that (does not exist|is not run)", capsys.readouterr().err)
+        path.write_text(whole, encoding="utf-8")
+    assert main(args) == 0
+    shared = repo / "config/cicd/composer-tool-contracts/shared.yaml"
     shared.write_text(shared.read_text(encoding="utf-8").replace("Web sends feedback.", "Web sends no feedback."), encoding="utf-8")
     capsys.readouterr()
     assert main(args) == 1
     assert "shared claim meaning changed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("weaker", [True, False], ids=["weaker", "equal"])
+def test_dictionary_command_compares_a_successor_with_what_it_replaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], weaker: bool
+) -> None:
+    repo, _ = _checkout(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    path = repo / "config/cicd/composer-tool-contracts/get_expression_grammar.yaml"
+    before, _, row = path.read_text(encoding="utf-8").partition("  - id: refusal.instruction\n")
+    row, following, after = row.partition("  - id: ")
+    named = "    assertion: instruction_followed\n"
+    assert named in row
+    replaced = "    replaces:\n      - {namespace: get_expression_grammar, claim_id: refusal.instruction}\n"
+    row = row.replace(named, ("    assertion: argument_refusal\n" if weaker else named) + replaced)
+    path.write_text(f"{before}  - id: refusal.repaired\n{row}{following}{after}", encoding="utf-8")
+    args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
+    assert main(args) == (1 if weaker else 0)
+    if weaker:
+        fault = "takes the place of get_expression_grammar/refusal.instruction and proves less: refusal.repaired"
+        assert fault in capsys.readouterr().err
 
 
 def test_candidates_are_exclusive_and_never_approved_by_the_writer(tmp_path: Path) -> None:

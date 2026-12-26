@@ -10,7 +10,7 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from tests.unit.web.composer.tool_dictionary.case_groups import GROUPS
 from tests.unit.web.composer.tool_dictionary.case_groups.base import CaseGroup
-from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_suite import REFERENCE_CASES, observe_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -94,11 +94,11 @@ async def test_composite_reference_order_and_repeatability(tmp_path: Path) -> No
         "mcp",
     )
     assert tuple(item.ref for item in variants) == tuple(ObservationRef(tool, "extra", variant) for variant in expected)
-    baseline = case_bytes(tool, "extra", "test", variants)
+    baseline = case_bytes(tool, "extra", REVISION, variants)
     repeated = await observe_case(snapshot, tmp_path / "different-directory", tool, "extra")
-    assert_observed(baseline, tool, "extra", "test", repeated)
+    assert_observed(baseline, tool, "extra", REVISION, repeated)
     with pytest.raises(AssertionError, match="observation differs"):
-        assert_observed(baseline, tool, "extra", "test", repeated[::-1])
+        assert_observed(baseline, tool, "extra", REVISION, repeated[::-1])
 
 
 @pytest.mark.asyncio

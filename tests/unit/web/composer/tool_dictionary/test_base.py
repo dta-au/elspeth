@@ -24,10 +24,13 @@ from elspeth.web.composer.tool_dictionary.records import (
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     ClaimOwner,
     EntryDocument,
+    ExcusedRun,
     ImplementationBasis,
     InventoryClaim,
     Replacement,
     ReviewedClaim,
+    StatedCall,
+    StatedRun,
     parse_backlog_text,
     parse_entry,
     parse_entry_text,
@@ -68,10 +71,14 @@ def _envelope(*variants: str, tool: str = "set_metadata", case_id: str = "empty_
         "schema_version": 1,
         "tool": tool,
         "case_id": case_id,
-        "observed_on": "synthetic",
+        "observed_on": "0" * 40,
         "variants": [{"variant_id": variant} for variant in variants],
     }
     return json.dumps(body).encode("utf-8")
+
+
+def _observed_on(value: bytes) -> bytes:
+    return _envelope("direct.default").replace(b'"observed_on": "' + b"0" * 40 + b'"', b'"observed_on": ' + value)
 
 
 def _metadata_snapshot() -> RegistrarSnapshot:
@@ -402,6 +409,50 @@ def test_g4_many_to_one_merge_accepted(tmp_path: Path) -> None:
     assert comparison.removed == frozenset({"set_metadata/qualification.complete", "set_metadata/effects.previous"})
 
 
+@pytest.mark.parametrize(
+    ("old", "changes", "cause"),
+    [
+        ("set_metadata/effects.previous", {}, None),
+        ("set_metadata/effects.previous", {"kind: effects": "kind: refusal"}, "of its own tool and kind"),
+        ("list_sources/effects.previous", {}, "of its own tool and kind"),
+        # A tool that is gone keeps no entry. What it still owed goes to another tool.
+        ("gone/effects.previous", {}, None),
+        ("gone/effects.previous", {"kind: effects": "kind: refusal"}, "of its own tool and kind"),
+        # Nobody has reviewed the placeholder yet, so that any kind of claim may take its place.
+        ("set_metadata/qualification.complete", {"kind: effects": "kind: refusal"}, None),
+    ],
+    ids=["same-kind", "other-kind", "other-tool", "tool-gone", "tool-gone-other-kind", "placeholder"],
+)
+def test_a_claim_takes_the_place_of_one_of_its_own_kind(tmp_path: Path, old: str, changes: dict[str, str], cause: str | None) -> None:
+    tool, _, old_id = old.partition("/")
+    rows = (_INVENTORY_ROW, _reviewed_row("effects.previous"))
+    repo, _ = _repo(tmp_path, baseline=_backlog_bytes("qualification.complete"), entry_text=_entry_text(*rows))
+    for name in ("list_sources", "gone"):
+        text = _entry_text(_reviewed_row("effects.previous")).replace("namespace: set_metadata", f"namespace: {name}")
+        (repo / f"config/cicd/composer-tool-contracts/{name}.yaml").write_text(text, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "other tools")
+    row = _reviewed_row("effects.single", old_id).replace("      - namespace: set_metadata", f"      - namespace: {tool}")
+    for before, after in changes.items():
+        row = row.replace(before, after)
+    kept = rows if tool != "set_metadata" else tuple(text for text in rows if f"id: {old_id}\n" not in text)
+    current = parse_entry_text(_entry_text(*kept, row), "set_metadata")
+    emptied = "schema_version: 1\nnamespace: list_sources\nclaims: []\n"
+    entries = (current, *((parse_entry_text(emptied, "list_sources"),) if tool == "list_sources" else ()))
+    backlog = _backlog_bytes(*([] if old_id == "qualification.complete" else ["qualification.complete"]), "effects.single")
+    base = _git(repo, "rev-parse", "HEAD")
+    if cause is not None:
+        with pytest.raises(ValueError, match=cause):
+            compare_named_base(repo, base, backlog, current_entries=entries)
+        return
+    found = compare_named_base(repo, base, backlog, current_entries=entries).successions
+    # A replaced review is handed on, so that its proof can be compared. A placeholder has none, and a tool that is gone owes none.
+    compared = old == "set_metadata/effects.previous"
+    assert [(item.tool.value, item.old.id, item.new) for item in found] == (
+        [("set_metadata", "effects.previous", ("effects.single",))] if compared else []
+    )
+
+
 @pytest.mark.parametrize("invalid_last", [True, False], ids=["invalid-last", "invalid-first"])
 def test_g4_many_to_one_with_one_old_absent_from_base_refused(tmp_path: Path, invalid_last: bool) -> None:
     repo, base = _repo(tmp_path)
@@ -674,7 +725,11 @@ def test_g4_witness_names_all_missing_variants_in_request_order(tmp_path: Path, 
         (_envelope("direct.default").replace(b'"variant_id"', b'"extra": 1, "variant_id"'), r"empty_patch: unexpected or missing"),
         (_envelope("direct.default").replace(b'"tool"', b'"case_id": "empty_patch", "tool"'), r"empty_patch: duplicate JSON object key$"),
         (_envelope("direct.default").replace(b'"variant_id"', b'"steps": [NaN], "variant_id"'), r"empty_patch: non-JSON constant NaN$"),
-        (_envelope("direct.default").replace(b'"observed_on": "synthetic"', b'"observed_on": 7'), r"empty_patch: expected nonempty"),
+        (_observed_on(b"7"), r"empty_patch: expected nonempty"),
+        (_observed_on(b'"synthetic"'), r"empty_patch: observed_on is not a commit$"),
+        (_observed_on(b'"528B9BF543A860D594908CC1DA1CD4021959C846"'), r"empty_patch: observed_on is not a commit$"),
+        (_observed_on(b'"528b9bf543"'), r"empty_patch: observed_on is not a commit$"),
+        (_envelope("direct.default").replace(b'"observed_on": ', b'"seen_on": '), r"empty_patch: unexpected or missing"),
     ],
     ids=[
         "duplicate-variant",
@@ -690,6 +745,10 @@ def test_g4_witness_names_all_missing_variants_in_request_order(tmp_path: Path, 
         "duplicate-json-key",
         "nan-constant",
         "observed-on-not-string",
+        "observed-on-a-word",
+        "observed-on-capitals",
+        "observed-on-shortened",
+        "observed-on-nothing",
     ],
 )
 def test_g4_schema_forbidden_witness_refused(tmp_path: Path, reader: str, witness: bytes, cause: str) -> None:
@@ -704,34 +763,38 @@ def test_g4_duplicate_requested_witness_variant_refused(tmp_path: Path, reader: 
         _witness_entry(tmp_path, reader, _envelope("direct.default", "web.none"), "web.none", "web.none")
 
 
-def _case_row(case: str, variant: str) -> str:
-    return (
-        f"      - id: {case}\n        recipe: patch\n        assertion: applied\n"
-        "        inputs:\n          semantic_json: '{}'\n        observation_bindings:\n"
-        f"          - {{case_id: empty_patch, variant_id: {variant}}}\n"
+_ADMITTED = "        calls:\n          - {sends: '{}', outcome: admitted}\n"
+
+
+def _stated_case(case: str, *variants: str) -> str:
+    return f"  - id: {case}\n    recipe: observe_case\n    runs:\n" + "".join(
+        f"      - variants: [{variant}]\n{_ADMITTED}" for variant in variants
     )
+
+
+def _with_cases(stated: str, cited: str) -> str:
+    """The entry with these cases at its head, and with this list of citations in its one claim."""
+    return _REPLACED_ENTRY.replace("claims:\n", f"cases:\n{stated}claims:\n", 1).replace("    cases: []\n", f"    cases:\n{cited}")
 
 
 @pytest.mark.parametrize("reader", _READERS)
 @pytest.mark.parametrize(
-    ("case_id", "exception_id", "variant", "cause"),
+    ("cited", "stated", "exception_id", "variant", "cause"),
     [
-        ("other", "second", "web.none", None),
-        ("patch", "second", "web.none", "duplicate case id: set_metadata/effects.empty_patch: patch"),
-        ("other", "observed_mismatch", "web.none", "duplicate exception id: set_metadata/effects.empty_patch: observed_mismatch"),
-        ("other", "second", "direct.default", "duplicate observation binding: patch: empty_patch/direct.default"),
+        ("other", "other", "second", "web.none", None),
+        ("patch", "other", "second", "web.none", "duplicate case id: set_metadata/effects.empty_patch: patch"),
+        ("other", "patch", "second", "web.none", "duplicate case id: set_metadata"),
+        ("other", "other", "observed_mismatch", "web.none", "duplicate exception id: set_metadata/effects.empty_patch: observed_mismatch"),
+        ("other", "other", "second", "direct.default", "duplicate run: patch/direct.default"),
     ],
-    ids=["distinct", "duplicate-case", "duplicate-exception", "duplicate-binding"],
+    ids=["distinct", "duplicate-citation", "duplicate-case", "duplicate-exception", "duplicate-run"],
 )
-def test_g4_claim_identities(tmp_path: Path, reader: str, case_id: str, exception_id: str, variant: str, cause: str | None) -> None:
-    cases = (
-        _case_row("patch", "direct.default")
-        + f"          - {{case_id: empty_patch, variant_id: {variant}}}\n"
-        + "          - {case_id: another_patch, variant_id: direct.default}\n"
-        + _case_row(case_id, "web.none")
-    )
+def test_g4_claim_identities(
+    tmp_path: Path, reader: str, cited: str, stated: str, exception_id: str, variant: str, cause: str | None
+) -> None:
     exceptions = _EXCEPTION + _exception_rows("web.none").removeprefix("    exceptions:\n").replace("observed_mismatch", exception_id)
-    text = _REPLACED_ENTRY.replace("    cases: []\n", "    cases:\n" + cases) + exceptions
+    cases = _stated_case("patch", "direct.default", variant) + _stated_case(stated, "web.none")
+    text = _with_cases(cases, f"      - id: patch\n      - id: {cited}\n") + exceptions
     repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, witness=_envelope("direct.default", "web.none"))
     read = base_witness_reader(repo, base) if reader == "blob" else None
     if cause is not None:
@@ -744,7 +807,65 @@ def test_g4_claim_identities(tmp_path: Path, reader: str, case_id: str, exceptio
     assert isinstance(claim, ReviewedClaim)
     assert [case.id for case in claim.cases] == ["patch", "other"]
     assert [exception.id for exception in claim.exceptions] == ["observed_mismatch", "second"]
-    assert len(claim.cases[0].observation_bindings) == 3
+    assert [run.variant_id for run in claim.cases[0].runs] == ["direct.default", "web.none"]
+
+
+_CITED = "      - id: patch\n"
+_EXCUSED = "        silent:\n          - {variants: [direct.default], reason: It has no wire.}\n"
+
+
+@pytest.mark.parametrize(
+    ("stated", "cited", "cause"),
+    [
+        (_stated_case("patch", "direct.default"), _CITED, None),
+        (_stated_case("patch", "direct.default"), _CITED + _EXCUSED, None),
+        (_stated_case("patch", "direct.default"), "      - id: other\n", "does not state: other"),
+        (_stated_case("patch", "direct.default") + _stated_case("other", "web.none"), _CITED, r"no claim cites the case: .*\['other'\]"),
+        (_stated_case("patch", "web.none"), _CITED + _EXCUSED, "excuse for a run that is not in the case"),
+        (_stated_case("patch", "direct.default"), _CITED + _EXCUSED + _EXCUSED.partition("\n")[2], "or that has one already"),
+        (_stated_case("patch", "direct.default"), _CITED + _EXCUSED.replace("It has no wire.", "' '"), "expected nonempty"),
+        (_stated_case("patch", "direct.default").replace("admitted", "refused"), _CITED, "refused with a code"),
+        (_stated_case("patch", "direct.default").replace("admitted", "admitted, code: x"), _CITED, "refused with a code"),
+        (_stated_case("patch", "direct.default").replace("admitted", "unknown"), _CITED, "refused with a code"),
+        (_stated_case("patch", "direct.default").replace(", outcome: admitted", ""), _CITED, "unexpected or missing"),
+        (_stated_case("patch", "direct.default").replace("'{}'", "'{'"), _CITED, "Expecting property name"),
+        (
+            _stated_case("patch", "direct.default").replace("          - {sends: '{}', outcome: admitted}\n", "          []\n"),
+            _CITED,
+            "without a call",
+        ),
+        (_stated_case("patch", ""), _CITED, "names no run"),
+        (_stated_case("patch").replace("runs:", "runs: []"), _CITED, "a case without a run"),
+    ],
+    ids=[
+        "stated",
+        "excused",
+        "unknown",
+        "unused",
+        "excuse-for-no-run",
+        "excused-twice",
+        "excuse-without-a-reason",
+        "refused-without-a-code",
+        "admitted-with-a-code",
+        "third-outcome",
+        "no-outcome",
+        "no-json",
+        "no-call",
+        "no-variant",
+        "no-run",
+    ],
+)
+def test_a_case_states_what_each_run_sends_and_what_comes_of_it(stated: str, cited: str, cause: str | None) -> None:
+    text = _with_cases(stated, cited)
+    if cause is not None:
+        with pytest.raises(ValueError, match=cause):
+            parse_entry_text(text, "set_metadata")
+        return
+    (claim,) = parse_entry_text(text, "set_metadata").claims
+    assert isinstance(claim, ReviewedClaim)
+    (case,) = claim.cases
+    assert case.runs == (StatedRun("direct.default", (StatedCall("{}", None),)),)
+    assert case.excused == ((ExcusedRun("direct.default", "It has no wire."),) if cited != _CITED else ())
 
 
 _SHARED_CLAIM = (
@@ -859,10 +980,7 @@ def test_g4_a_claim_about_a_whole_answer_is_held_by_a_named_test(change: str) ->
     if change == "no-test":
         text = text.replace(_TURN_TEST, "offered_calls_run")
     else:
-        text += (
-            "    cases:\n      - id: read\n        recipe: observe_case\n        assertion: offered\n"
-            "        inputs: {semantic_json: '{}'}\n        observation_bindings: []\n"
-        )
+        text += "    cases:\n      - id: read\n"
     with pytest.raises(ValueError, match=r"held by a named test, not by a tool's runs: turn\.offered$"):
         parse_entry_text(text, "shared")
 

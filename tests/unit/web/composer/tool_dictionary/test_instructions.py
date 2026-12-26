@@ -25,7 +25,7 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
-from tests.unit.web.composer.tool_dictionary.observations import case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 from tests.unit.web.composer.tool_dictionary.web_cases import run_web_case
@@ -42,7 +42,7 @@ def live() -> RegistrarSnapshot:
 async def _runs(live: RegistrarSnapshot, root: Path, tool: ToolId, path: str) -> tuple[Run, ...]:
     case = "root-repair"
     executions = await (run_web_case(live, tool, case) if path == "web" else run_planner_case(live, root, tool, case))
-    return decode_runs(case_bytes(tool, case, "test", tuple(run.observation() for run in executions)), tool, case)
+    return decode_runs(case_bytes(tool, case, REVISION, tuple(run.observation() for run in executions)), tool, case)
 
 
 def _follow(live: RegistrarSnapshot, run: Run) -> Any:
@@ -74,10 +74,11 @@ async def test_the_call_that_a_refusal_asks_for_is_admitted(live: RegistrarSnaps
     runs = await _runs(live, tmp_path, tool, path)
     assert {run.ref.variant_id for run in runs} == {f"{path}.none", f"{path}.openai_strict"}
     assert all(_follow(live, run) is Facet.SHOWN for run in runs)
-    # A run whose next call is another one says nothing about the instruction.
+    # A run whose next call is another one contradicts the claim that the instruction is the way on.
     for run in runs:
         (other,) = altered((run,), run.ref.case_id, run.ref.variant_id, lambda step: step.update(received={"other": 1}), call=1)
-        assert _follow(live, other) is None
+        with pytest.raises(AssertionError, match="not the one that the refusal asks for"):
+            _follow(live, other)
 
 
 @pytest.mark.asyncio
@@ -118,7 +119,7 @@ def test_a_decision_is_read_from_the_refusal(message: str, told: tuple[str, str]
 async def test_the_edit_is_admitted_once_the_user_has_decided(live: RegistrarSnapshot, tmp_path: Path, moved: bool, verb: str) -> None:
     case = "waiting-moved" if moved else "waiting"
     observed = await run_waiting_case(live, tmp_path, moved=moved)
-    runs = decode_runs(case_bytes(_METADATA, case, "test", observed), _METADATA, case)
+    runs = decode_runs(case_bytes(_METADATA, case, REVISION, observed), _METADATA, case)
     assert {run.ref.variant_id for run in runs} == {"staged.none", "staged.openai_strict"}
 
     def shown(run: Run) -> list[str]:

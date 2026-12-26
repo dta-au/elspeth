@@ -17,7 +17,7 @@ from elspeth.web.composer.planner_authoring_aids import planner_expression_gramm
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import OfferProfile
 from elspeth.web.composer.tool_dictionary.owners import ToolId
-from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import assert_planner_meaning, run_planner_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -43,7 +43,7 @@ async def test_planner_discovery_and_receiving_request(tmp_path: Path, live: Reg
     for run in runs:
         assert_planner_meaning(run)
     variants = tuple(run.observation() for run in runs)
-    assert_observed(case_bytes(_GRAMMAR, case, "test", variants), _GRAMMAR, case, "test", variants)
+    assert_observed(case_bytes(_GRAMMAR, case, REVISION, variants), _GRAMMAR, case, REVISION, variants)
 
 
 @pytest.mark.asyncio
@@ -94,7 +94,7 @@ async def test_omitted_grammar_is_refused_without_wire_decode(tmp_path: Path, li
         assert step.invocation.status is ComposerToolStatus.ARG_ERROR
         assert step.wire.strict_stamp is None and step.wire.wire_conformant is None
     flat, strict = (run.observation() for run in runs)
-    case_bytes(_GRAMMAR, "omitted", "test", (flat, strict))
+    case_bytes(_GRAMMAR, "omitted", REVISION, (flat, strict))
     with pytest.raises(ValueError, match="provider step"):
         replace(strict, surface=replace(strict.surface, offer_profile=OfferProfile.FULL))
     (unstamped,) = strict.steps
@@ -105,15 +105,15 @@ async def test_omitted_grammar_is_refused_without_wire_decode(tmp_path: Path, li
 @pytest.mark.asyncio
 async def test_g10_planner_next_request_bytes_are_stable_and_sensitive(tmp_path: Path, live: RegistrarSnapshot) -> None:
     flat, strict = await run_planner_case(live, tmp_path, _GRAMMAR, "read")
-    baseline = case_bytes(_GRAMMAR, "read", "test", (flat.observation(), strict.observation()))
+    baseline = case_bytes(_GRAMMAR, "read", REVISION, (flat.observation(), strict.observation()))
     repeated = await run_planner_case(live, tmp_path, _GRAMMAR, "read")
-    assert_observed(baseline, _GRAMMAR, "read", "test", tuple(run.observation() for run in repeated))
+    assert_observed(baseline, _GRAMMAR, "read", REVISION, tuple(run.observation() for run in repeated))
     (step,) = strict.steps
     first, *rest = step.wire.blocks
     changed = replace(step.wire, blocks=(replace(first, text=first.text + " "), *rest))
     mutated = replace(strict, steps=(replace(step, wire=changed),))
     with pytest.raises(AssertionError, match="observation differs"):
-        assert_observed(baseline, _GRAMMAR, "read", "test", (flat.observation(), mutated.observation()))
+        assert_observed(baseline, _GRAMMAR, "read", REVISION, (flat.observation(), mutated.observation()))
 
 
 @pytest.mark.asyncio
@@ -131,9 +131,9 @@ async def test_g11_planner_rebaseline_cannot_bless_wrong_version(tmp_path: Path,
     wire = replace(step.wire, blocks=(replace(first, text=json.dumps(payload)), *rest))
     changed = replace(strict, steps=(replace(step, wire=wire, invocation=invocation),))
     variants = (flat.observation(), changed.observation())
-    rewritten = case_bytes(_GRAMMAR, "read", "test", variants)
-    assert rewritten != case_bytes(_GRAMMAR, "read", "test", (flat.observation(), strict.observation()))
-    assert_observed(rewritten, _GRAMMAR, "read", "test", variants)
+    rewritten = case_bytes(_GRAMMAR, "read", REVISION, variants)
+    assert rewritten != case_bytes(_GRAMMAR, "read", REVISION, (flat.observation(), strict.observation()))
+    assert_observed(rewritten, _GRAMMAR, "read", REVISION, variants)
     with pytest.raises(AssertionError):
         assert_planner_meaning(changed)
 
@@ -146,9 +146,9 @@ async def test_g11_rebaseline_cannot_bless_empty_grammar_or_double_credit(tmp_pa
     empty = replace(second, actual=replace(second.actual, data={"grammar": ""}))
     changed = replace(strict, steps=(first, empty))
     variants = (flat.observation(), changed.observation())
-    rewritten = case_bytes(_GRAMMAR, "repeat", "test", variants)
-    assert rewritten != case_bytes(_GRAMMAR, "repeat", "test", (flat.observation(), strict.observation()))
-    assert_observed(rewritten, _GRAMMAR, "repeat", "test", variants)
+    rewritten = case_bytes(_GRAMMAR, "repeat", REVISION, variants)
+    assert rewritten != case_bytes(_GRAMMAR, "repeat", REVISION, (flat.observation(), strict.observation()))
+    assert_observed(rewritten, _GRAMMAR, "repeat", REVISION, variants)
     with pytest.raises(AssertionError):
         assert_planner_meaning(changed)
     initial, repeated, terminal = strict.attempts

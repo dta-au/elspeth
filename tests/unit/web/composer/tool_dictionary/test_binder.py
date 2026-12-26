@@ -27,13 +27,13 @@ from elspeth.web.composer.tool_dictionary.records import (
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     WITNESS_ROOT,
-    CaseInputs,
     ClaimOwner,
     EntryDocument,
     FindingBasis,
     ImplementationBasis,
-    ObservationBinding,
     ReviewedClaim,
+    StatedCall,
+    StatedRun,
     parse_shared,
 )
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
@@ -43,7 +43,7 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import Facet, Ground
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_claim, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.mcp_cases import run_mcp_frame
-from tests.unit.web.composer.tool_dictionary.observations import case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.reference_cases import direct_observations, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -80,7 +80,7 @@ def runs(live: RegistrarSnapshot) -> tuple[Run, ...]:
     found: list[Run] = []
     for case in ("read", "extra", "array", "repeat"):
         rounds = tuple(run_direct_case(live, _TOOL, case, again=again) for again in ((False, True) if case == "repeat" else (False,)))
-        found.extend(decode_runs(case_bytes(_TOOL, case, "test", direct_observations(rounds)), _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, REVISION, direct_observations(rounds)), _TOOL, case))
     return tuple(found)
 
 
@@ -215,26 +215,23 @@ def test_the_shared_sample_has_to_fill_every_nested_position(
         _assess(live, runs)
 
 
+def _stating(claim: ReviewedClaim, variant: str, *calls: StatedCall) -> ReviewedClaim:
+    return replace(claim, cases=(replace(claim.cases[0], runs=(StatedRun(variant, calls),)),))
+
+
 @pytest.mark.parametrize(
     ("change", "message"),
     [
         (lambda claim: replace(claim, assertion_id="absent"), "unknown assertion"),
         (lambda claim: replace(claim, kind=RequirementKind.TEACHING), "speak of different things"),
         (lambda claim: replace(claim, cases=()), "has no cases"),
-        (lambda claim: replace(claim, cases=(replace(claim.cases[0], assertion_id="recorded"),)), "names another assertion"),
         (lambda claim: replace(claim, cases=(replace(claim.cases[0], recipe="by_hand"),)), "unknown recipe"),
-        (
-            lambda claim: replace(claim, cases=(replace(claim.cases[0], inputs=CaseInputs('{"a":1}', "{}", None)),)),
-            "input differs from the approved run",
-        ),
-        (
-            lambda claim: replace(
-                claim, cases=(replace(claim.cases[0], observation_bindings=(ObservationBinding("read", "direct.other"),)),)
-            ),
-            "no approved run",
-        ),
+        (lambda claim: _stating(claim, "direct.default", StatedCall('{"a":1}', None)), r"call 1 sends \{\}"),
+        (lambda claim: _stating(claim, "direct.default", StatedCall("{}", "schema_validation")), "call 1 is admitted"),
+        (lambda claim: _stating(claim, "direct.default", *[StatedCall("{}", None)] * 2), "1 calls, stated 2"),
+        (lambda claim: _stating(claim, "direct.other", StatedCall("{}", None)), "no approved run"),
     ],
-    ids=["assertion", "kind", "no-case", "case-assertion", "recipe", "input", "run"],
+    ids=["assertion", "kind", "no-case", "recipe", "input", "outcome", "calls", "run"],
 )
 def test_a_claim_that_does_not_fit_its_runs_is_refused(
     live: RegistrarSnapshot, runs: tuple[Run, ...], change: Callable[[ReviewedClaim], ReviewedClaim], message: str
@@ -249,7 +246,7 @@ async def test_a_wire_constraint_needs_a_record_that_notes_the_breach(live: Regi
     found: list[Run] = []
     for case in ("read", "marked-extra"):
         observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
-        found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, REVISION, observed), _TOOL, case))
     planner = tuple(found)
     strict = {run.surface for run in planner if run.strict}
 
@@ -283,7 +280,7 @@ async def test_the_attempt_record_names_what_a_readable_call_asked_for(live: Reg
     found: list[Run] = []
     for case in cases:
         observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
-        found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, REVISION, observed), _TOOL, case))
     planner = tuple(found)
     entry = _entry(planner, {"attempt_recorded": cases})
     (claim,) = entry.claims
@@ -307,7 +304,7 @@ async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: Regis
     found: list[Run] = []
     for case in ("read", "extra", "array", "omitted"):
         observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path / case, _TOOL, case))
-        found.extend(decode_runs(case_bytes(_TOOL, case, "test", observed), _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, REVISION, observed), _TOOL, case))
 
     def ended(runs: tuple[Run, ...], case: str, variant: str, *says: str) -> tuple[Run, ...]:
         return tuple(
@@ -344,7 +341,7 @@ async def test_the_attempt_record_says_that_a_call_could_not_be_read(live: Regis
 @pytest.mark.asyncio
 async def test_a_path_with_a_session_store_has_to_count_what_it_holds(live: RegistrarSnapshot, tmp_path: Path) -> None:
     observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "read"))
-    planner = decode_runs(case_bytes(_TOOL, "read", "test", observed), _TOOL, "read")
+    planner = decode_runs(case_bytes(_TOOL, "read", REVISION, observed), _TOOL, "read")
     entry = _entry(planner, {"reads_only": ("read",)})
     _assess(live, planner, entry)
     for name in ("pending_proposals", "blob_writes", "review_writes"):
@@ -358,7 +355,7 @@ async def test_a_path_with_a_session_store_has_to_count_what_it_holds(live: Regi
 @pytest.mark.asyncio
 async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_stale(live: RegistrarSnapshot, tmp_path: Path) -> None:
     observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "array"))
-    discarded = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")
+    discarded = decode_runs(case_bytes(_TOOL, "array", REVISION, observed), _TOOL, "array")
     entry = _entry(discarded, {"constraint": ("array",)})
     result = _assess(live, discarded, entry)
     assert result.shared_framing and not result.divergent
@@ -369,14 +366,15 @@ async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_
 
     with pytest.raises(ValueError, match="stale divergence witness"):
         _assess(live, altered(discarded, "array", "planner.none", answer), entry)
+    other = altered(discarded, "array", "planner.none", lambda step: step["actual"].update(code="other"))
     with pytest.raises(ValueError, match="unexplained change"):
-        _assess(live, altered(discarded, "array", "planner.none", lambda step: step["actual"].update(code="other")), entry)
+        _assess(live, other, _entry(other, {"constraint": ("array",)}))
 
 
 @pytest.mark.asyncio
 async def test_the_protocol_refuses_arguments_that_are_no_object_before_any_tool_call(live: RegistrarSnapshot, tmp_path: Path) -> None:
     observed = (await run_mcp_frame(live, tmp_path, _TOOL, "[]"),)
-    refused = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")
+    refused = decode_runs(case_bytes(_TOOL, "array", REVISION, observed), _TOOL, "array")
     entry = _entry(refused, {"refused_by_the_protocol": ("array",)})
     result = _assess(live, refused, entry)
     (claim,) = entry.claims
@@ -446,7 +444,7 @@ async def test_the_web_owes_an_unread_call_the_same_refusal_body(
     live: RegistrarSnapshot, tmp_path: Path, answer: dict[str, Any], fault: str | None
 ) -> None:
     observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "array"))
-    discarded = decode_runs(case_bytes(_TOOL, "array", "test", observed), _TOOL, "array")
+    discarded = decode_runs(case_bytes(_TOOL, "array", REVISION, observed), _TOOL, "array")
 
     def answered(step: dict[str, Any]) -> None:
         step["actual"].update(boundary="web", code="wire_not_object")
@@ -523,11 +521,12 @@ _TIMED_TEST = "tests/unit/web/composer/test_sample.py::test_timed"
 def test_a_claim_names_a_test_that_exists(text: str, fault: str | None, place: str) -> None:
     (sample, *_) = parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml").claims
     claim = replace(sample, assertion_id=text) if place == "assertion" else replace(sample, rule=f"Held by {text}.")
+    said = f"{claim.assertion_id} {claim.rule}"
     if fault is None:
-        check_named_tests(_REPO, "shared/sample", claim)
+        check_named_tests(_REPO, "shared/sample", said)
         return
     with pytest.raises(ValueError, match=fault):
-        check_named_tests(_REPO, "shared/sample", claim)
+        check_named_tests(_REPO, "shared/sample", said)
 
 
 @pytest.mark.parametrize(
@@ -542,16 +541,14 @@ def test_a_claim_names_a_test_that_exists(text: str, fault: str | None, place: s
     ids=["plain", "async", "deselected", "skipped", "module-mark"],
 )
 def test_a_claim_names_a_test_that_the_ordinary_run_takes(tmp_path: Path, source: str, runs: bool) -> None:
-    (sample, *_) = parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml").claims
     path = tmp_path / _TIMED_TEST.partition("::")[0]
     path.parent.mkdir(parents=True)
     path.write_text(source, encoding="utf-8")
-    claim = replace(sample, assertion_id=_TIMED_TEST)
     if runs:
-        check_named_tests(tmp_path, "shared/sample", claim)
+        check_named_tests(tmp_path, "shared/sample", _TIMED_TEST)
         return
     with pytest.raises(ValueError, match="names a test that is not run: shared/sample"):
-        check_named_tests(tmp_path, "shared/sample", claim)
+        check_named_tests(tmp_path, "shared/sample", _TIMED_TEST)
 
 
 def test_the_marks_left_out_are_those_of_the_project() -> None:

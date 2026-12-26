@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from enum import StrEnum
 from pathlib import Path
@@ -33,25 +33,35 @@ class Replacement:
 
 
 @dataclass(frozen=True, slots=True)
-class CaseInputs:
-    semantic_json: str
-    none_json: str
-    openai_strict_json: str | None
+class StatedCall:
+    """One call as its arguments are sent, and what has to come of it: the code of its refusal, or ``None`` if it is admitted."""
+
+    sends: str
+    refused: str | None
 
 
 @dataclass(frozen=True, slots=True)
-class ObservationBinding:
-    case_id: str
+class StatedRun:
     variant_id: str
+    calls: tuple[StatedCall, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ExcusedRun:
+    """A run of the case that shows nothing of the claim, and why it cannot."""
+
+    variant_id: str
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
 class ReviewedCase:
+    """A case as one claim cites it. The file states its runs once, and every claim that cites the case answers for all of them."""
+
     id: str
     recipe: str
-    assertion_id: str
-    inputs: CaseInputs
-    observation_bindings: tuple[ObservationBinding, ...]
+    runs: tuple[StatedRun, ...]
+    excused: tuple[ExcusedRun, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,29 +223,6 @@ def _owners(row: dict[str, JsonValue]) -> tuple[ClaimOwner, ...]:
     return tuple(owners)
 
 
-def _case(value: JsonValue) -> ReviewedCase:
-    row = _object(
-        value,
-        frozenset({"id", "recipe", "assertion", "inputs", "observation_bindings"}),
-        frozenset({"id", "recipe", "assertion", "inputs", "observation_bindings"}),
-    )
-    inputs = _object(row["inputs"], frozenset({"semantic_json", "none_json", "openai_strict_json"}), frozenset({"semantic_json"}))
-    semantic = _string(inputs["semantic_json"])
-    none = _string(inputs["none_json"]) if "none_json" in inputs else semantic
-    strict = _string(inputs["openai_strict_json"]) if "openai_strict_json" in inputs else None
-    case_id = _string(row["id"])
-    bindings: list[ObservationBinding] = []
-    seen: set[ObservationBinding] = set()
-    for value in _sequence(row["observation_bindings"]):
-        binding = _object(value, frozenset({"case_id", "variant_id"}), frozenset({"case_id", "variant_id"}))
-        ref = ObservationBinding(_string(binding["case_id"]), _string(binding["variant_id"]))
-        if ref in seen:
-            raise ValueError(f"duplicate observation binding: {case_id}: {ref.case_id}/{ref.variant_id}")
-        seen.add(ref)
-        bindings.append(ref)
-    return ReviewedCase(case_id, _string(row["recipe"]), _string(row["assertion"]), CaseInputs(semantic, none, strict), tuple(bindings))
-
-
 def _unique_json_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
     keys = [key for key, _ in pairs]
     if len(keys) != len(set(keys)):
@@ -247,8 +234,61 @@ def _refuse_json_constant(token: str) -> JsonValue:
     raise ValueError(f"non-JSON constant {token}")
 
 
+def _variants(value: JsonValue) -> tuple[str, ...]:
+    variants = tuple(_string(item) for item in _sequence(value))
+    if not variants:
+        raise ValueError("a group of runs names no run")
+    return variants
+
+
+def _call(value: JsonValue) -> StatedCall:
+    row = _object(value, frozenset({"sends", "outcome", "code"}), frozenset({"sends", "outcome"}))
+    sends, outcome = _string(row["sends"]), _string(row["outcome"])
+    json.loads(sends, object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
+    if outcome == "admitted" and "code" not in row:
+        return StatedCall(sends, None)
+    if outcome == "refused" and "code" in row:
+        return StatedCall(sends, _string(row["code"]))
+    raise ValueError(f"a call is admitted, or refused with a code: {sends}")
+
+
+def _case(value: JsonValue) -> ReviewedCase:
+    fields = frozenset({"id", "recipe", "runs"})
+    row = _object(value, fields, fields)
+    case_id = _string(row["id"])
+    runs: dict[str, StatedRun] = {}
+    for item in _sequence(row["runs"]):
+        group = _object(item, frozenset({"variants", "calls"}), frozenset({"variants", "calls"}))
+        calls = tuple(_call(call) for call in _sequence(group["calls"]))
+        if not calls:
+            raise ValueError(f"a run without a call: {case_id}")
+        for variant in _variants(group["variants"]):
+            if variant in runs:
+                raise ValueError(f"duplicate run: {case_id}/{variant}")
+            runs[variant] = StatedRun(variant, calls)
+    if not runs:
+        raise ValueError(f"a case without a run: {case_id}")
+    return ReviewedCase(case_id, _string(row["recipe"]), tuple(runs.values()))
+
+
+def _cited_case(value: JsonValue, cases: dict[str, ReviewedCase]) -> ReviewedCase:
+    row = _object(value, frozenset({"id", "silent"}), frozenset({"id"}))
+    case_id = _string(row["id"])
+    if case_id not in cases:
+        raise ValueError(f"claim cites a case that its file does not state: {case_id}")
+    case = cases[case_id]
+    excused: dict[str, ExcusedRun] = {}
+    for item in _sequence(row["silent"]) if "silent" in row else []:
+        group = _object(item, frozenset({"variants", "reason"}), frozenset({"variants", "reason"}))
+        for variant in _variants(group["variants"]):
+            if variant in excused or variant not in {run.variant_id for run in case.runs}:
+                raise ValueError(f"excuse for a run that is not in the case, or that has one already: {case_id}/{variant}")
+            excused[variant] = ExcusedRun(variant, _string(group["reason"]))
+    return replace(case, excused=tuple(excused.values()))
+
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _ENVELOPE_FIELDS = frozenset({"schema_version", "tool", "case_id", "observed_on", "variants"})
-_ENVELOPE_REQUIRED = frozenset({"schema_version", "tool", "case_id", "variants"})
 # The variant body (path ... steps) is decoded by the later observation-meaning records; identity needs variant_id.
 _VARIANT_FIELDS = frozenset({"variant_id", "path", "carrier", "dialect", "admission", "lifecycle", "offer_profile", "steps"})
 
@@ -257,11 +297,11 @@ def decode_witness_identities(raw: bytes, tool: ToolId, case_id: str) -> frozens
     """The one strict decoder of a case-file observation envelope's identities, for every witness reader."""
     try:
         document: JsonValue = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
-        envelope = _object(document, _ENVELOPE_FIELDS, _ENVELOPE_REQUIRED)
+        envelope = _object(document, _ENVELOPE_FIELDS, _ENVELOPE_FIELDS)
         if type(envelope["schema_version"]) is not int or envelope["schema_version"] != 1:
             raise ValueError("unsupported schema version")
-        if "observed_on" in envelope:
-            _string(envelope["observed_on"])
+        if _COMMIT.fullmatch(_string(envelope["observed_on"])) is None:
+            raise ValueError("observed_on is not a commit")
         variants = _sequence(envelope["variants"])
         if not variants:
             raise ValueError("no variants")
@@ -348,7 +388,7 @@ def parse_entry_text(
 ) -> EntryDocument:
     root = _object(
         _load_document(text),
-        frozenset({"schema_version", "namespace", "claims"}),
+        frozenset({"schema_version", "namespace", "cases", "claims"}),
         frozenset({"schema_version", "namespace", "claims"}),
     )
     if type(root["schema_version"]) is not int or root["schema_version"] != 1:
@@ -356,6 +396,11 @@ def parse_entry_text(
     namespace = ToolId(_string(root["namespace"]))
     if namespace.value != stem:
         raise ValueError(f"entry stem/namespace mismatch: {stem} != {namespace.value}")
+    stated = [_case(item) for item in _sequence(root["cases"])] if "cases" in root else []
+    by_id = {case.id: case for case in stated}
+    if len(by_id) != len(stated):
+        raise ValueError(f"duplicate case id: {namespace.value}")
+    cited: set[str] = set()
     claims: list[Claim] = []
     for value in _sequence(root["claims"]):
         row = _object(
@@ -404,7 +449,11 @@ def parse_entry_text(
             if old in replaced:
                 raise ValueError(f"duplicate replacement pair: {old.namespace.value}/{old.claim_id} -> {namespace.value}/{claim_id}")
             replaced.add(old)
-        cases = tuple(_case(item) for item in _sequence(row["cases"])) if "cases" in row else ()
+        case_rows = _sequence(row["cases"]) if "cases" in row else []
+        if case_rows and namespace.value == "shared":
+            raise ValueError(f"a shared claim is held by a named test, not by a tool's runs: {claim_id}")
+        cases = tuple(_cited_case(item, by_id) for item in case_rows)
+        cited.update(case.id for case in cases)
         case_ids: set[str] = set()
         for case in cases:
             if case.id in case_ids:
@@ -428,7 +477,7 @@ def parse_entry_text(
             applies = None
         if (namespace.value == "shared") != (applies is not None):
             raise ValueError("only shared claims use the closed selector")
-        if applies is ClaimSelector.WEB_TURN and (cases or not names_a_test(_string(row["assertion"]))):
+        if applies is ClaimSelector.WEB_TURN and not names_a_test(_string(row["assertion"])):
             raise ValueError(f"a claim about a whole Web answer is held by a named test, not by a tool's runs: {claim_id}")
         claims.append(
             ReviewedClaim(
@@ -446,6 +495,8 @@ def parse_entry_text(
         )
     if len(claims) != len({claim.id for claim in claims}):
         raise ValueError("duplicate claim identity")
+    if by_id.keys() - cited:
+        raise ValueError(f"no claim cites the case: {namespace.value}: {sorted(by_id.keys() - cited)}")
     return EntryDocument(namespace, tuple(claims))
 
 

@@ -1,5 +1,120 @@
 schema_version: 1
 namespace: get_expression_grammar
+cases:
+  - id: read
+    recipe: observe_case
+    runs:
+      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, planner.none, mcp]
+        calls:
+          - {sends: '{}', outcome: admitted}
+      - variants: [web.openai_strict, planner.openai_strict]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
+  - id: extra
+    recipe: observe_case
+    runs:
+      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, web.none, planner.none, mcp]
+        calls:
+          - {sends: '{"extra":true}', outcome: refused, code: 'schema_validation'}
+      - variants: [discovery]
+        calls:
+          - {sends: '{"extra":true}', outcome: refused, code: 'schema_validation'}
+          - {sends: '{}', outcome: admitted}
+      - variants: [web.openai_strict, planner.openai_strict]
+        calls:
+          - {sends: '{"extra":true}', outcome: refused, code: 'invalid_wire_envelope'}
+  - id: array
+    recipe: observe_case
+    runs:
+      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited]
+        calls:
+          - {sends: '[]', outcome: refused, code: 'schema_validation'}
+      - variants: [discovery]
+        calls:
+          - {sends: '[]', outcome: refused, code: 'schema_validation'}
+          - {sends: '{}', outcome: admitted}
+      - variants: [web.none, web.openai_strict]
+        calls:
+          - {sends: '[]', outcome: refused, code: 'wire_not_object'}
+      - variants: [planner.none, planner.openai_strict]
+        calls:
+          - {sends: '[]', outcome: refused, code: 'malformed_response'}
+      - variants: [mcp]
+        calls:
+          - {sends: '[]', outcome: refused, code: '-32602'}
+  - id: unmarked
+    recipe: observe_case
+    runs:
+      - variants: [web.openai_strict, planner.openai_strict]
+        calls:
+          - {sends: '{}', outcome: refused, code: 'invalid_wire_envelope'}
+  - id: text-marker
+    recipe: observe_case
+    runs:
+      - variants: [web.openai_strict, planner.openai_strict]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":"yes"}', outcome: refused, code: 'invalid_wire_envelope'}
+  - id: false-marker
+    recipe: observe_case
+    runs:
+      - variants: [web.none]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":false}', outcome: refused, code: 'schema_validation'}
+      - variants: [web.openai_strict]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":false}', outcome: refused, code: 'invalid_wire_envelope'}
+      - variants: [planner.none]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":false}', outcome: refused, code: 'schema_validation'}
+          - {sends: '{}', outcome: admitted}
+      - variants: [planner.openai_strict]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":false}', outcome: refused, code: 'invalid_wire_envelope'}
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
+  - id: true-marker
+    recipe: observe_case
+    runs:
+      - variants: [web.none, planner.none]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: refused, code: 'schema_validation'}
+  - id: marked-extra
+    recipe: observe_case
+    runs:
+      - variants: [web.openai_strict, planner.openai_strict]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":true,"extra":true}', outcome: refused, code: 'invalid_wire_envelope'}
+  - id: repeat
+    recipe: observe_case
+    runs:
+      - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, planner.none, mcp]
+        calls:
+          - {sends: '{}', outcome: admitted}
+          - {sends: '{}', outcome: admitted}
+      - variants: [web.openai_strict, planner.openai_strict]
+        calls:
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
+  - id: root-repair
+    recipe: observe_case
+    runs:
+      - variants: [web.none, planner.none, mcp]
+        calls:
+          - {sends: '{"extra":true}', outcome: refused, code: 'schema_validation'}
+          - {sends: '{}', outcome: admitted}
+      - variants: [web.openai_strict]
+        calls:
+          - {sends: '{"extra":true}', outcome: refused, code: 'invalid_wire_envelope'}
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
+      - variants: [planner.openai_strict]
+        calls:
+          - {sends: '{}', outcome: refused, code: 'invalid_wire_envelope'}
+          - {sends: '{"_elspeth_no_arguments":true}', outcome: admitted}
+  - id: omitted
+    recipe: observe_case
+    runs:
+      - variants: [planner.none, planner.openai_strict]
+        calls:
+          - {sends: '{}', outcome: refused, code: 'tool_not_offered'}
 claims:
   - id: arguments.none
     kind: arguments
@@ -25,104 +140,13 @@ claims:
         claim_id: qualification.complete
     cases:
       - id: read
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
       - id: extra
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '{"extra":true}'
-          openai_strict_json: '{"extra":true}'
-        observation_bindings:
-          - {case_id: extra, variant_id: direct.default}
-          - {case_id: extra, variant_id: direct.schema-raising}
-          - {case_id: extra, variant_id: direct.schema-returning}
-          - {case_id: extra, variant_id: direct.audited}
-          - {case_id: extra, variant_id: discovery}
-          - {case_id: extra, variant_id: web.none}
-          - {case_id: extra, variant_id: web.openai_strict}
-          - {case_id: extra, variant_id: planner.none}
-          - {case_id: extra, variant_id: planner.openai_strict}
-          - {case_id: extra, variant_id: mcp}
       - id: array
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '[]'
-          openai_strict_json: '[]'
-        observation_bindings:
-          - {case_id: array, variant_id: direct.default}
-          - {case_id: array, variant_id: direct.schema-raising}
-          - {case_id: array, variant_id: direct.schema-returning}
-          - {case_id: array, variant_id: direct.audited}
-          - {case_id: array, variant_id: discovery}
-          - {case_id: array, variant_id: web.none}
-          - {case_id: array, variant_id: web.openai_strict}
-          - {case_id: array, variant_id: planner.none}
-          - {case_id: array, variant_id: planner.openai_strict}
-          - {case_id: array, variant_id: mcp}
       - id: unmarked
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{}'
-        observation_bindings:
-          - {case_id: unmarked, variant_id: web.openai_strict}
-          - {case_id: unmarked, variant_id: planner.openai_strict}
       - id: text-marker
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":"yes"}'
-        observation_bindings:
-          - {case_id: text-marker, variant_id: web.openai_strict}
-          - {case_id: text-marker, variant_id: planner.openai_strict}
       - id: false-marker
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '{}'
-          none_json: '{"_elspeth_no_arguments":false}'
-          openai_strict_json: '{"_elspeth_no_arguments":false}'
-        observation_bindings:
-          - {case_id: false-marker, variant_id: web.none}
-          - {case_id: false-marker, variant_id: web.openai_strict}
-          - {case_id: false-marker, variant_id: planner.none}
-          - {case_id: false-marker, variant_id: planner.openai_strict}
       - id: true-marker
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '{}'
-          none_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: true-marker, variant_id: web.none}
-          - {case_id: true-marker, variant_id: planner.none}
       - id: marked-extra
-        recipe: observe_case
-        assertion: constraint
-        inputs:
-          semantic_json: '{"extra":true}'
-          openai_strict_json: '{"_elspeth_no_arguments":true,"extra":true}'
-        observation_bindings:
-          - {case_id: marked-extra, variant_id: web.openai_strict}
-          - {case_id: marked-extra, variant_id: planner.openai_strict}
   - id: arguments.unchanged
     kind: arguments
     basis:
@@ -135,51 +159,8 @@ claims:
     assertion: admitted_unchanged
     cases:
       - id: read
-        recipe: observe_case
-        assertion: admitted_unchanged
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
       - id: root-repair
-        recipe: observe_case
-        assertion: admitted_unchanged
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: root-repair, variant_id: web.none}
-          - {case_id: root-repair, variant_id: web.openai_strict}
-          - {case_id: root-repair, variant_id: planner.none}
-          - {case_id: root-repair, variant_id: planner.openai_strict}
-          - {case_id: root-repair, variant_id: mcp}
       - id: repeat
-        recipe: observe_case
-        assertion: admitted_unchanged
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: repeat, variant_id: direct.default}
-          - {case_id: repeat, variant_id: direct.schema-raising}
-          - {case_id: repeat, variant_id: direct.schema-returning}
-          - {case_id: repeat, variant_id: direct.audited}
-          - {case_id: repeat, variant_id: discovery}
-          - {case_id: repeat, variant_id: web.none}
-          - {case_id: repeat, variant_id: web.openai_strict}
-          - {case_id: repeat, variant_id: planner.none}
-          - {case_id: repeat, variant_id: planner.openai_strict}
-          - {case_id: repeat, variant_id: mcp}
   - id: refusal.arguments
     kind: refusal
     basis:
@@ -194,51 +175,16 @@ claims:
     assertion: argument_refusal
     cases:
       - id: extra
-        recipe: observe_case
-        assertion: argument_refusal
-        inputs:
-          semantic_json: '{"extra":true}'
-          openai_strict_json: '{"extra":true}'
-        observation_bindings:
-          - {case_id: extra, variant_id: direct.default}
-          - {case_id: extra, variant_id: direct.schema-raising}
-          - {case_id: extra, variant_id: direct.schema-returning}
-          - {case_id: extra, variant_id: direct.audited}
-          - {case_id: extra, variant_id: discovery}
-          - {case_id: extra, variant_id: web.none}
-          - {case_id: extra, variant_id: web.openai_strict}
-          - {case_id: extra, variant_id: planner.none}
-          - {case_id: extra, variant_id: planner.openai_strict}
-          - {case_id: extra, variant_id: mcp}
       - id: root-repair
-        recipe: observe_case
-        assertion: argument_refusal
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: root-repair, variant_id: web.none}
-          - {case_id: root-repair, variant_id: web.openai_strict}
-          - {case_id: root-repair, variant_id: planner.none}
-          - {case_id: root-repair, variant_id: planner.openai_strict}
-          - {case_id: root-repair, variant_id: mcp}
       - id: array
-        recipe: observe_case
-        assertion: argument_refusal
-        inputs:
-          semantic_json: '[]'
-          openai_strict_json: '[]'
-        observation_bindings:
-          - {case_id: array, variant_id: direct.default}
-          - {case_id: array, variant_id: direct.schema-raising}
-          - {case_id: array, variant_id: direct.schema-returning}
-          - {case_id: array, variant_id: direct.audited}
-          - {case_id: array, variant_id: discovery}
-          - {case_id: array, variant_id: web.none}
-          - {case_id: array, variant_id: web.openai_strict}
-          - {case_id: array, variant_id: planner.none}
-          - {case_id: array, variant_id: planner.openai_strict}
-          - {case_id: array, variant_id: mcp}
+        silent:
+          - variants: [planner.none, planner.openai_strict]
+            reason: >-
+              The planner discards such a reply and answers no call. The shared claim framing.q1b_i holds
+              that.
+          - variants: [mcp]
+            reason: >-
+              The protocol library answers it. The claim refusal.mcp_frame holds that.
   - id: effects.none
     kind: effects
     basis:
@@ -253,85 +199,10 @@ claims:
     assertion: reads_only
     cases:
       - id: read
-        recipe: observe_case
-        assertion: reads_only
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
       - id: extra
-        recipe: observe_case
-        assertion: reads_only
-        inputs:
-          semantic_json: '{"extra":true}'
-          openai_strict_json: '{"extra":true}'
-        observation_bindings:
-          - {case_id: extra, variant_id: direct.default}
-          - {case_id: extra, variant_id: direct.schema-raising}
-          - {case_id: extra, variant_id: direct.schema-returning}
-          - {case_id: extra, variant_id: direct.audited}
-          - {case_id: extra, variant_id: discovery}
-          - {case_id: extra, variant_id: web.none}
-          - {case_id: extra, variant_id: web.openai_strict}
-          - {case_id: extra, variant_id: planner.none}
-          - {case_id: extra, variant_id: planner.openai_strict}
-          - {case_id: extra, variant_id: mcp}
       - id: array
-        recipe: observe_case
-        assertion: reads_only
-        inputs:
-          semantic_json: '[]'
-          openai_strict_json: '[]'
-        observation_bindings:
-          - {case_id: array, variant_id: direct.default}
-          - {case_id: array, variant_id: direct.schema-raising}
-          - {case_id: array, variant_id: direct.schema-returning}
-          - {case_id: array, variant_id: direct.audited}
-          - {case_id: array, variant_id: discovery}
-          - {case_id: array, variant_id: web.none}
-          - {case_id: array, variant_id: web.openai_strict}
-          - {case_id: array, variant_id: planner.none}
-          - {case_id: array, variant_id: planner.openai_strict}
-          - {case_id: array, variant_id: mcp}
       - id: repeat
-        recipe: observe_case
-        assertion: reads_only
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: repeat, variant_id: direct.default}
-          - {case_id: repeat, variant_id: direct.schema-raising}
-          - {case_id: repeat, variant_id: direct.schema-returning}
-          - {case_id: repeat, variant_id: direct.audited}
-          - {case_id: repeat, variant_id: discovery}
-          - {case_id: repeat, variant_id: web.none}
-          - {case_id: repeat, variant_id: web.openai_strict}
-          - {case_id: repeat, variant_id: planner.none}
-          - {case_id: repeat, variant_id: planner.openai_strict}
-          - {case_id: repeat, variant_id: mcp}
       - id: root-repair
-        recipe: observe_case
-        assertion: reads_only
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: root-repair, variant_id: web.none}
-          - {case_id: root-repair, variant_id: web.openai_strict}
-          - {case_id: root-repair, variant_id: planner.none}
-          - {case_id: root-repair, variant_id: planner.openai_strict}
-          - {case_id: root-repair, variant_id: mcp}
   - id: result.reference
     kind: result
     basis:
@@ -349,22 +220,6 @@ claims:
     assertion: reference_returned
     cases:
       - id: read
-        recipe: observe_case
-        assertion: reference_returned
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
   - id: result.decided
     kind: result
     basis:
@@ -378,22 +233,6 @@ claims:
     assertion: read_decides_nothing
     cases:
       - id: read
-        recipe: observe_case
-        assertion: read_decides_nothing
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
   - id: result.no_change_keys
     kind: result
     basis:
@@ -408,22 +247,6 @@ claims:
     assertion: read_fills_no_change_keys
     cases:
       - id: read
-        recipe: observe_case
-        assertion: read_fills_no_change_keys
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
   - id: result.envelope
     kind: result
     basis:
@@ -442,22 +265,6 @@ claims:
     assertion: carried_unchanged
     cases:
       - id: read
-        recipe: observe_case
-        assertion: carried_unchanged
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
   - id: evidence.call
     kind: evidence
     basis:
@@ -477,39 +284,7 @@ claims:
     assertion: recorded
     cases:
       - id: read
-        recipe: observe_case
-        assertion: recorded
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
       - id: extra
-        recipe: observe_case
-        assertion: recorded
-        inputs:
-          semantic_json: '{"extra":true}'
-          openai_strict_json: '{"extra":true}'
-        observation_bindings:
-          - {case_id: extra, variant_id: direct.default}
-          - {case_id: extra, variant_id: direct.schema-raising}
-          - {case_id: extra, variant_id: direct.schema-returning}
-          - {case_id: extra, variant_id: direct.audited}
-          - {case_id: extra, variant_id: discovery}
-          - {case_id: extra, variant_id: web.none}
-          - {case_id: extra, variant_id: web.openai_strict}
-          - {case_id: extra, variant_id: planner.none}
-          - {case_id: extra, variant_id: planner.openai_strict}
-          - {case_id: extra, variant_id: mcp}
   - id: evidence.attempt
     kind: evidence
     basis:
@@ -530,85 +305,30 @@ claims:
     assertion: attempt_recorded
     cases:
       - id: read
-        recipe: observe_case
-        assertion: attempt_recorded
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
+            reason: >-
+              Only the planner keeps a record of its attempts.
       - id: extra
-        recipe: observe_case
-        assertion: attempt_recorded
-        inputs:
-          semantic_json: '{"extra":true}'
-          openai_strict_json: '{"extra":true}'
-        observation_bindings:
-          - {case_id: extra, variant_id: direct.default}
-          - {case_id: extra, variant_id: direct.schema-raising}
-          - {case_id: extra, variant_id: direct.schema-returning}
-          - {case_id: extra, variant_id: direct.audited}
-          - {case_id: extra, variant_id: discovery}
-          - {case_id: extra, variant_id: web.none}
-          - {case_id: extra, variant_id: web.openai_strict}
-          - {case_id: extra, variant_id: planner.none}
-          - {case_id: extra, variant_id: planner.openai_strict}
-          - {case_id: extra, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
+            reason: >-
+              Only the planner keeps a record of its attempts.
       - id: false-marker
-        recipe: observe_case
-        assertion: attempt_recorded
-        inputs:
-          semantic_json: '{}'
-          none_json: '{"_elspeth_no_arguments":false}'
-          openai_strict_json: '{"_elspeth_no_arguments":false}'
-        observation_bindings:
-          - {case_id: false-marker, variant_id: web.none}
-          - {case_id: false-marker, variant_id: web.openai_strict}
-          - {case_id: false-marker, variant_id: planner.none}
-          - {case_id: false-marker, variant_id: planner.openai_strict}
+        silent:
+          - variants: [web.none, web.openai_strict]
+            reason: >-
+              Only the planner keeps a record of its attempts.
       - id: array
-        recipe: observe_case
-        assertion: attempt_recorded
-        inputs:
-          semantic_json: '[]'
-          openai_strict_json: '[]'
-        observation_bindings:
-          - {case_id: array, variant_id: direct.default}
-          - {case_id: array, variant_id: direct.schema-raising}
-          - {case_id: array, variant_id: direct.schema-returning}
-          - {case_id: array, variant_id: direct.audited}
-          - {case_id: array, variant_id: discovery}
-          - {case_id: array, variant_id: web.none}
-          - {case_id: array, variant_id: web.openai_strict}
-          - {case_id: array, variant_id: planner.none}
-          - {case_id: array, variant_id: planner.openai_strict}
-          - {case_id: array, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
+            reason: >-
+              Only the planner keeps a record of its attempts.
       - id: repeat
-        recipe: observe_case
-        assertion: attempt_recorded
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: repeat, variant_id: direct.default}
-          - {case_id: repeat, variant_id: direct.schema-raising}
-          - {case_id: repeat, variant_id: direct.schema-returning}
-          - {case_id: repeat, variant_id: direct.audited}
-          - {case_id: repeat, variant_id: discovery}
-          - {case_id: repeat, variant_id: web.none}
-          - {case_id: repeat, variant_id: web.openai_strict}
-          - {case_id: repeat, variant_id: planner.none}
-          - {case_id: repeat, variant_id: planner.openai_strict}
-          - {case_id: repeat, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
+            reason: >-
+              Only the planner keeps a record of its attempts.
   - id: evidence.attempt_unread
     kind: evidence
     basis:
@@ -629,51 +349,26 @@ claims:
     assertion: attempt_says_unread
     cases:
       - id: extra
-        recipe: observe_case
-        assertion: attempt_says_unread
-        inputs:
-          semantic_json: '{"extra":true}'
-          openai_strict_json: '{"extra":true}'
-        observation_bindings:
-          - {case_id: extra, variant_id: direct.default}
-          - {case_id: extra, variant_id: direct.schema-raising}
-          - {case_id: extra, variant_id: direct.schema-returning}
-          - {case_id: extra, variant_id: direct.audited}
-          - {case_id: extra, variant_id: discovery}
-          - {case_id: extra, variant_id: web.none}
-          - {case_id: extra, variant_id: web.openai_strict}
-          - {case_id: extra, variant_id: planner.none}
-          - {case_id: extra, variant_id: planner.openai_strict}
-          - {case_id: extra, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
+            reason: >-
+              Only the planner keeps a record of its attempts.
+          - variants: [planner.none]
+            reason: >-
+              The form of this call is right on the plain wire, so that it could be read.
       - id: false-marker
-        recipe: observe_case
-        assertion: attempt_says_unread
-        inputs:
-          semantic_json: '{}'
-          none_json: '{"_elspeth_no_arguments":false}'
-          openai_strict_json: '{"_elspeth_no_arguments":false}'
-        observation_bindings:
-          - {case_id: false-marker, variant_id: web.none}
-          - {case_id: false-marker, variant_id: web.openai_strict}
-          - {case_id: false-marker, variant_id: planner.none}
-          - {case_id: false-marker, variant_id: planner.openai_strict}
+        silent:
+          - variants: [web.none, web.openai_strict]
+            reason: >-
+              Only the planner keeps a record of its attempts.
+          - variants: [planner.none]
+            reason: >-
+              The form of this call is right on the plain wire, so that it could be read.
       - id: array
-        recipe: observe_case
-        assertion: attempt_says_unread
-        inputs:
-          semantic_json: '[]'
-          openai_strict_json: '[]'
-        observation_bindings:
-          - {case_id: array, variant_id: direct.default}
-          - {case_id: array, variant_id: direct.schema-raising}
-          - {case_id: array, variant_id: direct.schema-returning}
-          - {case_id: array, variant_id: direct.audited}
-          - {case_id: array, variant_id: discovery}
-          - {case_id: array, variant_id: web.none}
-          - {case_id: array, variant_id: web.openai_strict}
-          - {case_id: array, variant_id: planner.none}
-          - {case_id: array, variant_id: planner.openai_strict}
-          - {case_id: array, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
+            reason: >-
+              Only the planner keeps a record of its attempts.
   - id: identity.repeated_read
     kind: identity
     basis:
@@ -695,22 +390,6 @@ claims:
     assertion: repeated_read
     cases:
       - id: repeat
-        recipe: observe_case
-        assertion: repeated_read
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: repeat, variant_id: direct.default}
-          - {case_id: repeat, variant_id: direct.schema-raising}
-          - {case_id: repeat, variant_id: direct.schema-returning}
-          - {case_id: repeat, variant_id: direct.audited}
-          - {case_id: repeat, variant_id: discovery}
-          - {case_id: repeat, variant_id: web.none}
-          - {case_id: repeat, variant_id: web.openai_strict}
-          - {case_id: repeat, variant_id: planner.none}
-          - {case_id: repeat, variant_id: planner.openai_strict}
-          - {case_id: repeat, variant_id: mcp}
   - id: reach.listed
     kind: reach
     basis:
@@ -723,22 +402,10 @@ claims:
     assertion: listed_and_called
     cases:
       - id: read
-        recipe: observe_case
-        assertion: listed_and_called
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery]
+            reason: >-
+              A Python caller names the tool. There is no list to choose from.
   - id: reach.never_proposed
     kind: reach
     basis:
@@ -751,22 +418,10 @@ claims:
     assertion: never_proposed
     cases:
       - id: read
-        recipe: observe_case
-        assertion: never_proposed
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, planner.none, planner.openai_strict, mcp]
+            reason: >-
+              Only a Web turn makes proposals.
   - id: reach.omitted
     kind: reach
     basis:
@@ -780,14 +435,6 @@ claims:
     assertion: refused_when_omitted
     cases:
       - id: omitted
-        recipe: observe_case
-        assertion: refused_when_omitted
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{}'
-        observation_bindings:
-          - {case_id: omitted, variant_id: planner.none}
-          - {case_id: omitted, variant_id: planner.openai_strict}
   - id: teaching.reference
     kind: teaching
     basis:
@@ -804,22 +451,6 @@ claims:
     assertion: reference_is_taught
     cases:
       - id: read
-        recipe: observe_case
-        assertion: reference_is_taught
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: read, variant_id: direct.default}
-          - {case_id: read, variant_id: direct.schema-raising}
-          - {case_id: read, variant_id: direct.schema-returning}
-          - {case_id: read, variant_id: direct.audited}
-          - {case_id: read, variant_id: discovery}
-          - {case_id: read, variant_id: web.none}
-          - {case_id: read, variant_id: web.openai_strict}
-          - {case_id: read, variant_id: planner.none}
-          - {case_id: read, variant_id: planner.openai_strict}
-          - {case_id: read, variant_id: mcp}
   - id: refusal.instruction
     kind: refusal
     basis:
@@ -839,17 +470,6 @@ claims:
     assertion: instruction_followed
     cases:
       - id: root-repair
-        recipe: observe_case
-        assertion: instruction_followed
-        inputs:
-          semantic_json: '{}'
-          openai_strict_json: '{"_elspeth_no_arguments":true}'
-        observation_bindings:
-          - {case_id: root-repair, variant_id: web.none}
-          - {case_id: root-repair, variant_id: web.openai_strict}
-          - {case_id: root-repair, variant_id: planner.none}
-          - {case_id: root-repair, variant_id: planner.openai_strict}
-          - {case_id: root-repair, variant_id: mcp}
   - id: refusal.mcp_frame
     kind: refusal
     basis:
@@ -863,19 +483,7 @@ claims:
     assertion: refused_by_the_protocol
     cases:
       - id: array
-        recipe: observe_case
-        assertion: refused_by_the_protocol
-        inputs:
-          semantic_json: '[]'
-          openai_strict_json: '[]'
-        observation_bindings:
-          - {case_id: array, variant_id: direct.default}
-          - {case_id: array, variant_id: direct.schema-raising}
-          - {case_id: array, variant_id: direct.schema-returning}
-          - {case_id: array, variant_id: direct.audited}
-          - {case_id: array, variant_id: discovery}
-          - {case_id: array, variant_id: web.none}
-          - {case_id: array, variant_id: web.openai_strict}
-          - {case_id: array, variant_id: planner.none}
-          - {case_id: array, variant_id: planner.openai_strict}
-          - {case_id: array, variant_id: mcp}
+        silent:
+          - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict]
+            reason: >-
+              The claim speaks of MCP alone.

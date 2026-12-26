@@ -12,7 +12,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carr
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ToolResult
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
-from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -54,9 +54,9 @@ def test_direct_reference_meaning_and_repeatable_capture(live: RegistrarSnapshot
         "direct.schema-returning",
         "direct.audited",
     )
-    baseline = case_bytes(tool, case, "test", observations)
+    baseline = case_bytes(tool, case, REVISION, observations)
     repeated = run_direct_case(live, tool, case)
-    assert_observed(baseline, tool, case, "test", tuple(run.observation() for run in repeated))
+    assert_observed(baseline, tool, case, REVISION, tuple(run.observation() for run in repeated))
 
 
 def test_audited_direct_call_records_its_own_arguments_and_outcome(live: RegistrarSnapshot) -> None:
@@ -79,11 +79,11 @@ def test_g10_changed_captured_bytes_fail_independently_of_meaning(live: Registra
     tool = ToolId("get_expression_grammar")
     runs = run_direct_case(live, tool, "read")
     variants = tuple(run.observation() for run in runs)
-    baseline = case_bytes(tool, "read", "test", variants)
+    baseline = case_bytes(tool, "read", REVISION, variants)
     step = variants[0].steps[0]
     changed = replace(variants[0], steps=(replace(step, received_arguments_json=step.received_arguments_json + " "),))
     with pytest.raises(AssertionError, match="observation differs"):
-        assert_observed(baseline, tool, "read", "test", (changed, *variants[1:]))
+        assert_observed(baseline, tool, "read", REVISION, (changed, *variants[1:]))
     assert_direct_meaning(runs[0])
 
 
@@ -122,8 +122,8 @@ def test_g11_rebaselining_cannot_redefine_meaning(live: RegistrarSnapshot, name:
         changed = replace(result, data={"grammar": ""})
     altered = replace(run, actual=changed)
     variants = tuple((altered if i == index else original).observation() for i, original in enumerate(runs))
-    rewritten = case_bytes(tool, case, "test", variants)
-    assert rewritten != case_bytes(tool, case, "test", tuple(original.observation() for original in runs))
-    assert_observed(rewritten, tool, case, "test", variants)
+    rewritten = case_bytes(tool, case, REVISION, variants)
+    assert rewritten != case_bytes(tool, case, REVISION, tuple(original.observation() for original in runs))
+    assert_observed(rewritten, tool, case, REVISION, variants)
     with pytest.raises(AssertionError):
         assert_direct_meaning(altered)

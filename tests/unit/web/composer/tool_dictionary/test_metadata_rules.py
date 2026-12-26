@@ -18,7 +18,7 @@ from tests.unit.web.composer.tool_dictionary.claim_samples import altered, asses
 from tests.unit.web.composer.tool_dictionary.discovery_cases import discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, NAME, REFUSALS
-from tests.unit.web.composer.tool_dictionary.observations import case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_cases import direct_observations, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
@@ -56,7 +56,7 @@ def runs(live: RegistrarSnapshot, tmp_path_factory: pytest.TempPathFactory) -> t
         variants = direct_observations(rounds)
         if case == "rename":
             variants = (*variants, discovery_observation(run_discovery_case(live, _TOOL, case, root)))
-        found.extend(decode_runs(case_bytes(_TOOL, case, "test", variants), _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, REVISION, variants), _TOOL, case))
     return tuple(found)
 
 

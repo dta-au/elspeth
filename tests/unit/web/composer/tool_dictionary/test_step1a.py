@@ -421,23 +421,6 @@ def test_yaml_boundary_reuses_json_value() -> None:
     )
 
 
-def test_f23_flat_input_defaults_to_semantic_input(tmp_path: Path) -> None:
-    path = tmp_path / "sample.yaml"
-    path.write_text(
-        "schema_version: 1\nnamespace: sample\nclaims:\n"
-        "  - id: effects.empty_patch\n    kind: effects\n    basis: {kind: implementation}\n    rule: Preserve equal content.\n"
-        "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
-        "    assertion: metadata_empty_patch\n    cases:\n"
-        "      - id: empty_patch\n        recipe: metadata.saved_description.v1\n"
-        "        assertion: metadata_empty_patch\n        inputs:\n          semantic_json: '{\"patch\":{}}'\n"
-        "        observation_bindings: []\n",
-        encoding="utf-8",
-    )
-    claim = parse_entry(path).claims[0]
-    assert isinstance(claim, ReviewedClaim)
-    assert claim.cases[0].inputs.none_json == claim.cases[0].inputs.semantic_json
-
-
 def test_f13_exception_without_captured_witness_refused(tmp_path: Path) -> None:
     path = tmp_path / "sample.yaml"
     path.write_text(

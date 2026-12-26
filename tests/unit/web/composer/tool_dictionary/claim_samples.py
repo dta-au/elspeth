@@ -13,33 +13,34 @@ from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, inve
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryRecord
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
-    CaseInputs,
     ClaimOwner,
     EntryDocument,
+    ExcusedRun,
+    FindingBasis,
     ImplementationBasis,
-    ObservationBinding,
     ReviewedCase,
     ReviewedClaim,
+    StatedCall,
+    StatedRun,
     parse_shared,
 )
-from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool
-from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
+from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, silent_runs
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
-from tests.unit.web.composer.tool_dictionary.web_cases import _arguments
 
 _SHARED = parse_shared(Path(__file__).parents[5] / "config/cicd/composer-tool-contracts/shared.yaml")
 _OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.generation", "get_expression_grammar"))
 
 
 def sample_claim(tool: ToolId, assertion: str, cases: tuple[str, ...], runs: tuple[Run, ...]) -> ReviewedClaim:
+    """State the calls of each run as the run made them, so that only the rules decide what a sample earns."""
     rows = []
     for case in cases:
-        # Outside the offer nothing is decoded, so that the call is the same on every wire.
-        strict = "{}" if case == "omitted" else json.dumps(_arguments(tool.value, case, True))
-        # A case about the marker exists on the strict wire alone.
-        text = INPUTS[tool.value, case] if (tool.value, case) in INPUTS else strict
-        named = tuple(ObservationBinding(case, run.ref.variant_id) for run in runs if run.ref.case_id == case)
-        rows.append(ReviewedCase(case, "observe_case", assertion, CaseInputs(text, text, strict), named))
+        named = tuple(
+            StatedRun(run.ref.variant_id, tuple(StatedCall(json.dumps(step.received), step.refusal) for step in run.steps))
+            for run in runs
+            if run.ref.case_id == case
+        )
+        rows.append(ReviewedCase(case, "observe_case", named))
     kind = RULES[assertion].kind
     return ReviewedClaim(
         f"{kind.value}.{assertion}", kind, "rule", ImplementationBasis(None), (ClaimOwner(_OWNER, None),), assertion, (), tuple(rows), ()
@@ -56,7 +57,25 @@ def sample_record(live: RegistrarSnapshot, entry: EntryDocument) -> InventoryRec
     return record
 
 
+def excused(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument) -> EntryDocument:
+    """Excuse every silent run. A sample seldom has all the claims and runs that a real tool has."""
+    record, claims = sample_record(live, entry), []
+    for claim in entry.claims:
+        if isinstance(claim, ReviewedClaim) and not isinstance(claim.basis, FindingBasis) and claim.assertion_id in RULES and claim.cases:
+            silent = {(ref.case_id, ref.variant_id) for ref in silent_runs(live, record, claim, runs)}
+            cases = tuple(
+                replace(
+                    case, excused=tuple(ExcusedRun(run.variant_id, "sample") for run in case.runs if (case.id, run.variant_id) in silent)
+                )
+                for case in claim.cases
+            )
+            claim = replace(claim, cases=cases)
+        claims.append(claim)
+    return replace(entry, claims=tuple(claims))
+
+
 def assess_sample(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument) -> FloorAssessment:
+    entry = excused(live, runs, entry)
     return assess_tool(live, sample_record(live, entry), entry, _SHARED, runs)
 
 

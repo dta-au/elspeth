@@ -26,6 +26,11 @@ _WIRE_PATHS = frozenset({EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP})
 _WHEN_FILLED = ("runtime_preflight", "post_call_hints", "plugin_schemas", "validation_guidance", "applied_component")
 
 
+def same(one: Any, other: Any) -> bool:
+    """Equal as JSON. Python takes true, 1 and 1.0 for the same value, and a caller does not."""
+    return json.dumps(one, sort_keys=True) == json.dumps(other, sort_keys=True)
+
+
 @dataclass(frozen=True, slots=True)
 class Step:
     """One call of an approved run."""
@@ -58,6 +63,26 @@ class Step:
     @property
     def succeeded(self) -> bool:
         return self.executed and self.actual["members"]["success"] is True
+
+    @property
+    def unchanged(self) -> bool:
+        """The call left the draft as it was."""
+        return same(self.before, self.after)
+
+    @property
+    def refusal(self) -> str | None:
+        """The one code that says why the call was refused, or ``None`` if the tool ran and succeeded."""
+        if self.succeeded:
+            return None
+        if self.actual["kind"] != "returned":
+            return str(self.actual["code"])
+        members = self.actual["members"]
+        if self.refused_arguments:
+            return str(members["data"]["error_code"])
+        codes = {entry["error_code"] for entry in members["validation"]["errors"] if entry["error_code"] is not None}
+        if len(codes) != 1:
+            raise ValueError(f"a failed call names no single code: {sorted(codes)}")
+        return str(*codes)
 
     def receipt(self, name: str) -> Mapping[str, Any] | None:
         item = self.evidence[name]

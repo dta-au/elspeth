@@ -51,7 +51,7 @@ def _refusal_code(step: Step) -> tuple[str, str]:
     return ("invalid_metadata_name", "model_validation") if _blank_name(step) else ("schema_validation", "schema_shape")
 
 
-def metadata_refusal(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+def metadata_refusal(run: Run, cell: ProofCell, ground: Ground) -> Shown:
     """A blank name has a code of its own, because the schema alone cannot say what is wrong with it."""
     return argument_refusal(run, cell, ground, _refusal_code)
 
@@ -78,7 +78,7 @@ def edits_metadata_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
             pair = step.resources[name]
             assert pair is None or pair[0] == pair[1], name
         if not step.executed:
-            assert step.before == step.after
+            assert step.unchanged
             shown = Facet.SHOWN if cell.scenario is Scenario.REFUSAL else shown
             continue
         assert step.succeeded
@@ -120,7 +120,7 @@ def stages_an_edit(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         return None
     shown = None
     for step in run.steps:
-        assert step.before == step.after
+        assert step.unchanged
         waiting = step.resources["pending_proposals"]
         for name in ("blob_writes", "review_writes"):
             assert step.resources[name] is None or step.resources[name][0] == step.resources[name][1], name
@@ -252,7 +252,7 @@ def refused_outside_writes(run: Run, cell: ProofCell, ground: Ground) -> Facet |
     assert cell.surface.member.path is EntryPath.DISCOVERY
     for step in run.steps:
         assert step.actual["kind"] == "raised" and step.actual["code"] == "discovery_only"
-        assert step.before == step.after and step.admitted is None
+        assert step.unchanged and step.admitted is None
     return Facet.SHOWN
 
 
@@ -282,7 +282,7 @@ def _cleared(step: Step) -> bool:
     if not step.succeeded or "description" not in _patch(step) or _patch(step)["description"]:
         return False
     if _waits(step):
-        assert step.admitted["patch"]["description"] == "" and step.after == step.before
+        assert step.admitted["patch"]["description"] == "" and step.unchanged
         return True
     assert step.before["metadata"]["description"] and step.after["metadata"]["description"] == ""
     return True
@@ -322,7 +322,7 @@ def _listed(step: Step) -> bool:
     data = step.actual["members"]["data"]
     if _waits(step):
         # The sentence speaks of an applied change. Here nothing is applied, and no list may say otherwise.
-        assert "changed_fields" not in data and step.after == step.before
+        assert "changed_fields" not in data and step.unchanged
     else:
         assert data == {"changed_fields": _changed(step)}
     return True

@@ -29,6 +29,7 @@ from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_result
 from tests.unit.web.composer.tool_dictionary.observations import (
+    REVISION,
     CrashObservation,
     EvidenceObservation,
     FrameBoundary,
@@ -132,10 +133,10 @@ def test_argument_error_is_structured_and_crash_cannot_qualify_by_byte_equality(
     crash = _step(RuntimeError("untrusted exception detail"))
     assert type(crash.actual) is CrashObservation
     variant = VariantObservation(_REF, _DIRECT, (crash,))
-    raw = case_bytes(_TOOL, "empty", "test", (variant,))
+    raw = case_bytes(_TOOL, "empty", REVISION, (variant,))
     assert b"builtins.RuntimeError" in raw and b"untrusted exception detail" not in raw
     with pytest.raises(AssertionError, match="crash"):
-        assert_observed(raw, _TOOL, "empty", "test", (variant,))
+        assert_observed(raw, _TOOL, "empty", REVISION, (variant,))
 
 
 def test_full_capture_rejects_identity_order_and_partial_observations() -> None:
@@ -145,18 +146,18 @@ def test_full_capture_rejects_identity_order_and_partial_observations() -> None:
         replace(_REF, variant_id="direct.raising"), replace(_DIRECT, admission=AdmissionMode.SCHEMA_RAISING), (step,)
     )
     variants = (variant, other)
-    raw = case_bytes(_TOOL, "empty", "test", variants)
-    assert_observed(raw, _TOOL, "empty", "test", variants)
+    raw = case_bytes(_TOOL, "empty", REVISION, variants)
+    assert_observed(raw, _TOOL, "empty", REVISION, variants)
     for changed in ((other, variant), (replace(variant, steps=variant.steps[::-1]), other), (variant,)):
         with pytest.raises(AssertionError):
-            assert_observed(raw, _TOOL, "empty", "test", changed)
+            assert_observed(raw, _TOOL, "empty", REVISION, changed)
     for invalid in ((), (variant, variant), (replace(variant, ref=replace(_REF, tool=ToolId("set_metadata"))),)):
         with pytest.raises(ValueError):
-            case_bytes(_TOOL, "empty", "test", invalid)
+            case_bytes(_TOOL, "empty", REVISION, invalid)
     doc = json.loads(raw)
     doc["variants"][0]["steps"][0]["state"] = {"capture_scope": "illustrative-excerpt"}
     with pytest.raises(AssertionError):
-        assert_observed(json.dumps(doc).encode(), _TOOL, "empty", "test", variants)
+        assert_observed(json.dumps(doc).encode(), _TOOL, "empty", REVISION, variants)
     with pytest.raises((TypeError, ValueError)):
         replace(variant, steps=[step])
     with pytest.raises((TypeError, ValueError)):
@@ -201,12 +202,12 @@ def test_wire_bytes_flags_terminal_and_block_order_are_independent_of_nominal_re
     blocks = (WireBlock("tool", "tc-1", "  first\n"), WireBlock("user", None, "second  "))
     wire = WireObservation(blocks, strict_stamp=None, wire_conformant=True, sdk_is_error=None, next_provider_request_count=1)
     variant = VariantObservation(replace(_REF, variant_id="web.none"), _WEB, (replace(step, wire=wire),))
-    raw = case_bytes(_TOOL, "empty", "test", (variant,))
+    raw = case_bytes(_TOOL, "empty", REVISION, (variant,))
     assert b"  first\\n" in raw
     for items in (blocks[::-1], (replace(blocks[0], text="first"), blocks[1])):
         changed = replace(variant, steps=(replace(step, wire=replace(wire, blocks=items)),))
         with pytest.raises(AssertionError):
-            assert_observed(raw, _TOOL, "empty", "test", (changed,))
+            assert_observed(raw, _TOOL, "empty", REVISION, (changed,))
     with pytest.raises((ValueError, TypeError)):
         replace(wire, sdk_is_error=0)
     with pytest.raises((ValueError, TypeError)):
@@ -216,10 +217,10 @@ def test_wire_bytes_flags_terminal_and_block_order_are_independent_of_nominal_re
     with pytest.raises(ValueError):
         replace(variant, surface=_MCP)
     terminal = replace(variant, steps=(replace(step, wire=TerminalObservation("finished", 0)),))
-    assert b"absent-terminal" in case_bytes(_TOOL, "empty", "test", (terminal,))
+    assert b"absent-terminal" in case_bytes(_TOOL, "empty", REVISION, (terminal,))
     sdk = WireObservation((WireBlock("text", "tc-1", "opaque\n"),), None, None, False, 0)
     mcp = VariantObservation(replace(_REF, variant_id="mcp"), _MCP, (replace(step, wire=sdk),))
-    assert json.loads(case_bytes(_TOOL, "empty", "test", (mcp,)))["variants"][0]["steps"][0]["wire"]["sdk_is_error"] is False
+    assert json.loads(case_bytes(_TOOL, "empty", REVISION, (mcp,)))["variants"][0]["steps"][0]["wire"]["sdk_is_error"] is False
 
 
 @pytest.mark.parametrize(
@@ -255,7 +256,7 @@ def test_refused_frame_is_bound_to_the_path_that_refuses_it(surface: SurfaceKey,
             observe()
         return
     variant = observe()
-    assert json.loads(case_bytes(_TOOL, "empty", "test", (variant,)))["variants"][0]["steps"][0]["actual"]["kind"] == "refused-frame"
+    assert json.loads(case_bytes(_TOOL, "empty", REVISION, (variant,)))["variants"][0]["steps"][0]["actual"]["kind"] == "refused-frame"
     with pytest.raises(ValueError, match="never admitted"):
         replace(variant.steps[0], admitted_arguments_json="{}")
 

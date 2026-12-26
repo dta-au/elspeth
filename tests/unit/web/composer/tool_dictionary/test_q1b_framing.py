@@ -285,8 +285,8 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
         proofs = (RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, refs),)
         for invalid in ((), (mismatch,)):
             with pytest.raises(ValueError, match="matching witness"):
-                assess_floor(record, eligibility, facts, bindings, proofs, invalid, shared_claims=(reference,))
-        result = assess_floor(record, eligibility, facts, bindings, proofs, (observed,), shared_claims=(reference,))
+                assess_floor(record, eligibility, facts, bindings, proofs, invalid, reviewed=(cell,), shared_claims=(reference,))
+        result = assess_floor(record, eligibility, facts, bindings, proofs, (observed,), reviewed=(cell,), shared_claims=(reference,))
         assert result.shared_framing and not result.divergent and not result.complete
         assert result.missing == floor
 

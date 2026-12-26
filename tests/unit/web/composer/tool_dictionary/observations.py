@@ -474,6 +474,10 @@ def _step_document(step: StepObservation) -> dict[str, object]:
     }
 
 
+# Stands in the files that a test writes for itself. An approved file names the commit whose code was observed.
+REVISION = "0" * 40
+
+
 def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[VariantObservation, ...]) -> bytes:
     """Encode only nominal captures. Never write or refresh an approved file."""
     _identifier(case_id)
