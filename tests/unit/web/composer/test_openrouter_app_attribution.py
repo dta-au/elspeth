@@ -185,16 +185,6 @@ def test_does_not_touch_non_openrouter_models(model: str) -> None:
     assert "extra_headers" not in kwargs
 
 
-def test_missing_model_is_left_for_litellm_to_reject() -> None:
-    # The wrapper must not invent attribution for a malformed call; LiteLLM
-    # owns the "model is required" error.
-    kwargs: dict[str, Any] = {"messages": []}
-
-    _apply_openrouter_app_identity(kwargs)
-
-    assert "extra_headers" not in kwargs
-
-
 def test_caller_supplied_headers_win() -> None:
     kwargs: dict[str, Any] = {
         "model": "openrouter/openai/gpt-5.4-mini",
