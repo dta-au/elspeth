@@ -34,6 +34,7 @@ from elspeth.core.landscape.schema import node_states_table, runs_table, token_o
 from elspeth.core.landscape.schema import token_work_items_table as work_items
 from elspeth.core.payload_ledger import runtime
 from elspeth.core.payload_ledger.store import LedgerStore
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline import test_run_waits_for_held_locks as waits
 from tests.integration.pipeline.test_barrier_hold_payload import resume_pipeline, run_pipeline
@@ -295,6 +296,42 @@ def test_a_stop_gives_a_lock_that_nobody_releases_the_time_of_one_write(
     # A write that asks for as long as it may has 80 s.
     assert _AFTER_THE_STOP <= took < 30
     assert undecided(env)[0] == 1
+
+
+@pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
+def test_a_stop_in_the_wait_of_the_terminal_write_interrupts_the_run_and_does_not_fail_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
+) -> None:
+    """Every row is decided then, so the row loop does not see this stop. The run's own end records it."""
+    holder = _Holder(tmp_path / "audit.db")
+    waits._shorten_requests(monkeypatch, holder)
+    env = _build_resumable(tmp_path, monkeypatch, _LIFT)
+    if execute is resume_pipeline:
+        _stop_before_the_second_row(env, monkeypatch)
+    stop = threading.Event()
+    name = "run" if execute is run_pipeline else "resume"
+    entry, finalize = getattr(env["orchestrator"], name), RunFinalization.finalize
+    recorded: list[RunStatus] = []
+
+    def finalizing(finalization: RunFinalization, factory: Any, status: RunStatus, **kwargs: Any) -> Any:
+        recorded.append(status)
+        if len(recorded) == 1:
+            holder.take(None)
+            threading.Timer(0.5, stop.set).start()
+        else:
+            holder.end()
+        return finalize(finalization, factory, status, **kwargs)
+
+    monkeypatch.setattr(RunFinalization, "finalize", finalizing)
+    monkeypatch.setattr(env["orchestrator"], name, lambda *args, **kwargs: entry(*args, **kwargs, shutdown_event=stop))
+    try:
+        with pytest.raises((GracefulShutdownError, LockWaitStopped)) as ended:
+            execute(env)
+    finally:
+        holder.end()
+    assert recorded == [RunStatus.COMPLETED, RunStatus.INTERRUPTED]
+    assert _left(env)[0] == [RunStatus.INTERRUPTED.value]
+    assert isinstance(ended.value, GracefulShutdownError)
 
 
 _STOPPED_AT_THE_SECOND_ROW = """

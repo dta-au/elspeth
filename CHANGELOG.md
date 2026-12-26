@@ -680,10 +680,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   (`snapshot_for_resume: true`); a run that stopped in the middle of a source
   without one cannot be resumed, and the report then says how many rows were
   in work and why a fresh run is needed. A second signal still ends the
-  process at once, except while another program holds the database: a second
-  Ctrl-C then ends the wait, the writes that end the run ask once each, and the
-  command ends after about half a minute at most. A third Ctrl-C ends the
-  process. A follower started with `elspeth join` leaves its row to
+  process at once, except while another program holds the database. With a
+  SQLite database, a second Ctrl-C then ends the wait, the writes that end the
+  run ask once each, and the command ends after about half a minute at most. A
+  third Ctrl-C ends the process. With PostgreSQL, most writes wait inside the
+  server, and a Ctrl-C takes effect only when the lock is released; after a
+  second one the run is then recorded as `failed`. A follower started with `elspeth join` leaves its row to
   the run, as before. A cancel in the Web interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can

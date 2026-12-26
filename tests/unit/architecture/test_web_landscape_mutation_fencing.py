@@ -18540,7 +18540,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # begin_write asks again for as long as the lock is held when a run at work waits (held_locks);
     # everybody else keeps the liveness window. The repeat still starts before the transaction begins.
     # Both writable constructors call keep_connections_alive after report_refused_sessions: it adds
-    # connect options and one SET after connect. Two index names of the work queue changed.
+    # connect options and one SET after connect. Its own diff here is that import and those two calls.
     # One stream per output: the required names lose ck_sink_effect_streams_role and take
     # uq_sink_effect_stream_output. Those two table entries are the whole difference.
     # Four indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows, held rows and
