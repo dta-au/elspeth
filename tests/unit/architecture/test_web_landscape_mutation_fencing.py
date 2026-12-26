@@ -1513,9 +1513,7 @@ def _start_step(node: ast.AST | None) -> ast.Call | None:
         and not ast.unparse(node.args[1].args)
     ):
         return None
-    root: ast.AST = node
-    while (parent := getattr(root, "_landscape_parent", None)) is not None:
-        root = parent
+    *_, root = (node, *_ancestors(node))
     return node.args[1].body if isinstance(root, ast.Module) and _imports_the_start_runner(root) else None
 
 
@@ -1523,7 +1521,7 @@ def _lexical_scope(node: ast.AST) -> ast.AST:
     current = node
     while True:
         if isinstance(current, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and not (
-            isinstance(current, ast.Lambda) and _start_step(getattr(current, "_landscape_parent", None)) is current.body
+            isinstance(current, ast.Lambda) and _start_step(next(_ancestors(current), None)) is current.body
         ):
             return current
         parent = getattr(current, "_landscape_parent", None)
@@ -3271,7 +3269,7 @@ def _admission_unique_binding(name: str, owner: ast.FunctionDef | ast.AsyncFunct
     current: ast.stmt = statement
     block = _admission_block(current)
     while block is None or use_statement is None or _admission_block(use_statement) is not block:
-        enclosing = getattr(current, "_landscape_parent", None)
+        enclosing = next(_ancestors(current), None)
         if (
             not isinstance(enclosing, ast.Try)
             or enclosing.handlers
@@ -16968,7 +16966,7 @@ def _walk_same_scope(node: ast.AST) -> Iterable[ast.AST]:
         current = stack.pop()
         yield current
         if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            if isinstance(current, ast.Lambda) and _start_step(getattr(current, "_landscape_parent", None)) is current.body:
+            if isinstance(current, ast.Lambda) and _start_step(next(_ancestors(current), None)) is current.body:
                 stack.append(current.body)
             continue
         stack.extend(reversed(list(ast.iter_child_nodes(current))))

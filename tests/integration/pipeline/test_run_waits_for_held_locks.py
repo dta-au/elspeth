@@ -410,7 +410,10 @@ def test_a_row_whose_lock_wait_was_stopped_goes_back_at_once(tmp_path: Path, mon
     """
     env = _build_resumable(tmp_path, monkeypatch, _THREE_STEPS)
     process = ValueTransform.process
-    writes = {"attempt": (NodeStateRepository, "complete_node_state"), "claim": (TokenSchedulerRepository, "mark_failed")}
+    writes = {
+        "attempt": (NodeStateRepository, NodeStateRepository.complete_node_state),
+        "claim": (TokenSchedulerRepository, TokenSchedulerRepository.mark_failed),
+    }
     holder = _Holder(tmp_path / "audit.db")
     ran: list[tuple[str, int]] = []
     returned: dict[str, float] = {}
@@ -422,8 +425,8 @@ def test_a_row_whose_lock_wait_was_stopped_goes_back_at_once(tmp_path: Path, mon
             if found == "lock still held":
                 monkeypatch.setattr(database, "_SQLITE_STANDING_BUSY_MS", _STANDING_MS)
                 holder.take(None)
-            for name, (repository, verb) in writes.items():
-                monkeypatch.setattr(repository, verb, timed(name, getattr(repository, verb)))
+            for name, (repository, write) in writes.items():
+                monkeypatch.setattr(repository, write.__name__, timed(name, write))
             raise LockWaitStopped("a stop ended the wait.")
         return process(self, row, ctx)
 

@@ -230,7 +230,7 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
         base = replace(limits(), statement_timeout_ms=300, completion_timeout_ms=500)
         store = replace(_store(ledger_db, tmp_path), limits=base)
         target = f"{phase}_on"
-        original = getattr(module, target)
+        original = {"claim": module.claim_on, "seal": module.seal_on}[phase]
         allowed: list[str] = []
 
         def slow(conn: Connection, *args: Any, **kwargs: Any) -> Any:

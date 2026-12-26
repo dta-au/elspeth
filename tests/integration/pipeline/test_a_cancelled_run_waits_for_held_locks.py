@@ -309,8 +309,8 @@ def test_a_stop_in_the_wait_of_the_terminal_write_interrupts_the_run_and_does_no
     if execute is resume_pipeline:
         _stop_before_the_second_row(env, monkeypatch)
     stop = threading.Event()
-    name = "run" if execute is run_pipeline else "resume"
-    entry, finalize = getattr(env["orchestrator"], name), RunFinalization.finalize
+    orchestrator, finalize = env["orchestrator"], RunFinalization.finalize
+    entry = orchestrator.run if execute is run_pipeline else orchestrator.resume
     recorded: list[RunStatus] = []
 
     def finalizing(finalization: RunFinalization, factory: Any, status: RunStatus, **kwargs: Any) -> Any:
@@ -323,7 +323,7 @@ def test_a_stop_in_the_wait_of_the_terminal_write_interrupts_the_run_and_does_no
         return finalize(finalization, factory, status, **kwargs)
 
     monkeypatch.setattr(RunFinalization, "finalize", finalizing)
-    monkeypatch.setattr(env["orchestrator"], name, lambda *args, **kwargs: entry(*args, **kwargs, shutdown_event=stop))
+    monkeypatch.setattr(orchestrator, entry.__name__, lambda *args, **kwargs: entry(*args, **kwargs, shutdown_event=stop))
     try:
         with pytest.raises((GracefulShutdownError, LockWaitStopped)) as ended:
             execute(env)
