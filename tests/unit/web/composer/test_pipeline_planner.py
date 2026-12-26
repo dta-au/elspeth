@@ -1223,9 +1223,9 @@ def test_planner_information_provider_payload(aids: tuple[str, ...], expected_ai
 
 
 def test_terminal_call_not_alone_feedback_exact_json() -> None:
-    assert json.dumps(pipeline_planner._terminal_call_not_alone_feedback()) == (
-        '{"success": false, "error_code": "terminal_call_not_alone", "message": "emit_pipeline_proposal must be the only tool call '
-        'in its turn. No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone."}'
+    assert canonical_json(pipeline_planner._terminal_call_not_alone_feedback()) == (
+        '{"error_code":"terminal_call_not_alone","message":"emit_pipeline_proposal must be the only tool call in its turn. '
+        'No call in that turn was executed. Finish discovery in earlier turns, then call emit_pipeline_proposal alone.","success":false}'
     )
 
 
@@ -1237,7 +1237,7 @@ def test_terminal_call_not_alone_feedback_exact_json() -> None:
         ({}, ("model.catalog.summary",)),
         ({"provider": "openrouter/"}, ('model.catalog.list:["openrouter",50]', 'model.catalog.complete:"openrouter"')),
     ],
-    ids=["complete", "truncated", "null-provider", "openrouter"],
+    ids=["complete", "truncated", "omitted-provider", "openrouter"],
 )
 def test_resolved_model_discovery_information_keys(
     arguments: dict[str, object], expected: tuple[str, ...], tool_context: ToolContext, monkeypatch: pytest.MonkeyPatch

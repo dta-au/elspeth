@@ -320,8 +320,15 @@ def _valid_information_key(key: str) -> bool:
     return key != ComposerPlannerInformationClass.CATALOG_DETAILS_TRANSFORM.value and _lookup_planner_information_class(key) is not None
 
 
+class _SuppliedInformationWire(TypedDict):
+    pipeline_state: Literal["current_projection"]
+    plugin_selection: Literal["policy_snapshot"]
+    model_catalog: NotRequired[Literal["authoring_aids"]]
+    expression_grammar: NotRequired[Literal["authoring_aids"]]
+
+
 class _PlannerInformationWire(TypedDict):
-    supplied: dict[str, str]
+    supplied: _SuppliedInformationWire
     discoverable_classes: list[str]
     unresolved: list[str]
     discovery_usage: str
@@ -387,7 +394,7 @@ class PlannerInformationManifest:
         discoverable_classes: tuple[str, ...],
         unresolved_keys: frozenset[str],
     ) -> _PlannerInformationWire:
-        supplied: dict[str, str] = {
+        supplied: _SuppliedInformationWire = {
             "pipeline_state": "current_projection",
             "plugin_selection": "policy_snapshot",
         }
@@ -705,9 +712,11 @@ def _aid_supplied_information(authoring_aids: _PlannerAuthoringAids) -> frozense
     The two aid sections signal "not supplied" differently, and a manifest
     flip that ignored the asymmetry would lie in one arm or the other:
     ``model_catalog`` is entirely absent when no llm surface is
-    policy-visible, and in the over-budget arm it is present with
-    ``models_by_provider`` empty and a ``models_omitted`` marker per dropped
-    provider; ``expression_grammar`` always rides and swaps ``grammar`` for a
+    policy-visible. Over budget, the builder omits the largest provider
+    lists first and keeps smaller lists that fit in ``models_by_provider``.
+    Each omitted list gets a ``models_omitted`` entry, and
+    ``omitted_provider_count`` counts those entries.
+    ``expression_grammar`` always rides and swaps ``grammar`` for a
     ``grammar_omitted`` marker over budget. Every one of those arms must stay
     DISCOVERABLE — the identifiers or syntax still require the palette tool.
     """
