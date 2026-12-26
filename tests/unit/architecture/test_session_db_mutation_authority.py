@@ -4410,7 +4410,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="PreferencesService.update_composer_preferences._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="dd66e2b6844ab7aa",
+        fingerprint="1610c6a4b55f0511",
         ordinal=1,
         authority="UserPreferenceAuthority",
         connection_escape=False,
@@ -13601,7 +13601,7 @@ def test_user_preference_authority_is_exact_contained_and_complete() -> None:
             authority_symbol,
             "<sessions-write-connection>",
             "write_connection",
-            "dd66e2b6844ab7aa",
+            "1610c6a4b55f0511",
             1,
             "UserPreferenceAuthority",
         )
