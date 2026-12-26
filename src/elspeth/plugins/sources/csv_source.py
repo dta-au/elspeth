@@ -107,7 +107,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d4212bd8f03d3fd7"
+    source_file_hash: str | None = "sha256:40ab047fd73f93a5"
     # Structural observed-cell fact (elspeth-e6e552ce34): CSVRecordReader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -223,15 +223,7 @@ class CSVSource(BaseSource):
 
         self._first_valid_row_processed = False
 
-        # The file is decoded in bounded pieces, even for a single very long
-        # line. An undecodable byte stays escaped in the record that holds it.
-        with open(self._path, "rb") as f:
-            try:
-                stop = yield from self._load_from_file(EscapedTextPieces(f, self._encoding), ctx)
-            except UnicodeDecodeError as e:
-                # The codec refuses the file as a whole, and did so before any
-                # data row was read.
-                stop = self._end_early(ctx, {"__encoding__": self._encoding}, f"CSV decode error (encoding '{self._encoding}'): {e.reason}")
+        stop = yield from self._load_path(ctx)
 
         # If no valid row was processed, the contract is still unlocked. Lock it
         # now so downstream consumers have a consistent contract state.
@@ -239,6 +231,18 @@ class CSVSource(BaseSource):
             self.set_schema_contract(self._contract_builder.contract.with_locked())
         if stop is not None:
             raise stop
+
+    def _load_path(self, ctx: SourceContext) -> LoadedRows:
+        # The file is decoded in bounded pieces, even for a single very long
+        # line. An undecodable byte stays escaped in the record that holds it.
+        with open(self._path, "rb") as f:
+            try:
+                return (yield from self._load_from_file(EscapedTextPieces(f, self._encoding), ctx))
+            except UnicodeDecodeError as e:
+                # The codec refuses the file as a whole, and did so before any
+                # data row was read.
+                reason = f"CSV decode error (encoding '{self._encoding}'): {e.reason}"
+                return self._end_early(ctx, {"__encoding__": self._encoding}, reason)
 
     def _end_early(self, ctx: SourceContext, evidence: StopEvidence, reason: str, *, source_row_index: int = 0) -> SourceNotReadToEndError:
         return end_early(
@@ -274,11 +278,11 @@ class CSVSource(BaseSource):
     def _load_from_file(self, f: EscapedTextPieces, ctx: SourceContext) -> LoadedRows:
         """Load rows from an iterator of decoded CSV chunks.
 
-        Extracted from load() to allow UnicodeDecodeError handling at the
+        Extracted from _load_path() to allow UnicodeDecodeError handling at the
         file-reading boundary (Tier 3 external data). All csv.Error and
         StopIteration handling remains here.
 
-        The caller (load()) is responsible for closing the underlying file.
+        The caller (_load_path()) is responsible for closing the underlying file.
 
         Args:
             f: Decoded chunks of the CSV file, terminators included

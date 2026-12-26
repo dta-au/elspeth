@@ -1153,10 +1153,10 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # 083880a0...
 # The CSV and JSON sources say where they stopped reading: the CSV digest moves
 # in fifteen node records, the JSON digest in one, and both in the reopen-resume
-# full history (1aa8f764... -> a22cccc3..., measured by the production harness;
+# full history (1aa8f764... -> f3067668..., measured by the production harness;
 # with both former digests put back the former history holds). Nothing else in
 # the registry changes. Previous registry pin fee1f86b...
-EXPECTED_CASE_REGISTRY_SHA256 = "3332e23bf6a9daa0ea512b73a0e456bf99e8c5a316a4200533ec95659fcae187"
+EXPECTED_CASE_REGISTRY_SHA256 = "019464a99b2a76e8c58b0274a8deac4f139e5db955b70103d011da9cae23f235"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
