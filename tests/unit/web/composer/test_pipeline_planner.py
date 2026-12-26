@@ -39,7 +39,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ToolContractDialect
-from elspeth.contracts.composer_messages import ComposerMessage, ToolResultMessage, UserMessage, lower_for_provider
+from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, ToolResultMessage, UserMessage, lower_for_provider
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttemptLedTo,
     ComposerPlannerAttemptOutcome,
@@ -48,6 +48,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import (
@@ -1727,6 +1728,51 @@ async def test_unguarded_candidate_error_becomes_typed_planner_failure(
     assert caught.value.code == "candidate_construction_error"
     assert "KeyError" in str(caught.value)
     assert "status" in str(caught.value)
+
+
+def test_planner_recovery_record_keys() -> None:
+    from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryPark
+    from elspeth.web.composer.recovery_controls import recovery_context_message
+
+    context = GraphRecoveryContext(
+        turn_start_state_id=None,
+        turn_start_version=0,
+        current_state_id="current",
+        current_version=2,
+        parked_graphs=(GraphRecoveryPark(park_id="park", state_id="saved", version=1),),
+    )
+    recovery = json.loads(recovery_context_message(context))
+    assert recovery.keys() == pipeline_planner._GraphRecoveryRecord.__required_keys__
+    assert not pipeline_planner._GraphRecoveryRecord.__optional_keys__
+    (park,) = recovery["parked_graphs"]
+    assert park.keys() == pipeline_planner._ParkedGraphRecord.__required_keys__
+    assert not pipeline_planner._ParkedGraphRecord.__optional_keys__
+
+
+def test_planner_retained_history_keys() -> None:
+    from elspeth.web.composer.protocol import RetainedOperationContext, retained_operation_context_message
+
+    context = RetainedOperationContext(session_id=UUID(_TEST_SESSION_ID), actor_user_id="planner-user", availability="available")
+    supplied = json.loads(retained_operation_context_message(context))
+    absent = json.loads(retained_operation_context_message(None))
+    assert supplied.keys() == absent.keys() == {"retained_operation_history"}
+    required, optional = resolve_payload_schema_key_sets(pipeline_planner._RetainedOperationHistory)
+    assert supplied["retained_operation_history"].keys() == required | optional
+    assert absent["retained_operation_history"].keys() == required
+
+
+def test_planner_transport_preserves_manifest_and_size() -> None:
+    from elspeth.web.composer.capability_skill import build_planner_capability_manifest
+
+    projection = lower_for_provider([SystemMessage(load_pipeline_capability_core(), cache_control=True), UserMessage(_origin().content)])
+    marked_messages = json.loads(canonical_json(projection.messages))
+    tools = planner_tool_definitions(dialect=ToolContractDialect.NONE)
+    schema = canonical_set_pipeline_schema()
+    manifest = build_planner_capability_manifest(messages=marked_messages, tools=tools, canonical_schema=schema)
+    size = pipeline_planner._planner_request_size(marked_messages, tools)
+    transport_messages = projection.evidence.for_transport(marked_messages)
+    assert build_planner_capability_manifest(messages=transport_messages, tools=tools, canonical_schema=schema) == manifest
+    assert pipeline_planner._planner_request_size(transport_messages, tools) == size
 
 
 @pytest.mark.asyncio
