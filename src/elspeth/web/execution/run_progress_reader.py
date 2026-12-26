@@ -43,9 +43,11 @@ class RepositoryRunProgressReader:
             raise InvalidRunEventCursorError("after_sequence must be a non-negative exact integer")
         if type(limit) is not int or not 1 <= limit <= 256:
             raise ValueError("limit must be between 1 and 256")
-        # A read transaction of SQLite has one snapshot as it is.
-        options = {} if self.__engine.dialect.name == "sqlite" else {"isolation_level": "REPEATABLE READ"}
-        with self.__engine.connect().execution_options(**options) as conn, conn.begin():
+        reads = self.__engine.connect()
+        if reads.dialect.name != "sqlite":
+            # A read transaction of SQLite has one snapshot as it is.
+            reads.execution_options(isolation_level="REPEATABLE READ")
+        with reads as conn, conn.begin():
             owner = conn.execute(
                 select(
                     runs_table.c.session_id,
