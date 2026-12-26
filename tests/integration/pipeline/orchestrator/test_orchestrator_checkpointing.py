@@ -186,6 +186,7 @@ class TestOrchestratorCheckpointing:
             name="split",
             input="transform_out",
             condition="row['value'] % 2 == 1",
+            on_error="discard",
             routes={"true": "good", "false": "bad"},
         )
 

@@ -46,9 +46,8 @@ _FAILED_BUILD_NOTICE = _FAILED_BUILD_HEADER + " " + _FAILED_BUILD_NEXT_STEP
 _SEPARATOR = "\n\n---\n\n[ELSPETH-SYSTEM] "
 _FAILED_BUILD_WITH_BLOCKER = _SEPARATOR + _FAILED_BUILD_HEADER + "\n\nCause: {blocker}\n\n" + _FAILED_BUILD_NEXT_STEP
 _VALIDATION_REFUSAL = (
-    "Source 'source': on_validation_failure requires an explicit non-empty failure choice for a new component. "
-    "Supply 'discard' or an eligible named route; null and empty values are not choices. "
-    "Omit the field only to preserve an existing component's choice."
+    "Source 'source': on_validation_failure requires an explicit non-empty failure choice. "
+    "Supply 'discard' or an eligible named route; null and empty values are not choices."
 )
 _REFUSAL_BLOCKER = "set_pipeline returned success=false: " + _VALIDATION_REFUSAL
 _ARG_ERROR_BLOCKER = "set_pipeline failed before mutation (ToolArgumentError: missing: outputs)."

@@ -15,7 +15,8 @@
         "input": "routed",
         "condition": "True",
         "routes": {"true": "fork", "false": "fork"},
-        "fork_to": ["control_branch", "treatment_branch"]
+        "fork_to": ["control_branch", "treatment_branch"],
+        "on_error": "discard"
       },
       {
         "id": "tag_control",

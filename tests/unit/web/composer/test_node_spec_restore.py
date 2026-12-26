@@ -21,7 +21,7 @@ def _node(**fields: object) -> dict[str, object]:
         "plugin": None,
         "input": "incoming",
         "on_success": None,
-        "on_error": None,
+        "on_error": "discard",
         "options": {},
         **fields,
     }

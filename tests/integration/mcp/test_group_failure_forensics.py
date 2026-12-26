@@ -126,6 +126,7 @@ gates:
   - name: section_fork
     input: pages_in
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [analysis, summary]
 coalesce:

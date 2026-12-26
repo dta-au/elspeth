@@ -22,6 +22,7 @@ from elspeth.web.composer.tools.generation import (
     ResolvedProofBlob,
     _compute_proof_diagnostics_for_source,
     _DeclaredInputTypeProofBudget,
+    _ProofWalks,
 )
 
 
@@ -58,6 +59,7 @@ def _proof_and_runtime(
     )
     diagnostics = _compute_proof_diagnostics_for_source(
         state,
+        walks=_ProofWalks(state),
         source_name="source",
         source=source,
         blob_id="synthetic",

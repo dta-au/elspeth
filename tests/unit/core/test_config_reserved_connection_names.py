@@ -59,6 +59,7 @@ def test_gate_input_rejects_reserved_continue() -> None:
             name="g1",
             input="continue",
             condition="row['label']",
+            on_error="discard",
             routes={"high": "sink_a"},
         )
 

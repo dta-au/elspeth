@@ -708,6 +708,7 @@ def _assert_operator_ruled_topology(args: dict[str, Any]) -> None:
     assert len(gates) == 1 and len(coalesces) == 1
     gate, coalesce = gates[0], coalesces[0]
     assert gate["condition"] == "True"
+    assert gate["on_error"] == "discard"
     assert set(gate["routes"]) == {"true", "false"}
     assert set(gate["routes"].values()) == {"fork"}
     assert len(gate["fork_to"]) == 2
@@ -954,7 +955,7 @@ class TestForkCoalesceExemplar:
 
 
 class TestGateRoutingExemplar:
-    def test_exemplar_validates_and_routes_a_boolean_gate_to_two_declared_sinks(self, tmp_path: Path) -> None:
+    def test_exemplar_routes_boolean_results_to_two_sinks_and_failed_rows_to_a_third(self, tmp_path: Path) -> None:
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _trained_view()
         args = planner_authoring_aids.gate_routing_exemplar_args(view)
@@ -970,8 +971,9 @@ class TestGateRoutingExemplar:
         assert gate["node_type"] == "gate"
         assert set(gate["routes"]) == {"true", "false"}
         declared_sinks = {output["sink_name"] for output in args["outputs"]}
-        assert set(gate["routes"].values()) == declared_sinks
-        assert len(declared_sinks) == 2
+        assert set(gate["routes"].values()) == {"freight", "courier"}
+        assert gate["on_error"] == "unroutable"
+        assert declared_sinks == {"freight", "courier", "unroutable"}
         # The compared field is typed at the source, and the storage binding is
         # custody's: inline_blob sits beside options and no path is authored.
         source = args["source"]
@@ -1004,7 +1006,7 @@ class TestGateRoutingExemplar:
         args = planner_authoring_aids.gate_routing_exemplar_args(view)
         assert args is not None
         args["nodes"][0]["routes"] = {"true": "freight", "false": "discard"}
-        args["outputs"] = [output for output in args["outputs"] if output["sink_name"] == "freight"]
+        args["outputs"] = [output for output in args["outputs"] if output["sink_name"] != "courier"]
         content = args["source"]["inline_blob"]["content"]
         context = _custody_context(tmp_path, content, view=view, snapshot=snapshot)
 
@@ -1086,6 +1088,7 @@ class TestForkRowUnionExemplar:
         assert candidate.acceptable is True, f"fork/row_union exemplar rejected: {rejection}"
         nodes = {node["id"]: node for node in args["nodes"]}
         gate = next(node for node in nodes.values() if node["node_type"] == "gate")
+        assert gate["on_error"] == "discard"
         union = next(node for node in nodes.values() if node["node_type"] == "row_union")
         branch_nodes = [node for node in nodes.values() if node.get("input") in gate["fork_to"]]
         assert set(union["branches"]) == set(gate["fork_to"])

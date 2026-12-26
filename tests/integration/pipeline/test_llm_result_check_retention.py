@@ -110,7 +110,12 @@ def test_generated_result_admission_precedes_fork_and_keeps_audited_cause(
     )
     summary, detail = CollectSink("summary"), CollectSink("detail")
     fork = GateSettings(
-        name="publish", input="checked", condition="True", routes={"true": "fork", "false": "summary"}, fork_to=["summary", "detail"]
+        name="publish",
+        input="checked",
+        condition="True",
+        on_error="discard",
+        routes={"true": "fork", "false": "summary"},
+        fork_to=["summary", "detail"],
     )
     config = PipelineConfig(
         sources={"primary": as_source(source)},

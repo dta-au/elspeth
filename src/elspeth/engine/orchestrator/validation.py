@@ -214,11 +214,11 @@ def validate_gate_error_sinks(
     available_sinks: set[str],
     closer_names: frozenset[str] = frozenset(),
 ) -> None:
-    """Validate optional config-gate row-error destinations reference an
+    """Validate config-gate row-error destinations reference an
     existing sink OR a legal rule-9 closer (see ``validate_transform_error_sinks``)."""
     for gate in gates:
         on_error = gate.on_error
-        if on_error is None or on_error == "discard":
+        if on_error == "discard":
             continue
         if on_error in closer_names:
             continue
@@ -227,7 +227,7 @@ def validate_gate_error_sinks(
                 f"Gate '{gate.name}' has on_error='{on_error}' "
                 f"but no sink named '{on_error}' exists. "
                 f"Available sinks: {sorted(available_sinks)}. "
-                "Use 'discard' to drop gate-error rows or omit on_error to fail fast."
+                "Use 'discard' to drop error rows without routing."
             )
 
 

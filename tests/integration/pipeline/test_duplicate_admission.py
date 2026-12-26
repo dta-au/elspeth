@@ -109,7 +109,12 @@ def test_complete_source_admission_retains_each_rejected_identity_before_writer_
     )
     sinks = {"summary": as_sink(summary), "detail": as_sink(detail), "failed_rows": as_sink(retention)}
     fork = GateSettings(
-        name="publish", input="checked", condition="True", routes={"true": "fork", "false": "summary"}, fork_to=["summary", "detail"]
+        name="publish",
+        input="checked",
+        condition="True",
+        on_error="discard",
+        routes={"true": "fork", "false": "summary"},
+        fork_to=["summary", "detail"],
     )
     settings = AggregationSettings(
         name="compare",

@@ -13,6 +13,10 @@ source ─(raw)─> content_filter ─┬─(clean)─> truncate ─(trimmed)─
                                 └─(on_error)─> quarantine
 ```
 
+Both gates require `on_error`. If either gate cannot choose a route,
+`on_error: quarantine` keeps that row as it reached the gate in
+`quarantine.csv`. The other deals continue.
+
 ## Running
 
 ```bash
@@ -30,7 +34,7 @@ Results appear in `output/`:
 - `enterprise_deals.csv` — High-value enterprise deals
 - `commercial_deals.csv` — High-value non-enterprise deals
 - `standard_deals.csv` — Deals under $10,000
-- `quarantine.csv` — Rows with blocked content (passwords, confidential, etc.)
+- `quarantine.csv` — Blocked deals and rows a gate cannot route
 
 ## Key Concepts
 

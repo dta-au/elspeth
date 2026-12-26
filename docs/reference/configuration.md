@@ -2517,7 +2517,7 @@ gates:
     routes:
       "true": next_step_in   # Connection name for downstream node
       "false": discard       # Virtual terminal discard; records gate_discarded
-    on_error: discard         # Optional row-scoped expression-error policy
+    on_error: discard         # A failed decision counts as gate_error_discarded
 
   - name: amount_threshold
     input: validated
@@ -2525,6 +2525,7 @@ gates:
     routes:
       "true": high_values
       "false": output
+    on_error: gate_errors
 ```
 
 | Field | Type | Required | Description |
@@ -2533,7 +2534,7 @@ gates:
 | `input` | string | **Yes** | Connection name to receive data from |
 | `condition` | string | **Yes** | Expression to evaluate (see [Expression Syntax](#expression-syntax)) |
 | `routes` | object | **Yes** | Maps evaluation results to destinations |
-| `on_error` | string | No | Sink name for row-scoped expression-evaluation failures, or `discard`; omission preserves fail-fast execution |
+| `on_error` | string | **Yes** | Sink name or `discard` for a row the gate cannot route |
 | `fork_to` | list | No | Branch paths for fork operations |
 
 ### Route Destinations
@@ -2549,23 +2550,25 @@ All route destinations must be explicit connection names, sink names, `fork`, or
 
 ### Expression Evaluation Failures
 
-Gate `on_error` applies only after a valid condition reaches row-scoped runtime
-evaluation. Invalid syntax and forbidden expression constructs fail config
-validation before any rows are processed.
+Every gate requires `on_error`. ELSPETH refuses a missing choice, invalid
+condition syntax, or forbidden expression constructs before the run starts.
 
-- A named sink records the gate node state as failed, records an audited
-  `DIVERT` routing event, and terminates the row as
+Only the affected row goes to `on_error` if the condition fails (a missing
+field, division by zero, or comparing text with a number) or returns no
+matching route (an unknown category, null, or another unsupported value).
+Other rows continue. If some rows succeed, the run ends
+`completed_with_failures` (exit code 1).
+
+- Prefer a named sink when the rows matter. It keeps the values the gate
+  received. The audit records a failed gate state, a `DIVERT` event, and
   `(failure, on_error_routed)` with `sink_name` and `error_hash`.
-- `on_error: discard` records the failed gate state and terminates the row as
-  `(failure, gate_error_discarded)` with `error_hash`. The row reaches no sink,
-  so no routing event is fabricated.
-- If `on_error` is omitted, the evaluation error propagates and the run fails
-  fast.
+- `on_error: discard` sends the row to no output. The audit keeps
+  the reason and `(failure, gate_error_discarded)` with `error_hash`. There is
+  no sink or routing event. A route **target** of `discard` is a successful
+  decision recorded as `(success, gate_discarded)`.
 
-Configured policies are per-row: unaffected source rows continue. Do not
-confuse a route destination of `discard`, which is an intentional successful
-decision recorded as `(success, gate_discarded)`, with `on_error: discard`,
-which records a failed evaluation.
+A fault in ELSPETH itself, such as an unregistered edge or a failed audit
+write, still ends the run.
 
 ### Boolean Conditions
 
@@ -2575,6 +2578,7 @@ Boolean expressions (comparisons, `and`/`or`) must use `"true"`/`"false"` as rou
 # CORRECT - boolean condition uses true/false
 gates:
   - name: threshold
+    input: raw_data
     condition: "row['amount'] > 1000"
     routes:
       "true": high_values
@@ -2584,25 +2588,33 @@ gates:
 # WRONG - boolean condition with non-boolean labels
 gates:
   - name: threshold
+    input: raw_data
     condition: "row['amount'] > 1000"
     routes:
       "above": high_values  # ERROR: condition returns True/False, not "above"
       "below": output
+    on_error: discard
 ```
 
 ### Fork Operations
+
+A gate with `condition: "True"` copies every row without reading any fields.
+It cannot fail on row data, so use `on_error: discard`.
 
 Split rows to multiple parallel paths:
 
 ```yaml
 gates:
   - name: parallel_analysis
+    input: rows
     condition: "True"
     routes:
       "true": fork
+      "false": fork
     fork_to:
       - sentiment_path
       - entity_path
+    on_error: discard
 ```
 
 ---
@@ -4075,7 +4087,12 @@ sources:
 
 gates:
   - name: threshold
+    input: raw_data
     condition: "row['amount'] > 1000"  # amount is guaranteed to be int here
+    routes:
+      "true": high_values
+      "false": output
+    on_error: discard
 ```
 
 ---

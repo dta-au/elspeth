@@ -65,6 +65,7 @@ _ONE_COALESCE = (
   - name: spread
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [to_x1, to_x2, to_y1, to_y2]
 transforms:"""

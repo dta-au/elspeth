@@ -196,7 +196,9 @@ def test_a_row_routed_by_a_gate_is_refused_alone_too(tmp_path: Path, fallback: d
     settings = _settings(root, [_FIRST, {"id": 2, "n": None}, _LAST], {"mode": "flexible", "fields": list(_NUMBERS)}, fallback=fallback)
     config = yaml.safe_load(settings.read_text(encoding="utf-8"))
     config["sources"]["rows"]["on_success"] = "choice"
-    config["gates"] = [{"name": "pick", "input": "choice", "condition": "row['id'] > 0", "routes": {"true": "out", "false": "out"}}]
+    config["gates"] = [
+        {"name": "pick", "input": "choice", "condition": "row['id'] > 0", "on_error": "discard", "routes": {"true": "out", "false": "out"}}
+    ]
     settings.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
 
     result = _run(settings)

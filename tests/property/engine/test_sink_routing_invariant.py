@@ -179,6 +179,7 @@ class TestSinkRoutingInvariant:
                 name="fork_gate",
                 input="route_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_b"},
                 fork_to=["sink_a", "sink_b"],
             )

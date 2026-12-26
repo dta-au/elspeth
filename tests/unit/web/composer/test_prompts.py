@@ -1849,9 +1849,9 @@ class TestHotPathAuthoringFacts:
         flattened = " ".join(SYSTEM_PROMPT.split())
         assert 'A boolean `condition` routes on exactly the labels `"true"` and `"false"`' in flattened
 
-        GateSettings(name="g", input="rows", condition="row['n'] >= 20", routes={"true": "a", "false": "b"})
+        GateSettings(name="g", input="rows", condition="row['n'] >= 20", on_error="discard", routes={"true": "a", "false": "b"})
         with pytest.raises(ValidationError, match="route labels"):
-            GateSettings(name="g", input="rows", condition="row['n'] >= 20", routes={"big": "a", "small": "b"})
+            GateSettings(name="g", input="rows", condition="row['n'] >= 20", on_error="discard", routes={"big": "a", "small": "b"})
 
     def test_source_coercion_spellings_match_the_schema_factory(self) -> None:
         import pytest

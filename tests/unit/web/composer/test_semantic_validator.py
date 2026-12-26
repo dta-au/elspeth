@@ -632,7 +632,7 @@ class TestValidateSemanticContracts:
                     plugin=None,
                     input="gate_in",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="row['content']",
                     routes={"yes": "explode_in", "no": "errors"},
@@ -1832,7 +1832,7 @@ class TestSinkFanIn:
             node_type="gate",
             input="gate_in",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             condition="row['content']",
             routes={"yes": "sink", "no": "sink"},
         )

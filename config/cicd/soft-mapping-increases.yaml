@@ -547,6 +547,16 @@ reasons:
       only a dict or MappingProxyType root of finite JSON values with text keys is accepted, else
       CompositionRestoreError.
   - file: src/elspeth/web/composer/tools/generation.py
+    context: _DiagnosticDetails
+    position: annassign:evidence_locator
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The evidence of one preview finding, whose keys depend on the finding (node or output, field, sampled row). The
+      field moved here unchanged from _BlockingDiagnosticPayload, because the payloads of refusals and warnings now
+      share it.
+  - file: src/elspeth/web/composer/tools/generation.py
     context: _PluginAssistanceExamplePayload
     position: annassign:after
     form: dict[str, object]
@@ -566,6 +576,16 @@ reasons:
       Thawed copy of the owned PluginAssistanceExample.before (Mapping[str, object]), an open plugin configuration
       sketch whose keys depend on the plugin. It replaces the removed dict[str, Any] return and Any parameter of
       _serialize_plugin_assistance_example.
+  - file: src/elspeth/web/composer/tools/generation.py
+    context: _probe_written_field_types
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The frozen options of one node, an open plugin configuration that the plugin's own config model parses when the
+      step is built. It takes the place of the same parameter of the removed
+      _probe_transform_output_declared_field_names.
   - file: src/elspeth/web/composer/yaml_importer.py
     context: _reject_too_deep_or_too_long
     position: param:document

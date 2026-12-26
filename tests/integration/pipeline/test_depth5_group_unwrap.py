@@ -148,6 +148,7 @@ def _nested_settings(depth: int) -> dict[str, Any]:
                 "name": f"fork_{k}",
                 "input": upstream_input,
                 "condition": "True",
+                "on_error": "discard",
                 "routes": {"true": "fork", "false": "discard"},
                 "fork_to": [f"go_{k}", f"ok_{k}"],
             }

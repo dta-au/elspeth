@@ -253,7 +253,7 @@ class TestNodeSpec:
             "plugin": None,
             "input": "source_out",
             "on_success": None,
-            "on_error": None,
+            "on_error": "discard",
             "options": {},
             "condition": "row['score'] >= 0.5",
             "routes": {"high": "sink_good", "low": "sink_bad"},
@@ -311,7 +311,7 @@ class TestNodeSpec:
             "plugin": None,
             "input": "in",
             "on_success": None,
-            "on_error": None,
+            "on_error": "discard",
             "options": {},
             "condition": "row['x'] > 1",
             "routes": {"high": "s1"},
@@ -833,7 +833,7 @@ class TestCompositionState:
             plugin=None,
             input="source_out",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="row['score'] >= 0.5",
             routes={"high": "sink_good", "low": "sink_bad"},
@@ -2534,7 +2534,7 @@ class TestCompositionStateQueueGuaranteePropagation:
                         plugin=None,
                         input=f"queue_{previous}_{branch}",
                         on_success=None,
-                        on_error=None,
+                        on_error="discard",
                         options={},
                         condition="True",
                         routes={"true": destinations[0], "false": destinations[1]},
@@ -2583,7 +2583,7 @@ class TestCompositionStateQueueGuaranteePropagation:
                 plugin=None,
                 input=input_connection,
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": output_connection, "false": output_connection},
@@ -2729,7 +2729,7 @@ class TestCompositionStateQueueGuaranteePropagation:
             plugin=None,
             input="inbound",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="row.get('retry') == True",
             routes={"true": "inbound", "false": "combined"},
@@ -2977,7 +2977,7 @@ def test_gate_fork_branches_must_reach_a_coalesce_branch_or_sink() -> None:
                 routes={"true": "fork", "false": "fork"},
                 fork_to=["branch_a", "branch_b"],
                 on_success=None,
-                on_error=None,
+                on_error="discard",
             ),
             _node(id="tone", input="branch_a", on_success="tone_out"),
             _node(id="usage", input="branch_b", on_success="usage_out"),
@@ -3063,7 +3063,7 @@ class TestUnionCoalesceGuaranteeExtras:
             plugin=None,
             input="fork_in",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="True",
             routes={"true": "fork", "false": "fork"},
@@ -4633,7 +4633,9 @@ class TestRowUnionDownstreamBanDoesNotWalkASentinel:
             )
         )
         state = state.with_node(
-            node(id="fan", node_type="gate", input="rows", condition="'all'", routes={"all": "fork"}, fork_to=("a", "b"))
+            node(
+                id="fan", node_type="gate", on_error="discard", input="rows", condition="'all'", routes={"all": "fork"}, fork_to=("a", "b")
+            )
         )
         state = state.with_node(
             node(id="pa", plugin="passthrough", input="a", on_success="a_out", on_error="discard", options={"schema": {"mode": "observed"}})
@@ -4731,7 +4733,7 @@ def test_coalesce_non_string_branch_connection_is_rejected_at_composition_time()
             plugin=None,
             input="g_in",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             condition="True",
             routes={"true": "fork", "false": "fork"},
             fork_to=("x",),
@@ -4784,7 +4786,7 @@ def test_coalesce_non_string_branch_name_is_rejected_at_composition_time() -> No
             plugin=None,
             input="g_in",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             condition="True",
             routes={"true": "fork", "false": "fork"},
             fork_to=("x",),

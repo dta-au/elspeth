@@ -90,7 +90,8 @@
         "routes": {
           "true": "regular",
           "false": "micro_loans"
-        }
+        },
+        "on_error": "discard"
       },
       {
         "id": "credit_check",
@@ -100,7 +101,8 @@
         "routes": {
           "true": "good_credit",
           "false": "poor_credit"
-        }
+        },
+        "on_error": "discard"
       },
       {
         "id": "loan_type_check",
@@ -110,7 +112,8 @@
         "routes": {
           "true": "mortgage_path",
           "false": "approved_other"
-        }
+        },
+        "on_error": "discard"
       },
       {
         "id": "term_check",
@@ -120,7 +123,8 @@
         "routes": {
           "true": "long_term_mortgages",
           "false": "short_term_mortgages"
-        }
+        },
+        "on_error": "discard"
       },
       {
         "id": "risk_level",
@@ -130,7 +134,8 @@
         "routes": {
           "true": "high_risk",
           "false": "manual_review"
-        }
+        },
+        "on_error": "discard"
       }
     ],
     "edges": [],

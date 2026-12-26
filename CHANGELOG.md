@@ -27,6 +27,24 @@ or an image.
 
 ### Upgrade notes
 
+- **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
+  before anything runs. Search for `^gates:` across settings files, then run
+  `elspeth validate --settings <file>` to name each gate missing the field.
+  Name a sink to keep the row's original values, or choose `discard` to
+  send it to no output. The audit trail keeps the outcome and reason.
+
+  ```yaml
+  gates:
+    - name: amount_threshold
+      input: gate_in
+      condition: "row['amount'] > 1000"
+      routes: {"true": high_values, "false": output}
+      on_error: gate_errors  # Added here. Define gate_errors under sinks.
+  ```
+
+  Web import refuses a YAML file with a missing gate choice. The message
+  names `gates.item.on_error` and gives both choices.
+
 - **Only the settings file you name is read.** A `<name>.local.yaml` and a `dynaconf_hooks.py` beside it were used without
   a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
   place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
@@ -691,6 +709,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Changed
 
+- **Breaking change.** Every gate requires `on_error`. Without it, one row
+  that a gate could not judge used to end the whole run. A condition that
+  fails on a row or returns an unknown route or null now sends only that
+  row to `on_error`. That includes a blank cell in the column that the
+  condition reads, and a value that no route names. Other rows continue. If
+  some succeed, the run ends `completed_with_failures` (exit code 1).
+
 - An output write makes at most one checkpoint, however many rows it holds.
   Before, `checkpoint.frequency: every_row` made one after every row and
   `every_n` one at every multiple of N, each with a commit of its own that
@@ -846,7 +871,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
   routes. Both had the order of the names, so the loaded or resubmitted pipeline could compute other values.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
-  It refuses only a gate that is certain to fail the run.
+  It refuses a condition that cannot be evaluated for any row at the gate, even if another branch delivers rows.
+  Other evaluation failures on sampled rows produce a warning.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
 - The closing line of a run that took no row now says `Run EMPTY` as the audit record does, and why: the source discarded
   all it read, or it gave none. The exit code stays 0. In the JSON events only the count `discarded_by_source` is new.

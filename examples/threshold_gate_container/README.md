@@ -30,6 +30,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 - `/app/pipeline/output/high_values.csv` — Rows where `amount > 1000`
 - `/app/pipeline/output/normal.csv` — Rows where `amount <= 1000`
+- `/app/pipeline/output/gate_errors.csv` — Rows the gate cannot route. Every row here has a route, so the file is not written
 
 (Mapped to `examples/threshold_gate_container/output/` on the host via the volume mount.)
 

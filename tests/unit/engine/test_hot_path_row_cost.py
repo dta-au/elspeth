@@ -608,6 +608,7 @@ def _pipeline(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
             name="linear_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "transform_in", "false": "output"},
         )
         wired = wire_transforms([as_transform(transform)], source_connection="transform_in", final_sink="output")
@@ -635,6 +636,7 @@ def _pipeline(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
             name="fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )

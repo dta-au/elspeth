@@ -122,15 +122,13 @@ Pipelines have one or more named sources, zero or more structural/processing
 nodes, explicit connections, and one or more named outputs. Connection strings
 are the routing contract: a producer's `on_success`, `routes`, or `fork_to`
 value must match a downstream node's `input` or an output's `sink_name`.
-New sources, transforms, aggregations and sinks require an explicit non-empty
+New sources, transforms, aggregations, gates and sinks require an explicit non-empty
 failure choice. Do not rely on an implicit discard default. Choose `discard`
 or an eligible named route according to the requested workflow; named routing
 still must satisfy sink and required-control policy. An incremental update may
 omit the field to preserve that same component's existing choice. Full pipeline
-replacement requires the choices again. Null and empty are not choices. New gates
-omit the field for fail-fast; updates preserve an omitted prior choice and can
-clear it to fail-fast with null. Structural nodes retain their
-own contracts. Public YAML import uses this explicit-choice rule even for
+replacement requires the choices again. Null and empty are not choices.
+Public YAML import uses this explicit-choice rule even for
 internal placeholder plugin names; it grants no resume authority.
 
 For a CSV retention sink, `require_all_rows=true` makes a refused row stop
@@ -166,11 +164,13 @@ component; `row_union` requires an explicit `on_success` connection.
   authority. A boolean `condition` routes on exactly the labels `"true"` and
   `"false"`; each route value is a sink name, a downstream node's `input`
   connection, `fork`, or `discard`.
-  Gate expression-evaluation failures use the optional node-level `on_error`
-  policy: set it to `discard`, a declared sink name, or an eligible enclosing
-  bound-region closer as described above. Omit it to preserve
-  fail-fast behavior. Gate `on_error` is authored on the gate node, never as an
-  `on_error` edge.
+  Every gate requires node-level `on_error`, never an edge. It handles
+  rows where the condition fails to evaluate, returns an unknown route, or
+  returns neither a boolean nor text (null, a number, or a list).
+  Name a declared sink when those rows matter. Inside a valid bound region,
+  you may also name an eligible enclosing closer as described above.
+  Choose `discard` to send those rows to no output.
+  Ask the user if the choice is unclear. Use `discard` for a gate that only copies rows.
   Gate semantics are the user's, never invented: use the user's stated
   thresholds and comparison values VERBATIM in `condition`; never invent a
   category literal the user or a reviewed schema fact did not state; never

@@ -274,8 +274,13 @@ def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, 
                 "condition": g["condition"],
                 "routes": g["routes"],
             }
-            if g["on_error"] is not None:
-                entry["on_error"] = g["on_error"]
+            if g["on_error"] is None or not g["on_error"].strip():
+                raise PipelineLoweringError(
+                    f"Gate '{g['id']}' has no on_error; validation refuses it before lowering. "
+                    "Set on_error to a sink name that receives the rows the gate cannot route, "
+                    "or to 'discard' to send them to no output."
+                )
+            entry["on_error"] = g["on_error"]
             # fork_to is conditionally present — only on fork gates
             if "fork_to" in g:
                 entry["fork_to"] = g["fork_to"]

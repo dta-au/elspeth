@@ -18,7 +18,15 @@ gates:
   routes:
     'true': approved
     'false': rejected
+  # Keep rows the gate cannot route for review.
+  on_error: gate_errors
 sinks:
+  gate_errors:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: examples/boolean_routing/output/gate_errors.csv
+      schema: {mode: observed}
   approved:
     plugin: csv
     on_write_failure: discard

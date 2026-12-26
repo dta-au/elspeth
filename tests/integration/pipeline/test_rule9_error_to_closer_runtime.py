@@ -38,7 +38,7 @@ section) found TWO independent crash layers, neither in `processor.py`:
   (`orchestrator/counter_classification.py`), which feeds
   `derive_terminal_run_status`'s `terminal_clean_indicator` predicate.
   RULING 50 (supersedes the first attempt): spec §7 rule 9 requires the
-  explicit route to settle "exactly as the omitted-on_error twin does" —
+  explicit route to settle exactly as `on_error: discard` —
   that includes the terminal PATH, not just `group_losses`. The fix is
   now a WIDENED CONDITION on the existing discard/discarded branch (`if
   error_sink == "discard" or is_error_routable_closer(error_sink):` for
@@ -50,7 +50,7 @@ section) found TWO independent crash layers, neither in `processor.py`:
   row, same `RunStatus`. The DIVERT edge into the closer remains a pure
   STRUCTURAL AUDIT MARKER (WS2 Task 11's build side, recorded separately
   via `record_routing_event`) — nothing about the SETTLEMENT disposition
-  distinguishes an explicit route from an omitted one; only the audit
+  distinguishes a closer route from discard; only the audit
   trail's `routing_event` row does.
 
 Collector closers are DELIBERATELY EXCLUDED from both layers (WS4 Task
@@ -61,7 +61,7 @@ Collector closers are DELIBERATELY EXCLUDED from both layers (WS4 Task
 Under Ruling 50 there is NO remaining observable divergence: `group_losses`
 rows, per-token (outcome, path) pairs, closer verdicts, and
 `derive_terminal_run_status`'s `RunStatus` are all byte-identical between
-the explicit-route and omitted-on_error pipelines — pinned below."""
+the closer and discard pipelines — pinned below."""
 
 from __future__ import annotations
 
@@ -274,6 +274,7 @@ gates:
     condition: "True"
     routes: {{"true": fork, "false": discard}}
     fork_to: [a, b]
+    on_error: discard
 transforms:
   - name: err_a
     plugin: dag_corpus_branch_loss
@@ -600,6 +601,7 @@ gates:
     condition: "True"
     routes: {{"true": fork, "false": discard}}
     fork_to: [a, b]
+    on_error: discard
   - name: err_gate
     input: a
     condition: "row['nonexistent_field'] > 5"
@@ -621,10 +623,10 @@ sinks:
       schema: {{mode: observed}}
 """
 
-_GATE_OMITTED_YAML = _GATE_EXPLICIT_YAML.replace("on_error: merge", "on_error: discard")
+_GATE_DISCARD_YAML = _GATE_EXPLICIT_YAML.replace("on_error: merge", "on_error: discard")
 
 
-def test_gate_explicit_on_error_to_closer_settles_like_the_omitted_twin(tmp_path: Path) -> None:
+def test_gate_explicit_on_error_to_closer_settles_like_discard(tmp_path: Path) -> None:
     """Same pin as the transform arm, over `handle_gate_error_outcome`'s
     DIVERT branch — the gate's own condition-evaluation failure (an
     undefined row field, raised at RUNTIME, not statically rejected) names
@@ -634,35 +636,34 @@ def test_gate_explicit_on_error_to_closer_settles_like_the_omitted_twin(tmp_path
     db_path, result_data, _ = _build_and_run(_GATE_EXPLICIT_YAML, explicit_dir)
     explicit = PipelineResult(db_path=db_path, result_data=result_data, output_rows=[])
 
-    omitted_dir = tmp_path / "gate-omitted"
-    omitted_dir.mkdir()
-    db_path, result_data, _ = _build_and_run(_GATE_OMITTED_YAML, omitted_dir)
-    omitted = PipelineResult(db_path=db_path, result_data=result_data, output_rows=[])
+    discard_dir = tmp_path / "gate-discard"
+    discard_dir.mkdir()
+    db_path, result_data, _ = _build_and_run(_GATE_DISCARD_YAML, discard_dir)
+    discard = PipelineResult(db_path=db_path, result_data=result_data, output_rows=[])
 
     # group_losses: byte-identical closer/member/reason — the gate's
     # "discarded" branch already used "gate_error_discarded", and the
     # closer-route arm deliberately reuses that same reason (mirrors the
     # transform arm's "quarantined" reuse).
-    assert explicit.group_losses() == omitted.group_losses()
+    assert explicit.group_losses() == discard.group_losses()
     assert explicit.group_losses() == [("merge", "a", "gate_error_discarded")] * 3
 
     # Ruling 50: byte-identical (outcome, path) pairs, including the
     # directly-failing gate token ('a') — GATE_ERROR_DISCARDED in BOTH.
     explicit_paths = explicit.token_outcome_paths()
-    omitted_paths = omitted.token_outcome_paths()
-    assert explicit_paths == omitted_paths
+    assert explicit_paths == discard.token_outcome_paths()
     assert explicit_paths.count(("failure", "gate_error_discarded")) == 3  # 3 rows x directly-failing 'a'
     assert explicit_paths.count(("failure", "unrouted")) == 3  # 3 rows x held 'b'
 
-    assert explicit.result_data["status"] == omitted.result_data["status"]
-    assert explicit.result_data["rows_failed"] == omitted.result_data["rows_failed"] == 6
+    assert explicit.result_data["status"] == discard.result_data["status"]
+    assert explicit.result_data["rows_failed"] == discard.result_data["rows_failed"] == 6
 
     explicit_closer_items = explicit.closer_work_items("coalesce_merge")
-    omitted_closer_items = omitted.closer_work_items("coalesce_merge")
-    assert explicit_closer_items == omitted_closer_items == Counter({("coalesce_merge_c2005cad0813", "terminal"): 3})
+    discard_closer_items = discard.closer_work_items("coalesce_merge")
+    assert explicit_closer_items == discard_closer_items == Counter({("coalesce_merge_c2005cad0813", "terminal"): 3})
     _gate_error_paths = frozenset({"gate_error_discarded"})
     assert explicit.error_route_token_ids_with_work_items_at("coalesce_merge", error_paths=_gate_error_paths) == set()
-    assert omitted.error_route_token_ids_with_work_items_at("coalesce_merge", error_paths=_gate_error_paths) == set()
+    assert discard.error_route_token_ids_with_work_items_at("coalesce_merge", error_paths=_gate_error_paths) == set()
 
 
 # ===== Out-of-region control: build rejection must still fire (T9 lesson: match=) =====
@@ -684,11 +685,13 @@ gates:
     condition: "True"
     routes: {{"true": fork, "false": discard}}
     fork_to: [a1, a2]
+    on_error: discard
   - name: gate_b
     input: merge_a
     condition: "True"
     routes: {{"true": fork, "false": discard}}
     fork_to: [b1, b2]
+    on_error: discard
 transforms:
   - name: a1_transform
     plugin: value_transform

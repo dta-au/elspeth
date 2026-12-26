@@ -400,6 +400,7 @@ class TestUnionMergeFieldProvenance:
             name="fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -553,6 +554,7 @@ class TestUnionMergeFieldProvenance:
             name="fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -624,6 +626,7 @@ class TestUnionMergeFieldProvenance:
             name="fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )

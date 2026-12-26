@@ -119,6 +119,7 @@ gates:
     fork_to:
       - path_triage
       - path_reply
+    on_error: discard
 
   - name: route_output
     input: merge_branches
@@ -126,6 +127,7 @@ gates:
     routes:
       'true': output
       'false': output
+    on_error: discard
 
 coalesce:
   # require_all: a ticket is only written when BOTH the triage and the draft

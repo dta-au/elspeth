@@ -319,6 +319,7 @@ def _run_mixed_move_and_divert_pipeline(
         name="priority_gate",
         input="route_in",
         condition="row['priority'] == 'high'",
+        on_error="discard",
         routes={"true": "high_priority", "false": "default"},
     )
     sinks = {

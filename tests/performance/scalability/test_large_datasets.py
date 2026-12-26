@@ -93,6 +93,7 @@ class TestLargeDatasets:
             name="threshold",
             input="gate_in",
             condition="row['value'] >= 500",
+            on_error="discard",
             routes={"true": "high", "false": "default"},
         )
 

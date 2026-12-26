@@ -192,6 +192,7 @@ gates:
   - name: split
     input: split_in
     condition: "row['value'] > 50"
+    on_error: discard
     routes:
       "true": fork
       "false": low_values
@@ -272,6 +273,7 @@ gates:
   - name: split
     input: split_in
     condition: "row['value'] > 50"
+    on_error: discard
     routes:
       "true": fork
       "false": output
@@ -366,6 +368,7 @@ gates:
   - name: split
     input: split_in
     condition: "row['value'] > 50"
+    on_error: discard
     routes:
       "true": fork
       "false": output

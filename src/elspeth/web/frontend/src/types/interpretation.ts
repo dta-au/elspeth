@@ -178,6 +178,7 @@ export interface DecisionFact {
     | "condition"
     | "route"
     | "fork_to"
+    | "on_error"
     | "abuse_contact"
     | "scraping_reason"
     | "allowed_hosts"

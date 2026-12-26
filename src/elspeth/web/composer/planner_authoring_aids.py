@@ -893,7 +893,7 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "it does not, the staged requirement rides in that gate node's own options "
     "inside the terminal proposal and its review card is surfaced from the "
     "sealed proposal. The row is valid only on a gate node; the review pins "
-    "the gate's condition and every route destination.",
+    "the gate's condition, route destinations, fork targets and on_error.",
 )
 
 
@@ -2611,6 +2611,7 @@ def fork_coalesce_exemplar_args(
             {
                 "id": "fan_out",
                 "node_type": "gate",
+                "on_error": "discard",
                 "input": gate_input,
                 "condition": "True",
                 "routes": {"true": "fork", "false": "fork"},
@@ -2707,6 +2708,7 @@ def fork_row_union_exemplar_args(
             {
                 "id": "fan_out_variants",
                 "node_type": "gate",
+                "on_error": "discard",
                 "input": "rows",
                 "condition": "True",
                 "routes": {"true": "fork", "false": "fork"},
@@ -2845,13 +2847,14 @@ def gate_routing_exemplar_args(
             {
                 "id": "route_by_weight",
                 "node_type": "gate",
+                "on_error": "unroutable",
                 "input": "parcels",
                 "condition": "row['weight_kg'] >= 20",
                 "routes": {"true": "freight", "false": "courier"},
             },
         ],
         "edges": [],
-        "outputs": [sink("freight"), sink("courier")],
+        "outputs": [sink("freight"), sink("courier"), sink("unroutable")],
         "metadata": {
             "name": "Route parcels by weight",
             "description": "Send parcels of 20 kg or more to the freight output and the rest to the courier output.",

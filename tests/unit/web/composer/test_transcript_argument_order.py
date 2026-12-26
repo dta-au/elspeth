@@ -87,6 +87,7 @@ def _reversed_order_pipeline() -> dict[str, Any]:
             {
                 "id": "split",
                 "node_type": "gate",
+                "on_error": "discard",
                 "input": "unioned",
                 "condition": "True",
                 "routes": {"true": "fork", "false": "fork"},
@@ -255,6 +256,7 @@ def _with_reversed_coalesce(args: dict[str, Any], *, sink: str) -> dict[str, Any
         {
             "id": "split",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "mapped_rows",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},
@@ -452,6 +454,7 @@ async def test_inline_custody_replay_keeps_coalesce_order(tmp_path: Path, monkey
         {
             "id": "split",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "mapped_rows",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},

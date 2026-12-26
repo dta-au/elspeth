@@ -716,11 +716,12 @@ class TestRateLimitSettings:
 class TestGateSettings:
     """Tests for engine-level gate configuration (WP-09)."""
 
-    def test_gate_settings_minimal_valid(self) -> None:
+    def test_gate_settings_minimal_includes_on_error(self) -> None:
         """GateSettings with required fields only."""
         from elspeth.core.config import GateSettings
 
         gate = GateSettings(
+            on_error="discard",
             name="quality_check",
             input="source_out",
             condition="row['confidence'] >= 0.85",
@@ -729,9 +730,23 @@ class TestGateSettings:
         assert gate.name == "quality_check"
         assert gate.condition == "row['confidence'] >= 0.85"
         assert gate.routes == {"true": "quality_ok", "false": "review_sink"}
-        assert gate.on_error is None
-        assert "on_error" not in gate.model_dump(mode="json")
+        assert gate.on_error == "discard"
+        assert gate.model_dump(mode="json")["on_error"] == "discard"
         assert gate.fork_to is None
+
+    @pytest.mark.parametrize("policy", [{}, {"on_error": None}], ids=["missing", "null"])
+    @pytest.mark.parametrize(("name", "display"), [(" quality_check ", "quality_check"), (" ", "<unnamed>")])
+    def test_gate_settings_requires_on_error(self, policy: dict[str, None], name: str, display: str) -> None:
+        from elspeth.core.config import GateSettings
+
+        with pytest.raises(ValidationError) as refused:
+            GateSettings.model_validate(
+                {"name": name, "input": "source_out", "condition": "True", "routes": {"true": "ok", "false": "review"}, **policy}
+            )
+        assert (
+            f"Gate '{display}' is missing required field 'on_error'. Set on_error to a sink name "
+            "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
+        ) in str(refused.value)
 
     @pytest.mark.parametrize("on_error", ["discard", "gate_errors", "gate-errors"])
     def test_gate_settings_accepts_row_error_policy(self, on_error: str) -> None:
@@ -753,7 +768,7 @@ class TestGateSettings:
         """A present policy must identify a sink or the discard sentinel."""
         from elspeth.core.config import GateSettings
 
-        with pytest.raises(ValidationError, match="on_error must be"):
+        with pytest.raises(ValidationError, match="on_error must be a sink name or 'discard'"):
             GateSettings(
                 name="quality_check",
                 input="source_out",
@@ -762,11 +777,18 @@ class TestGateSettings:
                 on_error="  ",
             )
 
+    def test_gate_settings_rejects_bad_error_sink_name(self) -> None:
+        from elspeth.core.config import GateSettings
+
+        with pytest.raises(ValidationError, match="Gate on_error sink name"):
+            GateSettings(name="check", input="rows", condition="True", routes={"true": "ok", "false": "review"}, on_error="bad name")
+
     def test_gate_settings_with_fork(self) -> None:
         """GateSettings with fork_to for parallel paths."""
         from elspeth.core.config import GateSettings
 
         gate = GateSettings(
+            on_error="discard",
             name="parallel_analysis",
             input="source_out",
             condition="True",
@@ -794,7 +816,7 @@ class TestGateSettings:
 
         Regression for elspeth-f78e84f509: GateExecutor accepts only bool (-> 'true'/'false')
         or str (-> route label). A provably-numeric expression can never produce a valid
-        route label and would TypeError at row execution — reject it at settings validation.
+        route label and would fail every row.
         """
         from pydantic import ValidationError
 
@@ -802,6 +824,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError, match="numeric value"):
             GateSettings(
+                on_error="discard",
                 name="numeric_gate",
                 input="source_out",
                 condition=bad_condition,
@@ -824,6 +847,7 @@ class TestGateSettings:
         from elspeth.core.config import GateSettings
 
         gate = GateSettings(
+            on_error="discard",
             name="route_gate",
             input="source_out",
             condition=ok_condition,
@@ -837,6 +861,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="row['x' >=",  # Invalid syntax
@@ -851,6 +876,7 @@ class TestGateSettings:
         # Lambda is forbidden
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="(lambda x: x)(row['field'])",
@@ -864,6 +890,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="os.system('rm -rf /')",  # Forbidden name
@@ -877,6 +904,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="row['x'] > 0",
@@ -891,6 +919,7 @@ class TestGateSettings:
         oversized_routes = {f"route_{i}": f"dest_{i}" for i in range(33)}
         with pytest.raises(ValidationError, match="at most 32"):
             GateSettings(
+                on_error="discard",
                 name="oversized_routes_gate",
                 input="source_out",
                 condition="row['category']",
@@ -908,6 +937,7 @@ class TestGateSettings:
 
         # Hyphenated sink names should be accepted at GateSettings level
         gate = GateSettings(
+            on_error="discard",
             name="hyphen_gate",
             input="source_out",
             condition="row['x'] > 0",
@@ -924,6 +954,7 @@ class TestGateSettings:
         from elspeth.core.config import GateSettings
 
         gate = GateSettings(
+            on_error="discard",
             name="numeric_gate",
             input="source_out",
             condition="row['x'] > 0",
@@ -937,6 +968,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="True",
@@ -951,6 +983,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="row['x'] > 0",
@@ -974,6 +1007,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="row['x'] > 0",
@@ -989,6 +1023,7 @@ class TestGateSettings:
         oversized_branches = [f"path_{i}" for i in range(33)]
         with pytest.raises(ValidationError, match="at most 32"):
             GateSettings(
+                on_error="discard",
                 name="oversized_fork_gate",
                 input="source_out",
                 condition="True",
@@ -1002,6 +1037,7 @@ class TestGateSettings:
 
         # Non-boolean condition allows custom route labels
         gate = GateSettings(
+            on_error="discard",
             name="multi_route",
             input="source_out",
             condition="row['category']",  # Returns string, not boolean
@@ -1019,6 +1055,7 @@ class TestGateSettings:
         from elspeth.core.config import GateSettings
 
         gate = GateSettings(
+            on_error="discard",
             name="complex_gate",
             input="source_out",
             condition="row['confidence'] >= 0.85 and row['category'] != 'spam'",
@@ -1038,6 +1075,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="row['score'] >= 0.5",
@@ -1056,6 +1094,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_fork_gate",
                 input="source_out",
                 condition="True",
@@ -1071,6 +1110,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="row['x'] > 0",
@@ -1085,6 +1125,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="bad_gate",
                 input="source_out",
                 condition="True",
@@ -1100,6 +1141,7 @@ class TestGateSettings:
 
         with pytest.raises(ValidationError, match="has been removed"):
             GateSettings(
+                on_error="discard",
                 name="invalid_gate",
                 input="source_out",
                 condition="row['valid']",
@@ -1117,6 +1159,7 @@ class TestGateSettings:
         # This should fail - using 'above'/'below' for a boolean condition
         with pytest.raises(ValidationError) as exc_info:
             GateSettings(
+                on_error="discard",
                 name="threshold_gate",
                 input="source_out",
                 condition="row['amount'] > 1000",
@@ -1137,6 +1180,7 @@ class TestGateSettings:
 
         # Field access returns string, not boolean
         gate = GateSettings(
+            on_error="discard",
             name="category_router",
             input="source_out",
             condition="row['priority']",
@@ -1146,6 +1190,7 @@ class TestGateSettings:
 
         # Ternary returns the branch value, not boolean
         gate2 = GateSettings(
+            on_error="discard",
             name="ternary_router",
             input="source_out",
             condition="'high' if row['score'] > 0.8 else 'low'",
@@ -1180,6 +1225,7 @@ class TestElspethSettingsWithGates:
                     "input": "source_out",
                     "condition": "row['confidence'] >= 0.85",
                     "routes": {"true": "quality_ok", "false": "review"},
+                    "on_error": "discard",
                 },
             ],
         )
@@ -1199,12 +1245,14 @@ class TestElspethSettingsWithGates:
                     "input": "source_out",
                     "condition": "row['x'] > 0",
                     "routes": {"true": "next_a", "false": "next_b"},
+                    "on_error": "discard",
                 },
                 {
                     "name": "gate_2",
                     "input": "source_out",
                     "condition": "row['y'] < 100",
                     "routes": {"true": "next_c", "false": "next_d"},
+                    "on_error": "discard",
                 },
             ],
         )
@@ -1228,12 +1276,14 @@ class TestElspethSettingsWithGates:
                         "input": "source_out",
                         "condition": "row['x'] > 0",
                         "routes": {"true": "next_stage", "false": "output"},
+                        "on_error": "discard",
                     },
                     {
                         "name": "my_gate",  # Duplicate!
                         "input": "source_out",
                         "condition": "row['y'] > 0",
                         "routes": {"true": "next_stage", "false": "output"},
+                        "on_error": "discard",
                     },
                 ],
             )
@@ -1249,11 +1299,41 @@ class TestElspethSettingsWithGates:
                 sources={"primary": {"plugin": "csv", "on_success": "output"}},
                 sinks={"output": {"plugin": "csv", "on_write_failure": "discard"}},
                 gates=[
-                    {"name": "gate_a", "input": "source_out", "condition": "True", "routes": {"true": "next_a", "false": "output"}},
-                    {"name": "gate_a", "input": "source_out", "condition": "True", "routes": {"true": "next_a", "false": "output"}},
-                    {"name": "gate_b", "input": "source_out", "condition": "True", "routes": {"true": "next_b", "false": "output"}},
-                    {"name": "gate_b", "input": "source_out", "condition": "True", "routes": {"true": "next_b", "false": "output"}},
-                    {"name": "gate_c", "input": "source_out", "condition": "True", "routes": {"true": "next_c", "false": "output"}},
+                    {
+                        "name": "gate_a",
+                        "input": "source_out",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "next_a", "false": "output"},
+                    },
+                    {
+                        "name": "gate_a",
+                        "input": "source_out",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "next_a", "false": "output"},
+                    },
+                    {
+                        "name": "gate_b",
+                        "input": "source_out",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "next_b", "false": "output"},
+                    },
+                    {
+                        "name": "gate_b",
+                        "input": "source_out",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "next_b", "false": "output"},
+                    },
+                    {
+                        "name": "gate_c",
+                        "input": "source_out",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "next_c", "false": "output"},
+                    },
                 ],
             )
 
@@ -1270,6 +1350,7 @@ class TestElspethSettingsWithGates:
                     "input": "source_out",
                     "condition": "row['confidence'] >= 0.85",
                     "routes": {"true": "quality_ok", "false": "output"},
+                    "on_error": "discard",
                 },
             ],
         )

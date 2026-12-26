@@ -63,6 +63,7 @@ def _build_many_sinks_pipeline(
                 name=f"route_{i}",
                 input=gate_input,
                 condition=f"row['bucket'] == {i}",
+                on_error="discard",
                 routes={"true": f"sink_{i}", "false": false_target},
             )
         )

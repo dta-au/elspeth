@@ -104,9 +104,8 @@ def test_set_output_failure_choice_on_web_and_mcp(
         web_error = real_web.validation.errors[0]
         assert web_error.error_code == "failure_route_required"
         assert web_error.message == (
-            "on_write_failure requires an explicit non-empty failure choice for a new component. "
-            "Supply 'discard' or an eligible named route; null and empty values are not choices. "
-            "Omit the field only to preserve an existing component's choice."
+            "on_write_failure requires an explicit non-empty failure choice. "
+            "Supply 'discard' or an eligible named route; null and empty values are not choices."
         )
         assert mcp["validation"]["errors"][0] == web_error.to_dict()
 

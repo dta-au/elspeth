@@ -4,6 +4,7 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   condition: "Condition",
   route: "Route",
   fork_to: "Copied to",
+  on_error: "Rows it cannot route go to",
   abuse_contact: "Contact address sent with each request",
   scraping_reason: "Reason sent with each request",
   allowed_hosts: "Allowed hosts",
@@ -17,6 +18,7 @@ function factName(fact: DecisionFact): string {
 }
 
 function factValue(fact: DecisionFact): string {
+  if (fact.name === "on_error" && fact.value === "discard") return "no output (discard)";
   return fact.name === "step_before" && fact.label !== null ? `${fact.value} (${fact.label})` : fact.value;
 }
 

@@ -177,6 +177,7 @@ gates:
   - name: fork_row
     input: processing
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [branch_a, branch_b]
 """
@@ -246,7 +247,7 @@ payload_store:
                 "plugin": None,
                 "input": "processing",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "True",
                 "routes": {"true": "fork", "false": "discard"},

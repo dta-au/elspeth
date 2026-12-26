@@ -1187,6 +1187,7 @@ async def test_settlement_refuses_pre_upgrade_hash_for_reserved_mapping(service:
                 "id": "n1",
                 "options": {},
                 "node_type": "gate",
+                "on_error": "discard",
                 "input": "rows",
                 "routes": {"__elspeth_canonical_type__": "out"},
             }
@@ -1207,7 +1208,7 @@ async def test_settlement_refuses_pre_upgrade_hash_for_reserved_mapping(service:
     with pytest.raises(AuditIntegrityError, match="arguments do not match"):
         await service.settle_pipeline_composition_proposal(**_settlement_kwargs(session_id, row.id, plan, binding))
 
-    current_hash = "de0f1f3fecab7b48fe74c93bcd5185d87725225a8b439ea8ab387beed4655e8c"
+    current_hash = "398c2095fdb85a4586d69ccda160b70733b28080051935a74a69f253ff66d472"
     assert semantic_redacted_pipeline_arguments_hash(_redacted_pipeline(arguments)) == current_hash
     assert current_hash != pre_upgrade_hash
 

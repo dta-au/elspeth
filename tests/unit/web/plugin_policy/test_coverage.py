@@ -57,7 +57,7 @@ def _node(
         plugin=plugin,
         input=input_stream,
         on_success=on_success,
-        on_error="discard" if node_type == "transform" else None,
+        on_error="discard" if node_type in ("transform", "gate") else None,
         options=options or {},
         condition=None,
         routes=routes,
