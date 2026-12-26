@@ -14,14 +14,14 @@ from elspeth.contracts.schema import FieldDefinition
 from elspeth.core.expression_parser import ExpressionParser
 
 
-class _Unresolved:
+class Unresolved:
     """A caller's graph walk stopped before it could determine an input type."""
 
     __slots__ = ()
 
 
-UNRESOLVED = _Unresolved()
-type ResultKinds = frozenset[str] | None | _Unresolved
+UNRESOLVED = Unresolved()
+type ResultKinds = frozenset[str] | None | Unresolved
 type SchemaFieldType = Literal["str", "int", "float", "bool", "any"]
 _NUMERIC = frozenset({"bool", "int", "float"})
 
