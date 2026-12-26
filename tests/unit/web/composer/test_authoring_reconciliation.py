@@ -1560,9 +1560,8 @@ def test_reconcile_still_judges_review_evidence_when_nothing_changes() -> None:
     )
     state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [unfit]}),))
 
-    [row] = reconcile_authoritative_reviews(state, state, turn_start=None).nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY]
-
-    assert (row["status"], row["draft"], row["event_id"]) == ("pending", model, None)
+    with pytest.raises(ValueError, match="incoherent evidence"):
+        reconcile_authoritative_reviews(state, state, turn_start=None)
 
 
 @pytest.mark.parametrize(

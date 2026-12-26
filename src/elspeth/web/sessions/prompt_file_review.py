@@ -8,7 +8,7 @@ admitted to execution.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -26,10 +26,10 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     InterpretationRequirement,
     PromptPart,
-    PromptRequestItem,
     PromptRequestPayload,
     _prompt_parts,
     approved_prompt_artifact_hash_from_options,
+    multi_query_prompt_surface_from_options,
     parse_interpretation_requirements,
     prompt_request_items_from_options,
 )
@@ -281,13 +281,20 @@ def _verify_review_skeleton(parts: object, requirements: object) -> None:
         raise ValueError("prompt review requirement skeleton does not match the slots")
 
 
-def prompt_request_surface(items: Sequence[PromptRequestItem]) -> dict[str, list[PromptRequestPayload]]:
+def prompt_request_surface(options: Mapping[str, Any]) -> dict[str, list[PromptRequestPayload]]:
     """The part of a card's surface that holds what is sent beside the texts; empty without any item."""
-    return {PROMPT_REQUEST_KEY: [item.payload() for item in items]} if items else {}
+    items = [item.payload() for item in prompt_request_items_from_options(options)]
+    if "query_input_mode" in options and options["query_input_mode"] == "ordered":
+        surface = multi_query_prompt_surface_from_options(options)
+        if surface is not None:
+            for (name, _), settings in zip(surface.queries, surface.query_settings, strict=True):
+                for line in settings.earlier_answer_lines(name):
+                    items.append(PromptRequestPayload(name="earlier_answer", content_hash=stable_hash(line), line=line))
+    return {PROMPT_REQUEST_KEY: items} if items else {}
 
 
 def _verify_prompt_request(entries: object) -> None:
-    """A persisted entry holds a name, a hash and a line only: no value of the option can ride in it."""
+    """A persisted entry holds a name, a hash and the line shown on the card."""
     if type(entries) is not list or not entries:
         raise ValueError("prompt review request entries are not a filled list")
     for entry in entries:
@@ -375,7 +382,7 @@ def resolve_prompt_review_snapshot(
     approval must name.
     """
     authored_surface = {key: deep_thaw(options[key]) for key in PROMPT_SURFACE_OPTION_KEYS if key in options}
-    authored_surface.update(prompt_request_surface(prompt_request_items_from_options(options)))
+    authored_surface.update(prompt_request_surface(options))
     parts = _prompt_parts(options)
     if parts is not None:
         part_rows, requirement_rows = _review_skeleton(parts, parse_interpretation_requirements(options))

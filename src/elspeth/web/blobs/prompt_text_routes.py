@@ -228,7 +228,9 @@ def create_prompt_text_router() -> APIRouter:
                 attested: dict[str, PromptReviewSnapshot | None] = {}
                 with blob_service._engine.connect() as conn:
                     for binding in bindings:
-                        if editor_save_settles_pending_card(conn, state=state, node_id=binding.node_id, field_path=binding.field_path):
+                        if editor_save_settles_pending_card(
+                            conn, state=state, node_id=binding.node_id, field_path=binding.field_path, text=body.content
+                        ):
                             attested[binding.node_id] = None
                         elif binding.node_id not in attested:
                             attested[binding.node_id] = assert_latest_prompt_file_approvals_attest_surface(

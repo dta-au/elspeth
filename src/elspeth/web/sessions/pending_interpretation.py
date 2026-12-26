@@ -39,11 +39,11 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
-    STANDING_PIPELINE_DECISION_USER_TERMS,
     DecisionValuesMissingError,
     InterpretationRequirement,
     approved_prompt_artifact_hash_from_options,
     current_source_data_contract_demand,
+    has_reviewable_prompt,
     model_choice_artifact_hash,
     multi_query_prompt_surface_from_options,
     parse_interpretation_requirements,
@@ -240,18 +240,12 @@ def _find_llm_transform_node(
             node["options"] if "options" in node else None,
             message=f"{context}: node {affected_node_id!r} has no options mapping",
         )
-        if multi_query_prompt_surface_from_options(options) is not None:
-            approved_prompt_artifact_hash_from_options(options)
+        if has_reviewable_prompt(options):
             return node
         prompt_value = options["prompt_template"] if "prompt_template" in options else None
-        prompt_marker = is_widened_blob_ref(deep_thaw(prompt_value))
-        if type(prompt_value) is not str and (prompt_marker is None or prompt_marker.mode != "inline_content"):
+        if type(prompt_value) is not str:
             raise InterpretationPlaceholderConsumedError(f"{context}: node {affected_node_id!r} options.prompt_template is not a string")
-        if not prompt_value:
-            raise InterpretationPlaceholderConsumedError(
-                f"{context}: node {affected_node_id!r} must declare non-empty options.prompt_template"
-            )
-        return node
+        raise InterpretationPlaceholderConsumedError(f"{context}: node {affected_node_id!r} must declare non-empty options.prompt_template")
     raise InterpretationNodeMissingError(f"{context}: node {affected_node_id!r} is not present in the composition state's nodes")
 
 
@@ -339,8 +333,6 @@ def _pipeline_decision_artifact_hash_from_state_record(
 
 def _require_decision_values(state_record: CompositionStateRecord, *, affected_node_id: str, user_term: str) -> None:
     """Refuse to accept a decision whose card had not every value to show."""
-    if user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
-        return
     target, all_nodes = _find_node_spec_from_state_record(
         state_record,
         affected_node_id=affected_node_id,

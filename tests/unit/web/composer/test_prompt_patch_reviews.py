@@ -894,6 +894,35 @@ def test_repeated_prompt_note_follows_the_reconciled_definition(writer: str, par
     assert "prompt_unchanged_note" not in data
 
 
+@pytest.mark.parametrize("copies", [1, 50], ids=["shown", "same-length-omitted"])
+@pytest.mark.parametrize("value", ["yes", "not"])
+def test_repeated_prompt_note_tracks_the_lookup_of_an_open_card(value: str, copies: int) -> None:
+    first = execute_tool(
+        "patch_node_options",
+        {"node_id": "code_themes", "patch": {"lookup": {"x": "yes" * copies}}},
+        _approved_state(structured=True),
+        _mock_catalog(),
+    )
+    assert first.success, first.validation.errors
+    state = first.updated_state
+    options = state.nodes[0].options
+    assert [row["kind"] for row in options["interpretation_requirements"] if row["status"] == "pending"] == ["llm_prompt_template"]
+    patch = {"prompt_template": options["prompt_template"], "lookup": {"x": value * copies}}
+    result = execute_tool("patch_node_options", {"node_id": "code_themes", "patch": patch}, state, _mock_catalog())
+
+    assert result.success, result.validation.errors
+    after = result.updated_state.nodes[0].options
+    assert after["lookup"] == {"x": value * copies}
+    assert after["prompt_template"] == options["prompt_template"]
+    if copies == 1 and value == "not":
+        assert '"x" = "not"' in after["interpretation_requirements"][0]["draft"]
+    else:
+        assert after["interpretation_requirements"] == options["interpretation_requirements"]
+    data = result.data or {}
+    assert ("prompt_unchanged_note" in data) is (value == "yes")
+    assert ("prompt_unchanged_node_ids" in data) is (value == "yes")
+
+
 def test_repeated_prompt_note_is_omitted_when_only_a_pending_definition_changes() -> None:
     state = _amended_approved_state(pending_audience=True)
     rows = _echoed_rows(state, "export")

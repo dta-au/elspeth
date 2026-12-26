@@ -27,15 +27,15 @@ def _lines(**options: Any) -> list[str]:
 @pytest.mark.parametrize(
     ("options", "lines"),
     [
-        ({"lookup": {"rates": "low", "file": FILE}}, [f'Lookup data the prompt can use: "rates" (3 characters), "file" (file {BLOB}, SHA-256 {SHA}).']),
-        ({"lookup": FILE}, [f"Lookup data the prompt can use: file {BLOB}, SHA-256 {SHA}."]),
+        ({"lookup": {"rates": "low", "file": FILE}}, [f'Lookup data the prompt can use: "rates" = "low", "file" = file {BLOB}, SHA-256 {SHA} (contents not shown).']),
+        ({"lookup": FILE}, [f"Lookup data the prompt can use: file {BLOB}, SHA-256 {SHA} (contents not shown)."]),
         ({"image_inputs": [{"field": "a", "format_field": "kind", "required": False}]}, ['Images sent with the prompt: "a" (type from field "kind", left out when the row has none).']),
         ({"image_inputs": "photo"}, ["Images sent with the prompt: (an entry that plugin validation rejects)."]),
         ({"lookup": None, "image_inputs": [], "required_input_fields": ["text", "note"]}, []),
         ({"required_input_fields": []}, []),
-        ({"output_fields": [{"suffix": "score", "type": "integer"}]}, ['Answer fields the model is asked for: "score" (integer).']),
+        ({"output_fields": [{"suffix": "score", "type": "integer"}]}, ['Answer fields the model is asked for: "score" (integer).', "Answer format: standard JSON."]),
         ({"output_fields": [{"suffix": "tone", "type": "enum", "values": ["low", "high"], "nullable": True}], "response_format": "structured"}, ['Answer fields the model is asked for: "tone" (one of "low", "high", or null).', "Answer format: enforced by the provider."]),
-        ({"output_fields": [{"suffix": "tone", "type": "enum", "values": list("abcdefg")}]}, ['Answer fields the model is asked for: "tone" (one of "a", "b", "c", "d", "e" and 2 more).']),
+        ({"output_fields": [{"suffix": "tone", "type": "enum", "values": list("abcdefg")}]}, ['Answer fields the model is asked for: "tone" (one of "a", "b", "c", "d", "e" and 2 more).', "Answer format: standard JSON."]),
         ({"output_fields": "score", "response_format": 1}, ["Answer fields the model is asked for: (an entry that plugin validation rejects).", "Answer format: (a value that plugin validation rejects)."]),
         ({"response_format": "structured"}, []),
         ({"prompt_template": "{{ row | tojson }}", "required_input_fields": []}, ["The prompt can read every field of the row."]),
@@ -45,6 +45,14 @@ def _lines(**options: Any) -> list[str]:
 )  # fmt: skip
 def test_each_option_is_named_as_what_it_sends(options: dict[str, Any], lines: list[str]) -> None:
     assert _lines(**options) == lines
+
+
+def test_lookup_line_shows_short_values_and_identifies_omitted_contents() -> None:
+    [line] = _lines(lookup={"a": "low", "b": "top", "long": "z" * 10000})
+    assert '"a" = "low", "b" = "top", "long" = 10000 characters (contents not shown)' in line
+    [many] = _lines(lookup={str(index): "x" * 70 for index in range(100)})
+    assert len(many) <= 1000
+    assert "more not listed" in many
 
 
 def test_a_query_that_hands_on_the_source_row_names_the_fields_it_can_read() -> None:
@@ -61,7 +69,7 @@ def test_each_query_states_its_own_answer_fields_and_format() -> None:
     free = {"name": "free", "input_fields": {}, "template": "B"}
     assert [item.line for item in prompt_request_items_from_options({"queries": [tone, style, free]})] == [
         'Answer fields the model is asked for: "tone": "score" (integer), "style": "score" (integer).',
-        'Answer format: "style": enforced by the provider.',
+        'Answer format: "tone": standard JSON, "style": enforced by the provider.',
     ]
 
 

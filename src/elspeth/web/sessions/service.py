@@ -152,7 +152,6 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.interpretation_state import (
     EarlierReleaseStoredDataError,
     StoredDecisionReviewRef,
-    prompt_request_items_from_options,
     refuse_unregistered_stored_decision_review,
     refuse_unregistered_stored_decision_review_refs,
 )
@@ -6124,7 +6123,7 @@ class SessionServiceImpl:
                 current_surface = (
                     {
                         **{key: current_node["options"][key] for key in PROMPT_SURFACE_OPTION_KEYS if key in current_node["options"]},
-                        **prompt_request_surface(prompt_request_items_from_options(current_node["options"])),
+                        **prompt_request_surface(current_node["options"]),
                     }
                     if current_node is not None
                     else None

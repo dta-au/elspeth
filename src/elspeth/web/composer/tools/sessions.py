@@ -198,6 +198,7 @@ from elspeth.web.interpretation_state import (
     UnknownInterpretationRequirementError,
     composition_review_contract_error,
     current_source_data_contract_demand,
+    has_reviewable_prompt,
     interpretation_sites,
     is_registered_decision_term,
     open_unfit_reviews,
@@ -3304,20 +3305,20 @@ def _assert_affected_component(
         )
 
     options = node.options if node.options else {}
-    # ``llm_model_choice`` reviews a different field of the same LLM node;
-    # the prompt-template existence guard does not apply (a model can
-    # legitimately be set before the prompt is authored mid-compose).
-    if kind is not InterpretationKind.LLM_MODEL_CHOICE:
-        prompt_template = options.get("prompt_template")
-        if not isinstance(prompt_template, str) or not prompt_template:
-            raise ToolArgumentError(
-                code="semantic_rule",
-                argument="affected_node_id",
-                expected=f"node {affected_node_id!r} to declare non-empty options.prompt_template",
-                actual_type=f"options.prompt_template is {type(prompt_template).__name__}",
-            )
+    prompt_template = options.get("prompt_template")
+    if kind is InterpretationKind.VAGUE_TERM:
+        has_prompt = isinstance(prompt_template, str) and bool(prompt_template)
+        expected_prompt = "non-empty options.prompt_template"
     else:
-        prompt_template = None
+        has_prompt = has_reviewable_prompt(options)
+        expected_prompt = "non-empty options.prompt_template or per-query templates"
+    if not has_prompt:
+        raise ToolArgumentError(
+            code="semantic_rule",
+            argument="affected_node_id",
+            expected=f"node {affected_node_id!r} to declare {expected_prompt}",
+            actual_type=f"options.prompt_template is {type(prompt_template).__name__}",
+        )
 
     matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
     if not matched_terms:

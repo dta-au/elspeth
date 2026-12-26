@@ -24,6 +24,7 @@ from elspeth.web.interpretation_state import (
     interpretation_sites,
     materialize_state_for_execution,
     open_unfit_reviews,
+    pipeline_decision_facts,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
 )
@@ -109,6 +110,22 @@ def test_a_damaged_approval_is_no_open_review(damage: dict[str, Any]) -> None:
     assert result.updated_state is state
 
 
+@pytest.mark.parametrize("live_model", [APPROVED_MODEL, OTHER_MODEL])
+def test_the_model_digest_must_attest_the_accepted_answer(live_model: str) -> None:
+    state = _with(_approved_state(), model=live_model)
+    assert isinstance(
+        materialize_state_for_execution(state), CompositionState if live_model == APPROVED_MODEL else InterpretationReviewPending
+    )
+    damaged = _with_row(state, "llm_model_choice", resolved_prompt_template_hash=stable_hash(OTHER_MODEL))
+
+    assert open_unfit_reviews(damaged) is damaged
+    with pytest.raises(InterpretationReviewIntegrityError):
+        materialize_state_for_execution(damaged)
+    result = execute_tool("patch_source_options", SOURCE_EDIT, damaged, _mock_catalog())
+    assert not result.success
+    assert result.updated_state is damaged
+
+
 def test_an_approval_without_an_accepted_text_stops_every_reader() -> None:
     state = _with_row(_approved_state(), "llm_prompt_template", accepted_value=None)
 
@@ -189,13 +206,24 @@ def test_every_kind_of_decision_about_another_step_is_open(
 
     [row] = _rows(open_unfit_reviews(state), node_id)
 
-    # The words of the LLM were about other values; only the cleanup card has nothing else to show.
-    assert (row["status"], row["draft"]) == (
-        "pending",
-        "The model's words." if user_term == RAW_HTML_CLEANUP_USER_TERM else NO_LLM_TEXT_DRAFT,
-    )
+    assert (row["status"], row["draft"]) == ("pending", NO_LLM_TEXT_DRAFT)
     assert (node_id, user_term) in _owed(state)
     assert type(materialize_state_for_execution(state)) is InterpretationReviewPending
+
+
+def test_cleanup_card_shows_the_mapping_and_fields_removed_by_the_step() -> None:
+    approved = _decided(_cleanup({"url": "url"}), "clean", RAW_HTML_CLEANUP_USER_TERM, accepted=True)
+    changed = _with_other_step(approved, "clean", options={"mapping": {"url": "address"}})
+    after = reconcile_authoritative_reviews(approved, changed, turn_start=approved)
+    [row] = _rows(after, "clean")
+    assert (row["status"], row["draft"]) == ("pending", NO_LLM_TEXT_DRAFT)
+    facts = pipeline_decision_facts(after.nodes[1], after.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    assert [(fact.name, fact.label, fact.value) for fact in facts] == [
+        ("select_only", None, "Yes"),
+        ("mapping", "url", "address"),
+        ("removed_field", None, "content"),
+        ("removed_field", None, "fingerprint"),
+    ]
 
 
 @pytest.mark.parametrize(("steps", "node_id", "user_term", "changes"), DECISIONS)

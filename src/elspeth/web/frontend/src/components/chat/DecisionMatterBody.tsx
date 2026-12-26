@@ -10,9 +10,13 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   allowed_hosts: "Allowed hosts",
   llm_step: "Runs without a prompt shield",
   step_before: "Step before it",
+  select_only: "Keep only the mapped fields",
+  mapping: "Save field as",
+  removed_field: "Remove scraped field",
 };
 
 function factName(fact: DecisionFact): string {
+  if (fact.name === "mapping" && fact.label !== null) return `Save ${fact.label} as`;
   if (fact.name === "route") return `When ${fact.label ?? "(unnamed)"}, rows go to`;
   return FACT_NAMES[fact.name];
 }

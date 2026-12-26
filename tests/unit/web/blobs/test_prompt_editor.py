@@ -378,6 +378,7 @@ def _live_prompt_setup(
     two_nodes: bool = False,
     field_path: str = "prompt_template",
     inline_slot: str | None = None,
+    request_options: dict[str, Any] | None = None,
     multiple_files: bool = False,
     production_handlers: bool = False,
 ) -> tuple[Any, Any, Any, str, dict[str, Any], dict[str, Any] | None, dict[str, UUID]]:
@@ -438,6 +439,8 @@ def _live_prompt_setup(
             options["queries"] = {"q": {"input_fields": {}, "template": "inline query"}}
         elif inline_slot is not None:
             options[inline_slot] = "inline prompt text"
+        if request_options is not None:
+            options.update(request_options)
         options = _options_with_default_model_choice_review(node_id=node["id"], plugin="llm", options=options)
         node["options"] = _options_with_default_prompt_template_review(node_id=node["id"], plugin="llm", options=options)
     events: dict[str, UUID] = {}
@@ -887,6 +890,38 @@ def test_approved_unbound_blob_can_be_deleted_with_evidence_retained(tmp_path: P
         assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.id == first["id"])).one_or_none() is None
         rows = conn.execute(select(prompt_file_approvals_table).where(prompt_file_approvals_table.c.blob_id == first["id"])).all()
     assert len(rows) == 1 and rows[0].content_sha256 == content_hash(b"approved edit")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"image_inputs": [{"field": "photo", "format": "png"}]},
+        {"lookup": {"rating": "low"}},
+        {"output_fields": [{"suffix": "score", "type": "integer"}]},
+        {"queries": {"q": {"input_fields": {"text": "note"}}}},
+        {"required_input_fields": ["note"]},
+    ],
+)
+def test_editor_save_waits_for_the_card_covering_other_request_options(tmp_path: Path, extra: dict[str, Any]) -> None:
+    client, service, blobs, session_id, file, _, events = _live_prompt_setup(tmp_path, request_options=extra)
+    before = _save_side_effects(service, blobs, session_id, file["id"])
+    response = _save(client, session_id, file["id"], "edited file", file["content_hash"])
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["error_code"] == "prompt_file_review_pending_inline"
+    assert _save_side_effects(service, blobs, session_id, file["id"]) == before
+    assert _review_state(service, session_id)[0] == {"first": "pending"}
+    _approve_card(service, blobs, session_id, events["first"])
+    saved = _save(client, session_id, file["id"], "edited file", file["content_hash"])
+    assert saved.status_code == 200, saved.text
+
+
+def test_whole_row_read_keeps_the_prompt_card_open(tmp_path: Path) -> None:
+    client, service, blobs, session_id, file, _, _events = _live_prompt_setup(tmp_path)
+    before = _save_side_effects(service, blobs, session_id, file["id"])
+    response = _save(client, session_id, file["id"], "Rate {{ row | tojson }}", file["content_hash"])
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["error_code"] == "prompt_file_review_pending_inline"
+    assert _save_side_effects(service, blobs, session_id, file["id"]) == before
 
 
 def test_editor_save_resolves_only_its_node_card(tmp_path: Path) -> None:

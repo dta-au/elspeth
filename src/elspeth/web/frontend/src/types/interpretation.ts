@@ -183,9 +183,12 @@ export interface DecisionFact {
     | "scraping_reason"
     | "allowed_hosts"
     | "llm_step"
-    | "step_before";
+    | "step_before"
+    | "select_only"
+    | "mapping"
+    | "removed_field";
   value: string;
-  /** The route's name, or the plugin of a step before; null otherwise. */
+  /** Route name, source field of a mapping, or plugin of a preceding step. */
   label: string | null;
 }
 

@@ -58,7 +58,7 @@ SEVERAL_QUERIES = QUERIES
 @pytest.mark.parametrize(
     ("patch", "line"),
     [
-        ({"lookup": {"rates": {"low": 1}}}, 'Lookup data the prompt can use: "rates" (10 characters).'),
+        ({"lookup": {"rates": {"low": 1}}}, 'Lookup data the prompt can use: "rates" = {"low": 1}.'),
         ({"image_inputs": [{"field": "photo", "format": "png"}]}, 'Images sent with the prompt: "photo" (png).'),
     ],
     ids=["lookup", "image_inputs"],
@@ -89,7 +89,10 @@ async def test_other_lookup_data_under_the_same_name_opens_the_prompt_card(tmp_p
 
     [card] = await _prompt_cards(harness)
     assert not await _run_is_open(harness)
-    await _approve(harness, card)
+    shown = await _approve(harness, card)
+    [lookup] = shown["authored_surface"]["prompt_request"]
+    assert lookup["line"] == 'Lookup data the prompt can use: "rate" = "top".'
+    assert lookup["line"] in card.llm_draft
     assert await _run_is_open(harness)
 
 
@@ -107,6 +110,42 @@ async def test_another_readable_field_of_a_whole_row_opens_the_prompt_card(tmp_p
 
 
 SCORE = {"suffix": "score", "type": "integer"}
+
+
+@pytest.mark.asyncio
+async def test_ordered_card_names_the_query_supplying_the_same_field(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def queries(first: str, second: str) -> list[dict[str, Any]]:
+        return [
+            {**FIRST, "output_fields": [SCORE], "structured_output_prefix": first},
+            {**SECOND, "output_fields": [SCORE], "structured_output_prefix": second},
+            {"name": "third", "input_fields": {"score": "result_score"}, "template": "Explain {{ row.score }}"},
+        ]
+
+    before = {**QUERIES, "queries": queries("result", "other"), "query_input_mode": "ordered", "pool_size": 1}
+    after = queries("other", "result")
+    harness = await _harness(tmp_path, monkeypatch, "auto_commit", seed=_approved(**before))
+    assert await _run_is_open(harness)
+    assert 'Query "third" reads "result_score" from query "first"' in str(prompt_review_draft_from_options(before))
+    await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"queries": after}}, "edit-1")
+
+    [card] = await _prompt_cards(harness)
+    assert not await _run_is_open(harness)
+    line = 'Query "third" reads "result_score" from query "second"'
+    assert line in card.llm_draft
+    shown = await _approve(harness, card)
+    assert any(line in item["line"] for item in shown["authored_surface"]["prompt_request"])
+    assert await _run_is_open(harness)
+
+
+@pytest.mark.parametrize("mode", ["ordered", "upstream"])
+def test_only_ordered_queries_read_an_earlier_response(mode: str) -> None:
+    consumer = {**SECOND, "input_fields": {"text": "first_answer"}}
+    base = {"queries": [FIRST, consumer], "response_field": "answer", "query_input_mode": mode}
+    changed = {**base, "response_field": "reply"}
+    assert (prompt_review_anchor_hash_from_options(base) != prompt_review_anchor_hash_from_options(changed)) is (mode == "ordered")
+    line = 'Query "second" reads "first_answer" from query "first"'
+    assert (line in str(prompt_review_draft_from_options(base))) is (mode == "ordered")
+    assert line not in str(prompt_review_draft_from_options(changed))
 
 
 @pytest.mark.parametrize(
@@ -143,6 +182,8 @@ async def test_another_form_of_the_answer_opens_the_prompt_card(
 
     [card] = await _prompt_cards(harness)
     assert line in card.llm_draft.splitlines()
+    if line.startswith("Answer fields"):
+        assert "standard JSON" in card.llm_draft
     assert not await _run_is_open(harness)
     await _approve(harness, card)
     assert await _run_is_open(harness)

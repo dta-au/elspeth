@@ -194,7 +194,11 @@ describe("AcknowledgementCard — per-kind copy", () => {
         kind: "pipeline_decision",
         user_term: "drop_raw_html_fields",
         llm_draft: "Drop the scraped raw HTML before saving the JSON output.",
-        decision: { shown_by_value: false, facts: [], llm_gave_text: true },
+        decision: {
+          shown_by_value: true,
+          facts: [{ name: "mapping", label: "url", value: "address" }],
+          llm_gave_text: true,
+        },
       }),
       { stepLabel: "Output", showAmend: false },
     );
@@ -206,6 +210,28 @@ describe("AcknowledgementCard — per-kind copy", () => {
   });
 
   describe("a decision shown by its values", () => {
+    it("shows which fields the cleanup keeps, renames and removes", () => {
+      renderCard(makeEvent({
+        kind: "pipeline_decision",
+        user_term: "drop_raw_html_fields",
+        llm_draft: "(no text from the LLM)",
+        decision: {
+          shown_by_value: true,
+          llm_gave_text: false,
+          facts: [
+            { name: "select_only", label: null, value: "Yes" },
+            { name: "mapping", label: "url", value: "address" },
+            { name: "removed_field", label: null, value: "content" },
+          ],
+        },
+      }), { showAmend: false });
+      expect(screen.getByText("Keep only the mapped fields").nextElementSibling).toHaveTextContent("Yes");
+      expect(screen.getByText("Save url as").nextElementSibling).toHaveTextContent("address");
+      expect(screen.getByText("Remove scraped field").nextElementSibling).toHaveTextContent("content");
+      expect(screen.queryByText(/no text from the LLM/i)).toBeNull();
+      expect(screen.getByRole("button", { name: /acknowledge the pipeline decision/i })).not.toHaveAttribute("aria-disabled");
+    });
+
     const GATE_MATTER = {
       shown_by_value: true,
       facts: [

@@ -14,10 +14,8 @@ from uuid import UUID, uuid4
 
 import structlog
 
-from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSource, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.composer.held_draft import HeldDraft
@@ -36,6 +34,7 @@ from elspeth.web.interpretation_state import (
     SOURCE_AUTHORING_KEY,
     InterpretationReviewSite,
     current_source_data_contract_demand,
+    has_reviewable_prompt,
     interpretation_sites,
     prompt_review_draft_from_options,
     refuse_unregistered_stored_decision_reviews,
@@ -391,18 +390,7 @@ def _backend_surface_args_for_site(
         model = options["model"] if "model" in options else None
         if type(model) is not str or not model:
             return None
-        # W1 (writer-boundary necessary-but-not-sufficient): the writer's
-        # model_choice else-branch routes through _find_llm_transform_node,
-        # which ALSO requires a non-empty prompt_template
-        # (sessions/service.py). The model_choice SITE emitter fires on
-        # `model` alone, so a model-only node yields a site the writer would
-        # REJECT with InterpretationResolveError(ValueError). Guard the
-        # precondition here (mirroring the PT path's
-        # _has_pending_prompt_template_requirement) and leave the site
-        # fail-closed at the run-time gate — the designed advisory polarity.
-        prompt_template = options["prompt_template"] if "prompt_template" in options else None
-        marker = is_widened_blob_ref(deep_thaw(prompt_template))
-        if (type(prompt_template) is not str or not prompt_template) and (marker is None or marker.mode != "inline_content"):
+        if not has_reviewable_prompt(options):
             return None
         draft = _matching_requirement_draft(options, kind=site.kind, user_term=site.user_term)
         if draft is None or draft != model:

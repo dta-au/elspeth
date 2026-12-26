@@ -134,6 +134,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     _requirements_by_id,
+    prompt_review_anchor_hash_from_options,
     reconcile_authoritative_reviews,
     serialize_authoring_review_options,
     vague_term_wiring_count,
@@ -1397,10 +1398,14 @@ PROMPT_UNCHANGED_NOTE_KEY: Final = "prompt_unchanged_note"
 
 def _prompt_and_reviews_unchanged(before: NodeSpec, after: NodeSpec) -> bool:
     """Check the receipt against the reconciled node, including drafts in pending slots."""
-    keys = ("prompt_template", PROMPT_TEMPLATE_PARTS_KEY, "system_prompt", "queries", "approved_prompt_artifact_hash")
+    keys = ("prompt_template", "approved_prompt_artifact_hash")
     previous = {key: before.options[key] for key in keys if key in before.options}
     current = {key: after.options[key] for key in keys if key in after.options}
-    return previous == current and _requirements_by_id(before.options) == _requirements_by_id(after.options)
+    return (
+        previous == current
+        and _requirements_by_id(before.options) == _requirements_by_id(after.options)
+        and prompt_review_anchor_hash_from_options(before.options) == prompt_review_anchor_hash_from_options(after.options)
+    )
 
 
 def _texts_of_the_stored_prompt(stored_options: Mapping[str, JsonValue]) -> frozenset[str]:

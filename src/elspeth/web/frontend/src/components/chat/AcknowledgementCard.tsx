@@ -581,7 +581,7 @@ export function AcknowledgementCard({
   // acknowledgement.
   const decision = event.kind === "pipeline_decision" ? (event.decision ?? null) : null;
   const decisionMatter = decision !== null && decision.shown_by_value && decision.facts.length > 0 ? decision : null;
-  const decisionGated = event.kind === "pipeline_decision" && decisionMatter === null && decision?.shown_by_value !== false;
+  const decisionGated = event.kind === "pipeline_decision" && decisionMatter === null;
   // An open disclosure shows the complete prompt as soon as loading finishes.
   // A closed preview never counts as viewing the subsequently loaded content.
   const approveGated = requiresPromptView && (!promptReviewAvailable || (!promptViewed && !expanded));

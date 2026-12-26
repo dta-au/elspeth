@@ -136,7 +136,6 @@ from elspeth.web.execution.schemas import RunAccounting, RunStatusResponse, Vali
 from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.interpretation_state import (
     NO_LLM_TEXT_DRAFT,
-    STANDING_PIPELINE_DECISION_USER_TERMS,
     DecisionValuesMissingError,
     EarlierReleaseStoredDataError,
     is_registered_decision_term,
@@ -1231,9 +1230,6 @@ async def _open_decision_matters(
             or not is_registered_decision_term(event.user_term)
             or event.composition_state_id is None
         ):
-            continue
-        if event.user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
-            matters[event.id] = DecisionMatterResponse(shown_by_value=False, facts=(), llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT)
             continue
         state_id = event.composition_state_id
         if state_id not in states:

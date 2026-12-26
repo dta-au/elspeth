@@ -36,6 +36,7 @@ from elspeth.contracts.trust_boundary import observation_boundary, trust_boundar
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_field_usage, template_uses_whole_row
 from elspeth.plugins.infrastructure.manager import untrusted_content_transform_names
+from elspeth.plugins.transforms.llm import LLM_GUARANTEED_SUFFIXES
 from elspeth.plugins.transforms.llm.base import multi_query_source_row_columns
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
@@ -361,6 +362,10 @@ def resolved_review_evidence_is_coherent(
         "resolved_prompt_template_hash" if evidence_field == "accepted_artifact_hash" else "accepted_artifact_hash"
     )
     evidence = requirement[evidence_field]
+    if kind is InterpretationKind.LLM_MODEL_CHOICE:
+        accepted = requirement["accepted_value"]
+        if not accepted.strip() or evidence != model_choice_artifact_hash(accepted):
+            return False
     return type(evidence) is str and bool(evidence.strip()) and requirement[other_evidence_field] is None
 
 
@@ -1799,6 +1804,15 @@ def _is_inline_prompt_blob(value: object) -> bool:
     return marker is not None and marker.mode == "inline_content"
 
 
+def has_reviewable_prompt(options: Mapping[str, Any]) -> bool:
+    """The prompt shapes the LLM review writer accepts, including per-query templates."""
+    if multi_query_prompt_surface_from_options(options) is not None:
+        approved_prompt_artifact_hash_from_options(options)
+        return True
+    prompt = options["prompt_template"] if "prompt_template" in options else None
+    return (type(prompt) is str and bool(prompt)) or _is_inline_prompt_blob(prompt)
+
+
 def _ensure_prompt_template_hash(node: NodeSpec) -> NodeSpec:
     artifact_hash = approved_prompt_artifact_hash_from_options(node.options)
     if artifact_hash is None:
@@ -2441,7 +2455,10 @@ def _validate_model_choice_review(node: NodeSpec, model: str) -> None:
     if resolved is None:
         return
     expected_hash = model_choice_artifact_hash(model)
-    if resolved["resolved_prompt_template_hash"] != expected_hash:
+    if (
+        not resolved_review_evidence_is_coherent(resolved, InterpretationKind.LLM_MODEL_CHOICE)
+        or resolved["resolved_prompt_template_hash"] != expected_hash
+    ):
         raise InterpretationReviewIntegrityError(
             f"llm node {node.id!r} model-choice review hash drifted",
             component_id=node.id,
@@ -2626,6 +2643,9 @@ DecisionFactName = Literal[
     "allowed_hosts",
     "llm_step",
     "step_before",
+    "mapping",
+    "select_only",
+    "removed_field",
 ]
 
 
@@ -2653,7 +2673,7 @@ class DecisionValuesMissingError(ValueError):
 
 
 def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, user_term: str) -> tuple[DecisionFact, ...]:
-    """The values a standing decision binds, read from the same matter its hash is made of.
+    """The values a decision binds, read from the same matter its hash is made of.
 
     The card shows them and the accept route asks for them, so a card can be
     accepted only when it had every value to show. Raises
@@ -2699,7 +2719,19 @@ def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, us
             DecisionFact("llm_step", shield["llm_node_id"]),
             *(DecisionFact("step_before", step_id, plugin) for step_id, plugin in steps),
         )
-    raise ValueError(f"no standing decision has user_term {user_term!r}")
+    if user_term == RAW_HTML_CLEANUP_USER_TERM:
+        try:
+            validate_pipeline_decision_node_semantics(
+                node=node, all_nodes=all_nodes, user_term=user_term, draft=None, context="cleanup review"
+            )
+        except ValueError as exc:
+            raise DecisionValuesMissingError(component_id=node.id, missing="valid cleanup mapping") from exc
+        return (
+            DecisionFact("select_only", "Yes" if node.options["select_only"] else "No"),
+            *(DecisionFact("mapping", target, source) for source, target in sorted(node.options["mapping"].items())),
+            *(DecisionFact("removed_field", field) for field in sorted(_web_scrape_raw_fields(all_nodes))),
+        )
+    raise ValueError(f"no decision has user_term {user_term!r}")
 
 
 _ShieldPath = tuple[tuple[str, str | None], ...]
@@ -2962,6 +2994,7 @@ class QueryRequestAnchor(TypedDict):
     """The part of the review anchor that one query's request settings fill."""
 
     input_fields: dict[str, str] | None
+    earlier_answers: NotRequired[list[tuple[str, str, str]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -2976,18 +3009,30 @@ class QueryRequestSettings:
     """
 
     input_fields: tuple[tuple[str, str], ...] | None
+    # Field read, earlier query, and the output of that query behind the field.
+    earlier_answers: tuple[tuple[str, str, str], ...] = ()
 
     def anchor_payload(self) -> QueryRequestAnchor:
-        return QueryRequestAnchor(input_fields=None if self.input_fields is None else dict(self.input_fields))
+        payload = QueryRequestAnchor(input_fields=None if self.input_fields is None else dict(self.input_fields))
+        if self.earlier_answers:
+            payload["earlier_answers"] = list(self.earlier_answers)
+        return payload
 
-    def review_lines(self) -> list[str]:
+    def earlier_answer_lines(self, name: str) -> list[str]:
+        return [
+            f"Query {json.dumps(name, ensure_ascii=False)} reads {json.dumps(field, ensure_ascii=False)} "
+            f"from query {json.dumps(producer, ensure_ascii=False)} ({output})."
+            for field, producer, output in self.earlier_answers
+        ]
+
+    def review_lines(self, name: str) -> list[str]:
         if self.input_fields is None:
             return ["Reads: (input_fields does not map names to fields; plugin validation rejects this node)"]
         if not self.input_fields:
             return []
         # Names and fields are free text; JSON quoting keeps each inside its own place on the line.
         pairs = (f"row.{variable} = {json.dumps(field, ensure_ascii=False)}" for variable, field in self.input_fields)
-        return ["Reads: " + ", ".join(pairs)]
+        return ["Reads: " + ", ".join(pairs), *self.earlier_answer_lines(name)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -3138,7 +3183,7 @@ class MultiQueryPromptSurface:
 
     def _query_lines(self, display: list[str | None], position: int, *, omitted: bool) -> list[str]:
         name, override = self.queries[position]
-        settings = self.query_settings[position].review_lines()
+        settings = self.query_settings[position].review_lines(name)
         if override is None:
             return ["", f"Query '{name}': uses the node-level prompt_template (below).", *settings]
         if isinstance(override, InvalidQueryTemplate):
@@ -3260,7 +3305,10 @@ class MultiQueryPromptSurface:
         # query that falls back to the node-level template appears twice), so
         # render_for_review measures the actual draft before returning it and
         # engages whole-entry omission when it is still too long.
-        settings_chars = sum(_appended_lines_chars(settings.review_lines()) for settings in self.query_settings)
+        settings_chars = sum(
+            _appended_lines_chars(settings.review_lines(name))
+            for (name, _), settings in zip(self.queries, self.query_settings, strict=True)
+        )
         return 160 + sum(len(name) + 64 for name, _override in self.queries) + settings_chars + 160
 
     @staticmethod
@@ -3371,6 +3419,9 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
     raw_system_prompt = options["system_prompt"] if "system_prompt" in options else None
     queries: list[tuple[str, str | InvalidQueryTemplate | None]] = []
     query_settings: list[QueryRequestSettings] = []
+    ordered = "query_input_mode" in options and options["query_input_mode"] == "ordered"
+    response_field = options["response_field"] if "response_field" in options else "llm_response"
+    producers: dict[str, tuple[str, str]] = {}
     for name, entry in entries:
         raw_fields = entry["input_fields"] if "input_fields" in entry else {}
         # Sorted, because the order means nothing and the draft must read the same after a reload.
@@ -3380,7 +3431,26 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
             and all(type(variable) is str and type(field) is str for variable, field in raw_fields.items())
             else None
         )
-        query_settings.append(QueryRequestSettings(input_fields=input_fields))
+        earlier: tuple[tuple[str, str, str], ...] = ()
+        if ordered:
+            # Only earlier queries can supply a binding. Include the particular
+            # answer field too, since two outputs can belong to the same query.
+            reads = dict.fromkeys(field for _, field in input_fields or ())
+            earlier = tuple((field, *producers[field]) for field in reads if field in producers)
+            if type(response_field) is str:
+                for suffix in LLM_GUARANTEED_SUFFIXES:
+                    producers[f"{name}_{response_field}{suffix}"] = (name, f"response{suffix}")
+            stem = entry["structured_output_prefix"] if "structured_output_prefix" in entry else None
+            if stem is None:
+                stem = name
+            outputs = entry["output_fields"] if "output_fields" in entry else None
+            if type(stem) is str and isinstance(outputs, (list, tuple)):
+                for output in outputs:
+                    if isinstance(output, Mapping) and "suffix" in output and type(output["suffix"]) is str:
+                        suffix = output["suffix"]
+                        destination = f"{stem}_{suffix}" if stem else suffix
+                        producers[destination] = (name, f"answer field {json.dumps(suffix, ensure_ascii=False)}")
+        query_settings.append(QueryRequestSettings(input_fields=input_fields, earlier_answers=earlier))
         override = entry["template"] if "template" in entry else None
         if override is None or isinstance(override, str):
             queries.append((name, override))
@@ -3392,7 +3462,7 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
         system_prompt=raw_system_prompt if isinstance(raw_system_prompt, str) else None,
         queries=tuple(queries),
         query_settings=tuple(query_settings),
-        ordered="query_input_mode" in options and options["query_input_mode"] == "ordered",
+        ordered=ordered,
         node_prompt_file=node_prompt_file,
     )
 
@@ -3446,27 +3516,32 @@ def _listed_line(intro: str, parts: Sequence[str]) -> str:
     shown: list[str] = []
     length = len(intro)
     for part in parts:
-        length += len(part) + 2
-        if shown and length > _PROMPT_REQUEST_LINE_MAX_CHARS:
-            return f"{intro}{', '.join(shown)}, and {len(parts) - len(shown)} more not listed; the review attests all of them."
+        length += len(part) + (2 if shown else 0)
+        omitted = len(parts) - len(shown)
+        suffix = f", and {omitted} more not listed; the review attests all of them."
+        if shown and length + (len(suffix) if omitted > 1 else 1) > _PROMPT_REQUEST_LINE_MAX_CHARS:
+            return f"{intro}{', '.join(shown)}{suffix}"
         shown.append(part)
     return f"{intro}{', '.join(shown)}."
 
 
-def _lookup_value_size(value: object) -> str:
-    """What stands behind one lookup name: the file it is read from, or its size."""
+def _lookup_value_text(value: object) -> str:
+    """Show short JSON values in full and identify omitted contents."""
     marker = is_widened_blob_ref(value)
     if marker is not None and marker.mode == "inline_content":
-        return f"file {marker.blob_id}, SHA-256 {marker.sha256}"
-    return f"{len(value if type(value) is str else json.dumps(value, ensure_ascii=False))} characters"
+        return f"file {marker.blob_id}, SHA-256 {marker.sha256} (contents not shown)"
+    rendered = json.dumps(value, ensure_ascii=False)
+    if len(rendered) <= _PROMPT_REQUEST_NAME_MAX_CHARS:
+        return rendered
+    return f"{len(value if type(value) is str else rendered)} characters (contents not shown)"
 
 
 def _lookup_line(lookup: object) -> str:
     if type(lookup) is not dict or is_widened_blob_ref(lookup) is not None:
-        return f"Lookup data the prompt can use: {_lookup_value_size(lookup)}."
+        return f"Lookup data the prompt can use: {_lookup_value_text(lookup)}."
     return _listed_line(
         "Lookup data the prompt can use: ",
-        [f"{_quoted_name(str(name))} ({_lookup_value_size(value)})" for name, value in lookup.items()],
+        [f"{_quoted_name(str(name))} = {_lookup_value_text(value)}" for name, value in lookup.items()],
     )
 
 
@@ -3521,10 +3596,12 @@ def _answer_items(answers: Sequence[_AskedAnswer]) -> list[PromptRequestItem]:
         intro = "" if answer.query is None else f"{_quoted_name(answer.query)}: "
         fields.append((name, declared))
         field_parts.extend(f"{intro}{_output_field_text(entry)}" for entry in (declared if type(declared) is list else [declared]))
-        if answer.response_format != "standard":
-            formats.append((name, answer.response_format))
+        formats.append((name, answer.response_format))
+        if answer.response_format == "standard":
+            told = "standard JSON"
+        else:
             told = "enforced by the provider" if answer.response_format == "structured" else "(a value that plugin validation rejects)"
-            format_parts.append(f"{intro}{told}")
+        format_parts.append(f"{intro}{told}")
     items: list[PromptRequestItem] = []
     if fields:
         items.append(
@@ -4548,6 +4625,16 @@ def _reconcile_node_options(
         if kind is InterpretationKind.LLM_MODEL_CHOICE and _profile_supplies_the_model(proposed):
             continue
         previous_requirement = previous_index[identity] if identity in previous_index else None
+        if (
+            kind is InterpretationKind.PIPELINE_DECISION
+            and user_term == RAW_HTML_CLEANUP_USER_TERM
+            and previous is not None
+            and previous_requirement is not None
+            and shell["draft"] == previous_requirement["draft"]
+            and _decision_matter_hash(previous, previous_nodes, user_term=user_term)
+            != _decision_matter_hash(proposed, proposed_nodes, user_term=user_term)
+        ):
+            shell["draft"] = NO_LLM_TEXT_DRAFT
         if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
             reconciled.append(shell)
             continue
@@ -4837,7 +4924,7 @@ def _open_row_for_present_content(
         draft = prompt_review_draft_from_options(node.options)
     elif kind is InterpretationKind.LLM_MODEL_CHOICE:
         draft = _node_str_option(node, "model")
-    elif row["user_term"].strip() in STANDING_PIPELINE_DECISION_USER_TERMS:
+    elif kind is InterpretationKind.PIPELINE_DECISION:
         # The card reads the values from the step. What the LLM wrote was about other values.
         draft = NO_LLM_TEXT_DRAFT
     else:

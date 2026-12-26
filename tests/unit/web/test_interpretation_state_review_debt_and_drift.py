@@ -256,7 +256,7 @@ def test_model_choice_approved_for_another_model_is_an_open_review() -> None:
             "model": _MODEL,
             INTERPRETATION_REQUIREMENTS_KEY: [
                 _resolved_prompt_review(stable_hash(_PROMPT)),
-                _resolved_model_review(model_choice_artifact_hash("some-other-model")),
+                {**_resolved_model_review(model_choice_artifact_hash("some-other-model")), "accepted_value": "some-other-model"},
             ],
         }
     )
