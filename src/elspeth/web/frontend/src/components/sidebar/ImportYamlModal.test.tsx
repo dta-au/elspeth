@@ -9,7 +9,6 @@ import {
   analyseImportYamlDraft,
   buildImportConfirmMessage,
   buildImportSuccessMessage,
-  findImportYamlSourceBindingCandidates,
   IMPORT_YAML_NOT_RUNNABLE_INTRO,
   IMPORT_YAML_422_MESSAGE,
   IMPORT_YAML_UNSAFE_MESSAGE,
@@ -27,6 +26,7 @@ import {
   initStoreSubscriptions,
 } from "@/stores/subscriptions";
 import * as api from "@/api/client";
+import type { ImportMissingFiles, ImportMissingPrompt } from "@/api/client";
 import type { BlobMetadata } from "@/types/api";
 import type { CompositionState } from "@/types/index";
 import { compositionStateAuthorityFields } from "@/test/composerFixtures";
@@ -42,6 +42,7 @@ vi.mock("yaml", async (importOriginal) => {
 
 vi.mock("@/api/client", () => ({
   importCompositionYaml: vi.fn(),
+  listFilesMissingFromImport: vi.fn(),
   listBlobs: vi.fn(),
   uploadBlob: vi.fn(),
   getPluginSchema: vi.fn(),
@@ -211,6 +212,16 @@ function makeBlob(overrides: Partial<BlobMetadata> = {}): BlobMetadata {
   };
 }
 
+function lacking(files: Partial<ImportMissingFiles> = {}): ImportMissingFiles {
+  return { sources: [], prompts: [], outputs: [], steps_without_names: [], ...files };
+}
+
+/** Stands in for the server's rule: the source of ADVANCED_EXPERIMENT_YAML reads a path that is not allowed. */
+function sourcePathNotAllowed(yaml: string): ImportMissingFiles {
+  const path = /^ {6}path: (examples\/\S+)$/m.exec(yaml);
+  return lacking(path === null ? {} : { sources: [{ name: "primary", takes: "file", path: path[1] }] });
+}
+
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -235,6 +246,8 @@ describe("ImportYamlModal", () => {
     _resetSubscriptionsForTesting();
     onClose.mockReset();
     vi.mocked(api.importCompositionYaml).mockReset();
+    vi.mocked(api.listFilesMissingFromImport).mockReset();
+    vi.mocked(api.listFilesMissingFromImport).mockImplementation((_session, yaml) => Promise.resolve(sourcePathNotAllowed(yaml)));
     vi.mocked(api.listBlobs).mockReset();
     vi.mocked(api.listBlobs).mockResolvedValue([]);
     vi.mocked(api.uploadBlob).mockReset();
@@ -623,11 +636,11 @@ describe("ImportYamlModal", () => {
     expect(screen.getByRole("button", { name: /^import$/i })).not.toBeDisabled();
   });
 
-  it("does not close on Escape while the confirm step owns the keyboard", () => {
+  it("does not close on Escape while the confirm step owns the keyboard", async () => {
     useSessionStore.setState({ compositionState: nonEmptyState() } as never);
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml();
-    fireEvent.click(screen.getByRole("button", { name: /^import$/i }));
+    await clickImport();
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
 
     fireEvent.keyDown(document, { key: "Escape" });
@@ -659,39 +672,18 @@ describe("ImportYamlModal", () => {
     );
   });
 
-  it("finds file-backed sources that can be rebound to uploaded blobs", () => {
-    expect(
-      findImportYamlSourceBindingCandidates(ADVANCED_EXPERIMENT_YAML),
-    ).toEqual([
-      {
-        sourceName: "primary",
-        optionKey: "path",
-        path: "examples/statistical_batch_plugins/experiment_scores.csv",
-      },
-    ]);
-  });
-
-  it("does not offer blob bindings for the deleted singular source surface", () => {
-    expect(
-      findImportYamlSourceBindingCandidates(
-        "source:\n  plugin: csv\n  options:\n    path: rejected.csv\nsinks:\n  out: {}\n",
-      ),
-    ).toEqual([]);
-  });
-
   it.each([
     "sources: *missing\n",
     "sources: &sources [*sources]\n",
     "a: &a [one, two]\nb: &b [*a, *a]\nsources: [*b, *b]\n",
     "defaults: &defaults {plugin: csv}\nsources:\n  source: *defaults\n",
-  ])("fails closed for aliases in both preflight consumers: %s", (yaml) => {
+  ])("fails closed for aliases before anything is sent: %s", (yaml) => {
     expect(analyseImportYamlDraft(yaml)).toMatchObject({
       hasText: true,
       canImport: false,
       sectionsParsed: false,
       validationMessage: IMPORT_YAML_UNSAFE_MESSAGE,
     });
-    expect(findImportYamlSourceBindingCandidates(yaml)).toEqual([]);
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml(yaml);
     expect(screen.getByRole("button", { name: /^import$/i })).toBeDisabled();
@@ -732,15 +724,11 @@ describe("ImportYamlModal", () => {
     read.mockRestore();
   });
 
-  it("contains parser exceptions and leaves source-binding discovery closed", () => {
+  it("contains parser exceptions", () => {
     vi.mocked(parseDocument).mockImplementationOnce(() => {
       throw new RangeError("parser nesting limit");
     });
     expect(analyseImportYamlDraft("sources: {}\n").canImport).toBe(false);
-    vi.mocked(parseDocument).mockImplementationOnce(() => {
-      throw new RangeError("parser nesting limit");
-    });
-    expect(findImportYamlSourceBindingCandidates("sources: {}\n")).toEqual([]);
   });
 
   it("defers draft YAML analysis through one shared parse", () => {
@@ -754,9 +742,6 @@ describe("ImportYamlModal", () => {
     typeYaml(ADVANCED_EXPERIMENT_YAML);
 
     expect(screen.getByText("Parsed preview")).toBeInTheDocument();
-    expect(
-      screen.getByRole("combobox", { name: /uploaded file for source primary/i }),
-    ).toBeInTheDocument();
     expect(parseDocument).toHaveBeenCalledTimes(1);
     expect(parseDocument).toHaveBeenCalledWith(
       ADVANCED_EXPERIMENT_YAML,
@@ -777,6 +762,7 @@ describe("ImportYamlModal", () => {
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml(ADVANCED_EXPERIMENT_YAML);
+    await clickImport();
 
     const bindingSelect = await screen.findByRole("combobox", {
       name: /uploaded file for source primary/i,
@@ -794,16 +780,141 @@ describe("ImportYamlModal", () => {
     );
   });
 
+  describe("files that a pipeline lacks", () => {
+    const query = (name: string, over: Partial<ImportMissingPrompt> = {}): ImportMissingPrompt => ({
+      step: "rate", field_path: `node:rate.options.queries.${name}.template`, role: "query", name,
+      has_common_prompt: false, needed: true, ...over,
+    });
+    const imported = { id: "state-back", version: 3, is_valid: true, validation_errors: null };
+
+    beforeEach(() => {
+      useSessionStore.setState({ compositionState: emptyState() } as never);
+      vi.mocked(api.importCompositionYaml).mockResolvedValue(imported);
+    });
+
+    async function open(files: Partial<ImportMissingFiles>): Promise<void> {
+      vi.mocked(api.listFilesMissingFromImport).mockResolvedValue(lacking(files));
+      render(<ImportYamlModal onClose={onClose} />);
+      typeYaml();
+      // The hint under the file field promises that nothing leaves the browser before this press.
+      expect(api.listFilesMissingFromImport).not.toHaveBeenCalled();
+      await clickImport();
+      expect(api.importCompositionYaml).not.toHaveBeenCalled();
+    }
+
+    it("takes input files, 32 prompt files and an output name in one list and one request", async () => {
+      const names = Array.from({ length: 32 }, (_, index) => `q${String(index + 1).padStart(2, "0")}`);
+      const csv = makeBlob();
+      vi.mocked(api.listBlobs).mockResolvedValue([csv]);
+      vi.mocked(api.uploadBlob).mockImplementation((_session, file) =>
+        Promise.resolve(makeBlob({ id: `file-${file.name}`, filename: file.name, mime_type: "text/plain" })),
+      );
+      await open({
+        sources: [{ name: "reviews", takes: "file", path: null }],
+        prompts: names.map((name) => query(name)),
+        outputs: [{ name: "main", option: "path" }],
+      });
+
+      const button = screen.getByRole("button", { name: /^import$/i });
+      expect(button).toBeDisabled();
+      expect(screen.getByText("Choose a file for 1 more source before you import.")).toBeInTheDocument();
+      fireEvent.change(await screen.findByRole("combobox", { name: "Uploaded file for source reviews" }), { target: { value: csv.id } });
+      expect(screen.getByText(/Still open: 32 prompts without a file and 1 output without a file name/)).toBeInTheDocument();
+
+      const picker = screen.getByLabelText("Add prompt files");
+      await waitFor(() => expect(picker).toBeEnabled());
+      await userEvent.upload(picker, names.map((name) => new File([`Prompt ${name}`], `${name}.txt`, { type: "text/plain" })));
+      await waitFor(() => expect(api.uploadBlob).toHaveBeenCalledTimes(32));
+      const match = screen.getByRole("button", { name: "Match by file name" });
+      await waitFor(() => expect(match).toBeEnabled());
+      // No pair is made in silence: nothing is chosen until the user asks, and each choice is on the page.
+      expect(screen.getByRole("combobox", { name: "File for q17 in rate" })).toHaveValue("");
+      fireEvent.click(match);
+      expect(screen.getByRole("combobox", { name: "File for q17 in rate" })).toHaveValue("file-q17.txt");
+      fireEvent.change(screen.getByLabelText("File name for output main"), { target: { value: "ratings.json" } });
+      await clickImport();
+
+      await waitFor(() => expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", PIPELINE_YAML, { reviews: csv.id }, {
+        inline_blob_bindings: Object.fromEntries(names.map((name) => [query(name).field_path, { blob_id: `file-${name}.txt` }])),
+        sink_path_bindings: { main: { path: { folder: "outputs", relative_path: "ratings.json" } } },
+      }));
+      expect(api.listFilesMissingFromImport).toHaveBeenCalledOnce();
+    });
+
+    it("imports a draft with prompts still open, and says so before", async () => {
+      await open({ prompts: [query("q01"), query("q02")] });
+      expect(screen.getByText(/Still open: 2 prompts without a file\. You can import now, but the pipeline cannot run/)).toBeInTheDocument();
+      await clickImport();
+      await waitFor(() => expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", PIPELINE_YAML));
+    });
+
+    it("keeps Import closed until each query has a file or the common prompt", async () => {
+      const blob = makeBlob({ id: "file-q01", filename: "q01.txt", mime_type: "text/plain" });
+      vi.mocked(api.listBlobs).mockResolvedValue([blob]);
+      await open({ prompts: ["q01", "q02"].map((name) => query(name, { has_common_prompt: true })) });
+      const select = screen.getByRole("combobox", { name: "File for q01 in rate" });
+      await waitFor(() => expect(select).toBeEnabled());
+      expect(screen.getByText(/for 2 more queries before you import/)).toBeInTheDocument();
+      fireEvent.change(select, { target: { value: blob.id } });
+      expect(screen.getByRole("button", { name: /^import$/i })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Use the common prompt for the rest" }));
+      await clickImport();
+      await waitFor(() => expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", PIPELINE_YAML, undefined, {
+        inline_blob_bindings: { [query("q01").field_path]: { blob_id: blob.id } },
+        common_prompt_queries: [query("q02").field_path],
+      }));
+    });
+
+    it("gives a source that reads several files its list, in the order added", async () => {
+      vi.mocked(api.uploadBlob).mockImplementation((_session, file) => Promise.resolve(makeBlob({ id: `file-${file.name}`, filename: file.name })));
+      await open({ sources: [{ name: "letters", takes: "files", path: null }] });
+      await userEvent.upload(await screen.findByLabelText("Upload files for source letters"), ["b.pdf", "a.pdf"].map((name) => new File(["x"], name)));
+      expect(await screen.findByText("2 files: b.pdf, a.pdf")).toBeInTheDocument();
+      await clickImport();
+      await waitFor(() => expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", PIPELINE_YAML, undefined, {
+        source_blob_rows: { letters: { blob_ids: ["file-b.pdf", "file-a.pdf"] } },
+      }));
+    });
+
+    it("names the files that could not be uploaded and keeps the others", async () => {
+      vi.mocked(api.uploadBlob).mockImplementation((_session, file) =>
+        file.name === "q02.txt"
+          ? Promise.reject({ status: 413, detail: "Too large." })
+          : Promise.resolve(makeBlob({ id: "file-q01", filename: file.name, mime_type: "text/plain" })),
+      );
+      await open({ prompts: [query("q01"), query("q02")] });
+      const picker = screen.getByLabelText("Add prompt files");
+      await waitFor(() => expect(picker).toBeEnabled());
+      await userEvent.upload(picker, ["q01.txt", "q02.txt"].map((name) => new File(["x"], name, { type: "text/plain" })));
+      expect(await screen.findByRole("alert")).toHaveTextContent("1 file was not uploaded. q02.txt: Too large.");
+      fireEvent.click(screen.getByRole("button", { name: "Match by file name" }));
+      expect(screen.getByRole("combobox", { name: "File for q01 in rate" })).toHaveValue("file-q01");
+      expect(screen.getByRole("combobox", { name: "File for q02 in rate" })).toHaveValue("");
+    });
+
+    it("asks again after the YAML changed, and names steps whose option is not known", async () => {
+      await open({ steps_without_names: ["lookup"] });
+      expect(screen.getByText(/does not say which files these steps read: lookup\./)).toBeInTheDocument();
+      typeYaml(`${PIPELINE_YAML}# edited\n`);
+      expect(screen.queryByText(/does not say which files these steps read/)).not.toBeInTheDocument();
+      await clickImport();
+      await waitFor(() => expect(api.listFilesMissingFromImport).toHaveBeenCalledTimes(2));
+    });
+
+    it("shows the server's refusal of the check and imports nothing", async () => {
+      vi.mocked(api.listFilesMissingFromImport).mockRejectedValue({ status: 400, detail: "gates.item.on_error requires a sink name" });
+      render(<ImportYamlModal onClose={onClose} />);
+      typeYaml();
+      await clickImport();
+      expect(await screen.findByText(/gates\.item\.on_error requires a sink name/)).toBeInTheDocument();
+      expect(api.importCompositionYaml).not.toHaveBeenCalled();
+    });
+  });
+
   it("clears a selected source binding when the YAML source path changes", async () => {
     useSessionStore.setState({ compositionState: emptyState() } as never);
     const blob = makeBlob();
     vi.mocked(api.listBlobs).mockResolvedValue([blob]);
-    vi.mocked(api.importCompositionYaml).mockResolvedValue({
-      id: "state-path-edited",
-      version: 11,
-      is_valid: true,
-      validation_errors: null,
-    });
     const editedYaml = ADVANCED_EXPERIMENT_YAML.replace(
       "examples/statistical_batch_plugins/experiment_scores.csv",
       "examples/statistical_batch_plugins/other_scores.csv",
@@ -811,6 +922,7 @@ describe("ImportYamlModal", () => {
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml(ADVANCED_EXPERIMENT_YAML);
+    await clickImport();
     const bindingSelect = await screen.findByRole("combobox", {
       name: /uploaded file for source primary/i,
     });
@@ -818,20 +930,12 @@ describe("ImportYamlModal", () => {
     expect(bindingSelect).toHaveValue(blob.id);
 
     typeYaml(editedYaml);
-
-    await waitFor(() =>
-      expect(
-        screen.getByRole("combobox", {
-          name: /uploaded file for source primary/i,
-        }),
-      ).toHaveValue(""),
-    );
     await clickImport();
 
-    await waitFor(() =>
-      expect(screen.getByText(buildImportSuccessMessage(11))).toBeInTheDocument(),
-    );
-    expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", editedYaml);
+    expect(await screen.findByRole("combobox", { name: /uploaded file for source primary/i })).toHaveValue("");
+    expect(screen.getByText("examples/statistical_batch_plugins/other_scores.csv")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^import$/i })).toBeDisabled();
+    expect(api.importCompositionYaml).not.toHaveBeenCalled();
   });
 
   it("uploads a source file from the import modal and uses it as source_blob_ids", async () => {
@@ -847,6 +951,7 @@ describe("ImportYamlModal", () => {
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml(ADVANCED_EXPERIMENT_YAML);
+    await clickImport();
 
     const sourceFileInput = await screen.findByLabelText(
       /upload file for source primary/i,
@@ -881,12 +986,6 @@ describe("ImportYamlModal", () => {
     const upload = deferred<BlobMetadata>();
     const blob = makeBlob({ id: "44444444-4444-4444-4444-444444444444" });
     vi.mocked(api.uploadBlob).mockReturnValue(upload.promise);
-    vi.mocked(api.importCompositionYaml).mockResolvedValue({
-      id: "state-stale-upload",
-      version: 12,
-      is_valid: true,
-      validation_errors: null,
-    });
     const editedYaml = ADVANCED_EXPERIMENT_YAML.replace(
       "examples/statistical_batch_plugins/experiment_scores.csv",
       "examples/statistical_batch_plugins/late_scores.csv",
@@ -894,6 +993,7 @@ describe("ImportYamlModal", () => {
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml(ADVANCED_EXPERIMENT_YAML);
+    await clickImport();
     const sourceFileInput = await screen.findByLabelText(
       /upload file for source primary/i,
     );
@@ -912,22 +1012,14 @@ describe("ImportYamlModal", () => {
     });
     await clickImport();
 
-    await waitFor(() =>
-      expect(screen.getByText(buildImportSuccessMessage(12))).toBeInTheDocument(),
-    );
-    expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", editedYaml);
+    expect(await screen.findByRole("combobox", { name: /uploaded file for source primary/i })).toHaveValue("");
+    expect(api.importCompositionYaml).not.toHaveBeenCalled();
   });
 
   it("does not keep Import disabled for an upload tied to a removed source path", async () => {
     useSessionStore.setState({ compositionState: emptyState() } as never);
     const upload = deferred<BlobMetadata>();
     vi.mocked(api.uploadBlob).mockReturnValue(upload.promise);
-    vi.mocked(api.importCompositionYaml).mockResolvedValue({
-      id: "state-stale-pending",
-      version: 13,
-      is_valid: true,
-      validation_errors: null,
-    });
     const editedYaml = ADVANCED_EXPERIMENT_YAML.replace(
       "examples/statistical_batch_plugins/experiment_scores.csv",
       "examples/statistical_batch_plugins/current_scores.csv",
@@ -935,6 +1027,7 @@ describe("ImportYamlModal", () => {
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml(ADVANCED_EXPERIMENT_YAML);
+    await clickImport();
     const sourceFileInput = await screen.findByLabelText(
       /upload file for source primary/i,
     );
@@ -953,10 +1046,8 @@ describe("ImportYamlModal", () => {
     );
     await clickImport();
 
-    await waitFor(() =>
-      expect(screen.getByText(buildImportSuccessMessage(13))).toBeInTheDocument(),
-    );
-    expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", editedYaml);
+    // The row for the new path takes a file at once; the old upload does not hold it up.
+    expect(await screen.findByLabelText(/upload file for source primary/i)).toBeEnabled();
     await act(async () => {
       upload.resolve(makeBlob({ id: "55555555-5555-5555-5555-555555555555" }));
       await upload.promise;
@@ -1149,7 +1240,7 @@ describe("ImportYamlModal", () => {
     });
   });
 
-  it("confirms before importing when composition state is not yet loaded (unknown != empty)", () => {
+  it("confirms before importing when composition state is not yet loaded (unknown != empty)", async () => {
     // A transient session-load failure leaves compositionState null with
     // compositionStateLoaded false. Treating that as "empty" would replace a
     // real server-side pipeline with no confirmation — so the confirm step
@@ -1160,7 +1251,7 @@ describe("ImportYamlModal", () => {
     } as never);
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml();
-    fireEvent.click(screen.getByRole("button", { name: /^import$/i }));
+    await clickImport();
 
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     expect(api.importCompositionYaml).not.toHaveBeenCalled();
@@ -1168,14 +1259,14 @@ describe("ImportYamlModal", () => {
 
   // ── Confirm step (replacing a non-trivial pipeline) ────────────────────────
 
-  it("shows a confirm step before submitting when the current pipeline is non-trivial", () => {
+  it("shows a confirm step before submitting when the current pipeline is non-trivial", async () => {
     useSessionStore.setState({
       compositionState: nonEmptyState(),
     } as never);
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml();
-    fireEvent.click(screen.getByRole("button", { name: /^import$/i }));
+    await clickImport();
 
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     expect(
@@ -1197,7 +1288,7 @@ describe("ImportYamlModal", () => {
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml();
-    fireEvent.click(screen.getByRole("button", { name: /^import$/i }));
+    await clickImport();
     await clickConfirmReplace();
 
     await waitFor(() =>
@@ -1207,12 +1298,12 @@ describe("ImportYamlModal", () => {
     );
   });
 
-  it("returns to the draft form without submitting when the confirm step is cancelled", () => {
+  it("returns to the draft form without submitting when the confirm step is cancelled", async () => {
     useSessionStore.setState({ compositionState: nonEmptyState() } as never);
 
     render(<ImportYamlModal onClose={onClose} />);
     typeYaml();
-    fireEvent.click(screen.getByRole("button", { name: /^import$/i }));
+    await clickImport();
     fireEvent.click(
       screen.getByRole("button", { name: /keep current pipeline/i }),
     );

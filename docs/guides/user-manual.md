@@ -786,6 +786,15 @@ to **Show technical detail**, which is not the default. Export is not on the
 bar: the YAML tab's **Copy** and **Download** controls carry it. The plugin
 catalog opens from the artifact workspace toolbar.
 
+An export holds no uploaded files and no local paths. Choose **Import** once,
+and **Import YAML** lists what the pipeline needs: input files, prompt files and
+the names of output files. Add all prompt files at once and choose **Match by
+file name**: a file `q01.txt` goes to the query `q01`. Check each row and choose
+the rest yourself, then choose **Import** again. Every source needs its file, and
+a query of a step with a common prompt needs its file or the choice **Uses the
+common prompt**. The rest may stay open: the draft names it and cannot run until
+it is there.
+
 When the workspace is too narrow for both main panes, use the **Compose** and
 **Pipeline** switcher to choose which pane is visible. Pane resizing is disabled
 in this narrow layout.

@@ -858,6 +858,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
   could be read in another order, without a message. The command line was not affected. See the upgrade notes.
+- **Import YAML** lists what a pipeline lacks before it imports it: input files, prompt files and the names of output
+  files. It takes many prompt files at once and matches them by name. A query of a step with a common prompt needs an
+  answer, its file or the common prompt. An API client gets the same list from
+  `POST /api/sessions/{id}/state/yaml/missing-files` and sends `inline_blob_bindings` or the new
+  `common_prompt_queries`. Without them the import answers 400 `import_prompt_files_missing`. The export's comment line
+  now names the options that held a file. An export of an earlier release names only the step.
 - A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
   that order. Both had the order of the names, so the copy could compute other values than the original.
 - A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
@@ -936,6 +942,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   names each query without a prompt and cannot run until every one has its prompt. Its review card appears then.
 - A step that names its own `model` and has a prompt in every query, without a common `prompt_template`, can be imported,
   and its model gets a review card. The import refused it before.
+- **Import YAML** offers a file for a source whose path an export left out.
 - The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
   before, the pipeline was saved but could not be opened. Put a long ID in quotes.
 - When a store gives a Web run's worker no answer and the run goes on later, the log says `run_worker_ended_early` (a warning,

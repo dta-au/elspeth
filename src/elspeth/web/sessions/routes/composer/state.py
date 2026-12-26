@@ -493,6 +493,16 @@ def _redaction_marker_node_options(yaml_text: str) -> dict[str, frozenset[str] |
     return marked
 
 
+class ImportMissingSource(BaseModel):
+    """A source the import refuses until it gets an uploaded file."""
+
+    name: str
+    # ``file``: one id in ``source_blob_ids``; ``files``: a list in ``source_blob_rows``.
+    takes: Literal["file", "files"]
+    # The path the YAML still holds, if any, so that the user recognises the file.
+    path: str | None
+
+
 class ImportMissingPrompt(BaseModel):
     """An option of a step that may have lost its file, bound through ``inline_blob_bindings``."""
 
@@ -505,6 +515,23 @@ class ImportMissingPrompt(BaseModel):
     has_common_prompt: bool
     # False for a common prompt that no query needs.
     needed: bool
+
+
+class ImportMissingOutput(BaseModel):
+    """An output without the path its plugin requires, bound through ``sink_path_bindings``."""
+
+    name: str
+    option: str
+
+
+class ImportMissingFilesResponse(BaseModel):
+    """What a YAML document lacks before it can be imported and run in this session."""
+
+    sources: list[ImportMissingSource]
+    prompts: list[ImportMissingPrompt]
+    outputs: list[ImportMissingOutput]
+    # Steps whose comment line says that they lost files, where neither the line nor the step shows at which option.
+    steps_without_names: list[str]
 
 
 def _option_at(options: Mapping[str, Any], option_path: str) -> object:
@@ -525,7 +552,7 @@ def _step_missing_prompts(node: NodeSpec, lost: frozenset[str] | None) -> list[I
 
     ``lost`` is ``None`` when the line names the step only: then every prompt
     of an LLM step without text counts, and other steps yield nothing. The one
-    answer for the refusal during an import.
+    answer for the check before an import and for the refusal during it.
     """
 
     def missing(option_path: str, role: Literal["query", "common", "system", "other"], name: str, needed: bool) -> ImportMissingPrompt:
@@ -555,6 +582,54 @@ def _step_missing_prompts(node: NodeSpec, lost: frozenset[str] | None) -> list[I
         if _option_at(node.options, option_path) is None:
             found.append(missing(option_path, "other", option_path, True))
     return found
+
+
+def _source_lacks_its_file(state: CompositionState, source_name: str, *, yaml_text: str, data_dir: str, session_id: str) -> bool:
+    """Whether the import would refuse this source for want of a file: the import's own guards are asked."""
+    alone = replace(state, sources={source_name: state.sources[source_name]})
+    try:
+        _reject_redacted_sources_without_rebind(alone, yaml_text=yaml_text)
+        _reject_unbound_blob_storage_sources(alone, data_dir=data_dir)
+        _reject_disallowed_source_paths(alone, data_dir=data_dir, session_id=session_id)
+    except HTTPException:
+        return True
+    return False
+
+
+def _source_path_text(source: SourceSpec) -> str | None:
+    values = (source.options[key] for key in SOURCE_LOCAL_PATH_OPTION_KEYS if key in source.options)
+    return next((value for value in values if isinstance(value, str) and value.strip()), None)
+
+
+def _outputs_without_path(state: CompositionState, catalog: PolicyCatalogView) -> list[ImportMissingOutput]:
+    """Outputs that lack a path option their plugin's own schema requires."""
+    found: list[ImportMissingOutput] = []
+    for output in state.outputs:
+        schema = catalog.get_schema("sink", output.plugin).json_schema
+        required = schema["required"] if "required" in schema else ()
+        found.extend(
+            ImportMissingOutput(name=output.name, option=option)
+            for option in SINK_LOCAL_PATH_OPTION_KEYS
+            if option in required and _option_at(output.options, option) is None
+        )
+    return found
+
+
+def _files_missing_from_import(
+    state: CompositionState, *, yaml_text: str, catalog: PolicyCatalogView, data_dir: str, session_id: str
+) -> ImportMissingFilesResponse:
+    marked = _redaction_marker_node_options(yaml_text)
+    steps = {node.id: _step_missing_prompts(node, marked[node.id]) for node in state.nodes if node.id in marked}
+    return ImportMissingFilesResponse(
+        sources=[
+            ImportMissingSource(name=name, takes="files" if source.plugin == "blob_rows" else "file", path=_source_path_text(source))
+            for name, source in state.sources.items()
+            if _source_lacks_its_file(state, name, yaml_text=yaml_text, data_dir=data_dir, session_id=session_id)
+        ],
+        prompts=[prompt for prompts in steps.values() for prompt in prompts],
+        outputs=_outputs_without_path(state, catalog),
+        steps_without_names=[step for step, prompts in steps.items() if marked[step] is None and not prompts],
+    )
 
 
 def _reject_unanswered_lost_prompts(state: CompositionState, *, yaml_text: str, common_prompt_queries: frozenset[str]) -> None:
@@ -1623,6 +1698,41 @@ async def import_state_yaml(
         seed_error = error
     with preserve_http_exception_context(seed_error):
         raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
+
+
+class ImportMissingFilesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    yaml: str = Field(min_length=1, max_length=MAX_RUNTIME_YAML_IMPORT_CHARS)
+
+
+@router.post(
+    "/{session_id}/state/yaml/missing-files",
+    response_model=ImportMissingFilesResponse,
+)
+async def list_files_missing_from_import(
+    session_id: UUID,
+    body: ImportMissingFilesRequest,
+    request: Request,
+    user: Annotated[UserIdentity, Depends(require_pipeline_user)],
+) -> ImportMissingFilesResponse:
+    """Say which files and output paths a YAML import needs in this session. Stores nothing."""
+    session = await _verify_session_ownership(session_id, user, request)
+    catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
+    try:
+        state = await run_sync_in_worker(composition_state_from_runtime_yaml, body.yaml)
+    except RuntimeYamlImportError as exc:
+        detail = {"error_code": exc.error_code, "message": str(exc)} if exc.error_code is not None else str(exc)
+        raise HTTPException(status_code=400, detail=detail) from exc
+    _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
+    return await run_sync_in_worker(
+        _files_missing_from_import,
+        state,
+        yaml_text=body.yaml,
+        catalog=catalog,
+        data_dir=str(request.app.state.settings.data_dir),
+        session_id=str(session.id),
+    )
 
 
 async def seed_state_from_runtime_yaml(

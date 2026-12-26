@@ -15,8 +15,20 @@ import {
 } from "@/components/catalog/UnavailableComponentRow";
 import { captureSessionPublicationGuard, useSessionStore } from "@/stores/sessionStore";
 import { requestValidateAfterImport } from "@/stores/subscriptions";
+import type { ImportMissingFiles, ImportMissingOutput, ImportMissingSource } from "@/api/client";
 import type { BlobMetadata } from "@/types/api";
 import type { ApiError, PluginPolicyFinding } from "@/types/index";
+import { isPromptTextMimeType } from "@/lib/blobBindings";
+import {
+  COMMON_PROMPT_ANSWER,
+  lacksNothing,
+  matchPromptFiles,
+  promptsByStep,
+  summarisePromptAnswers,
+  type StepPrompts,
+} from "@/lib/importMissingFiles";
+import { ImportYamlOutputNames } from "./ImportYamlOutputNames";
+import { ImportYamlPromptBindings } from "./ImportYamlPromptBindings";
 import { hasCompositionContent } from "@/utils/compositionState";
 import { plural } from "@/utils/plural";
 
@@ -181,12 +193,6 @@ interface ImportYamlDraftAnalysis {
   validationMessage: string;
 }
 
-export interface ImportYamlSourceBindingCandidate {
-  sourceName: string;
-  optionKey: "path" | "file";
-  path: string;
-}
-
 type ImportYamlSection = (typeof IMPORT_YAML_SECTION_KEYS)[number];
 
 type ImportYamlSectionCountTarget = "source" | "step" | "output" | "metadata";
@@ -215,8 +221,6 @@ function importYamlSection(key: string): ImportYamlSection | undefined {
     ? (key as ImportYamlSection)
     : undefined;
 }
-
-const IMPORT_YAML_SOURCE_PATH_KEYS = ["path", "file"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -326,43 +330,6 @@ function parseImportYamlDraft(yamlText: string): ParsedImportYamlDraft {
   } catch {
     return { hasText: true, document: null, root: null, validationMessage: IMPORT_YAML_UNSAFE_MESSAGE };
   }
-}
-
-function findImportYamlSourceBindingCandidatesFromParsed(
-  parsedDraft: ParsedImportYamlDraft,
-): ImportYamlSourceBindingCandidate[] {
-  if (!parsedDraft.hasText || parsedDraft.document === null) return [];
-  if (parsedDraft.document.errors.length > 0) return [];
-
-  const parsedRoot = parsedDraft.root;
-  if (!isRecord(parsedRoot)) return [];
-
-  if (Object.prototype.hasOwnProperty.call(parsedRoot, "source")) return [];
-  const rawSources = parsedRoot.sources;
-  if (!isRecord(rawSources)) return [];
-
-  const candidates: ImportYamlSourceBindingCandidate[] = [];
-  for (const [sourceName, rawSource] of Object.entries(rawSources)) {
-    if (!sourceName || !isRecord(rawSource)) continue;
-    const options = rawSource.options;
-    if (!isRecord(options)) continue;
-    for (const optionKey of IMPORT_YAML_SOURCE_PATH_KEYS) {
-      const path = options[optionKey];
-      if (typeof path === "string" && path.trim().length > 0) {
-        candidates.push({ sourceName, optionKey, path });
-        break;
-      }
-    }
-  }
-  return candidates;
-}
-
-export function findImportYamlSourceBindingCandidates(
-  yamlText: string,
-): ImportYamlSourceBindingCandidate[] {
-  return findImportYamlSourceBindingCandidatesFromParsed(
-    parseImportYamlDraft(yamlText),
-  );
 }
 
 function analyseImportYamlDraftFromParsed(
@@ -554,18 +521,40 @@ function ImportYamlDraftPreview({
   );
 }
 
-function sourceBlobBindingLabel(candidate: ImportYamlSourceBindingCandidate): string {
-  return `${candidate.sourceName} ${candidate.optionKey}: ${candidate.path}`;
+function sourceBindingDetail(source: ImportMissingSource): string {
+  return source.path === null ? "This YAML does not name the file." : source.path;
 }
 
-function sourceBlobBindingKey(candidate: ImportYamlSourceBindingCandidate): string {
-  return `${candidate.sourceName}\u0000${candidate.optionKey}\u0000${candidate.path}`;
+/** The path is part of the key: a file chosen for one path does not answer for another. */
+function sourceBlobBindingKey(source: ImportMissingSource): string {
+  return `${source.name}\u0000${source.path ?? ""}`;
+}
+
+function countOpenOutputs(outputs: readonly ImportMissingOutput[], names: Readonly<Record<string, string>>): number {
+  return outputs.filter((output) => !names[output.name]?.trim()).length;
+}
+
+/** Why Import waits, or what the saved pipeline will still lack. Empty when nothing is open. */
+function missingFilesStatus(open: { sources: number; undecided: number; prompts: number; outputs: number }): string {
+  if (open.sources > 0) {
+    return `Choose a file for ${plural(open.sources, "more source")} before you import.`;
+  }
+  if (open.undecided > 0) {
+    return `Choose a file or the common prompt for ${plural(open.undecided, "more query", "more queries")} before you import.`;
+  }
+  const later = [
+    ...(open.prompts > 0 ? [`${plural(open.prompts, "prompt")} without a file`] : []),
+    ...(open.outputs > 0 ? [`${plural(open.outputs, "output")} without a file name`] : []),
+  ];
+  return later.length === 0 ? ""
+    : `Still open: ${later.join(" and ")}. You can import now, but the pipeline cannot run until these are set. To set them later, import the same YAML again.`;
 }
 
 function ImportYamlSourceBindings({
   candidates,
   readyBlobs,
   selectedBlobIds,
+  selectedRowFiles,
   isLoading,
   loadError,
   uploadPending,
@@ -573,16 +562,18 @@ function ImportYamlSourceBindings({
   onSelectBlob,
   onUploadFile,
 }: {
-  candidates: ImportYamlSourceBindingCandidate[];
+  candidates: ImportMissingSource[];
   readyBlobs: BlobMetadata[];
   selectedBlobIds: Record<string, string>;
+  /** The files of each source that reads several, in row order. */
+  selectedRowFiles: Record<string, string[]>;
   isLoading: boolean;
   loadError: string | null;
   uploadPending: Record<string, boolean>;
   uploadErrors: Record<string, string>;
-  onSelectBlob: (candidate: ImportYamlSourceBindingCandidate, blobId: string) => void;
+  onSelectBlob: (candidate: ImportMissingSource, blobId: string) => void;
   onUploadFile: (
-    candidate: ImportYamlSourceBindingCandidate,
+    candidate: ImportMissingSource,
     event: React.ChangeEvent<HTMLInputElement>,
   ) => void;
 }): JSX.Element | null {
@@ -612,6 +603,9 @@ function ImportYamlSourceBindings({
           const selectedBlobId = selectedBlobIds[candidateKey] ?? "";
           const pending = Boolean(uploadPending[candidateKey]);
           const uploadError = uploadErrors[candidateKey];
+          const several = candidate.takes === "files";
+          const rowFiles = selectedRowFiles[candidateKey] ?? [];
+          const rowFileNames = rowFiles.map((id) => readyBlobs.find((blob) => blob.id === id)?.filename ?? "file");
           return (
             <div
               key={candidateKey}
@@ -619,32 +613,40 @@ function ImportYamlSourceBindings({
             >
               <div className="import-yaml-source-binding-detail">
                 <div className="import-yaml-source-binding-name">
-                  {candidate.sourceName}
+                  {candidate.name}
                 </div>
-                <code title={sourceBlobBindingLabel(candidate)}>
-                  {candidate.optionKey}: {candidate.path}
+                <code title={sourceBindingDetail(candidate)}>
+                  {sourceBindingDetail(candidate)}
                 </code>
               </div>
-              <select
-                className="input"
-                aria-label={`Uploaded file for source ${candidate.sourceName}`}
-                value={selectedBlobId}
-                onChange={(event) =>
-                  onSelectBlob(candidate, event.target.value)
-                }
-                disabled={isLoading || pending}
-              >
-                <option value="">No uploaded file</option>
-                {readyBlobs.map((blob) => (
-                  <option key={blob.id} value={blob.id}>
-                    {blob.filename}
-                  </option>
-                ))}
-              </select>
+              {!several && (
+                <select
+                  className="input"
+                  aria-label={`Uploaded file for source ${candidate.name}`}
+                  value={selectedBlobId}
+                  onChange={(event) =>
+                    onSelectBlob(candidate, event.target.value)
+                  }
+                  disabled={isLoading || pending}
+                >
+                  <option value="">No uploaded file</option>
+                  {readyBlobs.map((blob) => (
+                    <option key={blob.id} value={blob.id}>
+                      {blob.filename}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {several && (
+                <p className="field-hint">
+                  {rowFiles.length === 0 ? "Choose all files at once: one row for each file." : `${plural(rowFiles.length, "file")}: ${rowFileNames.join(", ")}`}
+                </p>
+              )}
               <Input
                 type="file"
+                multiple={several}
                 className="input"
-                aria-label={`Upload file for source ${candidate.sourceName}`}
+                aria-label={`Upload ${several ? "files" : "file"} for source ${candidate.name}`}
                 onChange={(event) => onUploadFile(candidate, event)}
                 disabled={pending}
               />
@@ -690,9 +692,16 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   const [sourceUploadPending, setSourceUploadPending] = useState<Record<string, boolean>>({});
   const [sourceUploadErrors, setSourceUploadErrors] = useState<Record<string, string>>({});
 
+  const [sourceRowFiles, setSourceRowFiles] = useState<Record<string, string[]>>({});
+  const [outputNames, setOutputNames] = useState<Record<string, string>>({});
+  const [checked, setChecked] = useState<{ sessionId: string; yaml: string; files: ImportMissingFiles } | null>(null);
+  const [promptAnswers, setPromptAnswers] = useState<Record<string, string>>({});
+  const [addedPromptFileIds, setAddedPromptFileIds] = useState<ReadonlySet<string>>(new Set());
+  const [promptUploadStatus, setPromptUploadStatus] = useState<string | null>(null);
+  const [promptUploadError, setPromptUploadError] = useState<string | null>(null);
+
   const dialogRef = useRef<HTMLDivElement>(null);
   const successCloseRef = useRef<HTMLButtonElement>(null);
-  const currentSourceBindingKeysRef = useRef<Set<string>>(new Set());
   const titleId = useId();
   const textareaId = useId();
   const fileInputId = useId();
@@ -715,24 +724,45 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
     () => analyseImportYamlDraftFromParsed(deferredYamlText, parsedDraft),
     [deferredYamlText, parsedDraft],
   );
-  const sourceBindingCandidates = useMemo(
-    () => findImportYamlSourceBindingCandidatesFromParsed(parsedDraft),
-    [parsedDraft],
+  // The export of this very session, imported unchanged: its files are known.
+  const exportedBinding = useSessionStore((s) => s.exportedYamlBlobBinding);
+  const replayedSourceIds = useMemo(
+    () => exportedBinding && exportedBinding.sessionId === activeSessionId && exportedBinding.yaml.trim() === yamlText.trim()
+      ? exportedBinding.sourceBlobIds ?? {}
+      : {},
+    [exportedBinding, activeSessionId, yamlText],
   );
-  const sourceBindingCandidateKeys = useMemo(
-    () => new Set(sourceBindingCandidates.map(sourceBlobBindingKey)),
-    [sourceBindingCandidates],
-  );
-  currentSourceBindingKeysRef.current = sourceBindingCandidateKeys;
+  // The server's answer counts for exactly the text it was given.
+  const missingFiles = checked !== null && checked.sessionId === activeSessionId && checked.yaml === yamlText ? checked.files : null;
+  const missingSources = (missingFiles?.sources ?? []).filter((source) => !(source.name in replayedSourceIds));
+  const missingOutputs = missingFiles?.outputs ?? [];
+  const missingPrompts = missingFiles?.prompts ?? [];
   const readyBlobs = useMemo(
     () => availableBlobs.filter((blob) => blob.status === "ready"),
     [availableBlobs],
   );
-  const canSubmitYaml = !isDraftAnalysisPending && draftAnalysis.canImport;
-  const hasSourceBindingCandidates = sourceBindingCandidates.length > 0;
-  const hasPendingSourceUpload = sourceBindingCandidates.some((candidate) =>
-    Boolean(sourceUploadPending[sourceBlobBindingKey(candidate)]),
+  const promptSteps = promptsByStep(missingPrompts);
+  const promptSummary = summarisePromptAnswers(promptSteps, promptAnswers);
+  const promptFiles = useMemo(
+    () => readyBlobs.filter((blob) => isPromptTextMimeType(blob.mime_type)),
+    [readyBlobs],
   );
+  const openSources = missingSources.filter((source) => {
+    const key = sourceBlobBindingKey(source);
+    return source.takes === "files" ? !sourceRowFiles[key]?.length : !sourceBlobBindings[key];
+  }).length;
+  const canSubmitYaml = !isDraftAnalysisPending && draftAnalysis.canImport
+    && openSources === 0 && promptSummary.undecided === 0 && promptUploadStatus === null;
+  const needsUploadedFiles = missingSources.length > 0 || missingPrompts.length > 0;
+  const hasPendingSourceUpload = missingSources.some((source) =>
+    Boolean(sourceUploadPending[sourceBlobBindingKey(source)]),
+  );
+  const filesStatus = missingFilesStatus({
+    sources: openSources,
+    undecided: promptSummary.undecided,
+    prompts: promptSummary.open,
+    outputs: countOpenOutputs(missingOutputs, outputNames),
+  });
   // Escape/backdrop close while drafting or after a result; NOT while the
   // nested ConfirmDialog owns the keyboard (its own Escape handler applies),
   // and not mid-submit (avoid abandoning the request with no feedback).
@@ -761,7 +791,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   }, [phase]);
 
   useEffect(() => {
-    if (!activeSessionId || !hasSourceBindingCandidates) {
+    if (!activeSessionId || !needsUploadedFiles) {
       setAvailableBlobs([]);
       setBlobsLoadError(null);
       setBlobsLoading(false);
@@ -794,46 +824,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, hasSourceBindingCandidates]);
-
-  useEffect(() => {
-    setSourceBlobBindings((current) => {
-      const next: Record<string, string> = {};
-      let changed = false;
-      for (const [candidateKey, blobId] of Object.entries(current)) {
-        if (sourceBindingCandidateKeys.has(candidateKey)) {
-          next[candidateKey] = blobId;
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-    setSourceUploadPending((current) => {
-      const next: Record<string, boolean> = {};
-      let changed = false;
-      for (const [candidateKey, pending] of Object.entries(current)) {
-        if (sourceBindingCandidateKeys.has(candidateKey)) {
-          next[candidateKey] = pending;
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-    setSourceUploadErrors((current) => {
-      const next: Record<string, string> = {};
-      let changed = false;
-      for (const [candidateKey, message] of Object.entries(current)) {
-        if (sourceBindingCandidateKeys.has(candidateKey)) {
-          next[candidateKey] = message;
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : current;
-    });
-  }, [sourceBindingCandidateKeys]);
+  }, [activeSessionId, needsUploadedFiles]);
 
   function handleFileChange(event: React.ChangeEvent<HTMLInputElement>): void {
     const file = event.target.files?.[0];
@@ -863,7 +854,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   }
 
   function handleSourceBlobSelect(
-    candidate: ImportYamlSourceBindingCandidate,
+    candidate: ImportMissingSource,
     blobId: string,
   ): void {
     const candidateKey = sourceBlobBindingKey(candidate);
@@ -879,12 +870,12 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   }
 
   async function handleSourceFileUpload(
-    candidate: ImportYamlSourceBindingCandidate,
+    candidate: ImportMissingSource,
     event: React.ChangeEvent<HTMLInputElement>,
   ): Promise<void> {
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files ?? []);
     event.target.value = "";
-    if (!file || !activeSessionId) return;
+    if (files.length === 0 || !activeSessionId) return;
     const candidateKey = sourceBlobBindingKey(candidate);
 
     setSourceUploadPending((current) => ({ ...current, [candidateKey]: true }));
@@ -894,20 +885,22 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
       return next;
     });
     try {
-      const blob = await api.uploadBlob(activeSessionId, file);
-      setAvailableBlobs((current) => [
-        blob,
-        ...current.filter((candidate) => candidate.id !== blob.id),
-      ]);
-      if (currentSourceBindingKeysRef.current.has(candidateKey)) {
-        setSourceBlobBindings((current) => ({ ...current, [candidateKey]: blob.id }));
+      const rowFiles: string[] = [];
+      for (const file of files) {
+        const blob = await api.uploadBlob(activeSessionId, file);
+        setAvailableBlobs((current) => [
+          blob,
+          ...current.filter((candidate) => candidate.id !== blob.id),
+        ]);
+        if (candidate.takes === "files") rowFiles.push(blob.id);
+        else setSourceBlobBindings((current) => ({ ...current, [candidateKey]: blob.id }));
       }
+      // A second choice replaces the first, as a file field does.
+      if (candidate.takes === "files") setSourceRowFiles((current) => ({ ...current, [candidateKey]: rowFiles }));
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Could not upload source file.";
-      if (currentSourceBindingKeysRef.current.has(candidateKey)) {
-        setSourceUploadErrors((current) => ({ ...current, [candidateKey]: message }));
-      }
+      setSourceUploadErrors((current) => ({ ...current, [candidateKey]: message }));
     } finally {
       setSourceUploadPending((current) => {
         const next = { ...current };
@@ -915,6 +908,39 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
         return next;
       });
     }
+  }
+
+  async function handlePromptFilesAdded(event: React.ChangeEvent<HTMLInputElement>): Promise<void> {
+    const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (files.length === 0 || !activeSessionId) return;
+    setPromptUploadError(null);
+    const failed: string[] = [];
+    for (const [index, file] of files.entries()) {
+      setPromptUploadStatus(`Uploading ${index + 1} of ${files.length}…`);
+      try {
+        const blob = await api.uploadBlob(activeSessionId, file);
+        setAvailableBlobs((current) => [blob, ...current.filter((other) => other.id !== blob.id)]);
+        setAddedPromptFileIds((current) => new Set([...current, blob.id]));
+      } catch (err) {
+        const detail = (err as Partial<ApiError> | null)?.detail;
+        failed.push(typeof detail === "string" && detail !== "" ? `${file.name}: ${detail}` : file.name);
+      }
+    }
+    setPromptUploadStatus(null);
+    if (failed.length > 0) {
+      setPromptUploadError(`${plural(failed.length, "file was", "files were")} not uploaded. ${failed.join("; ")}`);
+    }
+  }
+
+  function handleUseCommonForRest(step: StepPrompts): void {
+    setPromptAnswers((current) => {
+      const next = { ...current };
+      for (const prompt of step.prompts) {
+        if (prompt.role === "query" && !next[prompt.field_path]) next[prompt.field_path] = COMMON_PROMPT_ANSWER;
+      }
+      return next;
+    });
   }
 
   async function doImport(): Promise<void> {
@@ -929,31 +955,33 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
       // rebinds instead of 400-ing as unbound blob storage. Gate on BOTH the
       // session and an exact YAML match: blob refs are session-scoped, and a
       // sidecar naming a source absent from an edited paste would 400. On any
-      // mismatch we send no sidecar and the backend cleanly asks the user to
-      // re-provide the blob. Read at submit time (not subscribed) — it only
-      // matters at the moment of import.
-      const binding = useSessionStore.getState().exportedYamlBlobBinding;
-      const sourceBlobIds =
-        binding &&
-        binding.sessionId === activeSessionId &&
-        binding.yaml.trim() === yamlText.trim()
-          ? binding.sourceBlobIds
-          : undefined;
-      const explicitSourceBlobIds =
-        sourceBindingCandidates.reduce<Record<string, string>>((acc, candidate) => {
-          const blobId = sourceBlobBindings[sourceBlobBindingKey(candidate)];
-          if (blobId) {
-            acc[candidate.sourceName] = blobId;
-          }
-          return acc;
-        }, {});
-      const importSourceBlobIds = {
-        ...(sourceBlobIds ?? {}),
-        ...explicitSourceBlobIds,
-      };
-      const result = Object.keys(importSourceBlobIds).length > 0
-        ? await api.importCompositionYaml(activeSessionId, yamlText, importSourceBlobIds)
-        : await api.importCompositionYaml(activeSessionId, yamlText);
+      // mismatch we send no sidecar and the user chooses the file in its row.
+      const sourceBlobIds: Record<string, string> = { ...replayedSourceIds };
+      const answers: api.ImportAnswers = {};
+      for (const source of missingSources) {
+        const key = sourceBlobBindingKey(source);
+        if (source.takes === "files") {
+          answers.source_blob_rows = { ...answers.source_blob_rows, [source.name]: { blob_ids: sourceRowFiles[key] ?? [] } };
+        } else {
+          sourceBlobIds[source.name] = sourceBlobBindings[key];
+        }
+      }
+      if (Object.keys(promptSummary.inlineBlobBindings).length > 0) answers.inline_blob_bindings = promptSummary.inlineBlobBindings;
+      if (promptSummary.commonPromptQueries.length > 0) answers.common_prompt_queries = promptSummary.commonPromptQueries;
+      for (const output of missingOutputs) {
+        const name = outputNames[output.name]?.trim();
+        if (!name) continue;
+        answers.sink_path_bindings = {
+          ...answers.sink_path_bindings,
+          [output.name]: { ...answers.sink_path_bindings?.[output.name], [output.option]: { folder: "outputs", relative_path: name } },
+        };
+      }
+      const sourceIds = Object.keys(sourceBlobIds).length > 0 ? sourceBlobIds : undefined;
+      const result = Object.keys(answers).length > 0
+        ? await api.importCompositionYaml(activeSessionId, yamlText, sourceIds, answers)
+        : sourceIds
+          ? await api.importCompositionYaml(activeSessionId, yamlText, sourceIds)
+          : await api.importCompositionYaml(activeSessionId, yamlText);
       if (!isCurrent()) return;
       setSuccessInfo({
         version: result.version,
@@ -1003,8 +1031,34 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
     window.dispatchEvent(new CustomEvent(OPEN_CATALOG_EVENT));
   }
 
-  function handleSubmitClick(): void {
-    if (!canSubmitYaml) return;
+  /**
+   * The first press asks the server what this YAML lacks, and shows it. The
+   * YAML leaves the browser only now, as the hint under the file field says.
+   * False when there is something to fill in, or the server refused the YAML.
+   */
+  async function readyToImport(): Promise<boolean> {
+    if (missingFiles !== null) return true;
+    if (!activeSessionId) return false;
+    const isCurrent = captureSessionPublicationGuard(activeSessionId);
+    if (!isCurrent()) return false;
+    setError(null);
+    setPhase("submitting");
+    try {
+      const files = await api.listFilesMissingFromImport(activeSessionId, yamlText);
+      if (!isCurrent()) return false;
+      setChecked({ sessionId: activeSessionId, yaml: yamlText, files });
+      const sources = files.sources.filter((source) => !(source.name in replayedSourceIds));
+      if (lacksNothing({ ...files, sources })) return true;
+    } catch (err) {
+      if (!isCurrent()) return false;
+      setError(describeImportError(err as ApiError));
+    }
+    setPhase("draft");
+    return false;
+  }
+
+  async function handleSubmitClick(): Promise<void> {
+    if (!canSubmitYaml || !(await readyToImport())) return;
     // Confirm before a destructive replace when the session HAS content, and
     // also when its state is not yet known (mid-refetch, or a failed load
     // that left compositionState null): treating "unknown" as "empty" would
@@ -1090,14 +1144,16 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
                 />
                 <p className="field-hint">
                   The file is read in your browser only — nothing is
-                  uploaded until you click Import.
+                  uploaded until you click Import. If the pipeline needs
+                  files, Import first lists them here.
                 </p>
               </div>
               <ImportYamlDraftPreview analysis={draftAnalysis} id={draftPreviewId} />
               <ImportYamlSourceBindings
-                candidates={sourceBindingCandidates}
+                candidates={missingSources}
                 readyBlobs={readyBlobs}
                 selectedBlobIds={sourceBlobBindings}
+                selectedRowFiles={sourceRowFiles}
                 isLoading={blobsLoading}
                 loadError={blobsLoadError}
                 uploadPending={sourceUploadPending}
@@ -1107,6 +1163,38 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
                   void handleSourceFileUpload(candidate, event);
                 }}
               />
+              <ImportYamlPromptBindings
+                steps={promptSteps}
+                files={promptFiles}
+                answers={promptAnswers}
+                disabled={isSubmitting || blobsLoading}
+                uploadStatus={promptUploadStatus}
+                uploadError={promptUploadError}
+                onAnswer={(fieldPath, answer) =>
+                  setPromptAnswers((current) => ({ ...current, [fieldPath]: answer }))
+                }
+                onUseCommonForRest={handleUseCommonForRest}
+                onAddFiles={(event) => {
+                  void handlePromptFilesAdded(event);
+                }}
+                onMatchByName={() =>
+                  setPromptAnswers((current) =>
+                    matchPromptFiles(missingPrompts, current, promptFiles, addedPromptFileIds),
+                  )
+                }
+              />
+              <ImportYamlOutputNames
+                outputs={missingOutputs}
+                names={outputNames}
+                disabled={isSubmitting}
+                onName={(output, name) => setOutputNames((current) => ({ ...current, [output]: name }))}
+              />
+              {missingFiles !== null && missingFiles.steps_without_names.length > 0 && (
+                <p className="import-yaml-preview-warning">
+                  {`The export does not say which files these steps read: ${missingFiles.steps_without_names.join(", ")}. Attach them in the session after the import.`}
+                </p>
+              )}
+              {filesStatus !== "" && <p className="import-yaml-preview-warning" role="status">{filesStatus}</p>}
               <div className="import-yaml-actions">
                 <Button onClick={onClose} disabled={isSubmitting}>
                   Cancel
@@ -1114,7 +1202,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
                 <Button
                   variant="primary"
                   disabled={isComposing || !canSubmitYaml || isSubmitting || hasPendingSourceUpload}
-                  onClick={handleSubmitClick}
+                  onClick={() => void handleSubmitClick()}
                 >
                   {isSubmitting ? "Importing…" : "Import"}
                 </Button>

@@ -17,12 +17,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import CSV, _Env
 from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
@@ -30,9 +32,10 @@ from elspeth.web.composer.interpretation_surfacing import surface_pending_interp
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, llm_queries_without_own_prompt, llm_queries_without_prompt
 from elspeth.web.composer.tools.sessions import _assert_affected_component
-from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
+from elspeth.web.composer.yaml_importer import MAX_RUNTIME_YAML_IMPORT_CHARS, composition_state_from_runtime_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.interpretation_state import InterpretationReviewPending, interpretation_sites, materialize_state_for_execution
+from elspeth.web.paths import managed_blob_directory
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
@@ -370,6 +373,126 @@ def test_queries_without_a_prompt() -> None:
     assert llm_queries_without_own_prompt({}) == ()
 
 
+# ── The check before the import ──────────────────────────────────────────────
+
+
+def _missing(env: _Env, session_id: uuid.UUID, yaml: str) -> dict[str, Any]:
+    response = env.client.post(f"/api/sessions/{session_id}/state/yaml/missing-files", json={"yaml": yaml})
+    assert response.status_code == 200, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+@pytest.mark.asyncio
+async def test_an_import_with_every_listed_row_answered_is_ready(tmp_path: Path) -> None:
+    """An export of an earlier release: input, prompts and output are all left out, and the list is enough to complete it."""
+    env = _env(tmp_path)
+    session_id = await env.session()
+    yaml = _yaml(
+        MAPPING,
+        marker=f"# redacted-source: source stripped=blob-linkage,local-path\n{STEP_ONLY}# redacted-output: main stripped=local-path\n",
+    )
+
+    missing = _missing(env, session_id, yaml)
+
+    assert missing["sources"] == [{"name": "source", "takes": "file", "path": None}]
+    assert missing["outputs"] == [{"name": "main", "option": "path"}]
+    assert missing["steps_without_names"] == []
+    assert [(row["role"], row["name"], row["needed"]) for row in missing["prompts"]] == [
+        ("common", "prompt_template", False),
+        ("query", "q01", True),
+        ("query", "q02", True),
+    ]
+    # The check itself stores nothing.
+    assert await env.service.get_current_state(session_id) is None
+
+    csv = await env.upload(session_id, "reviews.csv", CSV, "text/csv")
+    response = env.import_yaml(
+        session_id,
+        {
+            "yaml": yaml,
+            "source_blob_ids": {row["name"]: str(csv.id) for row in missing["sources"]},
+            "inline_blob_bindings": {
+                row["field_path"]: await _prompt_file(env, session_id, row["name"]) for row in missing["prompts"] if row["needed"]
+            },
+            "sink_path_bindings": {
+                row["name"]: {row["option"]: {"folder": "outputs", "relative_path": "out.json"}} for row in missing["outputs"]
+            },
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert _error_codes(response) == ["interpretation_review_pending"]
+    assert len((await env.approve_prompt_card(session_id))["bindings"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marker", "path_line", "listed"),
+    [
+        pytest.param("# redacted-source: source stripped=local-path\n", "", True, id="left-out-by-the-export"),
+        pytest.param("", "      path: /etc/reviews.csv\n", True, id="path-not-allowed"),
+        pytest.param("", "      path: {blobs}/other/reviews.csv\n", True, id="unbound-session-file"),
+        pytest.param("", "", False, id="control-nothing-says-so"),
+    ],
+)
+async def test_the_check_lists_a_source_exactly_when_the_import_refuses_it(
+    tmp_path: Path, marker: str, path_line: str, listed: bool
+) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+    data_dir = str(env.app.state.settings.data_dir)
+    line = path_line.format(blobs=managed_blob_directory(data_dir))
+    yaml = _yaml(COMMON, marker=marker).replace("      on_validation_failure: discard\n", f"      on_validation_failure: discard\n{line}")
+
+    missing = _missing(env, session_id, yaml)
+    imported = env.import_yaml(session_id, {"yaml": yaml, "sink_path_bindings": SINKS})
+
+    assert [row["name"] for row in missing["sources"]] == (["source"] if listed else [])
+    assert imported.status_code == (400 if listed else 200), imported.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marker", "node_options", "expected"),
+    [
+        pytest.param(STEP_ONLY, COMMON + MAPPING, [("query", "q01", True), ("query", "q02", True)], id="asked-with-a-common-prompt"),
+        pytest.param(_options_line("queries.q02.template"), COMMON + MAPPING, [("query", "q02", True)], id="named-only"),
+        pytest.param(_options_line("prompt_template"), MAPPING, [("common", "prompt_template", False)], id="lost-common-prompt"),
+        pytest.param(_options_line("lookup"), COMMON, [("other", "lookup", False)], id="another-option"),
+        pytest.param("", COMMON + MAPPING, [], id="control-no-line"),
+    ],
+)
+async def test_the_check_lists_the_prompts_a_step_may_have_lost(
+    tmp_path: Path, marker: str, node_options: str, expected: list[tuple[str, str, bool]]
+) -> None:
+    env = _env(tmp_path)
+
+    missing = _missing(env, await env.session(), _yaml(node_options, marker=marker))
+
+    assert [(row["role"], row["name"], row["has_common_prompt"]) for row in missing["prompts"]] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_step_whose_option_nobody_knows_is_named(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+
+    missing = _missing(env, await env.session(), _yaml(COMMON, marker=STEP_ONLY))
+
+    assert missing["prompts"] == []
+    assert missing["steps_without_names"] == [NODE]
+
+
+@pytest.mark.asyncio
+async def test_the_check_answers_for_the_callers_own_session_only(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    foreign = await _session_of(env, "bob")
+
+    response = env.client.post(f"/api/sessions/{foreign}/state/yaml/missing-files", json={"yaml": _yaml(COMMON)})
+
+    assert response.status_code == 404
+
+
 @pytest.mark.asyncio
 async def test_a_common_prompt_bound_in_the_same_import_counts(tmp_path: Path) -> None:
     """The step has a common prompt again once its file is bound, so its queries need an answer too."""
@@ -389,3 +512,84 @@ async def test_a_common_prompt_bound_in_the_same_import_counts(tmp_path: Path) -
 
     assert answered.status_code == 200, answered.text
     assert len(await _prompt_cards(env, session_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_check_asks_for_several_files_where_the_source_reads_several(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    yaml = (
+        "# redacted-source: letters stripped=blob-linkage\n"
+        "sources:\n  letters:\n    plugin: blob_rows\n    on_success: main\n    options: {on_validation_failure: discard}\n"
+        "sinks:\n  main:\n    plugin: json\n    on_write_failure: discard\n    options: {schema: {mode: observed}}\n"
+    )
+
+    missing = _missing(env, await env.session(), yaml)
+
+    assert missing["sources"] == [{"name": "letters", "takes": "files", "path": None}]
+
+
+@pytest.mark.asyncio
+async def test_the_import_decides_again_after_the_check(tmp_path: Path) -> None:
+    """The check only advises: a file that is gone when the import comes is refused there."""
+    env = _env(tmp_path)
+    session_id = await env.session()
+    yaml = _yaml(MAPPING, marker=f"# redacted-source: source stripped=blob-linkage\n{STEP_ONLY}")
+    missing = _missing(env, session_id, yaml)
+    csv = await env.upload(session_id, "reviews.csv", CSV, "text/csv")
+    files = {row["field_path"]: await _prompt_file(env, session_id, row["name"]) for row in missing["prompts"] if row["needed"]}
+    with fenced_operation_context(env.service._engine, str(session_id), operation_kind=SessionOperationKind.COMPOSE) as context:
+        await env.blobs.delete_blob(uuid.UUID(files[_slot("q02")]["blob_id"]), session_operation_context=context, origin=UserRequest())
+
+    response = env.import_yaml(
+        session_id,
+        {"yaml": yaml, "source_blob_ids": {"source": str(csv.id)}, "inline_blob_bindings": files, "sink_path_bindings": SINKS},
+    )
+
+    assert response.status_code == 404, response.text
+    assert await env.service.get_current_state(session_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "yaml",
+    [
+        pytest.param("sources: [unclosed\n", id="broken"),
+        pytest.param("a: &a [x]\nsources: *a\n", id="alias"),
+        pytest.param("just text\n", id="no-mapping"),
+        pytest.param("", id="empty"),
+        pytest.param("sources: {}\n#" + "x" * MAX_RUNTIME_YAML_IMPORT_CHARS, id="too-long"),
+    ],
+)
+async def test_the_check_and_the_import_answer_unusable_yaml_alike(tmp_path: Path, yaml: str) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+
+    imported = env.import_yaml(session_id, {"yaml": yaml})
+    checked = env.client.post(f"/api/sessions/{session_id}/state/yaml/missing-files", json={"yaml": yaml})
+
+    assert imported.status_code in (400, 422)
+    assert (checked.status_code, checked.json()) == (imported.status_code, imported.json())
+
+
+@pytest.mark.asyncio
+async def test_the_check_does_not_tell_whether_a_file_exists(tmp_path: Path) -> None:
+    """A file of another session gets the row that a file nobody has gets, and its path reaches no log."""
+    env = _env(tmp_path)
+    session_id = await env.session()
+    other = await _session_of(env, "bob")
+    theirs = str((await env.upload(other, "reviews.csv", CSV, "text/csv")).storage_path)
+    nobodys = theirs.replace("reviews.csv", "nothing.csv")
+    assert Path(theirs).exists() and theirs != nobodys and not Path(nobodys).exists()
+
+    rows = []
+    with capture_logs() as logs:
+        for path in (theirs, nobodys):
+            yaml = _yaml(COMMON, marker="").replace(
+                "      on_validation_failure: discard\n", f"      on_validation_failure: discard\n      path: {path}\n"
+            )
+            (row,) = _missing(env, session_id, yaml)["sources"]
+            assert row.pop("path") == path
+            rows.append(row)
+
+    assert rows[0] == rows[1]
+    assert theirs not in repr(logs) and nobodys not in repr(logs)
