@@ -14,6 +14,8 @@ from sqlalchemy import Engine, select, update
 from sqlalchemy.exc import DataError
 from structlog.testing import capture_logs
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers import execution_custody
+from tests.helpers.execution_custody import ExecutionTestCustody
 
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFenceLost, SessionOperationKind
 from elspeth.web.coordination.membership_authority import (
@@ -33,6 +35,8 @@ from elspeth.web.sessions.protocol import CompositionStateData, RunRecord
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+
+execution_fixture = execution_custody.execution_fixture
 
 pytestmark = pytest.mark.testcontainer
 
@@ -378,6 +382,40 @@ async def test_a_lease_time_the_driver_cannot_read_is_that_records_damage_and_no
         assert _lease_times_as_stored(engine, damaged) == as_stored
     finally:
         # The database is shared with the other cases of this run.
+        _store_in_the_lease_row(engine, damaged, _A_SOUND_ENDED_LEASE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["a deadline before every time", "a deadline without end"])
+async def test_a_renewal_that_meets_a_time_the_driver_cannot_read_loses_that_lease_only(
+    deployment, execution_fixture: ExecutionTestCustody, stored: str
+) -> None:
+    """The renewal and then the close meet the damage. That ends the one run's lease, and nothing is recorded against the server."""
+    engine, _, service, _ = deployment
+    damaged, context = await _a_session_under_a_run_lease(service, engine)
+    service.session_operation_authority.release(context)
+    registry = execution_fixture.registry(asyncio.get_running_loop())
+    lease = await execution_fixture.acquire(
+        registry,
+        service.session_operation_authority,
+        session_id=damaged,
+        owner_instance_id=service.session_operation_owner_instance_id,
+        lease_seconds=3,
+    )
+    try:
+        with capture_logs() as logs:
+            _store_in_the_lease_row(engine, damaged, _TIMES_THE_DRIVER_CANNOT_READ[stored])
+            async with asyncio.timeout(30):
+                loss = await lease.wait_until_lost()
+            await lease.close()
+            await asyncio.sleep(0.1)
+        assert isinstance(loss, SessionOperationRecordDamagedError)
+        assert str(lease.disposition) == "lost"
+        assert registry._failures == []
+        assert not registry.recovery.instance_draining.is_set()
+        assert not registry.has_pending_physical_owners()
+        assert _damage_lines(logs) == [("warning", str(damaged), "DataError")]
+    finally:
         _store_in_the_lease_row(engine, damaged, _A_SOUND_ENDED_LEASE)
 
 

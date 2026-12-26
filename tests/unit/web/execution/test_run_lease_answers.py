@@ -1171,6 +1171,42 @@ async def test_a_close_in_a_session_whose_lease_record_cannot_be_read_gives_up_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before_the_close", ["still damaged", "repaired", "a store that answers nobody", "a successor"])
+@pytest.mark.parametrize("damage", ["a text that is no time", "a token that is no UTF-8"])
+async def test_a_renewal_that_finds_its_lease_record_damaged_loses_that_lease_only(
+    store: _Store, execution_fixture: ExecutionTestCustody, damage: str, before_the_close: str
+) -> None:
+    """The renewal meets the damage while the run works. That ends this run's lease, whatever its close then meets, and never the server."""
+    cause = ended_run_leases.DAMAGED_RECORDS[damage][1]
+    async with _registry(execution_fixture) as registry:
+        # Renewed each second.
+        lease = await _start(execution_fixture, registry, store, lease_seconds=3)
+        with store.engine.connect() as connection:
+            written = dict(connection.execute(select(session_operation_fences_table)).mappings().one())
+        work = lease.create_task(asyncio.sleep(3600))
+        with capture_logs() as logs:
+            ended_run_leases.damage_the_record(store.engine, str(store.session_id), damage)
+            loss = await lease.wait_until_lost()
+            assert isinstance(loss, SessionOperationRecordDamagedError)
+            if before_the_close == "a store that answers nobody":
+                store.answers_nobody = True
+            elif before_the_close != "still damaged":
+                if before_the_close == "a successor":
+                    written["operation_epoch"] += 1
+                with store.engine.begin() as connection:
+                    connection.execute(update(session_operation_fences_table).values(written))
+            await lease.close()
+            store.answers_nobody = False
+            await _the_loop_has_run()
+        assert work.cancelled()
+        assert str(lease.disposition) == "lost"
+        assert registry._failures == [] and not _recovery_requested(registry)
+        assert not registry.has_pending_physical_owners()
+        assert _damaged_record_lines(logs) == [("warning", str(store.session_id), cause)]
+        await _a_start_in_another_session_is_served(execution_fixture, registry, store)
+
+
+@pytest.mark.asyncio
 async def test_a_whole_recovery_pass_goes_on_to_its_candidates_past_a_row_the_store_answers_with_an_error(
     store: _Store, execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
 ) -> None:

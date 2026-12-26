@@ -1846,7 +1846,10 @@ class SessionOperationLease:
                 and (release_error is release.statement_error or isinstance(release_error, WORKER_ADMISSION_REFUSED))
             )
             renewal_decidable = isinstance(renewal_error, (SessionOperationFenceLost, SQLAlchemyError, WORKER_ADMISSION_REFUSED))
-            own_errors = [] if pure_loss else [(release_error, release_decidable), (renewal_error, renewal_decidable)]
+            # A renewal that met a damaged record needs no decision: it was answered,
+            # about this session alone, and reported there. This lease is lost by it.
+            unsettled_renewal_error = None if renewal_error is not None and _is_record_damage(renewal_error) else renewal_error
+            own_errors = [] if pure_loss else [(release_error, release_decidable), (unsettled_renewal_error, renewal_decidable)]
             decided = [error for error, decidable in own_errors if error is not None and decidable]
             undecidable = [error for error, decidable in own_errors if error is not None and not decidable]
             # Any other failure or a cancellation beside them is this process's own
