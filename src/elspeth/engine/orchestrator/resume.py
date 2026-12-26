@@ -887,6 +887,7 @@ class ResumeCoordinator:
         heartbeat.check_and_raise()
         finalization.finalize(factory, terminal_status, coordination_token=coordination_token)
         result = audit_counters.to_run_result(run_id, terminal_status)
+        rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run_id)
 
         # Delete checkpoints on successful completion. LEADER WORK: the
         # delete is epoch-fenced (ADR-030 §C.4 row 5) and must run BEFORE
@@ -920,6 +921,7 @@ class ResumeCoordinator:
             rows_quarantined=result.rows_quarantined,
             rows_sent_to_fallback=result.rows_sent_to_fallback,
             rows_split_or_combined=result.rows_split_or_combined,
+            rows_discarded_by_source=rows_discarded_by_source,
             duration_seconds=duration_seconds,
             exit_code=exit_code,
             rows_routed_success=result.rows_routed_success,

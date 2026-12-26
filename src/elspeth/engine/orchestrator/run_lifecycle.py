@@ -909,6 +909,7 @@ class RunLifecycleCoordinator:
             # Complete run with reproducibility grade computation
             _check_combined_coordination_latch()
             result = audit_counters.to_run_result(run.run_id, terminal_status)
+            rows_discarded_by_source = factory.run_status_projection.count_rows_discarded_by_source(run.run_id)
             completed_result = result
             finalization.finalize(factory, terminal_status, coordination_token=coordination_token)
 
@@ -987,6 +988,7 @@ class RunLifecycleCoordinator:
                 rows_quarantined=result.rows_quarantined,
                 rows_sent_to_fallback=result.rows_sent_to_fallback,
                 rows_split_or_combined=result.rows_split_or_combined,
+                rows_discarded_by_source=rows_discarded_by_source,
                 duration_seconds=total_duration,
                 exit_code=exit_code,
                 rows_routed_success=result.rows_routed_success,
@@ -1032,7 +1034,12 @@ class RunLifecycleCoordinator:
                                 coordination_token=coordination_token,
                             )
                     elif finalization.status is not None and completed_result is not None and not finalization.release_attempted:
-                        self._ceremony.emit_partial_summary(run_id=run.run_id, result=completed_result, start_time=run_start_time)
+                        self._ceremony.emit_partial_summary(
+                            run_id=run.run_id,
+                            result=completed_result,
+                            rows_discarded_by_source=rows_discarded_by_source,
+                            start_time=run_start_time,
+                        )
             if isinstance(exc, _RunFailedWithPartialResultError):
                 raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
             raise

@@ -26,6 +26,7 @@ from elspeth.core.landscape.data_flow.serialization import InvalidRecordedSyntax
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
+from elspeth.core.landscape.rejected_rows import discarded_by_source
 from elspeth.core.landscape.schema import (
     artifacts_table,
     node_states_table,
@@ -37,7 +38,7 @@ from elspeth.core.landscape.schema import (
     validation_errors_table,
 )
 from elspeth.web.config import WebSettings
-from elspeth.web.execution.discard_summary import DISCARD_DESTINATION, _sqlite_database_file_missing
+from elspeth.web.execution.discard_summary import _sqlite_database_file_missing
 from elspeth.web.execution.schemas import (
     RunDiagnosticArtifact,
     RunDiagnosticDiscard,
@@ -789,10 +790,7 @@ def load_run_diagnostics_from_db(
         # that already discloses its reason through `tokens`.
         discard_count = int(
             conn.execute(
-                select(func.count())
-                .select_from(validation_errors_table)
-                .where(validation_errors_table.c.run_id == landscape_run_id)
-                .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+                select(func.count()).select_from(validation_errors_table).where(discarded_by_source((landscape_run_id,)))
             ).scalar_one()
         )
         discards: list[RunDiagnosticDiscard] = []
@@ -804,8 +802,7 @@ def load_run_diagnostics_from_db(
                     validation_errors_table.c.error,
                     validation_errors_table.c.created_at,
                 )
-                .where(validation_errors_table.c.run_id == landscape_run_id)
-                .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+                .where(discarded_by_source((landscape_run_id,)))
                 .order_by(validation_errors_table.c.created_at.asc(), validation_errors_table.c.error_id.asc())
                 .limit(preview_limit)
             )

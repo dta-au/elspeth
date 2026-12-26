@@ -772,6 +772,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
+  `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
+- The closing line of `elspeth run` and `elspeth resume`, and their JSON output, name the rows that a source discarded.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only

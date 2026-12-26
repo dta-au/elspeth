@@ -122,6 +122,7 @@ def test_resume_finalize_asks_the_backstop_before_deriving_the_terminal_status()
     """Control and ordering pin: the backstop is called with the coordinator's
     db, the run id and the supplied graph, and it runs BEFORE derivation."""
     harness = _EarlyCompletionResume("run-backstop-order")
+    harness.factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
     order: list[str] = []
 
     def backstop(db: Any, run_id: str, graph: Any) -> None:
