@@ -7,8 +7,10 @@ in another order runs to its end and gives other values.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,7 +19,9 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.composer_mcp.server import _dispatch_tool
 from elspeth.composer_mcp.session import SessionManager
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import rows_table
 from elspeth.web.catalog.protocol import CatalogService
@@ -122,13 +126,37 @@ def test_a_page_holds_the_characters_of_the_draft(root: Path) -> None:
     assert composition_content_hash(submit(document, catalog, root)) == composition_content_hash(state)
 
 
+def test_a_reading_does_not_go_on_in_a_draft_of_another_order(root: Path) -> None:
+    catalog = create_catalog_service()
+    state = submit(ordered_document(root, note=_LONG_NOTE), catalog, root)
+    first = read_in_pages(state, catalog, root)[0][0]
+    reordered = replace(state, sources=dict(reversed(state.sources.items())))
+
+    result = _dispatch_tool(
+        "get_pipeline_state",
+        {
+            "component": "set_pipeline_arguments",
+            "field_path": "",
+            "offset_chars": first["next_offset_chars"],
+            "expected_sha256": first["sha256"],
+        },
+        reordered,
+        catalog,
+        root,
+        mcp_root_authority=McpConfiguredRootAuthority(root),
+    )
+
+    assert result["success"] is False
+
+
 @pytest.mark.asyncio
 async def test_two_readings_of_a_draft_give_the_same_text(root: Path) -> None:
     catalog = create_catalog_service()
     state = submit(ordered_document(root, note=_LONG_NOTE), catalog, root)
     pages, _document = read_in_pages(state, catalog, root)
 
-    assert len({page["sha256"] for page in pages}) == 1
+    text = "".join(page["content"] for page in pages)
+    assert {page["sha256"] for page in pages} == {hashlib.sha256(text.encode("utf-8")).hexdigest()}
     assert read_in_pages(state, catalog, root)[0] == pages
 
     engine = create_session_engine(f"sqlite:///{root / 'sessions.db'}")
