@@ -139,10 +139,24 @@ def _failures(conn: Connection, run_id: str) -> Subquery:
     source = or_(and_(quarantined, failed_at_own_source()), refused.c.rejected_by_source)
     gate = or_(path.in_((TerminalPath.GATE_ERROR_DISCARDED, TerminalPath.ON_ERROR_ROUTED)), refused.c.token_id.is_not(None))
 
-    # A retry can leave several failed states. A second refusal leaves a
-    # SinkDiversion at the primary and a deeper SinkDiscard at the fallback.
-    # Prefer that last output even if the clock moved during recovery.
     states, nodes = node_states_table, nodes_table
+    # Attempts are local to a token and node. A later success clears the
+    # failure and a later failure replaces it, even if the clock moved back.
+    # The (token_id, node_id, attempt) index bounds this lookup to one step.
+    later = states.alias("later")
+    superseded = (
+        select(later.c.state_id)
+        .where(
+            later.c.token_id == states.c.token_id,
+            later.c.node_id == states.c.node_id,
+            later.c.attempt > states.c.attempt,
+            later.c.status.in_((NodeStateStatus.COMPLETED, NodeStateStatus.FAILED)),
+        )
+        .correlate(states)
+        .exists()
+    )
+    # A second refusal leaves a SinkDiversion at the primary and a deeper
+    # SinkDiscard at the fallback. Prefer that last output across recovery.
     output_depth = case((nodes.c.node_type == NodeType.SINK, states.c.step_index), else_=0)
     last_state = (
         select(states.c.state_id)
@@ -150,12 +164,13 @@ def _failures(conn: Connection, run_id: str) -> Subquery:
         .where(
             states.c.token_id == outcomes.c.token_id,
             states.c.status == NodeStateStatus.FAILED,
+            ~superseded,
             or_(
                 path == TerminalPath.UNROUTED,
                 nodes.c.node_type == case((quarantined, NodeType.COLLECTOR), (gate, NodeType.GATE), else_=NodeType.SINK),
             ),
         )
-        .order_by(output_depth.desc(), states.c.attempt.desc(), states.c.completed_at.desc(), states.c.step_index.desc(), states.c.state_id)
+        .order_by(output_depth.desc(), states.c.completed_at.desc(), states.c.step_index.desc(), states.c.state_id)
         .limit(1)
         .correlate(outcomes, refused)
         .scalar_subquery()

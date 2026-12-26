@@ -13,12 +13,16 @@ from sqlalchemy import insert, select, update
 
 from elspeth import cli
 from elspeth.cli import app
+from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.transform_failures import CompletionSummary
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.completion_failures import read_completion_failures
 from elspeth.core.landscape.schema import node_states_table, rows_table, tokens_table
 from elspeth.engine.executors import sink
+from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.transforms.type_coerce import TypeCoerce
 from tests.integration.cli.test_a_row_that_does_not_fit_its_output import _OBSERVED, _VALUE, _run, _settings, runner
 from tests.integration.cli.test_a_row_that_failed_at_a_step_stays_failed import _event
 from tests.integration.cli.test_a_row_that_failed_at_a_step_stays_failed import _settings as step_settings
@@ -79,6 +83,79 @@ def test_replicate_omits_the_middle_member_after_source_acceptance(tmp_path: Pat
     assert row["node_id"].startswith("collector_rep_" if collector else "aggregation_rep_")
     assert row["reason"] == "step_omitted_row"
     assert event["rows_not_completed_by_reason"] == [{"node_id": row["node_id"], "reason": "step_omitted_row", "count": 1}]
+
+
+def test_a_row_that_failed_with_its_group_is_reported_at_the_collector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    process = TypeCoerce.process
+    attempts = 0
+
+    def retry_first_page(self: TypeCoerce, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        nonlocal attempts
+        if row["copies"] == 1:
+            attempts += 1
+            if attempts <= 2:
+                raise ConnectionError("transient")
+        return process(self, row, ctx)
+
+    monkeypatch.setattr(TypeCoerce, "process", retry_first_page)
+    settings = _settings(tmp_path / "run", [{"id": 1, "pages": [1, "x"]}], _OBSERVED)
+    config = yaml.safe_load(settings.read_text())
+    config["sources"]["rows"]["on_success"] = "work"
+    config["concurrency"] = {"max_workers": 1}
+    config["retry"] = {"max_attempts": 4, "initial_delay_seconds": 0.01, "max_delay_seconds": 0.1}
+    config["transforms"] = [
+        {
+            "name": "explode",
+            "plugin": "json_explode",
+            "input": "work",
+            "on_success": "pages",
+            "on_error": "discard",
+            "options": {"array_field": "pages", "output_field": "copies", "schema": _OBSERVED},
+        },
+        {
+            "name": "convert",
+            "plugin": "type_coerce",
+            "input": "pages",
+            "on_success": "ready",
+            "on_error": "discard",
+            "options": {"schema": _OBSERVED, "conversions": [{"field": "copies", "to": "int"}]},
+        },
+    ]
+    options = {"schema": _OBSERVED, "copies_field": "copies"}
+    config["collectors"] = [{"name": "rep", "plugin": "batch_replicate", "input": "ready", "on_success": "out", "options": options}]
+    config["scopes"] = [{"name": "document_pages", "opener": "explode", "closer": "rep", "policy": "require_all"}]
+    settings.write_text(yaml.safe_dump(config, sort_keys=False))
+
+    result = _run(settings, "--format", "json")
+
+    assert result.exit_code == 1, result.output
+    assert attempts == 3
+    event = _event(result, "execution_result")
+    assert event["rows_not_completed_total"] == 2
+    [member] = [row for row in event["rows_not_completed"] if row["reason"] == "unrouted"]
+    assert member["node_id"].startswith("collector_rep_")
+    [discarded] = [row for row in event["rows_not_completed"] if row["reason"] == "type_mismatch"]
+    assert discarded["node_id"].startswith("transform_convert_")
+
+
+def test_a_step_that_failed_again_on_retry_is_still_reported(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    result = _run(_numbers(root), "--format", "json")
+    assert result.exit_code == 1, result.output
+    run_id = _event(result, "execution_result")["run_id"]
+    states = node_states_table.c
+    with LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False) as db, db.write_connection() as conn:
+        first = conn.execute(select(node_states_table).where(states.status == "failed")).mappings().one()
+        error = json.loads(first["error_json"])
+        error["context"]["diversion_kind"] = "output_encoding_failed"
+        conn.execute(
+            insert(node_states_table).values(
+                {**first, "state_id": "retry", "attempt": first["attempt"] + 1, "error_json": json.dumps(error)}
+            )
+        )
+        report = read_completion_failures(conn, run_id)
+    assert report.error is None
+    assert report.counts == {(first["node_id"], "output_encoding_failed"): 1}
 
 
 def test_gate_keeps_its_failure_when_the_error_output_refuses_the_row(tmp_path: Path) -> None:
