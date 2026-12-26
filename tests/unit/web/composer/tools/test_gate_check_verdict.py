@@ -57,6 +57,10 @@ def _transform(plugin: str, options: Mapping[str, Any], *, reads: str = "rows", 
     return _node("the_step", "transform", reads, plugin=plugin, on_success=on_success, on_error="discard", options=options)
 
 
+def _converted(field: str, to: str, *, guaranteed: tuple[str, ...] = ()) -> dict[str, Any]:
+    return {"schema": {"mode": "observed", "guaranteed_fields": list(guaranteed)}, "conversions": [{"field": field, "to": to}]}
+
+
 def _found(
     content: bytes,
     *nodes: NodeSpec,
@@ -237,10 +241,17 @@ def test_each_gate_is_judged_independently() -> None:
 
 
 @pytest.mark.parametrize("kind", ["coalesce", "row_union"])
-def test_a_join_does_not_prove_every_row_unchanged(kind: str) -> None:
+def test_a_join_delivers_text_only_when_every_branch_does(kind: str) -> None:
     fork = _gate("True", node_id="fork", on_true="fork", fork_to=("left", "right"))
-    join = _node("joined", kind, "left", branches=("left", "right"), merge="union", on_success="joined")
-    assert _found(_ONE_BAD_ROW, fork, join, _gate("row['id'] > 1", reads="joined")) == [("the_gate", "warning")]
+
+    def join(right: str) -> NodeSpec:
+        return _node("joined", kind, "left", branches={"left": "left", "right": right}, merge="union", on_success="joined")
+
+    gate = _gate("row['id'] > 1", reads="joined")
+    assert _found(_ONE_BAD_ROW, fork, join("right"), gate) == [("the_gate", "blocking")]
+    number = _transform("type_coerce", _converted("id", "int"), reads="right")
+    assert _found(_ONE_BAD_ROW, fork, number, join("after"), gate) == []
+    assert _found(_ONE_BAD_ROW, fork, join("right"), _gate("row['missing'] == 'x'", reads="joined")) == [("the_gate", "warning")]
 
 
 def test_a_draft_whose_steps_go_round_in_a_circle_is_checked_to_its_end() -> None:
@@ -304,6 +315,22 @@ def test_the_failure_of_a_gate_before_is_reported_there_alone_as_certain() -> No
 def test_a_step_that_preserves_absence_still_allows_value_dependent_errors(step: NodeSpec) -> None:
     assert _found(_ONE_BAD_ROW, step, _gate(_FIRST_LETTER, reads="after")) == [("the_gate", "warning")]
     assert _found(_ONE_BAD_ROW, step, _gate("row['missing'] == 'x'", reads="after")) == [("the_gate", "blocking")]
+
+
+@pytest.mark.parametrize("guaranteed", [(), ("status",)])
+def test_only_a_field_that_is_still_text_justifies_a_refusal(guaranteed: tuple[str, ...]) -> None:
+    def verdict(field: str, to: str) -> list[tuple[str, str]]:
+        step = _transform("type_coerce", _converted(field, to, guaranteed=guaranteed))
+        return _found(_ONE_BAD_ROW, step, _gate("row['id'] > 1 or row['status'][0] == 'o'", reads="after"))
+
+    assert verdict("id", "int") == []
+    assert verdict("status", "str") == []
+    assert verdict("status2", "str") == [("the_gate", "blocking")]
+
+
+def test_a_step_that_cannot_be_built_proves_nothing() -> None:
+    step = _transform("type_coerce", {"schema": {"mode": "observed"}, "conversions": [{"field": "status", "to": "nothing"}]})
+    assert _found(_ONE_BAD_ROW, step, _gate("row['id'] > 1", reads="after")) == []
 
 
 def test_a_transform_can_write_the_header_instead_of_the_runtime_name() -> None:
@@ -425,6 +452,32 @@ def test_the_text_explains_why_no_row_gets_through_without_offering_on_error() -
         assert "cannot be evaluated for any row of the source" in refused["message"]
         assert "no row gets through the gate" in refused["message"]
         assert "on_error" not in refused["suggested_repair"]
+
+
+@pytest.mark.parametrize(
+    ("condition", "field", "repair"),
+    [
+        ("row['id'][3] == row['missing']", "missing", "Compare 'missing' with the source's field names"),
+        ("(10 / len(row['status']) > 1) == (row['id'] > 1)", "id", "including id: int"),
+        ("row['missing'] == 'x' or row['id'] > 1", "missing", "Compare 'missing' with the source's field names"),
+        ("row['missing'] > 1", "missing", "Compare 'missing' with the source's field names"),
+    ],
+)
+def test_a_refusal_names_the_field_that_justifies_it(condition: str, field: str, repair: str) -> None:
+    """The first error of the sample may be another one, which only some rows have."""
+    (refused,) = _diagnostics(b"id,status\n1,\n2,ok\n", _gate(condition))
+    assert refused["severity"] == "blocking"
+    assert refused["evidence_locator"]["field"] == field
+    assert repair in refused["suggested_repair"]
+    assert "indexes past the end" not in refused["message"] and "divides by zero" not in refused["message"]
+
+
+def test_a_name_that_is_not_in_the_file_is_not_called_a_missing_type() -> None:
+    (looked_up,) = _diagnostics(b"id\n1\n", _gate("row['amuont'] > 1"))
+    (got,) = _diagnostics(b"id\n1\n", _gate("row.get('amuont') > 1"))
+    assert "numeric" not in looked_up["suggested_repair"]
+    assert "looks up a key that is not there" in looked_up["message"]
+    assert "row.get() of an absent field yields None" in got["message"]
 
 
 def test_a_warning_explains_where_the_failing_row_goes() -> None:

@@ -21,6 +21,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
+from elspeth.contracts.plugin_roles import require_output_declaring_plugin
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -82,7 +83,6 @@ from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     NESTED_MERGE_FIELDS_REWIRE,
     CompositionState,
-    NodeSpec,
     SourceSpec,
     ValidationEntryDict,
     _coalesce_branch_connections,
@@ -3163,22 +3163,27 @@ def _always_evaluated(node: ast.AST) -> Iterator[ast.AST]:
                 yield from _always_evaluated(child)
 
 
-def _fields_that_prevent_evaluation(tree: ast.Expression, row: PipelineRow) -> Iterator[str]:
+def _fields_that_prevent_evaluation(tree: ast.Expression, row: PipelineRow) -> Iterator[tuple[str, ExpressionEvaluationKind]]:
     for node in _always_evaluated(tree.body):
         match node:
             case ast.Subscript():
                 name = _row_field_name(node)
                 if name is not None and name not in row:
-                    yield name
+                    yield name, "missing_key"
             case (
                 ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_])
                 | ast.BinOp(left=left, op=ast.Add() | ast.Sub() | ast.Div() | ast.FloorDiv(), right=right)
             ):
                 for field, number in ((left, right), (right, left)):
                     if _is_number(number) and (name := _row_field_name(field)) is not None:
-                        yield name
+                        yield name, _failure_of_text_as_a_number(field, present=name in row)
             case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=operand) if (name := _row_field_name(operand)) is not None:
-                yield name
+                yield name, _failure_of_text_as_a_number(operand, present=name in row)
+
+
+def _failure_of_text_as_a_number(field: ast.expr, *, present: bool) -> ExpressionEvaluationKind:
+    # row['name'] fails at the lookup; row.get('name') gives None, which is no number either.
+    return "missing_key" if isinstance(field, ast.Subscript) and not present else "incompatible_types"
 
 
 def _is_number(node: ast.expr) -> bool:
@@ -3232,6 +3237,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 source_name=source_name,
                 field_name=rows[0].contract.find_name(field_name) or field_name,
                 resolver=resolver,
+                proof="some_value",
             )
             for field_name in fields
         ):
@@ -3308,27 +3314,34 @@ def _gate_expression_type_diagnostics_for_observed_csv(
             if not failures:
                 continue
             failure = failures[0]
-            blocking = any(
-                all(
-                    _source_field_reaches_connection_without_type_change(
-                        state,
-                        node.input,
-                        source_name=source_name,
-                        field_name=spelling,
-                        resolver=resolver,
-                        proof="present" if name in rows[0] else "absent",
+            blocker = next(
+                (
+                    (name, kind)
+                    for name, kind in _fields_that_prevent_evaluation(ast.parse(condition, mode="eval"), rows[0])
+                    if all(
+                        _source_field_reaches_connection_without_type_change(
+                            state,
+                            node.input,
+                            source_name=source_name,
+                            field_name=spelling,
+                            resolver=resolver,
+                            proof="text" if name in rows[0] else "absent",
+                        )
+                        for spelling in {name, rows[0].contract.find_name(name) or name}
                     )
-                    for spelling in {name, rows[0].contract.find_name(name) or name}
-                )
-                for name in _fields_that_prevent_evaluation(ast.parse(condition, mode="eval"), rows[0])
+                ),
+                None,
             )
+            blocking = blocker is not None
+            # A refusal explains the field that justifies it, not the first error of the sample.
+            reported_fields, kind = (fields, failure.kind) if blocker is None else ((blocker[0],), blocker[1])
             message, suggested_repair = _gate_failure_text_with_verdict(
-                failure.kind,
+                kind,
                 node_id=node.id,
                 condition=condition,
                 # The name to declare in a schema is the runtime name; with several fields the one to type is unknown.
-                field=(rows[0].contract.find_name(fields[0]) or fields[0]) if len(fields) == 1 else None,
-                absent_fields=tuple(name for name in fields if name not in rows[failure.row_index]),
+                field=(rows[0].contract.find_name(reported_fields[0]) or reported_fields[0]) if len(reported_fields) == 1 else None,
+                absent_fields=tuple(name for name in reported_fields if name not in rows[failure.row_index]),
                 blocking=blocking,
                 every_sampled_row_fails=len(failures) == len(rows),
             )
@@ -3337,7 +3350,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 "source": "blob",
                 "blob_id": str(blob_id),
                 "node_id": node.id,
-                "field": field,
+                "field": reported_fields[0],
                 "fields": list(fields),
                 "sample_row_index": failure.row_index,
                 "source_schema_mode": "observed",
@@ -3538,24 +3551,14 @@ def _pass_through_transform_plugin_names() -> frozenset[str]:
     return frozenset(cls.name for cls in transforms if cls.passes_through_input)
 
 
-def _probe_transform_output_declared_field_names(plugin: str, options: Mapping[str, Any]) -> frozenset[str] | None:
-    """Field names a transform's own output schema config declares, or None.
+def _probe_written_field_types(plugin: str, options: Mapping[str, Any]) -> Mapping[str, str | None] | None:
+    """The fields a transform declares that it writes, with the type it declares for each.
 
-    ``None`` means the probe could not construct the plugin from these options
-    (draft/malformed config — the contract-config validation rules own
-    reporting that) — callers must ABSTAIN. An empty frozenset means the
-    plugin constructed but declares no output fields; per the engine's
-    declaration discipline (``resolve_guaranteed_field_type``), a pass-through
-    transform that declares nothing has opted out of stating what it emits,
-    so callers must abstain on that too rather than treating silence as
-    type-preservation (the observed-mode ``type_coerce`` trap,
-    elspeth-85e8afa2f5 panel review).
-
-    Declarations are read from BOTH channels: typed ``fields`` (type_coerce
-    re-declares its whole input with conversion targets retyped) and
-    ``guaranteed_fields`` (an observed-schema llm names its ADDED fields
-    there with ``fields=None`` — the two channels are decoupled by design,
-    see ``validate_typed_producer_guaranteed_extras``).
+    A type of ``None`` means that the plugin names no type for the field, or
+    that the value may be null.
+    ``None`` instead of a mapping means that the plugin could not be built
+    from these options; the configuration rules report that, and callers have
+    no proof.
     """
     try:
         transform = get_shared_plugin_manager().create_transform(
@@ -3567,46 +3570,12 @@ def _probe_transform_output_declared_field_names(plugin: str, options: Mapping[s
             raise
         return None
     try:
-        config = transform._output_schema_config
-        if config is None:
-            return frozenset()
-        declared: set[str] = set()
-        if config.fields:
-            declared.update(field_def.name for field_def in config.fields)
-        if config.guaranteed_fields:
-            declared.update(config.guaranteed_fields)
-        return frozenset(declared)
+        declaring = require_output_declaring_plugin(transform)
+        return dict.fromkeys(transform.declared_created_fields) | {
+            definition.name: None if definition.nullable else definition.field_type for definition in declaring.created_output_fields()
+        }
     finally:
         transform.close()
-
-
-@trust_boundary(
-    tier=3,
-    source="value_transform NodeSpec options (composer/user-authored config re-read from persisted session state)",
-    source_param="node",
-    suppresses=("R5",),
-    invariant=(
-        "returns False (the field-preservation proof abstains) for absent, non-sequence, or "
-        "non-mapping operations shapes and for any operation targeting the field; never raises "
-        "on malformed node options"
-    ),
-    non_raising=True,
-)
-def _value_transform_preserves_field(node: NodeSpec, field_name: str) -> bool:
-    # ``node.options`` is composer/user-authored config re-read from persisted
-    # session state — Tier-3 origin. Membership form (not ``.get``) records the
-    # honest absence→None at the boundary; the subtype guards below remain
-    # because frozen config arrives as MappingProxyType/tuple subtypes.
-    operations = node.options["operations"] if "operations" in node.options else None
-    if not isinstance(operations, (list, tuple)):
-        return False
-    for operation in operations:
-        if not isinstance(operation, Mapping):
-            return False
-        target = operation["target"] if "target" in operation else None
-        if target == field_name:
-            return False
-    return True
 
 
 def _proof_producer_resolver(state: CompositionState) -> ProducerResolver:
@@ -3618,7 +3587,10 @@ def _proof_producer_resolver(state: CompositionState) -> ProducerResolver:
     )
 
 
-_FieldProof = Literal["any", "present", "absent"]
+# "some_value": at least one way delivers the source's own value.
+# "text": every way delivers the source's column, still as text.
+# "absent": every way delivers rows of the source, still without the field.
+_FieldProof = Literal["some_value", "text", "absent"]
 
 
 def _field_preservation_walker(
@@ -3627,16 +3599,16 @@ def _field_preservation_walker(
     source_name: str,
     field_name: str,
     resolver: ProducerResolver | None = None,
-    proof: _FieldProof = "any",
+    proof: _FieldProof = "text",
 ) -> tuple[ProducerResolver, Callable[..., bool], Callable[..., bool]]:
     """Build the shared field-preservation walk over one composition.
 
     Returns ``(resolver, producer_preserves, connection_preserves)`` — the
     closures the connection-form and sink-form entry points below both drive.
 
-    "any" follows any preserving path. "present" and "absent" require every input
-    to preserve the field or its absence, respectively. A pass-through plugin
-    can add undeclared fields, so its declaration cannot prove absence.
+    A plugin declares every field it writes, so a pass-through step changes no
+    other field. It may still add a field to a row that lacks it by a name that
+    only the data holds, so only passthrough and value_transform prove absence.
 
     The walk intentionally recognises only field-preserving nodes. Declared
     queues traverse their predecessor set source-by-source; unrelated fan-in
@@ -3670,7 +3642,7 @@ def _field_preservation_walker(
         next_visiting = visiting | {producer.producer_id}
         if node.node_type == "queue":
             predecessors = resolver.queue_predecessors(node.id)
-            check = any if proof == "any" else all
+            check = any if proof == "some_value" else all
             result = bool(predecessors) and check(_producer_preserves_field(p, visiting=next_visiting) for p in predecessors)
         elif node.node_type == "gate":
             result = _connection_preserves_field(node.input, visiting=next_visiting)
@@ -3682,34 +3654,24 @@ def _field_preservation_walker(
             # branch can only force abstention, never a wrong positive). A
             # nested-merge coalesce rewrites the top level to branch names, so
             # no top-level source field survives it.
-            if proof != "any" or (node.node_type == "coalesce" and node.merge == "nested"):
+            if proof == "absent" or (node.node_type == "coalesce" and node.merge == "nested"):
                 result = False
             else:
                 branch_connections = _coalesce_branch_connections(node.branches)
                 result = bool(branch_connections) and all(
                     _connection_preserves_field(connection, visiting=next_visiting) for connection in branch_connections
                 )
-        elif node.plugin == "passthrough" or (node.plugin == "value_transform" and _value_transform_preserves_field(node, field_name)):
+        elif node.plugin == "passthrough":
             result = _connection_preserves_field(node.input, visiting=next_visiting)
         elif (
-            proof != "absent"
-            and node.node_type == "transform"
+            node.node_type == "transform"
             and node.plugin is not None
+            and (node.plugin == "value_transform" or proof != "absent")
             and node.plugin in _pass_through_transform_plugin_names()
         ):
-            # Engine declaration discipline (``resolve_guaranteed_field_type``):
-            # a pass-through transform forwards the whole input row, and one
-            # that rewrites a field in place declares it in its OUTPUT schema
-            # config (type_coerce declares conversion targets, value_transform
-            # its operation targets). Recurse only past a transform that
-            # declares SOMETHING and does not declare this field; a transform
-            # declaring nothing has opted out of that discipline (observed-mode
-            # type_coerce) and the walk abstains rather than guessing.
-            declared_output_fields = _probe_transform_output_declared_field_names(node.plugin, node.options)
-            if declared_output_fields and field_name not in declared_output_fields:
-                result = _connection_preserves_field(node.input, visiting=next_visiting)
-            else:
-                result = False
+            written = _probe_written_field_types(node.plugin, node.options)
+            unchanged = written is not None and (field_name not in written or (proof == "text" and written[field_name] == "str"))
+            result = unchanged and _connection_preserves_field(node.input, visiting=next_visiting)
         else:
             result = False
         producer_results[producer.producer_id] = result
@@ -3735,7 +3697,7 @@ def _source_field_reaches_connection_without_type_change(
     source_name: str,
     field_name: str,
     resolver: ProducerResolver | None = None,
-    proof: _FieldProof = "any",
+    proof: _FieldProof = "text",
 ) -> bool:
     """Return True when a source field flows to a connection unchanged."""
     _resolver, _producer_preserves, connection_preserves = _field_preservation_walker(

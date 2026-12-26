@@ -3697,10 +3697,11 @@ class TestPreviewProofStep:
             self.last_blocking_codes = sorted({d["code"] for d in result.data["proof_diagnostics"] if d["severity"] == "blocking"})
             return [d for d in result.data["proof_diagnostics"] if d["code"] == "gate_expression_type_mismatch_against_source_schema"]
 
-    def test_observed_csv_gate_missing_key_does_not_prescribe_numeric_typing(self) -> None:
+    @pytest.mark.parametrize("condition", ["row['prcie'] >= 100", "row['prcie'] + 1 > 5", "-row['prcie'] < 0"])
+    def test_observed_csv_gate_missing_key_does_not_prescribe_numeric_typing(self, condition: str) -> None:
         """A misspelt field name is a missing_key failure: still blocking under the
         same code, but the repair must point at the field name, not a numeric type."""
-        mismatch = self._preview_gate_against_observed_csv("row['prcie'] >= 100")
+        mismatch = self._preview_gate_against_observed_csv(condition)
         assert mismatch
         diag = mismatch[0]
         assert diag["severity"] == "blocking"
@@ -5007,7 +5008,7 @@ class TestFieldPreservationWalk:
         base.update(overrides)
         return NodeSpec(**base)
 
-    def _walk(self, state, connection: str, field: str) -> bool:
+    def _walk(self, state, connection: str, field: str, proof: str = "text") -> bool:
         from elspeth.web.composer.tools.generation import _source_field_reaches_connection_without_type_change
 
         return _source_field_reaches_connection_without_type_change(
@@ -5015,28 +5016,26 @@ class TestFieldPreservationWalk:
             connection,
             source_name="source",
             field_name=field,
+            proof=proof,
         )
 
-    def test_type_coerce_declared_fields_abstain(self) -> None:
-        """type_coerce re-declares every input field in its OUTPUT config, so
-        membership abstention covers both the conversion target (the value
-        provably changed type) and the untouched declared field. The second
-        abstention is deliberate conservatism, not a defect: the walk is
-        shared with the gate-sampling arm, which needs VALUE preservation —
-        a declared field may have been rewritten to a different value of the
-        same type, so mere same-type declarations cannot clear it."""
-        state = self._observed_csv_state().with_node(
-            self._node(
-                "coerce",
-                plugin="type_coerce",
-                options={
-                    "schema": {"mode": "flexible", "fields": ["price: str", "customer: str"]},
-                    "conversions": [{"field": "price", "to": "float"}],
-                },
-            )
-        )
-        assert self._walk(state, "done", "price") is False
-        assert self._walk(state, "done", "customer") is False
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"mode": "flexible", "fields": ["price: str", "customer: str"]},
+            {"mode": "observed"},
+            {"mode": "observed", "guaranteed_fields": ["id"]},
+        ],
+        ids=["declared", "observed", "another field guaranteed"],
+    )
+    def test_type_coerce_changes_only_the_fields_it_converts(self, schema: dict[str, Any]) -> None:
+        """The proof reads what the plugin says it writes, not what its schema says arrives."""
+        options = {"schema": schema, "conversions": [{"field": "price", "to": "float"}]}
+        state = self._observed_csv_state().with_node(self._node("coerce", plugin="type_coerce", options=options))
+        for proof in ("some_value", "text"):
+            assert self._walk(state, "done", "price", proof) is False
+            assert self._walk(state, "done", "customer", proof) is True
+        assert self._walk(state, "done", "customer", "absent") is False
 
     def test_llm_pass_through_preserves_undeclared_fields(self) -> None:
         """An llm declares only its ADDED fields (response_field and its
@@ -5046,24 +5045,8 @@ class TestFieldPreservationWalk:
         options["response_field"] = "answer_a"
         state = self._observed_csv_state().with_node(self._node("branch_llm", plugin="llm", options=options))
         assert self._walk(state, "done", "price") is True
-        assert self._walk(state, "done", "answer_a") is False
-
-    def test_observed_mode_type_coerce_abstains_entirely(self) -> None:
-        """A pass-through transform that declares NO output fields has opted out
-        of the declaration discipline — silence is not type-preservation
-        (the observed-mode type_coerce trap, elspeth-85e8afa2f5)."""
-        state = self._observed_csv_state().with_node(
-            self._node(
-                "coerce",
-                plugin="type_coerce",
-                options={
-                    "schema": {"mode": "observed"},
-                    "conversions": [{"field": "price", "to": "float"}],
-                },
-            )
-        )
-        assert self._walk(state, "done", "price") is False
-        assert self._walk(state, "done", "customer") is False
+        assert self._walk(state, "done", "answer_a", "some_value") is False
+        assert self._walk(state, "done", "answer_a", "text") is True, "the LLM's answer is text too"
 
     def _fork_coalesce_state(self, *, merge: str, branch_b_plugin: str = "passthrough", branch_b_options: dict[str, Any] | None = None):
         return (
@@ -5129,8 +5112,8 @@ class TestFieldPreservationWalk:
         )
         assert self._walk(state, "merged", "price") is False
 
-    def test_one_queue_input_that_preserves_the_field_is_enough(self) -> None:
-        """Without a stricter proof asked for, a second input of the queue does not matter."""
+    def test_one_queue_input_is_a_reason_to_sample_but_no_proof(self) -> None:
+        """The second input may bring a number or no such field."""
         state = self._observed_csv_state().with_node(self._node("copy", on_success="inbound"))
         state = state.with_node(
             self._node("inbound", node_type="queue", plugin=None, input="inbound", on_success=None, on_error=None, options={})
@@ -5138,7 +5121,8 @@ class TestFieldPreservationWalk:
         state = state.with_named_source(
             "second", SourceSpec(plugin="null", on_success="inbound", options={}, on_validation_failure="discard")
         )
-        assert self._walk(state, "inbound", "price") is True
+        assert self._walk(state, "inbound", "price", "some_value") is True
+        assert self._walk(state, "inbound", "price", "text") is False
 
     def test_shared_queue_predecessors_are_evaluated_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Layered queue fan-in remains linear in the authored graph size."""

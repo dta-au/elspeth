@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -64,15 +65,21 @@ def _settings(tmp_path: Path) -> WebSettings:
         composer_rate_limit_per_minute=10,
         secret_key="x" * 32,
         shareable_link_signing_key=b"\x00" * 32,
-        plugin_allowlist=("transform:passthrough", "transform:value_transform"),
+        plugin_allowlist=(
+            "transform:batch_stats",
+            "transform:passthrough",
+            "transform:truncate",
+            "transform:type_coerce",
+            "transform:value_transform",
+        ),
     )
 
 
-def _output(name: str, path: Path) -> OutputSpec:
+def _output(name: str, path: Path, schema: Mapping[str, Any]) -> OutputSpec:
     return OutputSpec(
         name=name,
         plugin="csv",
-        options={"path": str(path), "schema": {"mode": "observed"}},
+        options={"path": str(path), "schema": dict(schema)},
         on_write_failure="discard",
     )
 
@@ -88,6 +95,7 @@ async def validate_and_run(
     second_csv: tuple[bytes, dict[str, Any]] | None = None,
     nodes: tuple[NodeSpec, ...] = (),
     output_names: tuple[str, ...] = ("rows",),
+    output_schema: Mapping[str, Any] | None = None,
     on_validation_failure: str = "discard",
 ) -> SourceRunOutcome:
     """Bind ``content`` to a source that feeds the connection ``rows``, and follow the pipeline to the end of its run."""
@@ -131,7 +139,7 @@ async def validate_and_run(
             sources=sources,
             nodes=nodes,
             edges=(),
-            outputs=tuple(_output(name, output_dir / f"{name}.csv") for name in output_names),
+            outputs=tuple(_output(name, output_dir / f"{name}.csv", output_schema or {"mode": "observed"}) for name in output_names),
             metadata=PipelineMetadata(name="Source check against its run"),
             version=1,
         )
