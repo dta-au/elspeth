@@ -34,11 +34,13 @@ from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.blobs import (
+    InlineContentMarker,
     _apply_inline_blob_marker,
     _file_inject_blob_binding_error,
     _llm_authored_prompt_surface_error,
     _structured_prompt_template_refusal,
 )
+from elspeth.web.composer.tools.sources import SourceBlobRowsEntry
 from elspeth.web.composer.yaml_generator import (
     PUBLIC_EXPORT_REBIND_GUIDANCE,
     PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX,
@@ -670,16 +672,6 @@ async def _state_with_imported_source_blobs(
     )
 
 
-class _SourceBlobRowsEntry(TypedDict):
-    """One ``blob_rows`` file entry, in ``_resolve_source_blobs``'s shape."""
-
-    blob_id: str
-    payload_ref: str
-    filename: str
-    mime_type: str
-    size_bytes: int
-
-
 def _parse_import_blob_id(raw: str, *, where: str) -> UUID:
     try:
         return UUID(raw)
@@ -825,8 +817,8 @@ async def _state_with_imported_inline_blobs(
                 },
             )
         if ref.field_path == f"node:{node_id}.options.prompt_template" and node is not None and node.plugin == "llm":
-            marker: dict[str, JsonValue] = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
-            structured_error = _structured_prompt_template_refusal(node_id, node.options, {"prompt_template": marker})
+            patch_marker: dict[str, JsonValue] = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
+            structured_error = _structured_prompt_template_refusal(node_id, node.options, {"prompt_template": patch_marker})
             if structured_error is not None:
                 raise HTTPException(
                     status_code=400,
@@ -849,7 +841,7 @@ async def _state_with_imported_inline_blobs(
         )
         if file_inject_blob_error is not None:
             raise HTTPException(status_code=400, detail=file_inject_blob_error)
-        marker = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
+        marker: InlineContentMarker = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": content_hash}
         if encoding != "utf-8":
             marker["encoding"] = encoding
         try:
@@ -913,7 +905,7 @@ async def _state_with_imported_source_blob_rows(
 
     sources = dict(state.sources)
     for source_name, blob_ids in requested:
-        entries: list[_SourceBlobRowsEntry] = []
+        entries: list[SourceBlobRowsEntry] = []
         seen_hashes: set[str] = set()
         for blob_id in blob_ids:
             blob = await _ready_import_blob(

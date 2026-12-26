@@ -29,6 +29,7 @@ from elspeth.contracts.schema import FieldDefinition
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
     SourceInspectionFacts,
+    SourceInspectionWire,
     derive_extra_column_risk,
     derive_required_header_mismatch_risk,
     facts_from_dict,
@@ -895,6 +896,46 @@ class TestDeriveRequiredHeaderMismatchRisk:
 
 
 class TestFactsToDict:
+    @pytest.mark.parametrize(
+        "facts,expected",
+        [
+            (
+                SourceInspectionFacts("text", {"filename": "a.txt"}, (0, 1), 0, None, None, (), ()),
+                '{"source_kind": "text", "redacted_identity": {"filename": "a.txt"}, "byte_range_inspected": [0, 1], '
+                '"sample_row_count": 0, "observed_headers": null, "inferred_types": null, "url_candidates": [], '
+                '"warnings": [], "runtime_headers": null, "field_name_mapping": null}',
+            ),
+            (
+                SourceInspectionFacts(
+                    source_kind="csv",
+                    redacted_identity={"filename": "a.csv"},
+                    byte_range_inspected=(0, 5),
+                    sample_row_count=1,
+                    observed_headers=("ID",),
+                    inferred_types={"ID": "int"},
+                    url_candidates=("https://example.org",),
+                    warnings=("truncated",),
+                    runtime_headers=("id",),
+                    field_name_mapping={"ID": "id"},
+                ),
+                '{"source_kind": "csv", "redacted_identity": {"filename": "a.csv"}, "byte_range_inspected": [0, 5], '
+                '"sample_row_count": 1, "observed_headers": ["ID"], "inferred_types": {"ID": "int"}, '
+                '"url_candidates": ["https://example.org"], "warnings": ["truncated"], "runtime_headers": ["id"], '
+                '"field_name_mapping": {"ID": "id"}}',
+            ),
+        ],
+    )
+    def test_inspection_wire_order_and_fresh_containers(self, facts: SourceInspectionFacts, expected: str) -> None:
+        first, second = facts_to_dict(facts), facts_to_dict(facts)
+        assert first is not second
+        for wire in (first, second):
+            assert list(wire) == list(SourceInspectionWire.__annotations__)
+            assert json.dumps(wire) == expected
+            assert wire == json.loads(expected)
+        for left, right in zip(first.values(), second.values(), strict=True):
+            if isinstance(left, (list, dict)):
+                assert left is not right
+
     def test_csv_runtime_names_skip_leading_blank_records(self) -> None:
         facts = inspect_blob_content(content=b"\n\nCase Study_\nexample\n", filename="cases.csv", mime_type="text/csv")
         assert facts.runtime_headers == ("case_study",)

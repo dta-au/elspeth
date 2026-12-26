@@ -116,6 +116,7 @@ from elspeth.web.composer.tools._generation_responses import (
     StructuralCheckPayload,
     StructuralErrorPayload,
     StructuralPreviewPayload,
+    _PluginAssistanceExamplePayload,
 )
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS, PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.tools.binding import bind_arguments
@@ -2401,13 +2402,6 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     },
     cacheable=True,
 )
-
-
-class _PluginAssistanceExamplePayload(TypedDict):
-    title: str
-    # Open plugin config; the selected response contract admits the JSON leaves.
-    before: dict[str, object] | None
-    after: dict[str, object] | None
 
 
 class _PluginAssistancePayload(TypedDict):

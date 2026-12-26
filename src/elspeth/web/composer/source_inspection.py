@@ -29,7 +29,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
@@ -39,6 +39,7 @@ from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
@@ -1124,7 +1125,20 @@ def _inspect_text(
     )
 
 
-def facts_to_dict(facts: SourceInspectionFacts) -> dict[str, Any]:
+class SourceInspectionWire(TypedDict):
+    source_kind: SourceKind
+    redacted_identity: dict[str, str]
+    byte_range_inspected: list[int]
+    sample_row_count: int
+    observed_headers: list[str] | None
+    inferred_types: dict[str, InferredType] | None
+    url_candidates: list[str]
+    warnings: list[str]
+    runtime_headers: list[str] | None
+    field_name_mapping: dict[str, str] | None
+
+
+def facts_to_dict(facts: SourceInspectionFacts) -> SourceInspectionWire:
     """Serialize facts into a JSON-safe dict for tool results / proof diagnostics.
 
     Used by ``inspect_source`` MCP tool and by ``preview_pipeline``'s proof
@@ -1265,7 +1279,7 @@ def _strict_inferred_types(value: Any) -> dict[str, InferredType] | None:
     return result
 
 
-def facts_from_dict(d: Mapping[str, Any]) -> SourceInspectionFacts:
+def facts_from_dict(d: UnparsedObject) -> SourceInspectionFacts:
     """Reconstruct persisted inspection facts. Tier 1 strict, no fabrication."""
     try:
         source_kind_raw = d["source_kind"]

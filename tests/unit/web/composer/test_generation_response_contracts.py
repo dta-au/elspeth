@@ -259,6 +259,36 @@ def test_unknown_explanation_does_not_acquire_a_code(producer_results):
     assert "error_code" not in wire
 
 
+def test_assistance_example_wire_has_fresh_containers() -> None:
+    expected = {
+        "plugin_type": "source",
+        "plugin_name": "csv",
+        "issue_code": None,
+        "summary": None,
+        "suggested_fixes": [],
+        "examples": [
+            {"title": "Fields", "before": {"fields": ["a"]}, "after": {"fields": ["b"]}},
+            {"title": "Empty", "before": None, "after": None},
+        ],
+        "composer_hints": [],
+    }
+    expected_json = json.dumps(expected)
+    response = responses.AssistanceResponse.model_validate(json.loads(expected_json))
+    first = response.model_dump(mode="json")
+    second = response.model_dump(mode="json")
+    assert first == second == expected
+    assert json.dumps(first) == json.dumps(second) == expected_json
+    assert first is not second
+    for key in ("examples", "suggested_fixes", "composer_hints"):
+        assert first[key] is not second[key]
+    for left, right in zip(first["examples"], second["examples"], strict=True):
+        assert left is not right
+        for key in ("before", "after"):
+            if left[key] is not None:
+                assert left[key] is not right[key]
+                assert left[key]["fields"] is not right[key]["fields"]
+
+
 def test_assistance_reuses_owned_examples_and_closes_json_leaves(producer_results):
     raw = deep_thaw(producer_results["assistance"].data)
     raw["examples"] = [PluginAssistanceExample("Example", before={"strange/key": [None, 1, True, {"nested": 2.5}]}, after=None)]

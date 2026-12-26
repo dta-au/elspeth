@@ -850,10 +850,22 @@ def _set_nested_option(
     return container
 
 
+class InlineContentMarker(TypedDict):
+    blob_ref: str
+    mode: Literal["inline_content"]
+    sha256: str
+    encoding: NotRequired[ContentEncoding]
+
+
+class BlobReferenceNotes(TypedDict):
+    field_path: str
+    superseded_review_ids: NotRequired[list[str]]
+
+
 def _apply_inline_blob_marker(
     state: CompositionState,
     field_path: str,
-    marker: dict[str, Any],
+    marker: InlineContentMarker,
     *,
     replace_existing: bool = True,
 ) -> CompositionState:
@@ -1612,7 +1624,7 @@ def _execute_wire_blob_inline_ref(
     if file_inject_blob_error is not None:
         return _failure_result(state, file_inject_blob_error, error_code="file_inject_content_not_uploaded")
 
-    marker: dict[str, Any] = {
+    marker: InlineContentMarker = {
         "blob_ref": str(blob_id),
         "mode": "inline_content",
         "sha256": pinned_hash,
@@ -1698,7 +1710,7 @@ def _execute_wire_blob_inline_ref(
                     _query_file_stranded_term_refusal(node_id, ref.field_path, stranded_count, node_index=node_index),
                     error_code="vague_term_query_override",
                 )
-    data: dict[str, JsonValue] = {"field_path": ref.field_path}
+    data: BlobReferenceNotes = {"field_path": ref.field_path}
     if superseded_review_ids:
         # The replaced prompt's vague-term reviews, named so the model can tell
         # the user which definitions no longer apply.
