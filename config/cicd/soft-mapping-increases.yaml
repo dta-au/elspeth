@@ -39,6 +39,16 @@ scope:
   - src/elspeth/web/plugin_policy/
   - src/elspeth/web/preferences/
 open_types:
+  - file: src/elspeth/web/composer/batch_dependencies.py
+    type: UnparsedObject
+    count: 5
+    data: The arguments of a tool call as the model sent them, and the objects inside them.
+    reason: The model wrote them, and no schema has checked them yet. The scan reads the names of resources and takes any other shape as nothing.
+  - file: src/elspeth/web/composer/state.py
+    type: UnparsedObject
+    count: 3
+    data: The trigger of an aggregation as it was written, before TriggerConfig reads it.
+    reason: A wrong trigger is kept as written, so that validation can report it. TriggerConfig is the type after parsing.
   - file: src/elspeth/web/composer/pipeline_planner.py
     type: UnparsedObject
     count: 1
@@ -242,12 +252,6 @@ owed:
     closes_with: The typing of the model request.
     sites:
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_value_free_shape', position: 'return', form: 'erasure:object', boundary: false, count: 1}
-  - data: A field type or the marker for one that cannot be resolved.
-    closes_with: The typing of source, output and node edits.
-    sites:
-      - {file: src/elspeth/web/composer/state.py, context: '_bind_composer_value_transforms.bind', position: 'annassign:resolved', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: '_bind_composer_value_transforms.field_type', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: '_bind_composer_value_transforms.input_producer', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: Interpretation review rows that ELSPETH wrote.
     closes_with: The typing of source, output and node edits.
     sites:
@@ -323,7 +327,6 @@ owed:
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'project_composer_authority_payload', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'restore_composer_authority_payload', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'restore_composer_authority_payload', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/batch_dependencies.py, context: '_object', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_exact_canonical_json', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_pipeline_authority_binding', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_reversible_authority_projection', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -458,11 +461,6 @@ owed:
       - {file: src/elspeth/web/composer/authority_hashing.py, context: '_restore_ordered_pairs', position: 'annassign:restored', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/authority_hashing.py, context: '_restore_ordered_pairs', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'composer_authority_canonical_json', position: 'param:payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/batch_dependencies.py, context: '_node_produces', position: 'param:node', form: 'mapping[str, JsonValue]', boundary: true, count: 1}
-      - {file: src/elspeth/web/composer/batch_dependencies.py, context: '_object', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/batch_dependencies.py, context: 'has_unavailable_prerequisite', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/batch_dependencies.py, context: 'promised_resources', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: true, count: 1}
-      - {file: src/elspeth/web/composer/batch_dependencies.py, context: 'referenced_resources', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: true, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_exact_canonical_json', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/session_tool.py, context: '_request_interpretation_review_kind_from_arguments', position: 'param:arguments', form: 'Mapping[str, Any]', boundary: true, count: 1}
       - {file: src/elspeth/web/sessions/mutation_capabilities.py, context: '_SessionComposerMutations.create_composition_proposal', position: 'param:arguments_json', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -753,19 +751,15 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/context_budget_history.py, context: '_measured_density', position: 'param:prompt_tokens', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/context_budget_history.py, context: '_measured_density', position: 'param:wire_bytes', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/implicit_decisions.py, context: '_routing_provenance', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_pipeline_authority_binding', position: 'param:authority_arguments_canonical', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_commit.py, context: '_validate_pipeline_authority_binding', position: 'param:authority_arguments_hash', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/source_inspection.py, context: 'inspect_csv_source_content', position: 'param:encoding', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: '_routing_label_errors.label', position: 'param:value', form: 'erasure:object', boundary: true, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: '_timeout_seconds_is_invalid', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
   - data: An object of a known library class.
     closes_with: The typing of the audit records.
     sites:
       - {file: src/elspeth/composer_mcp/portable_supervisor.py, context: '_Supervisor._stop', position: 'param:frame', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/composer_mcp/session.py, context: '<module>', position: 'annassign:fcntl_module', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'walk_model_schema', position: 'param:model', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: 'ValidationProbeCache.__exit__', position: 'param:*exc_info', form: 'erasure:object', boundary: false, count: 1}
   - data: Interpretation review rows that ELSPETH wrote, in an older field set.
     closes_with: Removing this reader.
     sites:
@@ -891,9 +885,6 @@ owed:
     closes_with: The typing of source, output and node edits.
     sites:
       - {file: src/elspeth/contracts/composer_state.py, context: 'CompositionNodePayload', position: 'annassign:trigger', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: 'NodeSpec', position: 'annassign:trigger', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: '_batch_aware_placement_error', position: 'param:trigger', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/state.py, context: '_parse_aggregation_trigger', position: 'param:trigger', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_SetPipelineNodePayload', position: 'annassign:trigger', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/state_responses.py, context: '_require_tool_trigger', position: 'param:trigger', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_generator.py, context: 'LoweredAggregationEntry', position: 'annassign:trigger', form: 'mapping[str, JsonValue]', boundary: false, count: 1}

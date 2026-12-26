@@ -6,11 +6,9 @@ Ordering, shared existing components and semantic similarity are not evidence.
 This does not plan topology or reject ordinary incomplete incremental drafts.
 """
 
-from collections.abc import Mapping
-from typing import Literal, cast
+from typing import Literal
 
-from pydantic import JsonValue
-
+from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.composer._producer_resolver import _IMPLICIT_SELF_PUBLISHING_NODE_TYPES, ProducerResolver
 from elspeth.web.composer.state import CompositionState
@@ -19,9 +17,9 @@ type ResourceKind = Literal["component", "connection", "edge", "node", "output",
 type Resource = tuple[ResourceKind, str]
 
 
-def _object(value: object) -> Mapping[str, JsonValue]:
-    # Semantic tool arguments have already crossed bounded JSON admission.
-    return cast("Mapping[str, JsonValue]", value) if type(value) is dict else {}
+def _object(value: object) -> UnparsedObject:
+    # Tool arguments have already passed the bounded JSON reader.
+    return value if type(value) is dict else {}
 
 
 def _add(resources: set[Resource], kind: ResourceKind, value: object) -> None:
@@ -37,7 +35,7 @@ def _add(resources: set[Resource], kind: ResourceKind, value: object) -> None:
     invariant="collects only nonempty string resource names; malformed or absent optional fields contribute no resource",
     non_raising=True,
 )
-def _node_produces(node: Mapping[str, JsonValue]) -> set[Resource]:
+def _node_produces(node: UnparsedObject) -> set[Resource]:
     resources: set[Resource] = set()
     _add(resources, "component", node.get("id"))
     _add(resources, "node", node.get("id"))
@@ -63,7 +61,7 @@ def _node_produces(node: Mapping[str, JsonValue]) -> set[Resource]:
     invariant="extracts only explicitly supplied string resources from recognized structural fields; ignores malformed field shapes",
     non_raising=True,
 )
-def promised_resources(tool: str, arguments: Mapping[str, JsonValue]) -> frozenset[Resource]:
+def promised_resources(tool: str, arguments: UnparsedObject) -> frozenset[Resource]:
     """Named resources explicitly offered by a call, whether admitted or not."""
     resources: set[Resource] = set()
     if tool == "upsert_node":
@@ -101,7 +99,7 @@ def promised_resources(tool: str, arguments: Mapping[str, JsonValue]) -> frozens
     invariant="extracts only string prerequisite references from recognized structural fields; ignores malformed field shapes",
     non_raising=True,
 )
-def referenced_resources(tool: str, arguments: Mapping[str, JsonValue]) -> frozenset[Resource]:
+def referenced_resources(tool: str, arguments: UnparsedObject) -> frozenset[Resource]:
     """Read prerequisites from declared structural fields, never option prose."""
     resources: set[Resource] = set()
     if tool == "upsert_node":
@@ -194,5 +192,5 @@ def unavailable_resources(candidates: frozenset[Resource], state: CompositionSta
     )
 
 
-def has_unavailable_prerequisite(tool: str, arguments: Mapping[str, JsonValue], refused: set[Resource], state: CompositionState) -> bool:
+def has_unavailable_prerequisite(tool: str, arguments: UnparsedObject, refused: set[Resource], state: CompositionState) -> bool:
     return bool(unavailable_resources(referenced_resources(tool, arguments) & refused, state))
