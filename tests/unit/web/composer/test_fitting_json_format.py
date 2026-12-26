@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from elspeth.plugins.sources.json_source import JSONSourceConfig
-from elspeth.web.composer.source_rebind_fit import json_format_misfit
+from elspeth.web.composer.source_rebind_fit import DamagedDocument, json_format_misfit
 
 _SAMPLE = 8 * 1024
 _ROWS = [{"id": number, "name": f"row {number}"} for number in range(600)]
@@ -31,7 +31,7 @@ _OBJECT_WRAPPED = b'{"rows": [\n{"id": 1},\n{"id": 2}\n]}\n'
 _FITTING = {None: None, "not_one_document": "jsonl", "one_document": "json"}
 
 
-def _misfit(content: bytes, given: str | None, **options: Any) -> str | None:
+def _misfit(content: bytes, given: str | None, **options: Any) -> str | DamagedDocument | None:
     config = JSONSourceConfig.from_dict(
         {"path": "orders.json", "format": given, "schema": {"mode": "observed"}, "on_validation_failure": "discard", **options}
     )
@@ -39,7 +39,9 @@ def _misfit(content: bytes, given: str | None, **options: Any) -> str | None:
 
 
 def _fitting(content: bytes, given: str | None, **options: Any) -> str | None:
-    return _FITTING[_misfit(content, given, **options)]
+    misfit = _misfit(content, given, **options)
+    assert type(misfit) is not DamagedDocument
+    return _FITTING[misfit]
 
 
 @pytest.mark.parametrize(
@@ -58,7 +60,6 @@ def _fitting(content: bytes, given: str | None, **options: Any) -> str | None:
         pytest.param(b"null\n" + _LINES, "json", {}, "jsonl", id="lines-after-null"),
         pytest.param(b"7\n" + _LINES, "json", {}, "jsonl", id="lines-after-a-number"),
         pytest.param(b'[{"id": 0}]\n' + _LINES, "json", {}, "jsonl", id="lines-after-one-that-is-a-document"),
-        pytest.param(b'[\n{"id": 0}\n]\n' + _LINES, "json", {}, "jsonl", id="lines-after-a-document"),
         pytest.param(b'{"id": 1}\n{"id": NaN}\n', "json", {}, "jsonl", id="one-valid-line-of-two"),
         pytest.param('{"id": "é"}\n{"id": "ü"}\n'.encode("latin-1"), "json", {"encoding": "latin-1"}, "jsonl", id="lines-in-latin-1"),
         pytest.param(b'{"id": "\xe9"}\n{"id": 2}\n', "json", {}, "jsonl", id="lines-with-a-byte-that-is-no-utf-8"),
@@ -100,6 +101,9 @@ def test_the_other_format_is_named_when_the_given_one_cannot_read_the_file(
         pytest.param(b'{"id": 1\n', "json", {}, id="one-damaged-object"),
         pytest.param(b'{"id": 1}\n{"id": 2}\n', "json", {"encoding": "utf-16"}, id="lines-in-another-encoding"),
         pytest.param(b'[\n{"id": "\xe9"}\n]\n', "jsonl", {}, id="document-with-a-byte-that-is-no-utf-8"),
+        pytest.param(b"1\n2\n3\n", "json", {}, id="lines-of-numbers"),
+        pytest.param(b'"a"\n"b"\n', "json", {}, id="lines-of-strings"),
+        pytest.param(b'[{"id": 1}]\n[{"id": 2}]\n', "json", {}, id="lines-of-lists"),
         pytest.param(_WRAPPED, "json", {}, id="document-one-record-to-a-line"),
         pytest.param(_NESTED, "json", {}, id="document-with-objects-alone-on-their-lines"),
         pytest.param(b'{"rows": [\n{"id": 1}\n]}\n', "json", {"data_key": "rows"}, id="document-with-its-data-key-and-an-object-alone"),
@@ -125,6 +129,66 @@ def test_the_format_stands_when_the_file_does_not_prove_that_the_other_one_fits(
     content: bytes, given: str, options: dict[str, Any]
 ) -> None:
     assert _misfit(content, given, **options) is None
+
+
+def _list_of(count: int, *, end: str = "\n]\n") -> str:
+    return "[\n" + ",\n".join(json.dumps(row) for row in _ROWS[:count]) + end
+
+
+@pytest.mark.parametrize(
+    ("content", "fault"),
+    [
+        pytest.param(_list_of(50).replace('"row 9"},', '"row 9"}'), "has a mistake at line 12, column 1", id="missing-comma"),
+        pytest.param(
+            "[" + _list_of(50)[2:].replace('"row 9"},', '"row 9"}'),
+            "has a mistake at line 11, column 1",
+            id="missing-comma-no-line-for-the-bracket",
+        ),
+        pytest.param('{"rows": ' + _list_of(5), "has a mistake at line 8, column 1", id="wrapped-list-not-closed"),
+        pytest.param(_list_of(5, end="\n"), "has a mistake at line 7, column 1", id="cut-after-a-record"),
+        pytest.param(_list_of(5).replace('"id": 3', '"id": NaN'), "holds NaN or Infinity, which JSON does not allow", id="nan"),
+        pytest.param(_list_of(5).replace("row 3", "row \u00e9"), "holds bytes that are not text in its encoding", id="wrong-encoding"),
+        pytest.param(_list_of(5) + "\0", "has a mistake at line 8, column 1", id="something-behind-the-list"),
+        pytest.param(
+            _list_of(5).replace('"row 3"', "[" * 100_000), "is nested too deeply or holds too long a number", id="nested-too-deeply"
+        ),
+    ],
+)
+def test_a_document_with_a_mistake_is_not_sent_to_json_lines(content: str, fault: str) -> None:
+    assert _misfit(content.encode("latin-1"), "json") == DamagedDocument(fault)
+    assert _misfit(content.encode("latin-1"), "json", data_key="rows") == DamagedDocument(fault)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(_list_of(50).replace('"id": 3,', '"id": NaN,'), id="nan"),
+        pytest.param(_list_of(50, end="\n"), id="cut-after-a-record"),
+        pytest.param(_list_of(50)[:-10], id="cut-inside-a-record"),
+    ],
+)
+def test_a_damaged_document_without_a_record_alone_on_a_line_keeps_its_format(content: str) -> None:
+    """Nothing in it looks like JSON Lines; the run says that the file is no JSON document."""
+    assert _misfit(content.encode(), "json") is None
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "{",
+        '{"id": 0',
+        '{"id": 0,',
+        '{"id":',
+        '{"id": 0, "name": "ro',
+        '{"id": NaN, "name": 1',
+        '{"id": 0, "parts": [',
+        '[{"id": 0}, {"id": 1}',
+        "[",
+    ],
+)
+def test_json_lines_behind_a_damaged_first_line_are_sent_to_json_lines(first: str) -> None:
+    misfit = _misfit(first.encode() + b"\n" + _LINES, "json")
+    assert misfit == ("not_one_document" if first != "[" else DamagedDocument("has a mistake at line 3, column 1"))
 
 
 @pytest.mark.parametrize(

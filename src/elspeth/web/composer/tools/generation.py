@@ -2010,8 +2010,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "source_options_file_mismatch",
         "The settings named in the message do not fit the source's file. The call sent them, it kept the source's stored "
         "options, or they follow from the file's stored type or name. Nothing was changed.",
-        "Look at the file, then make the call again and send options that describe it. Except in patch_source_options, options "
-        "you send replace all the stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
+        "Look at the file, then make the call again and send options that describe it. Except in a patch, options you send "
+        "replace all the stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
     ),
     DirectValidationGuidance(
         "source_blob_encoding_invalid",

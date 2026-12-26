@@ -991,11 +991,3 @@ reasons:
     reason: >-
       The value parsed from the text of a user's file, which can be any JSON value. The callers only compare it with a
       sentinel, None or the list class.
-  - file: src/elspeth/web/composer/source_rebind_fit.py
-    context: _json_document
-    position: return
-    form: erasure:object
-    boundary: false
-    count: 1
-    reason: >-
-      The value parsed from the whole of a user's file, which can be any JSON value; read as in _json_value.

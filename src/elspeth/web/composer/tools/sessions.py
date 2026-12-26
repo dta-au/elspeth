@@ -1351,8 +1351,7 @@ def _build_set_pipeline_candidate(
                 legacy_src_options,
                 prepared_inline_blob.content_bytes,
                 on_validation_failure=src_on_vf,
-                source_name="source",
-                file="source.inline_blob",
+                reading="source.inline_blob would be read",
             )
             if format_error is not None:
                 return _failure_result(state, format_error, error_code="source_options_file_mismatch", rejected_component="source")

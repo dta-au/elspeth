@@ -14,8 +14,7 @@ import io
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import islice
-from typing import Final, Literal
+from typing import Final, Literal, final
 
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.plugins.infrastructure.config_base import declared_source_schema_field_names
@@ -212,15 +211,33 @@ def _json_value(text: str) -> object:
         return None
 
 
-def _json_document(content: bytes, codec: str) -> object:
-    """``_json_value`` of the whole file, which the JSON source decodes strictly."""
+@final
+@dataclass(frozen=True, slots=True)
+class DamagedDocument:
+    """A file that is laid out as one JSON document and cannot be read as one."""
+
+    fault: str
+
+
+def _json_document(content: bytes, codec: str) -> tuple[object, str, int]:
+    """``_json_value`` of the whole file; for a file that is no document, why, and where the reading stopped."""
     try:
-        return _json_value(content.decode(codec))
+        text, fault = content.decode(codec), ""
     except UnicodeError:
-        return None
+        text, fault = content.decode(codec, errors=BYTE_ESCAPE_ERRORS), "holds bytes that are not text in its encoding"
+    constants: list[str] = []
+    try:
+        value = json.loads(text, parse_constant=constants.append, object_pairs_hook=lambda _pairs: _RECORD)
+    except json.JSONDecodeError as exc:
+        return None, fault or f"has a mistake at line {exc.lineno}, column {exc.colno}", exc.pos
+    except (ValueError, RecursionError):
+        return None, "is nested too deeply or holds too long a number", len(text)
+    if constants:
+        fault = fault or "holds NaN or Infinity, which JSON does not allow"
+    return None if fault else value, fault, len(text)
 
 
-def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMisfit | None:
+def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMisfit | DamagedDocument | None:
     """What the whole file is, when the JSON format its source will use reads no row of it, or only a part.
 
     The source goes by the file name when ``config.format`` is not set. JSON
@@ -230,11 +247,24 @@ def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMi
     itself. The lines are the ones the JSON Lines source takes. The whole file
     is parsed only when its leading lines leave the answer open. A file whose
     first record comes after them is not recognised.
+
+    A document with a mistake also has records on lines of their own. It opens
+    with a bracket alone, or can be read as one document into its third line;
+    a damaged line in front of JSON Lines cannot.
     """
     codec = decoding_codec(config.encoding)
+    head: list[str] = []
+    offset = third_line = 0
     try:
         with io.TextIOWrapper(io.BytesIO(content), encoding=codec, errors=BYTE_ESCAPE_ERRORS, newline="") as text:
-            head = list(islice((line.strip() for line in text if line.strip()), _LEADING_LINES))
+            for line in text:
+                if stripped := line.strip():
+                    head.append(stripped)
+                    if len(head) == 3:
+                        third_line = offset + line.index(stripped)
+                    if len(head) == _LEADING_LINES:
+                        break
+                offset += len(line)
     except (LookupError, UnicodeError):
         # Not a text encoding, or not the one of this file: neither format reads it.
         return None
@@ -244,16 +274,20 @@ def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMi
     if config.format == "jsonl" or (config.format is None and config.path.endswith(".jsonl")):
         if not head[0].startswith("[") or (several and _json_value(head[0]) is not None):
             return None
-        document = _json_document(content, codec)
+        document, _, _ = _json_document(content, codec)
         return "one_document" if type(document) is list and _RECORD in document else None
 
     has_record = several and any(line.startswith("{") and _json_value(line) is _RECORD for line in head)
     if not has_record and (config.data_key is not None or not head[0].startswith("{")):
         return None
     # After a first line that is a value of its own nothing can follow in a document.
-    document = None if several and _json_value(head[0]) is not None else _json_document(content, codec)
-    if document is None:
+    if several and _json_value(head[0]) is not None:
         return "not_one_document" if has_record else None
+    document, fault, stop = _json_document(content, codec)
+    if fault:
+        if not has_record:
+            return None
+        return DamagedDocument(fault) if head[0] == "[" or 0 < third_line < stop else "not_one_document"
     if document is _RECORD and config.data_key is None:
         return "one_object" if several else "one_object_line"
     return None

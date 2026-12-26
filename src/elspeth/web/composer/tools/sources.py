@@ -45,7 +45,14 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
 )
-from elspeth.web.composer.source_rebind_fit import FileSample, JsonFormatMisfit, csv_rebind_fit, json_format_misfit, json_rebind_fit
+from elspeth.web.composer.source_rebind_fit import (
+    DamagedDocument,
+    FileSample,
+    JsonFormatMisfit,
+    csv_rebind_fit,
+    json_format_misfit,
+    json_rebind_fit,
+)
 from elspeth.web.composer.state import (
     CompositionState,
     SourceSpec,
@@ -1004,8 +1011,7 @@ def _resolve_source_blob(
             merged_options,
             bound_content,
             on_validation_failure=on_validation_failure,
-            source_name=source_name,
-            file=f"blob '{blob_id}'",
+            reading=f"Source '{source_name}' would read blob '{blob_id}'",
         )
         if format_error is not None:
             return _failure_result(state, format_error, error_code="source_options_file_mismatch")
@@ -1029,9 +1035,17 @@ def _data_key_advice(plugin: str, options: Mapping[str, Any], *, mime_type: str)
 
 _JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = MappingProxyType(
     {
-        "not_one_document": ("json", "the file is not one JSON document", "Send format 'jsonl' to read it line by line"),
+        "not_one_document": (
+            "json",
+            "the file is not one JSON document",
+            "Send format 'jsonl'{without} to read it line by line. If it is meant to be one document, it is damaged: tell the user instead",
+        ),
         "one_document": ("jsonl", "the file is one JSON document", "Send format 'json'"),
-        "one_object": ("json", "the file is one JSON object and not a list", "Send data_key with the name of the list that holds the rows"),
+        "one_object": (
+            "json",
+            "the file is one JSON object and not a list",
+            "Send data_key with the name of the list that holds the rows. If it holds none, this source cannot read it as rows",
+        ),
         "one_object_line": (
             "json",
             "the file is one JSON object and not a list",
@@ -1041,13 +1055,12 @@ _JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = Map
 )
 
 
-def _json_format_error(
-    options: Mapping[str, Any], content: bytes, *, on_validation_failure: str, source_name: str, file: str
-) -> str | None:
+def _json_format_error(options: Mapping[str, Any], content: bytes, *, on_validation_failure: str, reading: str) -> str | None:
     """Why the format the source will use cannot read the file, with the way out.
 
     It does not matter whether the call, the stored type, the earlier options
     or the file name decided the format. The caller corrects it, never the server.
+    ``reading`` begins the message: which source would read which file.
     """
     config = JSONSourceConfig.from_dict(
         {**deep_thaw(_source_options_for_prevalidation(options)), "on_validation_failure": on_validation_failure}
@@ -1055,10 +1068,14 @@ def _json_format_error(
     misfit = json_format_misfit(config, content)
     if misfit is None:
         return None
+    if type(misfit) is DamagedDocument:
+        return (
+            f"{reading} with format 'json', but the file looks like one JSON document and {misfit.fault}. Nothing was changed. "
+            "Format 'jsonl' would lose rows. Have the file corrected; if it is the user's, tell them."
+        )
     used, holds, way_out = _JSON_MISFIT_TEXTS[misfit]
-    if misfit == "not_one_document" and config.data_key is not None:
-        way_out += ", without data_key"
-    return f"Source '{source_name}' would read {file} with format '{used}', but {holds}. Nothing was changed. {way_out}."
+    without = "" if config.data_key is None else " without data_key"
+    return f"{reading} with format '{used}', but {holds}. Nothing was changed. {way_out.format(without=without)}."
 
 
 def _manual_source_blob_ref_error(*, tool_name: str, inline_blob_supported: bool = False) -> str:
@@ -2299,8 +2316,7 @@ def _patched_json_format_error(options: Mapping[str, Any], source: SourceSpec, *
         options,
         data,
         on_validation_failure=source.on_validation_failure,
-        source_name=source_name,
-        file=f"blob '{blob_id}'",
+        reading=f"Source '{source_name}' would read blob '{blob_id}'",
     )
 
 

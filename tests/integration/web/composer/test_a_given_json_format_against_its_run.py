@@ -8,13 +8,14 @@ from pathlib import Path
 import pytest
 
 from elspeth.plugins.sources.json_source import JSONSourceConfig
-from elspeth.web.composer.source_rebind_fit import json_format_misfit
+from elspeth.web.composer.source_rebind_fit import DamagedDocument, json_format_misfit
 from tests.helpers.source_check_run import validate_and_run
 
 _LINES = b'{"id":1}\n{"id":2}\n'
 _DOCUMENT = b'[{"id":1},\n{"id":2}]'
 _WRAPPED = b'[\n{"id":1},\n{"id":2}\n]\n'
 _ONE_LINE = b'[{"id":1},{"id":2}]'
+_MISSING_COMMA = b'[\n{"id":1},\n{"id":2}\n{"id":3},\n{"id":4}\n]\n'
 _SAMPLE = 8 * 1024
 _IDS = [str(number) for number in range(1, 61)]
 _RECORDS = [json.dumps({"id": number, "note": "x" * 320}).encode() for number in range(1, 61)]
@@ -45,6 +46,8 @@ _LONG_RECORD = json.dumps({"id": 0, "note": "x" * _SAMPLE}).encode()
         pytest.param(b'{"id":1\n{"id":2}\n', "json", [], "not_one_document", id="lines-after-a-damaged-one-as-a-document"),
         pytest.param(b'{"id":1\n{"id":2}\n', "jsonl", ["2"], None, id="lines-after-a-damaged-one"),
         pytest.param(b"null\n" + _LINES, "json", [], "not_one_document", id="lines-after-null-as-a-document"),
+        pytest.param(_MISSING_COMMA, "json", [], DamagedDocument("has a mistake at line 4, column 1"), id="document-without-one-comma"),
+        pytest.param(_MISSING_COMMA, "jsonl", ["2", "4"], None, id="document-without-one-comma-as-lines"),
         pytest.param(b'{"id":1}\n', "json", [], "one_object_line", id="one-record-as-a-document"),
         pytest.param(b'{"id":1}\n', "jsonl", ["1"], None, id="one-record"),
         pytest.param(b'{"rows":[\n{"id":1}\n]}\n', "json", [], "one_object", id="wrapped-list-without-its-data-key"),
@@ -57,7 +60,7 @@ _LONG_RECORD = json.dumps({"id": 0, "note": "x" * _SAMPLE}).encode()
     ],
 )
 async def test_the_refused_format_loses_records_in_its_run(
-    tmp_path: Path, content: bytes, given: str, delivered: list[str], misfit: str | None
+    tmp_path: Path, content: bytes, given: str, delivered: list[str], misfit: str | DamagedDocument | None
 ) -> None:
     config = JSONSourceConfig.from_dict(
         {"path": "orders.json", "format": given, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}

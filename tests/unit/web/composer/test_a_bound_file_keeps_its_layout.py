@@ -176,6 +176,7 @@ def test_a_format_chosen_for_a_file_is_kept_while_that_file_is_bound(blob_env: d
 
 
 _MISMATCH = "source_options_file_mismatch"
+_DAMAGED = "If it is meant to be one document, it is damaged: tell the user instead."
 
 
 _LONG_LINES = "".join(f'{{"id": {number}, "note": "{"x" * 40}"}}\n' for number in range(400))
@@ -205,14 +206,13 @@ def test_a_format_that_cannot_read_the_file_is_refused_with_the_one_that_can(
     assert result.success is False
     (error,) = [error for error in result.validation.errors if error.error_code == _MISMATCH]
     used, holds, way_out = (
-        ("json", "is not one JSON document", "Send format 'jsonl' to read it line by line.")
+        ("json", "is not one JSON document", f"Send format 'jsonl' to read it line by line. {_DAMAGED}")
         if fitting == "jsonl"
         else ("jsonl", "is one JSON document", "Send format 'json'.")
     )
-    named = f"blob '{file['blob_id']}'" if "blob_id" in file else "source.inline_blob"
-    assert error.message.endswith(
-        f"Source 'source' would read {named} with format '{used}', but the file {holds}. Nothing was changed. {way_out}"
-    )
+    reading = f"would read blob '{file['blob_id']}'" if "blob_id" in file else "source.inline_blob would be read"
+    assert error.message.endswith(f"{reading} with format '{used}', but the file {holds}. Nothing was changed. {way_out}")
+    assert error.message.count("Source 'source'") == 1
     assert result.updated_state.to_dict() == before.to_dict()
     assert _stored_files(blob_env) == stored
 
@@ -239,7 +239,28 @@ def test_lines_with_a_data_key_are_sent_to_json_lines_without_it(blob_env: dict[
     file = _file(blob_env, way, "orders.json", _LINES, "application/json")
     result = _bind(blob_env, way, file, options={"data_key": "rows"})
     (error,) = [error for error in result.validation.errors if error.error_code == _MISMATCH]
-    assert error.message.endswith("Send format 'jsonl' to read it line by line, without data_key.")
+    assert error.message.endswith(f"Send format 'jsonl' without data_key to read it line by line. {_DAMAGED}")
+
+
+@pytest.mark.parametrize("way", _WAYS)
+def test_a_document_with_a_mistake_is_not_sent_to_json_lines(blob_env: dict[str, Any], way: str) -> None:
+    records = ",\n".join(f'{{"id": {number}}}' for number in range(50))
+    content = "[\n" + records.replace('{"id": 9},', '{"id": 9}') + "\n]\n"
+    file = _file(blob_env, way, "orders.json", content, "application/json")
+    refused = _bind(blob_env, way, file, options={})
+    assert refused.success is False
+    (error,) = [error for error in refused.validation.errors if error.error_code == _MISMATCH]
+    assert error.message.endswith(
+        "with format 'json', but the file looks like one JSON document and has a mistake at line 12, column 1. Nothing was changed. "
+        "Format 'jsonl' would lose rows. Have the file corrected; if it is the user's, tell them."
+    )
+
+
+@pytest.mark.parametrize("way", _WAYS)
+@pytest.mark.parametrize("content", ["1\n2\n3\n", '"a"\n"b"\n'], ids=["numbers", "strings"])
+def test_lines_that_no_format_reads_as_rows_are_not_sent_to_json_lines(blob_env: dict[str, Any], way: str, content: str) -> None:
+    file = _file(blob_env, way, "orders.json", content, "application/json")
+    assert _format(_bind(blob_env, way, file, options={"format": "json"})) == "json"
 
 
 @pytest.mark.parametrize("way", _WAYS)
@@ -251,7 +272,11 @@ def test_lines_with_a_data_key_are_sent_to_json_lines_without_it(blob_env: dict[
             "Send format 'jsonl' if the object is one row, or data_key with the name of the list that holds the rows.",
             id="on-one-line",
         ),
-        pytest.param('{"rows": [\n{"id": 1}\n]}', "Send data_key with the name of the list that holds the rows.", id="over-many-lines"),
+        pytest.param(
+            '{"rows": [\n{"id": 1}\n]}',
+            "Send data_key with the name of the list that holds the rows. If it holds none, this source cannot read it as rows.",
+            id="over-many-lines",
+        ),
     ],
 )
 def test_one_object_without_a_data_key_is_refused_with_the_ways_out(blob_env: dict[str, Any], way: str, content: str, way_out: str) -> None:
@@ -279,6 +304,15 @@ def test_a_patch_to_a_format_that_cannot_read_the_file_is_refused(blob_env: dict
 
     assert _format(_execute("patch_source_options", {"patch": {"format": fitting}}, bound, blob_env)) == fitting
     assert _format(_execute("patch_source_options", {"patch": {"encoding": "utf-8"}}, bound, blob_env)) == fitting
+
+
+def test_a_patch_that_only_removes_the_data_key_is_checked(blob_env: dict[str, Any]) -> None:
+    file = _file(blob_env, "set_source_from_blob", "orders.json", '{"rows": [{"id": 1}]}', "application/json")
+    bound = _bind(blob_env, _WAYS[1], file, options={"data_key": "rows"}).updated_state
+    result = _execute("patch_source_options", {"patch": {"data_key": None}}, bound, blob_env)
+    assert result.success is False
+    assert _MISMATCH in {error.error_code for error in result.validation.errors}
+    assert result.updated_state.to_dict() == bound.to_dict()
 
 
 def test_a_kept_format_that_cannot_read_the_new_file_is_refused(blob_env: dict[str, Any]) -> None:

@@ -91,7 +91,8 @@ export function editInlineSourcePrompt(summary: InlineSourceSummary, sourceNames
       "next_offset_chars until truncated is false. " +
       "Then make the changes I describe in my next message, save the result as a new file and connect it to " +
       "each source named above in place of the old file. Leave the old file as it is. " +
-      "Keep everything that I do not ask you to change.";
+      "Keep everything that I do not ask you to change. " +
+      "If neither tool gives you the whole file, tell me so and change nothing.";
   return `I'd like to edit the inline source "${summary.filename}". ` +
     `Pipeline source names: ${sourceNames.join(", ")}. Blob ID: ${summary.blobId}. ` +
     contents;

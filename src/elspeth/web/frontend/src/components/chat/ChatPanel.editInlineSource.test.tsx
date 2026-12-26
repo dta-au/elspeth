@@ -60,7 +60,8 @@ const cutMessage = (shown: string, total: string, names = "people") =>
   "next_offset_chars until truncated is false. " +
   "Then make the changes I describe in my next message, save the result as a new file and connect it to " +
   "each source named above in place of the old file. Leave the old file as it is. " +
-  "Keep everything that I do not ask you to change.";
+  "Keep everything that I do not ask you to change. " +
+  "If neither tool gives you the whole file, tell me so and change nothing.";
 
 it("sends a file of 1,024 characters whole, with the text as before", async () => {
   const text = `name\n${"x".repeat(1019)}`;
