@@ -61,10 +61,14 @@ def _unexpected(name: str) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_grammar_refusal_and_executed_repair_match_reloaded_evidence(tmp_path: Path) -> None:
-    both = await run_planner_case(snapshot_live_registrars(), tmp_path, ToolId(_GRAMMAR), "root-repair")
-    # The senior model sends the same calls after the planner has given up. Its attempts are another story.
-    runs = tuple(run for run in both if run.surface.carrier is Carrier.PLANNER_TURN)
-    assert tuple(run.surface.member.dialect for run in runs) == _DIALECTS
+    runs = await run_planner_case(snapshot_live_registrars(), tmp_path, ToolId(_GRAMMAR), "root-repair")
+    # The planner, and the senior model that takes over from it: the same feedback and the same records.
+    assert [(run.surface.carrier, run.surface.member.dialect) for run in runs] == [
+        (Carrier.PLANNER_TURN, ToolContractDialect.NONE),
+        (Carrier.PLANNER_TURN, ToolContractDialect.OPENAI_STRICT),
+        (Carrier.SENIOR_HATCH, ToolContractDialect.NONE),
+        (Carrier.SENIOR_HATCH, ToolContractDialect.OPENAI_STRICT),
+    ]
     for run in runs:
         strict = run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
         refused, repaired = run.steps
