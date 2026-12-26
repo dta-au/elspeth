@@ -13,6 +13,7 @@ from uuid import UUID
 import pytest
 import structlog
 from sqlalchemy import Engine, insert, select, update
+from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.blobs import BlobQuotaExceededError, IdentityStorageQuotaExceededError
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
@@ -176,7 +177,12 @@ class _LastLookFails:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "last",
-    [SessionStoreWaitEnded(), SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED), OutputStoreAway("away")],
+    [
+        SessionStoreWaitEnded(),
+        SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED),
+        OutputStoreAway("away"),
+        OperationalError("UPDATE", {}, OSError("disk I/O error")),
+    ],
     ids=lambda error: type(error).__name__,
 )
 async def test_a_failed_run_keeps_its_own_error_when_the_last_look_at_its_storage_fails(
@@ -206,8 +212,9 @@ async def test_a_failed_run_keeps_its_own_error_when_the_last_look_at_its_storag
         (None, SessionStoreWaitEnded()),
         (GracefulShutdownError(rows_processed=1, run_id="run"), SessionStoreWaitEnded()),
         (TypeError("the fault of the run itself"), AuditIntegrityError("damaged")),
+        (TypeError("the fault of the run itself"), ValueError("a stored value that cannot be read")),
     ],
-    ids=["the run is complete", "the run was stopped", "the record is damaged"],
+    ids=["the run is complete", "the run was stopped", "the record is damaged", "a stored value is damaged"],
 )
 async def test_the_last_look_at_a_runs_storage_ends_the_worker_when_it_says_more_than_the_run(
     blob_service: BlobServiceImpl,

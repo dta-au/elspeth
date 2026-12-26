@@ -36,7 +36,7 @@ from elspeth.contracts.composer_effect_receipts import (
     UserRequest,
 )
 from elspeth.contracts.enums import CreationModality
-from elspeth.contracts.errors import TIER_1_ERRORS, AuditIntegrityError, GracefulShutdownError, carries_audit_integrity_failure
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, carries_audit_integrity_failure
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
@@ -74,7 +74,9 @@ from elspeth.web.blobs.protocol import (
     names_same_blob,
 )
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.database_clock import database_now
+from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
 from elspeth.web.coordination.quota_authority import (
     QuotaExceeded,
     admit_storage_bytes_on_connection,
@@ -693,6 +695,11 @@ def _fsync_parent_directory(directory: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+# A store gave no answer, or none that this run may use. Any other error of a
+# measurement is an answer: a stored value that cannot be read is damage.
+_NOT_MEASURED: Final = (SessionStoreWaitEnded, SessionOperationFenceLost, SQLAlchemyError, OSError)
 
 
 class OutputStoreAway(OSError):
@@ -3776,8 +3783,8 @@ class BlobServiceImpl:
             finally:
                 try:
                     until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
-                except Exception as unmeasured:
-                    if failure is None or isinstance(unmeasured, TIER_1_ERRORS):
+                except _NOT_MEASURED as unmeasured:
+                    if failure is None:
                         raise
                     # What is reserved stays charged, and the run's end measures it again.
                     slog.warning(
