@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from openai import OpenAIError
 from pydantic import ValidationError as PydanticValidationError
@@ -176,6 +176,16 @@ class _AdvisorCheckpointComposeDeadlineExpired(Exception):
     it to the existing ``ComposerConvergenceError(timeout)`` only after they
     have the authoritative state, turn counters, and persisted-audit status.
     """
+
+
+class AdvisorCallMetadata(TypedDict):
+    """The accounting of one advisor call."""
+
+    model: str
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    cached_prompt_tokens: int | None
+    latency_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,7 +567,7 @@ class AdvisorCheckpointOwner:
         continuation_budget: PlannerContinuationBudget | None = None,
         leave_out_all_earlier: bool = False,
         on_earlier_turn_sent: Callable[[bool], None] | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, AdvisorCallMetadata]:
         """Phone the configured advisor (frontier) model for a hint.
 
         Builds a structured prompt from the composer LLM's stuck-message
@@ -756,7 +766,7 @@ class AdvisorCheckpointOwner:
             guidance = raw_content
             status = ComposerLLMCallStatus.SUCCESS
             usage = token_usage_from_response(response)
-            metadata = {
+            metadata: AdvisorCallMetadata = {
                 "model": safe_response_model(response) or advisor_model,
                 "prompt_tokens": usage.prompt_tokens,
                 "completion_tokens": usage.completion_tokens,
@@ -947,7 +957,7 @@ class AdvisorCheckpointOwner:
         continuation_budget: PlannerContinuationBudget | None = None,
         leave_out_all_earlier: bool = False,
         on_earlier_turn_sent: Callable[[bool], None] | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, AdvisorCallMetadata]:
         return await self._call_advisor_with_audit_body(
             arguments,
             recorder=recorder,
@@ -971,7 +981,7 @@ class AdvisorCheckpointOwner:
         continuation_budget: PlannerContinuationBudget | None = None,
         leave_out_all_earlier: bool = False,
         on_earlier_turn_sent: Callable[[bool], None] | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, AdvisorCallMetadata]:
         if provider_owner is None:
             return await self._call_advisor_with_audit_legacy(
                 arguments,

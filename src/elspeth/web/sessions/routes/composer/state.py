@@ -1216,7 +1216,7 @@ async def revert_state(
     method = request.method
     route = http_route_template(request)
 
-    async def _replay(result: object) -> CompositionStateResponse:
+    async def _replay(result: OperationReceiptResult) -> CompositionStateResponse:
         """Project the stored response for an already-terminal revert.
 
         MUST stay side-effect-free. This runs BEFORE the response-hash

@@ -85,10 +85,6 @@ open_types:
     data: The envelopes of a stored audit row, before they are read as a control message.
     reason: Most rows hold another kind of envelope. The reader looks for its own kind and checks every field of it.
 owed:
-  - data: The arguments of a create_blob call that its model refused.
-    closes_with: The typing of the reads of received arguments.
-    sites:
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_translate_create_blob_error', position: 'read', form: 'key read', boundary: false, count: 2}
   - data: The response data of a composer tool, built by its own handler.
     closes_with: 'The tool contracts: every handler returns its own response model.'
     sites:
@@ -611,7 +607,6 @@ owed:
   - data: A record of the MCP server or of an advisor tool.
     closes_with: The typing of the MCP and advisor tools.
     sites:
-      - {file: src/elspeth/web/composer/advisor_checkpoint.py, context: 'AdvisorCheckpointOwner._call_advisor_with_audit_legacy', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_context.py, context: '_render_schema_for_advisor', position: 'annassign:projection', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: The arguments or the result of a composer tool.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
@@ -620,8 +615,6 @@ owed:
       - {file: src/elspeth/composer_mcp/server.py, context: 'create_server.audited_call', position: 'annassign:result_dict', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/_compose_loop_carriers.py, context: '_AdvisorCallSuccess', position: 'annassign:metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/_compose_loop_carriers.py, context: '_ToolOutcome', position: 'annassign:response', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_checkpoint.py, context: 'AdvisorCheckpointOwner._call_advisor_with_audit', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_checkpoint.py, context: 'AdvisorCheckpointOwner._call_advisor_with_audit_body', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_request.py, context: 'advisor_feedback_payload', position: 'param:payload', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_request.py, context: 'advisor_feedback_payload', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/audit.py, context: '_result_to_audit_payload', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -723,10 +716,6 @@ owed:
       - {file: src/elspeth/web/sessions/proposal_decoder.py, context: '_pipeline_private_arguments_hash', position: 'param:arguments', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'RedactedPipelineArguments', position: 'annassign:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.create_pipeline_composition_proposal', position: 'param:arguments_redacted_json', form: 'Mapping[str, Any]', boundary: false, count: 1}
-  - data: The composer hints of a plugin, a tuple of ComposerHint.
-    closes_with: The typing of the reads of the draft.
-    sites:
-      - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_hints', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
   - data: The data of a run event, one closed record for each kind.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -818,8 +807,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/discovery_response.py, context: '_AdmittedDiscoveryFraming', position: 'annassign:data', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/response_contracts.py, context: 'AdmittedResponse.to_wire', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/source_inspection.py, context: '_encode_inspection_response', position: 'cast', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/source_inspection.py, context: '_encode_inspection_response', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: The stored answer of a composer tool, read by fixed names.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
@@ -848,7 +835,6 @@ owed:
   - data: What a plugin class of ELSPETH declares for the Composer.
     closes_with: The typing of the reads of the draft.
     sites:
-      - {file: src/elspeth/web/catalog/knob_schema.py, context: '_composer_extras', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/knob_schema.py, context: 'lower_discriminated_to_knob_schema', position: 'cast', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/service.py, context: 'CatalogServiceImpl._knob_schema', position: 'cast', form: 'erasure:Any', boundary: false, count: 1}
   - data: The failure route of a source, laid beside its options for one check.
@@ -957,8 +943,6 @@ owed:
       - {file: src/elspeth/web/execution/routes.py, context: 'create_execution_router.get_run_output_content', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/composer_async_worker.py, context: 'ComposerAsyncWorker._verify_terminal_before_release', position: 'param:terminal', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_reject_fabricated_secret_literals', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/composer/state.py, context: 'revert_state._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/sessions.py, context: 'register_session_routes.fork_from_message._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
   - data: The error body of a run route.
     closes_with: The typing of the web services outside the Composer.
     sites:
@@ -1164,6 +1148,9 @@ reasons:
       - {file: src/elspeth/web/catalog/knob_schema.py, context: '_unwrap_annotated', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/knob_schema.py, context: '_unwrap_optional', position: 'param:annotation', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/catalog/knob_schema.py, context: '_unwrap_optional', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
+  - reason: The extras of a field, as the library hands them; the four readers check each key.
+    sites:
+      - {file: src/elspeth/web/catalog/knob_schema.py, context: '_composer_extras', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - reason: Plugin options without the profile name; the plugin decides the keys, the operator profile adds the private ones.
     sites:
       - {file: src/elspeth/web/catalog/policy_view.py, context: 'PolicyCatalogView.lower_operator_profile_options', position: 'param:safe_options', form: 'dict[str, object]', boundary: false, count: 1}
@@ -1875,6 +1862,7 @@ reasons:
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: '_prohibited', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: '_record', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: '_secret', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_hints', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: '_text', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: '_texts', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/inventory_response_contracts.py, context: 'parse_plugin_index', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
@@ -2616,7 +2604,7 @@ reasons:
       - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_snapshot', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: 'read_plugin_schema_wire', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: 'read_schema_secret_requirements_wire', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - reason: Shape checker (text, texts, tuple) of the schema answer reader; any value may come in, the wrong shape is refused.
+  - reason: Shape checker of the plugin schema answer. A field of one of our own schema records comes in, a list held as a tuple, or for _text also a text of the wire form; any other shape is refused.
     sites:
       - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_text', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_generation_schema_response.py, context: '_texts', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
@@ -2698,6 +2686,9 @@ reasons:
       - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_PluginAssistanceExamplePayload', position: 'annassign:after', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_PluginAssistanceExamplePayload', position: 'annassign:before', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_generation_responses.py, context: '_encode_example_side', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
+  - reason: The arguments the model sent, after CreateBlobArgumentsModel refused them. Only mime_type is read, only as text, to word the refusal.
+    sites:
+      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_translate_create_blob_error', position: 'read', form: 'key read', boundary: false, count: 2}
   - reason: Takes the built answer, gives the typed record or refuses.
     sites:
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_admit_audit_info', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}

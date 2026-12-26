@@ -797,7 +797,7 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 1
   src/elspeth/web/composer/advisor_checkpoint.py:
-    dict[str, Any]: 4
+    dict[str, Any]: 1
   src/elspeth/web/composer/advisor_context.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 1
@@ -1168,8 +1168,8 @@ totals:
   PluginOptions: 2
   UnparsedObject: 7
   boundary: 69
-  dict[str, Any]: 794
+  dict[str, Any]: 791
   dict[str, object]: 378
   mapping[str, JsonValue]: 207
   mapping[str, wider Any]: 18
-  soft: 2196
+  soft: 2193

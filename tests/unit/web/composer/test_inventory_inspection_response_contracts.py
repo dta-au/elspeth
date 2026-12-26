@@ -7,13 +7,14 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, get_type_hints
 from unittest.mock import MagicMock
 
 import pytest
 from pydantic import BaseModel, JsonValue
 from sqlalchemy import Engine
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration
@@ -24,7 +25,15 @@ from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer._response_json import encode_response_json, parse_frozen_response_json, parse_response_json
 from elspeth.web.composer.discovery_cache import pydantic_default
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
-from elspeth.web.composer.source_inspection import SOURCE_INSPECTION_RESPONSE_CONTRACT, facts_to_dict, inspect_blob_content
+from elspeth.web.composer.source_inspection import (
+    SOURCE_INSPECTION_RESPONSE_CONTRACT,
+    InferredType,
+    SourceIdentityWire,
+    SourceInspectionWire,
+    SourceKind,
+    facts_to_dict,
+    inspect_blob_content,
+)
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import sources, transforms
 from elspeth.web.composer.tools._common import ToolContext
@@ -102,6 +111,27 @@ def test_inspection_real_handler_preserves_baseline_bytes(tmp_path: Path, monkey
     assert result.success
     assert sources._INSPECT_SOURCE_DECLARATION.response_contract is SOURCE_INSPECTION_RESPONSE_CONTRACT
     admitted = SOURCE_INSPECTION_RESPONSE_CONTRACT.admit(result.data)
+    wire = admitted.to_wire()
+    assert get_type_hints(SOURCE_INSPECTION_RESPONSE_CONTRACT.encode)["return"] is SourceInspectionWire
+    assert list(SourceInspectionWire.__annotations__) == list(wire)
+    assert get_type_hints(SourceInspectionWire) == {
+        "source_kind": SourceKind,
+        "redacted_identity": SourceIdentityWire,
+        "byte_range_inspected": list[int],
+        "sample_row_count": int,
+        "observed_headers": list[str] | None,
+        "inferred_types": dict[str, InferredType] | None,
+        "url_candidates": list[str],
+        "warnings": list[str],
+        "runtime_headers": list[str] | None,
+        "field_name_mapping": dict[str, str] | None,
+    }
+    assert list(SourceIdentityWire.__annotations__) == list(wire["redacted_identity"])
+    assert set(get_type_hints(SourceIdentityWire).values()) == {str}
+    assert resolve_payload_schema_key_sets(SourceIdentityWire) == (
+        {"filename", "mime_type", "byte_size"},
+        {"blob_id", "content_hash_prefix"},
+    )
     assert json.dumps(admitted.to_wire()) == _GOLDEN_INSPECTION
     assert json.dumps(admitted.readmit(SOURCE_INSPECTION_RESPONSE_CONTRACT).to_wire()) == _GOLDEN_INSPECTION
 

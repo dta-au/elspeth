@@ -8,7 +8,7 @@ import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 from unittest.mock import MagicMock
 
 import litellm
@@ -21,7 +21,7 @@ from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResul
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import advisor_context, provider_gateway
-from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
+from elspeth.web.composer.advisor_checkpoint import AdvisorCallMetadata, AdvisorCheckpointOwner
 from elspeth.web.composer.advisor_context import AdvisorContextRequest
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
@@ -271,6 +271,15 @@ async def test_marked_payload_native_usage_and_continuation_cost_are_retained(
     with composer_quota_scope(service, context):
         guidance, metadata = await owner._call_advisor_with_audit(_arguments("reactive"), recorder=recorder, continuation_budget=budget)
     assert guidance == "Actual provider advice."
+    assert list(metadata) == ["model", "prompt_tokens", "completion_tokens", "cached_prompt_tokens", "latency_ms"]
+    assert list(AdvisorCallMetadata.__annotations__) == list(metadata)
+    assert get_type_hints(AdvisorCallMetadata) == {
+        "model": str,
+        "prompt_tokens": int | None,
+        "completion_tokens": int | None,
+        "cached_prompt_tokens": int | None,
+        "latency_ms": int,
+    }
     assert len(recorder.llm_calls) == 1
     call = recorder.llm_calls[0]
     assert call.private_request is not None and call.private_request.disposition == "retained"
