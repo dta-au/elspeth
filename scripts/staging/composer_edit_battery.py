@@ -153,7 +153,7 @@ from scripts.staging.opslib import (
     token_expiry,
     validate_base_url,
 )
-from scripts.staging.repair_copied_prompt_reviews import prompt_surface
+from scripts.staging.repair_copied_prompt_reviews import prompt_surface, shown_prompt
 from scripts.staging.structural_cycle import Position
 from scripts.staging.turn_evidence import UNAVAILABLE_FROM_API, operation_rows, shed_state, shed_this_turn, turn_evidence
 
@@ -760,7 +760,7 @@ class EditBattery:
             if snapshot["is_live_review"] is not True or approve["node"] not in nodes:
                 raise OperationFailed(f"review {event['id']} for {approve['node']} is not a live review of a node in the graph")
             surface = prompt_surface(nodes[approve["node"]]["options"])
-            if differences(snapshot["authored_surface"], surface):
+            if differences(shown_prompt(snapshot["authored_surface"]), surface):
                 raise OperationFailed(f"review {event['id']} does not show the node's current prompt; not approved")
             bindings = require_list(snapshot["bindings"], "bindings")
             if sorted(binding["blob_id"] for binding in bindings) != sorted(marker["blob_ref"] for marker in blob_markers(surface)):

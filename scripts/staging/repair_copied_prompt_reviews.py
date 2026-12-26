@@ -25,7 +25,8 @@ Safety properties (named by tests in
 * Before resolving a review it checks: the review is live; its surface holds
   only prompt text slots (``prompt_template``, ``system_prompt``,
   ``queries``), each inline text or an ``inline_content`` file marker, and
-  the settings beside them (``input_fields``, ``query_input_mode``) -- a
+  the settings beside them (``input_fields``, ``query_input_mode`` and the
+  ``prompt_request`` lines, whose options must equal the source node's) -- a
   structured (``prompt_template_parts``) or otherwise unshowable surface is
   refused; the surface equals the node's current prompt options; its bindings
   are exactly the file markers in that surface; each bound file downloads from
@@ -82,6 +83,8 @@ from scripts.staging.opslib import (
 )
 
 PROMPT_KEYS = ("prompt_template", "system_prompt", "queries", "query_input_mode")
+PROMPT_REQUEST_KEY = "prompt_request"
+REQUEST_OPTION_KEYS = ("lookup", "image_inputs", "required_input_fields", "output_fields", "response_format")
 INLINE_CONTENT = "inline_content"
 CHECKPOINT_KEYS = frozenset({"version", "session_id", "source_session_id", "before", "history_before", "resolved"})
 CHECKPOINT_VERSION = 2
@@ -94,6 +97,23 @@ def checkpoint_name(session_id: str) -> str:
 
 def prompt_surface(options: Mapping[str, Any]) -> JsonObject:
     return {key: copy.deepcopy(options[key]) for key in PROMPT_KEYS if key in options}
+
+
+def shown_prompt(authored: Mapping[str, Any]) -> JsonObject:
+    """A snapshot's surface without its ``prompt_request`` lines: the part that holds node options as they stand."""
+    return {key: value for key, value in authored.items() if key != PROMPT_REQUEST_KEY}
+
+
+def request_options(options: Mapping[str, Any]) -> JsonObject:
+    """The options behind the ``prompt_request`` lines, each file by its hash alone, for comparison across sessions."""
+
+    def without_file_ids(value: object) -> object:
+        if type(value) is dict:
+            is_file = "blob_ref" in value and "sha256" in value
+            return {key: without_file_ids(item) for key, item in value.items() if not (is_file and key == "blob_ref")}
+        return [without_file_ids(item) for item in value] if type(value) is list else value
+
+    return {key: without_file_ids(options[key]) for key in REQUEST_OPTION_KEYS if key in options}
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,7 +275,8 @@ def check_review(
     node_id = prompt["node_id"]
     if node_id not in nodes:
         raise OperationFailed(f"review {event['id']} names a node that is not in the graph")
-    authored = require_dict(prompt["authored_surface"], "authored surface")
+    authored_surface = require_dict(prompt["authored_surface"], "authored surface")
+    authored = shown_prompt(authored_surface)
     unshowable = sorted(set(authored) - set(PROMPT_KEYS))
     if unshowable or not authored:
         raise OperationFailed(f"review {event['id']} covers {unshowable or 'no prompt text'}; this tool cannot show and verify it")
@@ -300,6 +321,8 @@ def check_review(
         raise OperationFailed(
             f"review {event['id']} prompt for {node_id} is not byte-for-byte the source session's prompt for that node; not resolved"
         )
+    if differences(request_options(source.nodes[node_id]["options"]), request_options(nodes[node_id]["options"])):
+        raise OperationFailed(f"review {event['id']} for {node_id} covers other options beside the prompt than the source session")
     shown: list[JsonObject] = []
     for field_path, value in slots:
         if type(value) is str:
@@ -316,6 +339,9 @@ def check_review(
                 }
             )
     shown.extend(surface_settings(surface))
+    if PROMPT_REQUEST_KEY in authored_surface:
+        for entry in require_list(authored_surface[PROMPT_REQUEST_KEY], "prompt request"):
+            shown.append({"field_path": f"{PROMPT_REQUEST_KEY}.{entry['name']}", "form": "setting", "text": entry["line"]})
     return ReviewEvidence(event_id=event["id"], node_id=node_id, anchor=prompt["anchor"], slots=tuple(shown))
 
 

@@ -1122,6 +1122,30 @@ describe("AcknowledgementCard — snapshot rendering", () => {
     expect(screen.queryByText("View original template")).toBeNull();
   });
 
+  it.each([
+    ["Rate {{ row.text }}.", { prompt_template: "Rate {{ row.text }}." }, "Prompt template:\nRate {{ row.text }}."],
+    [
+      "Rate {{ row.text }}.",
+      { system_prompt: "Be brief.", prompt_template: "Rate {{ row.text }}." },
+      "System prompt:\nBe brief.\n\nPrompt template:\nRate {{ row.text }}.",
+    ],
+  ])("shows what the model receives beside the prompt text, under its own heading", async (prompt, surface, draft) => {
+    const user = userEvent.setup();
+    const line = 'Images sent with the prompt: "photo" (png).';
+    renderCard(makeEvent({ kind: "llm_prompt_template", llm_draft: `${draft}\n\nBeside the prompt text:\n${line}` }), {
+      showAmend: false,
+      promptSurface: { ...surface, prompt_request: [{ name: "image_inputs", content_hash: "c".repeat(64), line }] },
+    });
+    await user.click(screen.getByRole("button", { name: "View prompt" }));
+
+    const region = await screen.findByRole("region", { name: /prompt template review/i });
+    const heading = await screen.findByText("Beside the prompt text:");
+    expect(heading.nextElementSibling?.textContent).toBe(line);
+    expect([...region.querySelectorAll("pre.ack-card-prompt-pre")].map((element) => element.textContent)).toContain(prompt);
+    // The card shows all of the draft, so there is no second copy of it.
+    expect(screen.queryByText("View original template")).toBeNull();
+  });
+
   it("multi-query card: renders every query and the node-level template, in a scrolling region", async () => {
     // The bounded staging-time draft omits queries the review anchor covers;
     // the card must show the live, complete surface instead.

@@ -8,7 +8,7 @@ admitted to execution.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -24,9 +24,12 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     InterpretationRequirement,
     PromptPart,
+    PromptRequestItem,
+    PromptRequestPayload,
     _prompt_parts,
     approved_prompt_artifact_hash_from_options,
     parse_interpretation_requirements,
+    prompt_request_items_from_options,
 )
 
 if TYPE_CHECKING:
@@ -39,6 +42,11 @@ PROMPT_FILE_CHANGED_MESSAGE = "This prompt file changed since it was reviewed; r
 # frozen parts skeleton and the requirement linkage of each slot (never a slot
 # value, status, draft or accepted value); the anchor covers all of it.
 PROMPT_SURFACE_OPTION_KEYS = ("prompt_template", "system_prompt", "queries", "query_input_mode")
+# What the model receives beside those texts: one entry per
+# ``PromptRequestItem``, its content by hash and the line the card shows. The
+# key is absent when there is nothing beside the texts.
+PROMPT_REQUEST_KEY = "prompt_request"
+_PROMPT_REQUEST_ENTRY_KEYS = {"name", "content_hash", "line"}
 _PART_KEYS = {"text": {"kind", "text"}, "interpretation_ref": {"kind", "requirement_id"}}
 _REQUIREMENT_SKELETON_KEYS = {"id", "event_id", "user_term"}
 
@@ -171,6 +179,8 @@ def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapsh
         # A snapshot from before the skeleton existed has neither key and verifies.
         if has_parts:
             _verify_review_skeleton(surface[PROMPT_TEMPLATE_PARTS_KEY], surface[INTERPRETATION_REQUIREMENTS_KEY])
+        if PROMPT_REQUEST_KEY in surface:
+            _verify_prompt_request(surface[PROMPT_REQUEST_KEY])
         resolved_surface = {key: deep_thaw(slot) for key, slot in value["authored_surface"].items() if key in PROMPT_SURFACE_OPTION_KEYS}
         marker_paths = {path for path, slot in _surface_slots(value["authored_surface"]) if is_widened_blob_ref(slot) is not None}
         if marker_paths != {binding.field_path for binding in bindings}:
@@ -259,6 +269,20 @@ def _verify_review_skeleton(parts: object, requirements: object) -> None:
         raise ValueError("prompt review requirement skeleton does not match the slots")
 
 
+def prompt_request_surface(items: Sequence[PromptRequestItem]) -> dict[str, list[PromptRequestPayload]]:
+    """The part of a card's surface that holds what is sent beside the texts; empty without any item."""
+    return {PROMPT_REQUEST_KEY: [item.payload() for item in items]} if items else {}
+
+
+def _verify_prompt_request(entries: object) -> None:
+    """A persisted entry holds a name, a hash and a line only: no value of the option can ride in it."""
+    if type(entries) is not list or not entries:
+        raise ValueError("prompt review request entries are not a filled list")
+    for entry in entries:
+        if type(entry) is not dict or set(entry) != _PROMPT_REQUEST_ENTRY_KEYS or any(type(value) is not str for value in entry.values()):
+            raise ValueError("prompt review request entry has an unexpected shape")
+
+
 def _surface_slots(options: Mapping[str, Any]) -> list[tuple[str, object]]:
     slots: list[tuple[str, object]] = []
     for key in ("prompt_template", "system_prompt"):
@@ -324,6 +348,7 @@ def resolve_prompt_review_snapshot(
     approval must name.
     """
     authored_surface = {key: deep_thaw(options[key]) for key in PROMPT_SURFACE_OPTION_KEYS if key in options}
+    authored_surface.update(prompt_request_surface(prompt_request_items_from_options(options)))
     parts = _prompt_parts(options)
     if parts is not None:
         part_rows, requirement_rows = _review_skeleton(parts, parse_interpretation_requirements(options))

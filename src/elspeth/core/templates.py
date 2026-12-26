@@ -105,6 +105,7 @@ __all__ = [
     "extract_jinja2_fields_with_details",
     "extract_jinja2_fields_with_names",
     "template_loads_name",
+    "template_uses_whole_row",
 ]
 
 DYNAMIC_ROW_FIELD = "<dynamic-row-field>"
@@ -211,6 +212,21 @@ def template_loads_name(template_string: str, name: str) -> bool:
     return name in meta.find_undeclared_variables(ast)
 
 
+def template_uses_whole_row(template_string: str, *, row_attribute: str | None = None) -> bool:
+    """Whether the template uses ``row`` in any way other than reading one field by its written name.
+
+    ``row.x``, ``row['x']`` and ``row.get('x')`` name the field they read, so
+    ``extract_jinja2_field_usage`` lists it. Every other use (``row | tojson``,
+    ``dict(row)``, ``row[key]``, ``{% set r = row %}``) can hand on fields the
+    text does not name. The answer is by form alone, so it errs towards
+    ``True``. With ``row_attribute`` the row nested there counts as well as
+    ``row`` itself, which holds it. Raises ``TemplateSyntaxError`` for text
+    that does not parse.
+    """
+    validate_jinja_source(template_string)
+    return _cached_template_uses_whole_row(template_string, row_attribute)
+
+
 _ATTRIBUTE_KEYWORD_FILTERS: frozenset[str] = frozenset({"map", "join", "sort", "unique", "sum", "min", "max"})
 _ATTRIBUTE_POSITIONAL_FILTERS: frozenset[str] = frozenset({"selectattr", "rejectattr", "groupby"})
 # Largest template the parser is given, in UTF-8 bytes. The node, depth and
@@ -218,30 +234,30 @@ _ATTRIBUTE_POSITIONAL_FILTERS: frozenset[str] = frozenset({"selectattr", "reject
 # sets how long a refusal can take: about 3.2 ms per KB, 0.2 s at this value
 # (measured 2026-11-21 in the template-bound sizing study, against 0.05 s at the
 # old 16 KiB). An ordinary prompt of this size costs about 5 ms to compile and
-# 7 ms per row to render; about 16,000 tokens. The memory the three analysis
+# 7 ms per row to render; about 16,000 tokens. The memory the four analysis
 # caches below keep does not grow with this value: they share one byte budget.
 # What grows with it is the time to refuse. One constant for every template the engine
 # parses: LLM transform prompts and query templates, RAG query templates
 # (plugins/transforms/rag), LLM-source prompts (plugins/sources/llm) and the
 # Azure blob sink's path templates (plugins/sinks/azure_blob_sink.py).
 MAX_JINJA_TEMPLATE_BYTES = 64 * 1024
-# Entry bound of the three template-analysis caches below. Validation walks a
+# Entry bound of the four template-analysis caches below. Validation walks a
 # graph's templates in the same order every time, and an LRU smaller than that
 # walk misses on every call: at 128 a 400-template walk scored 0 hits on its
 # second pass (measured 2026-11-20). The bound covers one walk of the largest
 # plausible graph, 50 LLM steps x 64 queries plus their prompts (~3,250 texts),
 # each analysed with and without ``row_attribute`` (~6,500 keys). It applies to
-# each cache; the memory all three keep is bounded by the byte budget below.
+# each cache; the memory all four keep is bounded by the byte budget below.
 _TEMPLATE_ANALYSIS_CACHE_ENTRIES = 8192
-# The one byte budget the three caches share, in PROCESS bytes as
+# The one byte budget the four caches share, in PROCESS bytes as
 # ``sys.getsizeof`` reports them, not UTF-8 bytes: a template holding one
 # character outside the BMP is stored at 4 bytes per character, so a 64 KiB
 # UTF-8 template can occupy 256 KiB (262,192 bytes measured). Counted: each
 # entry's bookkeeping, its value (the field set and every name in it; a wide
 # template's set can be ~8x its own text, 513 KB for a 64 KB template naming
 # 5,508 fields, measured), and each key object ONCE, however many entries in
-# however many caches hold it. The three caches key on the caller's own
-# ``str``, so one text analysed by all three, with and without
+# however many caches hold it. The four caches key on the caller's own
+# ``str``, so one text analysed by all four, with and without
 # ``row_attribute``, is counted once. Not counted: memory the caller would hold
 # anyway. Over-counted, which only makes the bound conservative: interned or
 # shared names inside values, and key objects such as ``"row"`` that outlive
@@ -251,11 +267,11 @@ _TEMPLATE_ANALYSIS_CACHE_ENTRIES = 8192
 # (``BLOB_INLINE_AGGREGATE_BYTE_CAP``, going to 4 MiB) plus its inline YAML
 # (``MAX_IN_MEMORY_PIPELINE_YAML_BYTES``, 2 MiB), ~6 MiB of UTF-8, at most
 # ~24 MiB in memory at 4 bytes per character and counted once. Bookkeeping and
-# ordinary values add at most ~3 x 8,192 entries x ~0.75 KiB (measured), ~18 MiB.
-# So one worst-case walk costs ~42 MiB, and 128 MiB holds three of them (several
+# ordinary values add at most ~4 x 8,192 entries x ~0.75 KiB (measured), ~24 MiB.
+# So one worst-case walk costs ~48 MiB, and 128 MiB holds two of them (several
 # sessions or prompt versions) with the second pass still hitting. 128 MiB is
-# also the most the three caches together retain, by this estimate; per-cache
-# budgets would count shared text up to four times and allow 3 x the budget.
+# also the most the four caches together retain, by this estimate; per-cache
+# budgets would count shared text up to four times and allow 4 x the budget.
 # A pipeline of maximally wide templates (values ~8x text) cannot be held
 # whole: its walk misses and re-analyses, but memory stays bounded.
 _TEMPLATE_ANALYSIS_BUDGET_BYTES = 128 * 1024 * 1024
@@ -304,7 +320,7 @@ class _HeldObject:
 
 
 class _TemplateAnalysisBudget:
-    """The byte budget the three template-analysis caches share, and the one lock that guards it and them.
+    """The byte budget the four template-analysis caches share, and the one lock that guards it and them.
 
     ``order`` holds every entry of every cache, least recently used first;
     over budget, the oldest entry anywhere is evicted. ``held`` counts each
@@ -427,6 +443,10 @@ def _template_analysis_cache[*Ts, R](
 
 
 def _no_value_bytes(_value: None) -> int:
+    return 0
+
+
+def _flag_bytes(_value: bool) -> int:
     return 0
 
 
@@ -699,6 +719,30 @@ def _cached_jinja2_context_fields(template_string: str, namespace: str, row_attr
     ast = _create_field_extraction_environment().parse(template_string)
     ast = _NestedRowRoot(namespace, row_attribute, _nested_row_root(namespace, row_attribute)).visit(ast)
     return _field_usage(ast, namespace).fields
+
+
+@_template_analysis_cache(_flag_bytes)
+def _cached_template_uses_whole_row(template_string: str, row_attribute: str | None) -> bool:
+    """Reuse the answer for exact text; source admission runs first."""
+    ast: Node = _create_field_extraction_environment().parse(template_string)
+    roots = {"row"}
+    if row_attribute is not None:
+        root = _nested_row_root("row", row_attribute)
+        ast = _NestedRowRoot("row", row_attribute, root).visit(ast)
+        roots.add(root)
+
+    def names_a_field(argument: Node) -> bool:
+        return isinstance(argument, Const) and isinstance(argument.value, str)
+
+    field_reads = [node.node for node in ast.find_all(Getattr) if node.attr not in TEMPLATE_ROW_METHODS]
+    field_reads += [node.node for node in ast.find_all(Getitem) if names_a_field(node.arg)]
+    field_reads += [
+        node.node.node
+        for node in ast.find_all(Call)
+        if isinstance(node.node, Getattr) and node.node.attr in TEMPLATE_ROW_METHODS and node.args and names_a_field(node.args[0])
+    ]
+    by_name = {id(node) for node in field_reads}
+    return any(node.name in roots and node.ctx == "load" and id(node) not in by_name for node in ast.find_all(Name))
 
 
 def _nested_row_root(namespace: str, row_attribute: str) -> str:

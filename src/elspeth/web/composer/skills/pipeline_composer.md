@@ -1091,7 +1091,10 @@ template). Use a named queries list and `query_input_mode: ordered` when later
 queries consume earlier validated outputs; bind those exact published names in
 the later query's `input_fields`. The prompt review shows each query's
 `input_fields`, so another field behind a variable, or a change of
-`query_input_mode`, puts the prompt before the user again. Keep separate nodes where different system
+`query_input_mode`, puts the prompt before the user again. So does, on any LLM
+node, a change of `lookup`, `image_inputs`, `output_fields` or
+`response_format`, or of the row fields that a template which passes on the
+whole row can read. Keep separate nodes where different system
 roles, model settings, intervening checks or error/checkpoint boundaries are
 required. Grouping still makes a separate model call for each query.
 The system prompt states the LLM's role and task constraints. The user template

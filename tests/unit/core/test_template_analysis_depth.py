@@ -38,6 +38,7 @@ ANALYSES: dict[str, Callable[[str], object]] = {
     "fields": templates.extract_jinja2_fields,
     "context-fields": lambda text: templates.extract_jinja2_context_fields(text, row_attribute="source_row"),
     "loads-row": lambda text: templates.template_loads_name(text, "row"),
+    "whole-row": lambda text: templates.template_uses_whole_row(text, row_attribute="source_row"),
 }
 
 

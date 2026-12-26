@@ -976,7 +976,7 @@ files:
     dict[str, Any]: 5
   src/elspeth/web/interpretation_state.py:
     Mapping[str, Any]: 19
-    boundary: 9
+    boundary: 10
     dict[str, Any]: 6
   src/elspeth/web/plugin_policy/coverage.py:
     Mapping[str, object]: 3
@@ -1063,7 +1063,7 @@ totals:
   Mapping[str, Any]: 730
   Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
-  boundary: 67
+  boundary: 68
   dict[str, Any]: 882
   dict[str, object]: 385
   soft: 2326

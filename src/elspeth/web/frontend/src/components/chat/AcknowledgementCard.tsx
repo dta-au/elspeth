@@ -33,6 +33,7 @@ import { CodeBlock } from "./CodeBlock";
 import { DecisionMatterBody } from "./DecisionMatterBody";
 import {
   PENDING_INTERPRETATION_DISPLAY_TEXT,
+  PROMPT_REQUEST_HEADING,
   promptReviewDisplay,
   promptReviewIsUserSuppliedFiles,
   promptSlotDefinitionLabel,
@@ -676,9 +677,15 @@ export function AcknowledgementCard({
   // The event's bounded llm_draft stays reachable behind a secondary "View
   // original template" disclosure, shown only when it differs from the
   // snapshot render.
-  const reviewedDisplayText = promptDisplay?.systemPrompt !== undefined && promptDisplay.systemPrompt !== null
+  const besideText = promptDisplay?.beside !== undefined
+    ? `\n\n${PROMPT_REQUEST_HEADING}\n${promptDisplay.beside.join("\n")}`
+    : "";
+  const reviewedPromptText = promptDisplay?.systemPrompt !== undefined && promptDisplay.systemPrompt !== null
     ? `System prompt:\n${promptDisplay.systemPrompt}\n\nPrompt template:\n${promptDisplay.text}`
-    : (promptDisplay?.text ?? "");
+    : promptDisplay?.systemPrompt === null && besideText !== ""
+      ? `Prompt template:\n${promptDisplay.text}`
+      : (promptDisplay?.text ?? "");
+  const reviewedDisplayText = reviewedPromptText + besideText;
   const showOriginalTemplate =
     promptReview.status === "ready" && promptDisplay !== null && llmDraft !== "" && reviewedDisplayText !== llmDraft;
   const promptGateReason =
@@ -801,6 +808,13 @@ export function AcknowledgementCard({
                 });
               })()}
             </pre>
+            {/* The approval covers these too, so they stand with the prompt. */}
+            {promptDisplay.beside !== undefined && (
+              <>
+                <p className="ack-card-prompt-role">{PROMPT_REQUEST_HEADING}</p>
+                <pre className="ack-card-prompt-pre">{promptDisplay.beside.join("\n")}</pre>
+              </>
+            )}
             {promptReview.status === "ready" && (() => {
               const surface = promptReview.snapshot.authored_surface;
               const queries = promptQueryEntries(surface.queries).filter((query) => typeof query.entry.template === "string");

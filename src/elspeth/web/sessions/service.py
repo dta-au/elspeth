@@ -152,6 +152,7 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.interpretation_state import (
     EarlierReleaseStoredDataError,
     StoredDecisionReviewRef,
+    prompt_request_items_from_options,
     refuse_unregistered_stored_decision_review,
     refuse_unregistered_stored_decision_review_refs,
 )
@@ -332,10 +333,12 @@ from elspeth.web.sessions.prompt_file_approval import (
     record_prompt_file_card_approvals,
 )
 from elspeth.web.sessions.prompt_file_review import (
+    PROMPT_REQUEST_KEY,
     PROMPT_SURFACE_OPTION_KEYS,
     PromptFileReviewStale,
     PromptReviewSnapshot,
     prompt_file_binding_paths,
+    prompt_request_surface,
     resolve_prompt_review_snapshot,
     verify_prompt_review_snapshot_payload,
 )
@@ -6094,21 +6097,24 @@ class SessionServiceImpl:
                 require_empty_source_column(current.source)
                 current_node = next((node for node in unwrap_state_column(current.nodes) if node["id"] == snapshot.node_id), None)
                 current_surface = (
-                    {key: current_node["options"][key] for key in PROMPT_SURFACE_OPTION_KEYS if key in current_node["options"]}
+                    {
+                        **{key: current_node["options"][key] for key in PROMPT_SURFACE_OPTION_KEYS if key in current_node["options"]},
+                        **prompt_request_surface(prompt_request_items_from_options(current_node["options"])),
+                    }
                     if current_node is not None
                     else None
                 )
                 return {
                     **snapshot.payload(),
                     "event_id": str(event_id),
-                    # Liveness compares the prompt text only: a slot's event
-                    # linkage moves as sibling cards surface, without making
-                    # this prompt a different one.
+                    # Liveness compares the prompt texts and what is sent
+                    # beside them only: a slot's event linkage moves as sibling
+                    # cards surface, without making this prompt a different one.
                     "is_live_review": event.choice == InterpretationChoice.PENDING.value
                     and current_surface
                     == {
                         key: deep_thaw(snapshot.authored_surface[key])
-                        for key in PROMPT_SURFACE_OPTION_KEYS
+                        for key in (*PROMPT_SURFACE_OPTION_KEYS, PROMPT_REQUEST_KEY)
                         if key in snapshot.authored_surface
                     },
                 }

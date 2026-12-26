@@ -20,18 +20,24 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import Any, ClassVar, Final, Literal, NotRequired, TypedDict, final
 
-from pydantic import JsonValue
+from jinja2 import TemplateSyntaxError
+from pydantic import JsonValue, ValidationError
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.field_spelling import header_spelling_canonical
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
+from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_field_usage, template_uses_whole_row
 from elspeth.plugins.infrastructure.manager import untrusted_content_transform_names
+from elspeth.plugins.transforms.llm.base import multi_query_source_row_columns
+from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
+from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
 from elspeth.web.composer.source_demand import (
     SOURCE_DATA_CONTRACT_USER_TERM,
     SourceDemandAnalysisLimitError,
@@ -3385,6 +3391,273 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
     )
 
 
+PROMPT_REQUEST_HASH_DOMAIN: Final[str] = "elspeth.prompt-request-review.v1"
+PROMPT_REQUEST_HEADING: Final[str] = "Beside the prompt text:"
+_PROMPT_REQUEST_LINE_MAX_CHARS: Final[int] = 1000
+_PROMPT_REQUEST_NAME_MAX_CHARS: Final[int] = 80
+_PROMPT_REQUEST_VALUES_MAX_COUNT: Final[int] = 5
+
+
+class PromptRequestPayload(TypedDict):
+    """One :class:`PromptRequestItem` as a stored review snapshot holds it."""
+
+    name: str
+    content_hash: str
+    line: str
+
+
+@dataclass(frozen=True, slots=True)
+class PromptRequestItem:
+    """One option beside the prompt texts that decides what the model receives.
+
+    ``content_hash`` covers the whole value and goes into the review anchor;
+    ``line`` is what the review shows for it. A further option of this kind
+    gets a name here and its item in :func:`prompt_request_items_from_options`;
+    the anchor, the draft, the snapshot and the page take every item.
+    """
+
+    name: Literal["lookup", "image_inputs", "row_fields", "output_fields", "response_format"]
+    content_hash: str
+    line: str
+
+    def payload(self) -> PromptRequestPayload:
+        return PromptRequestPayload(name=self.name, content_hash=self.content_hash, line=self.line)
+
+
+def prompt_request_draft_section(items: Sequence[PromptRequestItem]) -> str:
+    """The items as the last section of a review draft, or ``""`` without any."""
+    return "\n".join(["", "", PROMPT_REQUEST_HEADING, *(item.line for item in items)]) if items else ""
+
+
+def _quoted_name(name: str) -> str:
+    """A name inside its own quotes, shortened when it is very long."""
+    shown = name if len(name) <= _PROMPT_REQUEST_NAME_MAX_CHARS else f"{name[:_PROMPT_REQUEST_NAME_MAX_CHARS]}…"
+    return json.dumps(shown, ensure_ascii=False)
+
+
+def _listed_line(intro: str, parts: Sequence[str]) -> str:
+    """``intro`` and as many ``parts`` as fit one bounded line; it says how many do not."""
+    shown: list[str] = []
+    length = len(intro)
+    for part in parts:
+        length += len(part) + 2
+        if shown and length > _PROMPT_REQUEST_LINE_MAX_CHARS:
+            return f"{intro}{', '.join(shown)}, and {len(parts) - len(shown)} more not listed; the review attests all of them."
+        shown.append(part)
+    return f"{intro}{', '.join(shown)}."
+
+
+def _lookup_value_size(value: object) -> str:
+    """What stands behind one lookup name: the file it is read from, or its size."""
+    marker = is_widened_blob_ref(value)
+    if marker is not None and marker.mode == "inline_content":
+        return f"file {marker.blob_id}, SHA-256 {marker.sha256}"
+    return f"{len(value if type(value) is str else json.dumps(value, ensure_ascii=False))} characters"
+
+
+def _lookup_line(lookup: object) -> str:
+    if type(lookup) is not dict or is_widened_blob_ref(lookup) is not None:
+        return f"Lookup data the prompt can use: {_lookup_value_size(lookup)}."
+    return _listed_line(
+        "Lookup data the prompt can use: ",
+        [f"{_quoted_name(str(name))} ({_lookup_value_size(value)})" for name, value in lookup.items()],
+    )
+
+
+def _image_input_text(entry: object) -> str:
+    try:
+        image = ImageInputConfig.model_validate(entry)
+    except ValidationError:
+        return "(an entry that plugin validation rejects)"
+    kind = image.format if image.format is not None else f"type from field {_quoted_name(image.format_field or '')}"
+    return f"{_quoted_name(image.field)} ({kind}{'' if image.required else ', left out when the row has none'})"
+
+
+def _output_field_text(entry: object) -> str:
+    try:
+        field = OutputFieldConfig.model_validate(entry)
+    except ValidationError:
+        return "(an entry that plugin validation rejects)"
+    kind = str(field.type.value)
+    if field.values:
+        shown = [_quoted_name(value) for value in field.values[:_PROMPT_REQUEST_VALUES_MAX_COUNT]]
+        more = len(field.values) - len(shown)
+        kind = f"one of {', '.join(shown)}{f' and {more} more' if more else ''}"
+    return f"{_quoted_name(field.suffix)} ({kind}{', or null' if field.nullable else ''})"
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class _AskedAnswer:
+    """The answer options of one query, or of a step without queries (``query`` is ``None``), as they stand."""
+
+    query: str | None
+    output_fields: object
+    response_format: object
+
+
+def _answer_items(answers: Sequence[_AskedAnswer]) -> list[PromptRequestItem]:
+    """What the model is told about the form of its answer.
+
+    Without ``output_fields`` nothing is sent, whatever ``response_format``
+    says. The fields go to the model in their order. With several queries each
+    query states its own.
+    """
+    fields: list[tuple[str, object]] = []
+    formats: list[tuple[str, object]] = []
+    field_parts: list[str] = []
+    format_parts: list[str] = []
+    for answer in answers:
+        declared = answer.output_fields
+        if declared is None or declared == []:
+            continue
+        name = "" if answer.query is None else answer.query
+        intro = "" if answer.query is None else f"{_quoted_name(answer.query)}: "
+        fields.append((name, declared))
+        field_parts.extend(f"{intro}{_output_field_text(entry)}" for entry in (declared if type(declared) is list else [declared]))
+        if answer.response_format != "standard":
+            formats.append((name, answer.response_format))
+            told = "enforced by the provider" if answer.response_format == "structured" else "(a value that plugin validation rejects)"
+            format_parts.append(f"{intro}{told}")
+    items: list[PromptRequestItem] = []
+    if fields:
+        items.append(
+            PromptRequestItem(
+                name="output_fields",
+                content_hash=stable_hash(fields),
+                line=_listed_line("Answer fields the model is asked for: ", field_parts),
+            )
+        )
+    if formats:
+        items.append(
+            PromptRequestItem(name="response_format", content_hash=stable_hash(formats), line=_listed_line("Answer format: ", format_parts))
+        )
+    return items
+
+
+def _template_row_fields(text: object, *, multi_query: bool) -> frozenset[str] | None:
+    """The row fields a template names, or ``None`` when its text is not known here (a file) or does not parse."""
+    if type(text) is not str:
+        return None
+    masked = INTERPRETATION_PLACEHOLDER_RE.sub(" ", text)
+    try:
+        return multi_query_source_row_columns(masked) if multi_query else extract_jinja2_field_usage(masked).fields
+    except (TemplateSyntaxError, TemplateSourceRefusedError):
+        return None
+
+
+def _template_can_read_unnamed_fields(text: object, *, multi_query: bool) -> bool:
+    """Whether a template can hand on row fields it does not name; ``True`` when that is not known here."""
+    if type(text) is not str:
+        return True
+    masked = INTERPRETATION_PLACEHOLDER_RE.sub(" ", text)
+    try:
+        return template_uses_whole_row(masked, row_attribute="source_row" if multi_query else None)
+    except (TemplateSyntaxError, TemplateSourceRefusedError):
+        return True
+
+
+def _row_fields_item(
+    declared: Sequence[object], texts: Sequence[object], columns: Sequence[object], *, multi_query: bool
+) -> PromptRequestItem | None:
+    """The row fields a template can read that neither its text nor the query's ``input_fields`` name.
+
+    ``required_input_fields`` is what a template's ``row`` holds (ADR-051), so
+    a template that hands on the whole row sends every declared field, and all
+    fields under ``[]``, without naming them. A step whose texts name each
+    field they read has no such item, whatever it declares: its text already
+    says what it reads.
+    """
+    if not any(_template_can_read_unnamed_fields(text, multi_query=multi_query) for text in texts):
+        return None
+    names = sorted({name.strip() for name in declared if type(name) is str and name.strip()})
+    named: set[str] = {column for column in columns if type(column) is str}
+    text_known = True
+    for text in dict.fromkeys(text if type(text) is str else None for text in texts):
+        fields = _template_row_fields(text, multi_query=multi_query)
+        if fields is None:
+            text_known = False
+        else:
+            named |= fields
+    covered = named | {header_spelling_canonical(name, names) for name in named}
+    unnamed = [name for name in names if not text_known or name not in covered]
+    if names and not unnamed:
+        return None
+    if not names:
+        line = "The prompt can read every field of the row."
+    else:
+        beside = " beside those it names" if text_known else ""
+        line = _listed_line(f"Row fields the prompt can read{beside}: ", [_quoted_name(name) for name in unnamed])
+    return PromptRequestItem(name="row_fields", content_hash=stable_hash(unnamed), line=line)
+
+
+@trust_boundary(
+    tier=3,
+    source="web-authored llm node options mapping (untrusted lookup, image_inputs, required_input_fields, output_fields, "
+    "response_format and templates)",
+    source_param="options",
+    suppresses=("R1", "R5"),
+    invariant=(
+        "returns owned PromptRequestItem values for the options beside the prompt texts that decide what the model "
+        "receives, and none for a node without a prompt; every present value that is not the documented shape is "
+        "hashed as it stands and named as unreadable, never dropped, except a required_input_fields value that is no "
+        "list, which declares nothing"
+    ),
+    non_raising=True,
+)
+def prompt_request_items_from_options(options: Mapping[str, Any]) -> tuple[PromptRequestItem, ...]:
+    """What the prompt review covers beside the texts of the prompt, in a fixed order.
+
+    The one list behind the review anchor, the review draft, the stored
+    snapshot and the page, so a review never covers something it does not
+    show. Values that send nothing (absent, ``null`` or empty, or a
+    ``response_format`` without ``output_fields``) have no item.
+    """
+    entries = _well_formed_query_entries(options["queries"]) if "queries" in options else ()
+    node_text = options["prompt_template"] if "prompt_template" in options else None
+    if not entries and node_text is None:
+        return ()
+    try:
+        parts = _prompt_parts(options)
+    except (KeyError, TypeError, ValueError):
+        parts = None  # the anchor refuses malformed parts; the draft shows the text that is there
+    if parts is not None:
+        # The skeleton without its slots, so that resolving a term leaves the items as they are.
+        node_text = "".join(part["text"] if part["kind"] == "text" else " " for part in parts)
+    items: list[PromptRequestItem] = []
+    lookup = deep_thaw(options["lookup"]) if "lookup" in options else None
+    if lookup is not None and lookup != {}:
+        items.append(PromptRequestItem(name="lookup", content_hash=stable_hash(lookup), line=_lookup_line(lookup)))
+    images = deep_thaw(options["image_inputs"]) if "image_inputs" in options else None
+    if images is not None and images != []:
+        line = _listed_line(
+            "Images sent with the prompt: ", [_image_input_text(entry) for entry in (images if type(images) is list else [images])]
+        )
+        items.append(PromptRequestItem(name="image_inputs", content_hash=stable_hash(images), line=line))
+    declared = deep_thaw(options["required_input_fields"]) if "required_input_fields" in options else None
+    if type(declared) is list:
+        texts: list[object] = [
+            entry["template"] if "template" in entry and entry["template"] is not None else node_text for _name, entry in entries
+        ]
+        columns: list[object] = []
+        for _name, entry in entries:
+            input_fields = entry["input_fields"] if "input_fields" in entry else None
+            if isinstance(input_fields, Mapping):
+                columns.extend(input_fields.values())
+        row_fields = _row_fields_item(declared, texts or [node_text], columns, multi_query=bool(entries))
+        if row_fields is not None:
+            items.append(row_fields)
+    answers = [
+        _AskedAnswer(
+            query=name,
+            output_fields=deep_thaw(step["output_fields"]) if "output_fields" in step else None,
+            response_format=deep_thaw(step["response_format"]) if "response_format" in step else "standard",
+        )
+        for name, step in (entries or ((None, options),))
+    ]
+    return (*items, *_answer_items(answers))
+
+
 def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | None:
     """Requirement-level anchor for the ``llm_prompt_template`` review.
 
@@ -3397,8 +3670,12 @@ def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | 
     * structured single-prompt node → the ``prompt_structure_hash`` skeleton;
     * unstructured single-prompt node → ``None``; callers use
       ``stable_hash(prompt_template)``.
+
+    A node of any shape with :func:`prompt_request_items_from_options` always
+    has an anchor: the one above with the content hash of every item.
     """
     base_anchor: str | None
+    prompt = options["prompt_template"] if "prompt_template" in options else None
     surface = multi_query_prompt_surface_from_options(options)
     if surface is not None:
         base_anchor = surface.anchor_hash()
@@ -3408,7 +3685,6 @@ def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | 
         if system is None:
             base_anchor = structure
         else:
-            prompt = options["prompt_template"] if "prompt_template" in options else None
             base_anchor = stable_hash(
                 {
                     "domain": "elspeth.single-prompt-review.v1",
@@ -3416,6 +3692,15 @@ def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | 
                     "system_prompt": system,
                 }
             )
+    items = prompt_request_items_from_options(options)
+    if items:
+        base_anchor = stable_hash(
+            {
+                "domain": PROMPT_REQUEST_HASH_DOMAIN,
+                "prompt": base_anchor if base_anchor is not None else stable_hash(deep_thaw(prompt)),
+                "items": [[item.name, item.content_hash] for item in items],
+            }
+        )
 
     # The existing inline domains stay intact. File-backed requirements add
     # the marker identity so a re-point to equal bytes cannot reuse a card.
@@ -3521,6 +3806,8 @@ def prompt_review_draft_from_options(options: Mapping[str, Any]) -> str | None:
     Multi-query nodes review the rendered prompt surface; every other shape
     keeps reviewing ``prompt_template`` itself. A deferred file marker gets a
     bounded label; the full text lives in the event-bound snapshot read.
+    What the model receives beside the texts
+    (:func:`prompt_request_items_from_options`) follows as a last section.
 
     Both shapes stay within ``PROMPT_SURFACE_REVIEW_MAX_CHARS`` so the draft
     always fits the bounded ``llm_draft`` wire field. A single-prompt template
@@ -3550,21 +3837,26 @@ def prompt_review_draft_from_options(options: Mapping[str, Any]) -> str | None:
         marker = is_widened_blob_ref(deep_thaw(entry["template"]))
         if marker is not None and marker.mode == "inline_content":
             file_labels.append(f"queries.{name}.template: file {marker.blob_id} (SHA-256 {marker.sha256})")
+    beside = prompt_request_draft_section(prompt_request_items_from_options(options))
     if file_labels:
-        return "File-backed prompt pending full-content review:\n" + "\n".join(sorted(file_labels))
+        return "File-backed prompt pending full-content review:\n" + "\n".join(sorted(file_labels)) + beside
+    max_chars = PROMPT_SURFACE_REVIEW_MAX_CHARS - len(beside)
     surface = multi_query_prompt_surface_from_options(options)
     if surface is not None:
-        return surface.render_for_review()
+        return surface.render_for_review(max_chars=max_chars) + beside
     prompt_template = options["prompt_template"] if "prompt_template" in options else None
     if not isinstance(prompt_template, str):
         return None
     system_prompt = options["system_prompt"] if "system_prompt" in options else None
     if isinstance(system_prompt, str):
         frame = "System prompt:\n\n\nPrompt template:\n"
-        section_budget = (PROMPT_SURFACE_REVIEW_MAX_CHARS - len(frame)) // 2
+        section_budget = (max_chars - len(frame)) // 2
         system_display = _bounded_single_prompt_review_draft(system_prompt, max_chars=section_budget)
         prompt_display = _bounded_single_prompt_review_draft(prompt_template, max_chars=section_budget)
-        return f"System prompt:\n{system_display}\n\nPrompt template:\n{prompt_display}"
+        return f"System prompt:\n{system_display}\n\nPrompt template:\n{prompt_display}{beside}"
+    if beside:
+        frame = "Prompt template:\n"
+        return frame + _bounded_single_prompt_review_draft(prompt_template, max_chars=max_chars - len(frame)) + beside
     return _bounded_single_prompt_review_draft(prompt_template)
 
 

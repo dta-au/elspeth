@@ -70,6 +70,8 @@ export interface PromptDisplayResult {
   promptTemplateFile?: string;
   /** The text shows an interpretation slot that is reviewed in its own card. */
   hasPendingSlot?: boolean;
+  /** What the model receives beside the prompt text, one line each; the approval covers it. Absent when nothing is. */
+  beside?: string[];
 }
 
 /**
@@ -429,6 +431,27 @@ function fileNames(snapshot: PromptReviewSnapshotResponse): FileNames {
   };
 }
 
+/** The heading over `beside`, as interpretation_state.py PROMPT_REQUEST_HEADING words it in the draft. */
+export const PROMPT_REQUEST_HEADING = "Beside the prompt text:";
+
+/**
+ * The lines of the snapshot's `prompt_request`: what the server names as sent,
+ * or readable, beside the prompt text (lookup data, images, row fields). None
+ * when the key is absent; null when it cannot be read, so that the card
+ * offers no approval over something it does not show.
+ */
+function requestLines(surface: Record<string, unknown>): string[] | null {
+  const entries = surface.prompt_request;
+  if (entries === undefined) return [];
+  if (!Array.isArray(entries)) return null;
+  const lines: string[] = [];
+  for (const entry of entries) {
+    if (!isJsonObject(entry) || typeof entry.line !== "string") return null;
+    lines.push(entry.line);
+  }
+  return lines;
+}
+
 function unavailable(message: string): RenderedSurface {
   return { segments: [{ kind: "text", text: message }], reviewAvailable: false };
 }
@@ -473,14 +496,16 @@ export function promptReviewDisplay(
   eventId: string,
   snapshot: PromptReviewSnapshotResponse,
 ): PromptDisplayResult {
-  const result = renderSnapshot(eventId, snapshot);
+  const lines = requestLines(snapshot.authored_surface);
+  const result = lines === null ? unavailable(UNAVAILABLE_MESSAGE) : renderSnapshot(eventId, snapshot);
   const text = plainText(result.segments);
   if (!result.reviewAvailable) return { ...result, text };
+  const beside = lines !== null && lines.length > 0 ? { beside: lines } : {};
   // The pending-slot wording can appear only in stored text, never in a
   // slot span, so look at the text pieces alone.
   const storedText = result.segments.flatMap((segment) => segment.kind === "text" ? [segment.text] : []);
   const shown = [result.systemPrompt ?? "", ...storedText].join("\n");
-  return { ...result, text, hasPendingSlot: shown.includes(PENDING_INTERPRETATION_DISPLAY_TEXT) };
+  return { ...result, text, ...beside, hasPendingSlot: shown.includes(PENDING_INTERPRETATION_DISPLAY_TEXT) };
 }
 
 function renderSnapshot(

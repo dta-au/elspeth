@@ -61,6 +61,24 @@ describe("promptReviewDisplay — single prompt", () => {
     });
   });
 
+  const LINE = 'Lookup data the prompt can use: "rates" (12 characters).';
+  const REQUEST = [{ name: "lookup", content_hash: "c".repeat(64), line: LINE }];
+
+  it.each([
+    ["one prompt", { prompt_template: "Rate {{ row.text }}." }],
+    ["several queries", { queries: [{ name: "q", template: "Rate {{ row.text }}." }] }],
+  ])("gives the lines of what is sent beside the text of %s", (_label, prompt) => {
+    expect(display({ ...prompt, prompt_request: REQUEST }).beside).toEqual([LINE]);
+    expect(display(prompt).beside).toBeUndefined();
+  });
+
+  it.each([["no list", {}], ["an entry without a line", [{ name: "lookup" }]]])(
+    "offers no approval when what is sent beside the text cannot be shown: %s",
+    (_label, request) => {
+      expect(display({ prompt_template: "Rate.", prompt_request: request }).reviewAvailable).toBe(false);
+    },
+  );
+
   it("shows a structured prompt's unresolved slot in the backend's own wording, flagged", () => {
     // A structured prompt is stored with PENDING_INTERPRETATION_AUTHORING_TEXT
     // at each unresolved slot (interpretation_state.py _render_prompt_parts).

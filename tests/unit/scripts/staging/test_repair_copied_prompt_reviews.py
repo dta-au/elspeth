@@ -250,6 +250,43 @@ def test_a_query_that_reads_another_field_than_the_source_node_is_never_resolved
     assert resolves(fake) == []
 
 
+LOOKUP_LINE = 'Lookup data the prompt can use: "scale" (file t-scale, SHA-256 abc).'
+
+
+def with_lookup(fake: FakeDeployment, *, target_sha256: str) -> None:
+    """Both sessions' node reads one lookup file, whose bytes in the target are those of ``target_sha256``."""
+    for session, blob_id, sha256 in ((SOURCE, "s-scale", "abc"), (TARGET, "t-scale", target_sha256)):
+        fake.sessions[session].state["nodes"][0]["options"] = {
+            "prompt_template": "Rate it by {{ lookup.scale }}.",
+            "lookup": {"scale": {"blob_ref": blob_id, "mode": "inline_content", "sha256": sha256}},
+        }
+    surface = {
+        "prompt_template": "Rate it by {{ lookup.scale }}.",
+        "prompt_request": [{"name": "lookup", "content_hash": "c" * 64, "line": LOOKUP_LINE}],
+    }
+    fake.sessions[TARGET].reviews["event-1"]["snapshot"].update(authored_surface=surface, bindings=[])
+
+
+def test_what_is_sent_beside_the_prompt_text_is_shown(tmp_path: Path) -> None:
+    fake = deployment()
+    with_lookup(fake, target_sha256="abc")
+    shown: list[repair.ReviewEvidence] = []
+    run(fake, tmp_path, shown=shown)
+    assert [(slot["field_path"], slot["form"], slot["text"]) for slot in shown[0].slots] == [
+        ("prompt_template", "inline", "Rate it by {{ lookup.scale }}."),
+        ("prompt_request.lookup", "setting", LOOKUP_LINE),
+    ]
+    assert len(resolves(fake)) == 1
+
+
+def test_other_lookup_data_than_the_source_node_is_never_resolved(tmp_path: Path) -> None:
+    fake = deployment()
+    with_lookup(fake, target_sha256="def")
+    with pytest.raises(OperationFailed, match="covers other options beside the prompt"):
+        run(fake, tmp_path)
+    assert resolves(fake) == []
+
+
 def test_files_swapped_between_slots_are_refused(tmp_path: Path) -> None:
     fake = deployment()
     source_options = fake.sessions[SOURCE].state["nodes"][0]["options"]
