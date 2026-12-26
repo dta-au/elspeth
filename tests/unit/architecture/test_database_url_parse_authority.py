@@ -23,7 +23,7 @@ _STDLIB = {"urlparse", "urlsplit"}
 # check follow DSN parsing. All other calls operate on non-DSN inputs.
 _REVIEWED_CALLS = {
     "cli.py": ("_validate_existing_sqlite_db_url",),
-    "contracts/audited_url.py": ("_judge_url",),
+    "contracts/audited_url.py": ("_judge_url", "for_address"),
     "contracts/credential_material.py": ("_parse_url",),
     "contracts/plugin_policy_audit.py": ("__post_init__",),
     "contracts/results.py": ("_require_no_artifact_uri_credentials",),

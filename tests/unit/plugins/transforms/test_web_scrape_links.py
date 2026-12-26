@@ -70,3 +70,32 @@ def test_discovered_href_requires_declared_origin() -> None:
             allowed_origins=(),
             allowed_ranges=(),
         )
+
+
+def test_discovered_href_uses_the_address_and_raw_value_rule() -> None:
+    key_core = ("aB3-" * 13) + "xy"
+    assert len(key_core) == 54
+    cases = [
+        ("https://app.azurewebsites.net/run?code=x", "https://app.azurewebsites.net", False),
+        (f"/run?code={key_core}==", "https://register.example.gov", False),
+        ("/countries?code=US", "https://register.example.gov", True),
+    ]
+    for href, origin, retained in cases:
+        if retained:
+            assert (
+                resolve_discovered_href(
+                    href,
+                    base_url=f"{origin}/start",
+                    allowed_origins=(parse_http_origin(origin),),
+                    allowed_ranges=(),
+                )
+                == f"{origin}{href}"
+            )
+        else:
+            with pytest.raises(ValueError):
+                resolve_discovered_href(
+                    href,
+                    base_url=f"{origin}/start",
+                    allowed_origins=(parse_http_origin(origin),),
+                    allowed_ranges=(),
+                )

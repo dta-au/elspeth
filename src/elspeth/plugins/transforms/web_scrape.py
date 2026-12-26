@@ -905,7 +905,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:71a60256729a8e8e"
+    source_file_hash: str | None = "sha256:50a1d2f61ba2a2c9"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1570,7 +1570,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                         force_fingerprint_names=audited_header_names
                         | (frozenset({self._auth_header[0].casefold()}) if self._auth_header is not None else frozenset()),
                     ),
-                    params=fingerprint_params(request_params) if request_params else None,
+                    params=fingerprint_params(request_params, request_url=url) if request_params else None,
                     json=request_json,
                     form=request_form,
                     multipart=request_multipart[1] if request_multipart is not None else None,

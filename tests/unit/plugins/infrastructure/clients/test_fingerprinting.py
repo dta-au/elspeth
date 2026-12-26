@@ -417,7 +417,7 @@ class TestFingerprintQueryBounds:
             patch.dict(os.environ, env, clear=True),
             patch("elspeth.core.security.secret_fingerprint", side_effect=AssertionError("per-value fingerprint should be skipped")) as fp,
         ):
-            result = fingerprint_params(params)
+            result = fingerprint_params(params, request_url="https://api.example.com/search")
 
         assert result == {"__elspeth_query_redacted": "too_many_fields"}
         fp.assert_not_called()

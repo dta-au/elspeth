@@ -24,16 +24,18 @@ import httpx
 from elspeth.contracts.audited_url import (
     MAX_AUDIT_QUERY_CHARS,
     MAX_AUDIT_QUERY_FIELDS,
+    MAX_AUDIT_QUERY_FINGERPRINTS,
     NO_ADDRESS,
     SENSITIVE_HEADER_WORDS,
     SENSITIVE_HEADERS_EXACT,
     AuditedURL,
+    QueryFieldJudge,
     audited_url,
     fingerprint_url,
     is_sensitive_query_param,
     printable,
+    query_has_sensitive_field,
     query_redaction_sentinel,
-    too_many_sensitive_query_params,
 )
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.http_header_values import is_admissible_http_header_value
@@ -155,7 +157,9 @@ def retain_link(item: LinkValue) -> Retained | NotRetained:
         return NotRetained(LinkRetention.REPLAY_UNSAFE)
     # These values are never navigable after fingerprinting. Classify them from the
     # parsed fields, independently of whether the client has a fingerprint key.
-    if any(is_sensitive_query_param(key) or is_capability_query_param(key) for key, _ in uri.record_query_fields(MAX_AUDIT_QUERY_CHARS)):
+    if query_has_sensitive_field(uri.host, uri.query or "") or any(
+        is_sensitive_query_param(key) or is_capability_query_param(key) for key, _ in uri.record_query_fields(MAX_AUDIT_QUERY_CHARS)
+    ):
         return NotRetained(LinkRetention.CAPABILITY_QUERY)
     if any(not key for key, _ in uri.fields):
         return NotRetained(LinkRetention.EMPTY_QUERY_KEY)
@@ -435,6 +439,7 @@ def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedUR
 def fingerprint_params(
     params: Mapping[str, str | int | float] | None,
     *,
+    request_url: str,
     honor_development_mode: bool = True,
 ) -> dict[str, str | int | float] | None:
     """Fingerprint sensitive query parameters for audit recording.
@@ -442,15 +447,18 @@ def fingerprint_params(
     Values are scalar query-parameter values (the call sites in ``http.py``
     pass ``dict[str, str | int | float]``). Sensitive values are replaced with
     a ``<fingerprint:...>`` string; non-sensitive values pass through
-    unchanged. The value type is therefore statically ``str | int | float`` —
-    not ``Any`` — so this builds deterministic, precisely-typed audit hash
-    material rather than an untyped Tier-3 boundary.
+    unchanged. The host of ``request_url`` decides on some names. The
+    value type is therefore statically ``str | int | float`` — not ``Any`` —
+    so this builds deterministic, precisely-typed audit hash material rather
+    than an untyped Tier-3 boundary.
     """
     if params is None:
         return None
     if len(params) > MAX_AUDIT_QUERY_FIELDS or _param_payload_too_large(params):
         return query_redaction_sentinel()
-    if too_many_sensitive_query_params(list(params.keys())):
+    judge = QueryFieldJudge.for_address(request_url)
+    fields = tuple((name, value, judge.is_sensitive(name, str(value))) for name, value in params.items())
+    if sum(sensitive for _name, _value, sensitive in fields) > MAX_AUDIT_QUERY_FINGERPRINTS:
         return query_redaction_sentinel()
 
     from elspeth.core.security import get_fingerprint_key, secret_fingerprint
@@ -465,8 +473,8 @@ def fingerprint_params(
 
     result: dict[str, str | int | float] = {}
 
-    for k, v in params.items():
-        if is_sensitive_query_param(k):
+    for k, v, sensitive in fields:
+        if sensitive:
             if allow_raw:
                 continue
             if have_key:

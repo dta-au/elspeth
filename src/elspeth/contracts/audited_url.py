@@ -10,7 +10,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import SplitResult, parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.security import fingerprint_key_available, secret_fingerprint
@@ -59,6 +59,9 @@ SENSITIVE_HEADER_WORDS = frozenset(
 
 SENSITIVE_QUERY_PARAM_WORDS = SENSITIVE_HEADER_WORDS | frozenset({"sig", "signature", "pwd", "pass", "sid"})
 
+_AZURE_FUNCTIONS_HOST = "azurewebsites.net"
+_FUNCTION_KEY_VALUE = re.compile(r"[A-Za-z0-9+/_-]{54}==")
+
 # Query redaction is an audit-safety boundary, not an unbounded parser. These
 # budgets prevent attacker-controlled URLs and redirect Location values from
 # forcing one expensive fingerprint per query field before the HTTP call is
@@ -78,25 +81,48 @@ def _query_redaction_sentinel_string() -> str:
     return urlencode(query_redaction_sentinel())
 
 
-def too_many_sensitive_query_params(names: list[str]) -> bool:
-    sensitive_count = 0
-    for name in names:
-        if is_sensitive_query_param(name):
-            sensitive_count += 1
-            if sensitive_count > MAX_AUDIT_QUERY_FINGERPRINTS:
-                return True
-    return False
-
-
 def is_sensitive_query_param(param_name: str) -> bool:
     """Check if a query parameter name indicates sensitive content."""
     lower_name = param_name.lower()
+    if lower_name == "jwt":
+        return True
     if lower_name in SENSITIVE_HEADERS_EXACT:
         return True
     segments = [seg for seg in re.split(r"[^a-z0-9]+", lower_name) if seg]
     if any(seg in SENSITIVE_QUERY_PARAM_WORDS for seg in segments):
         return True
     return lower_name.startswith("x") and lower_name[1:] in SENSITIVE_QUERY_PARAM_WORDS
+
+
+@dataclass(frozen=True, slots=True)
+class QueryFieldJudge:
+    """Say which query fields of a request to one host a record must not hold in clear.
+
+    ``code`` is an ordinary name, such as in ``code=US``. It carries a key on the
+    host of an Azure function, and on any host if its value has the form of a function key.
+    """
+
+    function_host: bool
+
+    @classmethod
+    def for_host(cls, host: str | None) -> QueryFieldJudge:
+        if host is None:
+            return cls(function_host=False)
+        normalized = host.casefold().removesuffix(".")
+        return cls(function_host=normalized == _AZURE_FUNCTIONS_HOST or normalized.endswith(f".{_AZURE_FUNCTIONS_HOST}"))
+
+    @classmethod
+    def for_address(cls, url: str) -> QueryFieldJudge:
+        try:
+            return cls.for_host(urlsplit(url).hostname)
+        except ValueError:
+            return cls(function_host=False)
+
+    def is_sensitive(self, name: str, value: str) -> bool:
+        """Judge a decoded name and its percent-decoded value, in which a ``+`` is a ``+``."""
+        if is_sensitive_query_param(name):
+            return True
+        return name.casefold() == "code" and (self.function_host or _FUNCTION_KEY_VALUE.fullmatch(value) is not None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,26 +152,71 @@ def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
     return audited_url(url, honor_development_mode=honor_development_mode).value
 
 
-def _query_fields(query: str, *, bounded: bool) -> list[tuple[tuple[int, int], str, str]]:
+@dataclass(frozen=True, slots=True)
+class _QueryField:
+    place: tuple[int, int]
+    name: str
+    value: str
+    sensitive: bool
+
+
+def _raw_field_is_sensitive(judge: QueryFieldJudge, name: str, raw: str) -> bool:
+    _raw_name, equals, raw_value = raw.partition("=")
+    return judge.is_sensitive(name, unquote(raw_value) if equals else "")
+
+
+def _query_fields(query: str, *, judge: QueryFieldJudge, bounded: bool) -> list[_QueryField]:
     """The decoded fields, each with its place in the query.
 
     Some servers separate fields with ``;`` too, so a sensitive name after one starts a field.
     """
     fields = parse_qsl(query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS if bounded else None)
-    found: list[tuple[tuple[int, int], str, str]] = []
+    found: list[_QueryField] = []
     segments = ((place, raw) for place, raw in enumerate(query.split("&")) if raw)
     for (place, raw), (name, value) in zip(segments, fields, strict=True):
+        sensitive = _raw_field_is_sensitive(judge, name, raw)
+        if sensitive:
+            found.append(_QueryField((place, 0), name, value, sensitive=True))
+            continue
         parts = raw.split(";")
+        if len(parts) == 1:
+            found.append(_QueryField((place, 0), name, value, sensitive=False))
+            continue
         named = [
-            index for index, part in enumerate(parts) if "=" in part and is_sensitive_query_param(unquote_plus(part.partition("=")[0]))
+            index
+            for index, part in enumerate(parts)
+            if "=" in part and judge.is_sensitive(unquote_plus(part.partition("=")[0]), unquote(part.partition("=")[2]))
         ]
-        if is_sensitive_query_param(name) or not named:
-            found.append(((place, 0), name, value))
+        if not named:
+            found.append(_QueryField((place, 0), name, value, sensitive=False))
             continue
         # The rest belongs to the sensitive value, because a server may read it that way.
         for start, part in ((0, parts[: named[0]]), (named[0], parts[named[0] :])):
-            found += [((place, start), *field) for field in parse_qsl(";".join(part), keep_blank_values=True)]
+            raw_field = ";".join(part)
+            found += [
+                _QueryField(
+                    (place, start),
+                    field_name,
+                    field_value,
+                    sensitive=start == named[0],
+                )
+                for field_name, field_value in parse_qsl(raw_field, keep_blank_values=True)
+            ]
     return found
+
+
+def query_has_sensitive_field(host: str | None, query: str) -> bool:
+    """Return whether a raw query has a field that a record must withhold."""
+    judge = QueryFieldJudge.for_host(host)
+    for raw in (field for field in query.split("&") if field):
+        raw_name, equals, raw_value = raw.partition("=")
+        if judge.is_sensitive(unquote_plus(raw_name), unquote(raw_value) if equals else ""):
+            return True
+        for part in raw.split(";"):
+            part_name, part_equals, part_value = part.partition("=")
+            if part_equals and judge.is_sensitive(unquote_plus(part_name), unquote(part_value)):
+                return True
+    return False
 
 
 _USERINFO = (-1, 0)
@@ -168,7 +239,7 @@ class _JudgedURL:
     """
 
     address: SplitResult
-    fields: tuple[tuple[tuple[int, int], str, str], ...] | None
+    fields: tuple[_QueryField, ...] | None
     withheld: frozenset[tuple[int, int]]
     rewritten: bool
 
@@ -186,13 +257,16 @@ def _judge_url(url: str, *, bounded: bool) -> _JudgedURL:
     _userinfo, at_sign, safe_netloc = parsed.netloc.rpartition("@")
     withheld = {_USERINFO} if at_sign else set()
     parsed = parsed._replace(netloc=safe_netloc)
+    judge = QueryFieldJudge.for_address(url)
     try:
-        fields = None if bounded and len(parsed.query) > MAX_AUDIT_QUERY_CHARS else _query_fields(parsed.query, bounded=bounded)
+        fields = (
+            None if bounded and len(parsed.query) > MAX_AUDIT_QUERY_CHARS else _query_fields(parsed.query, judge=judge, bounded=bounded)
+        )
     except ValueError:
         fields = None
-    if fields is None or (bounded and too_many_sensitive_query_params([name for _place, name, _value in fields])):
+    if fields is None or (bounded and sum(field.sensitive for field in fields) > MAX_AUDIT_QUERY_FINGERPRINTS):
         return _JudgedURL(parsed, None, frozenset({*withheld, _WHOLE_QUERY}), rewritten)
-    withheld |= {place for place, name, _value in fields if is_sensitive_query_param(name)}
+    withheld |= {field.place for field in fields if field.sensitive}
     return _JudgedURL(parsed, tuple(fields), frozenset(withheld), rewritten)
 
 
@@ -232,10 +306,10 @@ def clean_url(url: str, instead: Callable[[str, str], str | None], *, bounded: b
         return AuditedURL(urlunsplit(parsed) if hidden else url, withheld=bool(judged.withheld), rewritten=judged.rewritten)
 
     query: list[tuple[str, str]] = []
-    for _place, name, value in judged.fields:
-        kept = instead(name, value) if is_sensitive_query_param(name) else value
+    for field in judged.fields:
+        kept = instead(field.name, field.value) if field.place in judged.withheld else field.value
         if kept is not None:
-            query.append((name, kept))
+            query.append((field.name, kept))
 
     address = urlunsplit(parsed._replace(query=urlencode(query))) if hidden else url
     return AuditedURL(address, withheld=bool(judged.withheld), rewritten=judged.rewritten)

@@ -2048,7 +2048,7 @@ class AuditedHTTPClient(AuditedClientBase):
             url=_fingerprint_url(full_url),
             headers=self._filter_request_headers(merged_headers),
             json=json if audit_json is None else audit_json,
-            params=_fingerprint_params(params),
+            params=_fingerprint_params(params, request_url=full_url),
             audit_metadata=audit_request_metadata,
         )
         request_data = request_dto.to_dict()
@@ -2454,7 +2454,11 @@ class AuditedHTTPClient(AuditedClientBase):
             json=json,
             form=form,
             multipart=multipart_metadata,
-            params=_fingerprint_params(params, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC),
+            params=_fingerprint_params(
+                params,
+                request_url=request.original_url,
+                honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC,
+            ),
             resolved_ip=request.resolved_ip,
         )
         request_data = request_dto.to_dict()

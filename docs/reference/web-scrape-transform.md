@@ -401,8 +401,9 @@ hardcodes the fix; the plugin owns it.
   and opaque cursor/capability parameters are redacted in the audit record and
   cannot be replayed as exact transport evidence.
 - A run of `web_scrape` or `blob_fetch` cannot be replayed from its record if the
-  address of a request has a credential-shaped query value, such as `api_key` or
-  `sig`. The record holds a fingerprint in the place of the value.
+  address of a request has a credential-shaped query value, such as `api_key`,
+  `sig`, `jwt` or the `code` of an Azure function. The record holds a fingerprint
+  in the place of the value.
 
 ## Installation
 

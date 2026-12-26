@@ -37,6 +37,12 @@ _OTHERS = {
 }
 
 
+def _function_key() -> str:
+    value = ("aB3-" * 13) + "xy"
+    assert len(value) == 54
+    return value + "=="
+
+
 @pytest.fixture(autouse=True)
 def _key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "one-key")
@@ -153,3 +159,24 @@ def test_each_section_of_the_run_settings_cleans_its_addresses(section: str) -> 
     assert options == sanitize_node_config_for_audit(step["options"], plugin_name="dataverse")
     assert options["environment_url"].startswith(_ADDRESS)
     assert "first" not in str(recorded)
+
+
+def test_web_scrape_settings_record_and_identity_withhold_a_function_key() -> None:
+    key = _function_key()
+    address = f"https://app.azurewebsites.net/api/f?code={key}"
+    options = {"url": address}
+    step = {"plugin": "web_scrape", "options": options}
+    forms = (
+        _fingerprint_config_for_audit({"transforms": [step]}),
+        sanitize_node_config_for_audit(options, plugin_name="web_scrape"),
+        node_identity_config(options, plugin_name="web_scrape"),
+    )
+    for form in forms:
+        assert key[:12] not in str(form)
+
+    plain_address = "https://api.example.org/countries?code=US"
+    plain_options = {"url": plain_address}
+    plain_step = {"plugin": "web_scrape", "options": plain_options}
+    assert _fingerprint_config_for_audit({"transforms": [plain_step]}) == {"transforms": [plain_step]}
+    assert sanitize_node_config_for_audit(plain_options, plugin_name="web_scrape") == plain_options
+    assert node_identity_config(plain_options, plugin_name="web_scrape") == plain_options
