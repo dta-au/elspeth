@@ -740,7 +740,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   Ctrl-C then ends the wait, on SQLite and on PostgreSQL, and the command ends
   after about ten seconds. The run is recorded as `interrupted` if the lock is
   free by then. Otherwise its record stays `running`, as after a lost process.
-  It is not recorded as `failed`. A third Ctrl-C ends the process. A follower
+  It is not recorded as `failed`. A third Ctrl-C ends the process. The same
+  holds until the run has recorded its end: a stop that finds the finished run
+  waiting for its last writes leaves them their time, and the run then ends as
+  complete. This holds for a cancel in the Web interface too. The export of
+  the audit record comes after that: one Ctrl-C ends it, and
+  `elspeth export-resume` finishes it. A follower
   started with `elspeth join` leaves its row to the run, as before, and one
   Ctrl-C ends it also while it waits for the database. A cancel in the Web
   interface stays final.

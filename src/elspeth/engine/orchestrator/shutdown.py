@@ -25,6 +25,7 @@ from types import FrameType
 
 from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.core.landscape.held_locks import LockWaitStopped
 
 # How long a signal handler waits for the stop event to be set before it
 # returns without it, and how often it looks. The wait ends at once in the
@@ -143,17 +144,21 @@ def shutdown_handler_context(
 def interrupt_context(stop: threading.Event, *, ends_waits: Callable[[], bool]) -> Iterator[None]:
     """Let the first SIGINT interrupt the process, and no wait for a lock keep it from that.
 
-    For a worker that has joined a run. It leaves its row to the run and does
-    not finish it, so the first Ctrl-C does here what the second one does to a
-    run. SIGTERM keeps its own effect. Outside the main thread nothing is
-    installed.
+    For work that a stop leaves as it is: a worker that has joined a run leaves
+    its row to the run, and ``elspeth export-resume`` finishes an export. So the
+    first Ctrl-C does here what the second one does to a run. A wait that it
+    ends is a KeyboardInterrupt for the caller too. SIGTERM keeps its own
+    effect. Outside the main thread nothing is installed.
     """
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    signals = _ReceivedSignals(stop, ends_waits, stopped_already=True)
-    with _handled(signals, {signal.SIGINT: signals.interrupt}):
-        yield
+    try:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        signals = _ReceivedSignals(stop, ends_waits, stopped_already=True)
+        with _handled(signals, {signal.SIGINT: signals.interrupt}):
+            yield
+    except LockWaitStopped as stopped:
+        raise KeyboardInterrupt from stopped
 
 
 type _Handler = Callable[[int, FrameType | None], None]

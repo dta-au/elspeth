@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.enums import RunStatus
+from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine._best_effort import best_effort
 
@@ -14,6 +18,8 @@ if TYPE_CHECKING:
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+
+logger = logging.getLogger(__name__)
 
 
 def settle_staged_payloads(factory: RecorderFactory, *, run_id: str) -> None:
@@ -26,6 +32,15 @@ def settle_staged_payloads(factory: RecorderFactory, *, run_id: str) -> None:
     if isinstance(store, RunPayloadStore):
         with best_effort("Register staged payloads at an orderly end", run_id=run_id):
             store.settle_staged()
+
+
+@contextmanager
+def cleanup_after_the_end(run_id: str) -> Iterator[None]:
+    """A step after the run's end is recorded. A stop that ends its wait for a lock leaves it out and changes no outcome."""
+    try:
+        yield
+    except LockWaitStopped as stopped:
+        logger.warning("Run %s has ended. One step of its clean-up is left out, because the process was asked to stop: %s", run_id, stopped)
 
 
 class RunFinalization:
@@ -103,6 +118,9 @@ class RunFinalization:
             return
         if not (authority_lost or left_for_successor) and (self.status is None or self.status is RunStatus.RUNNING):
             return
-        with best_effort("Release run leader seat", run_id=coordination_token.run_id):
+        with (
+            cleanup_after_the_end(coordination_token.run_id),
+            best_effort("Release run leader seat", run_id=coordination_token.run_id),
+        ):
             self.release_attempted = True
             factory.run_coordination.release_seat(token=coordination_token)

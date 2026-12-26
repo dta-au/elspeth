@@ -267,7 +267,9 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("orchestrator/sink_flush.py", "flush_and_write_sinks", "shutdown raise"): (1, _ON_THE_RECORD),
     ("orchestrator/resume.py", "run_resume_processing_loop", "stop check"): (1, _ENTRY_SKIP),
     ("orchestrator/run_state.py", "interrupted_run", "shutdown signal built"): (2, _CALLERS_ARE_SITES),
-    ("orchestrator/follower.py", "_interrupted_by_one_signal", "refusal handler"): (1, _LEAVES_THE_RUN),
+    # A worker that leaves the run, or the export of a run that has ended: the wait that a Ctrl-C cut is that Ctrl-C.
+    ("orchestrator/shutdown.py", "interrupt_context", "refusal handler"): (1, _LEAVES_THE_RUN),
+    ("orchestrator/run_finalization.py", "cleanup_after_the_end", "refusal handler"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/follower.py", "_run_bound", "refusal handler"): (1, _LEAVES_THE_RUN),
     ("orchestrator/run_lifecycle.py", "run", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/resume.py", "resume", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),

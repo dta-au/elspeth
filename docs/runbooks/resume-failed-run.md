@@ -436,14 +436,16 @@ the process: Ctrl-C, or a stop of the web server. The run then waits for up to
 by then. After that nothing of the waiting write has run, and each write that
 ends the run asks once, for half a second or a little more. A second Ctrl-C
 skips the rest of the 80 seconds, and the command ends after about ten seconds.
-A third one ends the process at once. The run is recorded as interrupted if the database can be
-written by then. Otherwise its record keeps the status `running`, and you resume
-the run when the lock is released.
+A third one ends the process at once. The run is recorded as interrupted if the
+database can be written by then, or as complete if only its last writes were
+missing. Otherwise its record keeps the status `running`, and you resume the run
+when the lock is released. An export of the audit record comes after the run's
+end: one Ctrl-C ends it, and `elspeth export-resume` finishes it.
 
 The cancel action of the web service does not end the wait of a run that has
 begun to read its rows. The run stays at "cancelling" until the lock is
 released. Then it decides the row in work, writes its finished rows and ends
-as cancelled.
+as cancelled. If every row was finished before, it ends as complete.
 
 On PostgreSQL most writes of a run wait inside the server. A command line run
 looks for such a wait every five seconds and logs the same warning, which then

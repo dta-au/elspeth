@@ -22,6 +22,11 @@ from tests.integration.pipeline.test_a_cancelled_run_waits_for_held_locks import
     stop_ends_as_with_the_lock_free,
     two_ctrl_c_end_the_wait,
 )
+from tests.integration.pipeline.test_a_stop_in_the_closing_writes import (
+    closing_command,
+    exporting_command,
+    one_ctrl_c_ends_the_wait_of_an_export,
+)
 from tests.integration.pipeline.test_barrier_hold_payload import run_pipeline
 from tests.integration.pipeline.test_run_waits_for_held_locks import _LIFT, _build_resumable
 from tests.testcontainer.core.test_start_waits_for_held_locks_postgres import _Holder, new_schema
@@ -295,3 +300,37 @@ def test_a_second_ctrl_c_ends_the_wait_of_a_command_inside_the_server(
     with CommandThatWaits(tmp_path, holder, landscape={"backend": "postgresql", "url": url}) as command:
         command.waits(lambda: _waits_in_the_server(db))
         two_ctrl_c_end_the_wait(command, holder, status, apart=apart, released=released)
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["held", "released"])
+def test_a_stop_in_the_last_write_of_a_command_inside_the_server_follows_the_same_rules(
+    audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path, released: bool
+) -> None:
+    """One Ctrl-C leaves the run its end if the lock is released in time. A second one ends the wait."""
+    url, db = audits()
+    holder = _Holder(url)
+
+    def status() -> list[str]:
+        with db.engine.connect() as conn:
+            return list(conn.scalars(select(runs_table.c.status)))
+
+    with closing_command(tmp_path, holder, landscape={"backend": "postgresql", "url": url}) as command:
+        command.waits(lambda: _waits_in_the_server(db))
+        if not released:
+            two_ctrl_c_end_the_wait(command, holder, status, apart=1.0, released=False)
+            return
+        command.press(1, apart=0)
+        time.sleep(3)
+        assert command.process.poll() is None, command.said
+        holder.release.set()
+        assert command.process.wait(30) == 0, command.said
+        assert status() == [RunStatus.COMPLETED.value]
+
+
+def test_one_ctrl_c_ends_an_export_that_waits_inside_the_server(audits: Callable[[], tuple[str, LandscapeDB]], tmp_path: Path) -> None:
+    url, db = audits()
+    holder = _Holder(url)
+    with exporting_command(tmp_path, holder, landscape={"backend": "postgresql", "url": url}) as command:
+        one_ctrl_c_ends_the_wait_of_an_export(command, tmp_path, holder, lambda: _waits_in_the_server(db))
+    with db.engine.connect() as conn:
+        assert list(conn.scalars(select(runs_table.c.status))) == [RunStatus.COMPLETED.value]

@@ -295,11 +295,8 @@ class FollowerProcessor:
             return
         stop = threading.Event() if ctx.shutdown_event is None else ctx.shutdown_event
         waits = RunLockWaits(self._engine, run_id=self._token.run_id, stop=stop, check_authority=self._check_membership)
-        try:
-            with interrupt_context(stop, ends_waits=waits.second_signal), waits.at_work(), waits.stopped_by(stop, tells=True):
-                yield
-        except LockWaitStopped as stopped:
-            raise KeyboardInterrupt from stopped
+        with interrupt_context(stop, ends_waits=waits.second_signal), waits.at_work(), waits.stopped_by(stop, tells=True):
+            yield
 
     def _check_membership(self) -> None:
         """Raise when the beats found that this worker has left the run."""

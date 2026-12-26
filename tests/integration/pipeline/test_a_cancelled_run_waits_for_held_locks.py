@@ -299,7 +299,7 @@ def test_a_stop_gives_a_lock_that_nobody_releases_the_time_of_one_write(
 
 
 @pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
-def test_a_stop_in_the_wait_of_the_terminal_write_interrupts_the_run_and_does_not_fail_it(
+def test_a_stop_ends_the_wait_of_a_terminal_write_that_gets_no_lock_and_does_not_fail_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
 ) -> None:
     """Every row is decided then, so the row loop does not see this stop. The run's own end records it."""
@@ -312,6 +312,7 @@ def test_a_stop_in_the_wait_of_the_terminal_write_interrupts_the_run_and_does_no
     orchestrator, finalize = env["orchestrator"], RunFinalization.finalize
     entry = orchestrator.run if execute is run_pipeline else orchestrator.resume
     recorded: list[RunStatus] = []
+    monkeypatch.setattr(held_locks, "_AFTER_A_STOP_SECONDS", _AFTER_THE_STOP)
 
     def finalizing(finalization: RunFinalization, factory: Any, status: RunStatus, **kwargs: Any) -> Any:
         recorded.append(status)
@@ -360,21 +361,35 @@ app()
 """
 
 
-class CommandThatWaits:
-    """A real ``elspeth run`` with the shipped limits, stopped in its second row where somebody holds the lock."""
+#: A test run in the background of a shell ignores SIGINT, and hands that down. A command in a terminal does not.
+_AS_IN_A_TERMINAL = "import signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
 
-    def __init__(self, folder: Path, holder: Holder, *, landscape: dict[str, str] | None = None) -> None:
+
+class CommandThatWaits:
+    """A real ``elspeth run`` with the shipped limits, stopped where ``script`` says, by default in its second row."""
+
+    def __init__(
+        self,
+        folder: Path,
+        holder: Holder,
+        *,
+        landscape: dict[str, Any] | None = None,
+        sinks: dict[str, Any] | None = None,
+        script: str = _STOPPED_AT_THE_SECOND_ROW,
+    ) -> None:
         self._folder, self._holder, self._said = folder, holder, folder / "said.txt"
         config = yaml.safe_load(waits.write_settings(folder).read_text())
         config["sources"]["rows"]["on_success"] = "buffered"
         config["transforms"] = yaml.safe_load(_LIFT.replace("{{", "{").replace("}}", "}"))["transforms"]
         config["landscape"] = landscape or config["landscape"]
+        config["sinks"].update(sinks or {})
         (folder / "settings.yaml").write_text(yaml.dump(config))
         with self._said.open("w") as output:
             self.process = subprocess.Popen(
-                [sys.executable, "-c", _STOPPED_AT_THE_SECOND_ROW, str(folder)],
+                [sys.executable, "-c", _AS_IN_A_TERMINAL + script, str(folder)],
                 stdout=output,
                 stderr=output,
+                cwd=folder,
                 env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
             )
 
