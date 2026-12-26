@@ -540,6 +540,10 @@ class PlannerDiscoveryPolicy:
         )
 
 
+def _requests_since_start(arguments: UnparsedObject) -> bool:
+    return "since_start" in arguments and arguments["since_start"] is True
+
+
 def _tool_information_keys(
     name: str, call_arguments: ReceivedToolArguments | AdmittedArguments, *, state: CompositionState | None = None
 ) -> tuple[str, ...]:
@@ -547,7 +551,7 @@ def _tool_information_keys(
     if name == "get_pipeline_state":
         if "field_path" in arguments and arguments["field_path"] is not None:
             return ("pipeline.field:" + canonical_json(dict(arguments)),)
-        if "since_start" in arguments and arguments["since_start"] is True:
+        if _requests_since_start(arguments):
             return ("pipeline.diff",)
         component = arguments["component"] if "component" in arguments else None
         if component is None:
@@ -1466,7 +1470,16 @@ def _closed_planner_rejection_codes(codes: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted(set(closed)))
 
 
-def _value_free_shape(value: object) -> object:
+class _ContainerShape(TypedDict):
+    kind: Literal["object", "array"]
+    size: int
+    children: list[ValueFreeShape]
+
+
+type ValueFreeShape = Literal["null", "boolean", "integer", "number", "string", "unknown"] | _ContainerShape
+
+
+def _value_free_shape(value: object) -> ValueFreeShape:
     """Project a value to container/scalar shape without retaining any value."""
     if type(value) is dict:
         child_shapes = [_value_free_shape(child) for child in value.values()]
@@ -2001,7 +2014,7 @@ def _provider_field(value: Any, name: str) -> Any:
     return fields[name] if fields is not None and name in fields else None
 
 
-def _parse_json_object(raw: object, *, label: str) -> Mapping[str, Any]:
+def _parse_json_object(raw: object, *, label: str) -> dict[str, JsonValue]:
     if type(raw) is not str or not raw.strip():
         raise _planner_error(f"{label} must be a non-empty JSON string", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     try:
@@ -2010,7 +2023,7 @@ def _parse_json_object(raw: object, *, label: str) -> Mapping[str, Any]:
         raise _planner_error(f"{label} is not strict JSON", code=ComposerPlannerCode.MALFORMED_RESPONSE) from exc
     if type(parsed) is not dict:
         raise _planner_error(f"{label} must decode to an object", code=ComposerPlannerCode.MALFORMED_RESPONSE)
-    return cast(Mapping[str, Any], parsed)
+    return parsed
 
 
 def _unadmitted_prose(response: Any) -> str:
@@ -2135,7 +2148,8 @@ def _parse_response_tool_calls(
             raise _planner_error("planner response contains duplicate tool call ids", code=ComposerPlannerCode.MALFORMED_RESPONSE)
         seen_call_ids.add(call_id)
         require_no_credential_material_in_tool_wire(name, raw_arguments, surface="composer_planner_response")
-        arguments = _parse_json_object(raw_arguments, label=f"{name} arguments")
+        parsed_arguments = _parse_json_object(raw_arguments, label=f"{name} arguments")
+        arguments: UnparsedObject = parsed_arguments
         strict_sent: bool | None = None
         wire_conformant: bool | None = None
         wire_error: ToolArgumentError | None = None
@@ -2145,7 +2159,7 @@ def _parse_response_tool_calls(
             if dialect == ToolContractDialect.OPENAI_STRICT:
                 strict_sent = _WIRE_TOOL_DEFS[dialect][name].strict_capable
             try:
-                decoded = decode_wire_arguments(name, dialect, cast(dict[str, Any], arguments))
+                decoded = decode_wire_arguments(name, dialect, parsed_arguments)
             except ToolArgumentError as exc:
                 # Preserve a rejected call for audited repair, without treating
                 # its wire arguments as an admitted semantic invocation.
@@ -5561,9 +5575,7 @@ async def _plan_pipeline_inner(
             ),
             offer: ToolOffer = reply.offer,
         ) -> tuple[_ParsedToolCall, AdmittedDiscoveryResult | ArgumentErrorResponse, str, AdmittedArguments | None]:
-            since_start = (
-                call.name == "get_pipeline_state" and "since_start" in call.arguments.value and call.arguments.value["since_start"] is True
-            )
+            since_start = call.name == "get_pipeline_state" and _requests_since_start(call.arguments.value)
             discovery_context = (
                 replace(request_context, baseline=turn_evidence.effects.initial_state if turn_evidence is not None else None)
                 if since_start

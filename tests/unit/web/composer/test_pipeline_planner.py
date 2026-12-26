@@ -1436,6 +1436,16 @@ async def test_happy_path_returns_proposal_and_audits_exact_marked_wire_payload(
     assert attempt.led_to is ComposerPlannerAttemptLedTo.DONE
 
 
+def test_value_free_shape_canonical_text() -> None:
+    value = [None, True, 1, 1.5, "text", object(), {}, [], {"a": 1, "b": False}, {"b": False, "a": 1}]
+    assert canonical_json(pipeline_planner._value_free_shape(value)) == (
+        '{"children":["null","boolean","integer","number","string","unknown",'
+        '{"children":[],"kind":"object","size":0},{"children":[],"kind":"array","size":0},'
+        '{"children":["boolean","integer"],"kind":"object","size":2},'
+        '{"children":["boolean","integer"],"kind":"object","size":2}],"kind":"array","size":10}'
+    )
+
+
 @pytest.mark.asyncio
 async def test_candidate_shape_hash_ignores_authored_scalar_values(
     tmp_path: Path,
@@ -1791,9 +1801,10 @@ def test_planner_transport_preserves_manifest_and_size() -> None:
     schema = canonical_set_pipeline_schema()
     manifest = build_planner_capability_manifest(messages=marked_messages, tools=tools, canonical_schema=schema)
     size = pipeline_planner._planner_request_size(marked_messages, tools)
+    original_messages = tuple(marked_messages)
     transport_messages = projection.evidence.for_transport(marked_messages)
     assert [row["role"] for row in transport_messages] == ["system", "user", "assistant", "tool"]
-    assert all(sent is marked for sent, marked in zip(transport_messages, marked_messages, strict=True))
+    assert all(sent is marked for sent, marked in zip(transport_messages, original_messages, strict=True))
     assert build_planner_capability_manifest(messages=transport_messages, tools=tools, canonical_schema=schema) == manifest
     assert pipeline_planner._planner_request_size(transport_messages, tools) == size
 
@@ -6145,6 +6156,28 @@ async def test_admitted_discovery_credits_default_once_and_retains_both_attempts
     assert candidate.admission.tool_name == "emit_pipeline_proposal"
     projected = project_admitted_arguments(SetPipelineArgumentsModel.model_validate(pipeline))
     assert candidate.admission.arguments_hash == stable_hash(projected.to_dict())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("since_start", [1, "true"])
+async def test_since_start_requires_boolean_true(tmp_path: Path, tool_context: ToolContext, since_start: int | str) -> None:
+    arguments = {"since_start": since_start}
+    assert pipeline_planner._tool_information_keys("get_pipeline_state", ReceivedToolArguments(arguments)) == ("pipeline.full",)
+
+    initial = _empty_state()
+    completion = _ScriptedCompletion(
+        _response(("get_pipeline_state", arguments)),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
+    with patch.object(pipeline_planner.AdmissionCapture, "for_call", wraps=pipeline_planner.AdmissionCapture.for_call) as capture:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            current_state=replace(initial, version=2),
+            turn_evidence_initial_state=initial,
+        )
+    assert [call.kwargs["baseline"] for call in capture.call_args_list if call.args[0] == "get_pipeline_state"] == [None]
 
 
 @pytest.mark.asyncio

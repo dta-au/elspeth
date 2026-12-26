@@ -20,6 +20,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import OMITTED, AssistantMessage, ComposerMessage, SystemMessage, ToolResultMessage, UserMessage
+from elspeth.contracts.composer_provider_request import ProviderAssistantMessage
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
@@ -1555,7 +1556,7 @@ class AdvisorTranscriptOwner:
         self,
         *,
         provider_call_id: str,
-        message: Mapping[str, Any],
+        message: ProviderAssistantMessage,
         admission: Literal["admitted", "received_unadmitted"] = "admitted",
         unavailable_fields: tuple[str, ...] = (),
     ) -> None:
