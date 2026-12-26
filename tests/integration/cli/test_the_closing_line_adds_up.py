@@ -104,6 +104,31 @@ def test_the_rows_that_the_source_discards_are_named_beside_the_processed_ones(t
     )
 
 
+@pytest.mark.parametrize(
+    ("rows", "line"),
+    [
+        (_ROWS[3:], "0 rows processed, no row was taken | 3 discarded by the source"),
+        ([], "0 rows processed, the source gave none"),
+    ],
+    ids=["every_row_rejected", "no_row"],
+)
+def test_a_run_that_took_no_row_closes_with_the_word_of_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: list[tuple[str, str]], line: str
+) -> None:
+    monkeypatch.setattr(f"{__name__}._ROWS", rows)
+
+    result = _run(tmp_path, rejected="discard")
+
+    assert result.exit_code == 0, result.output
+    assert re.findall(r"Run EMPTY: (.*) \| \S+ total", result.output) == [line]
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False)
+    try:
+        with db.connection() as conn:
+            assert conn.exec_driver_sql("SELECT status FROM runs").scalar_one() == RunStatus.EMPTY.value
+    finally:
+        db.close()
+
+
 def test_the_machine_report_and_the_web_name_the_same_discarded_rows(tmp_path: Path) -> None:
     result = _run(tmp_path, "--format", "json", rejected="discard")
 

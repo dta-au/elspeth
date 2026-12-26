@@ -819,6 +819,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
   It refuses only a gate that is certain to fail the run.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
+- The closing line of a run that took no row now says `Run EMPTY` as the audit record does, and why: the source discarded
+  all it read, or it gave none. The exit code stays 0, and the JSON events are unchanged.
 - A row that does not fit what its output declares no longer ends the run. A null, a wrong type, an extra field or a missing
   field costs that row: it goes the `on_write_failure` way of the output, the audit record names the field and the error
   type, and the other rows are written. A message about a row that does not fit a batch step no longer calls it a schema bug.

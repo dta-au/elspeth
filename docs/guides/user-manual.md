@@ -166,7 +166,13 @@ fallback output` name every row that ended once, and `quarantined` is a part of
   through `on_validation_failure: discard`. It counts records, not rows: all the
   blank lines that a `text` source skips in a file are one record. They were
   never processed, so they are in none of the other numbers, not in the rows
-  processed either.
+  processed either. If a run took no row at all, the line says `Run EMPTY`, as the
+  audit record does, and gives the cause: the source discarded all it read, or
+  it gave none:
+
+```
+⚠ Run EMPTY: 0 rows processed, no row was taken | 2 discarded by the source | 0.10s total
+```
 
 In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
 `quarantined`, `sent_to_fallback` and `rows_split_or_combined`, and the
