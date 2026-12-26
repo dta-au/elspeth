@@ -134,7 +134,7 @@ def test_a_resume_names_the_rows_that_the_source_discarded_before_and_after_the_
     if output_format == "console":
         assert " | 2 discarded by the source | " in finished.stdout
         assert "  Rows processed: 3\n" in finished.stdout
-        assert "  Rows discarded by the source (not processed): 2\n" in finished.stdout
+        assert "  Records discarded by the source (not processed): 2\n" in finished.stdout
     else:
         [closing] = [json.loads(line) for line in finished.stdout.splitlines() if '"run_completed"' in line]
         report = json.loads(finished.stdout[finished.stdout.rindex("\n{\n") :])["result"]
