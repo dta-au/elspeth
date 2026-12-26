@@ -4,23 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import func, insert, null, select, update
 
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import RepositoryLibraryAuthority
 from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material_in_state
 from elspeth.web.sessions.models import (
     composition_states_table,
     identities_table,
@@ -29,9 +33,11 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord
+from elspeth.web.sessions.routes.workflow import library as library_routes
 from elspeth.web.sessions.routes.workflow.library import create_library_router
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.worker_probe import WorkerProbe, answer_during_probe
 from tests.integration.web.conftest import _seed_session_with_state
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_explicit_failure_choices import _ordinary_failure_yaml
@@ -443,6 +449,74 @@ def test_fork_accepts_explicit_trimmed_ordinary_failure_choices(library_client, 
     assert received[0]["body"].yaml == document
     with engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before + 1
+
+
+@pytest.mark.parametrize("step", [composition_state_from_runtime_yaml, require_no_credential_material_in_state])
+def test_a_request_is_answered_during_a_long_step_of_a_fork(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch, step: Callable[..., Any]
+) -> None:
+    client, actor, _events = library_client
+    _session_id, published = _publish(client)
+    actor.identity_id = "carol"
+    assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
+    actor.identity_id = "bob"
+
+    async def seed(**_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(id="seeded-state-id")
+
+    client.app.state.library_state_seeder = seed
+    probe = WorkerProbe()
+    monkeypatch.setattr(library_routes, step.__name__, probe.wrap(step))
+
+    async def fork_and_list(http_client: AsyncClient) -> tuple[Response, Response]:
+        return await answer_during_probe(
+            probe,
+            http_client.post(f"/api/library/{published['entry_id']}/fork"),
+            lambda: http_client.get("/api/sessions"),
+        )
+
+    forked, listed = client.run_in_one_loop(fork_and_list)
+
+    assert probe.outcomes == [True]  # The list was answered before the fork went on.
+    assert listed.status_code == 200, listed.text
+    assert forked.status_code == 201, forked.text
+
+
+def test_a_fork_with_a_credential_in_an_option_is_refused_and_creates_no_session(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, actor, _events = library_client
+    _session_id, published = _publish(client)
+    actor.identity_id = "carol"
+    assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
+    actor.identity_id = "bob"
+    credential = "sk-" + "a" * 24
+    document = _ordinary_failure_yaml("sinks", "discard").replace("outputs/out.json", f"outputs/{credential}.json")
+    assert credential in document
+    authorize = client.app.state.library_authority.authorize_fork_source
+
+    def stored_source(self: RepositoryLibraryAuthority, **kwargs: Any) -> Any:
+        return replace(authorize(**kwargs), payload_yaml=document)
+
+    monkeypatch.setattr(RepositoryLibraryAuthority, "authorize_fork_source", stored_source)
+    seeded: list[object] = []
+
+    async def seed(**kwargs: object) -> SimpleNamespace:
+        seeded.append(kwargs)
+        return SimpleNamespace(id="seeded-state-id")
+
+    client.app.state.library_state_seeder = seed
+    engine = client.app.state.session_engine
+    with engine.connect() as conn:
+        before = conn.execute(select(func.count()).select_from(sessions_table)).scalar_one()
+
+    with pytest.raises(CredentialMaterialRefused) as refusal:  # The application answers it with 422.
+        client.post(f"/api/library/{published['entry_id']}/fork")
+
+    assert credential not in str(refusal.value.to_payload())
+    assert seeded == []
+    with engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before
 
 
 def test_fork_archives_new_session_if_seed_raises_internal_error(

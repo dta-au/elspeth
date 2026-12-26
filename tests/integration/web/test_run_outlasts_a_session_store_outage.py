@@ -125,7 +125,8 @@ async def test_a_run_goes_on_after_its_session_store_was_held_past_the_busy_limi
             # One owner from start to end: nothing was handed to recovery.
             ended = _fence(run)
             assert (ended.operation_id, ended.operation_epoch) == (operation.operation_id, operation.operation_epoch)
-    assert not [entry for entry in logs if entry["event"] in {"run_worker_failure_left_to_recovery", "run_pipeline_failed"}]
+    failures = {"run_worker_failure_left_to_recovery", "run_worker_ended_early", "run_pipeline_failed"}
+    assert not [entry for entry in logs if entry["event"] in failures]
 
 
 @pytest.mark.integration

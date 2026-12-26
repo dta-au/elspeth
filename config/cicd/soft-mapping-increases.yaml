@@ -980,6 +980,7 @@ owed:
       - {file: src/elspeth/web/composer/tools/sessions.py, context: 'InterpretationReviewCall', position: 'annassign:list_interpretation_events', form: 'erasure:open callable', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_check_duplicate_interpretation', position: 'param:list_events_fn', form: 'erasure:open callable', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_check_interpretation_rate_limits', position: 'param:list_events_fn', form: 'erasure:open callable', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/sessions.py, context: 'rate_capped_reviews', position: 'param:list_events_fn', form: 'erasure:open callable', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_handle_request_interpretation_review', position: 'param:create_pending_interpretation_event', form: 'erasure:open callable', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_handle_request_interpretation_review', position: 'param:list_interpretation_events', form: 'erasure:open callable', boundary: false, count: 1}
 reasons:
@@ -2802,6 +2803,10 @@ reasons:
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_json_mapping', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_optional_mapping', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_require_mapping', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
+  - reason: Walks an imported document level by level and refuses nesting or whole numbers that a run or an export cannot hold.
+    sites:
+      - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_too_deep_or_too_long', position: 'annassign:below', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_too_deep_or_too_long', position: 'param:document', form: 'erasure:object', boundary: false, count: 1}
   - reason: Walks any imported value at any depth and refuses what cannot be stored.
     sites:
       - {file: src/elspeth/web/composer/yaml_importer.py, context: '_reject_first_value_without_canonical_form', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}

@@ -159,6 +159,13 @@ async def test_an_audit_store_away_for_seven_seconds_in_the_middle_of_a_run_cost
     assert ended == ("completed", "completed", ["completed"])
     assert written == ["1", "2", "3"]
     assert len(away_again) == outages - 1
+    # Nothing failed, so no line says so, and the store's own error is told by its class, not with its statement.
+    assert not [entry for entry in logs if entry["event"] == "run_pipeline_failed"]
+    ended_early = [entry for entry in logs if entry["event"] == "run_worker_ended_early"]
+    assert [(entry["log_level"], entry["exc_class"], entry["exc_message"]) for entry in ended_early] == [
+        ("warning", "OperationalError", None)
+    ]
+    assert ended_early[0]["traceback_frames"]
     left = [entry for entry in logs if entry["event"] == "run_worker_failure_left_to_recovery"]
     # Left once for each outage, and said once: the same cause is not logged again.
     assert requests == [run.run_id] * outages

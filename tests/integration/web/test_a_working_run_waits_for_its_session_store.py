@@ -252,7 +252,7 @@ class _StoreHeldAt:
         self._holder.close()
 
 
-_FAILURE_LOGS = {"run_worker_failure_left_to_recovery", "run_pipeline_failed"}
+_FAILURE_LOGS = {"run_worker_failure_left_to_recovery", "run_worker_ended_early", "run_pipeline_failed"}
 
 
 def _the_session_is_free(run: Any) -> bool:

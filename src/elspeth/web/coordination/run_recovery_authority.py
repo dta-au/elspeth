@@ -30,6 +30,7 @@ from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_ABSENT_SUFFIX,
     LANDSCAPE_RECONCILIATION_COMPLETE_SUFFIX,
     LANDSCAPE_RECONCILIATION_PENDING_SUFFIX,
+    SESSION_RUN_STATUS_VALUES,
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     DamagedRunRecordError,
     RunRecord,
@@ -94,10 +95,13 @@ def _recoverable_run_predicate() -> ColumnElement[bool]:
     finalization succeed, so a terminal status with ``cancel_pending`` means a
     crash, a missing event or a failed finalize (which may already have marked
     the blob ``error``), and nothing else would ever close it. A run whose
-    closing steps finished has saga ``terminal`` and is never revisited.
+    closing steps finished has saga ``terminal`` and is never revisited. A run
+    whose stored status is none of the known ones is visited too, unless its
+    saga is ``recovery_required``, so that its damaged record is reported.
     """
     return (runs_table.c.saga_state != "recovery_required") & (
         runs_table.c.status.in_(("pending", "running"))
+        | runs_table.c.status.not_in(sorted(SESSION_RUN_STATUS_VALUES))
         | runs_table.c.saga_state.in_(("running", "admission_refusal_pending"))
         | (
             (runs_table.c.saga_state == "cancel_pending")

@@ -1485,13 +1485,14 @@ async def seed_state_from_runtime_yaml(
     try:
         async with compose_lock:
             try:
-                imported_state = composition_state_from_runtime_yaml(body.yaml)
+                imported_state = await run_sync_in_worker(composition_state_from_runtime_yaml, body.yaml)
             except RuntimeYamlImportError as exc:
                 detail = {"error_code": exc.error_code, "message": str(exc)} if exc.error_code is not None else str(exc)
                 raise HTTPException(status_code=400, detail=detail) from exc
             secret_service = request.app.state.scoped_secret_resolver
             env_ref_names = frozenset(item.name for item in secret_service.list_refs(str(user.user_id)))
-            require_no_credential_material_in_state(
+            await run_sync_in_worker(
+                require_no_credential_material_in_state,
                 imported_state,
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
@@ -1533,7 +1534,8 @@ async def seed_state_from_runtime_yaml(
             # The bindings above add file markers and paths the scan before them
             # did not see. Scan the state as it will be stored, so the import
             # never saves a state the read side then refuses to open.
-            require_no_credential_material_in_state(
+            await run_sync_in_worker(
+                require_no_credential_material_in_state,
                 imported_state,
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
