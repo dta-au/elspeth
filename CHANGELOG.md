@@ -557,10 +557,12 @@ or an image.
   cannot be used further; start a new session.
 - **A row that does not fit the schema of its output no longer ends the run.** Such a run ended with exit code 4 and
   wrote nothing. Now the row goes to the `on_write_failure` output, or is dropped if that says `discard`, and the other
-  rows are written. Read the closing line and the exit code: a run with dropped rows is `completed_with_failures` with
-  exit code 1, one whose refused rows all went to an output is `completed` with exit code 0 if nothing else failed, and one in which every row
-  was dropped is `failed` with exit code 2. If each row must be kept, set `on_write_failure` to an output with
-  `schema: {mode: observed}`, or `require_all_rows: true` on a CSV output, which still ends the run at the first refused row.
+  rows are written. Read the closing line and the exit code. If at least one row was written where it was meant to go, a
+  run with dropped rows is `completed_with_failures` with exit code 1, and one whose refused rows all went to the
+  `on_write_failure` output is `completed` with exit code 0 if nothing else failed. If every row was refused, the run is
+  `failed` with exit code 2, also if the `on_write_failure` output took them all. If each row must be kept, set
+  `on_write_failure` to an output with `schema: {mode: observed}`, or `require_all_rows: true` on a CSV output, which
+  still ends the run at the first refused row.
 - **A run can now end with exit code 1 where it ended with 0.** This concerns a row that failed at a step, that the
   `on_error` output refused, and that the `on_write_failure` output of that one took. It counts as failed, and no longer
   as sent to a fallback output, so the run is `completed_with_failures`.

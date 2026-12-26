@@ -136,7 +136,7 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
 | **Transform** | ❌ No for pipeline rows; ✅ only for new external responses fetched by the transform | Pipeline data is validated; external API/LLM/DB/file responses are fresh Tier 3 boundaries |
 | **Sink** | ❌ No | A wrong type is refused, not converted: the row goes the sink's `on_write_failure` way |
 
-If a transform receives `"42"` when its `input_schema` says `int`, that's a bug in the source or upstream transform. The correct fix is to fix the upstream plugin, NOT to coerce in the transform. If the same transform calls an external service and receives `"42"` in that response, that response is Tier 3 and must be validated/coerced immediately at the call boundary before being merged into the pipeline row.
+If a transform receives `"42"` when its `input_schema` says `int`, the row is rejected through its `on_error`. If a source or an upstream transform promised an `int`, the correct fix is to fix that plugin, NOT to coerce in the transform. If the same transform calls an external service and receives `"42"` in that response, that response is Tier 3 and must be validated/coerced immediately at the call boundary before being merged into the pipeline row.
 
 #### The Boundary
 

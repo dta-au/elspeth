@@ -641,7 +641,8 @@ evidence, and the run goes on.
 `__diversion_reason` holds a checksum of the reason; the reason itself is in the
 audit record of the output that refused the row, which
 `elspeth explain --run <run id> --row <row id> --database <audit database> --json`
-shows under `node_states`.
+shows under `node_states`. Without `--json` the command opens a full-screen view,
+so a script needs the flag.
 `discard` retains audit evidence but writes no recovery copy to an error sink.
 A setting that names a field by its header, a guaranteed field that got lost on
 its way and an uncertain external effect stop or refuse the run;

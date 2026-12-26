@@ -21,7 +21,8 @@ ADR-010.
 
 - Violation class: `SinkRequiredFieldsViolation`
 - Payload schema: `SinkRequiredFieldsPayload`
-- Tier: 1
+- Tier: 1 if the build proved the missing field present. Otherwise the violation
+  is recorded as the reason of its row and does not end the run (§Consequences)
 - Runtime observation: row payload membership (`row_data.keys()`)
 - Optional context: use `row_contract` only for richer coalesce-merge
   annotation on the primary sink path
@@ -31,7 +32,9 @@ ADR-010.
 ### Violation
 
 `SinkRequiredFieldsViolation` subclasses `DeclarationContractViolation`
-and is registered Tier 1 via `@tier_1_error`.
+and is registered Tier 1 via `@tier_1_error`. The registration holds for a
+violation that is raised out of the sink; the sink catches the one of a row that
+it refuses.
 
 Payload schema:
 
@@ -83,18 +86,18 @@ The two signals are intentionally distinct and must not be merged.
   schema does not allow, the sink refuses that row alone. It goes the sink's
   `on_write_failure` way, with the reason on its state at the sink, and the
   other rows are written.
-- Whose value it is decides whether the run ends. These are no fault of the row
-  and end the run:
+- A value of a wrong type is a data error and costs its row, whoever promised the
+  type: the source, a transform or nobody. The sink does check the type again.
+- These are no fault of the row and end the run:
   - a required field is missing that the build proved present on every row that
     reaches the sink over a live edge. A source or transform promised it, so our
     code lost it. This is the rule of ADR-013 (amendment 2026-09-27), and
-    `SinkRequiredFieldsViolation` is raised. Nothing is proved for a row that
-    arrives over an error edge, because its source or a step refused it;
+    `SinkRequiredFieldsViolation` is raised. The proof covers live edges only.
+    For a row that arrives over an error edge the sink assumes no promise: a row
+    that its source rejected has none, and for a row that failed at a step the
+    build computes none. If such a row lacks a field, it is refused alone;
   - the sink declares a field by its header spelling, which is a wrong setting;
   - Layer 2 finds a field gone that Layer 1 saw.
-
-  The type a source or transform promises for its own field is checked where it
-  is promised. The sink does not judge it a second time.
 - Failsinks are first-class sink boundaries and run the same Layer 1 contract.
   There a violation reaches only its own row (amended 2026-12-23): the row is
   discarded, with the violation recorded on its failsink state, and the run

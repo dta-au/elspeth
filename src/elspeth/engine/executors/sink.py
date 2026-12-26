@@ -699,9 +699,8 @@ class SinkExecutor:
         """Check each row once against what the output declares: required fields (ADR-017), then the input schema.
 
         A row that does not fit is refused alone and goes the output's
-        ``on_write_failure`` way. What it holds came from outside, or from a
-        plugin that kept its own promise about it, so a value that does not fit
-        is a fact about the row.
+        ``on_write_failure`` way. A value of a wrong type is a data error and
+        costs its row, whoever promised the type.
 
         Three findings are no fault of a row and end the run:
 
