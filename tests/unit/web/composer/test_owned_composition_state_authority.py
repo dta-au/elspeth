@@ -515,6 +515,30 @@ def test_owned_authority_reports_a_malformed_required_field_after_an_optional_nu
     assert str(refusal.value.__cause__) == "output.plugin must be text"
 
 
+@pytest.mark.parametrize(
+    ("section", "record", "field", "cause"),
+    [
+        pytest.param("sources", "source_2", "plugin", "source.plugin must be text", id="last-source"),
+        pytest.param("nodes", 0, "input", "node.input must be text", id="first-node"),
+        pytest.param("nodes", 1, "input", "node.input must be text", id="last-node"),
+        pytest.param("outputs", 0, "plugin", "output.plugin must be text", id="first-output"),
+        pytest.param("outputs", 1, "plugin", "output.plugin must be text", id="last-output"),
+    ],
+)
+def test_owned_authority_checks_every_record_after_an_optional_null(section: str, record: str | int, field: str, cause: str) -> None:
+    payload = deepcopy(owned_composition_state_authority(_state(blob_ids=(_BLOB_A, _BLOB_B))))
+    payload["nodes"].append({**deepcopy(payload["nodes"][0]), "id": "second_node"})
+    payload["outputs"].append({**deepcopy(payload["outputs"][0]), "name": "second_output"})
+    payload["sources"]["source_1"]["description"] = None
+    with pytest.raises(AuditIntegrityError, match="encodes an absent optional field as an explicit null"):
+        restore_owned_composition_state_authority(payload, version=1)
+
+    payload[section][record][field] = None
+    with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as refusal:
+        restore_owned_composition_state_authority(payload, version=1)
+    assert str(refusal.value.__cause__) == cause
+
+
 def test_owned_state_authority_rejects_a_source_name_that_is_not_an_exact_string() -> None:
     payload = _authority_payload()
     payload["sources"][1] = payload["sources"].pop("source_1")
