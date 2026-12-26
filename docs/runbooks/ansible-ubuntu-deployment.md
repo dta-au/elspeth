@@ -59,19 +59,23 @@ that topology.
 
 ## Release compatibility
 
-Every pre-1.0 schema-epoch crossing uses archive/export, service stop,
-recreation and forward repair. For a predecessor with identity administration,
-follow the [identity workflow cutover handoff](identity-workflow-cutover.md):
-export the stopped Sessions store's identity, grant and approver-edge cohort
-before dropping it; recreate both stale stores; initialize the final candidate
-schema; re-admit the eligible cohort; and send the notice after verifying
-admission. The SQLite path uses the
-[session DB reset runbook](staging-session-db-recreation.md) for file and
-sidecar custody. The external PostgreSQL path uses a database-owner
-archive/drop/recreate and then §Initialize external schemas once with
-schema-owner URLs, returning to runtime URLs before traffic. There is no
-in-place VM rebuild. Do not start the previous release against recreated
-stores.
+ELSPETH does not migrate stores before 1.0. A release refuses a store whose
+schema it does not support and leaves it unchanged. Keep that store, its
+sidecar files and its payload folder for the release that wrote them, and give
+the new release new, empty targets, as the
+[store compatibility runbook](staging-session-db-recreation.md#current-procedure)
+describes. For SQLite, follow
+[Upgrade validation: SQLite](#upgrade-validation-sqlite). For external
+PostgreSQL, the database owner provides two new databases; then use
+[Initialize external schemas once](#initialize-external-schemas-once) with
+schema-owner URLs and return to runtime URLs before traffic.
+
+If the old Sessions store has identity administration, export its identity,
+grant and approver-edge cohort from the stopped store, re-admit the eligible
+people in the new store, and send the notice after verifying admission. The
+[identity workflow cutover handoff](identity-workflow-cutover.md) has these
+steps. There is no in-place VM rebuild. Do not start the previous release
+against the new stores.
 
 ## Install the immutable release
 
@@ -285,6 +289,50 @@ curl -fsS http://127.0.0.1:8451/api/ready
 
 ### Upgrade validation: SQLite
 
+First compare the store versions named in the upgrade notes with your
+databases. This needs the `sqlite3` command:
+
+```bash
+sudo -u elspeth sqlite3 -readonly /var/lib/elspeth/data/sessions.db 'PRAGMA user_version;'
+sudo -u elspeth sqlite3 -readonly /var/lib/elspeth/data/runs/audit.db 'PRAGMA user_version;'
+```
+
+If both match, continue with the checks below. If one differs, the new release
+refuses that store. Leave both databases and the payload folder in place and
+give the new release new folders:
+
+1. Keep a copy of `/etc/elspeth/elspeth-web.env` for a rollback.
+2. Create new data and payload folders below `/var/lib/elspeth`, where the
+   service may write. The service unit creates only the default folders. Choose
+   your own suffix; the payload folder must be empty:
+
+   ```bash
+   sudo install -d -o elspeth -g elspeth -m 0700 \
+     /var/lib/elspeth/data-new \
+     /var/lib/elspeth/data-new/blobs \
+     /var/lib/elspeth/payloads-new
+   ```
+
+3. Set `ELSPETH_WEB__DATA_DIR` and `ELSPETH_WEB__PAYLOAD_STORE_PATH` to the new
+   folders. If the file also sets `ELSPETH_WEB__SESSION_DB_URL` or
+   `ELSPETH_WEB__LANDSCAPE_URL`, point each at a new database.
+4. For local sign-in, copy the accounts and their passwords. The release refuses
+   an `auth.db` whose schema it does not support:
+
+   ```bash
+   sudo install -o elspeth -g elspeth -m 0600 \
+     /var/lib/elspeth/data/auth.db /var/lib/elspeth/data-new/auth.db
+   ```
+
+5. Use the new paths in the checks below. `sessions.db` and `runs/audit.db`
+   exist only after the first start, so check these two after it.
+6. Admissions and roles are stored in `sessions.db`. Admit people again in the
+   new store before you restore public service, with the export and re-admission
+   steps of the
+   [identity workflow cutover](identity-workflow-cutover.md#recreate-and-re-admit-within-the-window).
+   Name the new data folder with `--data-dir` when you run
+   `elspeth composer users bootstrap-admin`. The old stores stay in place.
+
 The provider-neutral external-state doctor rejects SQLite, so skip it. Verify
 the stopped databases and payload path directly, then start the replacement
 and require readiness:
@@ -319,8 +367,12 @@ Rollback is also stop-before-start:
 
 1. Drain the origin.
 2. Stop the service and prove zero ELSPETH web processes.
-3. Check whether the previous release supports the current database schema.
-   If it does not, keep the service drained and repair forward.
+3. If the upgrade moved to new stores, put the previous
+   `/etc/elspeth/elspeth-web.env` back too, so that the previous release opens
+   its own databases and payload folder. Work done in the new stores stays
+   there. Then check whether the previous release supports the schema of the
+   databases that the file names. If it does not, keep the service drained and
+   repair forward.
 4. Restore the coordinated database and payload recovery point when required.
 5. Check out and build the previous immutable release. Replace the example ref
    with the approved previous tag or commit:
@@ -433,6 +485,8 @@ curl -fsS http://127.0.0.1:8451/api/ready
 - [ ] Deployment log records the availability interruption.
 
 ### SQLite completion
+
+If the upgrade moved to new folders, use their paths here and in the checklist.
 
 ```bash
 for path in \

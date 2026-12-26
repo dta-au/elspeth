@@ -259,8 +259,8 @@ Subject: ELSPETH <deployment> database recreation — <date and window>
 ELSPETH was unavailable while its Sessions and Landscape databases were
 recreated for <release>. The active accounts listed for this window have been
 re-activated by an administrator. All previous sessions are invalid; please
-sign in again. If you see “Account is pending”, contact <admin contact> for
-activation.
+sign in again. If sign-in is refused although your password is correct, contact
+<admin contact> for activation.
 
 Stored Composer provider secrets must be entered again before a pipeline can
 use them. Composer sessions and chat, run history, workflow approvals, review

@@ -371,8 +371,9 @@ then resolves the identity row whose `identity_id` becomes the session token's
 `sub`, and `_build_local_auth_provider` creates that row `active` only when
 `registration_mode` is `open`. On a deployment running `closed` or
 `email_verified`, every returning user therefore authenticates with the correct
-password and is refused at issuance with HTTP 401 `Account is pending —
-awaiting administrator approval`. The account named by `dev_admin_user` is
+password and is refused at issuance with HTTP 401 `Invalid credentials`, the
+same answer as for every refused password sign-in. The recorded sign-in failure
+has the category `access_pending`. The account named by `dev_admin_user` is
 refused identically, and the dev-admin surface could not clear it even if it
 were reachable: it manages `auth.db` credentials, not identities.
 
@@ -478,7 +479,7 @@ includes `compartment_id` before declaring compatibility.
 
 0.7.0 advances **both** schema epochs: `SESSION_SCHEMA_EPOCH` is now 26 and
 the Landscape audit DB `SQLITE_SCHEMA_EPOCH` is now 22. This is a
-**two-DB reset**: follow the [Staging Reset](#staging-reset-for-elspethfoundrysidedev)
+**two-DB reset**: follow the [Staging Reset](#staging-reset-for-elspethexamplegovau)
 procedure and the [Phase 5b: Two-DB Reset](#phase-5b-two-db-reset) procedure
 inside the same service-stop window. Do not run 0.7.0 against a stale
 Landscape audit DB from epoch 21.
@@ -605,6 +606,9 @@ Never print secret values from `deploy/elspeth-web.env`. It is acceptable to pri
 
 ## Local Or Dev Reset
 
+**Historical procedure only; not applicable to the current candidate.**
+Follow the [Current Procedure](#current-procedure) to preserve existing stores.
+
 1. Stop the local web process or ensure no process is using the session DB.
 2. Confirm the path is the session DB, not Landscape:
 
@@ -630,13 +634,13 @@ Never print secret values from `deploy/elspeth-web.env`. It is acceptable to pri
 
 ## Phase 5b: Two-DB Reset
 
-This destructive procedure applies whenever the configured Landscape store is
-older than the running pre-1.0 release. There is no supported in-place path for
-SQLite or PostgreSQL predecessor schemas. Archive or export required evidence,
-delete/recreate the store, and reinstall/initialize the current release.
-Read-only and `create_tables=False` inspection opens report incompatibility
-without mutation. PostgreSQL recreation is performed by the schema owner; the
-runtime role remains DML-only.
+**Historical procedure only; not applicable to the current candidate.**
+A Landscape store that the running release does not support is refused and
+stays unchanged. Follow the [Current Procedure](#current-procedure): keep the
+store and configure a new target. There is no supported in-place path for
+SQLite or PostgreSQL predecessor schemas. Read-only and `create_tables=False`
+inspection opens report incompatibility without mutation. The PostgreSQL schema
+owner initializes a new target; the runtime role remains DML-only.
 
 Historical rationale remains unchanged: Phase 4 changed both epochs for
 tutorial completion and run/audit-story replay. Phase 5b also required deleting
@@ -776,14 +780,14 @@ After restart, verify by composing a new session and confirming the new guidance
 Follow the Current Procedure above to preserve existing/user stores. The
 commands below describe an earlier, explicitly destructive staging reset.
 
-The staging site is a source-checkout systemd/Caddy deployment from `/srv/elspeth`, not the generic VM/Docker flow. When a pre-release plan changes the session DB schema (e.g. composer-progress-persistence Phase 1A and later schema-changing phases), the schema validator at startup will refuse a stale DB; the only accepted cutover path is archive + delete + recreate. Row-level `DELETE FROM chat_messages` / `DELETE FROM composition_states` is incorrect: it leaves the old table shape behind and startup rejects the stale DB.
+The staging site is a source-checkout systemd/Caddy deployment from `/srv/elspeth`, not the generic VM/Docker flow. When a pre-release plan changes the session DB schema (e.g. composer-progress-persistence Phase 1A and later schema-changing phases), the schema validator at startup refuses a stale DB. The cutovers described here archived, deleted and recreated it; the Current Procedure keeps it and configures a new target. Row-level `DELETE FROM chat_messages` / `DELETE FROM composition_states` is incorrect: it leaves the old table shape behind and startup rejects the stale DB.
 
 For an ordinary frontend rebuild and backend restart that does not require a
 schema reset, use
 [Caddy development install refresh](caddy-development-refresh.md). Do not run
 this destructive reset procedure merely to refresh application code or assets.
 
-This procedure destroys staging session rows, chat history, composition states, audit access log rows, runs, run events, blob/blob-link database records, and encrypted `user_secrets` stored in the web session DB. It does not delete blob payload files under the data directory, payload storage, legacy issue tracker state, or source files. **If the deploy changes only the session DB schema, do not touch a current Landscape audit DB. If the Landscape schema is stale, archive/export required evidence and recreate it with the current release; no predecessor schema is transformed in place.** **Do not run any of this outside staging.**
+This procedure destroys staging session rows, chat history, composition states, audit access log rows, runs, run events, blob/blob-link database records, and encrypted `user_secrets` stored in the web session DB. It does not delete blob payload files under the data directory, payload storage, legacy issue tracker state, or source files. **If the deploy changes only the session DB schema, do not touch a current Landscape audit DB. No predecessor schema is transformed in place.** **Do not run any of this outside staging.**
 
 For SQLite, `sessions.db`, `sessions.db-wal`, `sessions.db-shm`, and `sessions.db-journal` are handled as one matched artifact set for archive, deletion, and recreation.
 
@@ -965,9 +969,9 @@ sqlite3 "$DB_PATH" 'PRAGMA user_version;'         # expect 72 (== SESSION_SCHEMA
 sqlite3 "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 49 (== SQLITE_SCHEMA_EPOCH)
 ```
 
-Any predecessor schema epoch is not repairable in place. Keep the service
-drained and recreate each stale store with the current candidate. Keep a
-Landscape store already at epoch 49, then rerun the probes. Create a new
+Any predecessor schema epoch is not repairable in place. If a probe shows one,
+keep the service drained, leave that store unchanged and follow the Current
+Procedure. Keep a Landscape store already at epoch 49. Create a new
 session through the API or UI and confirm no
 `SessionSchemaError` appears in the service journal.
 
@@ -1016,7 +1020,7 @@ or databases as the repair path.
 
 ### Why DELETE Is Forbidden For Schema-Changing Phases
 
-Row deletion does not add columns, CHECK constraints, FKs, or indexes. For schema-changing Phase plans (Phase 1A introduces NOT NULL `chat_messages.sequence_no`, NOT NULL `chat_messages.writer_principal`, NOT NULL `composition_states.provenance`, and the new `audit_access_log` table), row deletion leaves a stale DB shape that the startup schema validator correctly rejects. The validator is primarily a name/shape guard for expected tables, columns, CHECK names, and index names; it is not a compatibility migration engine and must not be treated as proof that stale CHECK expressions, partial-index predicates, or old table layouts are safe. Archive/delete/recreate is the only accepted cutover path for schema-changing phases. Archive and deletion must handle the SQLite main DB plus `-wal`, `-shm`, and `-journal` sidecars as a single artifact set; mixing a new main file with stale sidecars is not a valid reset.
+Row deletion does not add columns, CHECK constraints, FKs, or indexes. For schema-changing Phase plans (Phase 1A introduces NOT NULL `chat_messages.sequence_no`, NOT NULL `chat_messages.writer_principal`, NOT NULL `composition_states.provenance`, and the new `audit_access_log` table), row deletion leaves a stale DB shape that the startup schema validator correctly rejects. The validator is primarily a name/shape guard for expected tables, columns, CHECK names, and index names; it is not a compatibility migration engine and must not be treated as proof that stale CHECK expressions, partial-index predicates, or old table layouts are safe. Those phases used archive/delete/recreate. Under the Current Procedure an unsupported store is kept and a new target is configured. In the historical reset, archive and deletion had to handle the SQLite main DB plus `-wal`, `-shm`, and `-journal` sidecars as a single artifact set; mixing a new main file with stale sidecars is not a valid reset.
 
 ## Failure Handling
 

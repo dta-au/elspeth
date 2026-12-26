@@ -412,7 +412,14 @@ or an image.
   network storage is planned for 0.8.22. Local ext4, XFS and Btrfs stores
   are not affected.
 - **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
-  notes first.**
+  notes first.** If you jump over several versions and start with new stores,
+  skip the older notes about opening existing stores.
+- **Finish open drafts before you export them.** The earlier application refuses
+  the YAML export of a draft with an open review card or a validation error.
+- **Admit people again after you provision new stores.** Admissions and roles do
+  not carry over; start with `elspeth composer users bootstrap-admin`.
+- **Give everyone who builds pipelines the role `user`.** An administrator cannot
+  build or run pipelines and cannot hold both roles; use a second account.
 - **Finish or abandon interrupted runs before upgrading.** Resuming a run across
   a release is not supported. Before upgrading, use the earlier application to
   finish interrupted runs and export what you need, including pipeline YAML.
