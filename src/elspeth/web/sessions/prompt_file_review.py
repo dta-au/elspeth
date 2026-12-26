@@ -19,7 +19,6 @@ from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
@@ -95,7 +94,7 @@ class PromptReviewSnapshotRecord(TypedDict):
     version: int
     session_id: str
     node_id: str
-    authored_surface: PluginOptions
+    authored_surface: Mapping[str, Any]
     bindings: list[PromptFileBindingRecord]
     anchor: str
     effective_artifact_hash: str | None
@@ -138,7 +137,7 @@ class PromptFileBinding:
 class PromptReviewSnapshot:
     session_id: UUID
     node_id: str
-    authored_surface: PluginOptions
+    authored_surface: Mapping[str, Any]
     bindings: tuple[PromptFileBinding, ...]
     anchor: str
     effective_artifact_hash: str | None

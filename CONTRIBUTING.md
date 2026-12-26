@@ -254,9 +254,10 @@ only fall. A new place needs a row under `owed` or `reasons`, also when another
 place of the file was typed in the same change. A row whose place is gone fails, and
 so does a deleted row whose place is still there. An owed place may get a reason
 instead of a type; the output names it. A `scope` line cannot be removed while files
-under it exist. A place that moves to a file outside the scope fails if its function
-and position keep their names: add that file to the scope. If they are renamed in the
-same change, only the list of additions shows it, marked `[outside scope]`. `Any`,
+under it exist. A place that is gone fails if a new open place with its function and
+position appears in a file outside the scope: if it moved, add that file to the scope;
+if the two have nothing to do with each other, give the new one another name. If a place
+is renamed in the move, only the list of additions shows it, marked `[outside scope]`. `Any`,
 `object` and `JsonValue` may not be imported under another name.
 
 A mapping whose keys ELSPETH does not own takes one of the three named types in
@@ -284,8 +285,9 @@ on needs no row. The check does not follow a copy (`dict(x.value)`) or a call.
 
 The check reads annotations by name, so some open types are not counted: a key read by
 a method (`x.text("key")`), a model with `extra="allow"`, a `NewType`, the bound or
-default of a type parameter, the parameters of a generic alias, a star import, and an
-alias that is not at module level or is written as text.
+default of a type parameter, the parameters of a generic alias, open arguments given to
+a class over a `ParamSpec` (`Handler[...]`), a star import, and an alias that is not at
+module level or is written as text.
 
 Outside the `scope` folders a new soft site shows only in the pinned counts. The
 account runs with `--census-base`, so CI applies it and the commit hook does not.

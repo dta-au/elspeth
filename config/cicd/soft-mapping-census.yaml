@@ -1132,9 +1132,8 @@ files:
   src/elspeth/web/sessions/prompt_file_approval.py:
     Mapping[str, Any]: 3
   src/elspeth/web/sessions/prompt_file_review.py:
-    Mapping[str, Any]: 3
+    Mapping[str, Any]: 5
     MutableMapping[str, Any]: 1
-    PluginOptions: 2
   src/elspeth/web/sessions/proposal_authority.py:
     Mapping[str, Any]: 4
   src/elspeth/web/sessions/proposal_blob_refs.py:
@@ -1177,10 +1176,10 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 645
+  Mapping[str, Any]: 647
   Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
-  PluginOptions: 3
+  PluginOptions: 1
   UnparsedObject: 6
   boundary: 69
   dict[str, Any]: 816
