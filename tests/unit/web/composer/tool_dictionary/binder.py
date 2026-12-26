@@ -13,7 +13,7 @@ import ast
 import json
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -267,7 +267,7 @@ def _check_complete(run: Run) -> None:
     """A part that nobody recorded is an error by itself, before any claim is asked. A rule may never pass over it."""
     place = f"{run.ref.tool.value}/{run.ref.case_id}/{run.ref.variant_id}"
     for number, step in enumerate(run.steps, 1):
-        if empty := _empty_parts({field.name: getattr(step, field.name) for field in fields(step)}):
+        if empty := _empty_parts(asdict(step)):
             raise ValueError(f"approved run is not complete: {place}: call {number}: {empty}")
         if step.actual["kind"] not in _OUTCOMES:
             raise ValueError(f"approved run has an outcome that nobody can approve: {place}: call {number}: {step.actual['kind']}")

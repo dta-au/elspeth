@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator, Mapping
 from copy import deepcopy
-from dataclasses import fields, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -533,7 +533,7 @@ def test_each_part_of_a_recorded_call_is_missed_when_it_is_gone(
     for run in _kinds(runs):
         if run.surface.member.path is not path:
             continue
-        for part in _parts({field.name: getattr(run.steps[0], field.name) for field in fields(run.steps[0])}):
+        for part in _parts(asdict(run.steps[0])):
             if part == ("left_out",):
                 # A flag, and not a part: what it says is compared with the call that the case states.
                 continue
