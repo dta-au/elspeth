@@ -84,5 +84,5 @@ def test_runtime_yaml_path_rewrite_preserves_approved_artifact() -> None:
     rewritten = yaml.safe_load(resolve_runtime_yaml_paths(original, "/tmp"))
     runtime_options = rewritten["transforms"][0]["options"]
     assert list(options["queries"]) == ["zebra", "antelope"]
-    assert list(runtime_options["queries"]) == ["antelope", "zebra"]
+    assert list(runtime_options["queries"]) == ["zebra", "antelope"]
     assert LLMConfig.from_dict(runtime_options).approved_prompt_artifact_hash == artifact
