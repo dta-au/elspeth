@@ -80,7 +80,7 @@ from elspeth.engine.orchestrator.source_snapshot import (
     decode_source_snapshot,
     encode_source_snapshot,
 )
-from elspeth.engine.orchestrator.source_stream import managed_source_rows, rows_then_end
+from elspeth.engine.orchestrator.source_stream import SourceEnd, managed_source_rows, rows_then_end
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
     PipelineConfig,
@@ -371,7 +371,7 @@ class SourceIterationDriver:
         recorded_field_resolution: tuple[Mapping[str, str], str | None] | None,
         schema_contract_recorded: bool,
         *,
-        source_end: RunSourceLifecycleState | None,
+        source_end: SourceEnd | None,
         interrupted_by_shutdown: bool,
         flush_end_of_input: bool,
         active_source: SourceProtocol,
@@ -386,10 +386,9 @@ class SourceIterationDriver:
         end-of-input work: in multi-source runs they must execute only after the
         last source is exhausted, not after each individual source.
 
-        ``source_end`` is how the source ended its iteration: EXHAUSTED, or
-        CUT_SHORT if it stopped before the end of its input; None if it did not
-        end. The two ends differ only in the recorded state: the rows that were
-        read are processed and written either way.
+        ``source_end`` is how the source ended its iteration; None if it did not
+        end. An end before the end of the input differs only in what is
+        recorded: the rows that were read are processed and written either way.
 
         On graceful shutdown we intentionally skip end-of-source flushes. A
         shutdown starts no further operation; it must not synthesize
@@ -435,7 +434,7 @@ class SourceIterationDriver:
             self._record_source_contract(factory, source_id, ctx, active_source, audited_source, coordination_token)
 
         if source_end is not None and not interrupted_by_shutdown:
-            self._lifecycle_recorder.record_run_source_lifecycle(
+            self._lifecycle_recorder.record_source_end(
                 factory,
                 source_id,
                 active_source_name,
@@ -640,7 +639,7 @@ class SourceIterationDriver:
                 if ctx.verified_sources is None or active_source_name not in ctx.verified_sources:
                     raise OrchestrationInvariantError(f"Verify source {active_source_name!r} has no completely verified live snapshot")
                 # The live read was compared with the audited one, its end included.
-                source_rows = rows_then_end(ctx.verified_sources[active_source_name], audited_source.cut_short)
+                source_rows = rows_then_end(ctx.verified_sources[active_source_name])
 
         materialized_source = ctx.run_mode is RunMode.LIVE and active_source.config.get("snapshot_for_resume") is True
         if materialized_source:
@@ -720,19 +719,19 @@ class SourceIterationDriver:
                     last_progress_time=stopped_at,
                 )
             snapshot = decode_source_snapshot(content, source_name=active_source_name)
-            source_rows = rows_then_end(snapshot.rows, snapshot.cut_short)
+            source_rows = rows_then_end(snapshot)
             self._lifecycle_recorder.record_field_resolution(
                 factory,
                 active_source=active_source,
                 coordination_token=coordination_token,
             )
             self._record_source_contract(factory, source_id, ctx, active_source, None, coordination_token)
-            self._lifecycle_recorder.record_run_source_lifecycle(
+            self._lifecycle_recorder.record_source_end(
                 factory,
                 source_id,
                 active_source_name,
                 active_source,
-                RunSourceLifecycleState.EXHAUSTED if snapshot.cut_short is None else RunSourceLifecycleState.CUT_SHORT,
+                SourceEnd(snapshot.stop),
                 coordination_token=coordination_token,
             )
 
@@ -805,7 +804,7 @@ class SourceIterationDriver:
                     idle_pump.start()
                 # How the source ended its iteration. After either end it is not
                 # advanced again: a generator that raised reports exhaustion.
-                source_end: RunSourceLifecycleState | None = None
+                source_end: SourceEnd | None = None
                 interrupted_by_shutdown = False
                 pending_source_item: SourceRow | None = None
                 try:
@@ -834,9 +833,9 @@ class SourceIterationDriver:
                         interrupted_by_shutdown = True
                         record_work_prevented(processor.work_prevented)
                     else:
-                        source_end = RunSourceLifecycleState.EXHAUSTED
-                except SourceNotReadToEndError:
-                    source_end = RunSourceLifecycleState.CUT_SHORT
+                        source_end = SourceEnd(None)
+                except SourceNotReadToEndError as early:
+                    source_end = SourceEnd(early.stop)
 
                 # Deferred recording flags — field resolution after first iteration,
                 # schema contract after first VALID row. Always start false so
@@ -890,10 +889,10 @@ class SourceIterationDriver:
                                     interrupted_by_shutdown = True
                                     record_work_prevented(processor.work_prevented)
                                 else:
-                                    source_end = RunSourceLifecycleState.EXHAUSTED
+                                    source_end = SourceEnd(None)
                                 break
-                            except SourceNotReadToEndError:
-                                source_end = RunSourceLifecycleState.CUT_SHORT
+                            except SourceNotReadToEndError as early:
+                                source_end = SourceEnd(early.stop)
                                 break
 
                         current_source_row_index = source_row_index

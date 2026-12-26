@@ -35,13 +35,15 @@ from elspeth.plugins.infrastructure.config_content import reject_nonfinite_const
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
+    code_unit_bytes,
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
+    hides_line_end,
     is_misread_to_the_end,
     line_byte_codec,
 )
-from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, end_early, misread_reason
+from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, end_early, misread_reason, no_line_end_reason
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -291,14 +293,19 @@ class JSONSource(BaseSource):
         still be processed.
         """
         line_num = 0
+        # The line that may hold the rest of the file: the last one, if it was refused.
+        rest_from: int | None = None
         try:
             # Iterate in text mode so newline handling respects multibyte encodings
             # (e.g., utf-16 / utf-32) instead of splitting on raw 0x0A bytes.
             # BYTE_ESCAPE_ERRORS keeps an undecodable code unit on its own line
             # for every codec; surrogateescape cannot for UTF-16/UTF-32.
             line_codec = line_byte_codec(self._path, self._read_encoding)
+            wide = code_unit_bytes(line_codec.codec) > 1
             with open(self._path, encoding=self._read_encoding, errors=BYTE_ESCAPE_ERRORS, newline="") as f:
                 for line_num, raw_line in enumerate(f, start=1):
+                    if wide and not raw_line.endswith(("\n", "\r")) and hides_line_end(raw_line):
+                        rest_from = line_num
                     if contains_escaped_bytes(raw_line):
                         raw_bytes = escaped_line_to_bytes(raw_line, line_codec, line_number=line_num)
                         raw_row: dict[str, str | int] = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_num}
@@ -346,7 +353,11 @@ class JSONSource(BaseSource):
                             yield quarantined
                         continue
 
+                    rest_from = None
                     yield from self._validate_and_yield(row, ctx, source_row_index=line_num - 1)
+            if rest_from is not None:
+                reason = no_line_end_reason(self._encoding, rest_from)
+                return (yield from self._end_early(ctx, {"__line_number__": rest_from}, reason, source_row_index=line_num))
         except UnicodeDecodeError as e:
             # A codec can still refuse the stream outright, bypassing the error
             # handler (utf-16/utf-32 without a BOM raise at the start of the

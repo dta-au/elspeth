@@ -1,25 +1,53 @@
 """How a source says that it stopped before the end of its input."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from elspeth.contracts.results import SourceRow
+
+
+@dataclass(frozen=True, slots=True)
+class SourceStop:
+    """Why a source stopped before the end of its input, and the validation error that records it."""
+
+    reason: str
+    error_id: str
+
+    def __post_init__(self) -> None:
+        if not self.reason.strip():
+            raise ValueError("SourceStop requires a reason")
+        if not self.error_id.strip():
+            raise ValueError("SourceStop requires the ID of the validation error that records it")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceReading:
+    """Every row that one source gave, and the stop if it did not reach the end of its input."""
+
+    rows: tuple[SourceRow, ...]
+    stop: SourceStop | None
 
 
 class SourceNotReadToEndError(Exception):
     """A source gave up before the end of its input; the rows it gave are good.
 
     A source raises this after its last row, in place of ending its iteration.
-    First it records the refusal with ``ctx.record_validation_error``: that
-    record, the last one of the source, is where the reason is stored. The
-    engine ends the source there, writes the rows it has, and does not call the
-    run completed.
+    First it records the refusal with ``ctx.record_validation_error`` and passes
+    the ``error_id`` of the returned token: that record is where the reason is
+    stored. The engine ends the source there, writes the rows it has, and does
+    not call the run completed.
 
     ``reason`` names the place and the cause, and no value from the input.
     """
 
-    def __init__(self, reason: str) -> None:
-        if not reason.strip():
-            raise ValueError("SourceNotReadToEndError requires a reason")
+    def __init__(self, reason: str, *, error_id: str | None) -> None:
+        if error_id is None:
+            raise ValueError("SourceNotReadToEndError requires a refusal that was recorded in the audit trail")
+        self.stop = SourceStop(reason=reason, error_id=error_id)
         super().__init__(reason)
-        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)

@@ -18,6 +18,7 @@ from elspeth.contracts.aws_s3 import (
     s3_profiled_binding_fingerprint,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_context import ValidationErrorToken
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from tests.helpers.source_rows import rows_until_cut_short
 
@@ -564,8 +565,9 @@ class _SourceContext:
             return SimpleNamespace(call_id=f"call-{len(self.calls)}", call_index=len(self.calls) - 1)
         return None
 
-    def record_validation_error(self, **kwargs: Any) -> None:
+    def record_validation_error(self, **kwargs: Any) -> ValidationErrorToken:
         self.validation_errors.append(kwargs)
+        return ValidationErrorToken(row_id="row", node_id="source", error_id=f"error-{len(self.validation_errors)}")
 
 
 @dataclass

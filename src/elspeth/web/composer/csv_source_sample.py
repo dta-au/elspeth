@@ -45,7 +45,7 @@ class _SampleContext(PluginContext):
         *,
         contract_violation: ContractViolation | None = None,
     ) -> ValidationErrorToken:
-        return ValidationErrorToken(row_id="sample", node_id="source", destination=destination)
+        return ValidationErrorToken(row_id="sample", node_id="source", error_id="sample", destination=destination)
 
 
 def sample_csv_source(source: SourceSpec, *, content: bytes, total_size_bytes: int, max_rows: int = 100) -> tuple[PipelineRow, ...]:

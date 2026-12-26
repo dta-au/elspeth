@@ -63,6 +63,14 @@ _CASES: dict[str, tuple[str, bytes, dict[str, Any], int, str]] = {
         10,
         "line 11",
     ),
+    "csv in UTF-16 with the other byte order": ("csv", _CSV.encode("utf-16-le"), {"encoding": "utf-16-be"}, 0, "no line end was found"),
+    "csv with a last part in the other byte order": (
+        "csv",
+        ("id,name,v\n" + "".join(_ROWS[:10])).encode("utf-16-le") + "".join(_ROWS[10:]).encode("utf-16-be"),
+        {"encoding": "utf-16-le"},
+        10,
+        "from line 12 to the end",
+    ),
     "text with a stray byte in UTF-16": ("text", _shifted(_TEXT, "line 11\n"), {"encoding": "utf-16-le", "column": "line"}, 10, "line 11"),
     "text in UTF-16 without a byte-order mark": (
         "text",
@@ -120,9 +128,15 @@ def _closing_lines(result: Result) -> str:
     return result.output[result.output.index(" Run ") :]
 
 
-@pytest.mark.parametrize("case", list(_CASES))
-def test_the_run_says_that_the_rest_was_not_read(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize(
+    ("case", "copied"),
+    # The text source has no stored copy.
+    [(case, copied) for case in _CASES for copied in (False, True) if not (copied and _CASES[case][0] == "text")],
+)
+def test_the_run_says_that_the_rest_was_not_read(tmp_path: Path, case: str, copied: bool) -> None:
     plugin, content, options, written, named = _CASES[case]
+    if copied:
+        options = options | {"snapshot_for_resume": True}
 
     result = _run(_settings(tmp_path, {"primary": _source(tmp_path, "in", plugin, content, options)}))
 
@@ -134,7 +148,11 @@ def test_the_run_says_that_the_rest_was_not_read(tmp_path: Path, case: str) -> N
     assert "source 'primary' was not read to its end: " in closing
     assert named in closing
     assert _REST in closing
-    assert _query(tmp_path, "SELECT lifecycle_state FROM run_sources") == [("cut_short",)]
+    ((state, reason),) = _query(
+        tmp_path, "SELECT s.lifecycle_state, e.error FROM run_sources s JOIN validation_errors e ON e.error_id = s.cut_short_error_id"
+    )
+    assert state == "cut_short"
+    assert reason in closing
     assert _query(tmp_path, "SELECT status FROM runs") == [(stored,)]
 
 
@@ -252,6 +270,41 @@ def test_a_repeated_run_stops_at_the_same_place(tmp_path: Path, mode: str, rejec
     sentence = _closing_lines(first).split("  source ")[1]
     assert sentence in _closing_lines(repeated)
     assert _query(tmp_path, "SELECT lifecycle_state FROM run_sources") == [("cut_short",)] * 2
+
+
+def test_the_reason_is_the_recorded_one_also_if_the_clock_stepped_back(tmp_path: Path) -> None:
+    """The run names the refusal that ended the source. Its time decides nothing."""
+    content = _CSV.replace("5,name5,x", "5,too,many,x").replace("11,name11,", '11,"open,').encode()
+    sources = {"primary": _source(tmp_path, "in", "csv", content, {})}
+    first = _run(_settings(tmp_path, sources))
+    ((run_id,),) = _query(tmp_path, "SELECT run_id FROM runs")
+    engine = create_engine(f"sqlite:///{tmp_path / 'audit.db'}")
+    with engine.begin() as connection:
+        moved = connection.execute(
+            text("UPDATE validation_errors SET created_at = '2020-01-01 00:00:00.000000' WHERE error LIKE '%never closed'")
+        )
+        assert moved.rowcount == 1
+    engine.dispose()
+
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False, read_only=True) as db:
+        (sentence,) = load_run_accounting_from_db(db, landscape_run_id=run_id).sources_cut_short
+    repeated = _run(_settings(tmp_path, sources, run_mode="replay", replay_from=run_id, concurrency={"max_workers": 1}))
+
+    assert "starts at line 12 is never closed" in sentence
+    assert sentence in _closing_lines(first)
+    assert sentence in _closing_lines(repeated)
+
+
+def test_verify_refuses_a_file_that_now_stops_for_another_reason(tmp_path: Path) -> None:
+    before, after = ('11,"open,x\n', '11,"He" said,x\n')
+    _run(_settings(tmp_path, {"primary": _source(tmp_path, "in", "csv", _csv_with(before), {})}))
+    ((run_id,),) = _query(tmp_path, "SELECT run_id FROM runs")
+    changed = {"primary": _source(tmp_path, "in", "csv", _csv_with(after), {})}
+
+    verified = _run(_settings(tmp_path, changed, run_mode="verify", replay_from=run_id, concurrency={"max_workers": 1}))
+
+    assert verified.exit_code == 2, verified.output
+    assert "the two runs stopped for different reasons" in verified.output
 
 
 def test_verify_refuses_a_file_that_now_can_be_read_to_its_end(tmp_path: Path) -> None:

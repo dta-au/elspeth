@@ -67,7 +67,10 @@ class TestSourceNotReadToItsEnd:
 
     def test_a_stop_without_a_reason_is_refused(self) -> None:
         with pytest.raises(ValueError, match="requires a reason"):
-            SourceNotReadToEndError(" ")
+            SourceNotReadToEndError(" ", error_id="verr_1")
+        for unrecorded in (None, " "):
+            with pytest.raises(ValueError, match="requires"):
+                SourceNotReadToEndError("a quote is open", error_id=unrecorded)
         with pytest.raises(ValueError, match="requires a source name and a reason"):
             SourceCutShort(source_name="primary", reason="")
 

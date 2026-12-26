@@ -18,7 +18,7 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
-from elspeth.contracts.source_end import SourceNotReadToEndError
+from elspeth.contracts.source_end import SourceNotReadToEndError, SourceReading, SourceStop
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -26,7 +26,6 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator.source_snapshot import (
-    SourceSnapshot,
     capture_source_snapshot_rows,
     decode_source_snapshot,
     encode_source_snapshot,
@@ -80,7 +79,7 @@ def test_quarantine_spelling_round_trip_refuses_a_stored_validation_contract() -
         {"value": "bad"}, "invalid", "quarantine", source_row_index=0, validation_error_id="e1", header_contract=contract
     )
     encoded = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
-    assert decode_source_snapshot(encoded, source_name="primary") == SourceSnapshot((row,), None)
+    assert decode_source_snapshot(encoded, source_name="primary") == SourceReading((row,), None)
     header, row_line, end = encoded.decode().splitlines()
     record = checkpoint_loads(row_line)
     record["contract"] = replace(contract, locked=True).to_checkpoint_format()
@@ -208,7 +207,7 @@ def test_snapshot_refuses_reusing_one_error_for_multiple_emissions() -> None:
 def test_snapshot_header_requires_exact_integer_version(version: object) -> None:
     content = (json.dumps({"version": version, "source_name": "primary"}) + '\n{"cut_short": null}\n').encode()
     if type(version) is int and version == 3:
-        assert decode_source_snapshot(content, source_name="primary") == SourceSnapshot((), None)
+        assert decode_source_snapshot(content, source_name="primary") == SourceReading((), None)
     else:
         with pytest.raises(AuditIntegrityError, match="identity or version"):
             decode_source_snapshot(content, source_name="primary")
@@ -216,7 +215,7 @@ def test_snapshot_header_requires_exact_integer_version(version: object) -> None
 
 def _cut_short_after_one_row() -> Iterator[SourceRow]:
     yield SourceRow.valid({"n": 1}, contract=SchemaContract("OBSERVED", (), locked=True), source_row_index=0)
-    raise SourceNotReadToEndError("the quoted field in the record that starts at line 3 is never closed")
+    raise SourceNotReadToEndError("the quoted field in the record that starts at line 3 is never closed", error_id="verr_1")
 
 
 def test_the_copy_keeps_the_end_of_a_source_that_was_cut_short() -> None:
@@ -225,7 +224,21 @@ def test_the_copy_keeps_the_end_of_a_source_that_was_cut_short() -> None:
     snapshot = decode_source_snapshot(encoded, source_name="primary")
 
     assert [row.row for row in snapshot.rows] == [{"n": 1}]
-    assert snapshot.cut_short == "the quoted field in the record that starts at line 3 is never closed"
+    assert snapshot.stop == SourceStop(reason="the quoted field in the record that starts at line 3 is never closed", error_id="verr_1")
+
+
+def test_the_refusal_that_ended_the_source_may_also_be_a_rejected_row_of_the_copy() -> None:
+    """Two rows may not share a validation error, but the last line names the one of the last row."""
+    refused = SourceRow.quarantined({"line": 3}, "a quote is open", "quarantine", source_row_index=0, validation_error_id="verr_1")
+
+    def rows() -> Iterator[SourceRow]:
+        yield refused
+        raise SourceNotReadToEndError("a quote is open", error_id="verr_1")
+
+    copy = decode_source_snapshot(encode_source_snapshot(rows(), source_name="primary", max_bytes=4096), source_name="primary")
+
+    assert [row.validation_error_id for row in copy.rows] == ["verr_1"]
+    assert copy.stop == SourceStop(reason="a quote is open", error_id="verr_1")
 
 
 def test_the_line_that_says_how_the_source_ended_counts_against_the_byte_cap() -> None:
@@ -238,15 +251,27 @@ def test_the_line_that_says_how_the_source_ended_counts_against_the_byte_cap() -
 
 @pytest.mark.parametrize(
     "end",
-    ["", '{"cut_short": ""}\n', '{"cut_short": " "}\n', '{"cut_short": false}\n', '{"cut_short": null, "more": 1}\n', "null\n", '{"cut_sh'],
+    [
+        "",
+        '{"cut_short": "a reason"}\n',
+        '{"cut_short": {"reason": "a reason"}}\n',
+        '{"cut_short": {"reason": " ", "error_id": "verr_1"}}\n',
+        '{"cut_short": {"reason": "a reason", "error_id": ""}}\n',
+        '{"cut_short": {"reason": "a reason", "error_id": 1}}\n',
+        '{"cut_short": {"reason": "a reason", "error_id": "verr_1", "more": 1}}\n',
+        '{"cut_short": false}\n',
+        '{"cut_short": null, "more": 1}\n',
+        "null\n",
+        '{"cut_sh',
+    ],
 )
 def test_a_copy_without_a_valid_end_is_refused(end: str) -> None:
     whole = encode_source_snapshot(_cut_short_after_one_row(), source_name="primary", max_bytes=4096).decode()
     header, row_line, _end = whole.splitlines()
 
-    with pytest.raises(AuditIntegrityError, match=r"how the source ended|no valid reason"):
+    with pytest.raises(AuditIntegrityError, match=r"how the source ended|no valid stop"):
         decode_source_snapshot(f"{header}\n{row_line}\n{end}".encode(), source_name="primary")
-    with pytest.raises(AuditIntegrityError, match=r"how the source ended|no valid reason"):
+    with pytest.raises(AuditIntegrityError, match=r"how the source ended|no valid stop"):
         decode_source_snapshot(f"{header}\n{end}".encode(), source_name="primary")
 
 
@@ -295,7 +320,7 @@ def test_snapshot_operation_requires_exact_integer_version(tmp_path: Path, versi
     if type(version) is int and version == 3:
         assert load_committed_source_snapshot(
             factory, store, run_id="run-source", source_id="source", source_name="primary"
-        ) == SourceSnapshot((), None)
+        ) == SourceReading((), None)
         factory.execution.get_operations_for_run.return_value = [replace(operation, output_data_hash="0" * 64)]
         with pytest.raises(AuditIntegrityError, match="metadata differs from the completed operation"):
             load_committed_source_snapshot(factory, store, run_id="run-source", source_id="source", source_name="primary")
@@ -370,7 +395,7 @@ def test_committed_snapshot_preserves_each_valid_source_decision(
 
     assert load_committed_source_snapshot(
         setup.factory, store, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary"
-    ) == SourceSnapshot((row,), None)
+    ) == SourceReading((row,), None)
     assert setup.factory.execution.get_operations_for_run(setup.run_id) == before
     assert store.retrieve(snapshot_ref) == content
 
@@ -387,7 +412,7 @@ def test_committed_snapshot_preserves_each_valid_source_decision(
         factory = make_factory(setup.db, payload_store=resumed)
         assert load_committed_source_snapshot(
             factory, resumed, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary"
-        ) == SourceSnapshot((row,), None)
+        ) == SourceReading((row,), None)
         assert factory.execution.get_operations_for_run(setup.run_id) == before
         assert resumed.retrieve(snapshot_ref) == content
     finally:

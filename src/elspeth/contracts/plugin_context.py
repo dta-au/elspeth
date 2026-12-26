@@ -30,11 +30,12 @@ from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.node_state_context import AggregationBatchContext
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.contracts.source_end import SourceReading
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import observation_boundary
 
 if TYPE_CHECKING:
-    from elspeth.contracts import Call, CallStatus, CallType, SourceRow, TransformErrorReason
+    from elspeth.contracts import Call, CallStatus, CallType, TransformErrorReason
     from elspeth.contracts.audit_protocols import PluginAuditWriter
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.call_mode import CallModeSession
@@ -121,7 +122,7 @@ class PluginContext:
     replay_from: str | None = None
     call_mode_session: CallModeSession | None = None
     audited_sources: Mapping[str, object] | None = None
-    verified_sources: Mapping[str, tuple[SourceRow, ...]] | None = None
+    verified_sources: Mapping[str, SourceReading] | None = None
 
     # === Audit & Infrastructure ===
     landscape: PluginAuditWriter | None = None
@@ -223,7 +224,7 @@ class PluginContext:
         replay_from: str | None = None,
         call_mode_session: CallModeSession | None = None,
         audited_sources: Mapping[str, object] | None = None,
-        verified_sources: Mapping[str, tuple[SourceRow, ...]] | None = None,
+        verified_sources: Mapping[str, SourceReading] | None = None,
         max_attempts: int = RuntimeRetryConfig.default().max_attempts,
         rejected_attempts: tuple[RejectedAttempt, ...] = (),
     ) -> None:

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 
 from elspeth.contracts import Determinism, PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
@@ -20,7 +20,7 @@ from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import run_sources_table
+from elspeth.core.landscape.schema import run_sources_table, validation_errors_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -134,12 +134,18 @@ def test_a_restarted_run_ends_with_the_same_status_and_sentence(tmp_path: Path, 
         assert len(restarted.sinks["quarantine"].results) == len(whole.sinks["quarantine"].results) == 1
 
 
-def test_a_stored_state_that_disagrees_with_the_copy_is_refused(tmp_path: Path) -> None:
-    """The copy says that the rest was not read; a store that says otherwise is damaged."""
+@pytest.mark.parametrize("damage", ["read to its end", "another refusal"])
+def test_a_stored_state_that_disagrees_with_the_copy_is_refused(tmp_path: Path, damage: str) -> None:
+    """The copy says that the rest was not read, and which refusal says why; a store that says otherwise is damaged."""
     pipeline = _Pipeline(tmp_path / "run", "csv", "discard")
     run_id = pipeline.interrupt()
     with pipeline.db.engine.begin() as conn:
-        conn.execute(update(run_sources_table).values(lifecycle_state="exhausted"))
+        if damage == "read to its end":
+            conn.execute(update(run_sources_table).values(lifecycle_state="exhausted", cut_short_error_id=None))
+        else:
+            refusal = conn.execute(select(validation_errors_table)).mappings().one()
+            conn.execute(insert(validation_errors_table).values(dict(refusal) | {"error_id": "verr_other"}))
+            conn.execute(update(run_sources_table).values(cut_short_error_id="verr_other"))
 
     with pytest.raises(AuditIntegrityError, match="primary"):
         pipeline.resume(run_id)

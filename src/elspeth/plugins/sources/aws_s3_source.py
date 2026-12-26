@@ -59,11 +59,22 @@ from elspeth.plugins.infrastructure.text_decoding import (
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
+    hides_line_end,
     is_misread_to_the_end,
     line_byte_codec_from_head,
 )
 from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
-from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, csv_header_names_reason, csv_stop_reason, end_early, misread_reason
+from elspeth.plugins.sources._early_end import (
+    LoadedRows,
+    StopEvidence,
+    csv_header_names_reason,
+    csv_stop_reason,
+    end_early,
+    header_is_the_whole_file,
+    misread_reason,
+    no_line_end_reason,
+    rest_in_last_record,
+)
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -577,6 +588,8 @@ class _BoundedDecodedLineIterator:
         self._pending_terminator_chars = 0
         self._last_read_ended_line = True
         self._last_read_ended_cr = False
+        # Whether the line skipped last hides a line end (see ``hides_line_end``).
+        self.skipped_line_end = False
 
     def _readline(self, limit: int) -> str:
         """Read one bounded physical line, treating CR+LF as one terminator.
@@ -615,6 +628,7 @@ class _BoundedDecodedLineIterator:
             content_chars = len(line)
         self._logical_chars += content_chars
         if self._logical_chars > self._max_record_chars:
+            self.skipped_line_end = hides_line_end(line)
             raise _RecordLimitExceeded("decoded record exceeds configured character limit")
         return line
 
@@ -634,6 +648,7 @@ class _BoundedDecodedLineIterator:
             chunk = self._readline(self._max_record_chars + 1)
             if chunk == "":
                 break
+            self.skipped_line_end = self.skipped_line_end or hides_line_end(chunk)
             self._last_read_ended_line = chunk.endswith(("\n", "\r"))
         text_ended = not self._last_read_ended_line
         self._last_read_ended_line = True
@@ -1255,6 +1270,9 @@ class AWSS3Source(BaseSource):
                         ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
                     )
                 )
+            if header_is_the_whole_file(reader, raw_headers):
+                evidence: dict[str, str | int] = {"__raw_header_preview__": reader.raw_record[:200]}
+                return (yield from self._end_early(ctx, no_line_end_reason(encoding, reader.start_line), evidence))
             try:
                 self._field_resolution = resolve_field_names(
                     raw_headers=raw_headers,
@@ -1293,6 +1311,8 @@ class AWSS3Source(BaseSource):
                 self._contract_builder = ContractBuilder(initial_contract)
 
         row_count = 0
+        # Set while the record just read may hold the rest of the object; a valid row clears it.
+        rest: str | None = None
         while True:
             try:
                 values = next(reader, _ROW_EXHAUSTED)
@@ -1304,6 +1324,7 @@ class AWSS3Source(BaseSource):
                 if reader.at_end and pieces.ends_in_half_a_character:
                     reason = misread_reason(encoding, reader.start_line)
                     return (yield from self._end_early(ctx, reason, evidence, source_row_index=row_count - 1))
+                rest = rest_in_last_record(reader, codec=pieces.line_codec.codec, encoding=encoding)
                 yield from self._quarantine_parse_row(ctx, evidence, str(exc), row_count - 1)
                 continue
             # A CSV record may span physical lines and a csv.Error or
@@ -1318,10 +1339,13 @@ class AWSS3Source(BaseSource):
                 )
                 return (yield from self._end_early(ctx, reason, {"__row_number__": str(row_count)}, source_row_index=row_count - 1))
             if values is _ROW_EXHAUSTED:
+                if rest is not None:
+                    return (yield from self._end_early(ctx, rest, {"__row_number__": str(row_count)}, source_row_index=row_count))
                 return None
             if not values:
                 continue
             row_count += 1
+            rest = rest_in_last_record(reader, codec=pieces.line_codec.codec, encoding=encoding)
             if reader.record_is_undecodable:
                 raw_bytes = escaped_line_to_bytes(reader.raw_record, pieces.line_codec, line_number=reader.start_line)
                 evidence = {
@@ -1348,7 +1372,10 @@ class AWSS3Source(BaseSource):
                 )
                 continue
             row = dict(zip(headers, values, strict=True))
-            yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1)
+            for source_row in self._validate_and_yield(row, ctx, source_row_index=row_count - 1):
+                if not source_row.is_quarantined:
+                    rest = None
+                yield source_row
 
     def _load_jsonl(self, handle: BinaryIO, ctx: SourceContext) -> LoadedRows:
         # BYTE_ESCAPE_ERRORS keeps an undecodable code unit on its own line for
@@ -1367,6 +1394,9 @@ class AWSS3Source(BaseSource):
         )
         lines = _BoundedDecodedLineIterator(stream, self._max_record_chars)
         line_number = 0
+        # The line that may hold the rest of the object: the last one, if it was refused.
+        rest_from: int | None = None
+        wide = code_unit_bytes(line_codec.codec) > 1
         try:
             while True:
                 try:
@@ -1387,6 +1417,8 @@ class AWSS3Source(BaseSource):
                                 source_row_index=line_number - 1,
                             )
                         )
+                    if text_ended and wide and lines.skipped_line_end:
+                        rest_from = line_number
                     yield from self._quarantine_parse_row(
                         ctx,
                         {"__line_number__": line_number},
@@ -1405,11 +1437,16 @@ class AWSS3Source(BaseSource):
                         )
                     )
                 if raw_line is _ROW_EXHAUSTED:
+                    if rest_from is not None:
+                        reason = no_line_end_reason(encoding, rest_from)
+                        return (yield from self._end_early(ctx, reason, {"__line_number__": rest_from}, source_row_index=line_number))
                     return None
                 line_number += 1
                 line = raw_line.strip()
                 if not line:
                     continue
+                if wide and not raw_line.endswith(("\n", "\r")) and hides_line_end(raw_line):
+                    rest_from = line_number
                 if contains_escaped_bytes(raw_line):
                     raw_bytes = escaped_line_to_bytes(raw_line.rstrip("\r\n"), line_codec, line_number=line_number)
                     evidence: dict[str, str | int] = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_number}
@@ -1433,6 +1470,7 @@ class AWSS3Source(BaseSource):
                         line_number - 1,
                     )
                     continue
+                rest_from = None
                 yield from self._validate_and_yield(row, ctx, source_row_index=line_number - 1)
         finally:
             if not stream.closed:

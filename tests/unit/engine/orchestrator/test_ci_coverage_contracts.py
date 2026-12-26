@@ -22,7 +22,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession, _mi_non_auth_request
 from elspeth.engine.orchestrator.run_modes import admit_nonlive_settings, admit_source_run, resolve_runtime_run_mode
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
-from elspeth.engine.orchestrator.source_replay import _verified_rows, prepare_audited_sources, prepare_verified_sources
+from elspeth.engine.orchestrator.source_replay import _verified_reading, prepare_audited_sources, prepare_verified_sources
 from tests.fixtures.factories import make_context
 from tests.unit.engine.orchestrator.test_call_mode_session import _CURRENT_TOKEN, _factory
 from tests.unit.engine.orchestrator.test_call_mode_session_admission_integrity import _archive, _calls
@@ -751,7 +751,7 @@ def test_verify_source_stream_never_accepts_missing_or_untyped_rows(live_rows: l
     ctx = make_context(run_id="current")
     expected = VerificationMismatchError if not live_rows else OrchestrationInvariantError
     with pytest.raises(expected, match="row count differs" if not live_rows else "non-SourceRow"):
-        _verified_rows(source, ctx, audited)
+        _verified_reading(source, ctx, audited)
     source.load.assert_called_once_with(ctx)
 
 

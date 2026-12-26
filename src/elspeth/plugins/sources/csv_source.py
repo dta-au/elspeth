@@ -31,7 +31,17 @@ from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSour
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import EscapedTextPieces, escaped_line_to_bytes, is_misread_to_the_end
 from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
-from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, csv_header_names_reason, csv_stop_reason, end_early, misread_reason
+from elspeth.plugins.sources._early_end import (
+    LoadedRows,
+    StopEvidence,
+    csv_header_names_reason,
+    csv_stop_reason,
+    end_early,
+    header_is_the_whole_file,
+    misread_reason,
+    no_line_end_reason,
+    rest_in_last_record,
+)
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
 
@@ -290,6 +300,9 @@ class CSVSource(BaseSource):
                         destination=self._on_validation_failure,
                     )
                     return None
+                if reader.skipped_the_whole_file:
+                    reason = no_line_end_reason(self._encoding, reader.start_line)
+                    return (yield from self._end_early(ctx, {"__line_number__": reader.start_line}, reason, source_row_index=skip_idx))
             except csv.Error as e:
                 return (
                     yield from self._end_early(
@@ -372,6 +385,14 @@ class CSVSource(BaseSource):
                         f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {self._encoding}",
                     )
                 )
+            if header_is_the_whole_file(reader, raw_headers):
+                return (
+                    yield from self._end_early(
+                        ctx,
+                        {"__line_number__": reader.start_line, "__raw_header_preview__": reader.raw_record[:200]},
+                        no_line_end_reason(self._encoding, reader.start_line),
+                    )
+                )
         # Resolve field names (normalization + mapping).
         # External-header faults (normalization collision, empty/duplicate headers) are
         # Tier 3 (the source's own header bytes are bad): the source ends there, since
@@ -417,6 +438,8 @@ class CSVSource(BaseSource):
 
         # Process data rows with manual iteration to catch csv.Error per row
         row_num = 0  # Logical row number (data rows only)
+        # Set while the record just read may hold the rest of the file; a valid row clears it.
+        rest: str | None = None
         while True:
             try:
                 # Try to read next row - csv.Error raised here for malformed rows.
@@ -453,6 +476,7 @@ class CSVSource(BaseSource):
                             ctx, raw_row, misread_reason(self._encoding, reader.start_line), source_row_index=row_num - 1
                         )
                     )
+                rest = rest_in_last_record(reader, codec=f.line_codec.codec, encoding=self._encoding)
                 error_msg = f"CSV parse error at line {physical_line}: {e}."
 
                 ctx.record_validation_error(
@@ -487,9 +511,12 @@ class CSVSource(BaseSource):
                 )
 
             if values is None:
+                if rest is not None:
+                    return (yield from self._end_early(ctx, {"__row_number__": row_num}, rest, source_row_index=row_num))
                 return None  # End of file
 
             row_num += 1
+            rest = rest_in_last_record(reader, codec=f.line_codec.codec, encoding=self._encoding)
             # reader.line_num tracks physical file line position (including multiline fields)
             physical_line = reader.line_num
 
@@ -591,6 +618,7 @@ class CSVSource(BaseSource):
                 self._contract_builder = admitted.builder
                 self.set_schema_contract(admitted.contract)
                 self._first_valid_row_processed = True
+                rest = None
 
                 yield admitted.source_row
             except ValidationError as e:

@@ -21,4 +21,4 @@ def rows_and_reason(rows: Iterator[SourceRow]) -> tuple[list[SourceRow], str]:
     with pytest.raises(SourceNotReadToEndError) as stopped:
         for row in rows:
             read.append(row)
-    return read, stopped.value.reason
+    return read, stopped.value.stop.reason

@@ -14,9 +14,9 @@ from unittest.mock import patch
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
-from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.run_state import LoopContext
+from elspeth.engine.orchestrator.source_stream import SourceEnd
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
 )
@@ -186,7 +186,7 @@ class TestFinalizeFieldResolutionRerecord:
             source_operation_id="op-source-load",
             recorded_field_resolution=recorded,
             schema_contract_recorded=True,
-            source_end=RunSourceLifecycleState.EXHAUSTED,
+            source_end=SourceEnd(None),
             interrupted_by_shutdown=False,
             flush_end_of_input=False,
             active_source=source,
@@ -295,7 +295,7 @@ class TestFinalizeSourceIterationContext:
             source_operation_id=source_operation_id,
             recorded_field_resolution=None,
             schema_contract_recorded=True,
-            source_end=RunSourceLifecycleState.EXHAUSTED,
+            source_end=SourceEnd(None),
             interrupted_by_shutdown=False,
             flush_end_of_input=True,
             active_source=_make_active_source(),
@@ -329,7 +329,7 @@ class TestFinalizeSourceIterationContext:
                 source_operation_id="op-source-load-orders",
                 recorded_field_resolution=None,
                 schema_contract_recorded=True,
-                source_end=RunSourceLifecycleState.EXHAUSTED,
+                source_end=SourceEnd(None),
                 interrupted_by_shutdown=False,
                 flush_end_of_input=False,
                 active_source=_make_active_source(),
@@ -362,7 +362,7 @@ class TestFinalizeSourceIterationContext:
                 source_operation_id="op-source-load-refunds",
                 recorded_field_resolution=None,
                 schema_contract_recorded=True,
-                source_end=RunSourceLifecycleState.EXHAUSTED,
+                source_end=SourceEnd(None),
                 interrupted_by_shutdown=False,
                 flush_end_of_input=True,
                 active_source=_make_active_source(),
@@ -394,7 +394,7 @@ class TestFinalizeSourceIterationContext:
                 source_operation_id="op-source-load-refunds",
                 recorded_field_resolution=None,
                 schema_contract_recorded=True,
-                source_end=RunSourceLifecycleState.EXHAUSTED,
+                source_end=SourceEnd(None),
                 interrupted_by_shutdown=False,
                 flush_end_of_input=True,
                 active_source=_make_active_source(),
@@ -434,7 +434,7 @@ class TestFinalizeSourceIterationContext:
                 source_operation_id="op-source-load-orders",
                 recorded_field_resolution=None,
                 schema_contract_recorded=True,
-                source_end=RunSourceLifecycleState.EXHAUSTED,
+                source_end=SourceEnd(None),
                 interrupted_by_shutdown=False,
                 flush_end_of_input=False,
                 active_source=_make_active_source(),
@@ -468,7 +468,7 @@ class TestFinalizeSourceIterationContext:
                 source_operation_id="op-source-load-refunds",
                 recorded_field_resolution=None,
                 schema_contract_recorded=True,
-                source_end=RunSourceLifecycleState.EXHAUSTED,
+                source_end=SourceEnd(None),
                 interrupted_by_shutdown=False,
                 flush_end_of_input=True,
                 active_source=_make_active_source(),

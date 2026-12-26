@@ -39,6 +39,11 @@ class _Read:
         self._plugin = plugin
         encoding = options.pop("encoding", "utf-8")
         nested = "csv_options" if file_format == "csv" else "json_options"
+        cloud = {"encoding": encoding}
+        if plugin != "local" and "data_key" in options:
+            cloud["data_key"] = options.pop("data_key")
+        if "columns" in options:
+            cloud["has_header"] = False
         if plugin == "local":
             path = tmp_path / f"in.{file_format}"
             path.write_bytes(data)
@@ -52,14 +57,12 @@ class _Read:
             self._source: Any = CSVSource(config) if file_format == "csv" else JSONSource({**config, "format": file_format})
             self._ctx: Any = make_source_context(plugin_name="csv")
         elif plugin == "aws_s3":
-            inner = {"encoding": encoding} | ({"data_key": options.pop("data_key")} if "data_key" in options else {})
             self._source, _, self._ctx = _source_for(
-                data, format=file_format, on_validation_failure=destination, **{nested: inner}, **options
+                data, format=file_format, on_validation_failure=destination, **{nested: cloud}, **options
             )
         else:
-            inner = {"encoding": encoding} | ({"data_key": options.pop("data_key")} if "data_key" in options else {})
             self._source = _make_source(
-                {**_base_config(), "format": file_format, "on_validation_failure": destination, nested: inner, **options}
+                {**_base_config(), "format": file_format, "on_validation_failure": destination, nested: cloud, **options}
             )
             self._ctx = make_operation_context(plugin_name=plugin)
 

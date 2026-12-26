@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from sqlalchemy import Select, case, func, select
+from sqlalchemy import Select, and_, case, func, select
 
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.contracts.enums import FrameKind, GroupSettlementReason, TerminalOutcome
@@ -29,19 +29,15 @@ from elspeth.core.landscape.terminal_transform_failures import failed_collector_
 def cut_short_sources(run_ids: Sequence[str]) -> Select[tuple[str, str, str | None]]:
     """Select run, name and reason of every source of these runs that was not read to its end.
 
-    The refusal that ended such a source is its newest validation error:
-    nothing is read after it. The reason is NULL only in a damaged store.
+    ``run_sources`` names the validation error that ended such a source. The
+    reason is NULL only in a damaged store: the error is missing or belongs to
+    another run or source.
     """
     errors, sources = validation_errors_table.c, run_sources_table.c
-    reason = (
-        select(errors.error)
-        .where(errors.run_id == sources.run_id, errors.node_id == sources.source_node_id)
-        .order_by(errors.created_at.desc())
-        .limit(1)
-        .scalar_subquery()
-    )
+    refusal = and_(errors.error_id == sources.cut_short_error_id, errors.run_id == sources.run_id, errors.node_id == sources.source_node_id)
     return (
-        select(sources.run_id, sources.source_name, reason.label("reason"))
+        select(sources.run_id, sources.source_name, errors.error.label("reason"))
+        .select_from(run_sources_table.outerjoin(validation_errors_table, refusal))
         .where(sources.run_id.in_(run_ids), sources.lifecycle_state == RunSourceLifecycleState.CUT_SHORT.value)
         .order_by(sources.run_id, sources.source_name)
     )

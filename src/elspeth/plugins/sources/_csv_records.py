@@ -11,7 +11,7 @@ import io
 import re
 from collections.abc import Iterable, Iterator
 
-from elspeth.plugins.infrastructure.text_decoding import contains_escaped_bytes
+from elspeth.plugins.infrastructure.text_decoding import contains_escaped_bytes, hides_line_end, holds_what_is_no_text
 
 MAX_FIELD_CHARS = 1_000_000
 MAX_RECORD_CHARS = 10_000_000
@@ -63,6 +63,10 @@ class CSVRecordReader(Iterator[list[str]]):
         self.start_line = 1
         # Whether the record just read ended with the input, not with a line end.
         self.at_end = False
+        # Whether the text that was dropped from a record over the limit hides a line end.
+        self._dropped_line_end = False
+        # Whether the skipped record holds what is no text.
+        self._skipped_no_text = False
         # The tokens of the record just read. They are joined only on demand:
         # writing them to a second buffer cost a fifth of a wide file's load.
         self._raw: list[str] = []
@@ -105,6 +109,16 @@ class CSVRecordReader(Iterator[list[str]]):
         return self._watch.undecodable_seen and contains_escaped_bytes(self.raw_record)
 
     @property
+    def skipped_the_whole_file(self) -> bool:
+        """Whether the skipped record ran to the end of the input because no line end was recognised."""
+        return self.at_end and self._skipped_no_text
+
+    @property
+    def last_record_hides_line_end(self) -> bool:
+        """Whether the record just read is the last one and holds the byte of a line end not read as one."""
+        return self.at_end and (self._dropped_line_end or hides_line_end(self.raw_record))
+
+    @property
     def record_lines(self) -> str:
         """The physical lines of the record just read: ``line 3`` or ``lines 3-5``."""
         if self.line_num == self.start_line:
@@ -124,6 +138,8 @@ class CSVRecordReader(Iterator[list[str]]):
     def _read_record(self, *, skip: bool) -> list[str] | None:
         self.start_line = self.line_num + 1
         self.at_end = False
+        self._dropped_line_end = False
+        self._skipped_no_text = False
         raw = self._raw = []
         fields: list[str] = []
         field = io.StringIO()
@@ -147,11 +163,16 @@ class CSVRecordReader(Iterator[list[str]]):
             size += len(token)
             if collecting and size > self._max_record_chars:
                 collecting = False
+                self._dropped_line_end = hides_line_end("".join(raw))
                 raw.clear()
                 fields.clear()
                 field = io.StringIO()
             if collecting:
                 raw.append(token)
+            elif skip:
+                self._skipped_no_text = self._skipped_no_text or holds_what_is_no_text(token)
+            elif not self._dropped_line_end:
+                self._dropped_line_end = hides_line_end(token)
             if state == "quoted":
                 if token == '"':
                     state = "closing"
@@ -175,6 +196,7 @@ class CSVRecordReader(Iterator[list[str]]):
             if collecting:
                 if field.tell() + len(token) > MAX_FIELD_CHARS:
                     collecting = False
+                    self._dropped_line_end = hides_line_end("".join(raw))
                     raw.clear()
                     fields.clear()
                     field = io.StringIO()

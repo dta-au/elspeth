@@ -525,7 +525,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        node_states records the attempt at which the claim of each attempt
 #        began, so that a row taken up again is told from a retried one.
 #   56 → run_sources.lifecycle_state says ``cut_short`` for a source that
-#        stopped before the end of its input. The state ``loaded``, which no
+#        stopped before the end of its input, and cut_short_error_id names
+#        the validation error that says why. The state ``loaded``, which no
 #        path wrote, is gone. An earlier store says ``exhausted`` for both.
 SQLITE_SCHEMA_EPOCH = 56
 
@@ -2497,6 +2498,8 @@ run_sources_table = Table(
     Column("source_name", String(64), nullable=False),
     Column("plugin_name", String(128), nullable=False),
     Column("lifecycle_state", String(32), nullable=False),
+    # The refusal that says why a source stopped before the end of its input.
+    Column("cut_short_error_id", String(32), ForeignKey("validation_errors.error_id")),
     Column("config_hash", String(64), nullable=False),
     Column("schema_json", Text),
     Column("schema_contract_json", Text),
@@ -2511,6 +2514,10 @@ run_sources_table = Table(
     CheckConstraint(
         _enum_in_check("lifecycle_state", RunSourceLifecycleState),
         name="ck_run_sources_lifecycle_state",
+    ),
+    CheckConstraint(
+        f"(lifecycle_state = '{RunSourceLifecycleState.CUT_SHORT}') = (cut_short_error_id IS NOT NULL)",
+        name="ck_run_sources_cut_short_error",
     ),
     CheckConstraint(_LowerHex64Check("config_hash"), name="ck_run_sources_config_hash_hex"),
     CheckConstraint(_OptionalLowerHex32Check("schema_contract_hash"), name="ck_run_sources_schema_contract_hash_hex"),

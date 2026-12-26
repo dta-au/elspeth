@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 from typing import BinaryIO
+from unicodedata import category
 
 
 def decoding_codec(encoding: str) -> str:
@@ -137,6 +138,40 @@ def is_misread_to_the_end(last_record: bytes, codec: str) -> bool:
     """
     unit = code_unit_bytes(codec)
     return len(last_record) > unit and len(last_record) % unit != 0
+
+
+# A 16-bit unit that holds the byte of a line feed or carriage return, except the
+# two characters themselves. U+4E0A is one: an ordinary character that a misread
+# line feed also gives. Escaped bytes (U+DC0A, U+DC0D) are in it, which covers
+# 32-bit text: a misread line end there is no character at all.
+_HIDDEN_LINE_END = re.compile(
+    "[" + "".join(chr(high << 8 | low) for high in range(1, 256) for low in b"\n\r") + "\u0a00-\u0aff\u0d00-\u0dff]"
+)
+
+
+def hides_line_end(text: str) -> bool:
+    """Whether 16- or 32-bit ``text`` holds the byte of a line end that was not read as one.
+
+    In the last record of a file this means: the encoding does not fit, no line
+    end was found, and the record is the rest of the file. An ordinary character
+    can hold such a byte too, so ask only about a record that was refused.
+    """
+    return not text.isascii() and _HIDDEN_LINE_END.search(text) is not None
+
+
+# Unicode categories of characters that no column name holds, but that misread
+# text and foreign line ends give: controls, line separators and what is no
+# character. Spaces of any kind and joiners belong to other categories.
+_NO_TEXT_CATEGORIES = frozenset({"Cc", "Zl", "Zp", "Cn", "Co", "Cs"})
+
+
+def holds_what_is_no_text(text: str) -> bool:
+    """Whether ``text`` holds a character that shows a misread file or a foreign line end.
+
+    Of the controls, a tab only shows another delimiter, and a line feed or
+    carriage return stood in quotes: neither counts.
+    """
+    return any(category(character) in _NO_TEXT_CATEGORIES for character in text if character not in "\t\r\n")
 
 
 DECODE_CHUNK_BYTES = 64 * 1024

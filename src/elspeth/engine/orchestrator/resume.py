@@ -89,7 +89,7 @@ from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.held_locks import START_STOPS, LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
-from elspeth.core.landscape.schema import RunSourceLifecycleState, rows_table, run_start_admissions_table, runs_table
+from elspeth.core.landscape.schema import rows_table, run_start_admissions_table, runs_table
 from elspeth.core.landscape.source_lifecycle import incomplete_sources as incomplete_source_states
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
@@ -239,10 +239,10 @@ def pending_source_snapshot_rows(
     run_id: str,
     config: PipelineConfig,
     graph: ExecutionGraph,
-    source_lifecycle_by_source: Mapping[NodeID, str],
 ) -> tuple[tuple[tuple[str, NodeID, int, SourceRow], ...], int]:
     """Verify the ingested prefix against sealed source emissions and return its suffix."""
     source_id_map = build_source_id_map(graph)
+    recorded = factory.run_lifecycle.get_run_source_lifecycle_records(run_id)
     pending: list[tuple[str, NodeID, int, SourceRow]] = []
     with db.engine.connect() as conn:
         next_ingest_sequence = conn.execute(
@@ -262,9 +262,8 @@ def pending_source_snapshot_rows(
             source_name=source_name,
         )
         # The status and the closing line of the resumed run come from the
-        # recorded state, so the sealed copy must tell the same end.
-        recorded_cut_short = source_lifecycle_by_source[source_id] == RunSourceLifecycleState.CUT_SHORT
-        if recorded_cut_short is not (snapshot.cut_short is not None):
+        # recorded refusal, so the sealed copy must name the same one.
+        if recorded[source_id].cut_short_error_id != (snapshot.stop.error_id if snapshot.stop is not None else None):
             raise AuditIntegrityError(f"Source {source_name!r} sealed snapshot disagrees with the recorded end of the source")
         with db.engine.connect() as conn:
             ingested = conn.execute(
@@ -1256,7 +1255,6 @@ class ResumeCoordinator:
                 run_id,
                 config,
                 graph,
-                state.source_lifecycle_by_source,
             )
 
             # F1 QUIESCENCE GATE: the resume's work is the run's durable

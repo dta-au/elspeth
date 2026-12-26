@@ -318,7 +318,8 @@ def load(self, ctx: PluginContext) -> Iterator[SourceRow]:
     If the rest of the input cannot be read, the source records why with
     ctx.record_validation_error() as its LAST record, yields that refusal
     unless it is discarded, locks its contract and raises
-    SourceNotReadToEndError(reason) with the same text. Returning instead
+    SourceNotReadToEndError(reason, error_id=token.error_id) with the same
+    text and the ID from the token of that record. Returning instead
     would say that the input was read to its end. The reason is shown to the
     user: it names the place and the cause, and no value from the input.
 

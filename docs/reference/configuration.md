@@ -854,7 +854,16 @@ Some faults cost more than one record. The `csv`, `json`, `text`, `aws_s3` and
   mark as little-endian);
 - a UTF-16 or UTF-32 file that ends in half a character. A byte is missing or
   one too many somewhere in the last record, and that record then holds
-  everything after the place.
+  everything after the place;
+- a CSV file in which no line end is found, because the `encoding` does not fit
+  the file or its lines end with another character than a line feed or carriage
+  return. The header then takes in the whole file. It is recognised by control
+  characters, line separators or unassigned characters in the column names;
+- a UTF-16 or UTF-32 file with a last CSV record or JSON line that was rejected,
+  has no line end after it, and holds the byte of a line end in another
+  character. Ordinary characters such as `上` hold that byte too, so a rejected
+  last record with one of them is also reported as a stop. To avoid that, end
+  the file with a line end.
 
 The rows that were read before the stop are processed and written. The run does
 not end as completed, also with `on_validation_failure: discard`:
@@ -867,11 +876,13 @@ not end as completed, also with `on_validation_failure: discard`:
 With several sources, one that stopped early is enough; the others are read. The
 closing line, the JSON events (`sources_cut_short`) and the run page name the
 source, the reason, the line where the format has lines, and say that the rest
-was not read. The audit database records the source as `cut_short`, and its
-newest validation error holds the reason. A pipeline that names such a run in
+was not read. The audit database records the source as `cut_short` and names the
+validation error that holds the reason. A pipeline that names such a run in
 [`depends_on`](#pipeline-dependencies) does not start.
 
-A file with no rows was read to its end: that run is `empty`, exit code 0.
+A file with no rows was read to its end: that run is `empty`, exit code 0. The
+same holds for a CSV file whose misread header holds ordinary characters only,
+or ends with a real line end: nothing tells it from a file without rows.
 
 ### Multi-Source Pipelines
 
@@ -3039,7 +3050,9 @@ once for `db+quoted://`. The artifact metadata retains the original name.
 ### Landscape schema epoch 56
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
-source that was [not read to its end](#when-a-source-is-not-read-to-its-end).
+source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
+and the column `run_sources.cut_short_error_id`, which names the validation
+error that says why.
 It replaces `loaded`, which no run recorded.
 
 Epoch 55 has these changes:

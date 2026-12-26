@@ -53,11 +53,22 @@ from elspeth.plugins.infrastructure.text_decoding import (
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
+    hides_line_end,
     is_misread_to_the_end,
     line_byte_codec_from_head,
 )
 from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
-from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, csv_header_names_reason, csv_stop_reason, end_early, misread_reason
+from elspeth.plugins.sources._early_end import (
+    LoadedRows,
+    StopEvidence,
+    csv_header_names_reason,
+    csv_stop_reason,
+    end_early,
+    header_is_the_whole_file,
+    misread_reason,
+    no_line_end_reason,
+    rest_in_last_record,
+)
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
@@ -788,6 +799,14 @@ class AzureBlobSource(BaseSource):
                         ctx, f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {encoding}"
                     )
                 )
+            if header_is_the_whole_file(reader, raw_headers):
+                return (
+                    yield from self._end_early(
+                        ctx,
+                        no_line_end_reason(encoding, reader.start_line),
+                        {"__raw_blob_preview__": blob_preview, "__encoding__": encoding},
+                    )
+                )
 
             # External-header faults (normalization collision, empty/duplicate headers)
             # are Tier 3 (the blob's own header bytes are bad): the source ends there
@@ -853,6 +872,8 @@ class AzureBlobSource(BaseSource):
                 self._contract_builder = ContractBuilder(initial_contract)
 
         row_count = 0
+        # Set while the record just read may hold the rest of the blob; a valid row clears it.
+        rest: str | None = None
         while True:
             try:
                 # next(..., sentinel) makes end-of-file ordinary control flow;
@@ -870,6 +891,7 @@ class AzureBlobSource(BaseSource):
                 if reader.at_end and len(blob_data) % code_unit_bytes(line_codec.codec):
                     reason = misread_reason(encoding, reader.start_line)
                     return (yield from self._end_early(ctx, reason, raw_row, source_row_index=row_count - 1))
+                rest = rest_in_last_record(reader, codec=line_codec.codec, encoding=encoding)
                 error_msg = f"CSV parse error at line {physical_line}: {e}."
                 ctx.record_validation_error(
                     row=raw_row,
@@ -902,6 +924,8 @@ class AzureBlobSource(BaseSource):
                 )
 
             if values is _ROW_EXHAUSTED:
+                if rest is not None:
+                    return (yield from self._end_early(ctx, rest, {"__row_number__": str(row_count)}, source_row_index=row_count))
                 return None
 
             # Skip blank lines
@@ -909,6 +933,7 @@ class AzureBlobSource(BaseSource):
                 continue
 
             row_count += 1
+            rest = rest_in_last_record(reader, codec=line_codec.codec, encoding=encoding)
             physical_line = reader.line_num
 
             # Undecodable bytes — quarantine this record only, with its exact
@@ -964,7 +989,10 @@ class AzureBlobSource(BaseSource):
 
             # Build row dict from the decoded string cells.
             row = dict(zip(headers, values, strict=True))
-            yield from self._validate_and_yield(row, ctx, source_row_index=row_count - 1)
+            for source_row in self._validate_and_yield(row, ctx, source_row_index=row_count - 1):
+                if not source_row.is_quarantined:
+                    rest = None
+                yield source_row
 
     def _load_json_array(self, blob_data: bytes, ctx: SourceContext) -> LoadedRows:
         """Load rows from JSON array blob data.
@@ -1029,6 +1057,9 @@ class AzureBlobSource(BaseSource):
         non_empty_count = 0
         line_codec = line_byte_codec_from_head(blob_data[:4], decoding_codec(encoding))
         line_num = 0
+        # The line that may hold the rest of the blob: the last one, if it was refused.
+        rest_from: int | None = None
+        wide = code_unit_bytes(line_codec.codec) > 1
         try:
             text_stream = io.TextIOWrapper(
                 io.BytesIO(blob_data),
@@ -1042,6 +1073,8 @@ class AzureBlobSource(BaseSource):
                     continue
 
                 non_empty_count += 1
+                if wide and not raw_line.endswith(("\n", "\r")) and hides_line_end(raw_line):
+                    rest_from = line_num
 
                 if contains_escaped_bytes(raw_line):
                     raw_bytes = escaped_line_to_bytes(raw_line.rstrip("\r\n"), line_codec, line_number=line_num)
@@ -1095,7 +1128,11 @@ class AzureBlobSource(BaseSource):
                         )
                     continue
 
+                rest_from = None
                 yield from self._validate_and_yield(row, ctx, source_row_index=line_num - 1)
+            if rest_from is not None:
+                reason = no_line_end_reason(encoding, rest_from)
+                return (yield from self._end_early(ctx, reason, {"__line_number__": rest_from}, source_row_index=line_num))
         except UnicodeDecodeError as e:
             # A codec can still refuse the stream outright, bypassing the error
             # handler (utf-16/utf-32 without a BOM).

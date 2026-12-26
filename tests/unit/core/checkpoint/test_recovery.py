@@ -40,6 +40,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_work_items_table,
     tokens_table,
+    validation_errors_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import insert_crashed_leader_seat, make_landscape_db
@@ -653,8 +654,25 @@ def test_can_resume_accepts_complete_source_lifecycle(
     """Both ADR-038 complete states pass the source-lifecycle gate."""
     run_id = f"run-complete-source-{lifecycle_state}"
     graph = _create_failed_run_with_checkpoint(db, checkpoint_manager, run_id)
+    refusal = "verr_stop" if lifecycle_state == "cut_short" else None
     with db.engine.begin() as conn:
-        conn.execute(update(run_sources_table).where(run_sources_table.c.run_id == run_id).values(lifecycle_state=lifecycle_state))
+        if refusal is not None:
+            conn.execute(
+                validation_errors_table.insert().values(
+                    error_id=refusal,
+                    run_id=run_id,
+                    row_hash="0" * 64,
+                    error="a quote is open",
+                    schema_mode="parse",
+                    destination="discard",
+                    created_at=datetime.now(UTC),
+                )
+            )
+        conn.execute(
+            update(run_sources_table)
+            .where(run_sources_table.c.run_id == run_id)
+            .values(lifecycle_state=lifecycle_state, cut_short_error_id=refusal)
+        )
 
     check = recovery_manager.can_resume(run_id, graph)
     assert check.can_resume is True

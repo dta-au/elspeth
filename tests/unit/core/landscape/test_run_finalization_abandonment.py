@@ -51,12 +51,23 @@ def _setup_run_with_tokens(
 ) -> tuple[RecorderSetup, list[str]]:
     """Run + registered source + ``token_count`` undecided tokens."""
     setup = make_recorder_with_run(run_id="run-adr038", leader_worker_id=_LEADER_WORKER_ID)
+    refusal = None
+    if lifecycle_state is RunSourceLifecycleState.CUT_SHORT:
+        refusal = setup.factory.data_flow.record_validation_error(
+            coordination_token=setup.coordination_token,
+            node_id=setup.source_node_id,
+            row_data={"line": 3},
+            error="a quote is open",
+            schema_mode="parse",
+            destination="discard",
+        )
     setup.factory.run_lifecycle.record_run_source(
         source_node_id=setup.source_node_id,
         source_name="primary",
         plugin_name="source",
         config_hash="c" * 64,
         lifecycle_state=lifecycle_state,
+        cut_short_error_id=refusal,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
     )
     if with_checkpoint:

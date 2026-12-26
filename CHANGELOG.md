@@ -28,8 +28,9 @@ or an image.
 ### Upgrade notes
 
 - **Expect exit code 1 or 2 from a file that cannot be read to its end.** Scripts that took exit code 0 for such a run
-  now see the failure, and a pipeline that names the run in `depends_on` does not start. Correct the file and start a new
-  run. A custom source that cannot read the rest of its input raises `SourceNotReadToEndError`; see the
+  now see the failure, and a pipeline that names the run in `depends_on` does not start any more. A daily file that always
+  had one bad quote fails like this for the first time after the upgrade. Correct the file at the place that the closing
+  line names and start a new run. A custom source that cannot read the rest of its input raises `SourceNotReadToEndError`; see the
   [plugin protocol](docs/contracts/plugin-protocol.md).
 - **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
   before anything runs. Search for `^gates:` across settings files, then run
@@ -341,7 +342,8 @@ or an image.
   result in Sessions.
 - **Preserve the old Landscape store and provision a new epoch-56 Landscape store.**
   Epoch 56 records a source that was not read to its end as `cut_short` in
-  `run_sources.lifecycle_state`. The state `loaded`, which no run recorded, is
+  `run_sources.lifecycle_state`, and the validation error that says why in
+  `run_sources.cut_short_error_id`. The state `loaded`, which no run recorded, is
   gone. The stored copy of a source's rows (`snapshot_for_resume`) also records
   whether the source was read to its end.
 
@@ -867,7 +869,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself.
 - A run whose source could not be read to its end no longer ends `completed` with exit code 0. With
   `on_validation_failure: discard`, a quote that was never closed, or a header or JSON document that could not be read,
-  ended the source without a message. The rows before that place are still written. The run ends `PARTIAL` with exit code 1, or
+  ended the source without a message. A CSV file read with an encoding that does not fit it could count as an empty file.
+  The rows before that place are still written. The run ends `PARTIAL` with exit code 1, or
   `FAILED` with exit code 2 if no row succeeded. The closing line, the JSON events (`sources_cut_short`), the run page and
   the stored error name the source, the reason and the place, and say that the rest was not read. This holds for the
   `csv`, `json`, `text`, `aws_s3` and `azure_blob` sources. See
