@@ -168,7 +168,7 @@ interface DataContractDraft {
   missingFromSample: string[];
 }
 
-const DATA_CONTRACT_DRAFT_VERSION = 2;
+const DATA_CONTRACT_DRAFT_VERSION = 3;
 const DATA_CONTRACT_DRAFT_KEYS = [
   "contract_version",
   "kind",

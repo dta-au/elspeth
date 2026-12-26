@@ -440,7 +440,7 @@ class TestDraftAndArtifact:
         assert parse_source_data_contract_accepted_fields(draft) == ("colour", "size")
 
         payload = json.loads(draft)
-        assert payload["contract_version"] == SOURCE_DATA_CONTRACT_DRAFT_VERSION == 2
+        assert payload["contract_version"] == SOURCE_DATA_CONTRACT_DRAFT_VERSION == 3
         assert payload["kind"] == SOURCE_DATA_CONTRACT_USER_TERM
 
     def test_draft_warns_on_demanded_fields_the_sample_lacks(self) -> None:
@@ -469,77 +469,77 @@ class TestDraftAndArtifact:
             {"demanded_fields": "colour"},
             {"demanded_fields": [1]},
             {
-                "contract_version": 1,
+                "contract_version": 2,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour"],
                 "sample_header": None,
                 "missing_from_sample": [],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": "invented_source",
                 "demanded_fields": ["colour"],
                 "sample_header": None,
                 "missing_from_sample": [],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour"],
                 "sample_header": 42,
                 "missing_from_sample": [],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": [],
                 "sample_header": None,
                 "missing_from_sample": [],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["size", "colour"],
                 "sample_header": None,
                 "missing_from_sample": [],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour", "colour"],
                 "sample_header": None,
                 "missing_from_sample": [],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour"],
                 "sample_header": [],
                 "missing_from_sample": [],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour"],
                 "sample_header": None,
                 "missing_from_sample": ["colour"],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour"],
                 "sample_header": None,
                 "missing_from_sample": [1],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour"],
                 "sample_header": None,
                 "missing_from_sample": ["size"],
             },
             {
-                "contract_version": 2,
+                "contract_version": 3,
                 "kind": SOURCE_DATA_CONTRACT_USER_TERM,
                 "demanded_fields": ["colour"],
                 "sample_header": None,

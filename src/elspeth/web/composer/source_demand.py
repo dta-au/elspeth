@@ -57,16 +57,15 @@ SOURCE_DATA_CONTRACT_USER_TERM: Final[str] = "source_data_contract"
 # Wire/audit shape version for the canonical card draft JSON. Version 2
 # re-binds acknowledgement authority after the user-facing consequence was
 # corrected from quarantine-and-continue to ADR-016's fail-closed behaviour.
-# Since 2026-12-26 a row that breaks the promise costs that row and no longer
-# the run. The fields and the per-row check that the user agreed to are the
-# same and the consequence is milder, so version and token below stay.
-SOURCE_DATA_CONTRACT_DRAFT_VERSION: Final[int] = 2
+# Version 3 re-binds it again: a row without a promised field is rejected, and
+# the run goes on with the other rows.
+SOURCE_DATA_CONTRACT_DRAFT_VERSION: Final[int] = 3
 
 # Stable semantic identity included in the acknowledgement artifact domain.
 # A future consequence change must choose a new token and draft version: field
 # equality alone cannot carry user authority across materially different
 # consequences.
-SOURCE_DATA_CONTRACT_ENFORCEMENT_SEMANTICS: Final[str] = "payload_and_emitted_contract_presence_fail_closed"
+SOURCE_DATA_CONTRACT_ENFORCEMENT_SEMANTICS: Final[str] = "payload_presence_incomplete_row_rejected"
 
 _SOURCE_DATA_CONTRACT_DRAFT_KEYS: Final[frozenset[str]] = frozenset(
     {"contract_version", "kind", "demanded_fields", "sample_header", "missing_from_sample"}
@@ -99,7 +98,7 @@ def source_data_contract_artifact_hash(fields: Iterable[str]) -> str:
 
     Mirrors ``accepted_artifact_hash`` binding content for invented_source:
     the acknowledgement attests this contract kind, draft version,
-    fail-closed consequence, and exact field set. A consequence/version or
+    consequence, and exact field set. A consequence/version or
     demand-set change after acknowledgement therefore re-opens the card. The
     sample header is deliberately NOT part of the domain — it is illustrative
     evidence, and a re-uploaded sample must not drift an otherwise identical
