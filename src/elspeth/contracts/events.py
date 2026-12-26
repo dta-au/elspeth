@@ -232,6 +232,7 @@ class RunSummary:
     collector_groups_failed: int = 0  # Structural group failures, separate from failed rows
     sent_to_fallback: int = 0  # Rows an output refused that its fallback took: neither succeeded nor failed
     rows_split_or_combined: bool = False  # True: the outcome counts are results, not rows processed
+    discarded_by_source: int = 0  # Rows a source rejected and discarded, over the whole run: in none of the other counts
     outcome_counts_known: bool = True  # False: outcome counts unavailable, not zero
     total_rows_known: bool = True  # False: rows processed unavailable, not zero
 
@@ -245,6 +246,7 @@ class RunSummary:
         require_int(self.routed_failure, "routed_failure", min_value=0)
         require_int(self.collector_groups_failed, "collector_groups_failed", min_value=0)
         require_int(self.sent_to_fallback, "sent_to_fallback", min_value=0)
+        require_int(self.discarded_by_source, "discarded_by_source", min_value=0)
         require_bool(self.rows_split_or_combined, "rows_split_or_combined")
         require_bool(self.outcome_counts_known, "outcome_counts_known")
         if not self.outcome_counts_known and (
@@ -256,6 +258,7 @@ class RunSummary:
             or self.routed_destinations
             or self.collector_groups_failed
             or self.sent_to_fallback
+            or self.discarded_by_source
         ):
             raise ValueError("RunSummary with unknown outcome counts must carry no outcome or routing counts")
         require_bool(self.total_rows_known, "total_rows_known")

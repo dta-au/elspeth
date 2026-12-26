@@ -369,10 +369,12 @@ gates:
   - name: first
     input: g0
     condition: "row['id'] % 3 == 0"
+    on_error: discard
     routes: {{'true': aux, 'false': g1}}
   - name: split
     input: g1
     condition: "row['id'] % 2 == 1"
+    on_error: discard
     routes: {{'true': out, 'false': step}}
 transforms:
   - name: pass

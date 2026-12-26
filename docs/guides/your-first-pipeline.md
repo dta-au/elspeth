@@ -15,9 +15,9 @@ A transaction routing pipeline that:
 3. **Records** every routing decision in an audit trail
 
 ```
-input.csv → [threshold gate] → normal.csv (amount ≤ 1000)
-                    ↓
-            high_values.csv (amount > 1000)
+input.csv → [threshold gate] ┬→ normal.csv (amount ≤ 1000)
+                             ├→ high_values.csv (amount > 1000)
+                             └→ gate_errors.csv (no decision)
 ```
 
 By the end, you'll have a complete audit trail showing why Bob's $1500 transaction was routed to `high_values.csv`.
@@ -117,9 +117,16 @@ gates:
     routes:
       "true": high_values           # High amounts → high_values sink
       "false": output               # Normal amounts → output sink
+    on_error: gate_errors
 
 # ACT: Where data goes
 sinks:
+  gate_errors:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: examples/threshold_gate/output/gate_errors.csv
+      schema: {mode: observed}
   output:
     plugin: csv
     on_write_failure: discard
@@ -163,6 +170,11 @@ payload_store:
 | `payload_store` | **AUDIT** - Keep the recorded payloads |
 
 **One payload folder per database:** A payload folder belongs to one audit database. When you write a second pipeline with its own `landscape.url`, give it its own `payload_store.base_path` too. If you delete a database, delete its payload folder with it.
+
+**Gate errors:** Every gate needs `on_error`. If the comparison fails or the
+result has no matching route, only that row goes to `gate_errors.csv`, with
+its original values. Other rows continue. With some successes the run ends
+`completed_with_failures` (exit 1). All eight rows here have a numeric amount.
 
 **DAG wiring:** Notice `on_success: gate_in` on the source and `input: gate_in` on the gate — these connect pipeline stages by name. Each node declares where it sends rows (`on_success`) and where it receives them (`input`). Sinks require `on_write_failure` to declare what happens if a write fails (`discard` drops the row).
 
@@ -337,7 +349,8 @@ Open <http://127.0.0.1:8451> and sign in with `demo` / `demo12345`.
    ```text
    Use the uploaded transactions CSV as the source. Build a pipeline that routes
    rows with amount > 1000 to a high_values CSV output and all other rows to a
-   normal CSV output. Validate it before running.
+   normal CSV output. Send rows the gate cannot route to a gate_errors CSV
+   output. Validate it before running.
    ```
 
 5. Review any proposed source, sink, gate, or transform choices before
@@ -431,9 +444,16 @@ gates:
     routes:
       "true": high_values
       "false": output
+    on_error: gate_errors
 
 # ACT: Write to output files
 sinks:
+  gate_errors:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: /app/output/gate_errors.csv
+      schema: {mode: observed}
   output:
     plugin: csv
     on_write_failure: discard
@@ -607,10 +627,12 @@ The threshold gate:
 
 ### 3. ACT (Sinks)
 
-Two CSV sinks:
+Three CSV sinks:
 - `output` → wrote 4 normal transactions
 - `high_values` → wrote 4 high-value transactions
-- Each sink computed a content hash for the audit trail
+- `gate_errors` → received no rows
+
+Each output file has a content hash in the audit trail.
 
 ### 4. AUDIT (Landscape)
 
@@ -631,7 +653,10 @@ Edit the gate condition:
 ```yaml
 gates:
   - name: amount_threshold
+    input: gate_in
     condition: "row['amount'] > 500"  # Lower threshold
+    routes: {"true": high_values, "false": output}
+    on_error: gate_errors
 ```
 
 Re-run and see how the routing changes.
@@ -657,6 +682,7 @@ gates:
     routes:
       "true": premium
       "false": high_value_check_in    # Chain to next gate
+    on_error: gate_errors
 
   - name: high_value_check
     input: high_value_check_in
@@ -664,8 +690,11 @@ gates:
     routes:
       "true": high_values
       "false": output
+    on_error: gate_errors
 
 sinks:
+  gate_errors:
+    # ... keep the error sink from the walkthrough
   output:
     # ... normal transactions
   high_values:
@@ -713,6 +742,7 @@ gates:
     routes:
       "true": premium
       "false": output
+    on_error: gate_errors
 ```
 
 The `output` sink from the walkthrough declares `mode: fixed` with exactly four

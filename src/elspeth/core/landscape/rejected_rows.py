@@ -1,10 +1,14 @@
-"""Which rows their source rejected and their output then refused.
+"""Which rows had failed before their output refused them, and which rows a source discarded.
 
-A row its source rejected keeps that end in every count, also when the output
-it was sent to refused it, and the fallback of that output took it or it was
-discarded. Its stored outcome then only says where it went, so the counts read
-the other half here: the token's FAILED state at its own source. The run
-totals, the web accounting and the MCP diagnosis all use this one query.
+A row that its source rejected, or that failed at a step, stays a failed one in
+every count, also when the output it was sent to refused it, and the fallback
+of that output took it or it was discarded. Its stored outcome then only says
+where it went, so the counts read the other half here: the token's FAILED state
+at its own source, or the error route in its handoff to the output. The run
+totals, the web accounting and the MCP reports all use these conditions.
+
+A row that its source discarded has no token and is in none of those counts.
+The closing line of a run and the web pages name it by one condition.
 """
 
 from __future__ import annotations
@@ -12,27 +16,62 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import Select, exists, select
+from sqlalchemy import ColumnElement, Select, and_, exists, or_, select
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.enums import TerminalPath
-from elspeth.core.landscape.schema import node_states_table, rows_table, token_outcomes_table, tokens_table
+from elspeth.core.landscape.schema import (
+    node_states_table,
+    rows_table,
+    token_outcomes_table,
+    token_work_items_table,
+    tokens_table,
+    validation_errors_table,
+)
+
+_REFUSED_PATHS = (TerminalPath.SINK_FALLBACK_TO_FAILSINK.value, TerminalPath.SINK_DISCARDED.value)
 
 
 @dataclass(frozen=True, slots=True)
-class RefusedRejectedRows:
-    """How many source-rejected rows of a run their output refused, by where they went.
+class RefusedFailedRows:
+    """How many rows of a run had failed before their output refused them.
 
-    All of them are quarantined and failed. The stored outcome of a discarded
-    one says FAILURE already, that of one on a fallback output does not.
+    ``on_fallback`` are the failed ones that a fallback took: their stored
+    outcome does not say FAILURE, that of a discarded one does.
+    ``rejected_by_source`` are the quarantined ones, on a fallback or discarded.
     """
 
     on_fallback: int
-    discarded: int
+    rejected_by_source: int
 
 
-def refused_rejected_rows(run_ids: Sequence[str]) -> Select[tuple[str, str, str]]:
-    """Select ``run_id``, ``token_id`` and stored ``outcome`` of each source-rejected row that its output refused.
+def discarded_by_source(run_ids: Sequence[str]) -> ColumnElement[bool]:
+    """Match the ``validation_errors`` records of the rows that a source of these runs discarded.
+
+    A rejected row that went to an output has a record too, but it names that
+    output, and the row is counted by its token.
+    """
+    return and_(validation_errors_table.c.run_id.in_(run_ids), validation_errors_table.c.destination == "discard")
+
+
+def refused_after_failing_at_a_step() -> ColumnElement[bool]:
+    """Match the ``token_outcomes`` records of the rows that a step failed and that their error output then refused.
+
+    A step is a transform, a gate or a batch with an output in ``on_error``.
+    The handoff to that output keeps this route after the write.
+    """
+    return and_(
+        token_outcomes_table.c.path.in_(_REFUSED_PATHS),
+        exists().where(
+            token_work_items_table.c.run_id == token_outcomes_table.c.run_id,
+            token_work_items_table.c.token_id == token_outcomes_table.c.token_id,
+            token_work_items_table.c.pending_path == TerminalPath.ON_ERROR_ROUTED.value,
+        ),
+    )
+
+
+def refused_failed_rows(run_ids: Sequence[str]) -> Select[tuple[str, str, str, bool]]:
+    """Select ``run_id``, ``token_id``, stored ``outcome`` and ``rejected_by_source`` of each failed row that its output refused.
 
     The state is looked up by token and node, which the schema makes unique
     per attempt. Without a run predicate SQLite cannot choose to scan every
@@ -44,11 +83,16 @@ def refused_rejected_rows(run_ids: Sequence[str]) -> Select[tuple[str, str, str]
         node_states_table.c.status == NodeStateStatus.FAILED.value,
     )
     return (
-        select(token_outcomes_table.c.run_id, token_outcomes_table.c.token_id, token_outcomes_table.c.outcome)
+        select(
+            token_outcomes_table.c.run_id,
+            token_outcomes_table.c.token_id,
+            token_outcomes_table.c.outcome,
+            rejected_by_its_source.label("rejected_by_source"),
+        )
         .join(tokens_table, tokens_table.c.token_id == token_outcomes_table.c.token_id)
         .join(rows_table, rows_table.c.row_id == tokens_table.c.row_id)
         .where(token_outcomes_table.c.run_id.in_(run_ids))
         .where(token_outcomes_table.c.completed == 1)
-        .where(token_outcomes_table.c.path.in_((TerminalPath.SINK_FALLBACK_TO_FAILSINK.value, TerminalPath.SINK_DISCARDED.value)))
-        .where(rejected_by_its_source)
+        .where(token_outcomes_table.c.path.in_(_REFUSED_PATHS))
+        .where(or_(rejected_by_its_source, refused_after_failing_at_a_step()))
     )

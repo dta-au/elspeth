@@ -11,8 +11,8 @@ from typing import Any, Literal
 from pydantic import JsonValue
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import declared_json
 from elspeth.contracts.plugin_assistance import ComposerHint
-from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.state import ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _failure_result, normalize_tool_result_validation
 from elspeth.web.composer.tools.state_responses import StateInspectionPage, state_inspection_page_payload
@@ -155,7 +155,8 @@ def bounded_state_inspection(
     except ValueError as exc:
         return _failure_result(state, str(exc), error_code="argument_error", with_state_validation=False)
     encoding: Literal["text", "json"] = "text" if type(selected) is str else "json"
-    content = selected if type(selected) is str else canonical_json(selected)
+    # The model sends this text back as a pipeline, so it holds the declared order.
+    content = selected if type(selected) is str else declared_json(selected)
     digest = sha256(content.encode("utf-8")).hexdigest()
     if (offset_chars > 0 and expected_sha256 is None) or (expected_sha256 is not None and expected_sha256 != digest):
         return _failure_result(

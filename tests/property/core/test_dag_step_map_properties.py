@@ -120,6 +120,7 @@ def _build_graph(
                     name=gate_name,
                     input=gate_input,
                     condition="row['route']",
+                    on_error="discard",
                     routes=routes,
                     fork_to=["path_a", "path_b"],
                 )
@@ -131,6 +132,7 @@ def _build_graph(
                     name=gate_name,
                     input=gate_input,
                     condition="row['route']",
+                    on_error="discard",
                     routes=routes,
                 )
             )

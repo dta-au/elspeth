@@ -467,7 +467,7 @@ def _routing_label_errors(
                 label(component, destination, f"Route destination for label '{route_label}'")
             if node.on_error is not None:
                 if not node.on_error.strip():
-                    add(component, "on_error must be a sink name, 'discard', or omitted")
+                    add(component, "on_error must be a sink name or 'discard'")
                 elif node.on_error != _DISCARD_ROUTE_TARGET:
                     label(component, node.on_error, "Gate on_error sink name")
             for branch in node.fork_to or ():
@@ -924,20 +924,8 @@ class NodeSpec:
         # is REQUIRED with no default (spec §3), and a Stage-1 default may only
         # record a runtime default, never invent one — ``validate()`` rejects
         # the absence (collector_missing_scope) instead.
-        # Do NOT extend this normalisation to ``on_error`` by analogy. The shapes
-        # look identical and the remedies are inverted. ``merge`` has a runtime
-        # DEFAULT to mirror (``CoalesceSettings.merge = "union"``), so defaulting
-        # it here RECORDS a decision the runtime has already made. A transform's
-        # ``on_error`` has NO runtime default — ``TransformSettings.on_error`` is
-        # a required ``str`` (core/config.py) — so defaulting it here would
-        # INVENT a routing decision the author never made, and "discard" silently
-        # drops failed rows in a system whose purpose is lineage. Compare the
-        # gate, whose ``on_error`` IS optional and whose documented posture for
-        # omission is fail-FAST, not discard. Stage 1 already does the right
-        # thing by REJECTING an unset transform ``on_error``
-        # (``transform_missing_on_error``); a default here would suppress that
-        # error, not complement it. The reader keeps the required nullable
-        # ``on_error`` slot, so a saved null still reaches Stage 1 as None.
+        # Preserve a saved null so Stage 1 can request the author's failure
+        # route for a transform, aggregation, or gate.
         branches = self.branches
         if self.node_type == "row_union" and branches is not None and not isinstance(branches, Mapping):
             object.__setattr__(self, "branches", _row_union_normalized_branches(branches))
@@ -4249,8 +4237,8 @@ def _unregistered_pipeline_decision_term_errors(node: NodeSpec) -> tuple[Validat
     here would attribute one defect twice.
     """
     from elspeth.web.interpretation_state import (
-        REGISTERED_PIPELINE_DECISION_USER_TERMS,
         composer_pipeline_decision_user_term_error,
+        is_registered_decision_term,
     )
 
     authored_requirements = node.options.get("interpretation_requirements")
@@ -4263,7 +4251,7 @@ def _unregistered_pipeline_decision_term_errors(node: NodeSpec) -> tuple[Validat
         if requirement.get("kind") != "pipeline_decision":
             continue
         term = requirement.get("user_term")
-        if isinstance(term, str) and term.strip() in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+        if isinstance(term, str) and is_registered_decision_term(term):
             continue
         repair = (
             composer_pipeline_decision_user_term_error(
@@ -9472,6 +9460,16 @@ class CompositionState:
                             "gate_config_invalid",
                         )
                     )
+                if not node.on_error or not node.on_error.strip():
+                    errors.append(
+                        _err(
+                            f"node:{node.id}",
+                            f"Gate '{node.id}' is missing required field 'on_error'. Set on_error to a sink name "
+                            "that receives the rows the gate cannot route, or to 'discard' to send them to no output.",
+                            "high",
+                            "gate_missing_on_error",
+                        )
+                    )
                 if node.condition is None:
                     errors.append(
                         _err(
@@ -10850,11 +10848,7 @@ class CompositionState:
         suggestions: list[ValidationEntry] = []
         _sug = ValidationEntry
 
-        # S1: No retaining error routing. "discard" does not count as error
-        # routing here (elspeth-0aace271b4 I5): the composer tool layer
-        # default-fills on_error="discard", so counting it made this advisory
-        # permanently unreachable, and discard silently drops failed rows in a
-        # system whose purpose is lineage. The wording is a pipeline-level
+        # S1: Discard sends failed rows to no output. This is a pipeline-level
         # nudge, deliberately neutral about which node should change
         # (control-covered llm nodes may legitimately have to keep "discard" —
         # elspeth-184d9c9686).

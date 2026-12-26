@@ -512,6 +512,7 @@ class TestCheckpointInterruptedProgress:
                     sink_id_map={"output": "sink-output"},
                     edge_map={},
                     sink_step=1,
+                    declared_input_proof={},
                     on_token_written_factory=on_token_written_factory,
                     scheduler_terminalizer=processor,
                 )

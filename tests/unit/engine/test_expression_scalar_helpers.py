@@ -144,6 +144,8 @@ def test_gate_routing_and_allocation_classifications_keep_boolean_helpers_distin
     assert not ExpressionParser("[starts_with(row['text'], 'A')]").has_eager_container_string_allocation_risk()
     assert ExpressionParser("starts_with(lower(row['text']), lower(row['other']))").has_repeated_string_copying_calls()
     assert ExpressionParser("starts_with(row['text'] * row['n'], 'A')").has_string_amplification_risk()
-    GateSettings(name="g", input="in", condition=predicate, routes={"true": "accepted", "false": "failed"})
+    GateSettings(name="g", input="in", condition=predicate, on_error="discard", routes={"true": "accepted", "false": "failed"})
     with pytest.raises(ValidationError):
-        GateSettings(name="g", input="in", condition="word_count(row['text'])", routes={"true": "accepted", "false": "failed"})
+        GateSettings(
+            name="g", input="in", condition="word_count(row['text'])", on_error="discard", routes={"true": "accepted", "false": "failed"}
+        )

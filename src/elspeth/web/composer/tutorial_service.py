@@ -24,6 +24,7 @@ from elspeth.contracts import CallType
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import stable_hash
+from elspeth.core.landscape.rejected_rows import discarded_by_source
 from elspeth.core.landscape.schema import (
     artifacts_table,
     calls_table,
@@ -600,12 +601,7 @@ def _count_discarded_rows(conn: Connection, landscape_run_id: str) -> int:
     only the survivors.
     """
     discarded = conn.execute(
-        select(func.count())
-        .select_from(validation_errors_table)
-        .where(
-            validation_errors_table.c.run_id == landscape_run_id,
-            validation_errors_table.c.destination == "discard",
-        )
+        select(func.count()).select_from(validation_errors_table).where(discarded_by_source((landscape_run_id,)))
     ).scalar_one()
     return int(discarded)
 

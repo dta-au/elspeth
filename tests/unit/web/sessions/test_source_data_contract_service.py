@@ -211,7 +211,7 @@ async def test_round_trip_stamps_exactly_the_demand_set(service, tmp_path: Path)
     from elspeth.web.composer.source_demand import parse_source_data_contract_accepted_fields
 
     assert parse_source_data_contract_accepted_fields(row["accepted_value"]) == ("colour",)
-    assert json.loads(row["accepted_value"])["contract_version"] == 2
+    assert json.loads(row["accepted_value"])["contract_version"] == 3
 
 
 def test_resolution_replaces_the_contract_row_and_keeps_its_identity_and_neighbours() -> None:

@@ -818,7 +818,7 @@ def _row_union_state(tmp_path: Path, inject_options: dict[str, Any], other_field
         plugin=None,
         input="fork_in",
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options={},
         condition="True",
         routes={"true": "fork", "false": "fork"},

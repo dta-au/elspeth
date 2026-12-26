@@ -100,7 +100,7 @@ def test_rebinding_one_file_keeps_or_replaces_options(blob_env: dict[str, Any]) 
 
 
 def test_rebinding_several_files_keeps_options(blob_env: dict[str, Any]) -> None:
-    configured = {"schema": {"mode": "flexible", "fields": ["filename: str"]}}
+    configured = {"schema": {"mode": "flexible", "fields": ["blob_filename: str"]}}
     first = _upload_csv(blob_env, "a.csv", "order_id\n1\n")
     second = _upload_csv(blob_env, "b.csv", "order_id\n2\n")
     bound = _bind(blob_env, _PLURAL, first, _empty_state(), options=configured)

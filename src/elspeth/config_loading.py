@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
@@ -358,7 +359,7 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
 @trust_boundary(
     tier=3,
     source=(
-        "operator pipeline YAML on disk at config_path — loaded through Dynaconf and re-read with "
+        "operator pipeline YAML on disk at config_path — parsed for Dynaconf and checked with "
         "yaml.safe_load so that only keys originating from the file are validated"
     ),
     source_param="config_path",
@@ -395,44 +396,57 @@ def load_settings(
         ValidationError: If configuration fails Pydantic validation
         FileNotFoundError: If config file doesn't exist
     """
-    from dynaconf import Dynaconf
+    from dynaconf.base import Settings
+    from dynaconf.loaders import env_loader
+    from dynaconf.vendor.ruamel import yaml as dynaconf_yaml
 
-    # Explicit check for file existence (Dynaconf silently accepts missing files)
+    requested_path = config_path
+    config_path = config_path.absolute()
     if not config_path.exists():
-        raise FileNotFoundError(f"Config file not found: {config_path}")
-
-    # Load from file + environment
-    dynaconf_settings = Dynaconf(
-        envvar_prefix="ELSPETH",
-        settings_files=[str(config_path)],
-        environments=False,  # No [default]/[production] sections
-        load_dotenv=False,  # Don't auto-load .env
-        merge_enabled=True,  # Deep merge nested dicts
-    )
-
-    # Dynaconf returns uppercase keys; convert to lowercase for Pydantic
-    raw_dict = dynaconf_settings.as_dict()
-    raw_config = _lowercase_schema_keys(raw_dict)
+        raise FileNotFoundError(f"Config file not found: {requested_path}")
 
     # Reject unknown YAML keys before filtering. Only check keys that originate
     # from the YAML file, NOT from environment variables. Dynaconf captures ALL
     # ELSPETH_* env vars (e.g., ELSPETH_LOG_LEVEL → "log_level") and injects
     # them into raw_config. These are legitimate runtime env vars, not typos.
     known_fields = set(ElspethSettings.model_fields.keys())
-    with open(config_path) as _f:
-        _yaml_loaded = yaml.safe_load(_f)
+    try:
+        with open(config_path, encoding="utf-8") as stream:
+            contents = StringIO(stream.read())
+    except OSError as exc:
+        exc.filename = str(requested_path)
+        raise
+    contents.name = str(requested_path)  # Both YAML parsers use this in diagnostics.
+    _yaml_loaded = yaml.safe_load(contents)
     # ONLY an empty document (None) means "no keys". Every other falsy document
     # (false, 0, "", []) is a non-mapping that must be REJECTED below — the old
     # `or {}` coerced those into a valid-looking empty mapping (fail-open).
     _yaml_only = {} if _yaml_loaded is None else _yaml_loaded
     if not isinstance(_yaml_only, dict):
-        raise ValueError(f"Configuration file {config_path.name} must be a YAML mapping (key: value), not {type(_yaml_only).__name__}")
+        raise ValueError(f"Configuration file {requested_path.name} must be a YAML mapping (key: value), not {type(_yaml_only).__name__}")
     yaml_keys_lower = {str(k).lower() for k in _yaml_only}
     unknown_yaml_keys = sorted(k for k in yaml_keys_lower if k not in known_fields and k not in _DYNACONF_INTERNAL_KEYS)
     if unknown_yaml_keys:
         raise ValueError(
-            f"Unknown configuration keys in {config_path.name}: {unknown_yaml_keys}. Check for typos. Valid top-level keys: {sorted(known_fields)}"
+            f"Unknown configuration keys in {requested_path.name}: {unknown_yaml_keys}. Check for typos. Valid top-level keys: {sorted(known_fields)}"
         )
+
+    # Use Dynaconf's YAML scalar semantics on the same text, without its file
+    # search, automatic .local overlays, includes or global environment loader.
+    dynaconf_settings = Settings(
+        dynaconf_skip_loaders=True,
+        AUTO_CAST_FOR_DYNACONF=True,  # Unset, the library asks the process environment.
+        MERGE_ENABLED_FOR_DYNACONF=True,
+        DOTTED_LOOKUP_FOR_DYNACONF=True,
+        NESTED_SEPARATOR_FOR_DYNACONF="__",
+    )
+    if _yaml_only:
+        contents.seek(0)
+        # Two spellings of one section are one key; the later one replaces the earlier.
+        sections = {str(key).upper(): value for key, value in dynaconf_yaml.safe_load(contents).items()}
+        dynaconf_settings.update(sections, loader_identifier=str(config_path))
+    env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
+    raw_config = _lowercase_schema_keys(dynaconf_settings.as_dict())
 
     # Filter Dynaconf internals (now safe — all non-known keys are Dynaconf's)
     raw_config = {k: v for k, v in raw_config.items() if k in known_fields}

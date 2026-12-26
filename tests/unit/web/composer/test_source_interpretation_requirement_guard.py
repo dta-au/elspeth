@@ -492,7 +492,7 @@ def test_one_required_row_cannot_be_dropped_while_another_remains() -> None:
     proposed = state.with_source(replace(source, options={**source.options, INTERPRETATION_REQUIREMENTS_KEY: [contract]}))
 
     with pytest.raises(ValueError, match="requires an invented_source"):
-        reconcile_authoritative_reviews(state, proposed)
+        reconcile_authoritative_reviews(state, proposed, turn_start=None)
 
 
 def test_unchanged_binding_preserves_resolved_source_review() -> None:
@@ -501,7 +501,7 @@ def test_unchanged_binding_preserves_resolved_source_review() -> None:
     state = _empty_state().with_source(source)
     proposed = state.with_source(replace(source, options={**source.options, "delimiter": ","}))
 
-    reconciled = reconcile_authoritative_reviews(state, proposed)
+    reconciled = reconcile_authoritative_reviews(state, proposed, turn_start=None)
 
     review = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert review == requirement
@@ -516,7 +516,7 @@ def test_new_blob_binding_with_same_bytes_preserves_resolved_review() -> None:
     rebound = _generated_source(blob_ref="blob-two")
     proposed = state.with_source(rebound)
 
-    reconciled = reconcile_authoritative_reviews(state, proposed)
+    reconciled = reconcile_authoritative_reviews(state, proposed, turn_start=None)
 
     source_options = reconciled.sources["source"].options
     assert source_options[INTERPRETATION_REQUIREMENTS_KEY][0] == requirement
@@ -531,7 +531,7 @@ def test_new_blob_binding_with_same_bytes_does_not_carry_pending_event() -> None
     state = _empty_state().with_source(source)
     rebound = _generated_source(blob_ref="blob-two")
 
-    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound))
+    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound), turn_start=None)
 
     review = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert review["status"] == "pending"
@@ -555,7 +555,7 @@ def test_changed_artifact_content_invalidates_accepted_review() -> None:
         },
     )
 
-    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound))
+    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound), turn_start=None)
 
     review = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert review["status"] == "pending"
@@ -568,7 +568,7 @@ def test_full_source_replacement_cannot_strip_generated_provenance() -> None:
     unbound = replace(source, options={"path": source.options["path"], "schema": {"mode": "observed"}})
 
     with pytest.raises(ValueError, match="cannot lose generated-source provenance"):
-        reconcile_authoritative_reviews(state, state.with_source(unbound))
+        reconcile_authoritative_reviews(state, state.with_source(unbound), turn_start=None)
 
 
 def test_set_source_replacement_refuses_provenance_downgrade() -> None:
@@ -628,7 +628,7 @@ def test_authoritative_user_uploaded_rebind_can_change_provenance() -> None:
         },
     )
 
-    reconciled = reconcile_authoritative_reviews(state, state.with_source(uploaded))
+    reconciled = reconcile_authoritative_reviews(state, state.with_source(uploaded), turn_start=None)
 
     assert "source_authoring" not in reconciled.sources["source"].options
     assert INTERPRETATION_REQUIREMENTS_KEY not in reconciled.sources["source"].options
@@ -639,8 +639,8 @@ def test_existing_orphan_can_restage_exact_review_and_source_can_be_removed() ->
     orphan = replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
     state = _empty_state().with_source(orphan)
 
-    restaged = reconcile_authoritative_reviews(state, state.with_source(source))
-    removed = reconcile_authoritative_reviews(state, replace(state, sources={}))
+    restaged = reconcile_authoritative_reviews(state, state.with_source(source), turn_start=None)
+    removed = reconcile_authoritative_reviews(state, replace(state, sources={}), turn_start=None)
 
     assert restaged.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "pending"
     assert removed.sources == {}
@@ -654,8 +654,8 @@ def test_two_unchanged_legacy_orphans_can_be_repaired_sequentially() -> None:
         return replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
 
     state = replace(_empty_state(), sources={"orders": orphan(orders), "refunds": orphan(refunds)})
-    after_orders = reconcile_authoritative_reviews(state, state.with_named_source("orders", orders))
-    after_refunds = reconcile_authoritative_reviews(after_orders, after_orders.with_named_source("refunds", refunds))
+    after_orders = reconcile_authoritative_reviews(state, state.with_named_source("orders", orders), turn_start=None)
+    after_refunds = reconcile_authoritative_reviews(after_orders, after_orders.with_named_source("refunds", refunds), turn_start=None)
 
     assert INTERPRETATION_REQUIREMENTS_KEY in after_orders.sources["orders"].options
     assert INTERPRETATION_REQUIREMENTS_KEY not in after_orders.sources["refunds"].options
@@ -670,4 +670,4 @@ def test_unchanged_orphan_exception_does_not_admit_new_row_removal() -> None:
     )
 
     with pytest.raises(ValueError, match="requires an invented_source"):
-        reconcile_authoritative_reviews(state, state.with_source(removed_review))
+        reconcile_authoritative_reviews(state, state.with_source(removed_review), turn_start=None)

@@ -163,7 +163,9 @@ class TestValueTransformInputTypeBehindForwardingStepsAgreement:
         pipeline_yaml = _pipeline(
             tmp_path,
             [_typed_total("work", f"row['{field}']")],
-            gates=[{"name": "route", "input": "raw", "condition": "True", "routes": {"true": "work", "false": "out"}}],
+            gates=[
+                {"name": "route", "input": "raw", "condition": "True", "on_error": "discard", "routes": {"true": "work", "false": "out"}}
+            ],
         )
         (_assert_both_refuse if refused else _assert_both_accept)(pipeline_yaml)
 

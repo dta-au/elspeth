@@ -105,6 +105,7 @@ gates:
   - name: check
     input: check_page
     condition: "row['item'] < 0"
+    on_error: discard
     routes: {{"true": discard, "false": page_in}}
 """
         monkeypatch.setitem(nested._SHAPES, shape, (settings, loss))

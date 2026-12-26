@@ -1787,6 +1787,7 @@ class TestSetPipelineRowUnion:
             {
                 "id": "gate_node",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "rows",
                 "condition": "True",

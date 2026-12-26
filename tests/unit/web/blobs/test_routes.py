@@ -874,6 +874,23 @@ class TestInlineBlobRequest:
         assert resp.json()["mime_type"] == "text/plain"
 
 
+def test_upload_with_a_character_across_the_end_of_the_type_sample_is_accepted(tmp_path) -> None:
+    """The type check looks at the first 8,192 bytes, which here end inside the letter."""
+    app, _, _ = _make_app(tmp_path)
+    client = TestClient(app)
+    session_id = _create_session(client)
+
+    head = b"name,age,city\nAlice,30,"
+    content = head + b"x" * (8_192 - 1 - len(head)) + "\u00e9\nBob,31,Paris\n".encode()
+    assert content[8_191:8_193] == "\u00e9".encode()
+    resp = client.post(
+        f"/api/sessions/{session_id}/blobs",
+        files={"file": ("data.csv", io.BytesIO(content), "text/csv")},
+    )
+    assert resp.status_code == 201, resp.text
+    assert (resp.json()["mime_type"], resp.json()["size_bytes"]) == ("text/csv", len(content))
+
+
 # ---------------------------------------------------------------------------
 # UTF-16 upload support (elspeth-3e6a7e0cdb)
 # ---------------------------------------------------------------------------

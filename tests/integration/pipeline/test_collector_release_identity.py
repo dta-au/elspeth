@@ -237,6 +237,7 @@ def _enclose_late_loss(monkeypatch: pytest.MonkeyPatch) -> str:
   - name: grand_fork
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [grand_a, grand_b]"""
     settings = settings.replace("input: fork_input", "input: grand_a").replace("gates:", "gates:" + grand)

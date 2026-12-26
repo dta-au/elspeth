@@ -12,6 +12,7 @@ from elspeth.contracts.audit import DISCARD_SINK_NAME
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.enums import TerminalPath
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.rejected_rows import discarded_by_source
 from elspeth.core.landscape.schema import (
     node_states_table,
     nodes_table,
@@ -28,8 +29,6 @@ from elspeth.web.execution.schemas import (
     TransformDetailsError,
     TransformDiscardStageSummary,
 )
-
-DISCARD_DESTINATION = "discard"
 
 
 def load_discard_summaries_for_settings(
@@ -87,8 +86,7 @@ def load_discard_summaries_from_db(
                 validation_errors_table.c.node_id,
                 func.count().label("count"),
             )
-            .where(validation_errors_table.c.run_id.in_(run_ids))
-            .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+            .where(discarded_by_source(run_ids))
             .group_by(validation_errors_table.c.run_id, validation_errors_table.c.node_id)
             .order_by(validation_errors_table.c.run_id.asc(), validation_errors_table.c.node_id.asc())
         )

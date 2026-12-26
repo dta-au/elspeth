@@ -445,8 +445,8 @@ def test_source_reconciliation_failure_has_no_false_source_subject(monkeypatch: 
         args = {"plugin": "csv", "options": _options(), "on_success": "scrape_in", "on_validation_failure": "discard"}
     calls = []
 
-    def reconcile(saved, proposed):
-        assert saved is state and proposed.version == 18
+    def reconcile(saved, proposed, *, turn_start):
+        assert saved is state and turn_start is None and proposed.version == 18
         calls.append(proposed)
         raise ValueError("cross-component review mismatch")
 

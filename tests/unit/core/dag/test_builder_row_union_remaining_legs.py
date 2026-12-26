@@ -69,6 +69,7 @@ row_unions:
   - name: downstream_converger
     input: union_out
     condition: "True"
+    on_error: discard
     routes:
       'true': joined
       'false': joined
@@ -99,6 +100,7 @@ row_unions:
   - name: upstream_converger
     input: pre_routed
     condition: "True"
+    on_error: discard
     routes:
       'true': routed
       'false': routed

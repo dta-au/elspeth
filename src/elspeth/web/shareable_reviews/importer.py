@@ -434,7 +434,7 @@ async def _prepare(
             payload.session_id,
             payload.state_id,
             len(snapshot.files),
-            len(snapshot.canonical_bytes) + size,
+            len(snapshot.snapshot_bytes) + size,
         )
         files: list[bytes] = []
         for entry in snapshot.files:
@@ -442,7 +442,7 @@ async def _prepare(
                 files.append(await run_pinned_worker(held.retrieve, entry["sha256"]))
             except MissingPayloadError as exc:
                 raise PayloadNotFoundError(entry["sha256"]) from exc
-        copy = await run_pinned_worker(PreparedImport, manifest, snapshot.canonical_bytes, tuple(files))
+        copy = await run_pinned_worker(PreparedImport, manifest, snapshot.snapshot_bytes, tuple(files))
         await run_pinned_worker(repository.prepare, copy)
         receipt = await run_pinned_worker(
             held.accept_import,

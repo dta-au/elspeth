@@ -94,6 +94,7 @@ gates:
   - name: reviewer_fork
     input: page_routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': discard

@@ -49,7 +49,13 @@ def test_row_that_no_reader_reaches_is_delivered_unchanged(tmp_path: Path, refer
     rows = [{"name": "a", "has_blob": "no", "blob_ref": reference}, {"name": "b", "has_blob": "no", "blob_ref": reference}]
     pipeline.source_rows(*rows)
     pipeline.config["gates"] = [
-        {"name": "split", "input": "rows", "condition": "row['has_blob'] == 'yes'", "routes": {"true": "blobs", "false": "plain"}}
+        {
+            "name": "split",
+            "input": "rows",
+            "condition": "row['has_blob'] == 'yes'",
+            "on_error": "discard",
+            "routes": {"true": "blobs", "false": "plain"},
+        }
     ]
     _expand(pipeline, "blobs")
 

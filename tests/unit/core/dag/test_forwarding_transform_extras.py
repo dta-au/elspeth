@@ -387,6 +387,7 @@ class TestExtrasSurviveRoutingNodes:
                     name="quality_gate",
                     input="exploded_rows",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "sentence_rows", "false": "sentence_rows"},
                 )
             ],
@@ -480,6 +481,7 @@ class TestExtrasSurviveRoutingNodes:
                         name="variant_fork",
                         input="brief",
                         condition="True",
+                        on_error="discard",
                         routes={"true": "fork", "false": "fork"},
                         fork_to=["branch_a", "branch_b"],
                     )

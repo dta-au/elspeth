@@ -6448,7 +6448,7 @@ class TestValidatePipelineStateShapeMaterialization:
                 "plugin": None,
                 "input": "results",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "routes": {"true": "sink_in"},
             }
@@ -6463,7 +6463,7 @@ class TestValidatePipelineStateShapeMaterialization:
                 "plugin": None,
                 "input": "results",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "row['a'] > 0",
             }

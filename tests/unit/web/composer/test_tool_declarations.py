@@ -420,15 +420,15 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("explain_validation_error") == {
             "name": "explain_validation_error",
             "description": "Get a human-readable explanation of a validation error "
-            "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
-            "that is all you have. Returns the `error_text` echoed, an `explanation`, a "
+            "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
+            "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
             "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "error_text": {
                         "type": "string",
-                        "description": "The validation error message to explain.",
+                        "description": "The entry's exact error_code, or its full message when it has no code.",
                     },
                 },
                 "required": ["error_text"],
@@ -873,16 +873,16 @@ class TestStep3MutationTierMigration:
         assert "Add or rewire a node in an existing pipeline" in skill
         assert "`upsert_node` / `upsert_edge`" in skill
 
-    def test_core_skill_teaches_the_fail_closed_source_data_contract(self) -> None:
+    def test_core_skill_teaches_that_a_broken_promise_costs_the_row(self) -> None:
         """Planner guidance must not contradict ADR-016's runtime contract."""
         skill = " ".join(
             (Path(__file__).parents[4] / "src/elspeth/web/composer/skills/pipeline_composer.md").read_text(encoding="utf-8").split()
         )
 
-        assert "records failed boundary evidence and stops the run" in skill
-        assert "both row data and the emitted row contract" in skill
-        assert "Rows the source quarantines during its own validation never reach this check" in skill
-        assert "rows missing a promised column quarantine; the run continues" not in skill
+        assert "every promised column must be present; its value may be empty" in skill
+        assert "it follows `on_validation_failure`, and the run goes on" in skill
+        assert "a guarantee of any other field is refused before a run" in skill
+        assert "stops the run" not in skill
 
     def test_core_skill_keeps_the_full_rebuild_steer_scoped_to_new_builds(self) -> None:
         """Staged new builds do not turn focused existing-pipeline edits into rebuilds."""

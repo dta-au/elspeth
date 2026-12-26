@@ -41,6 +41,7 @@ def _fork_gate() -> dict[str, Any]:
         "name": "fork_gate",
         "input": "raw",
         "condition": "True",
+        "on_error": "discard",
         "routes": {"true": "fork", "false": "out"},
         "fork_to": ["path_a", "path_b"],
     }

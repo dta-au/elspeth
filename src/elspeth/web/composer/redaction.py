@@ -2000,7 +2000,7 @@ class _PipelineNodeModel(BaseModel):
     (``X | None = None``) because the handler at
     :func:`_execute_set_pipeline` distinguishes "absent" from "operator-
     specified empty/default" for several of them (``plugin`` is None for
-    gates and coalesces; ordinary transform/aggregation ``on_error`` is
+    gates and coalesces; ``on_error`` for transforms, aggregations and gates is
     required by conditional semantic admission). ``options`` defaults to ``{}`` via
     :func:`Field(default_factory=dict)` (matches the handler's
     ``n.get("options", {})``).
@@ -2871,14 +2871,15 @@ _GET_EXPRESSION_GRAMMAR_REASON = HandlesNoSensitiveDataReason(
 def _summarize_explain_validation_error_text(value: object) -> str:
     """Summarizer for ``explain_validation_error.error_text``.
 
-    The tool description tells the planner to pass a validation entry's
-    ``message``, and validator messages quote authored option values (for
+    The planner passes a validation entry's ``message`` when the entry has no
+    code, and validator messages quote authored option values (for
     example ``Invalid schema mode '<value>'``) — the same text the response
     side summarises in ``validation.errors[].message``. A string that is
-    exactly a closed ``error_code`` is a public catalogue constant and is kept
-    so the audit row still says which code was looked up; any other string
-    keeps only its length. Exact membership only: a code buried in free text
-    does not make the surrounding bytes safe.
+    exactly an ``error_code`` of the inline catalogue is a public constant and
+    is kept so the audit row still says which code was looked up; any other
+    string, a code explained only on request included, keeps only its length.
+    Exact membership only: a code buried in free text does not make the
+    surrounding bytes safe.
     """
     # Function-local import: tools.generation imports this module at load time.
     from elspeth.web.composer.tools.generation import explain_validation_code

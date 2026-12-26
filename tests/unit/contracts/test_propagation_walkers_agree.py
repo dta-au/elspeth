@@ -13,7 +13,7 @@ predecessor field sets differently because they walk different graph views
 (runtime DAG vs. composer producer-graph), but they must produce equivalent
 effective-guarantee answers on topologies both can see.
 
-Strategy: generate random chains of ``passthrough`` nodes over a ``text``
+Strategy: generate random chains of ``passthrough`` nodes over a ``csv``
 source with varied declared guarantees, build both views from the same
 spec, and assert the walker outputs match for every intermediate node.
 Shrinking produces minimal repros when drift is detected.
@@ -72,8 +72,8 @@ def pass_through_chain_spec(draw: st.DrawFn) -> dict[str, object]:
       record producer guarantees at every hop (otherwise Stage 1 skips
       the edge and the test loses visibility into the composer walker).
 
-    Uses the first declared field as the source column. The text source
-    emits a row with that column name, inheriting it through the chain.
+    The declared fields are the columns of a csv file, whose source can
+    guarantee any of them.
     """
     chain_length = draw(st.integers(min_value=2, max_value=4))
     declared = draw(
@@ -89,26 +89,23 @@ def pass_through_chain_spec(draw: st.DrawFn) -> dict[str, object]:
     return {
         "chain_length": chain_length,
         "declared_fields": tuple(declared),
-        "column": declared[0],
     }
 
 
 def _build_composer_state(
     spec: dict[str, object],
     *,
-    text_path: Path,
+    csv_path: Path,
     output_path: Path,
 ) -> CompositionState:
     chain_length = int(spec["chain_length"])
     declared_fields = list(spec["declared_fields"])  # type: ignore[arg-type]
-    column = str(spec["column"])
 
     source_spec = SourceSpec(
-        plugin="text",
+        plugin="csv",
         on_success="t1",
         options={
-            "path": str(text_path),
-            "column": column,
+            "path": str(csv_path),
             "schema_config": {
                 "mode": "observed",
                 "guaranteed_fields": declared_fields,
@@ -194,13 +191,12 @@ def _build_composer_state(
 def _build_runtime_graph(
     spec: dict[str, object],
     *,
-    text_path: Path,
+    csv_path: Path,
     output_path: Path,
 ) -> ExecutionGraph:
     """Build an ExecutionGraph via the production assembly path."""
     chain_length = int(spec["chain_length"])
     declared_fields = list(spec["declared_fields"])  # type: ignore[arg-type]
-    column = str(spec["column"])
 
     transforms: list[TransformSettings] = []
     for i in range(chain_length):
@@ -228,11 +224,10 @@ def _build_runtime_graph(
     config = ElspethSettings(
         sources={
             "primary": SourceSettings(
-                plugin="text",
+                plugin="csv",
                 on_success="t1",
                 options={
-                    "path": str(text_path),
-                    "column": column,
+                    "path": str(csv_path),
                     "schema_config": {
                         "mode": "observed",
                         "guaranteed_fields": declared_fields,
@@ -293,13 +288,13 @@ def test_walkers_agree_on_chain_topologies(
     # Hypothesis does not compose with function-scoped fixtures; use the
     # session-scoped tmp_path_factory and mint a new directory per example.
     tmp_dir = tmp_path_factory.mktemp("walker_agree", numbered=True)  # type: ignore[attr-defined]
-    text_path = tmp_dir / "input.txt"
-    text_path.write_text("hello\n", encoding="utf-8")
+    csv_path = tmp_dir / "input.csv"
+    csv_path.write_text(",".join(_FIELD_POOL) + "\n1,2,3\n", encoding="utf-8")
     output_path = tmp_dir / "out.csv"
 
     state = _build_composer_state(
         spec,
-        text_path=text_path,
+        csv_path=csv_path,
         output_path=output_path,
     )
     composer_summary = state.validate()
@@ -311,7 +306,7 @@ def test_walkers_agree_on_chain_topologies(
 
     graph = _build_runtime_graph(
         spec,
-        text_path=text_path,
+        csv_path=csv_path,
         output_path=output_path,
     )
 

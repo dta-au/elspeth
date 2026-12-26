@@ -1055,6 +1055,10 @@ owed:
     sites:
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_s3_source_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_textract_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
+  - data: The allowed hosts of a web request step, read from its stored options for the review of its identity.
+    closes_with: Parsing the option where the review reads it, into the two named modes or a list of text.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_WebRequestIdentityMatter', position: 'annassign:allowed_hosts', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: A part of a stored share snapshot, held as found and passed on to a later reader.
     closes_with: Parsing it into an owned record in parse_snapshot.
     sites:
@@ -1268,7 +1272,7 @@ reasons:
       - {file: src/elspeth/web/composer/tools/_common.py, context: 'validate_composer_file_sink_collision_policy', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_set_nested_option', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_declared_input_type_diagnostics_for_observed_csv._declared_concrete_fields', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_probe_transform_output_declared_field_names', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/generation.py, context: '_probe_written_field_types', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/outputs.py, context: '_SetOutputArgumentsModel', position: 'annassign:options', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_options_with_inline_blob_source_review', position: 'param:existing_options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_options_with_inline_blob_source_review', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -3479,6 +3483,9 @@ reasons:
       - {file: src/elspeth/web/shareable_reviews/models.py, context: 'NodeSpecResponse', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/models.py, context: 'OutputSpecResponse', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/models.py, context: 'SourceSpecResponse', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: Overrides PluginContext.record_validation_error, which takes any rejected value. The sample reads no field of it.
+    sites:
+      - {file: src/elspeth/web/composer/csv_source_sample.py, context: '_SampleContext.record_validation_error', position: 'param:row', form: 'erasure:object', boundary: false, count: 1}
 unsorted:
   wait_for: The typing of the web services outside the Composer.
   files: {}

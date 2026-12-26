@@ -45,7 +45,16 @@ _PRE_UPGRADE_AUTHORITY_HASH = "edc01541b29f82a1a14e842d2c7c5b5bdcd2c3431f48083d1
 def _reserved_arguments() -> dict[str, object]:
     return {
         "sources": {},
-        "nodes": [{"id": "n1", "options": {}, "node_type": "gate", "input": "rows", "routes": {"__elspeth_canonical_type__": "out"}}],
+        "nodes": [
+            {
+                "id": "n1",
+                "options": {},
+                "node_type": "gate",
+                "on_error": "discard",
+                "input": "rows",
+                "routes": {"__elspeth_canonical_type__": "out"},
+            }
+        ],
         "edges": [],
         "outputs": [],
     }

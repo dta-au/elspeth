@@ -1,7 +1,8 @@
 """Deterministic YAML generator -- CompositionState to ELSPETH pipeline YAML.
 
 Pure function. Same CompositionState always produces byte-identical YAML.
-Uses yaml.dump() with sort_keys=True for determinism.
+Keys keep the order of the document it builds, which is the order the pipeline
+declares: the engine reads its sources and merges its branches in that order.
 
 Layer: L3 (application).
 
@@ -34,8 +35,6 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict
 
-import yaml
-
 from elspeth.contracts.composer_state import (
     CompositionJsonObject,
     CompositionNodePayload,
@@ -46,6 +45,7 @@ from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.errors import PipelineLoweringError
 from elspeth.contracts.secrets import DocumentPathSegment, NamedListEntry
 from elspeth.contracts.trust_boundary import observation_boundary
+from elspeth.core.config import render_pipeline_yaml
 from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     CompositionState,
@@ -368,8 +368,13 @@ def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, 
                 "condition": g["condition"],
                 "routes": g["routes"],
             }
-            if g["on_error"] is not None:
-                entry["on_error"] = g["on_error"]
+            if g["on_error"] is None or not g["on_error"].strip():
+                raise PipelineLoweringError(
+                    f"Gate '{g['id']}' has no on_error; validation refuses it before lowering. "
+                    "Set on_error to a sink name that receives the rows the gate cannot route, "
+                    "or to 'discard' to send them to no output."
+                )
+            entry["on_error"] = g["on_error"]
             # fork_to is conditionally present — only on fork gates
             if "fork_to" in g:
                 entry["fork_to"] = g["fork_to"]
@@ -805,7 +810,7 @@ def generate_yaml(state: CompositionState) -> str:
     # sort_keys=False preserves insertion order: sources → queues → transforms
     # → gates → row_unions → aggregations → coalesce → collectors → scopes →
     # sinks.
-    return yaml.dump(doc, default_flow_style=False, sort_keys=False)
+    return render_pipeline_yaml(doc)
 
 
 class PublicExportRedaction(TypedDict):
@@ -965,7 +970,7 @@ def generate_public_yaml(state: CompositionState) -> str:
     bare document.
     """
     doc = generate_public_pipeline_dict(state)
-    return yaml.dump(doc, default_flow_style=False, sort_keys=False)
+    return render_pipeline_yaml(doc)
 
 
 def public_projection_digest(state: CompositionState) -> str:

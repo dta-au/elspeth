@@ -195,6 +195,8 @@ For example, guaranteeing only `id` does not prove that a sink can require
 `colour`, even if the data also contains it. With no observed guarantees,
 some sink requirements are deferred to per-row validation; consumers with
 explicit build-time input requirements still need a sufficient producer contract.
+A source rejects each row that lacks a guaranteed field and sends it where
+`on_validation_failure` says; the other rows go on.
 
 CSV headers are normalized (`First Name` becomes `first_name`, `Amount`
 becomes `amount`). Use those carried names in schema declarations, field
@@ -385,10 +387,14 @@ Expressions use a restricted grammar, not arbitrary Python: comparisons,
 arithmetic, boolean operators, conditional expressions, subscripts, and approved
 builtins. Use `row['amount']` rather than arbitrary attribute access or imports.
 See [Expression Syntax](../reference/configuration.md#expression-syntax).
-Every possible result needs a route. A route to `discard` is an intentional,
-audited successful decision to end that branch. A gate's `on_error: discard`
-records a failed expression evaluation. Omitting gate `on_error` preserves
-fail-fast behavior for row-scoped evaluation failures.
+Give every gate an `on_error`. If a field is missing, a division fails, or the
+result has no route (including null), only that row goes there. Other rows
+continue. With some successes, the run ends `completed_with_failures` (exit 1).
+
+Name a sink to keep the row as the gate received it. Use `on_error: discard`
+only to lose the content deliberately. The audit keeps the reason and the
+failure (`gate_error_discarded`). A route to `discard` records a successful
+decision (`gate_discarded`).
 
 ### Forks and coalesce: one row, several analyses, one merged result
 
@@ -406,6 +412,7 @@ gates:
     condition: "True"
     routes: {"true": fork, "false": output}
     fork_to: [left, right]
+    on_error: discard  # True reads no fields and cannot fail on row data.
 
 transforms:
   - name: analyze_left
@@ -621,11 +628,11 @@ sinks:
 
 | Policy | When it applies | Choice |
 | --- | --- | --- |
-| Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. A rejected row that does not fit the quarantine sink's own schema goes that sink's `on_write_failure` way, and the run goes on. |
+| Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. |
 | Transform `on_error` | A row cannot be processed | Named sink, or `discard`; inside a bound region the appropriate closer can also be a valid structural destination. |
-| Gate `on_error` | A valid expression fails on a particular row | Named sink, `discard`, or omit to stop the run. Invalid expression syntax always fails configuration validation. |
+| Gate `on_error` | The condition fails on a row or returns no matching route | Required sink name or `discard`. Invalid syntax is refused before the run. |
 | Aggregation `on_error` | A batch flush fails | Named sink or `discard`, applied to every original batch input row. |
-| Sink `on_write_failure` | A routable per-row write failure | `discard`, or a failsink backed by `csv` or `json`. Other sink plugins are not eligible failsinks. |
+| Sink `on_write_failure` | A row does not fit the sink's schema, lacks a field it requires, or cannot be written; the other rows are written and the run goes on | `discard`, or a failsink backed by `csv` or `json`. Other sink plugins are not eligible failsinks. |
 
 Routing a failed row to a file preserves the data for inspection; it does not
 turn that row into a successful result. Failure reasons remain in Landscape,
@@ -636,9 +643,15 @@ failsink puts the columns it does not have yet at the right of its header and
 leaves them empty in all other records. A row that the failsink cannot write
 either, or that lacks a field the failsink requires, is dropped with audit
 evidence, and the run goes on.
+`__diversion_reason` holds a checksum of the reason; the reason itself is in the
+audit record of the output that refused the row, which
+`elspeth explain --run <run id> --row <row id> --database <audit database> --json`
+shows under `node_states`. Without `--json` the command opens a full-screen view,
+so a script needs the flag.
 `discard` retains audit evidence but writes no recovery copy to an error sink.
-Sink contract violations and uncertain external effects can stop or refuse the
-run; `on_write_failure` is not a blanket exception handler.
+A setting that names a field by its header, a guaranteed field that got lost on
+its way and an uncertain external effect stop or refuse the run;
+`on_write_failure` is not a blanket exception handler.
 
 Configure transient retries separately:
 

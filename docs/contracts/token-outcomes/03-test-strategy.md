@@ -27,7 +27,7 @@ Use unit tests for producer-specific rules:
 - Data-flow repository writes for parent, child, batch, and buffered outcomes.
 - Processor branches for gate routing, gate expression-error sink/discard,
   transform-error, filter/drop, batch, and coalesce paths. Gate error tests must
-  also preserve fail-fast execution when `on_error` is omitted.
+  also check that missing `on_error` prevents startup.
 - Sink executor branches for normal success, failsink fallback, and discard.
 
 ## Integration Tests
@@ -36,9 +36,8 @@ Use minimal pipelines that exercise the full config-to-runtime path:
 
 - Default source -> transform -> sink success.
 - Gate route to named sink and intentional gate discard.
-- Gate expression failure routed to a named error sink, discarded by policy,
-  and allowed to fail fast when the policy is omitted. Configured policies must
-  affect only the bad row; unaffected source rows continue.
+- Gate condition failure, unknown label, or null result. Only the affected
+  row goes to the named sink or is discarded. Other rows continue.
 - Transform `on_error` to sink and discard/failure paths.
 - Filter/drop path.
 - Fork plus coalesce.

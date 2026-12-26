@@ -109,7 +109,7 @@ def test_file_content_is_never_resolved_as_a_secret_reference(content: bytes, tm
         plugin=None,
         input="rows",
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options={},
         condition="True",
         routes={"true": "a", "false": "b"},

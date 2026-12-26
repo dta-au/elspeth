@@ -302,6 +302,7 @@ class TestDagForkBranchValidation:
             name="bad_fork_gate",
             input="gate_in",
             condition="True",  # Always fork
+            on_error="discard",
             routes={"true": "fork", "false": "default"},  # Route to fork action
             fork_to=["unknown_branch"],  # No coalesce or sink with this name
         )
@@ -327,6 +328,7 @@ class TestDagForkBranchValidation:
             name="fork_to_sink_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "sink_a"},
             fork_to=["sink_a", "sink_b"],
         )
@@ -366,6 +368,7 @@ class TestDagForkBranchValidation:
             name="fork_to_coalesce_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -412,6 +415,7 @@ class TestDagForkBranchValidation:
             name="dup_fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["branch_a", "branch_a"],  # Duplicate!
         )
@@ -438,6 +442,7 @@ class TestDagForkBranchValidation:
             name="partial_fork",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["branch_a"],  # Only one branch
         )
@@ -492,6 +497,7 @@ class TestForkJoinRuntimeBalance:
                 name="fork_gate",
                 input="gate_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_a"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -614,6 +620,7 @@ class TestForkJoinEdgeCases:
                 name="fork_gate",
                 input="gate_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_a"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -1074,6 +1081,7 @@ class TestForkRecoveryInvariant:
             name="fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -1084,6 +1092,7 @@ class TestForkRecoveryInvariant:
                     name="branch_gate",
                     input="path_a",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "gated_a", "false": "gated_a"},
                 )
             )

@@ -8,8 +8,13 @@ A minimal pipeline where every edge is explicitly named — no positional infere
 
 ```
 source ─(validated)─> enrich ─(enriched)─> [value_check] ─┬─ high_value.csv
-                                                           └─ standard.csv
+                                                           ├─ standard.csv
+                                                           └─ gate_errors.csv  (on_error)
 ```
+
+Every gate requires `on_error`. If the gate cannot choose a route,
+`on_error: gate_errors` keeps that row's original values in `gate_errors.csv`.
+The other rows continue. Every row in this example has a route.
 
 ## Running
 
@@ -21,6 +26,7 @@ elspeth run --settings examples/explicit_routing/settings.yaml --execute
 
 - `output/high_value.csv` — Rows where `amount >= 5000`
 - `output/standard.csv` — Rows where `amount < 5000`
+- `output/gate_errors.csv` — Rows the gate cannot route. Every row here has a route, so the file is not written
 
 ## Key Concepts
 

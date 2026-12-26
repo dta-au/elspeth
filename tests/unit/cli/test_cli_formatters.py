@@ -189,6 +189,32 @@ class TestConsoleFormatters:
             f"\n✓ Run COMPLETED: 12 rows processed | ✓{succeeded} succeeded | ✗0 failed | ⚠0 quarantined{note} | 1.00s total"
         )
 
+    @pytest.mark.parametrize(
+        ("discarded", "line"),
+        [
+            (2, "⚠ Run EMPTY: 0 rows processed, no row was taken | 2 discarded by the source | 1.00s total"),
+            (0, "✓ Run EMPTY: 0 rows processed, the source gave none | 1.00s total"),
+        ],
+    )
+    def test_the_line_of_a_run_that_took_no_row_says_so_and_why(self, discarded: int, line: str) -> None:
+        """The audit record calls such a run empty; "completed, 0 succeeded, 0 failed" hides that nothing was read."""
+        event = RunSummary(
+            run_id="run-empty",
+            status=RunCompletionStatus.COMPLETED,
+            total_rows=0,
+            succeeded=0,
+            failed=0,
+            quarantined=0,
+            duration_seconds=1.0,
+            exit_code=0,
+            discarded_by_source=discarded,
+        )
+
+        with patch("elspeth.cli_formatters.typer.echo") as mock_echo:
+            create_console_formatters(prefix="Run")[RunSummary](event)
+
+        assert mock_echo.call_args.args[0] == "\n" + line
+
     def test_unknown_outcome_counts_render_as_unknown_not_zero(self) -> None:
         summary_handler = create_console_formatters(prefix="Run")[RunSummary]
         event = RunSummary(
@@ -318,6 +344,7 @@ class TestJsonFormatters:
             "failed": 1,
             "quarantined": 0,
             "sent_to_fallback": 0,
+            "discarded_by_source": 0,
             "rows_split_or_combined": False,
             "collector_groups_failed": 0,
             "routed_success": 1,
@@ -376,6 +403,7 @@ class TestJsonFormatters:
             "failed": None,
             "quarantined": None,
             "sent_to_fallback": None,
+            "discarded_by_source": None,
             "rows_split_or_combined": None,
             "collector_groups_failed": None,
             "routed_success": None,

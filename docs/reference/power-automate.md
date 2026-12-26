@@ -175,7 +175,8 @@ a remaining continuation fail the source rather than truncate to success.
 Source `schema` uses the existing fixed/flexible/observed modes, normalization,
 `field_mapping` and source coercion. Scalar, null or list row candidates
 follow `on_validation_failure` individually and retain their source index;
-a malformed page fails the source. `max_rows` includes every candidate,
+so does a row that lacks a guaranteed field, and its reason names the field.
+A malformed page fails the source. `max_rows` includes every candidate,
 including quarantined/discarded rows. A complete page envelope is admitted
 before any candidate from it is yielded.
 

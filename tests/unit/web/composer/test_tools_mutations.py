@@ -1284,7 +1284,12 @@ class TestUpsertNode:
         state = _empty_state()
         arguments: dict[str, Any] = {"id": "structural", "node_type": node_type, "plugin": "authored_plugin_token", "input": "rows"}
         if node_type == "gate":
-            arguments |= {"condition": "row['x'] > 1", "routes": {"true": "fork", "false": "main"}, "fork_to": ["main", "alt"]}
+            arguments |= {
+                "condition": "row['x'] > 1",
+                "routes": {"true": "fork", "false": "main"},
+                "fork_to": ["main", "alt"],
+                "on_error": "discard",
+            }
         else:
             arguments |= {"branches": ["path_a", "path_b"], "policy": "require_all", "merge": "union", "on_success": "main"}
 
@@ -1410,6 +1415,7 @@ class TestUpsertNode:
             {
                 "id": "g1",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "in",
                 "on_success": None,
@@ -1423,7 +1429,9 @@ class TestUpsertNode:
         assert result.success is True
         catalog.get_schema.assert_not_called()
 
-    def test_gate_omitted_on_error_preserves_fail_fast_policy(self) -> None:
+    @pytest.mark.parametrize("choice", [{}, {"on_error": None}, {"on_error": "   "}], ids=["missing", "null", "blank"])
+    def test_gate_requires_an_explicit_failure_choice(self, choice: dict[str, str | None]) -> None:
+        state = _empty_state()
         result = execute_tool(
             "upsert_node",
             {
@@ -1433,13 +1441,17 @@ class TestUpsertNode:
                 "input": "rows",
                 "condition": "row['amount'] > 500",
                 "routes": {"true": "main", "false": "main"},
+                **choice,
             },
-            _empty_state(),
+            state,
             _mock_catalog(),
         )
 
-        assert result.success is True
-        assert result.updated_state.nodes[0].on_error is None
+        assert not result.success
+        assert result.updated_state == state
+        error = result.validation.errors[0]
+        assert error.error_code == "failure_route_required"
+        assert "on_error" in error.message and "'discard'" in error.message and "named route" in error.message
 
     @pytest.mark.parametrize("on_error", ["discard", "gate_errors"])
     def test_gate_accepts_explicit_non_empty_on_error_policy(self, on_error: str) -> None:
@@ -1492,6 +1504,7 @@ class TestUpsertNode:
             {
                 "id": "g1",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "in",
                 "on_success": None,
@@ -1515,6 +1528,7 @@ class TestUpsertNode:
             {
                 "id": "g1",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "in",
                 "on_success": None,
@@ -1543,6 +1557,7 @@ class TestUpsertNode:
             {
                 "id": "g1",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "in",
                 "on_success": None,
@@ -1569,6 +1584,7 @@ class TestUpsertNode:
             {
                 "id": "g1",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "in",
                 "on_success": None,
@@ -1592,6 +1608,7 @@ class TestUpsertNode:
             {
                 "id": "g1",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "in",
                 "on_success": None,
@@ -1619,6 +1636,7 @@ class TestUpsertNode:
                 "on_success": None,
                 "options": {},
                 "condition": "row['score'] >= 0.85 and row.get('status') is not None",
+                "on_error": "discard",
                 "routes": {"true": "s1", "false": "s2"},
             },
             state,
@@ -1669,6 +1687,7 @@ class TestUpsertNode:
                 "on_success": None,
                 "options": {},
                 "condition": None,
+                "on_error": "discard",
                 "routes": {"true": "s1", "false": "s2"},
             },
             state,
@@ -1838,7 +1857,7 @@ class TestUpsertEdge:
                     plugin=None,
                     input="rows",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="row['amount'] > 500",
                     routes={"true": "main", "false": "main"},
@@ -1865,7 +1884,7 @@ class TestUpsertEdge:
 
         assert result.success is False
         assert result.updated_state is state
-        assert result.updated_state.nodes[0].on_error is None
+        assert result.updated_state.nodes[0].on_error == "discard"
         assert "upsert_node" in result.validation.errors[0].message
         assert "on_error" in result.validation.errors[0].message
         assert "route_true" not in result.validation.errors[0].message
@@ -1878,7 +1897,7 @@ class TestUpsertEdge:
             plugin=None,
             input="rows",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="row['amount'] > 500",
             routes={"true": "review_rows", "false": "review_rows"},
@@ -1998,7 +2017,7 @@ class TestUpsertEdge:
                 plugin=None,
                 input="in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['flag']",
                 routes={"true": "old_true", "false": "old_false"},
@@ -2041,7 +2060,7 @@ class TestUpsertEdge:
                 plugin=None,
                 input="in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -2408,7 +2427,7 @@ class TestRemoveEdge:
                 plugin=None,
                 input="in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['flag']",
                 routes={"true": "old_true", "false": "old_false"},
@@ -2551,7 +2570,7 @@ class TestLegacyMutationArgumentGuards:
         with pytest.raises(ToolArgumentError) as exc_info:
             execute_tool(
                 "upsert_node",
-                {"id": "gate1", "node_type": "gate", "input": "rows", "condition": 42},
+                {"id": "gate1", "node_type": "gate", "on_error": "discard", "input": "rows", "condition": 42},
                 _empty_state(),
                 _mock_catalog(),
             )
@@ -3536,7 +3555,7 @@ class TestPatchNodeOptions:
                 plugin=None,
                 input="rows",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['amount'] > 500",
                 routes={"true": "main", "false": "main"},

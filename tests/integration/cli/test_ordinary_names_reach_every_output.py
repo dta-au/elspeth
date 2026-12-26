@@ -7,6 +7,7 @@ that a run records about its outputs.
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,7 @@ from tests.integration.pipeline.test_csv_disposition_reason import _configuratio
 _LEDGER = "_elspeth_sink_effects"
 
 
-def _run(root: Path, *, header: str, sink: str) -> None:
+def _run(root: Path, *, header: str, sink: str, schema: str = "{mode: observed}") -> None:
     (root / "in.csv").write_text(f"{header}\nfirst\n", encoding="utf-8")
     settings = root / "settings.yaml"
     settings.write_text(
@@ -35,7 +36,7 @@ sources:
     on_success: out
     options:
       path: {root / "in.csv"}
-      schema: {{mode: observed}}
+      schema: {schema}
       on_validation_failure: discard
 sinks:
   out:
@@ -107,3 +108,28 @@ def test_an_error_text_reaches_the_output(tmp_path: Path, payload_store) -> None
     with target.open(newline="", encoding="utf-8") as handle:
         (row,) = csv.DictReader(handle)
     assert text in row.values()
+
+
+# 513 columns are more than one list may hold in a scan of foreign data, 4,200 more than a whole value may.
+# A source asks for a fixed schema with every column when a table has more than 1,024.
+@pytest.mark.parametrize("columns", [513, 4_200])
+@pytest.mark.parametrize("plugin", ["csv", "json"])
+def test_a_wide_table_with_every_column_declared_reaches_the_output(tmp_path: Path, plugin: str, columns: int) -> None:
+    names = [f"c{number}" for number in range(columns)]
+    target = tmp_path / f"wide.{plugin}"
+    schema = "{mode: fixed, fields: [" + ", ".join(f'"{name}: str"' for name in names) + "]}"
+
+    _run(
+        tmp_path,
+        header=",".join(names) + "\n" + ",".join(names),
+        sink=f"""    plugin: {plugin}
+    on_write_failure: discard
+    options: {{path: "{target}", schema: {schema}}}""",
+        schema=schema,
+    )
+
+    if plugin == "csv":
+        written = list(csv.DictReader(target.read_text(encoding="utf-8").splitlines()))
+    else:
+        written = json.loads(target.read_text(encoding="utf-8"))
+    assert written[0] == {name: name for name in names}

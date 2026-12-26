@@ -10,6 +10,7 @@ gates:
   - name: select_error
     input: select_error
     condition: "row['id'] == 1"
+    on_error: discard
     routes: {"true": error_in, "false": discard}
 transforms:
   - name: routed_error

@@ -90,6 +90,13 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
         # fallback are neither succeeded nor failed.
         quarantined_part = " (part of the failed)" if event.quarantined else ""
         fallback_summary = f" | ⤷{event.sent_to_fallback:,} sent to a fallback output" if event.sent_to_fallback else ""
+        # A row that its source discarded was never processed.
+        discarded_summary = f" | {event.discarded_by_source:,} discarded by the source" if event.discarded_by_source else ""
+        if event.status is RunCompletionStatus.COMPLETED and event.total_rows == 0:
+            # The audit record calls this run empty: say so, and why.
+            symbol, cause = ("⚠", "no row was taken") if event.discarded_by_source else ("✓", "the source gave none")
+            typer.echo(f"\n{symbol} {prefix} EMPTY: 0 rows processed, {cause}{discarded_summary} | {event.duration_seconds:.2f}s total")
+            return
         results = event.succeeded + event.failed + event.sent_to_fallback
         unit_summary = ""
         if event.rows_split_or_combined and results != event.total_rows:
@@ -100,7 +107,7 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
             f"✓{event.succeeded:,} succeeded | "
             f"✗{event.failed:,} failed | "
             f"⚠{event.quarantined:,} quarantined{quarantined_part}"
-            f"{fallback_summary}{routed_summary}{collector_group_summary}{unit_summary} | "
+            f"{fallback_summary}{discarded_summary}{routed_summary}{collector_group_summary}{unit_summary} | "
             f"{event.duration_seconds:.2f}s total"
         )
 
@@ -190,6 +197,7 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
                     "failed": event.failed if known else None,
                     "quarantined": event.quarantined if known else None,
                     "sent_to_fallback": event.sent_to_fallback if known else None,
+                    "discarded_by_source": event.discarded_by_source if known else None,
                     "rows_split_or_combined": event.rows_split_or_combined if known else None,
                     "collector_groups_failed": event.collector_groups_failed if known else None,
                     "routed_success": event.routed_success if known else None,

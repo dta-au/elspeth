@@ -1169,7 +1169,7 @@ def _execute_set_source(
     )
     proposed_state = state.with_named_source(source_name, source)
     try:
-        new_state = reconcile_authoritative_reviews(state, proposed_state)
+        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,
@@ -1484,7 +1484,7 @@ def _execute_set_source_from_blob(
     )
     proposed_state = state.with_named_source(source_name, source)
     try:
-        new_state = reconcile_authoritative_reviews(state, proposed_state)
+        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,
@@ -1769,7 +1769,7 @@ def _execute_set_source_from_blobs(
     )
     proposed_state = state.with_named_source(source_name, source)
     try:
-        new_state = reconcile_authoritative_reviews(state, proposed_state)
+        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,
@@ -2388,7 +2388,7 @@ def _execute_patch_source_options(
     # requirement row reduced to its pending shell above would persist as
     # PENDING and silently downgrade an already-resolved review.
     try:
-        new_state = reconcile_authoritative_reviews(state, proposed_state)
+        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,

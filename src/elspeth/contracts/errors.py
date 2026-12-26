@@ -1884,6 +1884,9 @@ class SinkRequiredFieldsViolation(DeclarationContractViolation):
     before schema validation and before sink I/O so attribution stays on the
     sink's declared intent surface rather than collapsing into a generic
     validation or transactional failure.
+
+    It ends the run only for a field that the build proved present. Otherwise
+    the sink refuses that row alone, and the violation is part of its reason.
     """
 
     payload_schema: ClassVar[type] = SinkRequiredFieldsPayload
@@ -2180,7 +2183,8 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
     which follows the aggregation's ``on_error`` or, at a collector, fails the
     group. The flush's declaration cross-check is the exception: it writes each
     member's terminal before it raises, so its violation still aborts. The sink
-    seam still aborts.
+    seam refuses a row that does not fit the sink before the sink sees it; a
+    violation raised there is no fault of a row and aborts.
 
     The per-row and aggregation seams build the routed reason with
     :meth:`to_transform_error_reason`, so its shape is one rule; the collector
@@ -2237,9 +2241,9 @@ class HeaderSpelledDeclarationViolation(PluginContractViolation):
     settled here, on the first row whose keys show it. It is the operator's
     configuration, not our code and not the row's data, so it is Tier 2 and
     ROUTED at the transform and batch seams (like the collision preflight's
-    "pipeline configuration error"), never a Tier-1 abort; the sink seam, which
-    routes no contract violation, still ends the run with every token's
-    terminal recorded.
+    "pipeline configuration error"), never a Tier-1 abort; the sink seam ends
+    the run with every token's terminal recorded, because refusing every row
+    would hide the wrong setting.
 
     Value-free by construction: the message and reason carry only config
     literals and their normalized forms, never a row value and never the

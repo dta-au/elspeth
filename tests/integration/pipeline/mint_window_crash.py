@@ -85,10 +85,17 @@ def _fork_pipeline() -> dict[str, Any]:
                 "name": "fork_gate",
                 "input": "agg_out",
                 "condition": "True",
+                "on_error": "discard",
                 "routes": {"true": "fork", "false": "out"},
                 "fork_to": ["path_a", "path_b"],
             },
-            {"name": "route_output", "input": "merge_results", "condition": "True", "routes": {"true": "out", "false": "out"}},
+            {
+                "name": "route_output",
+                "input": "merge_results",
+                "condition": "True",
+                "on_error": "discard",
+                "routes": {"true": "out", "false": "out"},
+            },
         ],
         "coalesce": [{"name": "merge_results", "branches": ["path_a", "path_b"], "policy": "require_all", "merge": "nested"}],
     }

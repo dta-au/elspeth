@@ -10301,6 +10301,7 @@ class TestComposeLoopForcedRepair:
                         {
                             "id": "gate_signup",
                             "node_type": "gate",
+                            "on_error": "discard",
                             "input": "rows",
                             "condition": "row['event_type'] == 'signup'",
                             "routes": {"true": "signups", "false": "non_signup"},
@@ -10308,6 +10309,7 @@ class TestComposeLoopForcedRepair:
                         {
                             "id": "gate_upgrade",
                             "node_type": "gate",
+                            "on_error": "discard",
                             "input": "non_signup",
                             "condition": "row['event_type'] == 'upgrade'",
                             "routes": {"true": "upgrades", "false": "other"},

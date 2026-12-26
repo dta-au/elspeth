@@ -255,7 +255,7 @@ def test_set_pipeline_source_selection_survives_supported_provider_adapter(
         (("metadata",), None),
         (("source", "blob_id"), None),
         (("source", "inline_blob"), None),
-        (("nodes",), [{"id": "gate", "node_type": "gate", "input": "rows", "plugin": None}]),
+        (("nodes",), [{"id": "gate", "node_type": "gate", "input": "rows", "plugin": None, "on_error": "discard"}]),
         (
             ("nodes",),
             [
@@ -372,7 +372,8 @@ def test_provider_schemas_advertise_gate_error_policy_as_node_level_authoring() 
         assert "node-level" in lowered
         assert "discard" in lowered
         assert "sink" in lowered
-        assert "fail-fast" in lowered
+        assert "gates require an explicit choice" in lowered
+        assert "fail-fast" not in lowered
 
     edge_description = upsert_edge["description"]
     assert "transform/aggregation" in edge_description
@@ -898,10 +899,7 @@ def test_canonical_schema_still_validates_a_representative_valid_pipeline() -> N
                 "input": "rows",
                 "condition": "row['amount'] > 500",
                 "routes": {"high": "flagged", "low": "main"},
-                # Explicit null (not "discard") — review round 1 Important:
-                # proves the disclosed rule round-trips null on a nullable
-                # sink-rule field, not merely omission of the key.
-                "on_error": None,
+                "on_error": "discard",
                 "fork_to": None,
             },
             {
@@ -915,17 +913,19 @@ def test_canonical_schema_still_validates_a_representative_valid_pipeline() -> N
             {
                 "id": "split",
                 "node_type": "gate",
+                "on_error": "discard",
                 "input": "enriched",
                 "condition": "true",
                 "routes": {"a": "fork"},
                 "fork_to": ["branch_a", "branch_b"],
-                # Explicit null on_success — same null-round-trip proof, on
-                # the connection-rule (not sink-rule) field.
+                # Exercise explicit null on a nullable connection field.
                 "on_success": None,
             },
             {
                 "id": "rejoin",
                 "node_type": "row_union",
+                # Exercise explicit null on a nullable sink field.
+                "on_error": None,
                 "input": "branch_a",
                 "on_success": "unioned",
                 "branches": {"branch_a": "branch_a", "branch_b": "branch_b"},
@@ -974,6 +974,7 @@ def test_canonical_schema_admits_fork_and_discard_route_destination_escapes() ->
             {
                 "id": "router",
                 "node_type": "gate",
+                "on_error": "discard",
                 "input": "rows",
                 "condition": "true",
                 "routes": {"a": "fork", "b": "discard"},

@@ -42,6 +42,7 @@ def _fork(name: str, reads: str, *branches: str) -> str:
   - name: {name}
     input: {reads}
     condition: "True"
+    on_error: discard
     routes: {{{{"true": fork, "false": discard}}}}
     fork_to: [{", ".join(branches)}]"""
 
@@ -52,6 +53,7 @@ def _gate(name: str, reads: str, condition: str, **routes: str) -> str:
   - name: {name}
     input: {reads}
     condition: "{condition}"
+    on_error: discard
     routes: {{{{{targets}}}}}"""
 
 

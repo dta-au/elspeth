@@ -2373,7 +2373,7 @@ def _gate_decision_node(node_id: str, *, draft: str) -> NodeSpec:
         plugin=None,
         input=f"{node_id}_in",
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options={
             INTERPRETATION_REQUIREMENTS_KEY: [
                 {

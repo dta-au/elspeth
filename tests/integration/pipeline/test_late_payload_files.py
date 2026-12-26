@@ -75,7 +75,13 @@ def test_a_late_reference_that_no_step_reads_is_delivered_unchanged(tmp_path: Pa
     row = {"name": "late", "has_blob": "no", "blob_ref": late}
     pipeline.source_rows(row)
     pipeline.config["gates"] = [
-        {"name": "split", "input": "rows", "condition": "row['has_blob'] == 'yes'", "routes": {"true": "blobs", "false": "plain"}}
+        {
+            "name": "split",
+            "input": "rows",
+            "condition": "row['has_blob'] == 'yes'",
+            "on_error": "discard",
+            "routes": {"true": "blobs", "false": "plain"},
+        }
     ]
     pipeline.transform("expand", "blob_text_expand", source="blobs", on_success="out", include_index=False)
     _file(pipeline, late).rename(tmp_path / "held-back")
@@ -293,7 +299,14 @@ def _read_twice(root: Path, between: str) -> tuple[PayloadPipeline, str]:
         ]
     else:
         pipeline.config["gates"] = [
-            {"name": "both", "input": "copied", "condition": "True", "routes": {"true": "fork", "false": "fork"}, "fork_to": list(readers)}
+            {
+                "name": "both",
+                "input": "copied",
+                "condition": "True",
+                "on_error": "discard",
+                "routes": {"true": "fork", "false": "fork"},
+                "fork_to": list(readers),
+            }
         ]
     for source in readers:
         pipeline.transform(

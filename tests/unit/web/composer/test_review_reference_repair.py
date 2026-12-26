@@ -174,7 +174,7 @@ def test_unknown_ref_in_saved_review_keeps_existing_review_repair_semantics() ->
     previous = replace(previous, nodes=(replace(node, options=options),))
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(previous, proposed)
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     assert caught.value.component_id == node.id
     message = review_reconciliation_failure_message(caught.value, retry_hint="Re-inspect the pipeline and retry.")

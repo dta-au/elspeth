@@ -45,6 +45,7 @@ gates:
   fork_to:
     - path_a
     - path_b
+  on_error: discard
 
 # Route merged results to output sink
 - name: route_output
@@ -53,6 +54,7 @@ gates:
   routes:
     'true': output
     'false': output
+  on_error: discard
 
 transforms:
 # Branch A: Truncate description to 20 characters

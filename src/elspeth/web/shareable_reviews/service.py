@@ -70,7 +70,7 @@ from elspeth.contracts.blobs import (
 from elspeth.contracts.composer_state import CompositionMetadataPayload, CompositionStatePayload
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.hashing import declared_json, declared_json_loads
 from elspeth.contracts.payload_identity import PayloadPinError, ShareGrant
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -241,7 +241,7 @@ class ShareFileEntry(TypedDict):
 
 
 class _SnapshotShape(TypedDict):
-    """Exact canonical-JSON shape produced by this release."""
+    """Exact JSON shape produced by this release."""
 
     pipeline_metadata: CompositionMetadataPayload
     composition_snapshot: CompositionStatePayload
@@ -310,7 +310,7 @@ class ParsedSnapshot:
     """
 
     blob: _ParsedBlob
-    canonical_bytes: bytes
+    snapshot_bytes: bytes
     import_allowed: bool
     files: tuple[ShareFileEntry, ...]
     sink_paths: tuple[SinkPathEntry, ...]
@@ -328,12 +328,12 @@ class _FrozenFile:
 class _Snapshot:
     """In-memory snapshot built once at mark-time.
 
-    Carries the serialized canonical bytes (for hashing + blob storage)
+    Carries the serialized bytes (for hashing + blob storage)
     plus the live AuditReadinessSnapshot (so the response can include it
     without round-tripping through JSON).
     """
 
-    canonical_bytes: bytes
+    snapshot_bytes: bytes
     payload_digest: str  # sha256:<hex>
     digest_hex: str  # bare hex for payload-store calls
     audit_readiness: AuditReadinessSnapshot
@@ -576,7 +576,10 @@ def _build_snapshot(
     files: list[ShareFileEntry],
     sink_paths: tuple[SinkPathEntry, ...],
 ) -> _Snapshot:
-    """Build the canonical-JSON snapshot blob and compute its content-address.
+    """Build the JSON snapshot blob and compute its content-address.
+
+    ``declared_json`` writes it: the pipeline in it is shown to the recipient
+    and imported from here, so it keeps the order that the owner's declares.
 
     The blob shape is the one the resolve and import paths read back —
     pipeline_metadata, composition_snapshot, yaml, audit_readiness,
@@ -650,11 +653,10 @@ def _build_snapshot(
             f"shareable-review snapshot blob shape drift: missing={sorted(missing)!r} extra={sorted(extra)!r}. "
             "Update _SnapshotShape and _BLOB_KEYS together."
         )
-    canonical_str = canonical_json(blob)
-    canonical_bytes = canonical_str.encode("utf-8")
-    digest_hex = hashlib.sha256(canonical_bytes).hexdigest()
+    snapshot_bytes = declared_json(blob).encode("utf-8")
+    digest_hex = hashlib.sha256(snapshot_bytes).hexdigest()
     return _Snapshot(
-        canonical_bytes=canonical_bytes,
+        snapshot_bytes=snapshot_bytes,
         payload_digest=_DIGEST_PREFIX + digest_hex,
         digest_hex=digest_hex,
         audit_readiness=public_audit_readiness,
@@ -929,7 +931,7 @@ class ShareableReviewService:
             grant_id=str(event_id),
             scope=scope,
             expires_at=expires_at,
-            snapshot=snapshot.canonical_bytes,
+            snapshot=snapshot.snapshot_bytes,
             files=tuple(frozen.content for frozen in frozen_files),
         )
         if (
@@ -1321,8 +1323,8 @@ class ShareableReviewService:
     def parse_snapshot(blob_bytes: bytes) -> ParsedSnapshot:
         """Read the current closed shape from verified share or accepted copy bytes."""
         try:
-            parsed = canonical_json_loads(blob_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parsed = declared_json_loads(blob_bytes.decode("utf-8"))
+        except ValueError as exc:  # not UTF-8, or not JSON
             raise InvalidToken("share snapshot decode failed") from exc
         if type(parsed) is not dict or frozenset(parsed) != _BLOB_KEYS:
             raise InvalidToken("unsupported share snapshot shape")
@@ -1348,4 +1350,4 @@ class ShareableReviewService:
             "created_by_username": parsed["created_by_username"],
             "compartment_id": compartment_id,
         }
-        return ParsedSnapshot(blob=blob, canonical_bytes=blob_bytes, import_allowed=import_allowed, files=files, sink_paths=sink_paths)
+        return ParsedSnapshot(blob=blob, snapshot_bytes=blob_bytes, import_allowed=import_allowed, files=files, sink_paths=sink_paths)

@@ -24,7 +24,7 @@ gates:                     └───┬─────────┘
     routes:                ┌───┴──────┐
       true: continue       │ gate_0   │
       false: review        └─┬─────┬──┘
-                             │     │
+    on_error: discard        │     │
 sinks:                  (continue)(review)
   output: ...         ──►    │     │
   review: ...         ──►  ┌─┴──┐ ┌┴──────┐
@@ -122,7 +122,7 @@ class EdgeInfo:
 |------|-----------|------------|
 | `MOVE` | Token exits current path, goes to destination only | `continue` edges, `route` edges |
 | `COPY` | Token is cloned to destination (fork semantics) | Fork edges (gate → branch paths) |
-| `DIVERT` | Token diverted to error/quarantine sink | Source `on_validation_failure`, transform `on_error`, config-gate `on_error`, aggregation `on_error` |
+| `DIVERT` | Token diverted to error/quarantine sink | Source `on_validation_failure`, transform `on_error`, config-gate `on_error` naming a sink, aggregation `on_error` |
 
 ### Edge Label Conventions
 
@@ -259,7 +259,7 @@ Phase 4: Structural Validation (called externally by orchestrator)
 - Created from `GateSettings` config
 - Expression validated at construction (not evaluation)
 - Routes mapped in `_route_resolution_map`
-- Optional named `on_error` policy creates a structural DIVERT edge
+- Required `on_error` creates a structural DIVERT edge when it names a sink
 
 **Coalesces** (before connecting gates):
 - Validates branch uniqueness
@@ -279,7 +279,7 @@ Phase 4: Structural Validation (called externally by orchestrator)
 **DIVERT edges** (structural error/quarantine routing):
 - Source `on_validation_failure` → quarantine sink (if not `"discard"`)
 - Transform `on_error` → error sink (if configured and not `"discard"`)
-- Config-gate `on_error` → error sink (if configured and not `"discard"`)
+- Config-gate `on_error` → error sink unless set to `"discard"`
 - Aggregation `on_error` → error sink (if not `"discard"`). An unknown sink is
   a `GraphValidationError` here. Unlike transforms and gates there is no rule-9
   closer target: rule 6 keeps aggregations out of every bound region, so a
@@ -593,20 +593,17 @@ gates:
     routes:
       "true": high_values
       "false": standard
-    on_error: gate_errors    # Optional sink name or "discard"
+    on_error: gate_errors    # Required sink name or "discard"
 ```
 
-When a valid gate condition fails while evaluating one row:
+When a gate condition fails on a row or returns no matching route (including null):
 
 1. The gate node state is completed as `FAILED` with structured error evidence.
 2. A named `on_error` sink routes the row through the gate's structural DIVERT
    edge and records `(failure, on_error_routed)`.
 3. `on_error: discard` records `(failure, gate_error_discarded)` with an
    `error_hash`; no sink or routing event is fabricated.
-4. If `on_error` is omitted, the evaluation error propagates and execution
-   remains fail-fast.
-5. A configured policy affects only the bad row; processing continues for
-   unaffected source rows.
+4. Only that row fails. Processing continues for the other rows.
 
 Syntax and expression-security failures are config errors and never enter this
 row-error path.

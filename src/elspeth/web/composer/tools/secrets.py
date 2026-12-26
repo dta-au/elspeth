@@ -280,6 +280,8 @@ def _reconciled_secret_wire_result(
     state: CompositionState,
     new_state: CompositionState,
     affected: tuple[str, ...],
+    *,
+    turn_start: CompositionState | None,
 ) -> ToolResult:
     """Publish a secret wire only after authoritative review reconciliation.
 
@@ -290,7 +292,7 @@ def _reconciled_secret_wire_result(
     of being accepted and failing at Execute with a bare drift ValueError.
     """
     try:
-        reconciled = reconcile_authoritative_reviews(state, new_state)
+        reconciled = reconcile_authoritative_reviews(state, new_state, turn_start=turn_start)
     except (KeyError, TypeError, ValueError) as exc:
         return _saved_graph_rejection_result(
             state,
@@ -409,7 +411,7 @@ def _execute_wire_secret_ref(
         new_source = replace(source, options=patched_options)
         new_state = state.with_named_source(source_name, new_source)
         affected = "source" if source_name == "source" else f"source:{source_name}"
-        return _reconciled_secret_wire_result(state, new_state, (affected,))
+        return _reconciled_secret_wire_result(state, new_state, (affected,), turn_start=context.turn_start_state)
 
     elif target == "node":
         if target_id is None:
@@ -463,7 +465,7 @@ def _execute_wire_secret_ref(
             )
         new_node = replace(node, options=patched_options)
         new_state = state.with_node(new_node)
-        return _reconciled_secret_wire_result(state, new_state, (target_id,))
+        return _reconciled_secret_wire_result(state, new_state, (target_id,), turn_start=context.turn_start_state)
 
     else:
         # ``target == "output"`` — Pydantic ``Literal["source", "node", "output"]``
@@ -518,7 +520,7 @@ def _execute_wire_secret_ref(
             )
         new_output = replace(output, options=patched_options)
         new_state = state.with_output(new_output)
-        return _reconciled_secret_wire_result(state, new_state, (target_id,))
+        return _reconciled_secret_wire_result(state, new_state, (target_id,), turn_start=context.turn_start_state)
 
 
 _WIRE_SECRET_REF_DECLARATION = ToolDeclaration(

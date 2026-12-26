@@ -160,6 +160,7 @@ def _fan(tmp_path: Path, control: tuple[str, dict[str, Any]], treatment: tuple[s
     fork = _node(
         id="fork_rows",
         node_type="gate",
+        on_error="discard",
         input="src_out",
         on_success=None,
         condition="True",

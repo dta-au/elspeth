@@ -2,8 +2,8 @@
 
 Writes rows to JSON files. Supports JSON array and JSONL formats.
 
-IMPORTANT: Sinks use allow_coercion=False to enforce that transforms
-output correct types. Wrong types = upstream bug = crash.
+Sinks use allow_coercion=False: a row with a wrong type is refused, never
+converted, and goes the output's on_write_failure way.
 """
 
 import codecs
@@ -140,7 +140,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6c020005b7683ddc"
+    source_file_hash: str | None = "sha256:fc41bcb3b259cf7f"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -381,12 +381,12 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         # PathConfig (via DataPluginConfig) ensures schema_config is not None
         self._schema_config = cfg.schema_config
 
-        # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
+        # allow_coercion=False: a row with a wrong type is refused, never converted
         # Sinks receive PIPELINE DATA (already validated by source)
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
             "JSONRowSchema",
-            allow_coercion=False,  # Sinks reject wrong types (upstream bug)
+            allow_coercion=False,
         )
 
         # Set input_schema for protocol compliance

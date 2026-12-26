@@ -60,7 +60,13 @@ def _settings(root: Path, shape: str, end: str) -> Path:
         ]
     else:
         config.setdefault("gates", []).append(
-            {"name": "reject_b", "input": source, "condition": "row['sum'] > 12", "routes": {"true": target, "false": "discard"}}
+            {
+                "name": "reject_b",
+                "input": source,
+                "condition": "row['sum'] > 12",
+                "on_error": "discard",
+                "routes": {"true": target, "false": "discard"},
+            }
         )
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     return path

@@ -2796,7 +2796,7 @@ def test_row_union_recovery_preserves_exact_complete_group_release(
         "claim_pending_sink:leased",
         "mark_pending_sink_terminal:terminal",
     )
-    assert semantic_runtime_projection_sha256(semantic_projection) == "99d7effd0d9ec60aa1f7624311b598d0a45d9be6584ad06db471eb5887868fc5"
+    assert semantic_runtime_projection_sha256(semantic_projection) == "71b0a51edb1a6f6c40270efecdce82bf81a190912ed926ab9405deb7aa24af90"
     assert semantic_runtime_projection_counts(semantic_projection) == uninterrupted_case.expected.projection_counts
     assert evidence.runtime.sink_outputs == uninterrupted_case.expected.sink_outputs
     assert evidence.audit.source_operation_count == 1

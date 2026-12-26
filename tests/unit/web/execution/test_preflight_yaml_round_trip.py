@@ -246,7 +246,7 @@ def _rendered_module() -> ModuleType:
 def _reference_round_trip(document: object) -> tuple[str, object]:
     """The deleted path: render the resolved configuration, then parse it back under the 2 MiB limit."""
     try:
-        return ("value", load_bounded_pipeline_yaml(yaml.dump(document, default_flow_style=False)))
+        return ("value", load_bounded_pipeline_yaml(yaml.dump(document, default_flow_style=False, sort_keys=False)))
     except ValueError as exc:
         return ("refused", str(exc))
 

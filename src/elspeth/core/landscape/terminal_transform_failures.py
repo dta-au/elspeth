@@ -17,7 +17,8 @@ M and G are different units: G counts groups, M counts tokens. A zero-member
 group is in G only, and G is never added to a token total.
 
 The first two are disjoint by terminal path. The transform arm admits only
-``QUARANTINED_AT_SOURCE`` and ``ON_ERROR_ROUTED``; a failed collector group's
+``QUARANTINED_AT_SOURCE``, ``ON_ERROR_ROUTED`` and the two paths of a row that
+its error output refused; a failed collector group's
 members all end ``(FAILURE, UNROUTED)`` (every arm, measured: missing members,
 returned error, contract violation, nested groups). UNROUTED is NOT the
 discriminator, because coalesce, row_union, escalation and unrouted crashes
@@ -70,10 +71,13 @@ when all of these hold:
    per row and per batch since B3) or ``ON_ERROR_ROUTED`` (a named on_error
    sink). ADR-019 pairs each of them only with ``TerminalOutcome.FAILURE``
    and both are terminal (``contracts/enums.py`` ``_LEGAL_TERMINAL_PAIRS``),
-   so the path alone says the token terminally failed. A token whose retry
-   succeeded is SUCCESS or TRANSIENT and contributes nothing. So does one
-   whose later failure happened somewhere a transform error did not decide
-   (a sink discard, an unrouted crash, a gate error).
+   so the path alone says the token terminally failed. If that sink refused
+   the row, the outcome names the fallback or the discard, and the row's
+   handoff to the sink says that it had failed
+   (:func:`~elspeth.core.landscape.rejected_rows.refused_after_failing_at_a_step`).
+   A token whose retry succeeded has no such handoff and contributes nothing.
+   So does one whose later failure happened somewhere a transform error did
+   not decide (a sink discard, an unrouted crash, a gate error).
 2. The row is the token's LATEST ``transform_errors`` row: greatest
    ``created_at``, with ``error_id`` breaking a tie so exactly one row is
    picked. Terminal outcomes carry no node, and members of a failed batch have
@@ -132,13 +136,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import islice
 
-from sqlalchemy import Select, and_, exists, func, select
+from sqlalchemy import Select, and_, exists, func, or_, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.enums import CollectorGroupFailureReason, NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.collector_group_failure_holds import parse_collector_group_failure_hold
+from elspeth.core.landscape.rejected_rows import refused_after_failing_at_a_step
 from elspeth.core.landscape.schema import (
     collector_group_failures_table,
     node_states_table,
@@ -220,7 +225,7 @@ def deciding_transform_errors(run_ids: Sequence[str]) -> Select[tuple[str, str, 
             )
         )
         .where(ranked.c.recency_rank == 1)
-        .where(token_outcomes_table.c.path.in_(TRANSFORM_ERROR_TERMINAL_PATHS))
+        .where(or_(token_outcomes_table.c.path.in_(TRANSFORM_ERROR_TERMINAL_PATHS), refused_after_failing_at_a_step()))
         .where(~completed_at_last_attempt)
     )
 
