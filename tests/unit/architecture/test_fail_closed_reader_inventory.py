@@ -225,6 +225,13 @@ _REVIEWED_CALLBACKS: dict[tuple[str, str], str] = {
         "elspeth.engine.orchestrator.resume.ResumeCoordinator.process_resumed_rows",
     ): "A coordination latch failure is chained to a failed run carrying the partial counters for cleanup.",
     (
+        "src/elspeth/engine/orchestrator/run_lifecycle.py",
+        "elspeth.engine.orchestrator.run_lifecycle.RunLifecycleCoordinator.run",
+    ): (
+        "Every failure of a run is raised again after its ending is recorded or left to a successor. "
+        "A stopped wait for a lock becomes the interrupted run, chained from its cause."
+    ),
+    (
         "src/elspeth/plugins/infrastructure/batching/mixin.py",
         "elspeth.plugins.infrastructure.batching.mixin.BatchTransformMixin._process_and_complete",
     ): "Processor exceptions complete the pending ticket with the exception and traceback for the consumer.",
