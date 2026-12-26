@@ -530,14 +530,15 @@ or an image.
 - `elspeth-lints check` no longer accepts `--rule-set`. The option was parsed but had no effect; remove it from any
   command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
-- A session with a data-contract card for a source from 0.8.19 or 0.8.20 stays readable but cannot be used further;
-  start a new session.
+- In an admitted Sessions store, a session with a source data-contract card from 0.8.19 or 0.8.20 stays readable but
+  cannot be used further; start a new session.
 - A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
   where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
   output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
   output that takes the rejected rows.
 - A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
   refused by `elspeth validate` and before a run. Remove the field from the schema.
+- The plugin hash of every source except `null` changed. Runs admitted before the change refuse to resume.
 
 #### Composer tool and planner codes
 
