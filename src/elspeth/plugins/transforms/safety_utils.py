@@ -24,15 +24,16 @@ class ValueText(NamedTuple):
     unread_type: str | None = None
 
 
-def value_text(value: object) -> ValueText:
+def value_text(value: object, *, sort_keys: bool = False) -> ValueText:
     """Collect every string in one value, including ordered object keys.
 
     Numbers, true, false and null hold no text. Anything else inside, such as
     bytes, is reported by its type, so that the caller can say it was not read.
     Empty strings are retained. Keyword filtering searches each collected string
     separately; Azure safety joins the strings of one object or list with line
-    breaks. The traversal is iterative, so record depth does not consume the
-    Python call stack.
+    breaks and asks for ``sort_keys``: replay gets a stored row back with sorted
+    keys and must build the same text. The traversal is iterative, so record
+    depth does not consume the Python call stack.
     """
     match value:
         case str():
@@ -49,7 +50,9 @@ def value_text(value: object) -> ValueText:
                 case str():
                     texts.append(item)
                 case Mapping():
-                    pending.append(chain.from_iterable(item.items()))
+                    # A key need not be text, and keys of several types have no order of their own.
+                    pairs = sorted(item.items(), key=lambda pair: str(pair[0])) if sort_keys else item.items()
+                    pending.append(chain.from_iterable(pairs))
                     break
                 case list() | tuple():
                     pending.append(iter(item))

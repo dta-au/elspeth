@@ -245,7 +245,8 @@ def _warnings(result: TransformResult) -> list[str]:
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        pytest.param({"title": "one", "body": "two"}, "title\none\nbody\ntwo", id="object"),
+        pytest.param({"title": "one", "body": "two"}, "body\ntwo\ntitle\none", id="object"),
+        pytest.param({"b": "c", 1: "a"}, "a\nb\nc", id="object-with-a-key-that-is-no-text"),
         pytest.param(["one", "two"], "one\ntwo", id="list"),
         pytest.param([{"a": "one"}, {"b": "two"}], "a\none\nb\ntwo", id="list-of-objects"),
     ],

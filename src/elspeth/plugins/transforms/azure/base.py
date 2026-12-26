@@ -378,7 +378,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
         if all_mode:
             for field_name in row:
-                collected = value_text(row[field_name])
+                collected = value_text(row[field_name], sort_keys=True)
                 warning = unscanned_value_warning(field_name, collected)
                 if warning is not None:
                     warnings.append(warning)
