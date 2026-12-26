@@ -203,19 +203,20 @@ def reconcile_sink_write_diversions(
     batch into primary vs diverted rows, the final counters must remove the
     diverted rows from any provisional success/routing/quarantine totals.
 
-    A row its source rejected stays failed and quarantined when its output
-    refused it: where it went does not change what its source found. Only the
-    failure of a discarded one is taken out, because the discard counts it.
-    Every other row that a fallback took is neither succeeded nor failed and
-    is counted as sent to the fallback.
+    A row that had failed before, at its source or at a step, stays failed when
+    its output refused it, and quarantined if its source rejected it: where it
+    went does not change what was found. Only the failure of a discarded one is
+    taken out, because the discard counts it. It is no longer counted as routed
+    to the output that refused it. Every other row that a fallback took is
+    neither succeeded nor failed and is counted as sent to the fallback.
     """
     pair = None if pending_outcome is None else (pending_outcome.outcome, pending_outcome.path)
-    rejected_by_source = pair == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
-    if not rejected_by_source:
+    failed_before = pair is not None and pair[0] is TerminalOutcome.FAILURE
+    if not failed_before:
         counters.rows_sent_to_fallback += diversions.failsink_mode
     if pair is None:
         return
-    diversion_count = diversions.discard_mode if rejected_by_source else diversions.total
+    diversion_count = diversions.total
     if diversion_count == 0:
         return
     effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)
@@ -225,11 +226,9 @@ def reconcile_sink_write_diversions(
         )
 
     # The subtraction is the exact inverse of the pair's shared counter-effect
-    # table entry (elspeth-feeb4482fc), except for a row its source rejected,
-    # which stays quarantined. ALL underflow guards run before ANY
+    # table entry (elspeth-feeb4482fc). ALL underflow guards run before ANY
     # subtraction so a drift crash never leaves half-reconciled counters.
-    decrements = ("rows_failed",) if rejected_by_source else effect.increments
-    for field_name in decrements:
+    for field_name in effect.increments:
         current = getattr(counters, field_name)
         if current < diversion_count:
             raise OrchestrationInvariantError(
@@ -248,8 +247,13 @@ def reconcile_sink_write_diversions(
                 "This indicates counter drift between processing and sink-write phases."
             )
 
-    for field_name in decrements:
+    for field_name in effect.increments:
         setattr(counters, field_name, getattr(counters, field_name) - diversion_count)
+    # What a row that had failed before keeps.
+    if failed_before:
+        counters.rows_failed += diversions.failsink_mode
+    if pair[1] is TerminalPath.QUARANTINED_AT_SOURCE:
+        counters.rows_quarantined += diversion_count
     if effect.counts_routed_destination:
         remaining = counters.routed_destinations[sink_name] - diversion_count
         if remaining == 0:

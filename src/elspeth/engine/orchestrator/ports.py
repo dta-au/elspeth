@@ -287,6 +287,13 @@ class SinkStepResolver(Protocol):
         raise NotImplementedError
 
 
+class DeclaredInputProofSource(Protocol):
+    """Processor surface exposing the build's declared-input proof to the sink writes."""
+
+    @property
+    def declared_input_proof(self) -> Mapping[NodeID, frozenset[str]]: ...
+
+
 class RowUnionExecutorSource(Protocol):
     """Processor surface exposing the leader's row_union barrier executor.
 
@@ -333,6 +340,7 @@ class RowProcessorHandle(
     SchedulerTerminalizer,
     BarrierScalarsSource,
     SinkStepResolver,
+    DeclaredInputProofSource,
     WorkPreventedSource,
     Protocol,
 ):

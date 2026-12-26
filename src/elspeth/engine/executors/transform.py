@@ -609,7 +609,8 @@ class TransformExecutor:
 
         # --- INPUT VALIDATION (pre-execution) ---
         # Validate input against input_schema before calling process().
-        # Wrong types at a transform boundary are upstream plugin bugs (Tier 2).
+        # A row that does not fit fails alone: what sent it here may have
+        # promised nothing about the field.
         # ADR-013 declaration checks run first so missing declared fields stay
         # on the declaration-contract audit surface instead of being diluted
         # into ordinary schema validation failures.
@@ -617,8 +618,7 @@ class TransformExecutor:
             transform.input_schema.model_validate(input_dict, strict=True)
         except ValidationError as e:
             input_violation = PluginContractViolation(
-                f"Transform '{transform.name}' input validation failed: {safe_validation_error_text(e, transform.input_schema)}. "
-                "This indicates an upstream transform/source schema bug."
+                f"Transform '{transform.name}' input validation failed: {safe_validation_error_text(e, transform.input_schema)}."
             )
             raise input_violation from e
 

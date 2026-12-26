@@ -5,7 +5,7 @@ enabling config-driven schema validation for plugins.
 
 CRITICAL: The `allow_coercion` parameter enforces the three-tier trust model:
 - Sources (allow_coercion=True): May coerce "42" -> 42
-- Transforms/Sinks (allow_coercion=False): Reject wrong types (upstream bug)
+- Transforms/Sinks (allow_coercion=False): Reject wrong types
 """
 
 from __future__ import annotations
@@ -174,7 +174,7 @@ def create_schema_from_config(
         name: Name for the generated schema class
         allow_coercion: If True, coerce types (e.g., "42" -> 42). Default True.
             - Sources should use True (normalize external data)
-            - Transforms/Sinks should use False (wrong types = upstream bug)
+            - Transforms/Sinks should use False (a row of the wrong type is refused, not converted)
 
     Returns:
         A PluginSchema subclass with the specified fields and validation

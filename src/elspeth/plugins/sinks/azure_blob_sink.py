@@ -2,7 +2,7 @@
 
 Writes rows to Azure Blob containers. Supports CSV, JSON array, and JSONL formats.
 
-IMPORTANT: Sinks use allow_coercion=False - wrong types are upstream bugs.
+Sinks use allow_coercion=False: a row with a wrong type is refused, never converted.
 This is NOT the trust boundary (Sources are). Sinks receive PIPELINE DATA.
 
 Three-tier trust model:
@@ -377,7 +377,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4023ef44c05bf3dc"
+    source_file_hash: str | None = "sha256:3d190ff56b047a5a"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -499,12 +499,12 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         # DataPluginConfig ensures schema_config is not None
         self._schema_config = cfg.schema_config
 
-        # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
+        # allow_coercion=False: a row with a wrong type is refused, never converted
         # Sinks receive PIPELINE DATA (already validated by source)
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
             "AzureBlobRowSchema",
-            allow_coercion=False,  # Sinks reject wrong types (upstream bug)
+            allow_coercion=False,
         )
 
         # Set input_schema for protocol compliance

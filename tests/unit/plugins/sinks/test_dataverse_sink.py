@@ -523,11 +523,7 @@ class TestDataverseSinkInit:
         )
 
         with pytest.raises(SinkTransactionalInvariantError, match="must_exist_for_contract"):
-            SinkExecutor._validate_sink_input(
-                sink,
-                [{"email": "alice@example.com", "name": "Alice"}],
-                skip_schema=True,
-            )
+            SinkExecutor._require_fields_at_commit(sink, [{"email": "alice@example.com", "name": "Alice"}])
 
 
 # ---------------------------------------------------------------------------

@@ -332,7 +332,7 @@ manifest:
   `TransformExecutor` between input validation and `transform.process()`.
   Shared `_dispatch` helper, not parallel implementation.
 - **F3** (`elspeth-5fc876138d`): `SinkTransactionalInvariantError`
-  reclassification at `_validate_sink_input` — distinct from the future
+  reclassification at `_require_fields_at_commit` — distinct from the future
   Phase 2C `SinkRequiredFieldsContract`. Two-layer architecture
   documented at the site.
 - **F4** (`elspeth-b513c01cff`): per-surface rule-of-three criteria (see

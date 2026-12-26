@@ -156,7 +156,8 @@ fallback output` name every row that ended once, and `quarantined` is a part of
 
 - `⤷N sent to a fallback output` counts rows that an output refused and that
   the output named in its `on_write_failure` took. A row that was refused and
-  discarded is a failed one.
+  discarded is a failed one. So is a row that a source had rejected or a step
+  had failed, also if the output for such rows refused it and a fallback took it.
 - Where a pipeline forks, expands or batches rows, the counts are results and
   not rows: 12 rows in batches of 3 give 4 results. The line then ends with
   `rows were split or combined: the counts are results`.
@@ -166,7 +167,13 @@ fallback output` name every row that ended once, and `quarantined` is a part of
   through `on_validation_failure: discard`. It counts records, not rows: all the
   blank lines that a `text` source skips in a file are one record. They were
   never processed, so they are in none of the other numbers, not in the rows
-  processed either.
+  processed either. If a run took no row at all, the line says `Run EMPTY`, as the
+  audit record does, and gives the cause: the source discarded all it read, or
+  it gave none:
+
+```
+⚠ Run EMPTY: 0 rows processed, no row was taken | 2 discarded by the source | 0.10s total
+```
 
 In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
 `quarantined`, `sent_to_fallback` and `rows_split_or_combined`, and the

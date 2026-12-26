@@ -13,13 +13,14 @@ without the record added here the run would carry no failed operation at all
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts import NodeType, PendingOutcome, PluginSchema, RoutingMode, RunStatus, TerminalOutcome, TerminalPath, TokenInfo
+from elspeth.contracts import NodeType, PendingOutcome, RoutingMode, RunStatus, TerminalOutcome, TerminalPath, TokenInfo
 from elspeth.contracts.enums import NodeStateStatus
-from elspeth.contracts.errors import PluginContractViolation, SinkTransactionalInvariantError
+from elspeth.contracts.errors import SinkRequiredFieldsViolation, SinkTransactionalInvariantError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape import LandscapeDB
@@ -27,6 +28,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import node_states_table, operations_table, runs_table
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.processor import RowProcessor
 from elspeth.engine.spans import SpanFactory
 from elspeth.web.execution.diagnostics import load_run_diagnostics_from_db
 from tests.fixtures.base_classes import as_sink, as_source, create_observed_contract
@@ -35,17 +37,14 @@ from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.sink_effects import DuplicateObservableTarget, PartitioningObservableSink, reach_the_check_at_the_write
 from tests.fixtures.stores import MockPayloadStore
 
-
-class _RequiresMissingField(PluginSchema):
-    """Sink schema demanding a field the pipeline rows never carry."""
-
-    field_the_row_never_has: str
+_LOST = frozenset({"field_the_row_lost"})
 
 
 def _run_failing_sink_pipeline(db: LandscapeDB) -> str:
-    """Run a pipeline whose sink rejects every row at its input boundary."""
+    """Run a pipeline whose rows lost, before the sink, a field that the build proved present."""
     source, _transforms, sinks, graph = build_linear_pipeline([{"value": 1}, {"value": 2}], transforms=[])
-    sinks["default"].input_schema = _RequiresMissingField
+    sinks["default"].declared_required_fields = _LOST
+    [sink_node_id] = graph.get_sink_id_map().values()
 
     config = PipelineConfig(
         sources={"primary": as_source(source)},
@@ -53,7 +52,10 @@ def _run_failing_sink_pipeline(db: LandscapeDB) -> str:
         sinks={"default": as_sink(sinks["default"])},
     )
 
-    with pytest.raises(PluginContractViolation, match="input validation failed"):
+    with (
+        patch.object(RowProcessor, "declared_input_proof", {sink_node_id: _LOST}),
+        pytest.raises(SinkRequiredFieldsViolation, match="field_the_row_lost"),
+    ):
         Orchestrator(db).run(config, graph=graph, payload_store=MockPayloadStore())
 
     with db.connection() as conn:
@@ -88,7 +90,7 @@ def test_sink_boundary_failure_records_a_failed_sink_write_operation() -> None:
 
     failed_write = failed_writes[0]
     assert failed_write.node_id == sink_node_id
-    assert "input validation failed" in (failed_write.error_message or "")
+    assert "field_the_row_lost" in (failed_write.error_message or "")
     # The effect was never reserved, so this operation owns no effect identity.
     # The schema's ck_operations_sink_effect_type check permits exactly this.
     assert failed_write.sink_effect_id is None
@@ -247,7 +249,7 @@ def test_primary_boundary_failure_projects_failure_detail_at_the_sink() -> None:
     assert diagnostics.failure_detail is not None, "run drawer would degrade to the stored run error"
     assert diagnostics.failure_detail.node_id == sink_node_id
     assert diagnostics.failure_detail.operation_type == "sink_write"
-    assert "input validation failed" in diagnostics.failure_detail.error_message
+    assert "field_the_row_lost" in diagnostics.failure_detail.error_message
 
 
 def test_failsink_boundary_failure_projects_failure_detail_at_the_failsink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

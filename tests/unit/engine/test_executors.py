@@ -360,6 +360,8 @@ class TestTransformExecutor:
         message = str(excinfo.value)
         assert message.startswith(f"Transform '{transform.name}' input validation failed: 1 validation error: count: ")
         assert "[int_type]" in message
+        # The source may have promised nothing about the field, so the row is to blame and not a schema.
+        assert "schema bug" not in message
         assert sentinel not in message
 
     def test_input_schema_validation_rejects_coercible_wrong_runtime_type(self) -> None:

@@ -563,6 +563,17 @@ or an image.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
 - In an admitted Sessions store, a session with a source data-contract card from 0.8.19 or 0.8.20 stays readable but
   cannot be used further; start a new session.
+- **A row that does not fit the schema of its output no longer ends the run.** Such a run ended with exit code 4 and
+  wrote nothing. Now the row goes to the `on_write_failure` output, or is dropped if that says `discard`, and the other
+  rows are written. Read the closing line and the exit code. If at least one row was written where it was meant to go, a
+  run with dropped rows is `completed_with_failures` with exit code 1, and one whose refused rows all went to the
+  `on_write_failure` output is `completed` with exit code 0 if nothing else failed. If every row was refused, the run is
+  `failed` with exit code 2, also if the `on_write_failure` output took them all. If each row must be kept, set
+  `on_write_failure` to an output with `schema: {mode: observed}`, or `require_all_rows: true` on a CSV output, which
+  still ends the run at the first refused row.
+- **A run can now end with exit code 1 where it ended with 0.** This concerns a row that failed at a step, that the
+  `on_error` output refused, and that the `on_write_failure` output of that one took. It counts as failed, and no longer
+  as sent to a fallback output, so the run is `completed_with_failures`.
 - A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
   where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
   output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
@@ -829,6 +840,15 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
   It refuses only a gate that is certain to fail the run.
 - A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
+- The closing line of a run that took no row now says `Run EMPTY` as the audit record does, and why: the source discarded
+  all it read, or it gave none. The exit code stays 0, and the JSON events are unchanged.
+- A row that does not fit what its output declares no longer ends the run. A null, a wrong type, an extra field or a missing
+  field costs that row: it goes the `on_write_failure` way of the output, the audit record names the field and the error
+  type, and the other rows are written. A message about a row that does not fit a step no longer calls it a schema bug.
+- A row that failed at a transform, a gate or a batch counts as failed wherever it ends. If its `on_error` output refused it
+  and a fallback took it, the run could end `completed` with exit code 0. The closing line, the JSON events, the web page
+  and the MCP reports now count it as failed. The lists of failed rows by step also hold a row that failed at a transform or
+  a batch and that its `on_error` output refused. They still leave out a row that failed at a gate.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.

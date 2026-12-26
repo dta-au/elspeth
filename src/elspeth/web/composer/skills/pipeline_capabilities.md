@@ -357,8 +357,8 @@ refuses any field it does not declare; use `flexible`, or project first, when
 an upstream node adds fields. `fixed` and `flexible` both require `fields`;
 only `observed` takes none.
 A downstream input type declaration validates arriving values without converting them:
-value-dependent mismatches use `on_error`; provable contradictions may be refused
-at build. Only `int` widens to `float`. Declare actual types; use `any` for created
+value-dependent mismatches use `on_error`, and at a sink `on_write_failure`, for
+that row only; provable contradictions may be refused at build. Only `int` widens to `float`. Declare actual types; use `any` for created
 fields with varying types. Model structured outputs bind row types: `integer` →
 `int`, `number` → `float`, `boolean` → `bool`, `string`/`enum` → `str`. Node schemas
 must admit these types (`int` over `number` is refused); `<response>_usage` is

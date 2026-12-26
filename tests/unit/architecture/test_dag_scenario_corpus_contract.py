@@ -1137,7 +1137,12 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # reopen-resume full history (94c5f274... -> 966d2c1e..., measured by the
 # production harness). Nothing else in the registry changes. Previous registry
 # pin 081ac647...
-EXPECTED_CASE_REGISTRY_SHA256 = "a46248f28bbb820f409358308afb777603e95d4bc5c04af95469b666073faf5d"
+# The header of the JSON sink says what happens to a row of a wrong type: its
+# digest moves in its node records and in the reopen-resume full history
+# (966d2c1e... -> 7d9f0d6c..., measured by the production harness; with the
+# former sink source the former digest holds). Nothing else in the registry
+# changes. Previous registry pin a46248f2...
+EXPECTED_CASE_REGISTRY_SHA256 = "696da74e5189cebbf84526af8327a09081ea92492e1bccf5e00cb88686508f47"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

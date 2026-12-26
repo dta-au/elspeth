@@ -900,11 +900,16 @@ on_validation_failure: quarantine  # quarantine or discard
 | `flexible` | At least these fields must be present (extras allowed) |
 | `observed` | Infer schema from data (no explicit field definitions) |
 
-A rejected row that does not fit the schema of its quarantine sink, or lacks a
-field that sink requires, such as the `field` of a `text` sink, goes the way
-that the sink's `on_write_failure` names: to that output, or it is dropped and
-counted as failed. The audit record holds both reasons, and the run goes on. To
-keep every rejected row, give the quarantine sink `schema: {mode: observed}`.
+A row that does not fit the schema of its sink, or lacks a field that sink
+requires, such as the `field` of a `text` sink, goes the way that the sink's
+`on_write_failure` names: to that output, or it is dropped and counted as
+failed. The other rows are written, and the run goes on. The audit record holds
+the reason with the field and the error type, never the value. This holds for
+every row, also for one that its source rejected; the record then holds both
+reasons. To keep every rejected row, give the quarantine sink
+`schema: {mode: observed}`. A required field that the source or a transform
+guarantees and that is missing at the sink is a fault of ELSPETH and ends the
+run.
 
 An `observed` or `flexible` schema infers its contract from the first valid
 row and holds at most 1024 fields in total. A `csv` source whose header (or
@@ -966,8 +971,8 @@ normalized to lowercase identifiers ('Name' -> 'name'). Declare 'name'`):
 - otherwise per row: a transform or aggregation routes every such row to
   `on_error` with the reason `declared_field_is_header_spelling` (a read) or
   `target_is_header_spelling` (a created name), naming only the configured
-  spelling and its normalized form; a sink, whose seam routes no contract
-  violation, ends the run with every token's outcome recorded.
+  spelling and its normalized form; a sink ends the run with every token's
+  outcome recorded, because refusing every row would hide the wrong setting.
 
 A created name that is not a spelling of an arriving field (`Total`, or
 `sci__rag_context` from an upstream `azure_ai_search` with `output_prefix: sci`) is unaffected, and so is
@@ -1037,7 +1042,7 @@ sinks:
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `plugin` | string | **Yes** | Plugin name: `csv`, `json`, `text`, `document`, `aws_s3`, `database`, `azure_blob`, `dataverse` |
-| `on_write_failure` | string | **Yes** | Per-row write failure handling: `discard` to drop with audit record, or a sink name to divert to a failsink |
+| `on_write_failure` | string | **Yes** | Handling of a row that the sink cannot write or that does not fit its schema: `discard` to drop with audit record, or a sink name to divert to a failsink |
 | `options` | object | No | Plugin-specific configuration |
 
 A failsink can also be a normal target of the same run. All its rows go to one
