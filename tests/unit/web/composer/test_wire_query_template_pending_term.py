@@ -362,7 +362,7 @@ def _hand_stranded(healthy: CompositionState, blob: Mapping[str, Any]) -> Compos
             for node in marked.nodes
         ),
     )
-    stranded = reconcile_authoritative_reviews(healthy, restaged)
+    stranded = reconcile_authoritative_reviews(healthy, restaged, turn_start=None)
     # The premise every recovery test relies on: the term is pending and nothing can resolve it.
     assert _query_template(stranded) == _marker(blob)
     assert _term_rows(stranded) == [(_TERM_ROW, "pending")]

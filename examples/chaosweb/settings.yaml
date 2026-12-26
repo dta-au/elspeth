@@ -67,6 +67,7 @@ gates:
   routes:
     'true': output
     'false': review
+  on_error: review
 
 sinks:
   output:

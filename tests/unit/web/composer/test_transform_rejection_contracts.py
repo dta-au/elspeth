@@ -165,13 +165,21 @@ def test_transform_refusal_retains_saved_findings_code_subject_and_guidance(surf
         args = {
             "id": "decision",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "middle",
             "condition": "row.text ===",
             "routes": {"true": "result", "false": "discard"},
         }
         code, subject = "gate_condition_invalid", "node:decision"
     elif case == "gate-parity":
-        args = {"id": "decision", "node_type": "gate", "input": "middle", "condition": "True", "routes": {"pass": "result"}}
+        args = {
+            "id": "decision",
+            "node_type": "gate",
+            "on_error": "discard",
+            "input": "middle",
+            "condition": "True",
+            "routes": {"pass": "result"},
+        }
         code, subject = "gate_route_labels_mismatch", "node:decision"
     elif case == "aggregation-trigger":
         args.update(

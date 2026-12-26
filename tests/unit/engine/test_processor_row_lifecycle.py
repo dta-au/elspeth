@@ -2912,7 +2912,9 @@ class TestCommittedAggregationRoutingAuthority:
         """
         _db, factory = _make_factory()
         agg_node = NodeID("agg-1")
-        gate = GateSettings(name="not-a-transform", input="default", condition="True", routes={"true": "default", "false": "default"})
+        gate = GateSettings(
+            name="not-a-transform", input="default", condition="True", on_error="discard", routes={"true": "default", "false": "default"}
+        )
         settings = self._agg_settings()
         processor = _make_processor(
             factory,

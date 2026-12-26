@@ -219,6 +219,11 @@ contracts are the single source of truth.
 
 Indexes: `ix_run_sources_run`, `ix_run_sources_source_name`.
 
+The order in which a run used its sources stands in `nodes.sequence_in_pipeline`
+of the source nodes. The order of the branches of a coalesce or row_union node
+stands in `branch_order` in its `nodes.config_json`. `runs.settings_json` is
+canonical JSON with sorted keys and does not show either order.
+
 ### Sealed finite-source recovery
 
 With `snapshot_for_resume: true`, a single CSV/JSON source records a bounded,

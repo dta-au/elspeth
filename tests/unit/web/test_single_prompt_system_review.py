@@ -47,10 +47,10 @@ def test_reconciliation_requires_review_after_single_prompt_system_change(
 ) -> None:
     options = _approved_options(structured=structured, system=original)
     previous = _state_with_llm(options)
-    unchanged = reconcile_authoritative_reviews(previous, previous)
+    unchanged = reconcile_authoritative_reviews(previous, previous, turn_start=None)
     assert isinstance(materialize_state_for_execution(unchanged), CompositionState)
 
     proposed = _state_with_llm({**options, "system_prompt": changed})
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
     assert "approved_prompt_artifact_hash" not in reconciled.nodes[0].options
     assert isinstance(materialize_state_for_execution(reconciled), InterpretationReviewPending)

@@ -16,7 +16,7 @@ from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.data_flow.serialization import read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
-from elspeth.core.landscape.rejected_rows import refused_rejected_rows
+from elspeth.core.landscape.rejected_rows import refused_failed_rows
 from elspeth.mcp.types import (
     DiagnosticReport,
     ErrorResult,
@@ -180,13 +180,14 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
 
         quarantined_count = 0
         if recent_run_ids:
+            refused = refused_failed_rows(recent_run_ids).subquery()
             quarantined_count = (
                 conn.execute(
                     select(func.count(token_outcomes_table.c.outcome_id))
                     .where(token_outcomes_table.c.path == TerminalPath.QUARANTINED_AT_SOURCE.value)
                     .where(token_outcomes_table.c.run_id.in_(recent_run_ids))
                 ).scalar_one()
-                + conn.execute(select(func.count()).select_from(refused_rejected_rows(recent_run_ids).subquery())).scalar_one()
+                + conn.execute(select(func.count()).select_from(refused).where(refused.c.rejected_by_source)).scalar_one()
             )
 
         if quarantined_count > 0:

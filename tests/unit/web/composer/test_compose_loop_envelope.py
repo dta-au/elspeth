@@ -175,12 +175,18 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # 305,378 -> 305,607), keeping the 68 B headroom: the guidance on bug reports
 # names the text that ends a turn (+115 B in the skill, +114 B in the
 # description of report_composer_bug). The turn count is unchanged.
-# Rebaselined 2026-12-25 by the measured growth of the largest turn (+106 B,
-# 305,607 -> 305,713), keeping the 68 B headroom: the expression reference is
+# Rebaselined 2026-12-26 by the measured growth of the largest turn (+988 B,
+# 305,607 -> 306,595), keeping the 68 B headroom: the two prompt texts (+667 B:
+# on_error of a gate, decisions that stay open, guaranteed fields that cost a
+# row and not the run) and the authoring aids (+429 B, mostly the output for
+# unroutable rows in the gate example), less shorter tool descriptions (-81 B)
+# and a small rest. The turn count is unchanged.
+# Rebaselined 2026-12-27 by the measured growth of the largest turn (+106 B,
+# 306,595 -> 306,701), keeping the 68 B headroom: the expression reference is
 # also named for LLM result_checks, in its tool description (+66 B) and in the
 # planner's prompt (+19 B), and the set_metadata description (+21 B). The turn
 # count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 305_781
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 306_769
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

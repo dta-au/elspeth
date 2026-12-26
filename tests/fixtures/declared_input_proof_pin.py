@@ -20,7 +20,7 @@ from elspeth.core.dag import ExecutionGraph
 
 
 def named_declared_input_proof(graph: ExecutionGraph) -> dict[str, list[str]]:
-    """``{"transform:<name>" | "aggregation:<name>" | "collector:<name>": sorted proven fields}``."""
+    """``{"transform:<name>" | "aggregation:<name>" | "collector:<name>" | "sink:<name>": sorted proven fields}``."""
     names: dict[str, str] = {}
     for name, node_id in graph.get_transform_name_id_map().items():
         names[str(node_id)] = f"transform:{name}"
@@ -28,6 +28,8 @@ def named_declared_input_proof(graph: ExecutionGraph) -> dict[str, list[str]]:
         names[str(node_id)] = f"aggregation:{name}"
     for name, node_id in graph.get_collector_id_map().items():
         names[str(node_id)] = f"collector:{name}"
+    for name, node_id in graph.get_sink_id_map().items():
+        names[str(node_id)] = f"sink:{name}"
     proof = graph.get_declared_input_proof()
     unnamed = sorted(str(node_id) for node_id in proof if str(node_id) not in names)
     assert not unnamed, f"declared-input proof entries with no node name: {unnamed}"

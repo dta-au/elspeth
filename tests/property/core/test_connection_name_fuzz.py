@@ -168,6 +168,7 @@ class TestConnectionNameRejection:
                 name="safe_gate",
                 input="safe_input",
                 condition="True",
+                on_error="discard",
                 routes={name: "some_sink", "false": "some_sink"},
             )
 
@@ -180,6 +181,7 @@ class TestConnectionNameRejection:
                 name="safe_gate",
                 input="safe_input",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "some_sink"},
                 fork_to=[name],
             )
@@ -246,6 +248,7 @@ class TestWhitespaceStripping:
             name="forker",
             input="safe_input",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "some_sink"},
             fork_to=["  branch_a  ", " branch_b"],
         )

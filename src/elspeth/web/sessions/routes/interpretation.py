@@ -15,6 +15,7 @@ from ._helpers import (
     Depends,
     HTTPException,
     InterpretationChoice,
+    InterpretationDecisionValuesMissingError,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
     InterpretationNodeMissingError,
@@ -38,6 +39,7 @@ from ._helpers import (
     _extract_runtime_model_snapshot,
     _get_session_compose_lock_registry,
     _interpretation_event_response,
+    _open_decision_matters,
     _state_response,
     _verify_session_ownership,
     require_pipeline_user,
@@ -165,6 +167,15 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     session_operation_context=compose_operation_lease.context,
                 )
         except InterpretationEventAlreadyResolvedError as exc:
+            closed = next((e for e in await service.list_interpretation_events(session_id, status="all") if e.id == event_id), None)
+            if closed is not None and closed.choice is InterpretationChoice.SUPERSEDED:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "interpretation_superseded",
+                        "message": "The pipeline changed since this card was made. A decision that is still needed has a card of its own.",
+                    },
+                ) from exc
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -203,6 +214,11 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     "code": "interpretation_source_data_contract_drift",
                     "message": str(exc),
                 },
+            ) from exc
+        except InterpretationDecisionValuesMissingError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "interpretation_decision_values_missing", "message": str(exc)},
             ) from exc
         except InterpretationPlaceholderConsumedError as exc:
             raise HTTPException(
@@ -309,8 +325,9 @@ def register_interpretation_routes(router: APIRouter) -> None:
         await _verify_session_ownership(session_id, user, raw_request)  # 404 on IDOR
         service: SessionServiceProtocol = raw_request.app.state.session_service
         events = await service.list_interpretation_events(session_id, status=status)
+        matters = await _open_decision_matters(service, session_id, events)
         return ListInterpretationEventsResponse(
-            events=[_interpretation_event_response(e) for e in events],
+            events=[_interpretation_event_response(e, matters[e.id] if e.id in matters else None) for e in events],
         )
 
     @router.post(

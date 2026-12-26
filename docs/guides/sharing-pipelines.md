@@ -198,7 +198,8 @@ The backend:
    `outputs/` or `blobs/` folder.
 4. Freezes the entire snapshot (composition + YAML + readiness panel, and
    for an import link the private file and sink-path manifests) into a
-   canonical-JSON blob and computes its sha256 content-address.
+   JSON blob and computes its sha256 content-address. The composition keeps
+   the order in which the pipeline declares its sources and branches.
 5. **Records the request** in Sessions as a `mark_ready_for_review` event.
    Its ID identifies this share grant.
 6. **Stores the snapshot and files** in the dedicated `shares` directory

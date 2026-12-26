@@ -58,6 +58,7 @@ from elspeth.web.composer.error_codes import ARGUMENT_CATEGORY_BY_CODE, TOOL_ARG
 from elspeth.web.composer.reply_stage_refusal import ComposeLoopContextBudgetComponent, ContextBudgetCeiling
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.execution.schemas import ValidationResult
+from elspeth.web.interpretation_state import REGISTERED_PIPELINE_DECISION_USER_TERMS
 from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
 from elspeth.web.sessions.composer_operations import ComposerOperationFailureOutcome
 
@@ -83,6 +84,11 @@ if frozenset(REQUEST_INTERPRETATION_REVIEW_KINDS) & _BACKEND_ONLY_INTERPRETATION
     raise RuntimeError("every InterpretationKind must be classified as requestable or backend-only")
 REQUEST_INTERPRETATION_REVIEW_KIND_VALUES: Final[tuple[str, ...]] = tuple(kind.value for kind in REQUEST_INTERPRETATION_REVIEW_KINDS)
 REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION: Final[str] = ", ".join(REQUEST_INTERPRETATION_REVIEW_KIND_VALUES)
+# The names are read from the registry, so the refusal always names what is taken.
+PIPELINE_DECISION_NAME_EXPECTATION: Final[str] = (
+    "exactly one of these pipeline_decision names, with nothing before or after it: "
+    + ", ".join(sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS))
+)
 # A stale ``llm_prompt_template`` review draft is compared against the text the
 # model receives (``prompt_review_draft_from_options``), not against
 # ``options.prompt_template`` alone. The producer and the secret-safe
@@ -1115,6 +1121,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             ),
             "the current composition state with matching reviewed content; reload the latest state and retry",
             REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
+            PIPELINE_DECISION_NAME_EXPECTATION,
             SOURCE_DATA_CONTRACT_TARGET_EXPECTATION,
             SOURCE_DATA_CONTRACT_EXISTING_SOURCE_EXPECTATION,
             SOURCE_DATA_CONTRACT_DEMAND_EXPECTATION,

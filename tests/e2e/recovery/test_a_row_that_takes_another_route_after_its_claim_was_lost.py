@@ -78,6 +78,7 @@ gates:
   - name: by_answer
     input: answered
     condition: "row['answer'] == 'direct'"
+    on_error: discard
     routes:
       'true': merged
       'false': held

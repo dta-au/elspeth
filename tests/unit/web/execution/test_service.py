@@ -140,7 +140,6 @@ execution_fixture = execution_custody.execution_fixture
 
 
 _TEST_PIPELINE_YAML = "source:\n  plugin: csv\n  options: {}\n"
-_RESOLVED_TEST_PIPELINE_YAML = "source:\n  options: {}\n  plugin: csv\n"
 
 
 class _WebSettingsStub:
@@ -650,7 +649,7 @@ def _proof_gate_state(
                 plugin=None,
                 input="rows",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition=condition,
                 routes={"true": "high_value", "false": "standard"},
@@ -1256,7 +1255,7 @@ def _fork_gate_node(*, node_id: str, input_label: str, fork_to: tuple[str, ...])
         plugin=None,
         input=input_label,
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options={},
         condition="True",
         routes={"true": "fork", "false": "fork"},

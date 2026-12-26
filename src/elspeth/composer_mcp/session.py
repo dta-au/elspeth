@@ -28,6 +28,7 @@ if importlib.util.find_spec("fcntl") is None:  # pragma: no cover - Windows fall
 else:
     import fcntl as fcntl_module
 
+from elspeth.contracts.hashing import declared_json, declared_json_loads
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 
@@ -273,7 +274,7 @@ class SessionManager:
         path = self._session_path(session_id)
         self._dir.mkdir(parents=True, exist_ok=True)
         data = state.to_dict()
-        serialized = json.dumps(data, indent=2, sort_keys=True).encode("utf-8")
+        serialized = declared_json(data).encode("utf-8")
         with self._locked_session(session_id):
             if path.exists():
                 on_disk, raw = self._read_session_snapshot(path, session_id)
@@ -422,7 +423,7 @@ class SessionManager:
         if decoded.startswith("\ufeff"):
             raise CorruptSessionFileError(session_id, "UTF-8 BOM is not permitted")
         try:
-            data = json.loads(decoded)
+            data = declared_json_loads(decoded)
         except json.JSONDecodeError as exc:
             raise CorruptSessionFileError(session_id, f"invalid JSON: {exc.msg}") from exc
         except RecursionError as exc:

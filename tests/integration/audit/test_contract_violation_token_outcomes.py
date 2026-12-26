@@ -35,6 +35,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import delete, select, update
@@ -43,7 +44,7 @@ from elspeth.contracts import Determinism, PluginSchema, ResumePoint, RunStatus
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import OutputMode, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import IncompleteSourceResumeError, PluginContractViolation
+from elspeth.contracts.errors import IncompleteSourceResumeError, SinkRequiredFieldsViolation
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.types import AggregationName
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -484,14 +485,17 @@ def test_transform_canonicalization_violation_records_terminal_outcome() -> None
     assert accounting.integrity.closure == "closed"
 
 
-def test_sink_input_validation_violation_records_terminal_outcome() -> None:
-    """Sink-boundary schema validation must also terminalize the tokens it fails."""
+def test_sink_boundary_violation_records_terminal_outcome() -> None:
+    """A sink-boundary violation that ends the run must also terminalize the tokens it fails."""
     db = LandscapeDB.in_memory()
     payload_store = MockPayloadStore()
 
     source, _tx_list, sinks, graph = build_linear_pipeline([{"value": 42}], transforms=[])
     sink = sinks["default"]
-    sink.input_schema = _RequiresMissingField
+    # The build proved the field present on every row, so a row without it lost it in our code.
+    lost = frozenset({"field_the_row_lost"})
+    sink.declared_required_fields = lost
+    [sink_node_id] = graph.get_sink_id_map().values()
 
     config = PipelineConfig(
         sources={"primary": as_source(source)},
@@ -499,7 +503,10 @@ def test_sink_input_validation_violation_records_terminal_outcome() -> None:
         sinks={"default": as_sink(sink)},
     )
 
-    with pytest.raises(PluginContractViolation, match="input validation failed"):
+    with (
+        patch.object(RowProcessor, "declared_input_proof", {sink_node_id: lost}),
+        pytest.raises(SinkRequiredFieldsViolation, match="field_the_row_lost"),
+    ):
         Orchestrator(db).run(config, graph=graph, payload_store=payload_store)
 
     assert sink.results == []
@@ -575,6 +582,7 @@ def _run_fork_coalesce_to_eof_flush_crash(
         name="fork_gate",
         input="to_gate",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "default"},
         fork_to=["path_a", "path_b"],
     )

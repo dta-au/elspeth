@@ -9,13 +9,14 @@ from elspeth.contracts.enums import FrameKind, GroupSettlementReason, TerminalOu
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
 from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
-from elspeth.core.landscape.rejected_rows import RefusedRejectedRows, refused_rejected_rows
+from elspeth.core.landscape.rejected_rows import RefusedFailedRows, discarded_by_source, refused_failed_rows
 from elspeth.core.landscape.schema import (
     node_states_table,
     nodes_table,
     token_lineage_frames_table,
     token_outcomes_table,
     tokens_table,
+    validation_errors_table,
 )
 from elspeth.core.landscape.terminal_transform_failures import failed_collector_groups
 
@@ -38,14 +39,22 @@ class AuditRunStatusProjection:
             raise AuditIntegrityError("count_failed_collector_groups returned no row for a COUNT aggregate")
         return int(row[0])
 
-    def count_refused_rejected_rows(self, run_id: str) -> RefusedRejectedRows:
-        """Count the source-rejected rows that their output refused, by where they went."""
-        refused = refused_rejected_rows((run_id,)).subquery()
-        discarded = case((refused.c.outcome == TerminalOutcome.FAILURE.value, 1))
-        row = self._ops.execute_fetchone(select(func.count(), func.count(discarded)).select_from(refused))
+    def count_refused_failed_rows(self, run_id: str) -> RefusedFailedRows:
+        """Count the rows that had failed before their output refused them."""
+        refused = refused_failed_rows((run_id,)).subquery()
+        on_fallback = case((refused.c.outcome == TerminalOutcome.TRANSIENT.value, 1))
+        rejected_by_source = case((refused.c.rejected_by_source, 1))
+        row = self._ops.execute_fetchone(select(func.count(on_fallback), func.count(rejected_by_source)).select_from(refused))
         if row is None:
-            raise AuditIntegrityError("count_refused_rejected_rows returned no row for a COUNT aggregate")
-        return RefusedRejectedRows(on_fallback=int(row[0]) - int(row[1]), discarded=int(row[1]))
+            raise AuditIntegrityError("count_refused_failed_rows returned no row for a COUNT aggregate")
+        return RefusedFailedRows(on_fallback=int(row[0]), rejected_by_source=int(row[1]))
+
+    def count_rows_discarded_by_source(self, run_id: str) -> int:
+        """Count the rows that a source of this run rejected and discarded; no other count holds them."""
+        row = self._ops.execute_fetchone(select(func.count()).select_from(validation_errors_table).where(discarded_by_source((run_id,))))
+        if row is None:
+            raise AuditIntegrityError("count_rows_discarded_by_source returned no row for a COUNT aggregate")
+        return int(row[0])
 
     def count_distinct_source_rows_with_terminal_outcome(self, run_id: str) -> int:
         """Count the distinct source rows that reached a terminal outcome.

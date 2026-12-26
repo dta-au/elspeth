@@ -892,7 +892,11 @@ _EXPECTED_DML_COUNT = 269
 # against the base tree: three moved, 270 remain, write set unchanged.
 # The grade update of the former purge, a4f2c3af5ca85199, is deleted: it had no caller. Measured
 # by the gate's scanner against the base tree: one gone, none new, 269 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "4b3429715d79134f3a66f6b9d21afb58939945e582e8f0bcaad37c6cf775f849"
+# The member insert of retry_batch and the insert of begin_node_states_many return the rows
+# they wrote, which are counted instead of the driver's row count: 5d82bd4bfb3e493a ->
+# b34f43446cff7b89 and 282125e94dd77df6 -> 7a0b3ffaa332d417. Measured by the gate's scanner
+# against the base tree: two moved, 269 remain, write set unchanged.
+_EXPECTED_DML_INVENTORY_SHA256 = "56cd9f384281de17dbede0e944bcc8a064537c903342c024e5ff7a5e37235be4"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1229,7 +1233,9 @@ _EXPECTED_CALL_COUNT = 274
 # within SinkExecutor from _handle_failsink_effect_diversions to _close_refusing_states with the same
 # member token. Still 273 with all three.
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "23d97958cbda38798af68d816947e5869c940e0ff2bc6b6a341aa066159e8350"
+# update_node_output_contract moves within SinkExecutor from _run_sink_boundary_checks to
+# _bind_original_headers with the same member token. Still 274.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "415796171c5fa1e569e9e9a2c007ead987635daea09b91430d5712eec028d3c4"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,

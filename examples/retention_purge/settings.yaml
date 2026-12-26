@@ -39,6 +39,8 @@ gates:
   routes:
     'true': public
     'false': restricted
+  # The source requires a text classification.
+  on_error: discard
 
 sinks:
   public:

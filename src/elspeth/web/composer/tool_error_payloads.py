@@ -136,8 +136,8 @@ def arg_error_payload(exc: ToolArgumentError, tool_name: str, *, wire_tool: Wire
         for violation in exc.schema_violations
     ):
         payload["repair_instruction"] = (
-            "Supply an explicit non-empty failure choice in the reported field. 'discard' intentionally drops failed rows "
-            "with an audit record; a named route must satisfy the existing routing and policy checks. "
+            "Supply an explicit non-empty failure choice in the reported field. 'discard' sends failed rows to no output "
+            "and records them in the audit; a named route must satisfy the existing routing and policy checks. "
             "Full replacement does not reuse prior choices. Null and empty values are not choices."
         )
     return payload

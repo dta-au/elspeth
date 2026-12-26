@@ -164,8 +164,8 @@ def test_a_commit_tail_that_changed_an_authored_option_is_a_crash_not_a_receipt(
     """``options_preserved: true`` is checked, not asserted by construction alone."""
     real = transforms.reconcile_authoritative_reviews
 
-    def mutating(previous: CompositionState, proposed: CompositionState) -> CompositionState:
-        reconciled = real(previous, proposed)
+    def mutating(previous: CompositionState, proposed: CompositionState, *, turn_start: CompositionState | None) -> CompositionState:
+        reconciled = real(previous, proposed, turn_start=turn_start)
         node = _node(reconciled, "classify")
         return reconciled.with_node(replace(node, options={**node.options, "prompt_template": "Rewritten."}))
 
@@ -283,7 +283,7 @@ def test_a_gate_and_a_mislabelled_node_type_are_refused() -> None:
             plugin=None,
             input="out",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="True",
             routes={"true": "a", "false": "b"},
@@ -520,6 +520,7 @@ def _fork_repair(state: CompositionState, consumers: int, *, routing_only: bool)
             "id": "fan",
             "node_type": "gate",
             "input": fork_graph.SHARED,
+            "on_error": "discard",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},
             "fork_to": [f"br_{node_id}" for node_id in ids],

@@ -122,6 +122,7 @@ def _fork(name: str, source: str) -> str:
   - name: {name}_fork
     input: {source}
     condition: "True"
+    on_error: discard
     routes: {{"true": fork, "false": discard}}
     fork_to: [{name}_a, {name}_b]
 """

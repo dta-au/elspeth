@@ -78,6 +78,7 @@ def test_build_fork_pipeline_routes_to_branch_sinks() -> None:
         name="router",
         input="primary_out",
         condition="row['value'] > 0",
+        on_error="discard",
         routes={"true": "sink_a", "false": "sink_b"},
     )
 
@@ -99,6 +100,7 @@ def test_build_fork_pipeline_supports_join_via_coalesce() -> None:
         name="fork_gate",
         input="primary_out",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "output"},
         fork_to=["path_a", "path_b"],
     )

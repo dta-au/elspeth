@@ -36,6 +36,7 @@ from elspeth.core.landscape.execution.sink_effect_identity import (
     compute_audit_export_effect_identity,
     compute_pipeline_effect_identity,
     compute_pipeline_effect_request_hashes,
+    compute_sink_effect_target_hash,
     resolve_sink_effect_members,
 )
 
@@ -627,6 +628,30 @@ def _plain_member(ordinal: int, **changes: object) -> SinkEffectMember:
 def _raising_members() -> Iterator[SinkEffectMember]:
     raise RuntimeError("members iterated")
     yield _plain_member(0)
+
+
+def _nested(depth: int, value: object) -> object:
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "large",
+    [
+        pytest.param({f"c{number}": "str" for number in range(600)}, id="wide mapping"),
+        pytest.param([f"c{number}: str" for number in range(600)], id="wide list"),
+        pytest.param([["a: str"] * 100] * 50, id="many values"),
+        pytest.param(_nested(40, "text"), id="deep"),
+        pytest.param("word " * 60_000, id="long text"),
+    ],
+)
+def test_the_size_of_the_settings_is_no_credential_and_hides_none(large: object) -> None:
+    assert compute_sink_effect_target_hash({"fields": large, "path": "out.csv"})
+    with pytest.raises(ValueError, match="target_config must be credential-free"):
+        compute_sink_effect_target_hash({"fields": large, "url": "https://user:pass@example.com/x"})
+    with pytest.raises(ValueError, match="target_config must be credential-free"):
+        compute_sink_effect_target_hash({"fields": [large, {"password": "hunter2hunter2"}]})
 
 
 _GOOD_PIPELINE_INPUT: dict[str, object] = {

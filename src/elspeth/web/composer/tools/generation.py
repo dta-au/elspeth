@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import ast
-import csv
 import hmac
-import io
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, Final, Literal, TypedDict, assert_never, final
@@ -21,9 +19,12 @@ from sqlalchemy import Engine
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
+from elspeth.contracts.plugin_roles import require_output_declaring_plugin
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
@@ -48,6 +49,7 @@ from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer.csv_source_sample import sample_csv_source
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
@@ -82,7 +84,6 @@ from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     NESTED_MERGE_FIELDS_REWIRE,
     CompositionState,
-    NodeSpec,
     SourceSpec,
     ValidationEntryDict,
     _coalesce_branch_connections,
@@ -1006,7 +1007,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         f"The node_type is not one of the composer's node kinds: {', '.join(sorted(COMPOSER_NODE_TYPES))}. There is no 'fork' node_type.",
         "Keep your current pipeline shape and change ONLY the invalid node: forking is expressed with a GATE node — "
         "node_type='gate', condition='True', routes={'true': 'fork', 'false': 'fork'}, "
-        "fork_to=['branch_a', 'branch_b']; each branch node reads one branch name as its input. "
+        "fork_to=['branch_a', 'branch_b'], on_error='discard'; each branch node reads one branch name as its input. "
         "Use COALESCE (branches + policy + merge) for N-to-one field merging: a downstream node consumes the coalesce id. "
         "Use row_union for require_all N-to-N reconvergence that releases every original branch row: branches maps fork aliases "
         "to arriving connections, input repeats the first branch value, and on_success names downstream processing.",
@@ -1073,9 +1074,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"interpretation_requirements_invalid",
         "A node's interpretation_requirements entry is malformed. interpretation_requirements is a list of review entry objects, each carrying string fields kind, user_term, and draft; the server-owned id and status fields are filled automatically.",
-        "Simplest fix: omit interpretation_requirements entirely — the required LLM reviews (prompt template, model choice) are auto-staged by the server, and the prompt-injection-shield recommendation is advisory. If you must stage a review, re-emit each entry as an object {kind, user_term, draft} with non-empty string values and optional display_title "
+        "Correct the malformed entry and send it again: each entry is an object {kind, user_term, draft} with non-empty string values and optional display_title "
         f"(a human-readable name of 1-{DISPLAY_TITLE_MAX_LENGTH} characters)"
-        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata.',
+        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the reviews of an LLM prompt template and model choice, which the server stages. '
+        "Leaving out a gate, web request identity or prompt shield decision does not settle it: it stays open until the user decides on its card.",
     ),
     (
         r"plugin_options_invalid",
@@ -1127,7 +1129,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination. A number can never match a route label.',
         "If the condition returns a number, compare it with the intended value (for example len(row['items']) > 3) or return a "
         "string label. For a boolean condition, "
-        'use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>]. Only string-returning conditions may use custom route labels.',
+        'use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>], on_error=\'discard\'. Only string-returning conditions may use custom route labels.',
     ),
     (
         r"gate_condition_ignores_stated_threshold",
@@ -1688,6 +1690,13 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "cannot name a coalesce, row_union or collector: an aggregation never sits inside a bound region.",
     ),
     DirectValidationGuidance(
+        "gate_missing_on_error",
+        "Every gate must say where a row goes if its condition cannot be evaluated or its result is not one of the routes.",
+        "Keep the gate's id, input, condition, routes and any fork_to, and add on_error: a declared sink name when these "
+        "rows matter, or 'discard' to send them to no output. Send the whole gate with upsert_node (where offered), or the "
+        "whole graph with set_pipeline. Ask the user if the choice is unclear.",
+    ),
+    DirectValidationGuidance(
         "failure_route_required",
         "This ordinary component has no explicit non-empty failure choice. Composer does not choose a route for it.",
         "Supply the component's failure field with 'discard' or an eligible named route. Existing sink and required-control "
@@ -2185,6 +2194,34 @@ def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
     return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
 
 
+_LEADING_CODE: Final = re.compile(r"(\w+):\s")
+
+
+def _explanation_by_code(error_text: str) -> tuple[str, str, str] | None:
+    """``(code, explanation, fix)`` when ``error_text`` is a code, one entry as JSON with its ``error_code``, or ``code: message``.
+
+    The code names the fault; the message can fit the explanation of another.
+    A code elsewhere in the text does not count: a node, a field or an option
+    value may have the name of one.
+    """
+    text = error_text.strip()
+    entry, _ = parse_json_strict(text)
+    leading = _LEADING_CODE.match(text)
+    code, message = text, text
+    if type(entry) is dict and "error_code" in entry:
+        code = entry["error_code"]
+        message = entry["message"] if "message" in entry else ""
+    elif leading is not None:
+        code = leading[1]
+    if type(code) is not str or type(message) is not str:
+        return None
+    guidance = _exact_validation_explanation(code)
+    if guidance is None:
+        return None
+    explanation, fix = guidance
+    return code, explanation, _augment_with_expected_hint(fix, message)
+
+
 # Static usage line, never per-request data. Live planners called
 # explain_validation_error with junk ({"error_text": "ValidationError"})
 # because nothing said the exact code string is the lookup key. Kept
@@ -2303,15 +2340,15 @@ def _execute_explain_validation_error(
                 "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
             ),
         )
-    exact = _exact_validation_explanation(error_text)
-    if exact is not None:
-        explanation, fix = exact
+    named = _explanation_by_code(error_text)
+    if named is not None:
+        named_code, explanation, fix = named
         return ToolResult(
             success=True,
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data=_explanation_with_code_payload(error_text, error_text, explanation, fix),
+            data=_explanation_with_code_payload(error_text, named_code, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2387,15 +2424,15 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
-    "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
-    "that is all you have. Returns the `error_text` echoed, an `explanation`, a "
+    "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
+    "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
     "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
     json_schema={
         "type": "object",
         "properties": {
             "error_text": {
                 "type": "string",
-                "description": "The validation error message to explain.",
+                "description": "The entry's exact error_code, or its full message when it has no code.",
             },
         },
         "required": ["error_text"],
@@ -2844,7 +2881,6 @@ _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset(
         "gate_expression_type_mismatch_against_source_schema",
         "declared_input_type_mismatch_against_source_schema",
         "gate_expression_unbounded_string_amplification",
-        "text_source_url_without_web_scrape",
         "source_inspection_failed",
         "source_blob_unavailable",
     }
@@ -2996,6 +3032,22 @@ def _admit_source_proof_claims(state: CompositionState) -> tuple[tuple[str, Sour
     return tuple(claims)
 
 
+def _warning_diagnostic(
+    *,
+    code: str,
+    message: str,
+    suggested_repair: str,
+    evidence_locator: ProofEvidencePayload,
+) -> ProofDiagnosticPayload:
+    return {
+        "code": code,
+        "severity": "warning",
+        "message": message,
+        "suggested_repair": suggested_repair,
+        "evidence_locator": evidence_locator,
+    }
+
+
 def _blocking_diagnostic(
     *,
     code: str,
@@ -3129,138 +3181,112 @@ def _source_schema_mode(source: SourceSpec) -> str | None:
     return mode.strip().lower()
 
 
-def _csv_record_is_terminated(record_text: str, record: list[str], *, delimiter: str) -> bool:
-    """Whether ``record_text`` (the final record of a cut prefix) is a whole record.
-
-    A trailing newline can still belong to an open quoted field. Re-parsing the
-    record with one more newline appended leaves it unchanged only when the
-    record really ended at that newline (the same test ``source_inspection``
-    applies to its sample tail). Works on structure only; no value is inspected.
-    """
-    if not record_text.endswith(("\r", "\n")):
-        return False
-    return next(csv.reader(io.StringIO(record_text + "\n", newline=""), delimiter=delimiter)) == record
-
-
-def _sample_csv_rows(
-    content: bytes,
-    *,
-    filename: str,
-    total_size_bytes: int,
-    max_rows: int = 100,
-) -> tuple[dict[str, str], ...]:
-    """Bounded rows from the head of an observed CSV, never including a cut record.
-
-    ``content`` is a prefix of a blob of ``total_size_bytes``. When the byte cut
-    (``len(sample) < total_size_bytes``) lands inside a record, that record
-    lacks its trailing fields, and a correct gate condition would fail on it.
-    It is therefore excluded; a blob that was not cut keeps its final record
-    even without a terminator. A prefix too short to hold a complete header
-    yields no rows.
-    """
-    sample = content[: 8 * 1024]
-    cut = total_size_bytes > len(sample)
-    text = sample.decode("utf-8", errors="replace")
-    delimiter = "\t" if filename.lower().endswith(".tsv") else ","
-    stream = io.StringIO(text, newline="")
-    reader = csv.reader(stream, delimiter=delimiter)
-    header: list[str] | None = None
-    rows: list[dict[str, str]] = []
-    record_start = 0
-    for record in reader:
-        record_end = stream.tell()
-        record_text = text[record_start:record_end]
-        record_start = record_end
-        if cut and record_end == len(text) and not _csv_record_is_terminated(record_text, record, delimiter=delimiter):
-            break
-        if header is None:
-            header = record
-            continue
-        if not record:
-            continue
-        if len(rows) >= max_rows:
-            break
-        # Short rows lack their trailing keys and extra values have no key, as
-        # with ``csv.DictReader``'s defaults.
-        rows.append(dict(zip(header, record, strict=False)))
-    return tuple(rows)
+def _row_field_name(node: ast.AST) -> str | None:
+    match node:
+        case ast.Subscript(value=ast.Name(id="row"), slice=ast.Constant(value=str() as name)):
+            return name
+        case ast.Call(func=ast.Attribute(value=ast.Name(id="row"), attr="get"), args=[ast.Constant(value=str() as name)]):
+            return name
+        case _:
+            return None
 
 
 def _row_fields_referenced_by_condition(condition: str) -> tuple[str, ...]:
     tree = ast.parse(condition, mode="eval")
-    fields: list[str] = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "row"
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-        ):
-            fields.append(node.slice.value)
-            continue
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "row"
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            fields.append(node.args[0].value)
-    return tuple(dict.fromkeys(fields))
+    return tuple(dict.fromkeys(name for part in ast.walk(tree) if (name := _row_field_name(part)) is not None))
+
+
+def _always_evaluated(node: ast.AST) -> Iterator[ast.AST]:
+    """Parts of the condition that a successful evaluation cannot skip."""
+    yield node
+    match node:
+        case ast.BoolOp(values=[first, *_]):
+            yield from _always_evaluated(first)
+        case ast.IfExp(test=test):
+            yield from _always_evaluated(test)
+        case ast.Compare(left=left, comparators=[right, *_]):
+            yield from _always_evaluated(left)
+            yield from _always_evaluated(right)
+        case _:
+            for child in ast.iter_child_nodes(node):
+                yield from _always_evaluated(child)
+
+
+def _fields_that_prevent_evaluation(tree: ast.Expression, row: PipelineRow) -> Iterator[tuple[str | None, ExpressionEvaluationKind]]:
+    for node in _always_evaluated(tree.body):
+        match node:
+            case ast.BinOp(
+                left=left,
+                op=ast.Div() | ast.FloorDiv() | ast.Mod(),
+                right=ast.Constant(value=0) | ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=ast.Constant(value=0)),
+            ) if _is_number(left):
+                yield None, "division_by_zero"
+            case ast.Subscript():
+                name = _row_field_name(node)
+                if name is not None and name not in row:
+                    yield name, "missing_key"
+            case (
+                ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_])
+                | ast.BinOp(left=left, op=ast.Add() | ast.Sub() | ast.Div() | ast.FloorDiv(), right=right)
+            ):
+                for field, number in ((left, right), (right, left)):
+                    if _is_number(number) and (name := _row_field_name(field)) is not None:
+                        yield name, _failure_of_text_as_a_number(field, present=name in row)
+            case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=operand) if (name := _row_field_name(operand)) is not None:
+                yield name, _failure_of_text_as_a_number(operand, present=name in row)
+
+
+def _failure_of_text_as_a_number(field: ast.expr, *, present: bool) -> ExpressionEvaluationKind:
+    # row['name'] fails at the lookup; row.get('name') gives None, which is no number either.
+    return "missing_key" if isinstance(field, ast.Subscript) and not present else "incompatible_types"
+
+
+def _is_number(node: ast.expr) -> bool:
+    match node:
+        case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=ast.Constant(value=int() | float())):
+            return True
+        case ast.Constant(value=int() | float()):
+            return True
+        case _:
+            return False
+
+
+@dataclass(frozen=True, slots=True)
+class _GateSampleFailure:
+    """A sampled row on which a gate's condition could not be evaluated."""
+
+    row_index: int
+    kind: ExpressionEvaluationKind
 
 
 def _gate_expression_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
-    source: SourceSpec,
+    walks: _ProofWalks,
     *,
     blob_id: str,
-    filename: str,
-    content: bytes,
-    total_size_bytes: int,
+    rows: tuple[PipelineRow, ...],
 ) -> list[ProofDiagnosticPayload]:
-    """Evaluate provably field-preserving source-fed gates against sampled rows.
-
-    Observed CSV sources emit raw strings because there are no declared field
-    types to coerce against. A gate such as ``row['amount'] >= 1000`` is
-    syntactically valid but fails at runtime when the evaluator compares
-    ``str`` with ``int``. This preview proof step uses the same expression
-    evaluator against bounded raw rows and reports the type mismatch without
-    surfacing row values.
-    """
-    if _source_schema_mode(source) != "observed":
-        return []
-
-    rows = _sample_csv_rows(content, filename=filename, total_size_bytes=total_size_bytes)
-    if not rows:
-        return []
-
+    """Block only conditions that cannot be evaluated for any row at the gate."""
     diagnostics: list[ProofDiagnosticPayload] = []
-    gate_nodes = (node for node in state.nodes if node.node_type == "gate" and node.condition is not None)
-    for node in gate_nodes:
+    for node in state.nodes:
         condition = node.condition
-        if condition is None:
-            continue
-        if _validate_gate_expression(condition) is not None:
+        if node.node_type != "gate" or condition is None or _validate_gate_expression(condition) is not None:
             continue
         fields = _row_fields_referenced_by_condition(condition)
-        if not fields or not all(
+        parser = ExpressionParser(condition)
+        can_sample = bool(fields) and all(
             _source_field_reaches_connection_without_type_change(
-                state,
+                walks,
                 node.input,
                 source_name=source_name,
-                field_name=field_name,
+                field_name=rows[0].contract.find_name(name) or name,
+                proof="some_value",
             )
-            for field_name in fields
-        ):
-            continue
-        parser = ExpressionParser(condition)
+            for name in fields
+        )
         field = fields[0] if fields else None
-        if parser.has_string_amplification_risk():
+        if can_sample and parser.has_string_amplification_risk():
             # THREAT-001: str repetition / printf-formatting over observed
             # (string-typed) fields allocates output linear in the literal,
             # per sampled row, inside the web process. Diagnose IN PLACE OF
@@ -3276,9 +3302,9 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                         "if string repetition/formatting is intended, it is not a routable gate condition."
                     ),
                     suggested_repair=(
-                        "Patch the source schema to declare the field with an explicit numeric type, for "
-                        "example schema.mode='fixed' or 'flexible' with schema.fields including "
-                        f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline."
+                        "If the multiplied field is a number, declare it with an explicit numeric type in the source schema "
+                        "or convert it with a type_coerce before the gate. If text is meant, compare the text itself "
+                        "instead of a repeated or formatted copy. Then re-run preview_pipeline."
                     ),
                     evidence_locator={
                         "source": "blob",
@@ -3291,40 +3317,12 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 )
             )
             continue
-        for row_index, row in enumerate(rows):
+        failures: list[_GateSampleFailure] = []
+        for row_index, row in enumerate(rows if can_sample else ()):
             try:
                 parser.evaluate(row)
             except ExpressionEvaluationError as exc:
-                # Names this condition reads that the failing row does not
-                # carry: names only, no value. Tells a misspelt (or short-row)
-                # ``row.get('typo')`` from a real string-vs-number mismatch.
-                absent_fields = tuple(name for name in fields if name not in row)
-                message, suggested_repair = _gate_evaluation_failure_text(
-                    exc.kind,
-                    node_id=node.id,
-                    condition=condition,
-                    # Only a single-field condition can name the field to type;
-                    # with several, ``fields[0]`` may be a string-compared one.
-                    field=field if len(fields) == 1 else None,
-                    absent_fields=absent_fields,
-                )
-                diagnostics.append(
-                    _blocking_diagnostic(
-                        code="gate_expression_type_mismatch_against_source_schema",
-                        message=message,
-                        suggested_repair=suggested_repair,
-                        evidence_locator={
-                            "source": "blob",
-                            "blob_id": str(blob_id),
-                            "node_id": node.id,
-                            "field": field,
-                            "fields": list(fields),
-                            "sample_row_index": row_index,
-                            "source_schema_mode": "observed",
-                        },
-                    )
-                )
-                break
+                failures.append(_GateSampleFailure(row_index=row_index, kind=exc.kind))
             except MemoryError:
                 # Belt-and-braces behind the amplification predicate: a
                 # resource event must not receive the schema-typing repair.
@@ -3354,7 +3352,91 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                     )
                 )
                 break
+        else:
+            if can_sample and not failures:
+                continue
+            blocker = next(
+                (
+                    (name, kind)
+                    for name, kind in _fields_that_prevent_evaluation(ast.parse(condition, mode="eval"), rows[0])
+                    if name is None
+                    or all(
+                        _source_field_reaches_connection_without_type_change(
+                            walks,
+                            node.input,
+                            source_name=source_name,
+                            field_name=spelling,
+                            proof="text" if name in rows[0] else "absent",
+                        )
+                        for spelling in {name, rows[0].contract.find_name(name) or name}
+                    )
+                ),
+                None,
+            )
+            reported_fields: tuple[str, ...]
+            if blocker is not None:
+                # A finding explains the field that proves it, not the first error of the sample.
+                name, kind = blocker
+                reported_fields = () if name is None else (name,)
+            elif failures:
+                reported_fields, kind = fields, failures[0].kind
+            else:
+                continue
+            blocking = can_sample and blocker is not None
+            failed_index = failures[0].row_index if failures else None
+            row = rows[failed_index] if failed_index is not None else rows[0]
+            message, suggested_repair = _gate_failure_text_with_verdict(
+                kind,
+                node_id=node.id,
+                condition=condition,
+                # The name to declare in a schema is the runtime name; with several fields the one to type is unknown.
+                field=(row.contract.find_name(reported_fields[0]) or reported_fields[0]) if len(reported_fields) == 1 else None,
+                absent_fields=tuple(name for name in reported_fields if name not in row),
+                blocking=blocking,
+                every_sampled_row_fails=len(failures) == len(rows),
+            )
+            emit = _blocking_diagnostic if blocking else _warning_diagnostic
+            evidence: ProofEvidencePayload = {
+                "source": "blob",
+                "blob_id": blob_id,
+                "node_id": node.id,
+                "field": reported_fields[0] if reported_fields else None,
+                "fields": list(fields),
+                "source_schema_mode": "observed",
+            }
+            diagnostics.append(
+                emit(
+                    code="gate_expression_type_mismatch_against_source_schema",
+                    message=message,
+                    suggested_repair=suggested_repair,
+                    # Without a failed row in the sample there is no row to name.
+                    evidence_locator=evidence if failed_index is None else {**evidence, "sample_row_index": failed_index},
+                )
+            )
     return diagnostics
+
+
+def _gate_failure_text_with_verdict(
+    kind: ExpressionEvaluationKind,
+    *,
+    node_id: str,
+    condition: str,
+    field: str | None,
+    absent_fields: tuple[str, ...],
+    blocking: bool,
+    every_sampled_row_fails: bool,
+) -> tuple[str, str]:
+    message, repair = _gate_evaluation_failure_text(kind, node_id=node_id, condition=condition, field=field, absent_fields=absent_fields)
+    if blocking:
+        message += " This condition cannot be evaluated for any row of the source, so no row gets through the gate."
+    elif every_sampled_row_fails:
+        message += (
+            " The condition fails on every sampled row. A row that reaches the gate and fails leaves through on_error. "
+            "Whether the run succeeds without such rows is not certain, so this finding does not stop the run."
+        )
+    else:
+        message += " A row that reaches the gate and fails leaves through on_error; this finding does not stop the run."
+    return message, repair
 
 
 _GATE_EVALUATION_WITHHELD_NOTE: Final[str] = (
@@ -3370,7 +3452,7 @@ def _gate_evaluation_failure_text(
     field: str | None,
     absent_fields: tuple[str, ...],
 ) -> tuple[str, str]:
-    """Value-free ``(message, suggested_repair)`` for a gate that failed on sampled rows.
+    """Value-free ``(message, suggested_repair)`` for a sampled or proven gate failure.
 
     Dispatches on the closed ``ExpressionEvaluationKind`` so the text names the
     actual cause: only ``incompatible_types`` can be the observed-CSV
@@ -3395,45 +3477,52 @@ def _gate_evaluation_failure_text(
             if absent_fields:
                 names = ", ".join(repr(name) for name in absent_fields)
                 return (
-                    f"{subject} fails against sampled observed CSV rows before runtime. It reads {names}, which the "
-                    "sampled row it failed on does not carry; row.get() of an absent field yields None, and None "
-                    "cannot be compared, so a misspelt field name is reported as a type failure. Otherwise observed CSV source values "
-                    f"are strings unless the source schema declares explicit field types. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                    f"First compare {names} with the source's observed field names (call inspect_source) and "
-                    "correct a misspelt name in the gate condition. This check keys each sampled row by the file's raw "
-                    "header spelling, while the runtime row keys are the normalized names (runtime_headers); if the "
-                    "condition already uses a runtime name, tell the user the preview cannot judge it rather than "
-                    "renaming it to the raw spelling. If the names are right and the sampled row is merely short, "
-                    "guard the read, for example row.get('<field>') is not None and <condition>. Only if the "
-                    "names are right, the rows are complete and the field is "
+                    f"{subject} reads {names}, which the sampled row does not carry. "
+                    "row.get() of an absent field yields None, so a comparison can fail with incompatible types. "
+                    f"{_GATE_EVALUATION_WITHHELD_NOTE}",
+                    f"Compare {names} with the source's field names (call inspect_source; runtime_headers are the names in the run, before the source's field_mapping) "
+                    "and correct a misspelt name in the gate condition. Only if every name is right and the field is "
                     "meant to be numeric, patch the source schema to declare it with an explicit numeric type, for "
                     "example schema.mode='fixed' or 'flexible' with schema.fields including <field>: int, then "
                     "re-run preview_pipeline.",
                 )
+            if field is not None and field.startswith("_"):
+                declaration = (
+                    f"A schema cannot declare {field!r}, because the name starts with an underscore. Give the column another name in "
+                    "the source's field_mapping, read that name in the condition, and declare it with an explicit numeric type in "
+                    "schema.fields under schema.mode='fixed' or 'flexible', then re-run preview_pipeline. "
+                )
+            else:
+                declaration = (
+                    "Patch the source schema to declare the compared field with an explicit numeric "
+                    "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
+                    f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
+                )
             return (
-                f"{subject} fails against sampled observed CSV rows before runtime. Observed CSV "
+                f"{subject} mixes incompatible types. Observed CSV "
                 "source values are strings unless the source schema declares explicit field types. "
                 f"{_GATE_EVALUATION_WITHHELD_NOTE}",
-                "Patch the source schema to declare the compared field with an explicit numeric "
-                "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
-                f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
+                f"{declaration}"
                 "If the field is meant to stay text, the incompatibility is elsewhere in the condition: check "
                 "the operand and argument types of each comparison, function call and index in it, and correct "
                 "the one that mixes types.",
             )
         case "missing_key":
+            if absent_fields:
+                names = ", ".join(repr(name) for name in absent_fields)
+                description = (
+                    "which is not a column of the source, neither by its runtime name nor by its header"
+                    if len(absent_fields) == 1
+                    else "none of which is a column of the source by runtime name or header"
+                )
+                return (
+                    f"{subject} looks up a key that is not there. It reads {names}, {description}. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                    f"Compare {names} with the source's field names (call inspect_source and check runtime_headers, then apply the source's field_mapping). "
+                    "Correct the name in the gate condition or the source's field_mapping, then re-run preview_pipeline.",
+                )
             return (
-                f"{subject} reads a field that a sampled observed CSV row does not carry. Either the name is not "
-                "a column of the source, or that row is shorter than the header, or the name is a normalized "
-                "runtime name (this check keys each sampled row by the file's raw header spelling); the check "
-                f"covers only the first rows of the file. It is not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                "Compare every field name the condition reads with the source's observed field names "
-                "(call inspect_source) and correct a misspelt name in the gate condition or the source "
-                "column mapping. If the names are right, some data rows are short: fix the source data or guard "
-                "the read, for example row.get('<field>') is not None and <condition>, then re-run preview_pipeline. "
-                "If the condition already uses a runtime name from runtime_headers, the preview cannot judge it: "
-                "do not rename it to the raw spelling, and tell the user the preview check is blocking a name "
-                "that is correct at runtime.",
+                f"{subject} looks up a key that is not there. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                "Check the keys of the mapping in the condition, then re-run preview_pipeline.",
             )
         case "index_out_of_range":
             return (
@@ -3443,7 +3532,7 @@ def _gate_evaluation_failure_text(
             )
         case "division_by_zero":
             return (
-                f"{subject} divides by zero for a sampled row. This is not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                f"{subject} divides by zero. This is not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
                 "Guard the divisor in the gate condition (for example require it to be non-zero before "
                 "dividing), then re-run preview_pipeline.",
             )
@@ -3506,25 +3595,17 @@ def _pass_through_transform_plugin_names() -> frozenset[str]:
     return frozenset(cls.name for cls in transforms if cls.passes_through_input)
 
 
-def _probe_transform_output_declared_field_names(plugin: str, options: Mapping[str, Any]) -> frozenset[str] | None:
-    """Field names a transform's own output schema config declares, or None.
+@dataclass(frozen=True, slots=True)
+class _TransformProof:
+    written: Mapping[str, str | None]
+    passes_through_input: bool
 
-    ``None`` means the probe could not construct the plugin from these options
-    (draft/malformed config — the contract-config validation rules own
-    reporting that) — callers must ABSTAIN. An empty frozenset means the
-    plugin constructed but declares no output fields; per the engine's
-    declaration discipline (``resolve_guaranteed_field_type``), a pass-through
-    transform that declares nothing has opted out of stating what it emits,
-    so callers must abstain on that too rather than treating silence as
-    type-preservation (the observed-mode ``type_coerce`` trap,
-    elspeth-85e8afa2f5 panel review).
+    def __post_init__(self) -> None:
+        freeze_fields(self, "written")
 
-    Declarations are read from BOTH channels: typed ``fields`` (type_coerce
-    re-declares its whole input with conversion targets retyped) and
-    ``guaranteed_fields`` (an observed-schema llm names its ADDED fields
-    there with ``fields=None`` — the two channels are decoupled by design,
-    see ``validate_typed_producer_guaranteed_extras``).
-    """
+
+def _probe_written_field_types(plugin: str, options: Mapping[str, Any]) -> _TransformProof | None:
+    """Read the configured instance. Nullable or untyped writes have no proven type."""
     try:
         transform = get_shared_plugin_manager().create_transform(
             plugin,
@@ -3535,58 +3616,45 @@ def _probe_transform_output_declared_field_names(plugin: str, options: Mapping[s
             raise
         return None
     try:
-        config = transform._output_schema_config
-        if config is None:
-            return frozenset()
-        declared: set[str] = set()
-        if config.fields:
-            declared.update(field_def.name for field_def in config.fields)
-        if config.guaranteed_fields:
-            declared.update(config.guaranteed_fields)
-        return frozenset(declared)
+        declaring = require_output_declaring_plugin(transform)
+        written = dict.fromkeys(transform.declared_created_fields) | {
+            definition.name: None if definition.nullable else definition.field_type for definition in declaring.created_output_fields()
+        }
+        return _TransformProof(written, transform.passes_through_input)
     finally:
         transform.close()
 
 
-@trust_boundary(
-    tier=3,
-    source="value_transform NodeSpec options (composer/user-authored config re-read from persisted session state)",
-    source_param="node",
-    suppresses=("R5",),
-    invariant=(
-        "returns False (the field-preservation proof abstains) for absent, non-sequence, or "
-        "non-mapping operations shapes and for any operation targeting the field; never raises "
-        "on malformed node options"
-    ),
-    non_raising=True,
-)
-def _value_transform_preserves_field(node: NodeSpec, field_name: str) -> bool:
-    # ``node.options`` is composer/user-authored config re-read from persisted
-    # session state — Tier-3 origin. Membership form (not ``.get``) records the
-    # honest absence→None at the boundary; the subtype guards below remain
-    # because frozen config arrives as MappingProxyType/tuple subtypes.
-    operations = node.options["operations"] if "operations" in node.options else None
-    if not isinstance(operations, (list, tuple)):
-        return False
-    for operation in operations:
-        if not isinstance(operation, Mapping):
-            return False
-        target = operation["target"] if "target" in operation else None
-        if target == field_name:
-            return False
-    return True
+class _ProofWalks:
+    """Share the graph and each configured transform's answer across one request."""
+
+    __slots__ = ("resolver", "transforms")
+
+    def __init__(self, state: CompositionState) -> None:
+        self.resolver = ProducerResolver.build(
+            source=None, sources=state.sources, nodes=state.nodes, sink_names=frozenset(output.name for output in state.outputs)
+        )
+        self.transforms: dict[str, _TransformProof | None] = {}
+
+
+# "some_value": at least one way delivers the source's own value.
+# "text": every way delivers the source's column, still as text.
+# "absent": every way delivers rows of the source, still without the field.
+_FieldProof = Literal["some_value", "text", "absent"]
 
 
 def _field_preservation_walker(
-    state: CompositionState,
+    walks: _ProofWalks,
     *,
     source_name: str,
     field_name: str,
-) -> tuple[ProducerResolver, Callable[..., bool], Callable[..., bool]]:
+    proof: _FieldProof = "text",
+) -> tuple[Callable[..., bool], Callable[..., bool]]:
     """Build the shared field-preservation walk over one composition.
 
-    Returns ``(resolver, producer_preserves, connection_preserves)`` — the
-    closures the connection-form and sink-form entry points below both drive.
+    A plugin declares every field it writes, so a pass-through step changes no
+    other field. It may still add a field to a row that lacks it by a name that
+    only the data holds, so only passthrough and value_transform prove absence.
 
     The walk intentionally recognises only field-preserving nodes. Declared
     queues traverse their predecessor set source-by-source; unrelated fan-in
@@ -3594,12 +3662,7 @@ def _field_preservation_walker(
     overwrite, delete, or synthesize the field, so the proof step abstains
     instead of emitting a false positive.
     """
-    resolver = ProducerResolver.build(
-        source=None,
-        sources=state.sources,
-        nodes=state.nodes,
-        sink_names=frozenset(output.name for output in state.outputs),
-    )
+    resolver = walks.resolver
     target_source_id = source_producer_id(source_name)
     # One producer has one field-preservation answer for this walker (the
     # source and field are fixed above).  Queue fan-in can make the same
@@ -3623,9 +3686,9 @@ def _field_preservation_walker(
             return False
         next_visiting = visiting | {producer.producer_id}
         if node.node_type == "queue":
-            result = any(
-                _producer_preserves_field(predecessor, visiting=next_visiting) for predecessor in resolver.queue_predecessors(node.id)
-            )
+            predecessors = resolver.queue_predecessors(node.id)
+            check = any if proof == "some_value" else all
+            result = bool(predecessors) and check(_producer_preserves_field(p, visiting=next_visiting) for p in predecessors)
         elif node.node_type == "gate":
             result = _connection_preserves_field(node.input, visiting=next_visiting)
         elif node.node_type in ("coalesce", "row_union"):
@@ -3636,29 +3699,29 @@ def _field_preservation_walker(
             # branch can only force abstention, never a wrong positive). A
             # nested-merge coalesce rewrites the top level to branch names, so
             # no top-level source field survives it.
-            if node.node_type == "coalesce" and node.merge == "nested":
+            if proof == "absent" or (node.node_type == "coalesce" and node.merge == "nested"):
                 result = False
             else:
                 branch_connections = _coalesce_branch_connections(node.branches)
                 result = bool(branch_connections) and all(
                     _connection_preserves_field(connection, visiting=next_visiting) for connection in branch_connections
                 )
-        elif node.plugin == "passthrough" or (node.plugin == "value_transform" and _value_transform_preserves_field(node, field_name)):
-            result = _connection_preserves_field(node.input, visiting=next_visiting)
-        elif node.node_type == "transform" and node.plugin is not None and node.plugin in _pass_through_transform_plugin_names():
-            # Engine declaration discipline (``resolve_guaranteed_field_type``):
-            # a pass-through transform forwards the whole input row, and one
-            # that rewrites a field in place declares it in its OUTPUT schema
-            # config (type_coerce declares conversion targets, value_transform
-            # its operation targets). Recurse only past a transform that
-            # declares SOMETHING and does not declare this field; a transform
-            # declaring nothing has opted out of that discipline (observed-mode
-            # type_coerce) and the walk abstains rather than guessing.
-            declared_output_fields = _probe_transform_output_declared_field_names(node.plugin, node.options)
-            if declared_output_fields and field_name not in declared_output_fields:
-                result = _connection_preserves_field(node.input, visiting=next_visiting)
-            else:
-                result = False
+        elif (
+            node.node_type == "transform"
+            and node.plugin is not None
+            and (node.plugin in ("passthrough", "value_transform") or proof != "absent")
+        ):
+            if node.id not in walks.transforms:
+                walks.transforms[node.id] = (
+                    _probe_written_field_types(node.plugin, node.options) if node.plugin in _pass_through_transform_plugin_names() else None
+                )
+            transform = walks.transforms[node.id]
+            unchanged = (
+                transform is not None
+                and transform.passes_through_input
+                and (field_name not in transform.written or (proof == "text" and transform.written[field_name] == "str"))
+            )
+            result = unchanged and _connection_preserves_field(node.input, visiting=next_visiting)
         else:
             result = False
         producer_results[producer.producer_id] = result
@@ -3674,102 +3737,85 @@ def _field_preservation_walker(
             return False
         return _producer_preserves_field(producer, visiting=visiting)
 
-    return resolver, _producer_preserves_field, _connection_preserves_field
+    return _producer_preserves_field, _connection_preserves_field
 
 
 def _source_field_reaches_connection_without_type_change(
-    state: CompositionState,
+    walks: _ProofWalks,
     connection_name: str,
     *,
     source_name: str,
     field_name: str,
+    proof: _FieldProof = "text",
 ) -> bool:
     """Return True when a source field flows to a connection unchanged."""
-    _resolver, _producer_preserves, connection_preserves = _field_preservation_walker(
-        state,
+    _producer_preserves, connection_preserves = _field_preservation_walker(
+        walks,
         source_name=source_name,
         field_name=field_name,
+        proof=proof,
     )
     return connection_preserves(connection_name, visiting=frozenset())
 
 
 def _source_field_reaches_sink_without_type_change(
-    state: CompositionState,
+    walks: _ProofWalks,
     sink_name: str,
     *,
     source_name: str,
     field_name: str,
+    proof: _FieldProof,
 ) -> bool:
-    """Return True when a source field flows to a sink's input unchanged.
-
-    Sink-targeted edges never enter the resolver's connection map (a sink is
-    terminal), so this walks the sink's direct producers instead. A sink can
-    have fan-in: rows arrive from EVERY producer, so the field is provably
-    str-typed on arrival only when every producer preserves it — one abstaining
-    producer collapses the answer to abstention, mirroring the queue/coalesce
-    unanimity posture.
-    """
-    resolver, producer_preserves, _connection_preserves = _field_preservation_walker(
-        state,
+    """Check direct sink producers, which are outside the connection map."""
+    producer_preserves, _connection_preserves = _field_preservation_walker(
+        walks,
         source_name=source_name,
         field_name=field_name,
+        proof=proof,
     )
-    producers = resolver.sink_producers(sink_name)
+    producers = walks.resolver.sink_producers(sink_name)
     if not producers:
         return False
     # Two route labels from one gate onto one sink are two registration-order
     # entries for the same producer; dedupe on producer_id before the vote.
     unique_producers = {producer.producer_id: producer for producer in producers}
-    return all(producer_preserves(producer, visiting=frozenset()) for producer in unique_producers.values())
+    check = any if proof == "some_value" else all
+    return check(producer_preserves(producer, visiting=frozenset()) for producer in unique_producers.values())
+
+
+def _csv_field_severity(
+    walks: _ProofWalks, target: str, *, source_name: str, field_name: str, sink: bool = False
+) -> Literal["blocking", "warning"] | None:
+    reaches = _source_field_reaches_sink_without_type_change if sink else _source_field_reaches_connection_without_type_change
+    if reaches(walks, target, source_name=source_name, field_name=field_name, proof="text"):
+        return "blocking"
+    if reaches(walks, target, source_name=source_name, field_name=field_name, proof="some_value"):
+        return "warning"
+    return None
+
+
+def _sample_type(row: PipelineRow, name: str, inferred_types: Mapping[str, str] | None) -> str:
+    header = row.contract.get_field(name).original_name
+    return inferred_types[header] if inferred_types is not None and header in inferred_types else "unknown"
+
+
+_UNCHANGED_ROWS_WARNING = " Rows of this source that arrive unchanged fail here. This finding does not stop the run."
 
 
 def _numeric_aggregation_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
-    source: SourceSpec,
+    walks: _ProofWalks,
     *,
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
-    observed_headers: tuple[str, ...] | None,
+    rows: tuple[PipelineRow, ...],
 ) -> list[ProofDiagnosticPayload]:
-    """Block observed CSV strings before numeric batch-plugin runtime failures.
+    """Check numeric batch plugins, wherever they stand.
 
-    Keyed on the PLUGIN alone. There used to be a `node.node_type ==
-    "aggregation"` gate here, which silently dropped the whole diagnostic for
-    the identical plugin wired as a collector (archived issue elspeth-1016a47e8f).
-    It was removed rather than widened to `{"aggregation", "collector"}`,
-    because the composer has no canonical set of "batch-barrier node kinds" to
-    derive such a tuple from, and hand-writing one would be a fifth inline copy
-    of a kind literal on an axis sibling elspeth-b3117ec3ac is canonicalizing.
-
-    The gate was redundant, not load-bearing:
-      * every member of ``_NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS`` has
-        ``supports_row_mode_when_batch_aware=False``, so it is in
-        ``_known_batch_aware_transform_plugins_requiring_aggregation()`` and
-        ``_batch_aware_placement_error`` — the composer's own placement
-        authority — already refuses ``node_type="transform"`` for it;
-      * plugin-free kinds (gate/coalesce/row_union/queue) have
-        ``node.plugin is None`` and can never match the set.
-    So plugin membership already implies a batch-barrier kind for any
-    composition that validates, and the check now derives from the plugin
-    rather than restating a kind list beside it.
-
-    Two consequences, both deliberate and both erring toward OVER-firing a
-    blocking diagnostic rather than under-firing — the correct direction for a
-    validation control:
-      * on an INVALID draft that misplaces one of these plugins as a
-        ``transform``, this now fires alongside the placement error. The
-        statement is still true (the field really does arrive as ``str``) and
-        the draft is already blocked, so the planner simply gets better repair
-        context;
-      * a plugin-bearing node kind added in future inherits the diagnostic
-        automatically instead of silently losing it, which is how this defect
-        arose in the first place.
+    Keyed on the plugin alone: the placement rules already keep these plugins
+    out of row-by-row steps, and a filter on the node kind would lose collectors.
     """
-    if _source_schema_mode(source) != "observed" or observed_headers is None:
-        return []
-
-    observed_header_set = set(observed_headers)
     diagnostics: list[ProofDiagnosticPayload] = []
     for node in state.nodes:
         if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS:
@@ -3780,36 +3826,15 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
         # form records honest absence→None; the following ``type() is`` check is
         # the boundary validation of the scalar value.
         value_field = options["value_field"] if "value_field" in options else None
-        if type(value_field) is not str or not value_field.strip():
+        if type(value_field) is not str or not value_field or value_field.isspace():
             continue
-        value_field = value_field.strip()
-        if value_field not in observed_header_set:
+        if rows[0].contract.find_field(value_field) is None:
             continue
-        if not _source_field_reaches_connection_without_type_change(
-            state,
-            node.input,
-            source_name=source_name,
-            field_name=value_field,
-        ):
+        severity = _csv_field_severity(walks, node.input, source_name=source_name, field_name=value_field)
+        if severity is None:
             continue
-
-        # ``inferred_types`` is our own Tier-2 derived inspection output. When
-        # present it is built by ``_inspect_csv`` as ``{h: ... for h in
-        # headers}`` against the SAME ``headers`` tuple it returns as
-        # ``observed_headers`` — i.e. it carries exactly one entry per observed
-        # header, never omitting one (``_merge_types`` always yields a type).
-        # The whole map can legitimately be absent (None) for an empty/parse-
-        # error blob, so that absence is handled explicitly. But ``value_field``
-        # was already confirmed present in ``observed_header_set`` above, so a
-        # non-None map is GUARANTEED to contain it: a missing key would be a
-        # Tier-2 invariant break in our own inspection output, which must crash
-        # (subscript), not be silently coerced to None by ``.get()``.
-        inferred_type = inferred_types[value_field] if inferred_types is not None else None
-        # The node kind is read off the node, never mapped from the code or the
-        # plugin name: a collector told to fix its pipeline "before aggregation"
-        # is being given an instruction about a node it does not have. Both
-        # placements named below were verified to validate clean AND to clear
-        # this diagnostic (elspeth-1016a47e8f).
+        emit = _blocking_diagnostic if severity == "blocking" else _warning_diagnostic
+        inferred_type = _sample_type(rows[0], value_field, inferred_types)
         node_kind = node.node_type
         scope_clause = (
             f" This {node_kind} closes an EXPAND scope, so the type_coerce node may sit either INSIDE the scope "
@@ -3818,13 +3843,13 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
             else ""
         )
         diagnostics.append(
-            _blocking_diagnostic(
+            emit(
                 code="aggregation_numeric_value_field_type_mismatch_against_source_schema",
                 message=(
                     f"{node_kind.capitalize()} '{node.id}' ({node.plugin}) uses numeric value_field '{value_field}', "
                     "but it is flowing from an observed CSV source. Observed CSV source values are strings "
                     "unless the source schema declares explicit field types or an upstream type_coerce node "
-                    f"converts the field before it reaches the {node_kind}."
+                    f"converts the field before it reaches the {node_kind}." + (_UNCHANGED_ROWS_WARNING if severity == "warning" else "")
                 ),
                 suggested_repair=(
                     "Patch the source schema to declare the batched field with an explicit numeric type "
@@ -3849,7 +3874,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
                     "plugin": node.plugin,
                     "field": value_field,
                     "observed_type": "str",
-                    "inferred_sample_type": inferred_type or "unknown",
+                    "inferred_sample_type": inferred_type,
                     "source_runtime_type": "str",
                     "source_schema_mode": "observed",
                 },
@@ -3891,32 +3916,14 @@ class _DeclaredInputTypeProofBudget:
 def _declared_input_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
-    source: SourceSpec,
+    walks: _ProofWalks,
     *,
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
-    observed_headers: tuple[str, ...] | None,
+    rows: tuple[PipelineRow, ...],
     budget: _DeclaredInputTypeProofBudget,
 ) -> list[ProofDiagnosticPayload]:
-    """Block concretely-typed input declarations fed observed CSV strings.
-
-    The incident class (elspeth-e6e552ce34): a downstream transform (or output)
-    declares an input field with a concrete non-str type (``id: int``) while
-    the field flows unchanged from an observed CSV source — whose values are
-    strings by construction. Authoring validation and the engine's edge
-    validation both bypass observed producers, so without this arm the mismatch
-    first fires as a per-row contract violation at run time, quarantining
-    every row.
-
-    Fires only on a provably field-preserving path (the
-    ``_field_preservation_walker`` entry points) — unknown transforms may
-    coerce the field, so the proof step abstains there rather than emitting a
-    false positive.
-    """
-    if _source_schema_mode(source) != "observed" or observed_headers is None:
-        return []
-
-    observed_header_set = set(observed_headers)
+    """Check declared transform and output inputs against runtime CSV names."""
     diagnostics: list[ProofDiagnosticPayload] = []
 
     def _declared_concrete_fields(options: Mapping[str, Any], *, owner: str) -> _DeclaredConcreteFields:
@@ -3936,7 +3943,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
             fields=tuple(
                 field_def
                 for field_def in schema_config.fields
-                if field_def.field_type not in ("str", "any") and field_def.name in observed_header_set
+                if field_def.field_type not in ("str", "any") and rows[0].contract.find_field(field_def.name) is not None
             ),
             schema_unparseable=False,
         )
@@ -3947,12 +3954,8 @@ def _declared_input_type_diagnostics_for_observed_csv(
         component_id: str,
         plugin: str | None,
         field_def: FieldDefinition,
+        severity: Literal["blocking", "warning"],
     ) -> ProofDiagnosticPayload:
-        # ``inferred_types`` is our own Tier-2 derived inspection output —
-        # same invariant the aggregation arm documents: a non-None map is
-        # guaranteed to carry every observed header, so a missing key must
-        # crash (subscript), never coerce to None.
-        inferred_type = inferred_types[field_def.name] if inferred_types is not None else None
         observed: ProofEvidencePayload = {
             "source": "blob",
             "blob_id": blob_id,
@@ -3960,22 +3963,24 @@ def _declared_input_type_diagnostics_for_observed_csv(
             "field": field_def.name,
             "declared_type": field_def.field_type,
             "observed_type": "str",
-            "inferred_sample_type": inferred_type or "unknown",
+            "inferred_sample_type": _sample_type(rows[0], field_def.name, inferred_types),
             "source_runtime_type": "str",
             "source_schema_mode": "observed",
         }
         evidence: ProofEvidencePayload = (
             {**observed, "output_name": component_id} if component_kind == "Output" else {**observed, "node_id": component_id}
         )
-        return _blocking_diagnostic(
+        emit = _blocking_diagnostic if severity == "blocking" else _warning_diagnostic
+        return emit(
             code="declared_input_type_mismatch_against_source_schema",
             message=(
                 f"{component_kind} '{component_id}' ({plugin}) declares input field "
-                f"'{field_def.name}' as {field_def.field_type}, but the field flows "
-                "unchanged from an observed CSV source. Observed CSV source values are "
-                "strings unless the source schema declares explicit field types, so "
-                f"'{field_def.name}' arrives as str and every row would fail this "
-                "consumer's input validation at runtime."
+                f"'{field_def.name}' as {field_def.field_type}. Observed CSV source values are strings."
+                + (
+                    _UNCHANGED_ROWS_WARNING
+                    if severity == "warning"
+                    else f" '{field_def.name}' arrives as str and every row would fail this consumer's input validation at runtime."
+                )
             ),
             suggested_repair=(
                 "Patch the SOURCE schema to declare the field with the intended type "
@@ -4002,23 +4007,21 @@ def _declared_input_type_diagnostics_for_observed_csv(
                 budget.exhausted = True
                 return diagnostics
             budget.checks_remaining -= 1
-            if not _source_field_reaches_connection_without_type_change(
-                state,
-                node.input,
-                source_name=source_name,
-                field_name=field_def.name,
-            ):
+            severity = _csv_field_severity(walks, node.input, source_name=source_name, field_name=field_def.name)
+            if severity is None:
                 continue
-            if budget.diagnostics_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.diagnostics_remaining -= 1
+            if severity == "blocking":
+                if budget.diagnostics_remaining == 0:
+                    budget.exhausted = True
+                    return diagnostics
+                budget.diagnostics_remaining -= 1
             diagnostics.append(
                 _mismatch_diagnostic(
                     component_kind="Transform",
                     component_id=node.id,
                     plugin=node.plugin,
                     field_def=field_def,
+                    severity=severity,
                 )
             )
 
@@ -4031,23 +4034,21 @@ def _declared_input_type_diagnostics_for_observed_csv(
                 budget.exhausted = True
                 return diagnostics
             budget.checks_remaining -= 1
-            if not _source_field_reaches_sink_without_type_change(
-                state,
-                output.name,
-                source_name=source_name,
-                field_name=field_def.name,
-            ):
+            severity = _csv_field_severity(walks, output.name, source_name=source_name, field_name=field_def.name, sink=True)
+            if severity is None:
                 continue
-            if budget.diagnostics_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.diagnostics_remaining -= 1
+            if severity == "blocking":
+                if budget.diagnostics_remaining == 0:
+                    budget.exhausted = True
+                    return diagnostics
+                budget.diagnostics_remaining -= 1
             diagnostics.append(
                 _mismatch_diagnostic(
                     component_kind="Output",
                     component_id=output.name,
                     plugin=output.plugin,
                     field_def=field_def,
+                    severity=severity,
                 )
             )
 
@@ -4057,6 +4058,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
 def _compute_proof_diagnostics_for_source(
     state: CompositionState,
     *,
+    walks: _ProofWalks,
     source_name: str,
     source: SourceSpec,
     blob_id: str,
@@ -4090,21 +4092,18 @@ def _compute_proof_diagnostics_for_source(
       * ``csv_source_field_resolution_error`` — CSVSource-style header
         normalization or field_mapping resolution failed before schema
         comparison could proceed.
-      * ``text_source_url_without_web_scrape`` — text source whose blob
-        content is a single URL but no compatible HTTP-fetch transform is
-        downstream. The URL string itself reaches sinks instead of the URL's
-        content. The stable historical code is retained for API compatibility.
-      * ``gate_expression_type_mismatch_against_source_schema`` — observed
-        CSV source values are still strings, and a gate reached through a
-        provably field-preserving path fails against sampled rows before runtime.
-      * ``aggregation_numeric_value_field_type_mismatch_against_source_schema`` —
-        observed CSV strings flow unchanged into a numeric aggregation
-        ``value_field`` before runtime can reject the batch.
-      * ``declared_input_type_mismatch_against_source_schema`` —
-        a transform or output declares a concretely-typed input field
-        (``id: int``) that flows unchanged from an observed CSV source,
-        whose values are strings by construction — every row would fail
-        that consumer's input validation at runtime (elspeth-e6e552ce34).
+      * ``text_source_url_without_web_scrape`` — warns when a text source
+        contains URL candidates and no compatible HTTP fetch transform
+        is wired downstream from that source.
+      * ``gate_expression_unbounded_string_amplification`` refuses a gate
+        condition that repeats or formats a CSV string.
+      * ``gate_expression_type_mismatch_against_source_schema`` reports
+        sampled failures and unavoidable errors in a gate condition.
+      * ``aggregation_numeric_value_field_type_mismatch_against_source_schema``
+        and ``declared_input_type_mismatch_against_source_schema`` report
+        CSV text reaching a consumer that requires another type. A path
+        carrying unchanged values warrants a warning. Blocking requires
+        proof that all paths deliver text.
       * ``source_inspection_warning`` — advisory inspection warnings are
         mirrored here at ``info`` severity. Definite CSV normalization
         failures and duplicate headers instead produce blocking diagnostics.
@@ -4399,66 +4398,58 @@ def _compute_proof_diagnostics_for_source(
                             }
                         )
 
-    # 2. Observed CSV + numeric gate predicate => preview/runtime agreement gap.
-    if facts.source_kind == "csv":
-        diagnostics.extend(
-            _gate_expression_type_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                source,
-                blob_id=str(blob_id),
-                filename=blob["filename"],
-                content=content,
-                total_size_bytes=total_size_bytes,
+    if facts.source_kind == "csv" and source.plugin == "csv" and _source_schema_mode(source) == "observed":
+        rows = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
+        if rows:
+            diagnostics.extend(_gate_expression_type_diagnostics_for_observed_csv(state, source_name, walks, blob_id=blob_id, rows=rows))
+            diagnostics.extend(
+                _numeric_aggregation_diagnostics_for_observed_csv(
+                    state,
+                    source_name,
+                    walks,
+                    blob_id=blob_id,
+                    rows=rows,
+                    inferred_types=facts.inferred_types,
+                )
             )
-        )
-        diagnostics.extend(
-            _numeric_aggregation_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                source,
-                blob_id=str(blob_id),
-                inferred_types=facts.inferred_types,
-                observed_headers=facts.observed_headers,
+            diagnostics.extend(
+                _declared_input_type_diagnostics_for_observed_csv(
+                    state,
+                    source_name,
+                    walks,
+                    blob_id=blob_id,
+                    rows=rows,
+                    inferred_types=facts.inferred_types,
+                    budget=declared_input_type_budget,
+                )
             )
-        )
-        diagnostics.extend(
-            _declared_input_type_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                source,
-                blob_id=str(blob_id),
-                inferred_types=facts.inferred_types,
-                observed_headers=facts.observed_headers,
-                budget=declared_input_type_budget,
-            )
-        )
 
-    # 3. Text source containing a single URL but no compatible HTTP fetcher
-    #    reachable from this source. An unrelated fetch branch does not count.
+    # 3. Warn about links in text when no compatible HTTP fetcher is downstream.
+    #    Each line is valid text. Only the request tells us whether to fetch the page.
     if facts.source_kind == "text" and facts.url_candidates:
         fetch_transform_names = http_fetch_transform_names()
         downstream_nodes = _runtime_nodes_downstream_of_connection(source.on_success, state.nodes)
         if not any(node.plugin in fetch_transform_names for node in downstream_nodes):
             diagnostics.append(
-                _blocking_diagnostic(
-                    code="text_source_url_without_web_scrape",
-                    message=(
-                        f"Source blob contains URL(s) {list(facts.url_candidates)} but no "
-                        "compatible HTTP fetch transform is wired downstream from this source. "
-                        "The URL string itself will flow to sinks, not the URL's content."
+                {
+                    "code": "text_source_url_without_web_scrape",
+                    "severity": "warning",
+                    "message": (
+                        f"The source text contains URL candidates {list(facts.url_candidates)}. "
+                        "No compatible HTTP fetch transform is wired downstream from this source, "
+                        "so a link goes on as the text it is. This does not stop the run."
                     ),
-                    suggested_repair=(
-                        "Discover an available compatible HTTP fetch transform, wire its input to "
-                        "this source's on_success connection, configure its URL field, and route "
-                        "the source through it."
+                    "suggested_repair": (
+                        "If the request needs the content of the page, discover an available compatible HTTP fetch transform, "
+                        "wire its input to this source's on_success connection, configure its URL field, and route the source "
+                        "through it. If the link is only part of the text, change nothing."
                     ),
-                    evidence_locator={
+                    "evidence_locator": {
                         "source": "blob",
                         "blob_id": str(blob_id),
                         "url_candidates": list(facts.url_candidates),
                     },
-                )
+                }
             )
 
     # 4. Surface inspection warnings as info-severity diagnostics so the model
@@ -4668,9 +4659,11 @@ def compute_proof_diagnostics(
 
     diagnostics: list[ProofDiagnosticPayload] = []
     declared_input_type_budget = _DeclaredInputTypeProofBudget()
+    walks = _ProofWalks(state)
     for source_name, source, blob_id in blob_sources:
         source_diagnostics = _compute_proof_diagnostics_for_source(
             state,
+            walks=walks,
             source_name=source_name,
             source=source,
             blob_id=blob_id,

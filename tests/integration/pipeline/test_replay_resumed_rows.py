@@ -179,6 +179,7 @@ def _with_two_routes(path: Path) -> _Pipeline:
             "name": "by_answer",
             "input": "fetched",
             "condition": "row['llm_response'] == '7'",
+            "on_error": "discard",
             "routes": {"true": "merged", "false": "held"},
         }
     ]

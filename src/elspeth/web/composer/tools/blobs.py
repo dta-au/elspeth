@@ -1676,7 +1676,7 @@ def _execute_wire_blob_inline_ref(
     # option patchers enforce. Without it the review stayed ``resolved`` over a
     # drifted anchor and Execute failed with a bare drift ValueError.
     try:
-        reconciled = reconcile_authoritative_reviews(state, new_state)
+        reconciled = reconcile_authoritative_reviews(state, new_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
         return _failure_result(
             state,

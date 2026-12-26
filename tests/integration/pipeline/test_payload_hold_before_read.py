@@ -46,7 +46,7 @@ def test_sink_reads_the_routing_reason_that_a_gate_recorded(tmp_path: Path, monk
     pipeline = PayloadPipeline.create(tmp_path, sinks=("out", "retained"))
     pipeline.source_rows({"name": "a", "ok": True}, {"name": "b", "ok": False})
     pipeline.config["gates"] = [
-        {"name": "check", "input": "rows", "condition": "row['ok']", "routes": {"true": "out", "false": "retained"}}
+        {"name": "check", "input": "rows", "condition": "row['ok']", "on_error": "discard", "routes": {"true": "out", "false": "retained"}}
     ]
     pipeline.config["sinks"]["retained"] = {
         "plugin": "csv",

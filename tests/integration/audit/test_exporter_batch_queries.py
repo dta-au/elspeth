@@ -111,6 +111,7 @@ def _run_fork_on_db(
         name="router",
         input="primary_out",
         condition="row['value'] > 50",
+        on_error="discard",
         routes={"true": "high_sink", "false": "low_sink"},
     )
     sinks = {
@@ -356,6 +357,7 @@ def _run_seeded_fork_on_db(
         name="router",
         input="primary_out",
         condition="row['value'] > 50",
+        on_error="discard",
         routes={"true": "batch_in", "false": "low_sink"},
     )
     batch = PassthroughIdentityBatch({"schema": {"mode": "observed"}})

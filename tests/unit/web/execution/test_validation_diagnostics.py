@@ -17,6 +17,7 @@ from elspeth.web.execution import _validation_authoring as authoring
 from elspeth.web.execution import _validation_diagnostics as diagnostics
 from elspeth.web.execution import service as execution_service
 from elspeth.web.execution import validation as validation_facade
+from elspeth.web.execution.schemas import ValidationWarning
 
 
 def _edge_error(
@@ -268,6 +269,58 @@ def test_proof_blocker_is_labelled_with_the_node_kind_the_detector_recorded(node
     assert [error.component_type for error in merged.errors] == [node_kind]
     assert [blocker.component_type for blocker in merged.readiness.blockers] == [node_kind]
     assert [error.component_id for error in merged.errors] == ["summarize"]
+
+
+def test_a_proof_warning_already_reported_by_state_validation_appears_once() -> None:
+    code = "gate_expression_type_mismatch_against_source_schema"
+    message = "The condition fails on every sampled row."
+    diagnostic = _proof_diagnostic(code=code, evidence={"node_id": "check", "source_name": "orders"}) | {
+        "severity": "warning",
+        "message": message,
+    }
+    result = _valid_result()
+    warning = ValidationWarning(component_id="check", component_type="gate", warning_code=code, message=message, suggestion=None)
+    result.warnings.append(warning)
+    merged = execution_service._merge_authoritative_proof_diagnostics(result, ProofEvaluated((diagnostic,)))
+    assert merged.is_valid and merged.readiness == result.readiness
+    assert merged.warnings == [warning]
+
+
+def _gate_warning(source: str, gate: str = "check", message: str = "A row fails.") -> dict[str, object]:
+    return _proof_diagnostic(
+        code="gate_expression_type_mismatch_against_source_schema", evidence={"node_id": gate, "source_name": source}
+    ) | {"severity": "warning", "message": message}
+
+
+@pytest.mark.parametrize("count", [17, 18])
+def test_warning_limit_counts_distinct_sources_and_keeps_both_gates(count: int) -> None:
+    findings = [_gate_warning(f"orders{i}") for i in range(count - 1)]
+    findings.append(_gate_warning("sales", "other"))
+    result = _valid_result()
+    merged = execution_service._merge_authoritative_proof_diagnostics(result, ProofEvaluated(tuple([findings[0]] * 16 + findings)))
+    assert merged.is_valid and merged.readiness == result.readiness and not merged.errors and not merged.readiness.blockers
+    assert len(merged.warnings) == 17
+    assert {(w.component_id, w.message) for w in merged.warnings[:-1]} == {
+        *(("check", f"Source 'orders{i}': A row fails.") for i in range(15)),
+        ("other", "Source 'sales': A row fails."),
+    }
+    last = merged.warnings[-1]
+    assert (last.component_type, last.component_id, last.warning_code) == ("pipeline", None, "proof_diagnostics")
+    assert f"{count - 16} additional" in last.message and "omitted" in last.message
+
+
+def test_source_warnings_keep_their_repair_and_only_a_refusal_blocks() -> None:
+    orders = _gate_warning("orders")
+    sales = _gate_warning("sales", message="Different failure." + "x" * 1000)
+    blocker = _proof_diagnostic(code="csv_duplicate_headers", evidence={"source_name": "other"})
+    merged = execution_service._merge_authoritative_proof_diagnostics(_valid_result(), ProofEvaluated((orders, sales, blocker)))
+    assert not merged.is_valid and not merged.readiness.execution_ready
+    assert [error.error_code for error in merged.errors] == ["csv_duplicate_headers"]
+    assert [item.code for item in merged.readiness.blockers] == ["csv_duplicate_headers"]
+    first, second = merged.warnings
+    assert first.message == "Source 'orders': A row fails." and first.suggestion == orders["suggested_repair"]
+    assert second.message.startswith("Source 'sales': Different failure.") and len(second.message) == 1000
+    assert first.component_id == second.component_id == "check"
 
 
 def test_proof_blocker_falls_back_to_the_code_when_no_kind_was_recorded() -> None:

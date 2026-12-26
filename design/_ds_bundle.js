@@ -2031,6 +2031,7 @@ gates:
   routes:
     "true": review
     "false": approved
+  on_error: review
 
 sinks:
   approved:

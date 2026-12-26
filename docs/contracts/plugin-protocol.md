@@ -134,9 +134,9 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
 |-------------|-------------------|-----|
 | **Source** | ✅ Yes | Normalizes external data at ingestion boundary (`"42"` → `42`) |
 | **Transform** | ❌ No for pipeline rows; ✅ only for new external responses fetched by the transform | Pipeline data is validated; external API/LLM/DB/file responses are fresh Tier 3 boundaries |
-| **Sink** | ❌ No | Receives validated data; wrong types = upstream bug |
+| **Sink** | ❌ No | A wrong type is refused, not converted: the row goes the sink's `on_write_failure` way |
 
-If a transform receives `"42"` when its `input_schema` says `int`, that's a bug in the source or upstream transform. The correct fix is to fix the upstream plugin, NOT to coerce in the transform. If the same transform calls an external service and receives `"42"` in that response, that response is Tier 3 and must be validated/coerced immediately at the call boundary before being merged into the pipeline row.
+If a transform receives `"42"` when its `input_schema` says `int`, the row is rejected through its `on_error`. If a source or an upstream transform promised an `int`, the correct fix is to fix that plugin, NOT to coerce in the transform. If the same transform calls an external service and receives `"42"` in that response, that response is Tier 3 and must be validated/coerced immediately at the call boundary before being merged into the pipeline row.
 
 #### The Boundary
 
@@ -192,7 +192,7 @@ If a transform receives `"42"` when its `input_schema` says `int`, that's a bug 
 | **Their Data Values** | Row value causes operation error | Catch, return error result | Quarantine row, continue |
 | **Their Data Types** | Wrong type at Source boundary | Coerce if possible, else error | Quarantine row, continue |
 | **Their Data Types** | Wrong type in a row a Transform receives | Do not coerce; return `TransformResult.error(...)` naming the field, expected and found type (never the value) | Route the row via the transform's `on_error`, continue. At a batch node the whole batch fails ([Aggregation](#aggregation-token-batching)) |
-| **Their Data Types** | Wrong type at Sink | — | This is an upstream bug, should crash |
+| **Their Data Types** | Wrong type, null or missing field in a row a Sink receives | None: the engine checks the row before the sink sees it | Refuse the row, send it the sink's `on_write_failure` way, continue |
 | **Our Code** | Internal state causes error | Let it crash | Record in audit, halt pipeline |
 | **Lifecycle** | `on_start`/`on_complete`/`close` fails | Let it crash | Halt pipeline (config/code bug) |
 
@@ -247,6 +247,13 @@ source boundary contract. Sources derive it from their effective
 `SchemaConfig` after any source-specific schema rewrite. For example, the text
 source's observed-mode column heuristic must be reflected here, not only in the
 raw config dict.
+
+A source passes this set to `admit_source_row`, which rejects a row that lacks
+one of the fields; the row follows `on_validation_failure`. It also passes
+`source_written_fields`, the fields that the plugin writes itself. Their absence
+is a fault in the plugin code: such a row reaches the engine's boundary check,
+which ends the run. A source whose rows can only have the fields it writes calls
+`refuse_unmeetable_guarantees` when its configuration is validated.
 
 `field_renames: SourceFieldRenames` (a property; `BaseSource` provides it from
 the `_field_mapping` and `_field_mapping_keys` a mapping-bearing source sets at
@@ -1318,6 +1325,7 @@ pipeline:
     routes:
       high: continue          # Continue to next node
       low: review_sink        # Route to named sink
+    on_error: review_sink
 
   - transform: enrich_data
 
@@ -1433,6 +1441,7 @@ pipeline:
       - sentiment_path
       - entity_path
       - summary_path
+    on_error: discard
 
   # Parallel paths defined separately
   paths:

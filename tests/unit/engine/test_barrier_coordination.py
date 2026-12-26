@@ -645,7 +645,9 @@ class TestAggregationIntakeDispatch:
         return scheduler, agg, holds
 
     def test_gate_at_aggregation_node_raises_gate_specific_error(self) -> None:
-        gate = GateSettings(name="not-a-transform", input="default", condition="True", routes={"true": "default", "false": "default"})
+        gate = GateSettings(
+            name="not-a-transform", input="default", condition="True", on_error="discard", routes={"true": "default", "false": "default"}
+        )
         scheduler, agg, holds = self._fired_row_setup()
         coordinator = _make_coordinator(
             scheduler=scheduler,

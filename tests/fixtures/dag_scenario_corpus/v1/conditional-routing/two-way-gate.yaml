@@ -10,6 +10,7 @@ gates:
   - name: route_by_value
     input: routing
     condition: "row['value'] >= 20"
+    on_error: discard
     routes: {"true": accepted, "false": rejected}
 sinks:
   accepted:

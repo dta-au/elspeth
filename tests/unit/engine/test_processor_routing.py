@@ -300,6 +300,7 @@ class TestProcessRowGateBranching:
             name="cfg_router",
             input="in_conn",
             condition="'branch_a'",
+            on_error="discard",
             routes={"branch_a": "branch_conn"},
         )
         expander = _make_mock_transform(
@@ -550,6 +551,7 @@ class TestProcessRowGateBranching:
             name="fork-gate",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "sink_c"},
             fork_to=["sink_a", "sink_b"],
         )
@@ -1980,6 +1982,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="router-gate",
             input="default",
             condition="True",
+            on_error="discard",
             routes={"true": "error_sink", "false": "default"},
         )
 
@@ -2076,6 +2079,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="router-gate",
             input="default",
             condition="True",
+            on_error="discard",
             routes={"true": "error_sink", "false": "default"},
         )
 
@@ -2180,6 +2184,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="router-gate",
             input="default",
             condition="True",
+            on_error="discard",
             routes={"true": "error_sink", "false": "default"},
         )
 
@@ -2257,6 +2262,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="drop-gate",
             input="default",
             condition="False",
+            on_error="discard",
             routes={"true": "main", "false": "discard"},
         )
 
@@ -2341,6 +2347,7 @@ class TestGateJumpPastCoalesceInvariant:
             name="router",
             input="in_conn",
             condition="'skip_ahead'",
+            on_error="discard",
             routes={"skip_ahead": "skip_conn"},
         )
 
@@ -2430,6 +2437,7 @@ class TestGateJumpPastCoalesceInvariant:
             name="router",
             input="in_conn",
             condition="'skip_ahead'",
+            on_error="discard",
             routes={"skip_ahead": "skip_conn"},
         )
         processor = _make_processor(
@@ -2502,6 +2510,7 @@ class TestGateJumpPastCoalesceInvariant:
             name="router",
             input="in_conn",
             condition="'jump_ok'",
+            on_error="discard",
             routes={"jump_ok": "ok_conn"},
         )
         transform = _make_mock_transform(

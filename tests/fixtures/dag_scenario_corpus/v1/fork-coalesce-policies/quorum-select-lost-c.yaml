@@ -10,6 +10,7 @@ gates:
   - name: fork_gate
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [path_a, path_c, path_b]
 transforms:

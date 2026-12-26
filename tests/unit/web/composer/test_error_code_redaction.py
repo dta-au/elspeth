@@ -165,7 +165,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("composer/tools/_common.py", "_prevalidate_transform_for_context", "finding.error_code"): (_POLICY_FINDING,),
     ("composer/tools/_common.py", "_row_union_node_contract_error", "entry.error_code"): (_ROW_UNION_CODES,),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "code"): (_GUIDANCE_CODES, _FUZZY_GUIDANCE_CODES),
-    ("composer/tools/generation.py", "_execute_explain_validation_error", "error_text"): (_GUIDANCE_CODES, _EXACT_GUIDANCE_CODES),
+    ("composer/tools/generation.py", "_execute_explain_validation_error", "named_code"): (_GUIDANCE_CODES, _EXACT_GUIDANCE_CODES),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "matched_code"): (_GUIDANCE_CODES,),
     ("composer/tools/generation.py", "_structural_preview_block", "error.error_code"): (_PIPELINE_VALIDATION_ERRORS,),
     ("composer/tools/sessions.py", "_legacy_source_rejection", "header_conflict.error_code"): (
@@ -286,6 +286,10 @@ _TOKEN_EXCLUSIONS: tuple[tuple[SiteKey, str], ...] = (
     (
         ("composer/tools/_generation_responses.py", "_code_presence", "'error_code' in self.model_fields_set"),
         "Distinguishes an omitted explanation code from an explicit null",
+    ),
+    (
+        ("composer/tools/generation.py", "_explanation_by_code", "'error_code' in entry"),
+        "Checks a validation entry given as JSON for a code before looking up guidance",
     ),
     (
         ("sessions/models.py", "<module>", "Column('error_code', String, nullable=True)"),
@@ -550,7 +554,7 @@ def test_forwarders_check_planted_vocabularies(monkeypatch: pytest.MonkeyPatch, 
         records = (generation.DirectValidationGuidance(code, "Fixture finding", "Inspect the fixture"),)
         monkeypatch.setattr(generation, "_VALIDATION_GUIDANCE_BY_CODE", generation._build_validation_guidance_index((), (), records))
     elif plant == "exact-guidance":
-        key = ("composer/tools/generation.py", "_execute_explain_validation_error", "error_text")
+        key = ("composer/tools/generation.py", "_execute_explain_validation_error", "named_code")
         # Use a registered code without inline guidance, which takes precedence over facts.
         code = "argument_error" if registered else code
         assert generation.EXACT_VALIDATION_EXPLANATION_FACTS is error_codes.EXACT_VALIDATION_EXPLANATION_FACTS
@@ -1552,7 +1556,7 @@ class TestRegistryCensus:
         planted = "def f(state, code):\n    return _failure_result(state, 'm', error_code=code)\n"
         assert _unreviewed_forwarders(_code_sites("planted.py", planted)) == {("planted.py", "f", "code")}
 
-    @pytest.mark.parametrize("expression", ["error_text", "matched_code", "code"])
+    @pytest.mark.parametrize("expression", ["named_code", "matched_code", "code"])
     def test_diagnostic_code_forwarder_is_reviewed_at_its_exact_site(self, expression: str) -> None:
         source = f"def _execute_explain_validation_error():\n    return {{'error_code': {expression}}}\n"
         sites = _code_sites("composer/tools/generation.py", source)
@@ -1565,14 +1569,14 @@ class TestRegistryCensus:
         helper = "_explanation_with_code_payload"
         sites = [site for site in _code_sites(path, (_WEB / path).read_text()) if site.function in {handler, helper}]
         assert [(site.function, site.expression) for site in sites if not site.is_literal] == [
-            (handler, "error_text"),
+            (handler, "named_code"),
             (handler, "matched_code"),
             (handler, "code"),
         ]
         assert [(site.function, site.expression) for site in sites if site.is_literal] == [(helper, "error_code")]
         assert _unreviewed_forwarders(sites) == set()
 
-    @pytest.mark.parametrize("expression", ["error_text", "matched_code", "code"])
+    @pytest.mark.parametrize("expression", ["named_code", "matched_code", "code"])
     @pytest.mark.parametrize("changed", ["expression", "function", "path"])
     def test_diagnostic_code_forwarder_review_does_not_cover_a_changed_site(self, expression: str, changed: str) -> None:
         path = "composer/tools/generation.py"

@@ -351,7 +351,7 @@ class TestGateRoutedPipelineExecution:
                         plugin=None,
                         input="csv_in_out",
                         on_success=None,
-                        on_error=None,
+                        on_error="discard",
                         options={},
                         condition="row['tier'] == 'high'",
                         routes={"true": "high_priority", "false": "low_priority"},

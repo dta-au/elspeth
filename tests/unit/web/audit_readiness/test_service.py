@@ -122,9 +122,7 @@ def make_node_spec(
 ) -> NodeSpec:
     """Factory for NodeSpec covering all 13 required fields.
 
-    Required-but-structural fields (on_error, condition, routes, fork_to,
-    branches, policy, merge) are passed as None — they are required kwargs but
-    are None for standard transform nodes.
+    Gates declare a failure route even when only their topology matters.
     """
     return NodeSpec(
         id=nid,
@@ -132,7 +130,7 @@ def make_node_spec(
         plugin=plugin,
         input=input,
         on_success=on_success,
-        on_error=None,
+        on_error="discard" if node_type == "gate" else None,
         options={},
         condition=None,
         routes=None,

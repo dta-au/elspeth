@@ -1132,7 +1132,21 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # digest moves in the same node records and in the reopen-resume full-history
 # projection (65776884... -> 94c5f274..., measured by the production harness).
 # Nothing else in the registry changes. Previous registry pin 8bf279f3...
-EXPECTED_CASE_REGISTRY_SHA256 = "081ac6470d83f7cbe829438a084907c8e1110894801419944a755b79117e51aa"
+# Sources reject a row without a guaranteed field: the CSV source digest moves
+# in fifteen node records, the JSON source digest in one, and both in the
+# reopen-resume full history (94c5f274... -> 966d2c1e..., measured by the
+# production harness). Nothing else in the registry changes. Previous registry
+# pin 081ac647...
+# The header of the JSON sink says what happens to a row of a wrong type: its
+# digest moves in its node records and in the reopen-resume full history
+# (966d2c1e... -> 7d9f0d6c..., measured by the production harness; with the
+# former sink source the former digest holds). Nothing else in the registry
+# changes. Previous registry pin a46248f2...
+# Every gate names its on_error: 27 cases gain "on_error":"discard" in the
+# recorded gate settings. The gate node keys, the settings digest of the run and
+# the projection digests derived from them move; with those mapped back, every
+# case equals its previous run. Previous registry pin 696da74e...
+EXPECTED_CASE_REGISTRY_SHA256 = "083880a09c09adddc7dc16eac2aabb0058406e58b592ae66509c175132d86f04"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
@@ -1168,49 +1182,49 @@ EXPECTED_CASE_FIXTURE_SHA256 = {
     "linear:reopen-after-source": "12adb2d878a143756243fb56138b50b1e86ab21c6b3f439c2c79dd037ddf96e4",
     "multiple-independent-sources:independent-roots": "10b5d812e415dddd67d088fc771da3d4623d75fc3d2e4041562a4e4ae02741c0",
     "multiple-independent-sources:independent-roots-reopen-resume": "10b5d812e415dddd67d088fc771da3d4623d75fc3d2e4041562a4e4ae02741c0",
-    "multiple-independent-sources:two-source-parallel-regions": "82563396bf20c19de0f9a7b54ea3a0851d87f4cd6b694931864b95b0d200303a",
+    "multiple-independent-sources:two-source-parallel-regions": "604c414d337c612a1221cb06a044e46a107e40029172045adf472bad579ac303",
     "multi-source-queue-fan-in:queued-fan-in": "ccff919ce91062633679fcbe577194b4ce3c852a90c1f8f97622ac371b377c4e",
     "multi-source-queue-fan-in:queued-fan-in-reopen-resume": "ccff919ce91062633679fcbe577194b4ce3c852a90c1f8f97622ac371b377c4e",
-    "conditional-routing:two-way-gate": "e8b931a998d752ca7a461abb7b41edeb3f3251542d4349ebc66e9f450c316720",
-    "conditional-routing:route-reopen-resume": "e8b931a998d752ca7a461abb7b41edeb3f3251542d4349ebc66e9f450c316720",
-    "conditional-routing:route-reopen-resume-second-sink": "e8b931a998d752ca7a461abb7b41edeb3f3251542d4349ebc66e9f450c316720",
-    "conditional-routing:error-route-and-discard": "27dbf1f2d1908a6f6f3df8166bff152e56977d93ffc4061c91c48871c26a282b",
-    "fork-multiple-terminals-partial-failure:one-terminal-fails": "e0505f84e778047f4d68a47e27f442d82824b898cf58fe5cb084842cfbbdb925",
-    "fork-multiple-terminals-partial-failure:reopen-after-partial-terminal": "e0505f84e778047f4d68a47e27f442d82824b898cf58fe5cb084842cfbbdb925",
-    "fork-coalesce-policies:require-all-union": "aeb887b17d3f6acc17e1fe71e24d1bad8314f6dbe34649e69930d09ff7b31404",
-    "fork-coalesce-policies:require-all-nested": "98048b43b03a9870f117c8b2705ccd592e9b9c26329cfcc3891554c9b5778545",
-    "fork-coalesce-policies:require-all-nested-reopen-after-coalesce": "98048b43b03a9870f117c8b2705ccd592e9b9c26329cfcc3891554c9b5778545",
-    "fork-coalesce-policies:require-all-select": "254560eaa7db76b9f3303a7dc52cd362421bd6dc0277c95fa6f629445284e3df",
-    "fork-coalesce-policies:first-union": "f032d03c31c3c02366cbbbbff3fdd37c6d70739954b9487f05e5945d974b1f91",
-    "fork-coalesce-policies:first-nested": "1e46bd2315844ddc82e8af6063c20c4b9b72cb55c5c363049961bd46a3c06e3d",
-    "fork-coalesce-policies:first-select": "9403ceeeb06be9888a744790d008b34508519df1d5c9b53af1dd9e34b796c310",
-    "fork-coalesce-policies:quorum-union-lost-c": "5ee4b0a931384f6b5d154b58d25b072a2da87e8efb930e64b63f807d9f11f43c",
-    "fork-coalesce-policies:quorum-nested-lost-c": "5de0b560220f2a164885154339cfc4077e7a964eb5f88a0c6be0b075eabfaf24",
-    "fork-coalesce-policies:quorum-select-lost-c": "0e8e60c5b080e26dbcc62a8e4c13d8ad4573b1aa710c6836a2355e0d0160997a",
-    "fork-coalesce-policies:best-effort-union-lost-c": "5a3fa6474d61f68f69cc95ad42cec2afac1c4b7e77c61c56fb1434af47d80805",
-    "fork-coalesce-policies:best-effort-nested-lost-c": "c71d40f53eed56b2c71a68a613001174dd47cb0d9301114e8de98b14aab4043c",
-    "fork-coalesce-policies:best-effort-select-lost-c": "4dce6f4213b8e9e600d687fd54d023744369d52e42c5e796c807e02474846af7",
-    "fork-coalesce-policies:require-all-lost-c": "afc049b9cef368104d733c9cd26ad2d380948280eb96660fe80defdcb690c6f1",
-    "fork-coalesce-policies:quorum-impossible-lost-c": "287dd6b0c9f4f0fea2e2d6ac5c1736663d4ec254278057eb2312db30718bbed2",
-    "fork-coalesce-policies:best-effort-all-lost": "d8d42b88e86263c89cf48bbca8f27bcd02dc3f9a54244726ca53165afdf8ad14",
-    "fork-coalesce-policies:first-all-lost": "36d4b7a025847dd3a5ad0f7c066e9f260e7a16c1267a3010f329995ce730fb1e",
-    "fork-coalesce-policies:union-collision-last-wins": "986df56cc9ca6ceeab7ccd5472f0c5605e296d48054112487d72b05174d2a6dd",
-    "fork-coalesce-policies:union-collision-first-wins": "8a20e5eceb01859427ac5e60d0e370f8ba100a7b9ce0903b2ca6e28f288073c7",
-    "fork-coalesce-policies:union-collision-fail": "536ae1b00e0e74c4cc5e0da9c7e064d5320ae206cddde761b237762307c05a57",
-    "sequential-nested-fork-coalesce:two-sequential-require-all": "0a2ddc91942fe2a2466bfe1d7f486d8915c7b48e149b286c7a4c5eddcc52347e",
-    "sequential-nested-fork-coalesce:reopen-terminal-publication": "0a2ddc91942fe2a2466bfe1d7f486d8915c7b48e149b286c7a4c5eddcc52347e",
-    "parallel-coalesces:two-parallel-require-all": "41399be936e2425b392b5b241c2b2a87f69e6a2d3423dcd6519b2b99701614df",
-    "parallel-coalesces:resume-after-left-finalize": "41399be936e2425b392b5b241c2b2a87f69e6a2d3423dcd6519b2b99701614df",
+    "conditional-routing:two-way-gate": "45a9f8760b4ff8742e07ed44f7b2ae77cb78225974742182c35b9a3ed01ad057",
+    "conditional-routing:route-reopen-resume": "45a9f8760b4ff8742e07ed44f7b2ae77cb78225974742182c35b9a3ed01ad057",
+    "conditional-routing:route-reopen-resume-second-sink": "45a9f8760b4ff8742e07ed44f7b2ae77cb78225974742182c35b9a3ed01ad057",
+    "conditional-routing:error-route-and-discard": "29e5356bb94aabf45c5136b1f8085d40078ec28a283e742ff712802c6b97aef5",
+    "fork-multiple-terminals-partial-failure:one-terminal-fails": "99ce3c55facdf10cb8cb642133bd44deaf71e1313cffcf8b760fd83c86b812b1",
+    "fork-multiple-terminals-partial-failure:reopen-after-partial-terminal": "99ce3c55facdf10cb8cb642133bd44deaf71e1313cffcf8b760fd83c86b812b1",
+    "fork-coalesce-policies:require-all-union": "9a2c3a8fbb3cb8eb425e5bc64f75eccf2cf75cbebf2c9e0a98156049cbe57c41",
+    "fork-coalesce-policies:require-all-nested": "56be93ab1c6bf4e1d23300d432dd96b67baddba78a06203cbe31d09dcc57d6a4",
+    "fork-coalesce-policies:require-all-nested-reopen-after-coalesce": "56be93ab1c6bf4e1d23300d432dd96b67baddba78a06203cbe31d09dcc57d6a4",
+    "fork-coalesce-policies:require-all-select": "e2fa85a9cfa7b6d75f3c907bce0f80c2d142852869e56d90bd8416ab7b532d40",
+    "fork-coalesce-policies:first-union": "f7fcfc363b73e15f3e4620deb14be05febb878c03fd2bf45b4300985964e9aad",
+    "fork-coalesce-policies:first-nested": "5016b228065f4bedf7886c63981ad740f70d9aac2efdf0e7792d11f3ca9e09fc",
+    "fork-coalesce-policies:first-select": "e3b228c9f18bf0b1d0b987c32a146b10649a43191f8c61f59cd3368105b479a4",
+    "fork-coalesce-policies:quorum-union-lost-c": "60c25eaec6e58223fda9d1583c7a7f8ff4bda6766897e86af304a2611c89f1ce",
+    "fork-coalesce-policies:quorum-nested-lost-c": "68f6c476632629d25f3a1a1f9dd83a2ed429ff67275a51a7a6781c100498b127",
+    "fork-coalesce-policies:quorum-select-lost-c": "054bf71508c5dcbd53df3b5b54d9f15eda3d68ae28e0f6c2a3e9e394775a6407",
+    "fork-coalesce-policies:best-effort-union-lost-c": "1f7a4ed54ca175c127458d7e6d02944b3583ff65946a19c10d182e97c015c283",
+    "fork-coalesce-policies:best-effort-nested-lost-c": "d282a7c9bf45972a3cf018833d690f0d40fcd250b87567cd1dc636f6d3f5a81e",
+    "fork-coalesce-policies:best-effort-select-lost-c": "ba81fa35336b713aa138c2a66b395de15a3c37ffcdc0e7f9d54cdc0193147692",
+    "fork-coalesce-policies:require-all-lost-c": "c11ae7f3713cde4bac3f2a7d1ef697aaa0f01335c2f26277bc3e43f043468f4b",
+    "fork-coalesce-policies:quorum-impossible-lost-c": "263fd95086d0868f66f27f32c48db66a9ccdfd3130c5434abd2459d44a447ee5",
+    "fork-coalesce-policies:best-effort-all-lost": "e9b505e383140508ea2bfcdd7766d14e297af2fa2ad942b3cc1f94960f50b28f",
+    "fork-coalesce-policies:first-all-lost": "206b0edbc127e9cf2ae00078e1114a3dbf921c55c9c4bda369cbd4a817f191ce",
+    "fork-coalesce-policies:union-collision-last-wins": "eab66a9736c2c528a6a7970eb20495a437dd87c0f521bc7c01781460733ad7d3",
+    "fork-coalesce-policies:union-collision-first-wins": "43b0773581a770edd999c5401669a4d6702aaf494a890ddd61f34854f7a071a0",
+    "fork-coalesce-policies:union-collision-fail": "cacef8263fedc9af8dd05cbbfe00088c35ee8a1cd31df8bf791b3a6fc357f1f5",
+    "sequential-nested-fork-coalesce:two-sequential-require-all": "cbd4b90f9ddc437c580c3b8c82e7cd6979518b30ab8d7739ce60fccfd87d11c3",
+    "sequential-nested-fork-coalesce:reopen-terminal-publication": "cbd4b90f9ddc437c580c3b8c82e7cd6979518b30ab8d7739ce60fccfd87d11c3",
+    "parallel-coalesces:two-parallel-require-all": "e9c7e997bd4fca45833213a45da6e0a42876d4eeb87f619780a205b67d3e7edb",
+    "parallel-coalesces:resume-after-left-finalize": "e9c7e997bd4fca45833213a45da6e0a42876d4eeb87f619780a205b67d3e7edb",
     "aggregation-immutable-batch:eof-immutable-membership": "0a6a82b9fbe15356ccf0437bf34b72e3324b6884b8990752c05943e0179fb9cb",
     "aggregation-immutable-batch:resume-after-eof-flush-fault": "c72db99d6e9394db19beaa46770fbdd67ef86ae5b0364bf83094b01bd33945d8",
     "row-expansion-parent-child-recovery:json-explode-parent-child": "bf40f9a9fd913518566c36bd27a0530d6edaed40dde67b69642eabacc48716ed",
     "row-expansion-parent-child-recovery:resume-after-child-enqueue": "ebd85363be5af5e19acaa2af087ef5dddc10693fe7ac0674ff960d2d4f94a8e6",
-    "row-union-interleave:two-variant-ab": "8561ba5d8eca7a3003075d15b78fa5e8088f585fb43d8ffb47f8b4e402e7cef5",
-    "row-union-interleave:two-variant-ab-reopen-resume": "8561ba5d8eca7a3003075d15b78fa5e8088f585fb43d8ffb47f8b4e402e7cef5",
+    "row-union-interleave:two-variant-ab": "5761adea6a98cdb9f2e2e36656967c51ccc6a3ab6c7c2fb06bc7d905c2ac7721",
+    "row-union-interleave:two-variant-ab-reopen-resume": "5761adea6a98cdb9f2e2e36656967c51ccc6a3ab6c7c2fb06bc7d905c2ac7721",
     "retry-quarantine-discard-routed-errors:retry-then-success": "add6f84b856bf06915c6275a005bfb4aef5ad50068f7c93038b6b7d99970ab90",
     "retry-quarantine-discard-routed-errors:source-quarantine-routed": "286d04abef045d70a846b65bfc348792ff6242aff237451f30050565d8e5e639",
     "retry-quarantine-discard-routed-errors:transform-discard": "fb4d0c91d4612e6dcb0d9903f097db8b3e50310386811ddaee15d1749de23948",
-    "retry-quarantine-discard-routed-errors:transform-error-route": "d4321f033f305d215563d2bfb62cb190df8a3eff87e10d8ac9805e9e9b45ca71",
+    "retry-quarantine-discard-routed-errors:transform-error-route": "af098c4a7b20248ec0cab2e77fd7b0a7f7afba6c20e71f1e2e2780b129edbfec",
     "retry-quarantine-discard-routed-errors:retry-success-reopen-resume": "add6f84b856bf06915c6275a005bfb4aef5ad50068f7c93038b6b7d99970ab90",
     "sink-write-pending-redrive:write-once": "e8344036a8baf85bba035264683e47f3502d17336db55bef5174c87d468577de",
     "sink-write-pending-redrive:pending-redrive-reopen": "e8344036a8baf85bba035264683e47f3502d17336db55bef5174c87d468577de",
@@ -1392,11 +1406,13 @@ gates:
   - name: first_fork
     input: first_fork_input
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": output}
     fork_to: [branch_a1, branch_a2]
   - name: second_fork
     input: merge_a
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": output}
     fork_to: [branch_b1, branch_b2]
 coalesce:
@@ -1432,16 +1448,19 @@ gates:
   - name: outer_fork
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": fork}
     fork_to: [left_path, right_path]
   - name: left_fork
     input: left_path
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": fork}
     fork_to: [left_a, left_b]
   - name: right_fork
     input: right_path
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": fork}
     fork_to: [right_a, right_b]
 coalesce:
@@ -1609,6 +1628,7 @@ gates:
   - name: route_by_value
     input: routing
     condition: "row['value'] >= 20"
+    on_error: discard
     routes: {"true": accepted, "false": rejected}
 sinks:
   accepted:
@@ -1639,6 +1659,7 @@ gates:
   - name: select_failure_policy
     input: routing
     condition: "row['value'] >= 20"
+    on_error: discard
     routes: {"true": routed_error, "false": discard}
 transforms:
   - name: fail_selected
@@ -1670,6 +1691,7 @@ gates:
   - name: fork_terminals
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [failing, survivor]
 sinks:
@@ -1723,6 +1745,7 @@ gates:
   - name: fork_gate
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [path_a, path_c, path_b]
 transforms:
@@ -1796,6 +1819,7 @@ gates:
   - name: fork_gate
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {"true": fork, "false": discard}
     fork_to: [path_a, path_c, path_b]
 transforms:
@@ -6181,6 +6205,7 @@ def test_b3_routed_transform_error_fixture_keeps_one_exportable_control_disposit
             "input": "select_error",
             "condition": "row['id'] == 1",
             "routes": {"true": "error_in", "false": "discard"},
+            "on_error": "discard",
         }
     ]
     assert fixture["transforms"][0]["on_success"] == fixture["transforms"][0]["on_error"] == "error_output"

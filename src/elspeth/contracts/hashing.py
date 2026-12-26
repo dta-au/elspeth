@@ -166,6 +166,34 @@ def canonical_json_loads(
     )
 
 
+def declared_json(document: object) -> str:
+    """Write a document that is read back as a pipeline, every mapping in the order it is given.
+
+    ``canonical_json`` sorts keys and is for hashes and comparisons. The order in
+    which a pipeline declares its sources and branches decides what it computes,
+    so a stored pipeline is written here and read with :func:`declared_json_loads`.
+    A digest of this text covers the order.
+
+    Characters are written as they are, not as escapes. A document that UTF-8
+    cannot write is refused here, so every text of this function can be encoded.
+
+    Raises:
+        ValueError: If the document holds NaN, Infinity or half of a surrogate pair
+    """
+    text = json.dumps(document, separators=(",", ":"), allow_nan=False, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        # The encoder's own error carries the whole document, so it is not passed on.
+        raise ValueError("The document holds half of a surrogate pair, which UTF-8 cannot write") from None
+    return text
+
+
+def declared_json_loads(text: str) -> Any:
+    """Read text of :func:`declared_json`: the same content and order, every number as it was written."""
+    return json.loads(text, parse_float=_parse_canonical_float_literal, parse_constant=_refuse_non_finite_literal)
+
+
 def stable_hash(obj: Any) -> str:
     """Compute SHA-256 hash of canonical JSON for primitive data.
 

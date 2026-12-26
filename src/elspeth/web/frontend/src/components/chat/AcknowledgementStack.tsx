@@ -112,7 +112,22 @@ export function AcknowledgementStack({
   const compositionState = useSessionStore((s) => s.compositionState);
   const optOut = useInterpretationEventsStore((s) => s.optOut);
 
+  const refreshPending = useInterpretationEventsStore((s) => s.refreshPending);
+
   const pending = usePendingAcknowledgements(sessionId);
+  // Said here, not on the card: the card it is about goes with the reload.
+  const [replacedNotice, setReplacedNotice] = useState<{ sessionId: string; notice: DisplayedError } | null>(null);
+  const shownNotice = replacedNotice?.sessionId === sessionId ? replacedNotice.notice : null;
+
+  function handleCardReplaced(notice: DisplayedError): void {
+    setReplacedNotice({ sessionId, notice });
+    refreshPending(sessionId).catch((err: unknown) => {
+      setReplacedNotice({
+        sessionId,
+        notice: { heading: notice.heading, body: `${notice.body} The current cards could not be loaded: ${describeError(err).body} Reload the session.` },
+      });
+    });
+  }
 
   const [showOptOutConfirm, setShowOptOutConfirm] = useState(false);
   const [optOutInFlight, setOptOutInFlight] = useState(false);
@@ -169,7 +184,13 @@ export function AcknowledgementStack({
     }
   }
 
-  if (pending.length === 0) return null;
+  const noticeLine = shownNotice !== null && (
+    <div role="alert" className="ack-stack-error">
+      <strong className="ack-stack-error-heading">{shownNotice.heading}</strong>
+      <span className="ack-stack-error-body">{shownNotice.body}</span>
+    </div>
+  );
+  if (pending.length === 0) return noticeLine || null;
 
   const count = pending.length;
   const headerText =
@@ -185,6 +206,7 @@ export function AcknowledgementStack({
     >
       {/* DecisionPanel owns announcements; arrival never moves focus. */}
       <p className="ack-stack-header">{headerText}</p>
+      {noticeLine}
 
       <ul className="ack-stack-rows">
         {pending.map((event, index) => (
@@ -203,7 +225,9 @@ export function AcknowledgementStack({
                 if (el != null) sectionRefs.current.set(event.id, el);
                 else sectionRefs.current.delete(event.id);
               }}
+              onCardReplaced={handleCardReplaced}
               onResolved={(newState) => {
+                setReplacedNotice(null);
                 // Wrap to an earlier unresolved row when resolving the last row.
                 const next = pending[index + 1] ?? pending.find((item) => item.id !== event.id);
                 setFocusTargetId(next?.id ?? null);

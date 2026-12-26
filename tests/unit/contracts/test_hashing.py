@@ -8,7 +8,15 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from elspeth.contracts import hashing as contracts_hashing
-from elspeth.contracts.hashing import CANONICAL_VERSION, canonical_json, canonical_json_loads, repr_hash, stable_hash
+from elspeth.contracts.hashing import (
+    CANONICAL_VERSION,
+    canonical_json,
+    canonical_json_loads,
+    declared_json,
+    declared_json_loads,
+    repr_hash,
+    stable_hash,
+)
 from elspeth.core import canonical as core_canonical
 from elspeth.core.canonical import CANONICAL_VERSION as CORE_VERSION
 
@@ -511,3 +519,49 @@ class TestCanonicalJsonLoadsIsTheEncodersInverse:
         assert canonical_json(restored) == text
         # The hook saw every object, inner first, with the numbers already decoded.
         assert seen == [[("y", float(2**60))], [("nested", {"y": float(2**60)}), ("x", float(2**60))]]
+
+
+_JSON_DOCUMENTS = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False, allow_infinity=False) | st.text(),
+    lambda inner: st.lists(inner, max_size=4) | st.dictionaries(st.text(), inner, max_size=4),
+    max_leaves=15,
+)
+
+
+class TestDeclaredJson:
+    """The writer of stored pipeline documents keeps what ``canonical_json`` drops: the order of keys."""
+
+    @given(_JSON_DOCUMENTS)
+    def test_a_document_comes_back_with_its_content_types_and_order(self, document: object) -> None:
+        # repr tells 1 from 1.0 and True, and shows the order of every mapping.
+        text = declared_json(document)
+        assert repr(declared_json_loads(text)) == repr(document)
+        assert declared_json(declared_json_loads(text)) == text
+
+    def test_the_order_is_the_declared_one(self) -> None:
+        assert declared_json({"b": 1, "a": {"d": 2, "c": 3}}) == '{"b":1,"a":{"d":2,"c":3}}'
+
+    @pytest.mark.parametrize("written", ["né", "日本", "😀"], ids=["accent", "Japanese", "emoji"])
+    def test_characters_are_written_as_they_are(self, written: str) -> None:
+        text = declared_json({written: [written]})
+        assert text == f'{{"{written}":["{written}"]}}'
+        assert declared_json_loads(text) == {written: [written]}
+
+    @pytest.mark.parametrize(
+        "document",
+        [{"a": "x\ud800y"}, {"a": ["\udc80"]}, {"\ud800": 1}, {"a": "\ud83d\ude00"}],
+        ids=["value", "in a list", "key", "an emoji in two halves"],
+    )
+    def test_half_of_a_surrogate_pair_is_refused_by_the_writer(self, document: object) -> None:
+        with pytest.raises(ValueError, match="half of a surrogate pair"):
+            declared_json(document)
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+    def test_a_number_that_json_does_not_have_is_refused_by_the_writer(self, value: float) -> None:
+        with pytest.raises(ValueError, match="not JSON compliant"):
+            declared_json({"a": value})
+
+    @pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", "1e999", "{"])
+    def test_a_number_that_json_does_not_have_is_refused_by_the_reader(self, text: str) -> None:
+        with pytest.raises(json.JSONDecodeError):
+            declared_json_loads(text)

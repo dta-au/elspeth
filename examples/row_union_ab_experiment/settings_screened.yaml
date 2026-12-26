@@ -55,6 +55,8 @@ gates:
   routes:
     'true': to_fork
     'false': screened_out
+  # The source requires an integer baseline_quality.
+  on_error: discard
 
 - name: variant_fork
   input: to_fork
@@ -65,6 +67,7 @@ gates:
   fork_to:
     - control_branch
     - treatment_branch
+  on_error: discard
 
 transforms:
 - name: tag_control

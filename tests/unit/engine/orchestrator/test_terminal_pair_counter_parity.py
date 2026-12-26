@@ -27,7 +27,7 @@ from elspeth.contracts.audit import TokenOutcome
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.results import FailureInfo
-from elspeth.core.landscape.rejected_rows import RefusedRejectedRows
+from elspeth.core.landscape.rejected_rows import RefusedFailedRows
 from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.counter_classification import (
     TERMINAL_PAIR_COUNTER_EFFECTS,
@@ -119,8 +119,8 @@ class _FakeRunStatusProjection:
     def count_failed_collector_groups(self, run_id: str) -> int:
         return 0
 
-    def count_refused_rejected_rows(self, run_id: str) -> RefusedRejectedRows:
-        return RefusedRejectedRows(on_fallback=0, discarded=0)
+    def count_refused_failed_rows(self, run_id: str) -> RefusedFailedRows:
+        return RefusedFailedRows(on_fallback=0, rejected_by_source=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,14 +288,16 @@ class TestReconcileMatchesTable:
             outcome=pair[0], path=pair[1], error_hash=error_hash, join_group_id=("join-1" if pair[1] is TerminalPath.COALESCED else None)
         )
 
-        # Where a row its source rejected went changes nothing about that end; a discard brings its own failure.
-        # Every other row that a fallback took is in no count but that one.
-        kept = pair == (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+        # A row that had failed before stays failed on a fallback, and a discard brings its own failure.
+        # What its source found stays too. Every other row that a fallback took is in no count but that one.
+        expected = {
+            (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE): ExecutionCounters(rows_failed=2, rows_quarantined=3),
+            (TerminalOutcome.FAILURE, TerminalPath.ON_ERROR_ROUTED): ExecutionCounters(rows_failed=2),
+        }.get(pair, ExecutionCounters(rows_sent_to_fallback=2))
         diversions = DiversionCounts(discard_mode=1, failsink_mode=2)
 
         reconcile_sink_write_diversions(counters, sink_name=_SINK, pending_outcome=pending, diversions=diversions)
 
-        expected = ExecutionCounters(rows_failed=2, rows_quarantined=3) if kept else ExecutionCounters(rows_sent_to_fallback=2)
         _assert_governed_fields_match(counters, expected, context=f"reconcile {pair!r}")
 
     @pytest.mark.parametrize(

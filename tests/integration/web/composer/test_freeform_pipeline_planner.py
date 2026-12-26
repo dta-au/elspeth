@@ -165,6 +165,7 @@ def _routing_terminal_response(data_dir: Path, session_id: str, *, condition: st
         {
             "id": "route_amount",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "rows",
             "condition": condition,
             "routes": ({"true": "fork", "false": "fork"} if condition == "True" else {"true": "high_value", "false": "standard"}),

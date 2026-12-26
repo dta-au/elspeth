@@ -58,6 +58,7 @@ gates:
   fork_to:
     - path_a
     - path_b
+  on_error: discard
 
 # Route merged results to output sink
 - name: route_output
@@ -66,6 +67,7 @@ gates:
   routes:
     'true': output
     'false': output
+  on_error: discard
 
 coalesce:
 - name: merge_results

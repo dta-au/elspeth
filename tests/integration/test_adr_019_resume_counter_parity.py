@@ -283,6 +283,7 @@ def test_derive_rows_processed_fork_counts_source_rows_not_leaves() -> None:
         name="fork_gate",
         input="gate_in",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "sink_a"},
         fork_to=["sink_a", "sink_b"],
     )
@@ -595,6 +596,7 @@ def _build_quorum_timeout_coalesce(clock, rows, *, shutdown_event=None, interrup
         name="fork_gate",
         input="fork_input",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "fork"},
         fork_to=["agg_branch", "direct_branch"],
     )

@@ -118,7 +118,7 @@ In this minimal example both paths carry the same data. The real power emerges i
 
 ## Key Concepts
 
-- **Fork gate**: `routes: {true: fork}` with `fork_to: [path_a, path_b]` duplicates each row
+- **Fork gate**: `routes: {"true": fork}` with `fork_to: [path_a, path_b]` duplicates each row. The constant condition reads no fields, so use `on_error: discard`
 - **Token lineage**: Each forked token gets its own `token_id` with parent recorded for audit
 - **Pre-fork transforms**: Shared processing (like truncation) happens before the fork
 - **Post-coalesce routing**: The coalesce name (`merge_results`) becomes a connection for downstream gates

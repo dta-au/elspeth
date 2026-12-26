@@ -192,7 +192,9 @@ describe("AcknowledgementCard — per-kind copy", () => {
     renderCard(
       makeEvent({
         kind: "pipeline_decision",
+        user_term: "drop_raw_html_fields",
         llm_draft: "Drop the scraped raw HTML before saving the JSON output.",
+        decision: { shown_by_value: false, facts: [], llm_gave_text: true },
       }),
       { stepLabel: "Output", showAmend: false },
     );
@@ -200,7 +202,93 @@ describe("AcknowledgementCard — per-kind copy", () => {
     expect(screen.getByText(/drop the scraped raw html/i)).toBeTruthy();
     expect(
       screen.getByRole("button", { name: /acknowledge the pipeline decision/i }),
-    ).toBeTruthy();
+    ).not.toHaveAttribute("aria-disabled");
+  });
+
+  describe("a decision shown by its values", () => {
+    const GATE_MATTER = {
+      shown_by_value: true,
+      facts: [
+        { name: "condition" as const, value: "row['score'] >= 50", label: null },
+        { name: "route" as const, value: "discard", label: "false" },
+        { name: "route" as const, value: "main", label: "true" },
+        { name: "on_error" as const, value: "failed_rows", label: null },
+      ],
+      llm_gave_text: true,
+    };
+    const gateEvent = (overrides: Partial<InterpretationEvent> = {}) =>
+      makeEvent({
+        kind: "pipeline_decision",
+        user_term: "gate_condition_authored",
+        llm_draft: "Use 80 as cutoff.",
+        decision: GATE_MATTER,
+        ...overrides,
+      });
+
+    it("shows condition and routes from the draft before the LLM's words", () => {
+      renderCard(gateEvent(), { showAmend: false });
+      const facts = screen.getByText("row['score'] >= 50").closest("dl")!;
+      expect(within(facts).getByText("When true, rows go to").nextElementSibling).toHaveTextContent("main");
+      expect(within(facts).getByText("When false, rows go to").nextElementSibling).toHaveTextContent("discard");
+      const words = screen.getByText("The LLM wrote: Use 80 as cutoff.");
+      expect(facts.compareDocumentPosition(words) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it.each([
+      ["failed_rows", "failed_rows"],
+      ["discard", "no output (discard)"],
+    ])("says where rows go that the gate cannot route: %s", (value, shown) => {
+      const facts = [...GATE_MATTER.facts.slice(0, -1), { name: "on_error" as const, value, label: null }];
+      renderCard(gateEvent({ decision: { ...GATE_MATTER, facts } }), { showAmend: false });
+      expect(screen.getByText("Rows it cannot route go to").nextElementSibling).toHaveTextContent(shown);
+    });
+
+    it("says that the LLM gave no reason instead of showing the marker", () => {
+      renderCard(
+        gateEvent({ llm_draft: "(no text from the LLM)", decision: { ...GATE_MATTER, llm_gave_text: false } }),
+        { showAmend: false },
+      );
+      expect(screen.getByText("The LLM gave no reason for this decision.")).toBeTruthy();
+      expect(screen.queryByText(/the llm wrote/i)).toBeNull();
+      expect(screen.queryByText(/no text from the llm/i)).toBeNull();
+    });
+
+    it("goes by what the server says, not by the name of the decision", () => {
+      renderCard(gateEvent({ user_term: "gate_condition_authored " }), { showAmend: false });
+      expect(screen.getByText("row['score'] >= 50")).toBeTruthy();
+      expect(screen.getByText("The LLM wrote: Use 80 as cutoff.")).toBeTruthy();
+    });
+
+    it("cannot be acknowledged when the server does not know the decision", async () => {
+      renderCard(gateEvent({ user_term: "another_decision", decision: null }), { showAmend: false });
+      const accept = screen.getByRole("button", { name: /acknowledge the pipeline decision/i });
+      expect(accept).toHaveAttribute("aria-disabled", "true");
+      await userEvent.click(accept);
+      expect(api.resolveInterpretation).not.toHaveBeenCalled();
+    });
+
+    it("says what the step lacks when the server finds nothing to accept", async () => {
+      vi.mocked(api.resolveInterpretation).mockRejectedValue({
+        status: 422,
+        error_type: "interpretation_decision_values_missing",
+        detail: "Step 'g' has no condition, so there is nothing to accept yet.",
+      });
+      renderCard(gateEvent(), { showAmend: false });
+      await userEvent.click(screen.getByRole("button", { name: /acknowledge the pipeline decision/i }));
+      expect(await screen.findByText(/step 'g' has no condition/i)).toBeTruthy();
+    });
+
+    it.each([
+      ["no values in the draft", { shown_by_value: true, facts: [], llm_gave_text: true }],
+      ["no matter at all", null],
+    ])("cannot be acknowledged with %s", async (_label, decision) => {
+      renderCard(gateEvent({ decision }), { showAmend: false });
+      const accept = screen.getByRole("button", { name: /acknowledge the pipeline decision/i });
+      expect(accept).toHaveAttribute("aria-disabled", "true");
+      expect(accept).toHaveAccessibleDescription(/current values of this step are not available/i);
+      await userEvent.click(accept);
+      expect(api.resolveInterpretation).not.toHaveBeenCalled();
+    });
   });
 
   it("pipeline_decision: strips a trailing [user_term: ...] annotation from the draft", () => {
@@ -263,7 +351,7 @@ describe("AcknowledgementCard — source data contract", () => {
   it("renders the demanded fields, the commitment framing, and the fail-closed consequence", () => {
     renderCard(
       makeDataContractEvent({
-        contract_version: 2,
+        contract_version: 3,
         kind: "source_data_contract",
         demanded_fields: ["colour", "size"],
         sample_header: ["colour", "extra"],
@@ -278,14 +366,13 @@ describe("AcknowledgementCard — source data contract", () => {
     expect(
       screen.getByText(/whatever you feed this pipeline/i),
     ).toBeTruthy();
-    // A broken acknowledged producer guarantee is a Tier-1 declaration
-    // violation, distinct from Tier-3 source validation quarantine.
+    // A row that breaks the promise costs that row, never the run.
+    expect(screen.getByText(/the value may be empty/i)).toBeTruthy();
+    expect(screen.getByText(/a row without one is rejected/i)).toBeTruthy();
     expect(
-      screen.getByText(/both its data and emitted schema contract/i),
+      screen.getByText(/the run continues with the other rows/i),
     ).toBeTruthy();
-    expect(screen.getByText(/the run stops/i)).toBeTruthy();
-    expect(screen.getByText(/source data-contract failure/i)).toBeTruthy();
-    expect(screen.queryByText(/the run continues/i)).toBeNull();
+    expect(screen.queryByText(/the run stops/i)).toBeNull();
     expect(
       screen.getByRole("button", {
         name: /acknowledge the source data contract/i,
@@ -296,7 +383,7 @@ describe("AcknowledgementCard — source data contract", () => {
   it("warns per demanded field the sample does not show", () => {
     renderCard(
       makeDataContractEvent({
-        contract_version: 2,
+        contract_version: 3,
         kind: "source_data_contract",
         demanded_fields: ["colour", "size"],
         sample_header: ["colour", "extra"],
@@ -321,7 +408,7 @@ describe("AcknowledgementCard — source data contract", () => {
   it("notes when no sample was available", () => {
     renderCard(
       makeDataContractEvent({
-        contract_version: 2,
+        contract_version: 3,
         kind: "source_data_contract",
         demanded_fields: ["colour"],
         sample_header: null,
@@ -348,18 +435,18 @@ describe("AcknowledgementCard — source data contract", () => {
   });
 
   it.each([
-    ["legacy version", { contract_version: 1, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [] }],
-    ["wrong kind", { contract_version: 2, kind: "invented_source", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [] }],
-    ["missing field", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null }],
-    ["malformed sample", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: 42, missing_from_sample: [] }],
-    ["empty demand", { contract_version: 2, kind: "source_data_contract", demanded_fields: [], sample_header: null, missing_from_sample: [] }],
-    ["unsorted demand", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["size", "colour"], sample_header: null, missing_from_sample: [] }],
-    ["duplicate demand", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour", "colour"], sample_header: null, missing_from_sample: [] }],
-    ["sample miss omitted", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: [], missing_from_sample: [] }],
-    ["no sample has miss", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: ["colour"] }],
-    ["malformed misses", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [1] }],
-    ["miss is not demanded", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: ["size"] }],
-    ["extra field", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [], extra: true }],
+    ["legacy version", { contract_version: 2, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [] }],
+    ["wrong kind", { contract_version: 3, kind: "invented_source", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [] }],
+    ["missing field", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null }],
+    ["malformed sample", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: 42, missing_from_sample: [] }],
+    ["empty demand", { contract_version: 3, kind: "source_data_contract", demanded_fields: [], sample_header: null, missing_from_sample: [] }],
+    ["unsorted demand", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["size", "colour"], sample_header: null, missing_from_sample: [] }],
+    ["duplicate demand", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour", "colour"], sample_header: null, missing_from_sample: [] }],
+    ["sample miss omitted", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: [], missing_from_sample: [] }],
+    ["no sample has miss", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: ["colour"] }],
+    ["malformed misses", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [1] }],
+    ["miss is not demanded", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: ["size"] }],
+    ["extra field", { contract_version: 3, kind: "source_data_contract", demanded_fields: ["colour"], sample_header: null, missing_from_sample: [], extra: true }],
   ])("rejects %s instead of rendering a degraded acknowledgement", (_label, payload) => {
     expect(parseDataContractDraft(JSON.stringify(payload))).toBeNull();
   });

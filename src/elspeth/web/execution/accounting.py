@@ -14,7 +14,7 @@ from elspeth.contracts.audit import _TERMINAL_PAIR_FIELD_CONSTRAINTS, DISCARD_SI
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, _NON_TERMINAL_PATHS, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.rejected_rows import refused_rejected_rows
+from elspeth.core.landscape.rejected_rows import discarded_by_source, refused_failed_rows
 from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
@@ -25,7 +25,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.landscape.terminal_transform_failures import failed_collector_groups
 from elspeth.web.config import WebSettings
-from elspeth.web.execution.discard_summary import DISCARD_DESTINATION, _sqlite_database_file_missing, _unique_run_ids
+from elspeth.web.execution.discard_summary import _sqlite_database_file_missing, _unique_run_ids
 from elspeth.web.execution.schemas import (
     RunAccounting,
     RunAccountingCorruption,
@@ -346,8 +346,7 @@ def load_run_accounting_map_from_db(
                     ),
                 )
             )
-            .where(validation_errors_table.c.run_id.in_(present_run_ids))
-            .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+            .where(discarded_by_source(present_run_ids))
             .group_by(validation_errors_table.c.run_id, rejected_source_name)
         )
         for run_id, rejected_source, count in conn.execute(rejected_stmt):
@@ -413,17 +412,19 @@ def load_run_accounting_map_from_db(
                 discarded[run_id] += value
 
         # The stored outcome of a row that its output refused does not say that
-        # its source had rejected it; the run totals count such a row as failed
-        # and quarantined, from this same query. A discarded one is failed and
-        # discarded already: ``quarantined`` and ``discarded`` are two subsets of
-        # the failed tokens that can hold the same row, so they are never added.
-        refused = refused_rejected_rows(present_run_ids).subquery("refused_rejected_rows")
-        refused_stmt = select(refused.c.run_id, refused.c.outcome, func.count().label("count")).group_by(
-            refused.c.run_id, refused.c.outcome
+        # it had failed before, at its source or at a step; the run totals count
+        # such a row as failed, and as quarantined if its source rejected it,
+        # from this same query. A discarded one is failed and discarded already:
+        # ``quarantined`` and ``discarded`` are two subsets of the failed tokens
+        # that can hold the same row, so they are never added.
+        refused = refused_failed_rows(present_run_ids).subquery("refused_failed_rows")
+        refused_stmt = select(refused.c.run_id, refused.c.outcome, refused.c.rejected_by_source, func.count().label("count")).group_by(
+            refused.c.run_id, refused.c.outcome, refused.c.rejected_by_source
         )
-        for run_id_value, outcome, count in conn.execute(refused_stmt):
+        for run_id_value, outcome, rejected_by_source, count in conn.execute(refused_stmt):
             run_id, value = str(run_id_value), int(count)
-            quarantined[run_id] += value
+            if rejected_by_source:
+                quarantined[run_id] += value
             if outcome == TerminalOutcome.TRANSIENT.value:
                 structural_tokens[run_id] -= value
                 failed_tokens[run_id] += value

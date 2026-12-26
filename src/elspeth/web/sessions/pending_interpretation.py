@@ -38,6 +38,8 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    STANDING_PIPELINE_DECISION_USER_TERMS,
+    DecisionValuesMissingError,
     InterpretationRequirement,
     approved_prompt_artifact_hash_from_options,
     current_source_data_contract_demand,
@@ -45,6 +47,7 @@ from elspeth.web.interpretation_state import (
     multi_query_prompt_surface_from_options,
     parse_interpretation_requirements,
     pipeline_decision_artifact_hash,
+    pipeline_decision_facts,
     prompt_review_anchor_hash_from_options,
     prompt_review_draft_from_options,
     prompt_structure_hash_from_options,
@@ -63,6 +66,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateRecord,
     CompositionValidationError,
+    InterpretationDecisionValuesMissingError,
     InterpretationDraftMismatchError,
     InterpretationNodeMissingError,
     InterpretationNodePluginMutatedError,
@@ -280,6 +284,21 @@ def _pipeline_decision_artifact_hash_from_state_record(
         context="_pipeline_decision_artifact_hash_from_state_record",
     )
     return pipeline_decision_artifact_hash(target, all_nodes_spec, user_term=user_term)
+
+
+def _require_decision_values(state_record: CompositionStateRecord, *, affected_node_id: str, user_term: str) -> None:
+    """Refuse to accept a decision whose card had not every value to show."""
+    if user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
+        return
+    target, all_nodes = _find_node_spec_from_state_record(
+        state_record,
+        affected_node_id=affected_node_id,
+        context="resolve_interpretation_event",
+    )
+    try:
+        pipeline_decision_facts(target, all_nodes, user_term=user_term)
+    except DecisionValuesMissingError as exc:
+        raise InterpretationDecisionValuesMissingError(component_id=exc.component_id, missing=exc.missing) from exc
 
 
 def _validate_pipeline_decision_semantics_from_state_record(
@@ -1431,6 +1450,7 @@ def _resolve_pipeline_decision_review(
         raise InterpretationPlaceholderConsumedError(
             "resolve_interpretation_event: pipeline_decision event draft does not match the node review requirement draft"
         )
+    _require_decision_values(state_record, affected_node_id=affected_node_id, user_term=user_term)
     _validate_pipeline_decision_semantics_from_state_record(
         state_record,
         affected_node_id=affected_node_id,
@@ -1573,11 +1593,9 @@ def _resolve_source_data_contract(
       long after bind), so a pending row need not pre-exist on the source.
 
     Resolution stamps the demand into ``schema.guaranteed_fields`` (observed
-    mode preserved — participate-but-open), which is what ADR-016's
-    ``SourceGuaranteedFieldsContract`` then enforces per-row at runtime. A
-    valid source row that breaks the producer guarantee records a FAILED token
-    and source-node state before the Tier-1 violation aborts the run. Rows
-    quarantined during source validation never reach that boundary check.
+    mode preserved — participate-but-open), which the source then enforces
+    per row: a row without a promised field is rejected like any invalid row
+    of that source, and the run goes on (ADR-016).
     """
     reviewed_fields = parse_source_data_contract_accepted_fields(llm_draft)
     source_name = source_name_from_component_id(affected_node_id)

@@ -75,6 +75,7 @@ gates:
   - name: split
     input: gate_in
     condition: "row['dest'] == 'aux'"
+    on_error: discard
     routes:
       'true': aux
       'false': out
@@ -181,10 +182,12 @@ gates:
   - name: direct
     input: first
     condition: "row['dest'] == 'aux'"
+    on_error: discard
     routes: {{'true': aux, 'false': second}}
   - name: split
     input: second
     condition: "row['dest'] == 'out'"
+    on_error: discard
     routes: {{'true': out, 'false': out2}}
 sinks:
 """

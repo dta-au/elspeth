@@ -148,7 +148,8 @@ def test_publication_guard_accepts_new_validated_caller() -> None:
     source = f"""
 from {ADMISSION} import admit_source_row
 def publish(self, row, schema, builder, contract, resolution):
-    accepted = admit_source_row(row, schema_config=schema, builder=builder,
+    accepted = admit_source_row(row, schema_config=schema, guaranteed_fields=frozenset(),
+                                source_written_fields=frozenset(), builder=builder,
                                 contract=contract, resolution=resolution, infer_sparse=True,
                                 source_row_index=0)
     self._field_resolution = accepted.resolution

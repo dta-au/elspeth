@@ -70,7 +70,7 @@ def _amended_approved_state(*, pending_audience: bool = False, literal_prefix: s
     state = state.with_node(replace(state.nodes[0], options=options))
     # The real reconciler derives the current artifact even when another
     # required review remains pending; that digest does not admit execution.
-    return reconcile_authoritative_reviews(state, state)
+    return reconcile_authoritative_reviews(state, state, turn_start=None)
 
 
 @pytest.mark.parametrize("pending_audience", [False, True])
@@ -384,7 +384,7 @@ def test_term_is_carried_across_a_wording_edit_only_when_the_prompt_review_reope
     previous = state.with_node(replace(state.nodes[0], options=options))
     proposed = state.with_node(replace(state.nodes[0], options=edited_options))
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed).nodes[0].options
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None).nodes[0].options
 
     rows = {row["id"]: row for row in reconciled["interpretation_requirements"]}
     stored = next(row for row in options["interpretation_requirements"] if row["id"] == "category")
@@ -419,7 +419,7 @@ def test_structured_prompt_beside_a_file_held_system_prompt_carries_its_term_acr
     previous = state.with_node(replace(state.nodes[0], options=options))
     proposed = state.with_node(replace(state.nodes[0], options=edited_options))
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed).nodes[0].options
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None).nodes[0].options
 
     rows = {row["id"]: row for row in reconciled["interpretation_requirements"]}
     assert rows["category"] == next(row for row in options["interpretation_requirements"] if row["id"] == "category")
@@ -644,7 +644,7 @@ def test_replacing_a_prompt_whose_only_slot_is_pending() -> None:
     category.update(status="pending", event_id=None, accepted_value=None, resolved_prompt_template_hash=None)
     del options["approved_prompt_artifact_hash"]
     state = state.with_node(replace(state.nodes[0], options=options))
-    state = reconcile_authoritative_reviews(state, state)
+    state = reconcile_authoritative_reviews(state, state, turn_start=None)
     assert next(row for row in state.nodes[0].options["interpretation_requirements"] if row["id"] == "category")["status"] == "pending"
 
     result = execute_tool("patch_node_options", _replace_call("patch_node_options", state), state, _mock_catalog())
@@ -737,7 +737,7 @@ def _two_structured_nodes() -> CompositionState:
         row["user_term"] = row["user_term"].replace("code_themes", "second")
     second = replace(first, id="second", input="themes_out", on_success="main", options=second_options)
     state = state.with_node(replace(first, on_success="themes_out")).with_node(second)
-    return reconcile_authoritative_reviews(state, state)
+    return reconcile_authoritative_reviews(state, state, turn_start=None)
 
 
 @pytest.mark.parametrize("writer", _WRITERS)

@@ -213,7 +213,7 @@ Option B. Trainer builds alongside on the projector, half a step ahead.
 
 **Slide 9 — The task.**
 - Input: 8 transactions (`id, name, amount, category`)
-- Rule: amount > 1000 → `high_values.csv`; everything else → `normal.csv`
+- Rule: amount > 1000 → `high_values.csv`; amount ≤ 1000 → `normal.csv`
 - Bonus outcome: afterwards, ask "why did Bob's $1500 go to high_values?" and get an answer.
 
 **Slide 10 — Steps (leave this up while they work).**
@@ -223,7 +223,8 @@ Option B. Trainer builds alongside on the projector, half a step ahead.
 
    > Use the uploaded transactions CSV as the source. Build a pipeline that
    > routes rows with amount > 1000 to a high_values CSV output and all other
-   > rows to a normal CSV output. Validate it before running.
+   > rows to a normal CSV output. Send rows the gate cannot route to a gate_errors
+   > CSV output. Validate it before running.
 
 4. Inspect the graph and versioned change. If asked for field types: `id: int`, `name: str`, `amount: int`, `category: str`.
 5. Resolve any pending review cards; accept or reject a pipeline proposal if one remains pending.
@@ -245,14 +246,14 @@ appears — that is Segment 4's topic, tell them to read it and `Acknowledge`;
 and uses your stored credentials".
 
 **Slide 12 — The graph.**
-- `Graph` tab: one source, one gate, two sinks. Click a node → `<id> config`, `Settings`, `Connections & schema`.
+- `Graph` tab: one source, one gate, three sinks. Click a node → `<id> config`, `Settings`, `Connections & schema`.
 - Node label ends with its state: "passed validation" / "has warnings" / "has validation errors" / "not yet validated"
 - `Focus graph` (or `Ctrl+Shift+G`) for a full-screen view
 
 **Slide 13 — The spec.**
 - `Spec` tab: `Sources` / `Nodes` / `Outputs`, each with a one-sentence description
 - Routing in plain English: "Reads from", "Then", "Routes", "Rows failing validation"
-- "dropped (recorded in the audit trail)" — even a discard is evidence
+- Every gate needs `on_error`. Here `gate_errors` keeps the original values of any row the gate cannot route.
 
 *Notes.* The Spec tab is what a reviewer who does not read YAML reads. Point at
 the `Routes` line on the gate: `'true' → high_values`, `'false' → output`.
@@ -284,13 +285,13 @@ Short, spoken over their finished runs.
 - `Outputs`: every artefact with type, name, size, and a short content hash
 - `Runs (n)` opens the history drawer
 
-*Notes.* Ask them to find the count 4 / 4 across the two sinks. Then: "The
+*Notes.* Ask them to find the count 4 / 4 across the two successful routes. Then: "The
 content hash is how you prove, later, that the file an auditor holds is the
 file this run wrote."
 
 **Slide 17 — Two vocabularies you now own.**
 - Structure: **source**, **transform**, **gate**, **sink** (the UI says **Output**), **edge** / connection, **node**
-- Discard vs quarantine: `discard` drops the row but records it; a production pipeline routes failures to a quarantine sink for review instead
+- Discard vs quarantine: `discard` sends the row to no output but records it; a production pipeline routes failures to a quarantine sink for review instead
 - The word **fork** will mean two things later — a pipeline branch, and forking a chat message. Always say which.
 
 ---
@@ -432,8 +433,8 @@ never block Run.
 *Notes.* One nuance worth saying: tiers follow the *data flow*, not the plugin.
 An LLM in the middle of your graph creates a fresh Tier-3 boundary the moment
 the model answers. Source validation uses its configured failure route so other
-rows can continue. A row that contradicts an acknowledged producer guarantee
-instead records failed boundary evidence and stops the run.
+rows can continue. That includes a row without a column that you promised on a
+data-contract card.
 
 **Slide 31 — After the run: what survives, and for how long.**
 - Run accounting closes the books: every row reached exactly one terminal outcome, or the run says so (`Audit closure`)
