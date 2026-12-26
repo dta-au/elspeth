@@ -3790,23 +3790,11 @@ async def run_tool_batch(
                 last_validation = None
             state = result.updated_state
             last_runtime_preflight = result.runtime_preflight or last_runtime_preflight
-        # Mark the (plugin_type, plugin_name) pair as
-        # schema-loaded for this session when a get_plugin_schema
-        # call returned a discovery success. The per-turn system
-        # context renders this set as
-        # ``composer_progress.schemas_loaded_this_session`` so
-        # the model can compute its own schemas_gap without
-        # re-introspecting plugins it has already seen. See
-        # ``SchemaDisclosureTracker.mark_plugin_schema_loaded`` and
-        # ``prompts.build_context_string``.
-        #
-        # Lifted from the prior inline compose-loop body into the
-        # extracted ``_dispatch_tool_batch`` helper as part of the
-        # parallel decomposition (commit f918f4269). The RC5.2
-        # commit that introduced this tracker explicitly anticipated
-        # the lift in its message: "the single line that will need
-        # lift-and-shift into ``dispatch_tools`` when the parallel
-        # ``_compose_loop`` decomposition lands".
+        # After a successful get_plugin_schema call the plugin counts as loaded
+        # for this session. The per-turn context lists the loaded plugins as
+        # ``schemas_loaded_this_session`` and builds the request's schema
+        # evidence from them; ``schemas_gap`` is what the state refers to
+        # without that evidence. See ``prompts.build_context_string``.
         if tool_name == "get_plugin_schema" and result.success:
             schema_arguments = prepared_discovery.bound.arguments if prepared_discovery is not None else None
             if not isinstance(schema_arguments, GetPluginSchemaArgumentsModel):
