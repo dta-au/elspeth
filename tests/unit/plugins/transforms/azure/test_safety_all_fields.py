@@ -310,6 +310,26 @@ def test_finding_in_joined_text_names_top_level_field(plugin_type: AzureSafetyTr
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
+def test_finding_in_a_middle_field_ends_the_row(plugin_type: AzureSafetyTransformType) -> None:
+    row = {"first": "one", "second": "two", "third": "three"}
+    ctx = make_context(state_id="state-middle-field")
+    with contextmanager(_patch_httpx_client)() as client:
+        client.post.side_effect = [_answer(plugin_type), _answer(plugin_type, blocked=True), _answer(plugin_type)]
+        transform: AzureSafetyTransform = plugin_type(_azure_options(plugin_type))
+        transform.on_start(ctx)
+        try:
+            result = transform._process_single_with_state(make_pipeline_row(row), "state-middle-field", ctx=ctx)
+            texts = [_submitted_text(request_call.kwargs["json"]) for request_call in client.post.call_args_list]
+        finally:
+            transform.close()
+
+    assert result.status == "error"
+    assert result.reason is not None
+    assert result.reason["field"] == "second"
+    assert texts == ["one", "two"]
+
+
+@pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
 @pytest.mark.parametrize(
     ("mode", "length"),
     [
