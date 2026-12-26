@@ -281,6 +281,40 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
   });
 });
 
+describe("AcknowledgementStack — a card whose pipeline changed", () => {
+  const replaced = {
+    status: 409,
+    error_type: "interpretation_superseded",
+    detail: "The pipeline changed since this card was made.",
+  };
+
+  it("says so and shows the current card in its place", async () => {
+    seedPending([makeEvent("old", { llm_draft: "earlier words" })]);
+    vi.mocked(api.resolveInterpretation).mockRejectedValueOnce(replaced);
+    vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce([makeEvent("new", { llm_draft: "current words" })]);
+    render(<AcknowledgementStack sessionId={SID} />);
+
+    await userEvent.click(screen.getByRole("button", { name: /acknowledge/i }));
+
+    expect(await screen.findByText(/current words/)).toBeTruthy();
+    expect(screen.queryByText(/earlier words/)).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(/pipeline changed since this card was made/i);
+    expect(screen.queryByText(/already resolved/i)).toBeNull();
+  });
+
+  it("still says so when no decision is needed any more", async () => {
+    seedPending([makeEvent("old")]);
+    vi.mocked(api.resolveInterpretation).mockRejectedValueOnce(replaced);
+    vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce([]);
+    render(<AcknowledgementStack sessionId={SID} />);
+
+    await userEvent.click(screen.getByRole("button", { name: /acknowledge/i }));
+
+    await waitFor(() => expect(screen.queryByTestId("acknowledgement-card")).toBeNull());
+    expect(screen.getByRole("alert")).toHaveTextContent(/pipeline changed since this card was made/i);
+  });
+});
+
 describe("AcknowledgementStack — prompt card from the stored snapshot", () => {
   // The verifier's two-tab sequence (verify-A A1): this tab still holds v5,
   // where system_prompt is "A"; another tab moved the server to v6 ("B") and

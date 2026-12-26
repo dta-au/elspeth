@@ -169,6 +169,36 @@ export function isInterpretationKind(value: unknown): value is InterpretationKin
  * preserves the wire contract so narrowing works inside the component
  * switch.
  */
+/**
+ * One value an open decision is about, as it stands in the draft of its card.
+ * Mirrors `DecisionFactResponse` in src/elspeth/web/sessions/schemas.py.
+ */
+export interface DecisionFact {
+  name:
+    | "condition"
+    | "route"
+    | "fork_to"
+    | "abuse_contact"
+    | "scraping_reason"
+    | "allowed_hosts"
+    | "llm_step"
+    | "step_before";
+  value: string;
+  /** The route's name, or the plugin of a step before; null otherwise. */
+  label: string | null;
+}
+
+/**
+ * What an open decision card puts before the user. The facts come from the
+ * draft, never from the LLM's text. Empty facts: the draft does not state the
+ * values, and the card offers no acknowledgement.
+ */
+export interface DecisionMatter {
+  facts: DecisionFact[];
+  /** False when `llm_draft` holds only the marker for a missing text. */
+  llm_gave_text: boolean;
+}
+
 export interface InterpretationEvent {
   id: string;
   session_id: string;
@@ -183,6 +213,10 @@ export interface InterpretationEvent {
   // specific surfaced assumption.
   kind: InterpretationKind | null;
   llm_draft: string | null;
+  // Open gate, web request and prompt shield decisions from the list response
+  // carry it. The server always sends the key; it is optional here because
+  // the other kinds never have one.
+  decision?: DecisionMatter | null;
   // Null until the row is resolved and for session-marker/no-surfaces
   // rows; non-null on surface-specific opt-out rows (= the baked draft).
   accepted_value: string | null;

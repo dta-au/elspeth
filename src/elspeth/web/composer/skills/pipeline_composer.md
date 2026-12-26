@@ -1249,7 +1249,9 @@ a gate:
   `request_interpretation_review(kind="pipeline_decision", ...)` for it. That
   term is valid ONLY on a gate node, and its review pins the gate's `condition`
   and every route destination, so a later silent re-cut of the threshold or an
-  inverted route re-stages the card instead of executing unreviewed.
+  inverted route re-stages the card instead of executing unreviewed. Leaving
+  the requirement out of a later write does not settle it; only the user does,
+  on the card.
 - State the gate's condition and each route's destination in your stage reply,
   in the user's terms, so the routing decision is visible before review.
 

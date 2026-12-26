@@ -196,4 +196,4 @@ def test_t12_prompt_review_is_derived_from_llm_options(tmp_path: Path) -> None:
     del gate_options[KEY]
     proposed = gate_state.with_node(replace(gate, options=gate_options))
     reconciled = reconcile_authoritative_reviews(gate_state, proposed)
-    assert KEY not in reconciled.nodes[0].options
+    assert deep_thaw(reconciled.nodes[0].options)[KEY] == deep_thaw(gate.options)[KEY]

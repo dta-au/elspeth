@@ -4052,6 +4052,11 @@ class ToolContext:
         return self.require_explicit_file_sink_policy or self.data_dir is not None or self.mcp_root_authority is not None
 
     @property
+    def turn_start_state(self) -> CompositionState | None:
+        """The draft this user turn started from, for every caller that has a turn."""
+        return self.baseline if self.baseline_kind == "request_start" else None
+
+    @property
     def executing_proposal_id(self) -> str | None:
         origin = self.effect_origin
         return str(origin.proposal_id) if type(origin) is ProposalAcceptance else None
