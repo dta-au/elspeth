@@ -286,9 +286,11 @@ Forks are triggered by gates. A gate returns `RoutingAction.fork_to_paths(["path
 ```yaml
 gates:
   - name: parallel_analysis
+    input: raw_data
     condition: "True"            # Always fork
     routes:
       "true": fork               # Special keyword triggers fork
+      "false": fork
     fork_to:
       - sentiment_path
       - entity_path

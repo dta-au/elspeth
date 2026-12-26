@@ -240,9 +240,8 @@ def test_public_yaml_rejects_invalid_source_choice_without_echo(plugin, route, i
     if route in ("", "   "):
         assert caught.value.__cause__ is not None
         assert str(caught.value) == (
-            "sources.item: on_validation_failure requires an explicit non-empty failure choice for a new component. "
-            "Supply 'discard' or an eligible named route; null and empty values are not choices. "
-            "Omit the field only to preserve an existing component's choice."
+            "sources.item: on_validation_failure requires an explicit non-empty failure choice. "
+            "Supply 'discard' or an eligible named route; null and empty values are not choices."
         )
     else:
         assert caught.value.__cause__ is None

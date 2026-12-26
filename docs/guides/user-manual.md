@@ -240,7 +240,7 @@ trail, but the run exits `0` when every ingested row succeeds. The web shows
 such rows as rejected by the source. A rejected row that the source sends to an
 output did enter the run: it counts as failed and quarantined wherever it ends,
 also when that output refuses it and it is discarded there. A transform's
-`on_error: discard` is different — the dropped row is recorded as a
+`on_error: discard` is different — the row goes to no output and is recorded as a
 quarantined outcome, so the run reports completed-with-failures (exit `1`).
 
 ---

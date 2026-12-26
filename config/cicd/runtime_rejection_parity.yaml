@@ -1002,12 +1002,12 @@ sites:
   disposition: mirrored
   counterpart:
   - pipeline_collection_cap_exceeded
-- key: 22fc5c56f4004955
+- key: 4e5915465c329e88
   path: src/elspeth/core/config.py
   qualname: GateSettings.require_on_error
   exception: ValueError
   message: Gate '{}' is missing required field 'on_error'. Set on_error to a sink name that receives the
-    rows the gate cannot route, or to 'discard' to drop them.
+    rows the gate cannot route, or to 'discard' to send them to no out
   ordinal: 0
   disposition: mirrored
   counterpart:

@@ -2030,9 +2030,8 @@ def resolve_failure_route_choice(
             assert_never(intent)
     if route is None or not route.strip():
         raise FailureRouteChoiceError(
-            f"{field} requires an explicit non-empty failure choice for a new component. "
-            "Supply 'discard' or an eligible named route; null and empty values are not choices. "
-            "Omit the field only to preserve an existing component's choice."
+            f"{field} requires an explicit non-empty failure choice. "
+            "Supply 'discard' or an eligible named route; null and empty values are not choices."
         )
     destination = route.strip()
     return DiscardFailureRoute() if destination == "discard" else NamedFailureRoute(destination)

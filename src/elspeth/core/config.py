@@ -837,7 +837,7 @@ class GateSettings(BaseModel):
         name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "<unnamed>"
         raise ValueError(
             f"Gate '{name}' is missing required field 'on_error'. Set on_error to a sink name "
-            "that receives the rows the gate cannot route, or to 'discard' to drop them."
+            "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
         )
 
     @field_validator("name")

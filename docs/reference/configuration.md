@@ -2571,6 +2571,7 @@ Boolean expressions (comparisons, `and`/`or`) must use `"true"`/`"false"` as rou
 # CORRECT - boolean condition uses true/false
 gates:
   - name: threshold
+    input: raw_data
     condition: "row['amount'] > 1000"
     routes:
       "true": high_values
@@ -2580,6 +2581,7 @@ gates:
 # WRONG - boolean condition with non-boolean labels
 gates:
   - name: threshold
+    input: raw_data
     condition: "row['amount'] > 1000"
     routes:
       "above": high_values  # ERROR: condition returns True/False, not "above"
@@ -4078,7 +4080,11 @@ sources:
 
 gates:
   - name: threshold
+    input: raw_data
     condition: "row['amount'] > 1000"  # amount is guaranteed to be int here
+    routes:
+      "true": high_values
+      "false": output
     on_error: discard
 ```
 

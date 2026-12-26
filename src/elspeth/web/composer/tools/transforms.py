@@ -844,7 +844,9 @@ def _execute_upsert_node(
                 field="on_error",
             ).value
         except FailureRouteChoiceError as exc:
-            return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
+            return _saved_graph_rejection_result(
+                state, f"Node '{validated.id}': {exc}", error_code="failure_route_required", rejected_component=node_ref
+            )
     # Echo tolerance (elspeth-c67fbbbd83): requirement rows echoed verbatim
     # from the stored node reduce to author shells; the reconciliation pass
     # below restores the server rows. Non-matching values still reject.

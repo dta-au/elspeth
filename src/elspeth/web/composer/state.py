@@ -9481,7 +9481,7 @@ class CompositionState:
                         _err(
                             f"node:{node.id}",
                             f"Gate '{node.id}' is missing required field 'on_error'. Set on_error to a sink name "
-                            "that receives the rows the gate cannot route, or to 'discard' to drop them.",
+                            "that receives the rows the gate cannot route, or to 'discard' to send them to no output.",
                             "high",
                             "gate_missing_on_error",
                         )

@@ -745,7 +745,7 @@ class TestGateSettings:
             )
         assert (
             f"Gate '{display}' is missing required field 'on_error'. Set on_error to a sink name "
-            "that receives the rows the gate cannot route, or to 'discard' to drop them."
+            "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
         ) in str(refused.value)
 
     @pytest.mark.parametrize("on_error", ["discard", "gate_errors", "gate-errors"])

@@ -29,7 +29,7 @@ from tests.integration._helpers import (
 
 _MISSING_POLICY = (
     "Gate 'threshold' is missing required field 'on_error'. Set on_error to a sink name "
-    "that receives the rows the gate cannot route, or to 'discard' to drop them."
+    "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
 )
 
 

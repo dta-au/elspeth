@@ -483,7 +483,7 @@ sinks:
   <p style="font-size:20px"><span class="tb tb-source">source</span> &nbsp;<span class="tb tb-transform">transform</span> &nbsp;<span class="tb tb-gate">gate</span> &nbsp;<span class="tb tb-sink">sink</span> &nbsp;<span class="tb tb-aggregation">aggregation</span> &nbsp;<span class="tb tb-coalesce">coalesce</span></p>
   <ul>
     <li>Structure: <strong>source</strong>, <strong>transform</strong>, <strong>gate</strong>, <strong>sink</strong> (the user's output), <strong>edge</strong> / connection, <strong>node</strong></li>
-    <li><strong>Discard</strong> vs <strong>quarantine</strong>: <code>discard</code> drops the row but records it; a production pipeline routes failures to a quarantine sink for review instead</li>
+    <li><strong>Discard</strong> vs <strong>quarantine</strong>: <code>discard</code> sends the row to no output but records it; a production pipeline routes failures to a quarantine sink for review instead</li>
     <li>The word <strong>fork</strong> will mean two things later — a pipeline branch, and forking a chat message. Always say which.</li>
   </ul>
   <aside class="notes"><p>The tutorial's own caveat, verbatim: "This worked example sets validation failures to 'discard' … A production pipeline routes non-conformant rows to a quarantine sink for review instead of dropping them."</p></aside>

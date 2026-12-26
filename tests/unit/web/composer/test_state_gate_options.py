@@ -201,7 +201,7 @@ def test_missing_gate_choice_names_the_gate_and_both_repairs(choice: str | None)
     assert error.component == "node:g1"
     assert error.message == (
         "Gate 'g1' is missing required field 'on_error'. Set on_error to a sink name "
-        "that receives the rows the gate cannot route, or to 'discard' to drop them."
+        "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
     )
     if choice is not None:
         assert any(entry.message == "on_error must be a sink name or 'discard'" for entry in result.errors)

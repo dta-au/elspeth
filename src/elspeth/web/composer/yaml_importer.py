@@ -576,7 +576,7 @@ def _require_ordinary_failure_choice(
 ) -> str:
     """Admit an explicit ordinary route without echoing authored identifiers."""
     if location == "gates.item":
-        message = "gates.item.on_error requires a sink name to keep rows the gate cannot route or 'discard' to drop them."
+        message = "gates.item.on_error requires a sink name to keep rows the gate cannot route or 'discard' to send them to no output."
     else:
         message = f"{location}.{field} requires an explicit non-empty failure choice: 'discard' or an eligible named route"
     value = entry.get(field)

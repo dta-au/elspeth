@@ -291,7 +291,7 @@ file this run wrote."
 
 **Slide 17 — Two vocabularies you now own.**
 - Structure: **source**, **transform**, **gate**, **sink** (the UI says **Output**), **edge** / connection, **node**
-- Discard vs quarantine: `discard` drops the row but records it; a production pipeline routes failures to a quarantine sink for review instead
+- Discard vs quarantine: `discard` sends the row to no output but records it; a production pipeline routes failures to a quarantine sink for review instead
 - The word **fork** will mean two things later — a pipeline branch, and forking a chat message. Always say which.
 
 ---
