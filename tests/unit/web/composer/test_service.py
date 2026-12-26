@@ -10119,7 +10119,7 @@ class TestAttemptProofRepair:
                 "code": f"fake_blocker_{i}",
                 "message": f"fake message {i}",
                 "suggested_repair": f"fake repair {i}",
-                "evidence_locator": {"path": f"$.blocker[{i}]"},
+                "evidence_locator": {"source": "blob"},
             }
             for i in range(5)
         ]

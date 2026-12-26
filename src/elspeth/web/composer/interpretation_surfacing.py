@@ -27,7 +27,7 @@ from elspeth.web.composer.source_demand import (
     sample_header_for_source,
 )
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools.sessions import interpretation_rate_cap_hit
+from elspeth.web.composer.tools.sessions import interpretation_rate_cap_hit, rate_capped_reviews
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.interpretation_state import (
     BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX,
@@ -762,9 +762,11 @@ class InterpretationSurfacing:
         if session_id is None or current_state_id is None or not candidates:
             return frozenset()
         sessions_service = self._sessions_service_required()
-        events = await sessions_service.list_interpretation_events(UUID(session_id), status="all")
         composition_state_id = UUID(current_state_id)
         now = datetime.now(UTC)
+        events = await rate_capped_reviews(
+            sessions_service.list_interpretation_events, UUID(session_id), composition_state_id=composition_state_id, now=now
+        )
         capped: set[tuple[str, str, InterpretationKind]] = set()
         for site in candidates:
             component_id, user_term, kind = site

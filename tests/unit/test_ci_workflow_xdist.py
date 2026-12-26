@@ -641,7 +641,7 @@ def _assert_test_files_folder(job: dict[str, Any], folder: str) -> None:
     args = _pytest_args(step["run"])
     # Pytest deletes --basetemp and makes it anew, so the prepared folder is the one above it.
     assert [arg for arg in args if arg.startswith("--basetemp")] == [f"--basetemp={folder}/run"]
-    assert before["run"] == f'python3 scripts/cicd/prepare_test_files.py "{folder}"'
+    assert before["run"] == f'python3 scripts/ci_prepare_test_files.py "{folder}"'
     assert "if" not in before and "continue-on-error" not in before
 
 
@@ -683,7 +683,7 @@ def test_every_job_prepares_the_folder_of_its_test_files() -> None:
         ("$RUNNER_TEMP/test-files", "/tmp/test-files"),
         ("$RUNNER_TEMP/test-files", "${{ runner.temp }}/test-files"),
         ("/test-files/run", "/test-files"),
-        ("prepare_test_files.py", "other.py"),
+        ("ci_prepare_test_files.py", "other.py"),
         ("rm -rf", "echo"),
     ],
     ids=["default folder", "container layer", "host path", "prepared folder itself", "not prepared", "not deleted"],

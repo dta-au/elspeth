@@ -1032,10 +1032,10 @@ def test_the_logged_failure_of_a_run_that_recovery_is_done_with_is_forgotten():
     from elspeth.web.execution.service import ExecutionServiceImpl
 
     execution = Mock(spec=ExecutionServiceImpl)
-    execution._left_open = {"run-a": ("RuntimeError",), "run-b": ("RuntimeError",)}
+    execution._left_open = {"run-a": (("RuntimeError",), True), "run-b": (("RuntimeError",), False)}
     assert ExecutionServiceImpl.get_left_open_runs(execution) == {"run-a", "run-b"}
     ExecutionServiceImpl.forget_left_open_runs(execution, frozenset({"run-a", "run-c"}))
-    assert execution._left_open == {"run-b": ("RuntimeError",)}
+    assert execution._left_open == {"run-b": (("RuntimeError",), False)}
 
 
 @pytest.mark.asyncio

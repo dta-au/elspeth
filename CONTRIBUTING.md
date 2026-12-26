@@ -213,7 +213,7 @@ CI's `Enforce contract alignment` step both enforce it. The exact counting
 rule is `CENSUS_METHOD` in that script and is emitted verbatim into the pin.
 Use the same base CI uses for branch pushes.
 The contracts check refuses to run without a base choice, and `--no-census-base`
-skips the increase-reason ratchet (for example, with no `origin` remote).
+skips the account of open places (for example, with no `origin` remote).
 
 ```bash
 .venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
@@ -231,11 +231,33 @@ counts as a removal). Rewriting `dict[str, Any]` as `Mapping[str, Any]` or
 `dict[str, object]` moves a count between columns in the same file and is
 not progress; the whitelist-rows-retired figure that credited it is not a
 score. Mappings of `JsonValue` have their own column outside `soft`: they are
-stricter than `Any` but are not a closed contract. The ratchet treats them like
-the soft forms: a new one in the `scope` folders needs a reason or an `owed` row.
-The same holds for `Any`, `object` or `JsonValue` as data in any other annotation
-(`Any | None`, `list[JsonValue]`, a field of type `Any`), for a callable that takes
-or returns one, and for a `cast` to one. An alias counts as what it stands for.
+stricter than `Any` but are not a closed contract.
+
+With `--census-base` the check also accounts for every open place in the `scope`
+folders of `config/cicd/soft-mapping-increases.yaml`. An open place is a soft
+mapping, a mapping of `JsonValue`, `Any`, `object` or `JsonValue` as data in any
+other annotation (`Any | None`, `list[JsonValue]`, a field of type `Any`), a
+callable that takes or returns one or takes `...`, a `cast` to one, a `TypeAdapter`
+for one, or a class that inherits from one. Every open part of an annotation counts.
+An alias counts as what it stands for, and an alias that holds a list or a mapping of
+itself is JSON.
+
+Each open place stands on exactly one list, with its live count:
+
+- `owed`: it holds a record of ELSPETH and has no type yet;
+- `reasons`: somebody read it, and it stays open for the reason given;
+- `unsorted`: nobody has judged it. The file holds only the number per source file.
+
+The output prints the three numbers for each `scope` line. Do not call the owed
+number what is left while a place is not sorted. The unsorted number of a file may
+only fall. A new place needs a row under `owed` or `reasons`, also when another
+place of the file was typed in the same change. A row whose place is gone fails, and
+so does a deleted row whose place is still there. An owed place may get a reason
+instead of a type; the output names it. A `scope` line cannot be removed while files
+under it exist. A place that moves to a file outside the scope fails if its function
+and position keep their names: add that file to the scope. If they are renamed in the
+same change, only the list of additions shows it, marked `[outside scope]`. `Any`,
+`object` and `JsonValue` may not be imported under another name.
 
 A mapping whose keys ELSPETH does not own takes one of the three named types in
 `elspeth.contracts.open_mappings`: `PluginOptions`, `JsonSchemaNode` or
@@ -251,19 +273,22 @@ back from storage: the step that turns stored bytes into a record may hold an
 open object; whatever is passed on after that step is ours. If a new site of that
 kind cannot be typed in the same change, it goes to the `owed` list with whose
 record it is (`data`), what will type it (`closes_with`) and where it is held
-(`sites`). A row is a debt, not a reason: typing the site makes it stale, and it
-cannot be removed while the site is there.
+(`sites`). A row is a debt, not a reason. If a place turns out to be open for good,
+move its row to `reasons`.
 
 A holder such as `ReceivedToolArguments` says where an open object comes from, not
-which keys it has. A function in the `scope` folders that reads a fixed key out of
-`x.value` or `x.to_wire()`, directly or through one local, therefore needs an entry
-too: under `owed` (position `read`, form `key read`), or under `key_reads` with a
-reason if it is to stay. Handing the whole object on needs none. The check does not
-follow a copy (`dict(x.value)`) or a call.
+which keys it has. In the `scope` folders each fixed key read out of `x.value` or
+`x.to_wire()`, directly or through one local, is therefore an open place too
+(position `read`, form `key read`), counted per function. Handing the whole object
+on needs no row. The check does not follow a copy (`dict(x.value)`) or a call.
 
-Reasons and owed entries are otherwise demanded only for new sites in the `scope`
-folders of that file; elsewhere a new soft site shows only in the pinned counts.
-These rules run with `--census-base`, so CI applies them and the commit hook does not.
+The check reads annotations by name, so some open types are not counted: a key read by
+a method (`x.text("key")`), a model with `extra="allow"`, a `NewType`, the bound or
+default of a type parameter, the parameters of a generic alias, a star import, and an
+alias that is not at module level or is written as text.
+
+Outside the `scope` folders a new soft site shows only in the pinned counts. The
+account runs with `--census-base`, so CI applies it and the commit hook does not.
 
 **Re-pin legitimately.** Run `--write-census` and commit the regenerated
 file with the change that moved the site. Never hand-edit a count: the

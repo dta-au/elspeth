@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast, final
+from typing import Any, Final, cast, final
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -232,16 +232,28 @@ def _hash_canonical_payload(canonical_payload: str) -> str:
     return hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
 
 
+_SEAL: Final = object()
+
+
 @final
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class RecordedObject:
     """One JSON object read back from canonical audit text, held frozen.
+
+    Only :meth:`decode` and :meth:`checked` hold the seal, so an instance
+    proves that its text was read.
 
     The tool that was called decides its keys, so only a schema or the
     redaction manifest reads further than :attr:`is_refusal`.
     """
 
     value: Mapping[str, Any] = field(repr=False)
+
+    def __init__(self, seal: object, value: Mapping[str, Any]) -> None:
+        if seal is not _SEAL:
+            raise AuditIntegrityError("A recorded object is made from its canonical text")
+        object.__setattr__(self, "value", value)
+        self.__post_init__()
 
     def __post_init__(self) -> None:
         freeze_fields(self, "value")
@@ -261,7 +273,7 @@ class RecordedObject:
             raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload is not valid JSON.") from exc
         if type(decoded) is not dict:
             raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload must decode to a JSON object.")
-        return cls(decoded)
+        return cls(_SEAL, decoded)
 
     @classmethod
     def checked(cls, canonical_payload: str, payload_hash: str, *, label: str) -> RecordedObject:

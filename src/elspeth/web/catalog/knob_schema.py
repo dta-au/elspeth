@@ -40,13 +40,14 @@ class VisibilityPredicate(TypedDict):
     """Conditional-visibility predicate for a ``KnobField``.
 
     ``field`` must reference an earlier-declared ``KnobField`` in the same
-    ``KnobSchema``. ``equals`` is an exact value match against current form
-    state. No other keys are permitted; invalid predicates raise
-    ``KnobSchemaLoweringError`` at catalog load.
+    ``KnobSchema``. ``equals`` is an exact text match against current form
+    state. No other keys are permitted. An invalid predicate raises
+    ``KnobSchemaLoweringError`` at catalog load; one that a model declares in
+    ``composer_required_when`` raises ``TypeError`` when the model is lowered.
     """
 
     field: str
-    equals: Any
+    equals: str
 
 
 _PREDICATE_KEYS: frozenset[str] = frozenset({"field", "equals"})
@@ -82,13 +83,6 @@ class KnobField(TypedDict):
 
 class KnobSchema(TypedDict):
     fields: list[KnobField]
-
-
-class SchemaFormPayload(TypedDict):
-    mode: Literal["plugin_options"]
-    plugin: str
-    knobs: KnobSchema
-    prefilled: dict[str, object]
 
 
 class KnobSchemaLoweringError(Exception):
@@ -444,7 +438,10 @@ def _attach_required_when(field: KnobField, info: FieldInfo) -> None:
     target = predicate["field"]
     if type(target) is not str or not target:
         raise TypeError(f"json_schema_extra['composer_required_when']['field'] must be a non-empty str, got {target!r}")
-    field["required_when"] = {"field": target, "equals": predicate["equals"]}
+    expected = predicate["equals"]
+    if type(expected) is not str:
+        raise TypeError(f"json_schema_extra['composer_required_when']['equals'] must be a str, got {expected!r}")
+    field["required_when"] = {"field": target, "equals": expected}
 
 
 def lower_model_to_knob_schema(
@@ -565,6 +562,14 @@ def lower_discriminated_to_knob_schema(
             remediation=("Implement discriminated_variants() returning (discriminator_field_name, {literal_value: variant_cls})."),
         )
     discriminator, variants = discriminated_variants()
+    if any(type(variant_value) is not str for variant_value in variants):
+        raise KnobSchemaLoweringError(
+            plugin_kind=plugin_kind,
+            plugin_name=plugin_name,
+            field_path=discriminator,
+            constraint="discriminated_variants() has a variant key that is not text",
+            remediation="Name every variant with the text its discriminator field takes",
+        )
 
     fields: list[KnobField] = [
         {
@@ -611,18 +616,7 @@ def validate_knob_schema(
             seen_so_far.add(field["name"])
             continue
 
-        pred = field["visible_when"]
-        keys = frozenset(pred)
-        if keys != _PREDICATE_KEYS:
-            raise KnobSchemaLoweringError(
-                plugin_kind=plugin_kind,
-                plugin_name=plugin_name,
-                field_path=field["name"],
-                constraint=f"visible_when has keys {sorted(keys)}; only 'field' and 'equals' permitted",
-                remediation="Remove extra keys; AND/OR predicates are out of scope",
-            )
-
-        target = pred["field"]
+        target = _predicate_target("visible_when", field["visible_when"], field["name"], plugin_kind=plugin_kind, plugin_name=plugin_name)
         if target not in seen_so_far:
             if target in all_names:
                 raise KnobSchemaLoweringError(
@@ -653,6 +647,28 @@ def validate_knob_schema(
         seen_so_far.add(field["name"])
 
 
+def _predicate_target(key: str, predicate: VisibilityPredicate, field_name: str, *, plugin_kind: str, plugin_name: str) -> str:
+    """Return the field a predicate reads, refusing any form other than ``field`` and ``equals`` as text."""
+    keys = frozenset(predicate)
+    if keys != _PREDICATE_KEYS:
+        raise KnobSchemaLoweringError(
+            plugin_kind=plugin_kind,
+            plugin_name=plugin_name,
+            field_path=field_name,
+            constraint=f"{key} has keys {sorted(keys)}; only 'field' and 'equals' permitted",
+            remediation="Remove extra keys; AND/OR predicates are out of scope",
+        )
+    if type(predicate["field"]) is not str or type(predicate["equals"]) is not str:
+        raise KnobSchemaLoweringError(
+            plugin_kind=plugin_kind,
+            plugin_name=plugin_name,
+            field_path=field_name,
+            constraint=f"{key} has a 'field' or 'equals' that is not text",
+            remediation="Compare with the exact text the target field holds",
+        )
+    return predicate["field"]
+
+
 def _validate_required_when(
     field: KnobField,
     all_names: list[str],
@@ -679,18 +695,7 @@ def _validate_required_when(
     if "required_when" not in field:
         return
 
-    pred = field["required_when"]
-    keys = frozenset(pred)
-    if keys != _PREDICATE_KEYS:
-        raise KnobSchemaLoweringError(
-            plugin_kind=plugin_kind,
-            plugin_name=plugin_name,
-            field_path=field["name"],
-            constraint=f"required_when has keys {sorted(keys)}; only 'field' and 'equals' permitted",
-            remediation="Remove extra keys; AND/OR predicates are out of scope",
-        )
-
-    target = pred["field"]
+    target = _predicate_target("required_when", field["required_when"], field["name"], plugin_kind=plugin_kind, plugin_name=plugin_name)
     if target not in all_names:
         raise KnobSchemaLoweringError(
             plugin_kind=plugin_kind,

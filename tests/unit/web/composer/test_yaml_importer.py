@@ -1797,3 +1797,23 @@ def test_the_import_refuses_text_without_a_canonical_form_and_its_message_can_be
         composition_state_from_runtime_yaml(_canonical_form_draft(**values))
     assert str(refusal.value) == f"{field} is not valid Unicode text (it contains half of a surrogate pair)"
     assert str(refusal.value).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("source_name", "key", "start", "end"),
+    [
+        ("n" * 100_000, 1, "sources.nnn", ".options contains non-string mapping key 1"),
+        ("rows", b"k" * 100_000, "sources.rows.options contains non-string mapping key b'kkk", "kkk'"),
+    ],
+)
+def test_a_refusal_keeps_its_start_and_end_and_a_bounded_length(source_name: str, key: object, start: str, end: str) -> None:
+    source = {"plugin": "csv", "on_success": "out", "on_validation_failure": "discard", "options": {key: "x"}}
+    document = {"sources": {source_name: source}, "sinks": {"out": {"plugin": "csv", "on_write_failure": "discard"}}}
+
+    with pytest.raises(RuntimeYamlImportError) as refusal:
+        composition_state_from_runtime_yaml(yaml.safe_dump(document))
+
+    message = str(refusal.value)
+    assert message.startswith(start)
+    assert message.endswith(end)
+    assert len(message) <= 2_000

@@ -719,6 +719,8 @@ class _ExactCallSiteVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         name = _call_name(node)
+        if name == "run_sync_in_worker" and node.args and isinstance(node.args[0], ast.Name):
+            name = node.args[0].id  # The worker calls its first argument.
         if name in self.names:
             self.found.add(f"{self.path}:{'.'.join(self.scopes)}.{name}")
         self.generic_visit(node)
@@ -771,6 +773,11 @@ def publish(state):
     require_no_credential_material_in_state(state)
     persist(state)
 """
-    assert _call_sites(source, path="example.py", names=names) == {"example.py:publish.require_no_credential_material_in_state"}
+    found = {"example.py:publish.require_no_credential_material_in_state"}
+    assert _call_sites(source, path="example.py", names=names) == found
     mutant = source.replace("require_no_credential_material_in_state(state)", "pass")
     assert _call_sites(mutant, path="example.py", names=names) == set()
+    in_worker = source.replace("material_in_state(state)", "material_in_state, state)").replace(
+        "    require_no", "    await run_sync_in_worker(require_no"
+    )
+    assert _call_sites(in_worker.replace("def publish", "async def publish"), path="example.py", names=names) == found

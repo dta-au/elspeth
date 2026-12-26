@@ -67,7 +67,7 @@ deletes the folder itself, because root wrote it and the runner user cannot. If
 a job is killed before that step, the next such job on the same runner clears
 the folder when it starts.
 
-Each job with a `--basetemp` first runs `scripts/cicd/prepare_test_files.py`.
+Each job with a `--basetemp` first runs `scripts/ci_prepare_test_files.py`.
 It makes the folder above `--basetemp` anew and takes any default ACL from that
 one folder. With a default ACL the kernel ignores the umask, new folders become
 group-writable, and a payload store refuses them. The script prints what it did

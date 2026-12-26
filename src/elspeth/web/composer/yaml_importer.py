@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import date
 from math import isfinite
 from typing import Any, Literal, cast
 
@@ -21,6 +22,7 @@ from elspeth.contracts.blobs_inline import is_headless_blob_ref_fragment
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.config import MAX_IN_MEMORY_PIPELINE_YAML_DEPTH
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -42,6 +44,13 @@ from elspeth.web.composer.tools._common import (
 from elspeth.web.composer.tools.blobs import _structured_prompt_template_refusal
 
 MAX_RUNTIME_YAML_IMPORT_CHARS = 524_288
+# A longer whole number is refused before anything writes it: Python writes at most 4,300 digits. A shorter one
+# that a saved pipeline cannot hold is refused later, with the name of its field.
+_MAX_READABLE_INTEGER_BITS = 14_000
+_UNREADABLE_VALUE = (
+    "YAML parse failed: a date, time or number in the document cannot be read, for example a date that does not exist "
+    "or a number with thousands of digits. Correct it, or put it in quotes if it is text"
+)
 _UNSUPPORTED_COALESCE_FIELDS = frozenset(
     {
         "union_collision_policy",
@@ -231,7 +240,8 @@ class RuntimeYamlImportError(ValueError):
     """Raised when runtime YAML cannot be represented as composer state."""
 
     def __init__(self, message: str, *, error_code: str | None = None) -> None:
-        super().__init__(message)
+        # The start says where and the end says why; names and keys between them have no length limit.
+        super().__init__(message if len(message) <= 2_000 else f"{message[:1_000]} ... {message[-900:]}")
         self.error_code = error_code
 
 
@@ -246,6 +256,9 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
     """SafeLoader that rejects duplicate keys at every mapping depth."""
 
     def construct_mapping(self, node: yaml.nodes.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        # A tag can put any node here, as in ``!!set [a]``.
+        if type(node) is not yaml.nodes.MappingNode:
+            raise yaml.constructor.ConstructorError(None, None, "expected a mapping node", node.start_mark)
         self.flatten_mapping(node)
         mapping: dict[Any, Any] = {}
         for key_node, value_node in node.value:
@@ -263,6 +276,15 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
                 raise _DuplicateYamlKeyError(key, key_node.start_mark.line + 1)
             mapping[key] = self.construct_object(value_node, deep=deep)  # type: ignore[no-untyped-call]
         return mapping
+
+    def construct_yaml_timestamp(self, node: yaml.nodes.ScalarNode) -> date:
+        # PyYAML also takes a mapping with the key ``=`` for the value of a scalar, and only this constructor then fails on it.
+        if type(node) is not yaml.nodes.ScalarNode:
+            raise yaml.constructor.ConstructorError(None, None, "expected a scalar node for a date or time", node.start_mark)
+        return super().construct_yaml_timestamp(node)
+
+
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:timestamp", _UniqueKeySafeLoader.construct_yaml_timestamp)
 
 
 @trust_boundary(
@@ -368,6 +390,28 @@ def _reject_non_string_mapping_keys(value: object, path: str) -> None:
     if isinstance(value, float) and isfinite(value):
         return
     raise RuntimeYamlImportError(f"{path} must be a JSON value, got {type(value).__name__}")
+
+
+def _reject_too_deep_or_too_long(document: object) -> None:
+    """Refuse nesting that no run and no export reads, and whole numbers that Python does not write.
+
+    Level by level and without recursion, so the check itself has no depth limit.
+    """
+    level = [document]
+    for _depth in range(MAX_IN_MEMORY_PIPELINE_YAML_DEPTH):
+        below: list[object] = []
+        for value in level:
+            if type(value) is dict:
+                below.extend(value)
+                below.extend(value.values())
+            elif type(value) is list or type(value) is tuple or type(value) is set:
+                below.extend(value)
+            elif type(value) is int and value.bit_length() > _MAX_READABLE_INTEGER_BITS:
+                raise RuntimeYamlImportError(_UNREADABLE_VALUE)
+        if not below:
+            return
+        level = below
+    raise RuntimeYamlImportError(f"YAML nesting depth exceeds the {MAX_IN_MEMORY_PIPELINE_YAML_DEPTH} level limit")
 
 
 def _reject_headless_blob_marker(value: object, path: str) -> None:
@@ -1114,6 +1158,10 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         # plain, catchable parser/constructor failure rather than arbitrary
         # object construction.
         raise RuntimeYamlImportError(f"YAML parse failed: {exc.__class__.__name__}") from exc
+    except (ValueError, ArithmeticError, LookupError, AttributeError) as exc:
+        # PyYAML builds dates, times, numbers and truth values with Python's own types and passes their errors on.
+        raise RuntimeYamlImportError(_UNREADABLE_VALUE) from exc
+    _reject_too_deep_or_too_long(parsed)
     doc = _require_mapping(parsed, "pipeline YAML")
     _reject_unimportable_sections(doc)
     if not _PIPELINE_SECTION_KEYS & doc.keys():

@@ -64,6 +64,7 @@ from elspeth.web.composer._schema_response_grammar import (
     _JSON_SCHEMA_SCHEMA_LIST_KEYS,
     _JSON_SCHEMA_SINGLE_SCHEMA_KEYS,
     SchemaKeywordInvalid,
+    check_knob_schema,
     validate_json_schema_scalar,
 )
 from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
@@ -1249,6 +1250,10 @@ def _read_shared_planner_contract_fields(
         or type(raw_modes) is not list
     ):
         raise CorruptDiscoveryResultError("planner plugin contract has invalid fields")
+    try:
+        check_knob_schema(knob_schema)
+    except (SchemaKeywordInvalid, RecursionError):
+        raise CorruptDiscoveryResultError("planner plugin contract has an invalid knob schema") from None
     mode_names: list[str] = []
     for mode in raw_modes:
         if type(mode) is not str:
@@ -1549,9 +1554,14 @@ def _contract_knob_schema(raw: object) -> dict[str, object]:
             if predicate_key not in raw_field:
                 continue
             predicate = raw_field[predicate_key]
-            if not isinstance(predicate, dict) or set(predicate) != {"field", "equals"} or not isinstance(predicate["field"], str):
+            if (
+                not isinstance(predicate, dict)
+                or set(predicate) != {"field", "equals"}
+                or not isinstance(predicate["field"], str)
+                or not isinstance(predicate["equals"], str)
+            ):
                 raise _SchemaContractProjectionUnsupported
-            field[predicate_key] = {"field": predicate["field"], "equals": deepcopy(predicate["equals"])}
+            field[predicate_key] = {"field": predicate["field"], "equals": predicate["equals"]}
         if "item_schema" in raw_field:
             field["item_schema"] = _contract_knob_schema(raw_field["item_schema"])
         if "items" in raw_field:
@@ -1594,9 +1604,7 @@ def _collapse_uniform_variant_fields(fields: list[dict[str, object]]) -> list[di
 
     The variant set is READ FROM the discriminator field's own ``enum`` in this
     same field list, never restated here: a union whose discriminator this
-    projection cannot see does not collapse, and neither does one whose
-    predicate compares against a non-string, since such a value can match no
-    member of a projected ``enum``. Every refusal is one-directional — they can
+    projection cannot see does not collapse. Every refusal is one-directional — they can
     only leave the lowered form as it stands.
 
     Order is first-occurrence stable, because ``schema_hash`` canonicalizes
@@ -1632,11 +1640,12 @@ def _collapse_uniform_variant_fields(fields: list[dict[str, object]]) -> list[di
     collapsible: dict[tuple[str, str | None], bool] = {}
     for field in fields:
         discriminator: str | None = None
-        variant: object = None
+        variant: str | None = None
         if "visible_when" in field:
             predicate = field["visible_when"]
             assert type(predicate) is dict
             assert type(predicate["field"]) is str
+            assert type(predicate["equals"]) is str
             discriminator = predicate["field"]
             variant = predicate["equals"]
         body = {key: value for key, value in field.items() if key != "visible_when"}
@@ -1647,7 +1656,7 @@ def _collapse_uniform_variant_fields(fields: list[dict[str, object]]) -> list[di
             group_coverage[group] = set()
             collapsible[group] = discriminator is not None
         group_members[group].append(field)
-        if type(variant) is str:
+        if variant is not None:
             group_coverage[group].add(variant)
         else:
             collapsible[group] = False

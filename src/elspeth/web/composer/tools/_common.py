@@ -2328,7 +2328,7 @@ _STRUCTURAL_NODE_TYPE_GUIDANCE: Final[dict[str, str]] = {
 def _plugin_selection_violation(
     context: ToolContext,
     plugin_type: PluginKind,
-    name: object,
+    name: str,
 ) -> PluginPolicyViolation | None:
     """Validate a new plugin selection against one request policy view.
 
@@ -2370,7 +2370,7 @@ class ComposerCatalogInternalError(RuntimeError):
 def _validate_plugin_name(
     context: ToolContext,
     plugin_type: PluginKind,
-    name: object,
+    name: str,
 ) -> PluginPolicyViolation | None:
     """Legacy selection plus schema probe for producer families not yet migrated."""
     violation = _plugin_selection_violation(context, plugin_type, name)

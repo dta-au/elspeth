@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, ReadOnly, TypedDict
 
 from elspeth.contracts.composer_audit import (
     ComposerArgErrorPayload,
@@ -47,7 +47,6 @@ from elspeth.contracts.composer_audit import (
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_llm_audit import AdmittedThinkingArtifact, ComposerLLMProviderCostSource, ReasoningWithhold
-from elspeth.contracts.composer_provider_request import ProviderToolCallFunction
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.token_usage import TokenUsage
@@ -438,19 +437,26 @@ class _DispatchOutcome:
         freeze_fields(self, "decoded_args_by_call_id", "tool_outcomes")
 
 
+class StoredToolCallFunction(TypedDict):
+    """The tool a stored call names, and its redacted arguments as JSON text."""
+
+    name: ReadOnly[str]
+    arguments: ReadOnly[str]
+
+
 class StoredAssistantToolCall(TypedDict):
-    """One tool call as the assistant row of a turn holds it, with redacted arguments.
+    """One tool call as the assistant row of a turn holds it.
 
     The last two are the call's wire facts: which strict key was sent for the
     tool, and whether the raw arguments conformed to the schema they were sent
     under. Both are always present, and null when not applicable.
     """
 
-    id: str
-    type: Literal["function"]
-    function: ProviderToolCallFunction
-    strict_sent: bool | None
-    wire_conformant: bool | None
+    id: ReadOnly[str]
+    type: ReadOnly[Literal["function"]]
+    function: ReadOnly[StoredToolCallFunction]
+    strict_sent: ReadOnly[bool | None]
+    wire_conformant: ReadOnly[bool | None]
 
 
 @dataclass(frozen=True, slots=True)
