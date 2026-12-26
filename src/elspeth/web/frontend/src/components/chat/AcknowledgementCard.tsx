@@ -33,6 +33,7 @@ import { CodeBlock } from "./CodeBlock";
 import { DecisionMatterBody } from "./DecisionMatterBody";
 import {
   PENDING_INTERPRETATION_DISPLAY_TEXT,
+  USED_WITHOUT_REVIEW,
   promptReviewDisplay,
   promptReviewIsUserSuppliedFiles,
   promptSlotDefinitionLabel,
@@ -85,23 +86,25 @@ function placeholderDisplay(message: string): PromptDisplayResult {
 const SLOT_STATUS_WORDS: Record<PromptSlotStatus, string> = {
   pending: "pending",
   accepted: "accepted",
+  opted_out: USED_WITHOUT_REVIEW,
   unknown: "status not shown here",
 };
 
 const LEGEND_TEXT: Record<PromptSlotStatus, string> = {
   accepted: "Accepted — its own review is approved",
+  opted_out: "Used without your review because you stopped reviews",
   pending: "Pending — awaiting its own review",
   unknown: "Status not shown here — see its own card",
 };
 
 /**
- * A legend entry. A slot whose approved definition cannot be shown has its
+ * A legend entry. A slot whose definition cannot be shown has its
  * own entry: it has no card of its own, and the gate note gives the reason.
  * It shares the "unknown" swatch.
  */
 type LegendKey = PromptSlotStatus | "not_shown";
 
-const LEGEND_KEYS: readonly LegendKey[] = ["accepted", "pending", "unknown", "not_shown"];
+const LEGEND_KEYS: readonly LegendKey[] = ["accepted", "opted_out", "pending", "unknown", "not_shown"];
 
 const LEGEND_KEY_TEXT: Record<LegendKey, string> = {
   ...LEGEND_TEXT,
@@ -112,9 +115,14 @@ function slotViewLegendKey(view: PromptSlotView): LegendKey {
   return view.kind === "not_shown" ? "not_shown" : slotViewStatus(view);
 }
 
-/** The status a slot view is tinted, keyed and announced with. */
+/** Use the neutral swatch unless the review is pending or the user answered. */
+function slotTint(key: LegendKey): string {
+  return key === "accepted" || key === "pending" ? key : "unknown";
+}
+
+/** The status a slot view is keyed and announced with. */
 function slotViewStatus(view: PromptSlotView): PromptSlotStatus {
-  if (view.kind === "definition") return "accepted";
+  if (view.kind === "definition") return view.choice === "opted_out" ? "opted_out" : "accepted";
   if (view.kind === "own_card") return view.status;
   return "unknown";
 }
@@ -122,6 +130,9 @@ function slotViewStatus(view: PromptSlotView): PromptSlotStatus {
 /** The visible text of a slot mark, in brackets as the delimiter. */
 function slotViewLabel(view: PromptSlotView): string {
   if (view.kind === "definition") return `[${promptSlotDefinitionLabel(view.userTerm, view.choice, view.value)}]`;
+  if (view.kind === "own_card" && view.status === "opted_out") {
+    return view.userTerm === null ? `[${USED_WITHOUT_REVIEW}]` : `[“${view.userTerm}”, ${USED_WITHOUT_REVIEW}]`;
+  }
   if (view.kind === "own_card") return `[${promptSlotLabel(view.userTerm)}: ${SLOT_STATUS_WORDS[view.status]}]`;
   return `[${promptSlotNotShownLabel(view.userTerm)}]`;
 }
@@ -537,7 +548,7 @@ export function AcknowledgementCard({
           promptReview.status === "loading" ? "Loading the reviewed prompt…" : "The reviewed prompt is unavailable.",
         );
   // Each slot from the snapshot's frozen skeleton: a slot naming an event
-  // shows that event's approved definition (checked against the snapshot's
+  // shows that event's definition (checked against the snapshot's
   // rendered prompt); a slot with no event shows its own review's live
   // status and no definition. A slot that cannot be shown leaves the card
   // with no Approve (`slotViews.failure` says why).
@@ -550,8 +561,9 @@ export function AcknowledgementCard({
   const legendKeys = new Set(slotViews.slots.map(slotViewLegendKey));
   const promptHasSlot = slotViews.slots.length > 0;
   const promptHasDefinition = slotViews.slots.some((view) => view.kind === "definition");
-  const promptHasOwnCardSlot = slotViews.slots.some((view) => view.kind === "own_card");
-  const promptSlotsAllOwnCard = promptHasSlot && slotViews.slots.every((view) => view.kind === "own_card");
+  const hasOwnCard = (view: PromptSlotView) => view.kind === "own_card" && view.status !== "opted_out";
+  const promptHasOwnCardSlot = slotViews.slots.some(hasOwnCard);
+  const promptSlotsAllOwnCard = promptHasSlot && slotViews.slots.every(hasOwnCard);
   const promptReviewAvailable = promptDisplay?.reviewAvailable === true && slotViews.failure === null;
   const valueIsLong =
     llmDraft.length > 140 || llmDraft.split("\n").length > 4;
@@ -753,7 +765,7 @@ export function AcknowledgementCard({
                 {LEGEND_KEYS.filter((key) => legendKeys.has(key)).map((key) => (
                   <li key={key}>
                     <span
-                      className={`ack-card-prompt-legend-swatch ack-card-prompt-slot--${key === "not_shown" ? "unknown" : key}`}
+                      className={`ack-card-prompt-legend-swatch ack-card-prompt-slot--${slotTint(key)}`}
                       aria-hidden="true"
                     />
                     {LEGEND_KEY_TEXT[key]}
@@ -788,7 +800,7 @@ export function AcknowledgementCard({
                   const view = slotViews.slots[slotIndex++];
                   const status = slotViewStatus(view);
                   return (
-                    <mark key={index} className={`ack-card-prompt-slot ack-card-prompt-slot--${status}`}>
+                    <mark key={index} className={`ack-card-prompt-slot ack-card-prompt-slot--${slotTint(status)}`}>
                       {/* The tint is CSS-only, so the status is also in the
                           span's text (forced colors strip the tint) and in
                           an sr-only prefix (WCAG 1.3.1). Same words as the
@@ -821,8 +833,7 @@ export function AcknowledgementCard({
             })()}
             {promptHasDefinition && (
               <p className="ack-card-prompt-pending-note">
-                Terms shown with a definition keep their approved definitions,
-                shown in place; this card approves the wording around them.
+                Check the definitions where they appear. Approve this card to confirm the wording around them.
               </p>
             )}
             {promptHasOwnCardSlot && (

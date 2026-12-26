@@ -150,15 +150,18 @@ def _file_card(service: Any, engine: Any, session_id: str) -> Any:
     )
 
 
-def _approve_and_admit(client: Any, service: Any, blob_service: Any, session_id: str, event_id: UUID) -> None:
+def _approve_and_admit(client: Any, service: Any, blob_service: Any, session_id: str, event_id: UUID) -> dict[str, Any]:
     shown = client.get(f"/api/sessions/{session_id}/interpretations/{event_id}/prompt")
     assert shown.status_code == 200, shown.text
+    review = shown.json()
     resolved = client.post(
         f"/api/sessions/{session_id}/interpretations/{event_id}/resolve",
-        json={"choice": "accepted_as_drafted", "reviewed_anchor": shown.json()["anchor"]},
+        json={"choice": "accepted_as_drafted", "reviewed_anchor": review["anchor"]},
     )
     assert resolved.status_code == 200, resolved.text
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
+    surface: dict[str, Any] = review["authored_surface"]
+    return surface
 
 
 def test_opted_out_session_still_gets_an_approvable_file_prompt_card(tmp_path: Path) -> None:
@@ -186,7 +189,11 @@ def test_vague_term_follows_the_opt_out_while_the_file_card_stays_pending(tmp_pa
     _settle_model_choice(service, engine, session_id)
     card = _file_card(service, engine, session_id)
     assert card.choice is InterpretationChoice.PENDING
-    _approve_and_admit(client, service, blob_service, session_id, card.id)
+    surface = _approve_and_admit(client, service, blob_service, session_id, card.id)
+    assert surface[PROMPT_TEMPLATE_PARTS_KEY][1] == {"kind": "interpretation_ref", "requirement_id": "cool"}
+    assert surface[INTERPRETATION_REQUIREMENTS_KEY] == [{"id": "cool", "user_term": "cool", "event_id": str(vague.id)}]
+    assert vague.accepted_value == "A draft of cool"
+    assert surface["prompt_template"] == f"Rate {vague.accepted_value} this is."
     assert (
         state_from_record(_current(service, session_id)).nodes[0].options["system_prompt"]["blob_ref"]
         == node["options"]["system_prompt"]["blob_ref"]

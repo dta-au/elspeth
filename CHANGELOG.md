@@ -862,6 +862,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   prompt shield still wait for your decision, as a prompt read from a file does.
 - After you stop reviews, you can still answer open cards. If Composer can't
   load your open decisions, you can try again without starting another run.
+- After you stop reviews, a prompt file's card shows which definitions were used
+  without your review, and you can approve the prompt.
 - The advisor's objection to a pipeline stays with every draft that a message, an
   accepted proposal or an answered review saves after it, also when a message ends
   early.
