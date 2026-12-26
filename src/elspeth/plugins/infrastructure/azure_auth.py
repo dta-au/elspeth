@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from elspeth.contracts.azure_storage import storage_endpoint
 from elspeth.core.url_validation import validate_credential_safe_https_url
 
 if TYPE_CHECKING:
@@ -248,14 +249,7 @@ class AzureAuthConfig(BaseModel):
         """
         if not self._is_set(self.connection_string):
             return cast(str, self.account_url).split("://", 1)[1].rstrip("/").lower()
-        pairs = (part.partition("=") for part in cast(str, self.connection_string).split(";"))
-        settings = {key.strip().upper(): value.strip() for key, _separator, value in pairs}
-        if "BLOBENDPOINT" in settings:
-            return settings["BLOBENDPOINT"].split("://", 1)[-1].rstrip("/").lower()
-        if "ACCOUNTNAME" not in settings:
-            return None
-        suffix = settings["ENDPOINTSUFFIX"] if "ENDPOINTSUFFIX" in settings else "core.windows.net"
-        return f"{settings['ACCOUNTNAME']}.blob.{suffix}".lower()
+        return storage_endpoint(cast(str, self.connection_string))
 
     def close_blob_service_client(self, service_client: BlobServiceClient) -> None:
         """Close a client from ``create_blob_service_client`` and the credential it created.

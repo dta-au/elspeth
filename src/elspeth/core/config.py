@@ -3151,12 +3151,23 @@ def sink_effect_target_config(options: Mapping[str, object], *, plugin_name: str
     The identity says which target a write belongs to. It reads neither a
     credential nor its fingerprint: with a new fingerprint key a resumed run
     must still find what it wrote. The node of the output records the
-    fingerprint.
+    fingerprint. An address that holds its credential keeps the rest of it: the
+    host, the database and the user, or the storage account.
     """
+    from elspeth.contracts.azure_storage import storage_endpoint
+    from elspeth.contracts.database_url import DatabaseURLRejection
+
     target = _mark_secret_fields(deep_thaw(options))
-    url = target["url"] if plugin_name == "database" else None
-    if type(url) is str:
-        target["url"], _fingerprint, _had_password = _sanitize_dsn(url, fail_if_no_key=False)
+    if plugin_name == "database" and "url" in options:
+        url = options["url"]
+        if type(url) is str:
+            address, _fingerprint, had_password = _sanitize_dsn(url, fail_if_no_key=False)
+            if had_password or address in {reason.marker for reason in DatabaseURLRejection}:
+                target["url"] = address
+    if plugin_name == "azure_blob" and "connection_string" in options:
+        connection_string = options["connection_string"]
+        if type(connection_string) is str:
+            target["connection_string_account"] = storage_endpoint(connection_string)
     return target
 
 

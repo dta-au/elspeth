@@ -10,8 +10,10 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from azure.storage.blob import BlobServiceClient
 from rfc8785 import CanonicalizationError, IntegerDomainError
 
+from elspeth.contracts.azure_storage import storage_endpoint
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
@@ -703,6 +705,66 @@ def test_the_identity_holds_neither_a_credential_nor_its_fingerprint(
         hashes.add(compute_sink_effect_target_hash(target))
     assert len(hashes) == 1
     assert hashes != {compute_sink_effect_target_hash(options)}
+
+
+_ACCOUNT = "DefaultEndpointsProtocol=https;AccountName=results;AccountKey=first;EndpointSuffix=core.windows.net"
+_ENDPOINT = "BlobEndpoint=https://results.example.org/box;SharedAccessSignature=sv=1&sig=first"
+_DATABASE = "postgresql+psycopg://writer:first@records.example.org/results"
+
+
+def _target_hash(plugin: str, option: str, value: str) -> str:
+    return compute_sink_effect_target_hash(sink_effect_target_config({option: value, "table": "people"}, plugin_name=plugin))
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option", "address"),
+    [
+        ("azure_blob", "connection_string", _ACCOUNT),
+        ("azure_blob", "connection_string", _ENDPOINT),
+        ("azure_blob", "connection_string", "BlobEndpoint=https://results.example.org/box?sv=1&sig=first"),
+        ("azure_blob", "connection_string", "BlobEndpoint=https://writer:first@results.example.org/box"),
+        ("database", "url", _DATABASE),
+        ("database", "url", "postgresql+psycopg://records.example.org/results?user=writer&password=first"),
+        ("database", "url", "mysql://writer:first@records.example.org/results"),  # secret-scan: allow-this-line
+    ],
+    ids=["account", "endpoint", "endpoint_query", "endpoint_login", "database", "database_query", "database_refused"],
+)
+def test_the_identity_stays_when_only_the_credential_changes(plugin: str, option: str, address: str) -> None:
+    assert address.count("first") == 1
+    assert _target_hash(plugin, option, address) == _target_hash(plugin, option, address.replace("first", "second"))
+
+
+@pytest.mark.parametrize(
+    "connection_string",
+    [
+        _ACCOUNT,
+        "AccountName=results;AccountKey=first",
+        _ENDPOINT,
+        "UseDevelopmentStorage=true",
+        f"UseDevelopmentStorage=true;{_ACCOUNT}",
+    ],
+)
+def test_the_identity_names_the_endpoint_that_the_client_uses(connection_string: str) -> None:
+    client = BlobServiceClient.from_connection_string(connection_string)
+    used = client.url.partition("://")[2].partition("?")[0].rstrip("/")
+    assert storage_endpoint(connection_string) == used
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option", "address", "part"),
+    [
+        ("azure_blob", "connection_string", _ACCOUNT, "AccountName=results"),
+        ("azure_blob", "connection_string", _ACCOUNT, "core.windows.net"),
+        ("azure_blob", "connection_string", _ENDPOINT, "results.example.org"),
+        ("azure_blob", "connection_string", _ENDPOINT, "/box"),
+        ("database", "url", _DATABASE, "records.example.org"),
+        ("database", "url", _DATABASE, "/results"),
+        ("database", "url", _DATABASE, "writer"),
+    ],
+)
+def test_the_identity_changes_with_the_address_beside_a_credential(plugin: str, option: str, address: str, part: str) -> None:
+    assert address.count(part) == 1
+    assert _target_hash(plugin, option, address) != _target_hash(plugin, option, address.replace(part, f"{part}2"))
 
 
 _GOOD_PIPELINE_INPUT: dict[str, object] = {
