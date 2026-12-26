@@ -29,6 +29,8 @@ _FAILURES = {
     "division": ("10 / row['n'] > 1", ("true", "false"), 2, 0, f"{_FAILED}: division by zero"),
     "types": ("row['n'] == 'ok' or row['n'] > 1", ("true", "false"), "ok", "late", f"{_FAILED}: incompatible runtime types"),
     "unknown_route": ("row['n']", ("a", "b"), "a", "zzz", f"{_FAILED}: the result is not one of the gate's routes"),
+    "blank_cell": ("row['n']", ("a", "b"), "a", "", f"{_FAILED}: the result is not one of the gate's routes"),
+    "blanks_around_a_route": ("row['n']", ("a", "b"), "a", " a ", f"{_FAILED}: the result is not one of the gate's routes"),
     "null_route": ("row['n']", ("a", "b"), "a", None, f"{_FAILED}: the result is neither a boolean nor a text"),
 }
 
@@ -69,19 +71,21 @@ def _ids(root: Path, output: str) -> list[int]:
 
 
 def _audit(root: Path, gate: str) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
-    """Return the errors of the failed states of ``gate``, and how every failed row ended."""
+    """Return the errors of the failed states of ``gate``, and how the rows of these same states ended."""
     db = LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)
     try:
         with db.connection() as conn:
-            errors = conn.execute(
-                select(node_states_table.c.error_json)
+            failed = conn.execute(
+                select(node_states_table.c.token_id, node_states_table.c.error_json)
                 .join(nodes_table, nodes_table.c.node_id == node_states_table.c.node_id)
                 .where(nodes_table.c.plugin_name == f"config_gate:{gate}", node_states_table.c.status == "failed")
-            ).scalars()
+            ).all()
             ends = conn.execute(
-                select(token_outcomes_table.c.path, token_outcomes_table.c.sink_name).where(token_outcomes_table.c.outcome == "failure")
+                select(token_outcomes_table.c.path, token_outcomes_table.c.sink_name).where(
+                    token_outcomes_table.c.token_id.in_([state.token_id for state in failed]), token_outcomes_table.c.outcome == "failure"
+                )
             )
-            return [json.loads(error) for error in errors], [(end.path, end.sink_name) for end in ends]
+            return [json.loads(state.error_json) for state in failed], [(end.path, end.sink_name) for end in ends]
     finally:
         db.close()
 
@@ -201,7 +205,7 @@ def test_a_failed_row_in_a_branch_settles_its_group(tmp_path: Path, join: str, f
     assert _ids(tmp_path, "bad") == ([failing] if on_error == "bad" else [])
     errors, ends = _audit(tmp_path, "check")
     assert errors == [{"exception": f"{_FAILED}: division by zero", "type": "ExpressionEvaluationError"}]
-    assert (("on_error_routed", "bad") if on_error == "bad" else ("gate_error_discarded", None)) in ends
+    assert ends == [("on_error_routed", "bad") if on_error == "bad" else ("gate_error_discarded", None)]
 
 
 @pytest.mark.parametrize("kind", ["division", "unknown_route", "null_route"])
