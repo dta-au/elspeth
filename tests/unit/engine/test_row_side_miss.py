@@ -11,7 +11,6 @@ from elspeth.contracts.errors import OrchestrationInvariantError, SchemaPromiseU
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.engine.executors.schema_config_mode import (
-    SchemaPromiseMiss,
     row_side_miss,
     verify_schema_promises_of_batch,
     verify_schema_promises_of_row,
@@ -43,22 +42,24 @@ def _row(*names: str, mode: Any = "OBSERVED", locked: bool = True, inferred: tup
     return PipelineRow(dict.fromkeys(names, 1), SchemaContract(mode=mode, fields=fields, locked=locked))
 
 
-def _miss(plugin: Any, *emitted: PipelineRow, came: tuple[str, ...] = ("id",)) -> SchemaPromiseMiss | None:
-    return row_side_miss(plugin=plugin, emitted_rows=emitted, arrived=[frozenset(came)] * len(emitted))
+def _miss(plugin: Any, *emitted: PipelineRow, came: tuple[str, ...] = ("id",)) -> tuple[tuple[str, ...], int] | None:
+    """The absent fields and the number of unnamed ones, or ``None`` when the fault is the step's."""
+    miss = row_side_miss(plugin=plugin, emitted_rows=emitted, arrived=[frozenset(came)] * len(emitted))
+    return None if miss is None else (miss.absent_fields, miss.unnamed_field_count)
 
 
 def test_the_authors_promise_that_the_data_did_not_bring_is_the_rows() -> None:
-    assert _miss(_writes_x(_OBSERVED), _row("id", "x")) == SchemaPromiseMiss(absent_fields=("amount", "size"), unnamed_field_count=0)
+    assert _miss(_writes_x(_OBSERVED), _row("id", "x")) == (("amount", "size"), 0)
 
 
 def test_the_misses_of_several_rows_are_joined() -> None:
     miss = _miss(_writes_x(_OBSERVED), _row("id", "x", "size"), _row("id", "x", "amount"), _row("id", "x", "amount", "size"))
-    assert miss == SchemaPromiseMiss(absent_fields=("amount", "size"), unnamed_field_count=0)
+    assert miss == (("amount", "size"), 0)
 
 
 def test_a_column_that_only_the_data_names_is_the_rows_and_is_counted() -> None:
     miss = _miss(PassThrough({"schema": _FIXED}), _row("id", "colour", mode="FIXED"), _row("id", "colour", "taste", mode="FIXED"))
-    assert miss == SchemaPromiseMiss(absent_fields=(), unnamed_field_count=2)
+    assert miss == ((), 2)
 
 
 @pytest.mark.parametrize(
