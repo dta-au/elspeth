@@ -159,9 +159,10 @@ class _PluginAssistanceExamplePayload(TypedDict):
     after: dict[str, object] | None
 
 
-def _encode_example_config(value: object, *, label: str) -> dict[str, object] | None:
+def _encode_example_side(example: PluginAssistanceExample, side: Literal["before", "after"]) -> dict[str, object] | None:
     """Recheck one frozen side of an example and write it out as fresh JSON."""
-    admitted = parse_frozen_response_json(value, label=label)
+    label = f"Cached assistance example {side}"
+    admitted = parse_frozen_response_json(example.before if side == "before" else example.after, label=label)
     if admitted is None:
         return None
     if not isinstance(admitted, Mapping):
@@ -172,8 +173,8 @@ def _encode_example_config(value: object, *, label: str) -> dict[str, object] | 
 def _encode_example(value: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     return {
         "title": value.title,
-        "before": _encode_example_config(value.before, label="Cached assistance example before"),
-        "after": _encode_example_config(value.after, label="Cached assistance example after"),
+        "before": _encode_example_side(value, "before"),
+        "after": _encode_example_side(value, "after"),
     }
 
 
