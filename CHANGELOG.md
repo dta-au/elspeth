@@ -856,6 +856,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Composer resets keep decisions owed, and Composer restores a parked draft only when its questions and answers match the current draft.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
   reply, and a proposal it makes can be accepted. A change from another tab is

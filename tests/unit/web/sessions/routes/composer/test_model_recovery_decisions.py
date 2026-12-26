@@ -1,0 +1,570 @@
+"""Model recovery through /messages, the page's cards, and the run gate."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select, update
+from tests.helpers import execution_custody
+from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.session_fences import acquire_compose_context
+from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import (
+    PLAIN,
+    VAGUE,
+    _client,
+    _message,
+    _session,
+    _stop_asking,
+)
+from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draft import (
+    DECIDED_GATE,
+    FILE_POLICY,
+    GATE,
+    LOWER,
+    UPPER,
+    Write,
+    _only_source_and_output,
+    _open_cards,
+)
+from tests.unit.web.sessions.routes.composer.test_decisions_stay_known_to_the_session import (
+    REMOVE,
+    _accept_the_card,
+    _gate_session,
+    _noted,
+    _post,
+    _waits_for,
+    _write,
+)
+from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, _Harness
+from tests.unit.web.sessions.routes.composer.test_proposal_accept_secret_wiring import _rule
+from tests.unit.web.sessions.routes.composer.test_secret_reference_scope_compose_turn import _secret_service
+from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
+
+from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
+from elspeth.contracts.composer_messages import SystemMessage
+from elspeth.web.composer import yaml_generator
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
+from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
+from elspeth.web.composer.state import CompositionState
+from elspeth.web.execution.progress import ProgressBroadcaster
+from elspeth.web.execution.routes import create_execution_router
+from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.interpretation_state import (
+    GATE_CONDITION_AUTHORED_USER_TERM,
+    current_source_data_contract_demand,
+    pending_execution_interpretation_sites,
+)
+from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.graph_recovery import GraphRecoverySettlement, checkpoint_data
+from elspeth.web.sessions.models import composition_graph_parks_table, composition_states_table
+from elspeth.web.sessions.protocol import CompositionStateRecord
+from elspeth.web.sessions.routes._helpers import _composer_chat_history
+from elspeth.web.sessions.state_envelope import envelope_state_column
+
+execution_fixture = execution_custody.execution_fixture
+ADD: Write = ("upsert_node", DECIDED_GATE)
+CHANGE_GATE: Write = ("upsert_node", {**DECIDED_GATE, "condition": LOWER})
+CHANGE_PROMPT: Write = ("patch_node_options", {"node_id": NODE, "patch": {"prompt_template": "Explain this row: {{ row.text }}"}})
+
+
+async def _head(harness: _Harness) -> CompositionStateRecord:
+    record = await harness.service.get_current_state(harness.session_id)
+    assert record is not None
+    return record
+
+
+def _handoff(action: str) -> Write:
+    return "handoff_to_user", {"action": action, "message": "Which part should we work on next?"}
+
+
+async def _park(harness: _Harness) -> Write:
+    before = await _head(harness)
+    reply = await _message(harness, _handoff("park"))
+    assert reply.status_code == 200, reply.text
+    assert (await _head(harness)).id == before.id
+    with harness.service._engine.connect() as conn:
+        parks = composition_graph_parks_table.c
+        park_id = conn.execute(
+            select(parks.id).where(parks.session_id == str(harness.session_id), parks.state_id == str(before.id))
+        ).scalar_one()
+    return "restore_parked_graph", {"park_id": park_id, "message": "Please check this draft."}
+
+
+async def _refused(harness: _Harness, restore: Write) -> None:
+    before = await _head(harness)
+    cards = await _open_cards(harness)
+    reply = await _message(harness, restore)
+    assert reply.status_code == 200, reply.text
+    assert await _head(harness) == before
+    assert reply.json()["state"]["id"] == str(before.id)
+    assert await _open_cards(harness) == cards
+    notice = reply.json()["recovery_notice"]["content"]
+    assert "different decisions" in notice and "nothing changed" in notice and "ordinary tools" in notice
+    history = _composer_chat_history(await harness.service.get_messages(harness.session_id, limit=None))
+    assert SystemMessage(notice) in history
+
+
+def _install_execution(harness: _Harness, custody: ExecutionTestCustody, *, prompt: bool = False) -> None:
+    app = harness.app
+    resolver = None
+    if prompt:
+        name = "OPENROUTER_API_KEY"
+        rule = _rule(secret=name, component_type="transform", plugin="llm", option_key="api_key")
+        app.state.settings = app.state.settings.model_copy(update={"secret_wiring_allowlist": (rule,)})
+        resolver = _secret_service(app, {name: "fixture"})
+    registry = custody.registry(custody.loop)
+    app.state.execution_lease_release_registry = registry
+    app.state.execution_service = custody.bind(
+        ExecutionServiceImpl.for_trained_operator(
+            loop=custody.loop,
+            broadcaster=ProgressBroadcaster(custody.loop),
+            settings=app.state.settings,
+            session_service=harness.service,
+            yaml_generator=yaml_generator,
+            telemetry=app.state.sessions_telemetry,
+            execution_lease_release_registry=registry,
+            blob_service=harness.blob_service,
+            secret_service=resolver,
+        )
+    )
+    app.include_router(create_execution_router())
+
+
+async def _run_waits(harness: _Harness, custody: ExecutionTestCustody, *, source: bool = False, validate: bool = False) -> None:
+    _install_execution(harness, custody)
+    async with _client(harness) as client:
+        if validate:
+            validated = await client.post(
+                f"/api/sessions/{harness.session_id}/validate", params={"state_id": str((await _head(harness)).id)}
+            )
+            assert validated.status_code == 200, validated.text
+            if source:
+                [card] = await _open_cards(harness)
+                assert card["affected_node_id"] == "source" and card["kind"] == "source_data_contract"
+            else:
+                await _waits_for(harness, "g", UPPER)
+        answer = await client.post(f"/api/sessions/{harness.session_id}/execute", params={"state_id": str((await _head(harness)).id)})
+    assert answer.status_code == 422, answer.text
+    detail = answer.json()["detail"]
+    assert detail["error_type"] == "interpretation_placeholder_unresolved"
+    assert detail["interpretation_sites"] == [
+        {
+            "component_id": "source" if source else "g",
+            "component_type": "source" if source else "transform",
+            "kind": "source_data_contract" if source else "pipeline_decision",
+            "user_term": "source_data_contract" if source else GATE_CONDITION_AUTHORED_USER_TERM,
+        }
+    ]
+
+
+async def _run_accepted(harness: _Harness, custody: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch, *, prompt: bool) -> None:
+    _install_execution(harness, custody, prompt=prompt)
+    # Stop at submission. Admission, including the separate wiring acknowledgement, is real.
+    monkeypatch.setattr(harness.app.state.execution_service, "_run_pipeline", lambda *args, **kwargs: None)
+    url = f"/api/sessions/{harness.session_id}/execute"
+    params = {"state_id": str((await _head(harness)).id)}
+    async with _client(harness) as client:
+        answer = await client.post(url, params=params)
+        if prompt:
+            assert answer.status_code == 428, answer.text
+            guard = answer.json()["detail"]["secret_guard"]
+            answer = await client.post(url, params=params, json={"secret_ack_token": guard["ack_token"]})
+    assert answer.status_code == 202, answer.text
+    assert answer.json()["run_id"]
+
+
+@pytest.mark.asyncio
+async def test_gate_added_after_park_still_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+    restore = await _park(harness)
+    await _write(harness, ADD)
+    await _waits_for(harness, "g", UPPER)
+    await _refused(harness, restore)
+    await _run_waits(harness, execution_fixture)
+
+
+@pytest.mark.asyncio
+async def test_only_user_can_restore_over_a_later_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _gate_session(tmp_path, monkeypatch, decided=False)
+    parked = await _head(harness)
+    restore = await _park(harness)
+    await _accept_the_card(harness, "g")
+    await _refused(harness, restore)
+    assert not pending_execution_interpretation_sites(state_from_record(await _head(harness)))
+
+    await _post(harness, "/state/revert", {"operation_id": str(uuid4()), "state_id": str(parked.id)})
+    assert (await _head(harness)).derived_from_state_id == parked.id
+    await _waits_for(harness, "g", UPPER)
+
+
+def _requires(state: CompositionState, *fields: str) -> CompositionState:
+    return state.with_node(
+        replace(state.nodes[0], plugin="passthrough", options={"schema": {"mode": "observed", "required_fields": list(fields)}})
+    )
+
+
+def _file_draft(state: CompositionState) -> CompositionState:
+    output = state.outputs[0]
+    return _requires(state, "text").with_output(replace(output, options={**output.options, **FILE_POLICY}))
+
+
+async def _save(harness: _Harness, state: CompositionState) -> None:
+    await _save_composition_state(harness.service, harness.session_id, checkpoint_data(state), provenance="tool_call")
+
+
+async def _ask_for(harness: _Harness, *fields: str) -> None:
+    await _save(harness, _requires(state_from_record(await _head(harness)), *fields))
+    record = await _head(harness)
+    state = state_from_record(record)
+    assert current_source_data_contract_demand(state, "source") == fields
+    async with acquire_compose_context(harness.service, harness.session_id) as context:
+        await surface_pending_interpretation_reviews_for_state(
+            state,
+            sessions_service=harness.service,
+            session_id=str(harness.session_id),
+            current_state_id=str(record.id),
+            surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
+            model_identifier="test-model",
+            model_version="1",
+            provider="test",
+            composer_skill_hash="0" * 64,
+            session_operation_context=context,
+        )
+    [card] = await _open_cards(harness)
+    assert card["user_term"] == "source_data_contract"
+
+
+@pytest.mark.asyncio
+async def test_same_source_site_asks_about_different_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_file_draft)
+    parked = state_from_record(await _head(harness))
+    assert current_source_data_contract_demand(parked, "source") == ("text",)
+    restore = await _park(harness)
+    await _ask_for(harness, "size")
+    assert pending_execution_interpretation_sites(parked) == pending_execution_interpretation_sites(state_from_record(await _head(harness)))
+    await _refused(harness, restore)
+    await _run_waits(harness, execution_fixture, source=True)
+
+
+@pytest.mark.asyncio
+async def test_two_fields_then_one_keeps_the_latest_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_file_draft)
+    await _ask_for(harness, "size", "text")
+    await _accept_the_card(harness, "source")
+    await _save(harness, _requires(state_from_record(await _head(harness)), "text"))
+    parked = state_from_record(await _head(harness))
+    assert current_source_data_contract_demand(parked, "source") == ("text",)
+    assert pending_execution_interpretation_sites(parked)
+    restore = await _park(harness)
+    await _ask_for(harness, "size")
+    await _accept_the_card(harness, "source")
+    answered = state_from_record(await _head(harness))
+    assert answered.sources["source"].options["schema"]["guaranteed_fields"] == ("size", "text")
+    [row] = answered.sources["source"].options["interpretation_requirements"]
+    assert json.loads(row["accepted_value"])["demanded_fields"] == ["size"]
+    assert current_source_data_contract_demand(answered, "source") == ("size",)
+    assert not pending_execution_interpretation_sites(answered)
+    await _refused(harness, restore)
+
+
+@pytest.mark.asyncio
+async def test_park_before_removal_cannot_clear_the_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+    restore = await _park(harness)
+    await _write(harness, ADD)
+    await _write(harness, REMOVE)
+    assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+    await _refused(harness, restore)
+    await _write(harness, ("upsert_node", {**GATE, "condition": LOWER}))
+    await _waits_for(harness, "g", LOWER)
+    await _run_waits(harness, execution_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["reset_to_turn_start", "reset_to_safe_checkpoint"])
+@pytest.mark.parametrize("remove_first", [False, True], ids=["on_step", "already_owed"])
+async def test_reset_keeps_the_question_for_the_next_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody, action: str, remove_first: bool
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+    calls = [ADD, REMOVE] if remove_first else [ADD]
+    answer = await _message(harness, *calls, _handoff(action))
+    assert answer.status_code == 200, answer.text
+    reset = await _head(harness)
+    assert reset.version > len(calls) + 1 and reset.derived_from_state_id is not None
+    if action == "reset_to_safe_checkpoint" and not remove_first:
+        assert pending_execution_interpretation_sites(state_from_record(reset))
+        await _write(harness, REMOVE)
+    else:
+        assert not reset.nodes
+    assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+    await _write(harness, ("upsert_node", {**GATE, "condition": LOWER}))
+    await _waits_for(harness, "g", LOWER)
+    await _run_waits(harness, execution_fixture)
+
+
+def _with_file_policy(state: CompositionState) -> CompositionState:
+    output = state.outputs[0]
+    return state.with_output(replace(output, options={**output.options, **FILE_POLICY}))
+
+
+async def _approve_prompt(harness: _Harness) -> None:
+    [card] = await _open_cards(harness)
+    assert card["kind"] == "llm_prompt_template"
+    path = f"/interpretations/{card['id']}"
+    async with _client(harness) as client:
+        snapshot = await client.get(f"/api/sessions/{harness.session_id}{path}/prompt")
+    assert snapshot.status_code == 200, snapshot.text
+    await _post(harness, f"{path}/resolve", {"choice": "accepted_as_drafted", "reviewed_anchor": snapshot.json()["anchor"]})
+    assert await _open_cards(harness) == []
+
+
+async def _approved_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, prompt: bool) -> _Harness:
+    if prompt:
+        harness = await _session(tmp_path, monkeypatch, seed=_with_file_policy)
+        await _write(harness, PLAIN)
+        await _approve_prompt(harness)
+    else:
+        harness = await _session(tmp_path, monkeypatch, seed=lambda state: _only_source_and_output(_with_file_policy(state)))
+        await _write(harness, ADD)
+        await _accept_the_card(harness, "g")
+    return harness
+
+
+def _leave_only_checkpoint_editable(harness: _Harness, monkeypatch: pytest.MonkeyPatch, checkpoint: CompositionStateRecord) -> None:
+    """Introduce dangling edges after turn admission, before the real checkpoint selection."""
+    prepare = harness.service.prepare_graph_recovery
+
+    async def with_unfinished_edges(*args: Any, **kwargs: Any) -> GraphRecoverySettlement:
+        table = composition_states_table
+        edge = {"id": "unfinished", "from_node": "source", "to_node": "missing", "edge_type": "route_true", "label": None}
+        with harness.service._engine.begin() as conn:
+            changed = conn.execute(
+                update(table)
+                .where(table.c.session_id == str(harness.session_id), table.c.version > checkpoint.version)
+                .values(edges=envelope_state_column([edge]))
+            )
+            assert changed.rowcount > 0
+        assert qualify_editable_checkpoint(state_from_record(await _head(harness))).reason_codes == ("edge_unknown_node",)
+        settlement: GraphRecoverySettlement = await prepare(*args, **kwargs)
+        return settlement
+
+    monkeypatch.setattr(harness.service, "prepare_graph_recovery", with_unfinished_edges)
+
+
+async def _reset_notice(harness: _Harness, *calls: Write) -> None:
+    reply = await _message(harness, *calls)
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["state"]["id"] == str((await _head(harness)).id)
+    notice = reply.json()["recovery_notice"]["content"]
+    assert "nothing changed" in notice and "ordinary tools" in notice
+    assert SystemMessage(notice) in _composer_chat_history(await harness.service.get_messages(harness.session_id, limit=None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [False, True], ids=["gate", "prompt"])
+@pytest.mark.parametrize("action", ["reset_to_turn_start", "reset_to_safe_checkpoint"])
+async def test_reset_restores_the_approved_step_and_its_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody, prompt: bool, action: str
+) -> None:
+    harness = await _approved_draft(tmp_path, monkeypatch, prompt=prompt)
+    approved = await _head(harness)
+    change = CHANGE_PROMPT if prompt else CHANGE_GATE
+    if action == "reset_to_safe_checkpoint":
+        await _write(harness, change)
+        [card] = await _open_cards(harness)
+        assert card["kind"] == ("llm_prompt_template" if prompt else "pipeline_decision")
+        _leave_only_checkpoint_editable(harness, monkeypatch, approved)
+        reply = await _message(harness, _handoff(action))
+    else:
+        reply = await _message(harness, change, _handoff(action))
+    assert reply.status_code == 200, reply.text
+    restored = await _head(harness)
+    assert restored.version >= approved.version + 2
+    if action == "reset_to_turn_start":
+        [edited] = await harness.service.get_state_versions(harness.session_id, offset=approved.version, limit=1)
+        [site] = pending_execution_interpretation_sites(state_from_record(edited))
+        assert site.kind.value == ("llm_prompt_template" if prompt else "pipeline_decision")
+    assert restored.derived_from_state_id == approved.id
+    assert (restored.nodes, restored.sources, restored.edges, restored.outputs) == (
+        approved.nodes,
+        approved.sources,
+        approved.edges,
+        approved.outputs,
+    )
+    assert await _open_cards(harness) == []
+    await _run_accepted(harness, execution_fixture, monkeypatch, prompt=prompt)
+
+
+@pytest.mark.asyncio
+async def test_reset_removes_only_the_source_demand_of_the_discarded_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=lambda state: _only_source_and_output(_with_file_policy(state)))
+    before = await _head(harness)
+    step: Write = (
+        "upsert_node",
+        {
+            "id": "fields",
+            "node_type": "transform",
+            "plugin": "passthrough",
+            "input": "source_out",
+            "on_success": "main",
+            "on_error": "discard",
+            "options": {"schema": {"mode": "observed", "required_fields": ["text"]}},
+        },
+    )
+    answer = await _message(harness, step, _handoff("reset_to_turn_start"))
+    assert answer.status_code == 200, answer.text
+    reset = await _head(harness)
+    assert reset.version == before.version + 2 and reset.derived_from_state_id == before.id
+    [added] = await harness.service.get_state_versions(harness.session_id, offset=before.version, limit=1)
+    [site] = pending_execution_interpretation_sites(state_from_record(added))
+    assert (site.component_id, site.kind.value) == ("source", "source_data_contract")
+    assert not reset.nodes and reset.sources == before.sources
+    assert await _open_cards(harness) == []
+    await _write(harness, step)
+    assert current_source_data_contract_demand(state_from_record(await _head(harness)), "source") == ("text",)
+    await _run_waits(harness, execution_fixture, source=True, validate=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["reset_to_turn_start", "reset_to_safe_checkpoint"])
+async def test_reset_cannot_settle_a_new_question_on_a_gate_that_still_stands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody, action: str
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+    await _write(harness, ("upsert_node", GATE))
+    before = await _head(harness)
+    if action == "reset_to_safe_checkpoint":
+        await _write(harness, CHANGE_GATE)
+        changed = await _head(harness)
+        _leave_only_checkpoint_editable(harness, monkeypatch, before)
+        await _reset_notice(harness, _handoff(action))
+        assert (await _head(harness)).id == changed.id
+        await _waits_for(harness, "g", LOWER)
+    else:
+        await _reset_notice(harness, CHANGE_GATE, _handoff(action))
+        assert (await _head(harness)).version == before.version + 1
+    head = await _head(harness)
+    assert state_from_record(head).nodes[0].condition == LOWER
+    await _run_waits(harness, execution_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["gate", "prompt", "amended_term"])
+async def test_safe_reset_preserves_the_later_user_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    harness = await _approved_draft(tmp_path, monkeypatch, prompt=kind != "gate")
+    approved = await _head(harness)
+    if kind == "gate":
+        await _write(harness, CHANGE_GATE)
+        await _accept_the_card(harness, "g")
+    elif kind == "prompt":
+        await _write(harness, CHANGE_PROMPT)
+        await _approve_prompt(harness)
+    else:
+        await _write(harness, VAGUE)
+        [term] = [card for card in await _open_cards(harness) if card["kind"] == "vague_term"]
+        await _post(harness, f"/interpretations/{term['id']}/resolve", {"choice": "amended", "amended_value": "clear and short"})
+    latest = await _head(harness)
+    assert latest.nodes != approved.nodes
+    cards = await _open_cards(harness)
+    _leave_only_checkpoint_editable(harness, monkeypatch, approved)
+    await _reset_notice(harness, _handoff("reset_to_safe_checkpoint"))
+    retained = await _head(harness)
+    assert (retained.id, retained.nodes) == (latest.id, latest.nodes)
+    assert await _open_cards(harness) == cards
+
+
+@pytest.mark.asyncio
+async def test_safe_reset_preserves_the_later_source_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_file_draft)
+    await _ask_for(harness, "size", "text")
+    await _accept_the_card(harness, "source")
+    approved = await _head(harness)
+    await _ask_for(harness, "size")
+    await _accept_the_card(harness, "source")
+    latest = await _head(harness)
+    assert latest.sources != approved.sources
+    _leave_only_checkpoint_editable(harness, monkeypatch, approved)
+    await _reset_notice(harness, _handoff("reset_to_safe_checkpoint"))
+    retained = await _head(harness)
+    assert (retained.id, retained.sources) == (latest.id, latest.sources)
+
+
+@pytest.mark.asyncio
+async def test_safe_reset_can_remove_an_answered_gate_and_keep_the_note(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+    before = await _head(harness)
+    await _write(harness, ADD)
+    await _accept_the_card(harness, "g")
+    _leave_only_checkpoint_editable(harness, monkeypatch, before)
+    reply = await _message(harness, _handoff("reset_to_safe_checkpoint"))
+    assert reply.status_code == 200, reply.text
+    restored = await _head(harness)
+    assert restored.derived_from_state_id == before.id and not restored.nodes
+    assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+
+
+@pytest.mark.asyncio
+async def test_safe_reset_can_undo_an_automatic_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _approved_draft(tmp_path, monkeypatch, prompt=False)
+    approved = await _head(harness)
+    await _stop_asking(harness)
+    await _write(harness, CHANGE_GATE)
+    changed = state_from_record(await _head(harness))
+    assert changed.nodes[0].condition == LOWER
+    assert not pending_execution_interpretation_sites(changed)
+    _leave_only_checkpoint_editable(harness, monkeypatch, approved)
+    reply = await _message(harness, _handoff("reset_to_safe_checkpoint"))
+    assert reply.status_code == 200, reply.text
+    restored = await _head(harness)
+    assert restored.derived_from_state_id == approved.id and restored.nodes == approved.nodes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["description", "output"])
+async def test_equal_decisions_restore_the_parked_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    harness = await _gate_session(tmp_path, monkeypatch, decided=False)
+    parked = await _head(harness)
+    restore = await _park(harness)
+    state = state_from_record(parked)
+    if change == "description":
+        changed = state.with_source(replace(state.sources["source"], description="CSV exports")).with_node(
+            replace(state.nodes[0], description="Check scores")
+        )
+    else:
+        output = state.outputs[0]
+        changed = state.with_output(replace(output, options={**output.options, "path": str(tmp_path / "other.csv")}))
+    await _save(harness, changed)
+    current = await _head(harness)
+    assert (current.sources, current.nodes, current.outputs) != (parked.sources, parked.nodes, parked.outputs)
+    answer = await _message(harness, restore)
+    assert answer.status_code == 200, answer.text
+    restored = await _head(harness)
+    assert restored.derived_from_state_id == parked.id
+    assert (restored.sources, restored.nodes, restored.outputs) == (parked.sources, parked.nodes, parked.outputs)
+    await _waits_for(harness, "g", UPPER)
+
+
+@pytest.mark.asyncio
+async def test_restore_refusal_returns_the_gate_written_during_this_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+    restore = await _park(harness)
+    answer = await _message(harness, ADD, restore)
+    assert answer.status_code == 200, answer.text
+    head = await _head(harness)
+    assert answer.json()["state"]["id"] == str(head.id)
+    assert "different decisions" in answer.json()["recovery_notice"]["content"]
+    await _run_waits(harness, execution_fixture, validate=True)

@@ -13,7 +13,8 @@ from elspeth.contracts.composer_interpretation import InterpretationChoice, Inte
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
-from elspeth.web.sessions.graph_recovery import empty_recovery_state
+from elspeth.web.composer.state import NodeSpec
+from elspeth.web.sessions.graph_recovery import checkpoint_data, empty_recovery_state
 from elspeth.web.sessions.models import (
     chat_messages_table,
     composition_proposals_table,
@@ -152,7 +153,7 @@ async def test_restore_checks_pending_evidence_before_supersession(operation_sto
         context=admission.context,
         intent=GraphRecoveryIntent("park", "Let's discuss.", None, "park-1"),
         session_operation_context=running.session_operation_context,
-        candidate_state=empty_recovery_state().with_metadata({"name": "Parked draft"}),
+        candidate_state=empty_recovery_state().with_node(NodeSpec.from_dict(_llm_node())).with_metadata({"name": "Parked draft"}),
     )
     assert park.park_id is not None and park.state_id is not None
     assert (await finish(operation_store, running, park)).status == "completed"
@@ -188,6 +189,14 @@ async def test_restore_checks_pending_evidence_before_supersession(operation_sto
     assert (await finish(operation_store, running, restore)).status == "completed"
     head = await service.get_current_state(sid)
     assert head.version == 3 and head.derived_from_state_id == park.state_id
+    assert await service.list_interpretation_events(sid) == [event]
+    # The question lives through restore and retires only when its step goes.
+    repository.release(running.session_operation_context)
+    removal, _ = await begin(operation_store, head.id)
+    await service.save_composition_state(
+        sid, checkpoint_data(empty_recovery_state()), provenance="tool_call", session_operation_context=removal.session_operation_context
+    )
+    assert (await finish(operation_store, removal, None)).status == "completed"
     (retired,) = await service.list_interpretation_events(sid)
     assert retired.id == event.id and retired.choice is InterpretationChoice.SUPERSEDED
     assert retired.resolved_at is not None
