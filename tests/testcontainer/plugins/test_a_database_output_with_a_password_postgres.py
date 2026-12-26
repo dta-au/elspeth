@@ -1,4 +1,4 @@
-"""``elspeth run`` and ``elspeth resume`` write to a PostgreSQL output whose URL holds a password."""
+"""``elspeth run``, ``elspeth resume`` and a Web run write to a PostgreSQL output whose URL holds a password."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from sqlalchemy.engine import Engine, make_url
 from tests.helpers.credential_search import files_holding
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.cli.test_output_that_cannot_be_reached import _recorded, _settings
+from tests.integration.web.test_an_output_with_a_secret_reference import approved_run, session_with_output
 from typer.testing import CliRunner
 
 from elspeth.cli import app
@@ -81,15 +82,18 @@ def output(admin: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Output]:
     found.drop()
 
 
-def _with_the_url(root: Path, url: str) -> Path:
-    options = {
+def _options(url: object) -> dict[str, object]:
+    return {
         "url": url,
         "table": "people",
         "if_exists": "append",
         "schema": {"mode": "fixed", "fields": ["email: str", "name: str"]},
         "effect_ledger": {"table": _LEDGER, "schema_version": 1, "permissions": ["select", "insert"]},
     }
-    sink: dict[str, object] = {"plugin": "database", "on_write_failure": "refused", "options": options}
+
+
+def _with_the_url(root: Path, url: str) -> Path:
+    sink: dict[str, object] = {"plugin": "database", "on_write_failure": "refused", "options": _options(url)}
     settings = _settings(root, sink, rows=_ROWS)
     config = json.loads(settings.read_text())
     fallback = {"path": str(root / "refused.jsonl"), "format": "jsonl", "schema": {"mode": "observed"}}
@@ -135,10 +139,30 @@ def test_a_resume_finds_the_write_whose_answer_was_lost(tmp_path: Path, output: 
     run_id, _status, _ends = _recorded(tmp_path, lapse_leases=True)
     assert output.written() == ["a", "b", "c"]
 
-    result = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
+    command = ["resume", run_id, "--settings", str(settings), "--execute"]
+    with monkeypatch.context() as other:
+        other.setenv("ELSPETH_FINGERPRINT_KEY", "another-fingerprint-key")
+        refused = runner.invoke(app, command)
+    assert refused.exit_code == 1, refused.output
+    assert "other options than at the start: sink_" in " ".join(refused.output.split())
+    assert output.written() == ["a", "b", "c"]
+
+    result = runner.invoke(app, command)
 
     assert result.exit_code == 0, result.output
     _assert_finished(tmp_path, output)
     assert files_holding(tmp_path, output.password) == {"settings.yaml"}
     with closing(LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False)) as db, db.connection() as conn:
         assert len(conn.execute(select(sink_effects_table.c.effect_id).where(sink_effects_table.c.role == "primary")).all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_web_run_writes_through_a_secret_reference(tmp_path: Path, output: _Output, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OUTPUT_SECRET", output.url)
+    async with session_with_output(tmp_path, "database", "url", _options({"secret_ref": "OUTPUT_SECRET"})) as session:
+        run = await approved_run(session)
+
+    assert run["status"] == "completed", run
+    assert output.written() == ["a", "b"]
+    assert files_holding(tmp_path, output.password) == set()
+    assert "runs" in files_holding(tmp_path, output.name)
