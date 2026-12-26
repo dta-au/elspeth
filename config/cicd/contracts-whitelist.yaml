@@ -335,7 +335,6 @@ allowed_dict_patterns:
   # The marker/value grammar is centralized in contracts/blobs_inline.py; the
   # surrounding config dict remains dynamic because source/node/output plugin
   # options are open-ended YAML.
-  - "src/elspeth/core/blobs_inline.py:_discover_blob_content_refs:config"
   - "src/elspeth/core/blobs_inline.py:_validate_blob_content_refs_sync:config"
   - "src/elspeth/core/blobs_inline.py:_substitute_blob_content_refs:config"
   - "src/elspeth/core/blobs_inline.py:_substitute_blob_content_refs_for_validation:config"
@@ -348,10 +347,6 @@ allowed_dict_patterns:
   - "src/elspeth/core/blobs_inline.py:_output_options:config"
   - "src/elspeth/core/blobs_inline.py:_output_options:return"
   - "src/elspeth/core/blobs_inline.py:_assign_nested_option:container"
-  - "src/elspeth/core/blobs_inline.py:_walk_source:config"
-  - "src/elspeth/core/blobs_inline.py:_walk_sources:config"
-  - "src/elspeth/core/blobs_inline.py:_walk_nodes:config"
-  - "src/elspeth/core/blobs_inline.py:_walk_outputs:config"
 
   # Config - runtime configuration dicts
   - "src/elspeth/core/config.py:resolve_config:return"

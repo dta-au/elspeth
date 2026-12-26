@@ -141,7 +141,8 @@ files:
   src/elspeth/contracts/transform_contract.py:
     dict[str, Any]: 1
   src/elspeth/core/blobs_inline.py:
-    dict[str, Any]: 18
+    Mapping[str, object]: 5
+    dict[str, Any]: 13
   src/elspeth/core/canonical.py:
     dict[str, Any]: 1
   src/elspeth/core/checkpoint/serialization.py:
@@ -1117,6 +1118,8 @@ files:
     mapping[str, JsonValue]: 1
   src/elspeth/web/sessions/fork_custody.py:
     Mapping[str, Any]: 3
+  src/elspeth/web/sessions/inline_blob_preflight.py:
+    PluginOptions: 1
   src/elspeth/web/sessions/interpretation_validation.py:
     dict[str, object]: 1
   src/elspeth/web/sessions/mutation_capabilities.py:
@@ -1127,16 +1130,16 @@ files:
     Mapping[str, Any]: 22
     Mapping[str, object]: 8
     boundary: 1
-    dict[str, Any]: 6
+    dict[str, Any]: 3
     dict[str, object]: 1
   src/elspeth/web/sessions/pipeline_review_evidence.py:
     Mapping[str, Any]: 1
   src/elspeth/web/sessions/prompt_file_approval.py:
     Mapping[str, Any]: 3
   src/elspeth/web/sessions/prompt_file_review.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 3
     MutableMapping[str, Any]: 1
-    dict[str, object]: 3
+    PluginOptions: 2
   src/elspeth/web/sessions/proposal_authority.py:
     Mapping[str, Any]: 4
   src/elspeth/web/sessions/proposal_blob_refs.py:
@@ -1179,14 +1182,14 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 653
-  Mapping[str, object]: 340
+  Mapping[str, Any]: 652
+  Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
-  PluginOptions: 0
+  PluginOptions: 3
   UnparsedObject: 0
   boundary: 66
-  dict[str, Any]: 826
-  dict[str, object]: 390
+  dict[str, Any]: 818
+  dict[str, object]: 387
   mapping[str, JsonValue]: 222
   mapping[str, wider Any]: 18
-  soft: 2239
+  soft: 2235

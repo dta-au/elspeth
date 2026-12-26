@@ -41,6 +41,16 @@ open_types:
     count: 1
     data: The parameter schema of a tool, before it is put into the outer object of the strict form.
     reason: The JSON Schema standard decides the keys of a schema.
+  - file: src/elspeth/web/sessions/inline_blob_preflight.py
+    type: PluginOptions
+    count: 1
+    data: The options of one node, walked for inline file markers.
+    reason: The plugin's config model decides the keys. The walk looks for one marker shape at any depth.
+  - file: src/elspeth/web/sessions/prompt_file_review.py
+    type: PluginOptions
+    count: 2
+    data: The prompt options of one LLM node, copied into its review.
+    reason: The LLM plugin's config model decides the shape of a prompt and of its queries. The anchor hash binds the copy.
 # key_reads names the functions that may read a fixed key out of an argument holder
 # (x.value or x.to_wire(), directly or through one local), each with its reason. No
 # annotation shows such a read. A function in the scope folders that does it and stands
@@ -406,13 +416,8 @@ owed:
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:nodes', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:outputs', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:sources', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'SessionInlineBlobSnapshot.assert_covers', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: '_DiscoveryConfig', position: 'annassign:outputs', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: '_DiscoveryConfig', position: 'annassign:sources', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: '_DiscoveryNode', position: 'annassign:options', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'inline_blob_refs', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'malformed_inline_blob_marker_paths', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'prepare_session_inline_blob_snapshot', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_recovery_partial_state_response', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:edges', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:metadata', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -455,8 +460,6 @@ owed:
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_SessionPendingInterpretationPlanner.plan', position: 'annassign:final_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_find_interpretation_review_node', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_find_llm_transform_node', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_find_node_spec_from_state_record', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_node_specs_from_state_record', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_patch_llm_transform_prompt', position: 'annassign:patched_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_patch_llm_transform_prompt', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_refresh_resolved_prompt_template_review', position: 'annassign:nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -477,19 +480,9 @@ owed:
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_repended_file_prompt_requirements', position: 'annassign:repended', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_repended_file_prompt_requirements', position: 'param:raw_requirements', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_repended_file_prompt_requirements', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'annassign:requirement_row', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'annassign:requirements', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: The content identity of one interpretation review.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_reviewed_content_identity', position: 'annassign:domain', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: The prompt review snapshot, written by ELSPETH.
     closes_with: The typing of the session, preference and review records.
     sites:
-      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptFileBinding.anchor_payload', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptFileBinding.payload', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptReviewSnapshot', position: 'annassign:authored_surface', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: 'PromptReviewSnapshot.payload', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/interpretation.py, context: 'register_interpretation_routes.get_interpretation_prompt_snapshot', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
   - data: The settings and the secret service that the runtime check needs.
     closes_with: The typing of the session, preference and review records.
