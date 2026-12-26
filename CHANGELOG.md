@@ -163,15 +163,16 @@ or an image.
   After execution, `abandoned_tokens` counts the entire run.
 - **Keep the passwords and `ELSPETH_FINGERPRINT_KEY` of a run until it has ended.** The ids of steps and the configuration
   hashes of a run are made from the options, with a fingerprint in the place of each credential. A resume with another
-  password is refused, as before. A resume with another key is refused too if a step, source or output has an option under a
+  password is refused. A resume with another key is refused too if a step, source or output has an option under a
   credential-like name, such as `api_key` or `customer_key`, a database URL with a password, or a web address with a
   credential in its query. Setting a key for a run that started without one counts as another key. The refusal names the
-  steps, and with the old values the run goes on.
+  steps and options, and with the old values `elspeth resume` finishes the run. A Web run that the server would continue
+  with another password or key ends and has to be run again. Before you change the key, let interrupted runs finish.
 - **Set `ELSPETH_FINGERPRINT_KEY` for a fixed address with a credential in its query.** The run settings and the step
-  configuration now record the `url` of `web_scrape` and `blob_fetch`, the `endpoint` of an Azure `llm` step and the
+  configuration record the `url` of `web_scrape` and `blob_fetch`, the `endpoint` of an Azure `llm` step and the
   `environment_url` of Dataverse as the steps record their requests: the host and the path stay readable, and a
   fingerprint stands in the place of a value such as `api_key`, `sig`, `jwt` or the `code` of an Azure function. Without
-  the key, such a run is refused before it starts. An address without a credential needs no key and is recorded as before, without its `#` part.
+  the key, such a run is refused before it starts. An address without a credential needs no key and is recorded without its `#` part.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional
@@ -900,7 +901,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   its file without the earlier rows, and `collision_policy` could take a used name for a free one. A JSON source called its
   file missing. The run now ends with the error of the disk.
 - A run whose source has an option under a credential-like name, such as a renamed column `customer_key`, can be replayed and
-  verified. The replay said that the configuration differs.
+  verified with the same `ELSPETH_FINGERPRINT_KEY`. The replay said that the configuration differs.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.

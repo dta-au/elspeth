@@ -5,11 +5,12 @@ pipeline configuration by checking checkpoint format and topological
 compatibility.
 """
 
-from collections.abc import Collection
+from collections.abc import Callable, Mapping
 
 from elspeth.contracts import Checkpoint, ResumeCheck
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.core.canonical import compute_full_topology_hash
+from elspeth.core.checkpoint.changed_options import describe_changes
 from elspeth.core.dag import ExecutionGraph
 
 
@@ -40,14 +41,14 @@ class CheckpointCompatibilityValidator:
         checkpoint: Checkpoint,
         current_graph: ExecutionGraph,
         *,
-        recorded_node_ids: Collection[str] | None = None,
+        recorded_nodes: Callable[[], Mapping[str, Mapping[str, object]]] | None = None,
     ) -> ResumeCheck:
         """Validate checkpoint compatibility with current graph topology.
 
         Args:
             checkpoint: The checkpoint to validate
             current_graph: Current execution graph from config
-            recorded_node_ids: The nodes of the run, so a refusal can name the new and changed steps
+            recorded_nodes: Reads the recorded configuration of each node of the run, so a refusal can name what differs
 
         Returns:
             ResumeCheck with can_resume=True if compatible,
@@ -70,7 +71,7 @@ class CheckpointCompatibilityValidator:
                 current_graph,
                 checkpoint_topology_hash,
                 current_topology_hash,
-                recorded_node_ids,
+                recorded_nodes,
             )
 
         # All validations passed
@@ -123,7 +124,7 @@ class CheckpointCompatibilityValidator:
         current_graph: ExecutionGraph,
         expected_hash: str,
         actual_hash: str,
-        recorded_node_ids: Collection[str] | None,
+        recorded_nodes: Callable[[], Mapping[str, Mapping[str, object]]] | None,
     ) -> ResumeCheck:
         """Create detailed error message for topology mismatch.
 
@@ -132,22 +133,22 @@ class CheckpointCompatibilityValidator:
             current_graph: Current execution graph
             expected_hash: Topology hash from checkpoint
             actual_hash: Topology hash from current graph
-            recorded_node_ids: The nodes of the run, or None when the caller has not read them
+            recorded_nodes: Reads the recorded configuration of each node of the run, or None
 
         Returns:
             ResumeCheck with detailed mismatch information.
         """
-        # The id of a node ends in the hash of its options: a new step, or one with other options, is not recorded.
-        changed = [] if recorded_node_ids is None else sorted(set(current_graph.get_nx_graph().nodes()) - set(recorded_node_ids))
-        names = ", ".join(node_id.rpartition("_")[0] or node_id for node_id in changed)
-        steps = f"These steps are new or have other options than at the start: {names}. " if names else ""
+        changes = (
+            "Resume with the options, the passwords and the ELSPETH_FINGERPRINT_KEY that the run started with. "
+            if recorded_nodes is None
+            else describe_changes(recorded_nodes(), current_graph)
+        )
         return ResumeCheck(
             can_resume=False,
             cause=ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED,
             reason=f"Pipeline configuration changed since checkpoint was created. "
             f"Resuming would produce outputs under a different configuration, "
             f"violating audit integrity (one run_id must map to one configuration). "
-            f"{steps}"
-            f"Resume with the options, the passwords and the ELSPETH_FINGERPRINT_KEY that the run started with. "
+            f"{changes}"
             f"(Expected topology hash: {expected_hash[:8]}..., Actual: {actual_hash[:8]}...)",
         )

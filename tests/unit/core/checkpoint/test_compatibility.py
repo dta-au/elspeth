@@ -142,13 +142,11 @@ def test_the_id_of_a_database_output_reads_its_password_through_the_key(monkeypa
     assert len(ids) == 4
 
 
-@pytest.mark.parametrize("at_the_start", [True, False], ids=["other_options", "added"])
-def test_a_refusal_names_the_new_and_changed_steps(at_the_start: bool) -> None:
-    checkpoint = _checkpoint_for_graph(_graph(include_checkpoint=at_the_start))
-    changed = _graph(checkpoint_config={"version": 2})
-    result = CheckpointCompatibilityValidator().validate(checkpoint, changed, recorded_node_ids={"source"})
+def test_a_refusal_names_the_new_steps() -> None:
+    checkpoint = _checkpoint_for_graph(_graph(include_checkpoint=False))
+    result = CheckpointCompatibilityValidator().validate(checkpoint, _graph(), recorded_nodes=lambda: {"source": {}})
     assert result.reason is not None
-    assert "These steps are new or have other options than at the start: checkpoint-node. " in result.reason
+    assert "New since the start: 'checkpoint-node'. " in result.reason
 
 
 def test_validate_rejects_node_removal_via_topology_hash() -> None:

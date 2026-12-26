@@ -320,6 +320,26 @@ def fingerprint_of_field(_name: str, value: str) -> str:
     return f"<fingerprint:{secret_fingerprint(value)}>"
 
 
+_RECORDED_FINGERPRINT = re.compile(r"<fingerprint:([0-9a-f]{64})>")
+
+
+def read_recorded_url(url: str) -> tuple[str, dict[int, str | None]]:
+    """Read a recorded address: what it shows, and by the place of each withheld query field its fingerprint.
+
+    None stands for a field that was recorded without a fingerprint key.
+    """
+    parts = urlsplit(url)
+    shown: list[tuple[str, str]] = []
+    withheld: dict[int, str | None] = {}
+    for place, (name, value) in enumerate(parse_qsl(parts.query, keep_blank_values=True)):
+        fingerprint = _RECORDED_FINGERPRINT.fullmatch(value)
+        if fingerprint is not None or value == "<redacted>":
+            withheld[place] = None if fingerprint is None else fingerprint[1]
+            value = ""
+        shown.append((name, value))
+    return urlunsplit(parts._replace(query=urlencode(shown))), withheld
+
+
 def audited_url(url: str, *, honor_development_mode: bool = True) -> AuditedURL:
     """The address of a request for the audit record, with a fingerprint in the place of each withheld value.
 

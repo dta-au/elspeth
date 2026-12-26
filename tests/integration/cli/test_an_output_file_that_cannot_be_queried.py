@@ -65,10 +65,9 @@ def test_an_appending_run_keeps_the_rows_of_a_file_it_could_not_query(tmp_path: 
     result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
 
     assert query.failed
-    assert target.read_text().startswith(_EARLIER[fmt])
-    if result.exit_code != 0:
-        assert target.read_text() == _EARLIER[fmt]
-        assert os.strerror(errno.EIO) in result.output
+    assert result.exit_code != 0
+    assert target.read_text() == _EARLIER[fmt]
+    assert os.strerror(errno.EIO) in result.output
 
 
 @pytest.mark.parametrize("policy", ["fail_if_exists", "auto_increment"])

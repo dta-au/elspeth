@@ -50,7 +50,7 @@ Commands run with `--managed` load no `.env` file. The LiteLLM library has a
 
 ### ELSPETH_FINGERPRINT_KEY
 
-Used to HMAC-hash API keys and passwords before storing them in the audit trail. This ensures secrets are never stored in plain text while still allowing verification of which credentials were used.
+Used to HMAC-hash API keys and passwords before storing them in the audit trail. Secrets are not stored in plain text, unless `ELSPETH_ALLOW_RAW_SECRETS=true`, which is for development only, and it can still be verified which credentials were used.
 
 Without this key, ELSPETH will refuse to run if your config contains API keys. This prevents accidental secret leakage to audit databases.
 The same holds for a fixed web address with a credential in its query, such as `?api_key=...`, `?sig=...`, `?jwt=...` or the `?code=...` of an Azure function, in the `url` of `web_scrape` or `blob_fetch`.
@@ -64,8 +64,9 @@ The id of a step and the configuration hashes of a run are made from the
 options of the step, with this fingerprint in the place of each credential.
 A run is therefore resumed with the options, the passwords and the fingerprint
 key that it started with. With another password or key, or with a key for a run
-that started without one, the resume is refused and names the steps concerned;
-put the old values back and it goes on. Replay and verify of a finished run need
+that started without one, the resume is refused before anything is written. The
+message names the steps and options concerned; put the old values back and the
+run goes on. Before you change the key, let interrupted runs finish. Replay and verify of a finished run need
 the same passwords and the same key too: with another one they end with exit
 code 4 and "Replay execution settings differ", and with the old values they run.
 A run does not depend on the key if its options hold no text under a

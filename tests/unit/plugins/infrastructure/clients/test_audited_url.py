@@ -1,8 +1,8 @@
 """What the audit record may hold of a URL.
 
-``audited_url_cases.jsonl`` holds the answers from before the function kept a
-URL byte for byte. A hidden case has to give the same text for ever. A fragment
-is always left out, and that alone hides nothing.
+``audited_url_cases.jsonl`` holds the answer for each kind of URL. A hidden
+case has to give the same text for ever. A fragment is always left out, and
+that alone hides nothing.
 """
 
 from __future__ import annotations
@@ -245,8 +245,8 @@ def test_each_sensitive_name_has_its_cases() -> None:
         assert {f"{form}-{name}" for name in _NAMES} <= hidden
 
 
-def _former_answer(url: str, *, hide: bool = True) -> str:
-    """The former function; without ``hide`` it only writes the query anew."""
+def _plain_answer(url: str, *, hide: bool = True) -> str:
+    """The rule for a query with ``&`` alone and without unprintable characters; without ``hide`` it only writes the query anew."""
     parsed = urlsplit(url)._replace(fragment="")
     if hide:
         parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1])
@@ -291,25 +291,25 @@ def _urls(draw: st.DrawFn) -> str:
 
 @given(url=_urls())
 @settings(max_examples=1500, deadline=None)
-def test_what_was_hidden_stays_hidden(url: str) -> None:
-    former = _former_answer(url)
+def test_nothing_less_is_hidden_than_by_the_plain_rule(url: str) -> None:
+    plain_answer = _plain_answer(url)
     found = audited_url(url)
     assert fingerprint_url(url) == found.value
     if found.value == "<redacted-http-url>":
-        # A name is sensitive only with, or only without, an unprintable character. The whole address is hidden now.
+        # A name is sensitive only with, or only without, an unprintable character. The whole address is hidden.
         assert not url.isprintable()
         plain = url.partition("#")[0]
         assert any(audited_url(form).withheld for form in ("".join(filter(str.isprintable, plain)), plain.replace("\n", "\x1f")))
         return
-    if ";" in url and found.hidden and found.value != former:
-        # A sensitive name after ";" is hidden now too, and nothing less.
-        assert found.value.count("%3Cfingerprint") > former.count("%3Cfingerprint")
-        assert unquote_plus(found.value).count(_VALUE) <= unquote_plus(former).count(_VALUE)
+    if ";" in url and found.hidden and found.value != plain_answer:
+        # A sensitive name after ";" is hidden too, and nothing less.
+        assert found.value.count("%3Cfingerprint") > plain_answer.count("%3Cfingerprint")
+        assert unquote_plus(found.value).count(_VALUE) <= unquote_plus(plain_answer).count(_VALUE)
         return
-    if former != _former_answer(url, hide=False):
+    if plain_answer != _plain_answer(url, hide=False):
         assert found.hidden
     if found.hidden:
-        assert found.value == former
+        assert found.value == plain_answer
     else:
         assert found.value == url.partition("#")[0]
 

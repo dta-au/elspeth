@@ -219,6 +219,12 @@ The resume command validates the checkpoint against the settings it loads for
 the resume attempt. If you need different settings, start a new run instead of
 resuming the old one.
 
+The message names the steps and options that differ. It names
+`ELSPETH_FINGERPRINT_KEY` if the run started with another key, and also if a
+password is another one, because the audit trail cannot tell the two apart. The
+refused resume writes nothing: put the old key or password back and resume
+again. Before you change the key, let interrupted runs finish.
+
 ### "Duplicate row_id"
 
 The checkpoint was corrupted or source data changed. Options:

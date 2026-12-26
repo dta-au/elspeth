@@ -3120,6 +3120,27 @@ def _web_address(options: Mapping[str, object], plugin_name: str | None) -> tupl
     return (name, address) if type(address) is str else None
 
 
+def recorded_web_address(options: Mapping[str, object], plugin_name: str) -> tuple[str, str] | None:
+    """Return the option of a recorded step that holds its web address, and the address as recorded."""
+    return _web_address(options, plugin_name)
+
+
+def recorded_credential(key: str, value: object) -> tuple[str, str | None] | None:
+    """Read one entry of a recorded step: the option whose credential it stands for, and its fingerprint if it has one.
+
+    None means that the entry stands for no credential.
+    """
+    if key == "url_password_redacted" and value is True:
+        return "url", None
+    if type(value) is not str:
+        return None
+    option = key.removesuffix("_fingerprint")
+    if option != key and (option == "url_password" or is_secret_field(option)):
+        return option.removesuffix("_password") if option == "url_password" else option, value
+    # Developer mode without a key records the option itself.
+    return (key, None) if is_secret_field(key) else None
+
+
 def _clean_web_address(address: str, instead: Callable[[str, str], str]) -> AuditedURL:
     try:
         return clean_url(address, instead, bounded=False)

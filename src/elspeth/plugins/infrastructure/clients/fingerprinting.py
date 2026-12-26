@@ -5,7 +5,8 @@ HTTP calls to the audit trail (e.g., DataverseClient callers). Both
 AuditedHTTPClient and direct-httpx callers import from this module.
 
 The fingerprinting logic ensures:
-1. Raw secrets (bearer tokens, API keys) are NEVER stored in the audit trail
+1. Raw secrets (bearer tokens, API keys) are never stored in the audit trail,
+   unless ELSPETH_ALLOW_RAW_SECRETS=true, which is for development only
 2. Different credentials produce different fingerprints (HMAC-SHA256)
 3. Replay/verify can distinguish requests by credential identity
 """

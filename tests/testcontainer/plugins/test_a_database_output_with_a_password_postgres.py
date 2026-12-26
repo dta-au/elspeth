@@ -144,7 +144,11 @@ def test_a_resume_finds_the_write_whose_answer_was_lost(tmp_path: Path, output: 
         other.setenv("ELSPETH_FINGERPRINT_KEY", "another-fingerprint-key")
         refused = runner.invoke(app, command)
     assert refused.exit_code == 1, refused.output
-    assert "other options than at the start: sink_" in " ".join(refused.output.split())
+    told = " ".join(refused.output.split())
+    assert (
+        "Changed since the start: sink " in told
+        and "(url). ELSPETH_FINGERPRINT_KEY or a credential in these options is not the one" in told
+    )
     assert output.written() == ["a", "b", "c"]
 
     result = runner.invoke(app, command)

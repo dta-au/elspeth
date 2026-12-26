@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -27,17 +28,19 @@ from elspeth.engine.orchestrator import audit_export_effects
 from tests.fixtures.landscape import expire_sink_effect_lease
 from tests.helpers.credential_search import files_holding
 from tests.integration.cli.test_dataverse_command_line_resume import _ROWS, _assert_finished, _command, _dataverse_settings, _sent
+from tests.integration.cli.test_output_that_cannot_be_reached import _recorded
 from tests.integration.cli.test_resume_output_content import _ONE_FINALIZED, _cut_run, _start_directory
 from tests.unit.cli.test_signed_export_fresh_preflight import _export_settings
 
 runner = CliRunner()
 _CREDENTIAL = "only-in-the-settings-Zq7"
+_KEY = "test-fingerprint-key"
 _TITLES = {"id": "ID", "customer_key": "Customer Key"}
 
 
 @pytest.fixture(autouse=True)
 def _fingerprint_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", _KEY)
     monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
 
 
@@ -134,30 +137,80 @@ def test_a_column_title_never_stops_an_output_or_its_fallback(tmp_path: Path, ti
         assert row["Customer Key" if name == titled else "customer_key"] == value
 
 
-@pytest.mark.parametrize("changed", ["client_secret", "fingerprint_key"])
-def test_a_resume_needs_the_credential_and_the_key_of_the_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str) -> None:
+_BACK = "Put the old one back, and the run can be resumed."
+_EITHER = f"ELSPETH_FINGERPRINT_KEY or a credential in these options is not the one that the run started with. {_BACK}"
+_REMOVED = "The run started with ELSPETH_FINGERPRINT_KEY, and now it is not set. Set the old key again, and the run can be resumed."
+_ADDED = "The run started without ELSPETH_FINGERPRINT_KEY, and now it is set. Remove it again, and the run can be resumed."
+
+
+def _use(monkeypatch: pytest.MonkeyPatch, settings: Path, key: str | None, secret: str) -> None:
+    """Without a key, developer mode lets a run with a credential start."""
+    if key is None:
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    else:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    config = json.loads(settings.read_text())
+    config["sinks"]["out"]["options"]["auth"]["client_secret"] = secret
+    settings.write_text(json.dumps(config))
+
+
+def _refused_without_a_write(root: Path, settings: Path) -> str:
+    """The answer of a refused resume; ``_command`` would lapse the leases, which is a write."""
+
+    def stored() -> list[str]:
+        with closing(sqlite3.connect(root / "audit.db")) as store:
+            return list(store.iterdump())
+
+    before = stored()
+    result = runner.invoke(app, ["resume", _recorded(root)[0], "--settings", str(settings), "--execute"])
+    assert (result.exit_code, _sent(root)) == (1, ["a", "b"]), result.output
+    assert stored() == before
+    return " ".join(result.output.split())
+
+
+@pytest.mark.parametrize(
+    ("at_the_start", "at_the_resume", "told"),
+    [
+        (_KEY, (_KEY, "another-secret-Kp4"), _EITHER),
+        (_KEY, ("another-fingerprint-key", _CREDENTIAL), _EITHER),
+        (_KEY, (None, _CREDENTIAL), _REMOVED),
+        (None, (_KEY, _CREDENTIAL), _ADDED),
+    ],
+    ids=["other_credential", "other_key", "key_removed", "key_added"],
+)
+def test_a_resume_needs_the_credential_and_the_key_of_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, at_the_start: str | None, at_the_resume: tuple[str | None, str], told: str
+) -> None:
+    """The refused resume writes nothing, and with the old values the same run finishes."""
     settings = _with_a_client_secret(tmp_path)
-    at_the_start = settings.read_text()
+    _use(monkeypatch, settings, at_the_start, _CREDENTIAL)
     assert _command(monkeypatch, tmp_path, settings, resume=False, answer_lost_at="b")[0] == 4
 
-    with monkeypatch.context() as other:
-        if changed == "client_secret":
-            settings.write_text(at_the_start.replace(_CREDENTIAL, "another-secret-Kp4"))
-        else:
-            other.setenv("ELSPETH_FINGERPRINT_KEY", "another-fingerprint-key")
-        code, output = _command(monkeypatch, tmp_path, settings, resume=True)
-    assert (code, _sent(tmp_path)) == (1, ["a", "b"]), output
-    told = " ".join(output.split())
-    assert "These steps are new or have other options than at the start: sink_out." in told
-    assert "Resume with the options, the passwords and the ELSPETH_FINGERPRINT_KEY that the run started with." in told
-    assert _CREDENTIAL not in output and "another-secret-Kp4" not in output
+    _use(monkeypatch, settings, *at_the_resume)
+    output = _refused_without_a_write(tmp_path, settings)
 
-    settings.write_text(at_the_start)
+    assert f"Changed since the start: sink 'out' (auth.client_secret). {told}" in output
+    assert not [value for value in (_CREDENTIAL, "another-secret-Kp4", _KEY, "another-fingerprint-key") if value in output]
+
+    _use(monkeypatch, settings, at_the_start, _CREDENTIAL)
     code, output = _command(monkeypatch, tmp_path, settings, resume=True)
 
     assert code == 0, output
     assert _sent(tmp_path) == list(_ROWS)
     _assert_finished(tmp_path)
+
+
+def test_a_resume_without_a_key_outside_developer_mode_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _with_a_client_secret(tmp_path)
+    assert _command(monkeypatch, tmp_path, settings, resume=False, answer_lost_at="b")[0] == 4
+
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
+    output = _refused_without_a_write(tmp_path, settings)
+
+    assert _REMOVED in output
+    assert _CREDENTIAL not in output
 
 
 @pytest.mark.parametrize("titled", [False, True], ids=["no_credential", "column_title"])
@@ -179,7 +232,7 @@ def test_another_fingerprint_key_refuses_only_a_run_that_used_it(tmp_path: Path,
         result = runner.invoke(app, command)
     if titled:
         assert result.exit_code == 1, result.output
-        assert "other options than at the start: sink_out." in " ".join(result.output.split())
+        assert "Changed since the start: sink 'out' (headers.customer_key). " in " ".join(result.output.split())
         result = runner.invoke(app, command)
 
     assert result.exit_code == 0, result.output
@@ -208,7 +261,7 @@ def test_a_resume_notices_another_length_for_a_column(tmp_path: Path, monkeypatc
     settings.write_text(yaml.safe_dump(config))
     refused = runner.invoke(app, command)
     assert refused.exit_code == 1, refused.output
-    assert "other options than at the start: transform_pass." in " ".join(refused.output.split())
+    assert "Changed since the start: transform 'pass' (fields). " in " ".join(refused.output.split())
 
     lengths["customer_key"] = 50
     settings.write_text(yaml.safe_dump(config))
@@ -230,7 +283,7 @@ def test_a_resume_with_an_added_step_names_it(tmp_path: Path) -> None:
     refused = runner.invoke(app, command)
 
     assert refused.exit_code == 1, refused.output
-    assert "These steps are new or have other options than at the start: transform_added." in " ".join(refused.output.split())
+    assert "New since the start: transform 'added'. " in " ".join(refused.output.split())
     settings.write_text(at_the_start)
     done = runner.invoke(app, command)
     assert done.exit_code == 0, done.output

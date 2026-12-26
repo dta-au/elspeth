@@ -915,7 +915,7 @@ class RecoveryManager:
 
         # Validate topological compatibility
         validator = CheckpointCompatibilityValidator()
-        topology_check = validator.validate(checkpoint, graph, recorded_node_ids=self._recorded_node_ids(run_id))
+        topology_check = validator.validate(checkpoint, graph, recorded_nodes=lambda: self._recorded_nodes(run_id))
         if not topology_check.can_resume:
             return topology_check
 
@@ -951,9 +951,21 @@ class RecoveryManager:
 
         return ResumeCheck(can_resume=True)
 
-    def _recorded_node_ids(self, run_id: str) -> frozenset[str]:
+    def _recorded_nodes(self, run_id: str) -> dict[str, dict[str, object]]:
+        """The configuration of each node of the run, as recorded at the start."""
+        nodes: dict[str, dict[str, object]] = {}
         with self._db.read_only_connection() as conn:
-            return frozenset(conn.execute(select(nodes_table.c.node_id).where(nodes_table.c.run_id == run_id)).scalars())
+            for node_id, recorded in conn.execute(
+                select(nodes_table.c.node_id, nodes_table.c.config_json).where(nodes_table.c.run_id == run_id)
+            ):
+                try:
+                    config = hashing.canonical_json_loads(recorded, object_pairs_hook=_reject_duplicate_object_pairs)
+                except (AuditIntegrityError, ValueError, RecursionError) as exc:
+                    raise CheckpointCorruptionError(f"Run {run_id} has an unreadable configuration of node {node_id}") from exc
+                if type(config) is not dict:
+                    raise CheckpointCorruptionError(f"The configuration of node {node_id} in run {run_id} must be a JSON object")
+                nodes[node_id] = config
+        return nodes
 
     def get_resume_point(self, run_id: str, graph: ExecutionGraph) -> ResumePoint:
         """Get the resume point for a failed run.
