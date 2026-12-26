@@ -2848,9 +2848,9 @@ class TestExplainValidationCode:
         # The guidance teaches the planner an authorable row shape after a rejection.
         assert "user_term" in fix
         assert "kind" in fix and "draft" in fix
-        # Escape valve is load-bearing: the shield review is advisory, so
-        # omitting the block entirely converges where a malformed row loops.
-        assert "omit" in fix.lower()
+        # Leaving a decision out never settles it, so the guidance names the only two reviews to leave out.
+        assert "Leave out only the reviews of an LLM prompt template and model choice" in fix
+        assert "decision does not settle it" in fix
         assert "user_term" in explanation or "malformed" in explanation.lower()
 
     def test_closed_code_catalogue_is_fully_explainable(self) -> None:

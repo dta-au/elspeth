@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from enum import Enum
@@ -16,10 +17,10 @@ from elspeth.contracts.audit_export import (
     final_manifest_identity_payload,
     hash_final_manifest_identity_payload,
 )
+from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.secret_scrub import scrub_payload_for_audit
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportSigningMode,
@@ -115,11 +116,18 @@ def _closed_safe_value(value: object, path: str) -> object:
     raise TypeError(f"{path} contains unsupported identity value {type(value).__name__}")
 
 
+# The settings of an output are a finite copy of plain values here, so the detector reads all of them.
+# With its limits for foreign data, a table of more than 512 columns would count as a credential.
+_WHOLE_VALUE: Final = CredentialTraversalPolicy(
+    max_depth=sys.maxsize, max_nodes=sys.maxsize, max_width=sys.maxsize, max_string_bytes=sys.maxsize
+)
+
+
 def _credential_free_hash(tag: str, value: Mapping[str, object], field_name: str) -> str:
     closed = _closed_safe_value(value, field_name)
     if type(closed) is not dict:  # pragma: no cover - Mapping input guarantees this
         raise TypeError(f"{field_name} must be an object")
-    if scrub_payload_for_audit(closed) != closed:
+    if find_credential_material(closed, _WHOLE_VALUE) is not None:
         raise ValueError(f"{field_name} must be credential-free")
     return _labeled_hash(tag, closed)
 

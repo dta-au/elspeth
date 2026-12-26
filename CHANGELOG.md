@@ -854,6 +854,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - With PostgreSQL and the `psycopg2` driver (an audit database URL that begins with `postgresql://` or `postgresql+psycopg2://`),
   a run no longer fails when one output takes more than 1,000 rows in one write. It ended with exit code 4 before that write
   reached the output, and so did its resume. The `psycopg` driver was not affected.
+- An output whose options hold a list or mapping of more than 512 entries, such as a schema that declares every column of a
+  wide table, takes its rows. The run ended with exit code 4 at the first write, after every earlier step had run.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.
