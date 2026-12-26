@@ -32,13 +32,15 @@ MAX_NUMBER_BITS = 14_284  # 10 ** 4300 has 14,285
 _TOO_MANY_DIGITS = "would have more than 4,300 digits"
 _UNKNOWN_LENGTH = "has a length that is not known before it is made"
 
+_LARGEST_NUMBER = 10**4300 - 1
 _TEXT_PIECE = 1 << 16
-# Upper bounds: any float written in full (%f), and the separators around one
-# item of a container.
+_FIRST_WALK = 1 << 10
+# Values without content of their own; most items of a list are of these types.
+_PLAIN = frozenset({int, float, bool, type(None)})
+# An upper bound: any float written in full (%f).
 _WRITTEN_NUMBER = 340
-_WRITTEN_ITEM = 4
-# mappingproxy({...}), frozenset({...})
-_WRITTEN_CONTAINER = 16
+# "[]", "()", "{}", "set()"; ", " or ": " stands between two items.
+_BRACKETS: dict[type, int] = {list: 2, tuple: 2, dict: 2, set: 5}
 
 
 class _RefusedError(Exception):
@@ -88,9 +90,16 @@ class GrowthBudget:
         return None
 
     def join(self, parts: list[Any]) -> str | None:
-        """Several values become one: everything but the longest is growth."""
-        extents = [_extent(part, stop=self._left) for part in parts]
-        return self._spend(sum(extents) - max(extents))
+        """Several values become one: everything but the longest is growth.
+
+        A walk ends early, so a long value beside short ones is not walked to its end.
+        """
+        stop = min(_FIRST_WALK, self._left)
+        while True:
+            extents = [_extent(part, stop=stop) for part in parts]
+            if stop == self._left or sum(extent > stop for extent in extents) < 2:
+                return self._spend(sum(extents) - max(extents))
+            stop = min(8 * stop, self._left)
 
     def add(self, left: Any, right: Any) -> str | None:
         match left, right:
@@ -100,17 +109,23 @@ class GrowthBudget:
 
     def multiply(self, left: Any, right: Any) -> str | None:
         if isinstance(left, int) and isinstance(right, int):
-            if left.bit_length() + right.bit_length() <= MAX_NUMBER_BITS or -2 < left < 2 or -2 < right < 2:
+            # The product has as many bits as both together, or one less.
+            bits = left.bit_length() + right.bit_length()
+            if bits <= MAX_NUMBER_BITS or -2 < left < 2 or -2 < right < 2:
                 return None
-            return _TOO_MANY_DIGITS
+            if bits > MAX_NUMBER_BITS + 2 or abs(left) > _LARGEST_NUMBER // abs(right):
+                return _TOO_MANY_DIGITS
+            return None
         match left, right:
             case ((str() | bytes() | bytearray() | list() | tuple()) as sequence, int() as times) | (
                 int() as times,
                 (str() | bytes() | bytearray() | list() | tuple()) as sequence,
             ):
-                if times < 2 or not sequence:
+                if times < 2:
                     return None
-                return self._spend(_extent(sequence, stop=self._left) * (times - 1))
+                # The list or tuple around the items stays one.
+                around = 1 if isinstance(sequence, (list, tuple)) else 0
+                return self._spend((_extent(sequence, stop=self._left + around) - around) * (times - 1))
         return None
 
     def format(self, template: Any, values: Any) -> str | None:
@@ -143,12 +158,14 @@ def _extent(value: Any, *, stop: int) -> int:
     while pending:
         for item in pending[-1]:
             total += 1
-            inner = _items(item)
-            if inner is not None:
-                pending.append(inner)
-                break
-            if isinstance(item, (str, bytes, bytearray)):
+            if isinstance(item, str):
                 total += len(item)
+            elif type(item) not in _PLAIN:
+                inner = _items(item)
+                if inner is not None:
+                    pending.append(inner)
+                    break
+                total += _content_length(item)
             if total > stop:
                 return total
         else:
@@ -167,21 +184,33 @@ def _items(value: Any) -> Iterator[Any] | None:
     return None
 
 
+def _content_length(value: Any) -> int:
+    return len(value) if isinstance(value, (str, bytes, bytearray)) else 0
+
+
 def _repr_length(text: str, *, ascii_only: bool) -> int:
     """The length of ``repr(text)`` or ``ascii(text)``, written piece by piece."""
     write = ascii if ascii_only else repr
-    pieces = (text[at : at + _TEXT_PIECE] for at in range(0, len(text), _TEXT_PIECE))
-    # Another piece may choose the other quotes and leave its own unescaped.
-    return 2 + text.count("'") + sum(len(write(piece)) - 2 for piece in pieces)
+    # A single quote is escaped only in a text that also holds a double one, so it is counted for the whole text.
+    pieces = (text[at : at + _TEXT_PIECE].replace("'", " ") for at in range(0, len(text), _TEXT_PIECE))
+    escaped_quotes = text.count("'") if '"' in text else 0
+    return 2 + escaped_quotes + sum(len(write(piece)) - 2 for piece in pieces)
+
+
+def _digits(value: int) -> int:
+    """An upper bound for a whole number in any base: at most one digit for every three bits, a sign and "0o"."""
+    return value.bit_length() // 3 + 5
 
 
 def _scalar_length(value: Any) -> int:
     match value:
         case int():
-            # At least one decimal digit for every three bits, and room for "False" and a sign.
-            return value.bit_length() // 3 + 5
+            return len(repr(value)) if value.bit_length() <= 64 else _digits(value)
         case bytes() | bytearray():
-            return 4 * len(value) + 16
+            # Written like the text of the same characters, inside "bytearray(b" and ")".
+            # A bytearray escapes its single quotes also without a double one.
+            escaped_quotes = value.count(b"'") if isinstance(value, bytearray) and b'"' not in value else 0
+            return 12 + escaped_quotes + _repr_length(value.decode("latin-1"), ascii_only=True)
         case float() | None | date() | time() | timedelta() | Decimal() | UUID():
             return len(repr(value))
     raise _RefusedError(_UNKNOWN_LENGTH)
@@ -191,12 +220,16 @@ def _whole_number_length(value: Any) -> int | None:
     """The digits of ``value`` as a whole number, or ``None`` for a value that ``%d`` refuses."""
     match value:
         case int():
-            return _scalar_length(value)
+            return _digits(value)
+        case UUID():
+            return _digits(value.int)
         case float():
             return _WRITTEN_NUMBER
         case Decimal():
             return _WRITTEN_NUMBER + (max(0, value.adjusted()) if value.is_finite() else 0)
         case str() | bytes() | bytearray() | None | list() | tuple() | Mapping() | set() | frozenset():
+            return None
+        case date() | time() | timedelta():
             return None
     raise _RefusedError(_UNKNOWN_LENGTH)
 
@@ -210,22 +243,27 @@ def _written(value: Any, conversion: str, *, limit: int) -> tuple[int, int]:
     if isinstance(value, str):
         return (len(value) if conversion == "s" else _repr_length(value, ascii_only=conversion == "a")), len(value)
     if _items(value) is None:
-        return _scalar_length(value), 1
-    written = extent = 0
+        return _scalar_length(value), max(1, _content_length(value))
+    written = 0
+    extent = 1
     pending = [iter((value,))]
     while pending:
         for item in pending[-1]:
-            extent += 1
-            written += _WRITTEN_ITEM
-            inner = _items(item)
-            if inner is not None:
-                written += _WRITTEN_CONTAINER
-                pending.append(inner)
-                break
-            if isinstance(item, str):
+            if type(item) in _PLAIN:
+                written += _scalar_length(item)
+            elif isinstance(item, str):
                 extent += len(item)
                 written += _repr_length(item, ascii_only=conversion == "a")
             else:
+                inner = _items(item)
+                if inner is not None:
+                    count = 2 * len(item) if isinstance(item, Mapping) else len(item)
+                    extent += count
+                    # Other types write their name as well, some of them brackets around each pair.
+                    written += 2 * count + _BRACKETS[type(item)] if type(item) in _BRACKETS else 4 * count + 16
+                    pending.append(inner)
+                    break
+                extent += _content_length(item)
                 written += _scalar_length(item)
             if written - extent > limit:
                 raise _RefusedError(_too_long())
@@ -272,6 +310,7 @@ def _pieces(template: str, values: Any, *, limit: int) -> Iterator[tuple[int, in
             precision = None
             if template[position] == ".":
                 precision, position = _number(template, position + 1, arguments)
+                precision = max(0, precision)
             if template[position] in "hlL":
                 position += 1
             conversion = template[position]
@@ -297,7 +336,8 @@ def _pieces(template: str, values: Any, *, limit: int) -> Iterator[tuple[int, in
                 return
         except (IndexError, KeyError, TypeError, StopIteration):
             return
-        yield at, position + 1, max(piece, width), extent
+        # A negative width from the values fills up on the other side.
+        yield at, position + 1, max(piece, abs(width)), extent
         at = template.find("%", position + 1)
 
 
@@ -319,10 +359,11 @@ def _number(template: str, position: int, arguments: _Arguments) -> tuple[int, i
         value = arguments.take()
         if not isinstance(value, int):
             raise TypeError
-        return abs(value), position + 1
+        return value, position + 1
     start = position
     while template[position] in "0123456789":
         position += 1
-    if position - start > 12:
+    digits = template[start:position].lstrip("0")
+    if len(digits) > 12:
         raise _RefusedError(_too_long())
-    return int(template[start:position] or 0), position
+    return int(digits or 0), position

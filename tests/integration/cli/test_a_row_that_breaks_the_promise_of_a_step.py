@@ -133,8 +133,8 @@ def test_a_promised_field_that_holds_null_is_there(tmp_path: Path) -> None:
     assert _ids(tmp_path, "out") == [1, 2]
 
 
-def _expand(schema: dict[str, Any]) -> dict[str, Any]:
-    return _step("blob_csv_expand", {"schema": schema, "source": "field", "text_field": "doc"})
+def _expand(schema: dict[str, Any], **options: Any) -> dict[str, Any]:
+    return _step("blob_csv_expand", {"schema": schema, "source": "field", "text_field": "doc", **options})
 
 
 def test_a_document_without_a_promised_column_costs_its_row(tmp_path: Path) -> None:
@@ -144,15 +144,17 @@ def test_a_document_without_a_promised_column_costs_its_row(tmp_path: Path) -> N
     assert _ids(tmp_path, "bad") == [2]
 
 
-def test_a_document_with_a_column_that_a_fixed_schema_does_not_name_costs_its_row(tmp_path: Path) -> None:
+@pytest.mark.parametrize("column", ["colour", "csv_row_index"])
+def test_a_document_with_a_column_that_a_fixed_schema_does_not_name_costs_its_row(tmp_path: Path, column: str) -> None:
     fixed = {"mode": "fixed", "fields": ["id: int", "doc: str", "size: str?"]}
-    result = _run(tmp_path, _DOCUMENTS, transforms=[_expand(fixed)])
+    documents = [{**row, "doc": row["doc"].replace("colour", column)} for row in _DOCUMENTS]
+    result = _run(tmp_path, documents, transforms=[_expand(fixed, include_row_index=False)])
     assert result.exit_code == 1, result.output
     assert _ids(tmp_path, "out") == [2]
     assert _ids(tmp_path, "bad") == [1, 3]
     reasons = _reasons(tmp_path)
     assert ["brought 1 field(s) that the fixed schema" in reason["error"] for reason in reasons] == [True, True]
-    assert "colour" not in json.dumps(reasons) + result.output
+    assert column not in json.dumps(reasons) + result.output
 
 
 def _batch(plugin: str, options: dict[str, Any], output_mode: str) -> list[dict[str, Any]]:

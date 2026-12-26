@@ -69,8 +69,8 @@ def _holds_itself() -> list[Any]:
         pytest.param("1002 * row['t']", {"t": "a"}, id="number first"),
         pytest.param("'ab' * row['n']", {"n": 502}, id="number from the row"),
         pytest.param("row['t'] * 1002", {"t": b"a"}, id="bytes repeated"),
-        pytest.param("row['l'] * 600", {"l": [1]}, id="list repeated"),
-        pytest.param("(row['a'],) * 600", {"a": 1}, id="tuple repeated"),
+        pytest.param("row['l'] * 1002", {"l": [1]}, id="list repeated"),
+        pytest.param("(row['a'],) * 1002", {"a": 1}, id="tuple repeated"),
         pytest.param("row['l'] * 3", {"l": [["x" * 600]]}, id="nested content repeated"),
         pytest.param("row['l'] * 3", {"l": [{"k": "x" * 600}]}, id="mapping content repeated"),
         pytest.param("'%2000d' % row['n']", {"n": 1}, id="width"),
@@ -81,6 +81,7 @@ def _holds_itself() -> list[Any]:
         pytest.param("'%.*f' % (row['w'], 1.5)", {"w": 2_000}, id="precision from the row"),
         pytest.param("'%%%2000s' % row['t']", {"t": "a"}, id="after a percent sign"),
         pytest.param("'%.9999999999999s' % row['t']", {"t": "a"}, id="precision of many digits"),
+        pytest.param("'%0009999999999999d' % row['n']", {"n": 1}, id="width of many digits after zeros"),
         pytest.param("row['f'] % {'t': row['t']}", {"f": "%(t)s" * 5, "t": "x" * 300}, id="one name often"),
         pytest.param("row['f'] % {'a(b)c': row['t']}", {"f": "%(a(b)c)s" * 5, "t": "x" * 300}, id="name with parentheses"),
         pytest.param("row['f'] % row['m']", {"f": "%(t)s" * 5, "m": {"t": "x" * 300}}, id="values from the row"),
@@ -89,9 +90,16 @@ def _holds_itself() -> list[Any]:
         pytest.param("'%s' % row['l']", {"l": _holds_itself()}, id="written list that holds itself"),
         pytest.param("[row['l'], row['l']]", {"l": _holds_itself()}, id="joined list that holds itself"),
         pytest.param("'%d' % row['n']", {"n": Decimal("1E+1500")}, id="whole number of a decimal"),
+        pytest.param("'%d' % row['n']", {"n": -(10**1_100)}, id="long whole number"),
+        pytest.param("'%s' % row['l']", {"l": [10**1_100]}, id="long whole number in a list"),
         pytest.param("'%r' % row['t']", {"t": "\n" * 1_500}, id="escaped text"),
+        pytest.param("'%s' % row['b']", {"b": b"\x00" * 400}, id="escaped bytes"),
+        pytest.param("'%s' % row['b']", {"b": b"\xe9" * 400}, id="bytes above 127"),
+        pytest.param("'%s' % row['b']", {"b": bytearray(b"'" * 1_100)}, id="quotes in a bytearray"),
+        pytest.param("row['l'] * 3", {"l": [b"x" * 600]}, id="bytes in a list repeated"),
+        pytest.param("'%s' % row['m']", {"m": {chr(256 + n): 1 for n in range(220)}}, id="signs around the pairs of a mapping"),
         pytest.param("'%a' % row['t']", {"t": "\u00e9" * 600}, id="text written in ASCII"),
-        pytest.param("'%s' % row['l']", {"l": [MappingProxyType({})] * 90}, id="names of the containers"),
+        pytest.param("'%s' % row['l']", {"l": [MappingProxyType({})] * 70}, id="names of the containers"),
         pytest.param("row['f'] % row['t']", {"f": "%s" + "x" * 1_500, "t": "t" * 1_500}, id="long text after the piece"),
         pytest.param("row['f'] % row['t']", {"f": "x" * 1_500 + "%s", "t": "t" * 1_500}, id="long text before the piece"),
         pytest.param("row['a'] + row['b']", {"a": LONG, "b": LONG}, id="two long texts"),
@@ -130,12 +138,16 @@ def test_quotes_are_counted_across_the_pieces_of_a_long_text(monkeypatch: pytest
     monkeypatch.setattr(expression_growth, "_TEXT_PIECE", 100)
     _refused("'%r' % row['t']", {"t": "'" * 1_500 + '"'})
     assert made == []
+    # Without a double quote it escapes none, and a piece with both kinds counts them once.
+    assert ExpressionParser("'%r' % row['t']").evaluate({"t": "'" * 1_500}) == '"' + "'" * 1_500 + '"'
+    mixed = "'\"" * 900
+    assert ExpressionParser("'%r' % row['t']").evaluate({"t": mixed}) == repr(mixed)
 
 
-class _Watched(list[int]):
+class _Watched(list[Any]):
     """A list that fails the test when a walk goes on after the answer is certain."""
 
-    def __iter__(self) -> Iterator[int]:
+    def __iter__(self) -> Iterator[Any]:
         for position, item in enumerate(super().__iter__()):
             assert position < 1_100, "the walk went on"
             yield item
@@ -144,6 +156,31 @@ class _Watched(list[int]):
 @pytest.mark.parametrize("expression", ["'%s' % row['l']", "[row['l'], row['l']]", "row['l'] * 2"])
 def test_a_walk_stops_as_soon_as_the_answer_is_certain(expression: str) -> None:
     _refused(expression, {"l": _Watched([1] * 5_000)})
+
+
+@pytest.mark.parametrize("expression", ["row['l'] + row['s']", "row['s'] + row['l']", "[row['l'], row['s']]"])
+def test_joining_a_short_list_does_not_walk_the_long_one(expression: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(expression_growth, "MAX_GROWTH", 100_000)
+    ExpressionParser(expression).evaluate({"l": _Watched([1] * 5_000), "s": [2]})
+
+
+def test_writing_a_list_of_texts_stops_as_soon_as_the_answer_is_certain(monkeypatch: pytest.MonkeyPatch, made: list[Any]) -> None:
+    monkeypatch.setattr(expression_growth, "MAX_GROWTH", 100_000)
+    with pytest.raises(ExpressionEvaluationError, match="more than 100,000 characters"):
+        ExpressionParser("'%s' % row['l']").evaluate({"l": _Watched(["\n" * 200] * 5_000)})
+    assert made == []
+
+
+def test_two_long_lists_are_walked_until_the_answer_is_certain(monkeypatch: pytest.MonkeyPatch, made: list[Any]) -> None:
+    monkeypatch.setattr(expression_growth, "MAX_GROWTH", 20_000)
+    row = {"a": [1] * 15_000, "b": [1] * 15_000, "c": [1] * 25_000}
+    assert len(ExpressionParser("row['a'] + row['b']").evaluate(row)) == 30_000
+    made.clear()
+    with pytest.raises(ExpressionEvaluationError, match="more than 20,000 characters"):
+        ExpressionParser("row['c'] + row['c']").evaluate(row)
+    with pytest.raises(ExpressionEvaluationError, match="more than 20,000 characters"):
+        ExpressionParser("[row['a'], row['b'], row['a']]").evaluate(row)
+    assert made == []
 
 
 def test_every_evaluation_starts_with_a_full_budget() -> None:
@@ -166,6 +203,27 @@ def test_a_product_has_at_most_4300_digits(made: list[Any]) -> None:
     made.clear()
     assert "more than 4,300 digits" in _refused("row['x'] * row['x']", {"x": 10**2_151})
     assert made == []
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "allowed"),
+    [
+        pytest.param(3 * 10**4_299, 2, True, id="six and zeros"),
+        pytest.param(-3 * 10**4_299, 2, True, id="minus six and zeros"),
+        pytest.param(10**4_299, 9, True, id="nine and zeros"),
+        pytest.param(10**4_299, 10, False, id="ten and zeros"),
+        pytest.param(-(10**4_299), 10, False, id="minus ten and zeros"),
+        pytest.param(10**2_150, 10**2_150 - 1, True, id="one below"),
+        pytest.param(10**2_150, 10**2_150, False, id="the first too long"),
+    ],
+)
+def test_the_last_digit_decides(left: int, right: int, allowed: bool) -> None:
+    product = ExpressionParser("row['l'] * row['r']")
+    for pair in ({"l": left, "r": right}, {"l": right, "r": left}):
+        if allowed:
+            assert product.evaluate(pair) == left * right
+        else:
+            assert "more than 4,300 digits" in _refused("row['l'] * row['r']", pair)
 
 
 @pytest.mark.parametrize("factor", [-1, 0, 1, True])
@@ -209,6 +267,20 @@ def test_the_message_names_neither_a_value_nor_its_size() -> None:
         ("row['t'] * 1001", {"t": "a"}, "a" * 1_001),
         ("'%.1s%.1s' % (row['t'], row['t'])", {"t": LONG}, "tt"),
         ("'%s%s' % (row['t'], row['t'])", {"t": "t" * 900}, "t" * 1_800),
+        ("row['l'] * 1001", {"l": [1]}, [1] * 1_001),
+        ("(row['n'],) * 1001", {"n": 1}, (1,) * 1_001),
+        ("'%s' % row['l']", {"l": [0] * 300}, str([0] * 300)),
+        ("'%s' % row['l']", {"l": [1.0] * 190}, str([1.0] * 190)),
+        ("'%s' % row['l']", {"l": [None] * 190}, str([None] * 190)),
+        ("'%s' % row['b']", {"b": b"x" * 5_000}, str(b"x" * 5_000)),
+        ("'%s' % row['l']", {"l": [b"x" * 5_000]}, str([b"x" * 5_000])),
+        ("'%s' % row['b']", {"b": b"'" * 5_000}, str(b"'" * 5_000)),
+        ("'%s' % row['b']", {"b": bytearray(b"'\"" * 900)}, str(bytearray(b"'\"" * 900))),
+        ("'%.0000000000001s' % row['t']", {"t": "ab"}, "a"),
+        ("'%.*f' % (row['n'], 1.0)", {"n": -5_000}, "1"),
+        ("'%d' % row['u']", {"u": UUID(int=7)}, "7"),
+        ("len({row['t'], row['u']})", {"t": LONG, "u": LONG}, 1),
+        ("{row['k']: row['t'], row['l']: row['u']}", {"k": "a", "l": "a", "t": LONG, "u": LONG}, {"a": LONG}),
         ("'-' * 40", {}, "-" * 40),
         ("'%05d|%-8s|%.2f|%x|%c|%%' % (42, 'ab', 1.5, 255, 'z')", {}, "00042|ab      |1.50|ff|z|%"),
         ("'%s' % row['l']", {"l": [1.5, None, "it's"]}, '[1.5, None, "it\'s"]'),
@@ -241,6 +313,11 @@ def test_a_row_reads_its_fields_by_name_in_a_template() -> None:
         ("row['v'] + 1", {"v": "x"}, "incompatible_types"),
         ("{row['v'], row['w']}", {"v": [1], "w": 1}, "incompatible_types"),
         ("{row['v']: 1}", {"v": [1]}, "incompatible_types"),
+        ("{row['v'], 1 / row['z']}", {"v": [1], "z": 0}, "incompatible_types"),
+        ("{row['v']: 0, 0: 1 / row['z']}", {"v": [1], "z": 0}, "incompatible_types"),
+        ("'%d' % row['v']", {"v": date(2026, 1, 2)}, "incompatible_types"),
+        ("'%d' % row['v']", {"v": time(1, 2)}, "incompatible_types"),
+        ("'%d' % row['v']", {"v": timedelta(days=1)}, "incompatible_types"),
     ],
 )
 def test_other_faults_keep_their_kind(expression: str, row: dict[str, Any], kind: str) -> None:
@@ -293,6 +370,9 @@ _scalars = st.one_of(
     st.text(max_size=40),
     st.text(alphabet="'\"\\\n\x00é\U0001f600", max_size=20),
     st.binary(max_size=20),
+    st.lists(st.sampled_from(list(b"'\"\\\n\x00a\xe9")), max_size=20).flatmap(
+        lambda codes: st.sampled_from([bytes(codes), bytearray(codes)])
+    ),
     st.sampled_from(
         [
             Decimal("1E+300"),
@@ -350,7 +430,7 @@ def test_an_ordinary_text_of_the_values_is_allowed(values: list[Any]) -> None:
     # A bound that is far too high would refuse what an author writes every day.
     template = "%s " * len(values)
     budget = GrowthBudget()
-    budget._left = 10 * len(template % tuple(values))
+    budget._left = 4 * len(template % tuple(values)) + 32
     assert budget.format(template, tuple(values)) is None
 
 

@@ -895,13 +895,13 @@ class _ExpressionEvaluator(ast.NodeVisitor):
                 if k is None:
                     raise ExpressionSecurityError("Dict spread (**) reached evaluator — validation bypass detected")
                 keys.append(k)
-            pairs = [(self.visit(k), self.visit(v)) for k, v in zip(keys, node.values, strict=True)]
-            if node in self._growing_literals:
-                self._refuse_growth(node, [part for pair in pairs for part in pair])
-            return dict(pairs)
+            result = {self.visit(k): self.visit(v) for k, v in zip(keys, node.values, strict=True)}
         except TypeError:
             # Unhashable key type in dict literal
             raise ExpressionEvaluationError("cannot create dict literal: a key is unhashable", kind="incompatible_types") from None
+        if node in self._growing_literals:
+            self._refuse_growth(node, [part for pair in result.items() for part in pair])
+        return result
 
     def visit_Tuple(self, node: ast.Tuple) -> Any:
         """Evaluate tuple literals."""
@@ -912,14 +912,14 @@ class _ExpressionEvaluator(ast.NodeVisitor):
 
     def visit_Set(self, node: ast.Set) -> Any:
         """Evaluate set literals."""
-        items = [self.visit(elt) for elt in node.elts]
-        if node in self._growing_literals:
-            self._refuse_growth(node, items)
         try:
-            return set(items)
+            result = {self.visit(elt) for elt in node.elts}
         except TypeError:
             # Unhashable type in set literal (e.g., {[1]})
             raise ExpressionEvaluationError("cannot create set literal: an element is unhashable", kind="incompatible_types") from None
+        if node in self._growing_literals:
+            self._refuse_growth(node, list(result))
+        return result
 
     def visit_IfExp(self, node: ast.IfExp) -> Any:
         """Evaluate ternary expressions."""

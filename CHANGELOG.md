@@ -599,7 +599,7 @@ or an image.
 - A row without a field that a step's own `guaranteed_fields` promises no longer ends `elspeth run` with exit code 4. The
   row goes where the step's `on_error` says, and the run ends with exit code 1. If no row got through and `on_error` names an
   output, it ends with exit code 2. Set `on_error` to an output if such rows must be kept. A collector that released such a
-  group, with exit code 0, now fails the group: exit code 1.
+  group, with exit code 0, now fails the group: exit code 1, or 2 if no other row got through.
 - A value that an expression makes may be at most 4,194,304 characters or items longer than the longest value it is made from,
   and a product of whole numbers may have at most 4,300 digits. Otherwise the row goes where `on_error` says. This includes
   joining two texts that are both longer than that. Keep such parts in separate fields.
