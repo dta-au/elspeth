@@ -164,6 +164,8 @@ def test_no_other_encoding_reads_a_cut_file_differently() -> None:
         for cut in range(1, len(full)):
             rows = _read(full[:cut], total=len(full), options={"encoding": encoding}).rows
             assert [row.to_dict() for row in rows] == [row.to_dict() for row in whole.rows][: len(rows)], (encoding, cut)
+        # The last cut takes only the end of the second row: the first one is complete and has to be there.
+        assert len(rows) == 1, encoding
     assert tried > 80
 
 

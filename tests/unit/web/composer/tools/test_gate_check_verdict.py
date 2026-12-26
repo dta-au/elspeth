@@ -73,6 +73,7 @@ def _found(
     plugin: str = "csv",
     other_sources: Mapping[str, SourceSpec] | None = None,
     on_validation_failure: str = "discard",
+    also_blocks: tuple[str, ...] = (),
 ) -> list[tuple[str, str]]:
     """``(node, severity)`` of every gate finding over ``content``, in the order of the nodes."""
     return [
@@ -85,6 +86,7 @@ def _found(
             plugin=plugin,
             other_sources=other_sources,
             on_validation_failure=on_validation_failure,
+            also_blocks=also_blocks,
         )
     ]
 
@@ -97,7 +99,9 @@ def _diagnostics(
     plugin: str = "csv",
     other_sources: Mapping[str, SourceSpec] | None = None,
     on_validation_failure: str = "discard",
+    also_blocks: tuple[str, ...] = (),
 ) -> list[Mapping[str, Any]]:
+    """The gate findings; ``also_blocks`` names the other codes that refuse the pipeline, so that none goes unseen."""
     source = SourceSpec(
         plugin=plugin,
         on_success=on_success,
@@ -132,6 +136,7 @@ def _diagnostics(
         blob_resolver=lambda _blob_id: blob,
         declared_input_type_budget=generation._DeclaredInputTypeProofBudget(),
     )
+    assert tuple(found["code"] for found in diagnostics if found["severity"] == "blocking" and found["code"] != _MISMATCH) == also_blocks
     return [found for found in diagnostics if found["code"] == _MISMATCH]
 
 
@@ -172,6 +177,13 @@ def test_with_on_error_every_row_of_the_whole_file_has_to_fail() -> None:
 def test_beyond_the_sample_only_a_condition_that_fails_for_any_text_is_refused(condition: str, severity: str) -> None:
     """All of them fail on each of the 101 rows; only a first comparison with a number fails whatever the text is."""
     assert _found(_LONGER_THAN_THE_SAMPLE, _gate(condition, on_error="discard")) == [("the_gate", severity)]
+
+
+def test_beyond_the_sample_a_later_operand_may_never_be_evaluated() -> None:
+    """Every sampled row goes on to the second operand and fails there; the row after them does not."""
+    content = b"id,status\n" + b"1,ok\n" * 100 + b"2,ok\n"
+    condition = "row['id'] == '2' or row['status'] > 1"
+    assert _found(content, _gate(condition, on_error="discard")) == [("the_gate", "warning")]
 
 
 def test_beyond_the_sample_every_row_has_to_reach_the_gate() -> None:
@@ -310,7 +322,12 @@ def test_a_gate_before_that_could_grow_a_string_is_never_evaluated() -> None:
         return original(self, context)
 
     with patch.object(generation.ExpressionParser, "evaluate", evaluate):
-        found = _found(_ONE_BAD_ROW, earlier, _gate(_FIRST_LETTER, reads="checked"))
+        found = _found(
+            _ONE_BAD_ROW,
+            earlier,
+            _gate(_FIRST_LETTER, reads="checked"),
+            also_blocks=("gate_expression_unbounded_string_amplification",),
+        )
     assert found == [("the_gate", "warning")]
     assert evaluated and not any("100000" in expression for expression in evaluated)
 
