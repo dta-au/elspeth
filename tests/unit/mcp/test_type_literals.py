@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Required, TypeAliasType, get_args, get_origin, get_type_hints
 
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.enums import NodeType
 from elspeth.mcp import types
 from elspeth.mcp.server import _TOOLS
@@ -109,6 +110,11 @@ def test_dag_node_type_covers_the_runtime_node_vocabulary() -> None:
     assert _literal_values(dag_node_hints["node_type"]) == runtime_vocabulary - _NODE_TYPES_OUTSIDE_MCP_SCOPE
 
 
+def test_validation_errors_name_every_recorded_mode() -> None:
+    for record in (types.ValidationErrorGroup, types.ValidationErrorDetail, types.ContractViolationRecord):
+        assert _literal_values(get_type_hints(record)["schema_mode"]) == _literal_values(ValidationErrorSchemaMode)
+
+
 def test_diagnostic_and_contract_literals_are_finite() -> None:
     diagnostic_hints = get_type_hints(types.DiagnosticProblem)
     run_contract_hints = get_type_hints(types.RunContractReport)
@@ -118,7 +124,6 @@ def test_diagnostic_and_contract_literals_are_finite() -> None:
     assert _literal_values(diagnostic_hints["severity"]) == {"CRITICAL", "WARNING", "INFO"}
     assert _literal_values(run_contract_hints["mode"]) == {"FIXED", "FLEXIBLE", "OBSERVED"}
     assert _literal_values(field_explanation_hints["contract_mode"]) == {"FIXED", "FLEXIBLE", "OBSERVED"}
-    assert _literal_values(contract_hints["schema_mode"]) == {"fixed", "flexible", "observed", "parse"}
     assert _literal_values(contract_hints["violation_type"]) == {
         "type_mismatch",
         "missing_field",
