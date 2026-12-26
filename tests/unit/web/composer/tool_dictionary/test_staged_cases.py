@@ -15,7 +15,7 @@ from elspeth.web.composer.tool_dictionary.records import FloorAssessment, ProofC
 from tests.unit.web.composer.tool_dictionary.approval_cases import run_staged_case
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_entry
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
-from tests.unit.web.composer.tool_dictionary.observations import case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 _TOOL = ToolId("set_metadata")
@@ -38,7 +38,7 @@ def live() -> RegistrarSnapshot:
 async def _runs(live: RegistrarSnapshot, root: Path) -> tuple[Run, ...]:
     found: list[Run] = []
     for case in _SENT:
-        found.extend(decode_runs(case_bytes(_TOOL, case, "test", await run_staged_case(live, root / case, case)), _TOOL, case))
+        found.extend(decode_runs(case_bytes(_TOOL, case, REVISION, await run_staged_case(live, root / case, case)), _TOOL, case))
     return tuple(found)
 
 

@@ -1,4 +1,8 @@
-"""Check the Composer tool inventory, its observation files and its public page against an explicit base."""
+"""Check the Composer tool inventory, its observation files and its public page against an explicit base.
+
+This runs no tool and no test. It reads whether each test that a claim names exists. That pytest runs these tests, and that
+the approved files show what the tools do today, is shown by tests, which this check requires by name.
+"""
 
 from __future__ import annotations
 
@@ -13,9 +17,9 @@ import yaml
 
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    TURN_CLAIMS,
     WITNESS_ROOT,
     Backlog,
-    ClaimSelector,
     EntryDocument,
     ReviewedClaim,
     SharedDocument,
@@ -29,6 +33,15 @@ SHARED_PATH = "config/cicd/composer-tool-contracts/shared.yaml"
 
 
 @dataclass(frozen=True, slots=True)
+class Succession:
+    """A claim of the base that current claims of the same tool and kind replace."""
+
+    tool: ToolId
+    old: ReviewedClaim
+    new: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class BaseComparison:
     named_ref: str
     base_commit: str
@@ -37,6 +50,7 @@ class BaseComparison:
     added: frozenset[str]
     removed: frozenset[str]
     earned: frozenset[str]
+    successions: tuple[Succession, ...] = ()
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -183,6 +197,15 @@ def compare_named_base(
         seen_replacements.add((old, new))
     valid_replacements: set[str] = set()
     replaced_old: set[str] = set()
+    kinds = {
+        f"{entry.namespace.value}/{claim.id}": claim.kind
+        for entry in current_entries
+        for claim in entry.claims
+        if isinstance(claim, ReviewedClaim)
+    }
+    current_tools = {entry.namespace.value for entry in current_entries}
+    reviewed_old: dict[str, ReviewedClaim] = {}
+    successors: dict[str, list[str]] = {}
     for old, new in replacements:
         if (old, new) in carried_replacements:
             continue
@@ -198,10 +221,21 @@ def compare_named_base(
             old_entry = parse_entry_text(old_raw.decode("utf-8"), old_tool, witness_reader=read_base_witness)
         except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
             raise ValueError(f"replacement base entry unreadable: {exc}") from exc
-        if old not in {f"{old_tool}/{claim.id}" for claim in old_entry.claims}:
+        found = {f"{old_tool}/{claim.id}": claim for claim in old_entry.claims}
+        if old not in found:
             if old in removed:
                 raise ValueError(f"replacement old claim absent from base entry: {old} -> {new}")
             raise ValueError(unpaired)
+        old_claim = found[old]
+        if isinstance(old_claim, ReviewedClaim):
+            # The placeholder of an unreviewed tool says nothing that a successor could weaken.
+            new_tool, _, new_id = new.partition("/")
+            if kinds[new] is not old_claim.kind or (new_tool != old_tool and old_tool in current_tools):
+                raise ValueError(f"a claim can only take the place of one of its own tool and kind: {old} -> {new}")
+            if new_tool == old_tool:
+                # The obligations of a tool that is gone went with it, so that only its open claims find another place.
+                reviewed_old[old] = old_claim
+                successors.setdefault(old, []).append(new_id)
         valid_replacements.add(new)
         replaced_old.add(old)
     old_notes = {f"{note.tool.value}/{note.claim.claim_id}": note for note in previous.additions}
@@ -220,14 +254,17 @@ def compare_named_base(
         raise ValueError(f"unreviewed backlog additions: {sorted(added - valid_replacements)}")
     if added - valid_replacements - additions:
         raise ValueError(f"backlog members changed: added {sorted(added)}; removed {sorted(removed)}")
-    return BaseComparison(named_ref, base_commit, merge_base, False, added, removed, discharged - (base_claims - old_members))
+    successions = tuple(
+        Succession(ToolId(old.partition("/")[0]), reviewed_old[old], tuple(names)) for old, names in sorted(successors.items())
+    )
+    return BaseComparison(named_ref, base_commit, merge_base, False, added, removed, discharged - (base_claims - old_members), successions)
 
 
 def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) -> None:
     """Hold the shared claims to the base. They speak for every tool, and no backlog names them.
 
     A shared claim keeps its meaning. To correct or retire one, give the new rule its own name and let it name the
-    old claim of the same kind that it replaces. A claim about a whole Web answer may be new, because it can hold no
+    old claim of the same kind that it replaces. A claim about a whole answer may be new, because it can hold no
     difference between paths and only adds a demand. Any other shared claim needs such a predecessor.
     """
     raw = _base_blob(repo, merge_base, SHARED_PATH)
@@ -246,7 +283,7 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     replaced: set[str] = set()
     for name in sorted(after.keys() - before.keys()):
         old = {replacement.old.claim_id for replacement in after[name].replaces}
-        if not old and after[name].applies is ClaimSelector.WEB_TURN:
+        if not old and after[name].applies in TURN_CLAIMS:
             continue
         if not old or not old <= before.keys() - after.keys():
             raise ValueError(f"new shared claim must replace a removed one: {name}")
@@ -266,14 +303,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
     sys.path.insert(0, str(root))
-    from tests.unit.web.composer.tool_dictionary.binder import assess_entries
+    from tests.unit.web.composer.tool_dictionary.binder import assess_entries, check_succession
     from tests.unit.web.composer.tool_dictionary.capture import audit_observations
+    from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs, decode_runs
     from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
     from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, evaluate_inventory
     from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
-    from scripts.cicd.composer_tool_page import PAGE_PATH, render_block, with_block
+    from scripts.cicd.composer_tool_page import PAGE_PATH, open_questions, render_block, with_block
 
     entries_dir = root / "config/cicd/composer-tool-contracts"
     try:
@@ -297,8 +335,21 @@ def main(argv: list[str] | None = None) -> int:
             root, args.dictionary_base, current_path.read_bytes(), current_entries=entries, discharged=discharged
         )
         compare_shared_base(root, comparison.merge_base, shared)
+        read_base = base_witness_reader(root, comparison.merge_base)
+        by_tool = {entry.namespace: entry for entry in entries}
+        for item in comparison.successions:
+            base_runs: list[Run] = []
+            for case in item.old.cases:
+                raw = read_base(item.tool, case.id)
+                if raw is None:
+                    raise ValueError(f"replaced claim has no base observation: {item.tool.value}/{case.id}")
+                base_runs.extend(decode_runs(raw, item.tool, case.id))
+            record = next(record for record in records if record.tool == item.tool)
+            claims = by_tool[item.tool].claims
+            heirs = tuple(claim for claim in claims if isinstance(claim, ReviewedClaim) and claim.id in item.new)
+            check_succession(snapshot, record, item.old, tuple(base_runs), heirs, approved_runs(root, item.tool))
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
-        generated = with_block(page, render_block(records, verdicts))
+        generated = with_block(page, render_block(records, verdicts, open_questions(entries)))
         if args.write_page:
             (root / PAGE_PATH).write_text(generated, encoding="utf-8")
         elif generated != page:

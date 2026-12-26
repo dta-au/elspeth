@@ -66,14 +66,7 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
         for web in await run_web_case(snapshot, tool, case_id):
             assert_web_meaning(web)
             variants.append(web.observation())
-    if case_id in ("rename", "multipart"):
-        # The default planner does not offer the tool. The refused call is checked, not serialized.
-        excluded = await run_planner_case(snapshot, scratch("planner"), tool, "excluded")
-        for run, dialect in zip(excluded, _DIALECTS, strict=True):
-            assert run.ref == ObservationRef(tool, "excluded", f"planner.{dialect.value}")
-            assert run.surface.member.dialect is dialect
-            assert_planner_meaning(run)
-    if "planner.openai_strict" in expected:
+    if any(name.startswith("planner.") for name in expected):
         for planner in await run_planner_case(snapshot, scratch("planner"), tool, case_id):
             # A call outside a narrowed offer is refused undecoded, so it has no strict stamp.
             assert_planner_meaning(planner)
@@ -93,6 +86,10 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
     if any(name.startswith("staged.") for name in expected):
         if case_id in ("waiting", "waiting-moved"):
             variants.extend(await run_waiting_case(snapshot, scratch("staged"), moved=case_id == "waiting-moved"))
+        elif case_id == "explicit":
+            for read in await run_web_case(snapshot, tool, case_id):
+                assert_web_meaning(read)
+                variants.append(read.observation())
         else:
             variants.extend(await run_staged_case(snapshot, scratch("staged"), case_id))
     assert tuple(variant.ref for variant in variants) == tuple(ObservationRef(tool, case_id, name) for name in expected)

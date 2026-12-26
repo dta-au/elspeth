@@ -34,12 +34,12 @@ def audit_observations(repo: Path, entries: tuple[EntryDocument, ...]) -> frozen
     if tracked.stdout:
         raise ValueError("tracked candidate observations are not allowed")
     expected = {
-        ObservationRef(entry.namespace, binding.case_id, binding.variant_id)
+        ObservationRef(entry.namespace, case.id, run.variant_id)
         for entry in entries
         for claim in entry.claims
         if type(claim) is ReviewedClaim
         for case in claim.cases
-        for binding in case.observation_bindings
+        for run in case.runs
     }
     observed: set[ObservationRef] = set()
     root = repo.resolve() / WITNESS_ROOT

@@ -267,7 +267,7 @@ Built-in functions (only these are allowed):
   lower()     Lowercase a string, e.g. lower(row['name'])
   upper()     Uppercase a string
   strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))
-  casefold()  Aggressive lowercase for caseless matching
+  casefold()  For comparing without case
   starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes
   word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it
   decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon
@@ -277,8 +277,9 @@ It compares the values received; it does not recover source text or undo earlier
 word_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.
 
 Helpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.
-Type coercion functions (int, str, float, bool) are NOT available.
-Types come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.
+int(), str(), float() and bool() are NOT available.
+Types come from upstream (source, conversions, authored outputs). No field is cast, but
+text % x formats x, and True/False count as 1/0.
 A stored value_transform result cannot be a set: use a list. Its target type is
 derived when the expression is provable over declared inputs; otherwise it is any.
 Nested subscript results may be any.

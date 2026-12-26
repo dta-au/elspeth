@@ -260,9 +260,14 @@ def assess_floor(
     assessments: tuple[RequirementAssessment, ...],
     witnesses: tuple[WitnessAssessment, ...] = (),
     *,
+    reviewed: tuple[ProofCell, ...] = (),
     shared_claims: tuple[ClaimRef, ...] = (),
 ) -> FloorAssessment:
-    """Require an independent assessment for every obligation, including reviewed additions."""
+    """Require an independent assessment for every obligation.
+
+    ``reviewed`` holds what the claims add to the floor, on every surface where they add it. The caller derives it from
+    the rules and the surfaces, never from the runs at hand. A binding can meet such a cell and cannot bring one along.
+    """
     floor = compile_floor(record, eligibility, facts)
     if any(claim.namespace != record.tool for claim in record.claims) or any(
         claim.namespace is not SharedNamespace.SHARED for claim in shared_claims
@@ -270,8 +275,17 @@ def assess_floor(
         raise ValueError("invalid claim namespace")
     claims = (*record.claims, *shared_claims)
     allowed = set(claims)
-    required = dict.fromkeys(floor)
     surfaces = {(cell.surface, cell.capability) for cell in floor}
+    if len(set(reviewed)) != len(reviewed) or any(
+        cell.tool != record.tool
+        or cell.scenario is not Scenario.REVIEWED
+        or not cell.subject
+        or not all(cell.subject)
+        or (cell.surface, cell.capability) not in surfaces
+        for cell in reviewed
+    ):
+        raise ValueError("invalid reviewed addition")
+    required = dict.fromkeys((*floor, *reviewed))
     by_requirement = {binding.requirement: binding.cell for binding in bindings}
     if len(by_requirement) != len(bindings):
         raise ValueError("duplicate requirement binding")
@@ -279,9 +293,7 @@ def assess_floor(
         _validate_binding(record, binding, allowed)
         cell = binding.cell
         if cell not in required:
-            if cell.scenario is not Scenario.REVIEWED or not cell.subject or (cell.surface, cell.capability) not in surfaces:
-                raise ValueError("unrecognized proof cell")
-            required[cell] = None
+            raise ValueError("unrecognized proof cell")
 
     proofs = {assessment.requirement: assessment for assessment in assessments}
     if len(proofs) != len(assessments) or not proofs.keys() <= by_requirement.keys():

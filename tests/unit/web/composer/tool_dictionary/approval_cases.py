@@ -50,6 +50,7 @@ from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
+    REVISION,
     FrameBoundary,
     RefusedFrameObservation,
     ResourceObservation,
@@ -151,7 +152,7 @@ class ApprovalRun:
         variant = self.observation()
         return json.dumps(
             {
-                "web": case_bytes(_TOOL, variant.ref.case_id, "test", (variant,)).decode(),
+                "web": case_bytes(_TOOL, variant.ref.case_id, REVISION, (variant,)).decode(),
                 "preview": self.preview.updated_state.to_dict(),
                 "base": asdict(self.base),
                 "waiting": asdict(self.waiting),

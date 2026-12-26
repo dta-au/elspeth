@@ -101,7 +101,7 @@ def test_examples_and_forbidden_constructs_match_the_language(grammar: str) -> N
 def test_missing_fields_methods_and_conversions(grammar: str) -> None:
     assert "row['field_name']" in grammar and "row.get('field_name')" in grammar
     assert "NO default argument allowed" in grammar
-    assert "Type coercion functions (int, str, float, bool) are NOT available." in grammar
+    assert "int(), str(), float() and bool() are NOT available." in grammar
     assert "row['x'].lower(), .startswith(), .split() and slices are rejected" in grammar
     with pytest.raises(ExpressionEvaluationError) as missing:
         ExpressionParser("row['field_name']").evaluate({})
@@ -198,7 +198,7 @@ def test_same_taught_predicate_routes_stores_and_checks_generated_output(grammar
         edge_map={(gate, label): f"edge_{label}" for label in routes},
         route_resolution_map={(gate, label): RouteDestination.processing_node(NodeID(dest)) for label, dest in routes.items()},
     )
-    config = GateSettings(name="g", input="rows", condition=_CATEGORY, routes=routes)
+    config = GateSettings(name="g", input="rows", condition=_CATEGORY, routes=routes, on_error="discard")
     outcome = executor.execute_config_gate(config, "cg_1", _make_token(row, make_contract(row)), make_context(), attempt_offset=0)
     assert outcome.next_node_id == NodeID("accepted" if allowed else "rejected")
 

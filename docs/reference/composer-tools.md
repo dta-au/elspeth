@@ -1094,7 +1094,7 @@ len(row['name']) > 0
 
 <!-- BEGIN GENERATED: every Composer tool (check_composer_tool_dictionary.py --write-page) -->
 
-The Composer has 55 tools. 0 of them have a verified contract: every rule of the tool is shown by an
+The Composer has 55 tools. 1 of them has a verified contract: every rule of the tool is shown by an
 executed test on every path that can call it. That covers its arguments, refusals, effects, teaching and own results.
 The shape of the result envelope that the tools share is proven once for each path, not for each tool. Where a contract
 says that something always or never happens, every recorded run of the tool agrees with it, and no run outside them
@@ -1115,7 +1115,7 @@ For the tools that are not verified this proof is not complete. That alone does 
 | `get_audit_info` | Return facts about ELSPETH's Landscape audit trail. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `get_blob_content` | Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
 | `get_blob_metadata` | Get metadata for a specific blob (file) by ID: `id`, `filename`, `mime_type`, `size_bytes`, `content_hash`, and `status`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
-| `get_expression_grammar` | Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
+| `get_expression_grammar` | Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Verified: one argument contract on 7 paths, with the shared difference below |
 | `get_pipeline_state` | Inspect graph or since_start changes. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `get_plugin_assistance` | Retrieve plugin-owned guidance for a source, transform, or sink. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `get_plugin_schema` | Get a plugin's configuration schema. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |

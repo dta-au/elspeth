@@ -21,6 +21,7 @@ from elspeth.web.composer.audit import BufferingRecorder, PrivateCandidateStatus
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ToolContext
 from tests.unit.web.composer.test_pipeline_planner import (
@@ -61,7 +62,13 @@ def _unexpected(name: str) -> dict[str, object]:
 @pytest.mark.asyncio
 async def test_grammar_refusal_and_executed_repair_match_reloaded_evidence(tmp_path: Path) -> None:
     runs = await run_planner_case(snapshot_live_registrars(), tmp_path, ToolId(_GRAMMAR), "root-repair")
-    assert tuple(run.surface.member.dialect for run in runs) == _DIALECTS
+    # The planner, and the senior model that takes over from it: the same feedback and the same records.
+    assert [(run.surface.carrier, run.surface.member.dialect) for run in runs] == [
+        (Carrier.PLANNER_TURN, ToolContractDialect.NONE),
+        (Carrier.PLANNER_TURN, ToolContractDialect.OPENAI_STRICT),
+        (Carrier.SENIOR_HATCH, ToolContractDialect.NONE),
+        (Carrier.SENIOR_HATCH, ToolContractDialect.OPENAI_STRICT),
+    ]
     for run in runs:
         strict = run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
         refused, repaired = run.steps

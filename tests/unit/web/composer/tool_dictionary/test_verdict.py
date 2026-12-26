@@ -117,12 +117,26 @@ def test_g13_drop_case_and_missing_ordinary_evidence() -> None:
 def test_g13_reviewed_addition_cannot_discharge_an_unrelated_floor_cell() -> None:
     extra = replace(_FLOOR[0], scenario=Scenario.REVIEWED, subject=("additional",))
     bindings = (Binding(extra, _BINDINGS[0].requirement), *_BINDINGS[1:])
-    result = assess_floor(*_INPUTS, bindings, _PROOFS)
+    result = assess_floor(*_INPUTS, bindings, _PROOFS, reviewed=(extra,))
     assert result.missing == (_FLOOR[0],)
+    # A binding cannot bring its own obligation along, or a claim could decide on how many paths it is asked.
+    with pytest.raises(ValueError, match="unrecognized proof cell"):
+        assess_floor(*_INPUTS, bindings, _PROOFS)
     with pytest.raises(ValueError, match="unbound"):
         assess_floor(*_INPUTS, _BINDINGS[1:], _PROOFS)
     with pytest.raises(ValueError, match="duplicate"):
         assess_floor(*_INPUTS, _BINDINGS, (*_PROOFS, _PROOFS[0]))
+
+
+def test_g13_a_reviewed_addition_is_owed_also_if_nothing_binds_it() -> None:
+    extra = replace(_FLOOR[0], scenario=Scenario.REVIEWED, subject=("additional",))
+    result = assess_floor(*_INPUTS, _BINDINGS, _PROOFS, reviewed=(extra,))
+    assert result.missing == (extra,) and not result.complete
+    assert evaluate_inventory(_RECORD, result).verdict is InventoryVerdict.INVENTORY_ONLY
+    elsewhere = replace(extra, surface=replace(_SURFACE, lifecycle=Lifecycle.STAGE))
+    for invalid in ((extra, extra), (_FLOOR[0],), (replace(extra, subject=()),), (elsewhere,), (replace(extra, tool=ToolId("wrong")),)):
+        with pytest.raises(ValueError, match="invalid reviewed addition"):
+            assess_floor(*_INPUTS, _BINDINGS, _PROOFS, reviewed=invalid)
 
 
 @pytest.mark.parametrize("observations", [(), (ObservationRef(_TOOL, "case_0", "other"),), (ObservationRef(_TOOL, "case_1", "direct"),)])
@@ -202,8 +216,8 @@ def test_g13_only_the_named_shared_framing_divergence_is_separate(name: str) -> 
     proofs = (RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, requirement.observations),)
     witnesses = (_exception(requirement),)
     with pytest.raises(ValueError, match="claim"):
-        assess_floor(record, eligibility, facts, bindings, proofs, witnesses)
-    result = assess_floor(record, eligibility, facts, bindings, proofs, witnesses, shared_claims=(shared,))
+        assess_floor(record, eligibility, facts, bindings, proofs, witnesses, reviewed=(extra,))
+    result = assess_floor(record, eligibility, facts, bindings, proofs, witnesses, reviewed=(extra,), shared_claims=(shared,))
     assert result.missing == floor
     assert result.divergent == (name != "framing.q1b_i")
     assert result.shared_framing == (name == "framing.q1b_i")
@@ -262,12 +276,15 @@ def test_g13_verified_shows_the_one_shared_exception_and_admits_no_second(name: 
         for index, cell in enumerate(floor)
     )
     requirement = Requirement(shared, floor[0].kind, surface, CaseRef(shared, "case"), "assert_shared", refs)
-    bindings = (*own, Binding(replace(floor[0], scenario=Scenario.REVIEWED, subject=(name,)), requirement))
+    extra = replace(floor[0], scenario=Scenario.REVIEWED, subject=(name,))
+    bindings = (*own, Binding(extra, requirement))
     proofs = (
         *(RequirementAssessment(item.requirement, ProofOutcome.CONFORMS, refs) for item in own),
         RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, refs),
     )
-    result = assess_floor(record, eligibility, facts, bindings, proofs, (_exception(requirement),), shared_claims=(shared,))
+    result = assess_floor(
+        record, eligibility, facts, bindings, proofs, (_exception(requirement),), reviewed=(extra,), shared_claims=(shared,)
+    )
     assert result.missing == () and result.shared == (shared,)
     if name != "framing.q1b_i":
         assert result.divergent and not result.shared_framing

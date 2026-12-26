@@ -12,7 +12,7 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
-from tests.unit.web.composer.tool_dictionary.observations import assert_observed, case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 from tests.unit.web.composer.tool_dictionary.web_cases import assert_web_meaning, run_web_case
 
@@ -48,8 +48,8 @@ async def test_web_reference_meaning_and_wire(live: RegistrarSnapshot, name: str
     for run in runs:
         assert_web_meaning(run)
     variants = tuple(run.observation() for run in runs)
-    captured = case_bytes(tool, case, "test", variants)
-    assert_observed(captured, tool, case, "test", variants)
+    captured = case_bytes(tool, case, REVISION, variants)
+    assert_observed(captured, tool, case, REVISION, variants)
 
 
 @pytest.mark.asyncio
@@ -123,15 +123,15 @@ async def test_g10_web_rejects_whitespace_change_in_next_request(live: Registrar
     tool = ToolId("get_expression_grammar")
     flat, strict = await run_web_case(live, tool, "read")
     variants = (flat.observation(), strict.observation())
-    baseline = case_bytes(tool, "read", "test", variants)
+    baseline = case_bytes(tool, "read", REVISION, variants)
     repeated = await run_web_case(live, tool, "read")
-    assert_observed(baseline, tool, "read", "test", tuple(run.observation() for run in repeated))
+    assert_observed(baseline, tool, "read", REVISION, tuple(run.observation() for run in repeated))
     first, *rest = strict.steps[0].wire.blocks
     assert first.role == "tool"
     wire = replace(strict.steps[0].wire, blocks=(replace(first, text=first.text + " "), *rest))
     changed = replace(strict, steps=(replace(strict.steps[0], wire=wire),))
     with pytest.raises(AssertionError, match="observation differs"):
-        assert_observed(baseline, tool, "read", "test", (variants[0], changed.observation()))
+        assert_observed(baseline, tool, "read", REVISION, (variants[0], changed.observation()))
 
 
 @pytest.mark.asyncio
@@ -142,9 +142,9 @@ async def test_g11_web_rebaselining_cannot_bless_ineffective_repair(live: Regist
     refused, repaired = strict.steps
     changed = replace(strict, steps=(refused, replace(repaired, after=refused.before)))
     variants = (flat.observation(), changed.observation())
-    rewritten = case_bytes(tool, "root-repair", "test", variants)
-    assert rewritten != case_bytes(tool, "root-repair", "test", (flat.observation(), strict.observation()))
-    assert_observed(rewritten, tool, "root-repair", "test", variants)
+    rewritten = case_bytes(tool, "root-repair", REVISION, variants)
+    assert rewritten != case_bytes(tool, "root-repair", REVISION, (flat.observation(), strict.observation()))
+    assert_observed(rewritten, tool, "root-repair", REVISION, variants)
     with pytest.raises(AssertionError):
         assert_web_meaning(changed)
 
@@ -163,9 +163,9 @@ async def test_g11_web_rebaseline_cannot_bless_wrong_version(live: RegistrarSnap
     wire = replace(step.wire, blocks=(replace(first, text=json.dumps(payload)), *rest))
     changed = replace(strict, steps=(replace(step, wire=wire),))
     variants = (flat.observation(), changed.observation())
-    rewritten = case_bytes(tool, case, "test", variants)
-    assert rewritten != case_bytes(tool, case, "test", (flat.observation(), strict.observation()))
-    assert_observed(rewritten, tool, case, "test", variants)
+    rewritten = case_bytes(tool, case, REVISION, variants)
+    assert rewritten != case_bytes(tool, case, REVISION, (flat.observation(), strict.observation()))
+    assert_observed(rewritten, tool, case, REVISION, variants)
     with pytest.raises(AssertionError):
         assert_web_meaning(changed)
 

@@ -210,6 +210,24 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
 
 
 @pytest.mark.asyncio
+async def test_a_change_without_usable_arguments_counts_and_gets_its_own_code(tmp_path: Path) -> None:
+    """Two changes are refused as a whole. The one whose arguments are no object is told that instead."""
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    broken = {"id": "call_broken", "name": "set_metadata", "arguments": []}
+    llm = _ScriptedLLM(
+        _fake_llm_response(tool_calls=(_metadata_call("call_whole", "first"), broken)),
+        _fake_llm_response(content="Refused."),
+    )
+    await _compose(harness, llm, state)
+
+    message = _assert_refused(_tool_feedback(llm, 1, "call_whole"), error_code="approval_batch_not_atomic", version=state.version)
+    assert "carried 2 pipeline-change calls" in message
+    assert _tool_feedback(llm, 1, "call_broken")["error_code"] == "wire_not_object"
+    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
+
+
+@pytest.mark.asyncio
 async def test_a_call_outside_the_offer_does_not_count_as_a_pipeline_change(tmp_path: Path) -> None:
     harness = _harness(tmp_path)
     state = _incremental_base_state(tmp_path)

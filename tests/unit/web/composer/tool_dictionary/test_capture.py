@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sys
@@ -14,32 +15,21 @@ from scripts.cicd.composer_tool_page import PAGE_PATH
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, parse_entry_text
+from tests.unit.web.composer.tool_dictionary.binder import FRAMING_TESTS, GUARDS
 from tests.unit.web.composer.tool_dictionary.capture import audit_observations, write_candidate
-from tests.unit.web.composer.tool_dictionary.test_base import _REPLACED_ENTRY, _WITNESS_PATH, _envelope, _git, _repo
+from tests.unit.web.composer.tool_dictionary.test_base import _WITNESS_PATH, _envelope, _git, _repo, _stated_case, _with_cases
 
 _TOOL = ToolId("set_metadata")
 _CASE = "empty_patch"
 _VARIANT = "direct.default"
 _RAW = _envelope(_VARIANT)
-_CLAIM = _REPLACED_ENTRY.replace(
-    "    cases: []",
-    """    cases:
-      - id: empty_patch
-        recipe: ready
-        assertion: metadata_empty_patch
-        inputs:
-          semantic_json: '{}'
-        observation_bindings:
-          - case_id: empty_patch
-            variant_id: direct.default""",
-)
+_CLAIM = _with_cases(_stated_case(_CASE, _VARIANT), f"      - id: {_CASE}\n")
 
 
-def test_dictionary_command_checks_the_index_and_approved_cases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def _checkout(tmp_path: Path) -> tuple[Path, Path]:
+    """A repository with the real claims, approved files and page, and with the code and the tests that they cite."""
     root = Path(__file__).resolve().parents[5]
-    repo, base = _repo(tmp_path, baseline=None, checker=None)
+    repo, _ = _repo(tmp_path, baseline=None)
     config = Path("config/cicd")
     shutil.copytree(root / config / "composer-tool-contracts", repo / config / "composer-tool-contracts")
     shutil.copyfile(root / config / "composer-tool-contract-backlog.yaml", repo / config / "composer-tool-contract-backlog.yaml")
@@ -48,15 +38,29 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     # The claims cite Composer modules and tests, and the check reads both in the same checkout.
     composer = Path("src/elspeth/web/composer")
     shutil.copytree(root / composer, repo / composer, ignore=shutil.ignore_patterns("__pycache__"))
-    entries = (root / config / "composer-tool-contracts").rglob("*.yaml")
-    for cited in sorted({path for entry in entries for path in re.findall(r"tests/[\w/]+\.py", entry.read_text(encoding="utf-8"))}):
+    texts = [entry.read_text(encoding="utf-8") for entry in (root / config / "composer-tool-contracts").rglob("*.yaml")]
+    tests = {*(name.partition("::")[0] for name in GUARDS), FRAMING_TESTS} | {
+        path for text in texts for path in re.findall(r"tests/[\w/]+\.py", text)
+    }
+    modules = {f"src/{name.replace('.', '/')}.py" for text in texts for name in re.findall(r"module: (elspeth\.[\w.]+)", text)}
+    for cited in sorted(tests | modules):
         (repo / cited).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(root / cited, repo / cited)
     public = repo / PAGE_PATH
     public.parent.mkdir(parents=True)
     shutil.copyfile(root / PAGE_PATH, public)
+    # Reviewed claims name the placeholder that they replaced, so that the base has to hold the dictionary.
+    _git(repo, "add", "--", str(config), "tests/fixtures")
+    _git(repo, "commit", "-qm", "reviewed claims")
+    return repo, public
+
+
+def test_dictionary_command_checks_the_index_and_approved_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, public = _checkout(tmp_path)
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    args = ["--root", str(repo), "--dictionary-base", base]
+    args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
     assert main(args) == 0
     capsys.readouterr()
     reviewed = public.read_text(encoding="utf-8")
@@ -76,15 +80,132 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     assert main(args) == 1
     assert "orphan" in capsys.readouterr().err
     orphan.unlink()
-    _git(repo, "add", "--", str(config))
-    _git(repo, "commit", "-qm", "shared claims")
-    against_shared = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
-    assert main(against_shared) == 0
-    shared = repo / config / "composer-tool-contracts/shared.yaml"
+    assert main(args) == 0
+    # A file of an older form is no crash of the check. The message names the file, the call and the field.
+    recorded = repo / WITNESS_ROOT / "get_expression_grammar/read.json"
+    whole = recorded.read_text(encoding="utf-8")
+    for part, field, change in (("resources", "changed", "is missing"), ("wire", "sent_at", "is unknown"), ("", "evidence", "is missing")):
+        document = json.loads(whole)
+        call = document["variants"][0]["steps"][0]
+        place = call[part] if part else call
+        if change == "is missing":
+            del place[field]
+        else:
+            place[field] = None
+        recorded.write_text(json.dumps(document), encoding="utf-8")
+        assert main(args) == 1
+        name = f"{part}/{field}" if part else field
+        said = f"{recorded.relative_to(repo)}: {document['variants'][0]['variant_id']}: call 1: {name} {change}. Record this case again"
+        assert said in capsys.readouterr().err
+    recorded.write_text(whole, encoding="utf-8")
+    # Without these tests the approved files, the shared exception and the tests of the claims are held to nothing.
+    folder = "tests/unit/web/composer/tool_dictionary"
+    for name in (
+        f"{folder}/test_approved_observations.py::test_an_approved_file_shows_what_the_tool_does_today",
+        f"{folder}/test_approved_observations.py::test_every_file_that_the_claims_name_is_held_to_the_tool",
+        f"{folder}/test_named_tests.py::test_pytest_runs_every_test_that_the_dictionary_names",
+        f"{folder}/test_q1b_framing.py::test_identifiable_framing",
+    ):
+        file, _, test = name.partition("::")
+        path = repo / file
+        whole = path.read_text(encoding="utf-8")
+        for changed in (
+            None,
+            whole.replace(f"def {test}", "def test_nothing"),
+            re.sub(rf"^((async )?def {test}\b)", r"@pytest.mark.skip\n\1", whole, flags=re.M),
+        ):
+            assert changed != whole
+            path.unlink() if changed is None else path.write_text(changed, encoding="utf-8")
+            assert main(args) == 1
+            assert re.search(r"names a test that (does not exist|is not run)", capsys.readouterr().err)
+        path.write_text(whole, encoding="utf-8")
+    assert main(args) == 0
+    shared = repo / "config/cicd/composer-tool-contracts/shared.yaml"
     shared.write_text(shared.read_text(encoding="utf-8").replace("Web sends feedback.", "Web sends no feedback."), encoding="utf-8")
     capsys.readouterr()
-    assert main(against_shared) == 1
+    assert main(args) == 1
     assert "shared claim meaning changed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("weaker", [True, False], ids=["weaker", "equal"])
+def test_dictionary_command_compares_a_successor_with_what_it_replaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], weaker: bool
+) -> None:
+    repo, _ = _checkout(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    path = repo / "config/cicd/composer-tool-contracts/get_expression_grammar.yaml"
+    text = path.read_text(encoding="utf-8")
+    lost, taken = "refusal.instruction", "refusal.arguments"
+    # Either one claim takes the place of two and proves what the other of them said, or it takes the place of one and proves the same.
+    names = [taken, lost] if weaker else [lost]
+    head, *rows = text.split("\n  - id: ")
+    claims = dict(row.split("\n", 1) for row in rows)
+    body = claims[names[0]]
+    replaced = "".join(f"      - {{namespace: get_expression_grammar, claim_id: {name}}}\n" for name in names)
+    claims = {name: row for name, row in claims.items() if name not in names}
+    claims["refusal.repaired"] = body.replace("    cases:\n", f"    replaces:\n{replaced}    cases:\n")
+    path.write_text(head + "".join(f"\n  - id: {name}\n{row}" for name, row in claims.items()).rstrip() + "\n", encoding="utf-8")
+    args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
+    assert main(args) == (1 if weaker else 0)
+    if weaker:
+        fault = "takes the place of get_expression_grammar/refusal.instruction and proves less: refusal.repaired"
+        assert fault in capsys.readouterr().err
+
+
+def test_dictionary_command_lets_a_claim_go_back_to_an_open_question_in_sight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, public = _checkout(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    config = repo / "config/cicd"
+    path, backlog = config / "composer-tool-contracts/get_expression_grammar.yaml", config / "composer-tool-contract-backlog.yaml"
+    proven, owing = path.read_text(encoding="utf-8"), backlog.read_text(encoding="utf-8")
+    before, _, rest = proven.partition("  - id: effects.none\n")
+    row, following, after = rest.partition("  - id: ")
+
+    def write(claim_id: str | None, basis: str, replaced: str, owed: str) -> None:
+        names = f"    replaces:\n      - {{namespace: get_expression_grammar, claim_id: {replaced}}}\n"
+        changed = row.replace("      kind: implementation\n", basis).replace(
+            "    assertion: reads_only\n", f"    assertion: reads_only\n{names}"
+        )
+        assert changed != row
+        kept = "" if claim_id is None else f"  - id: {claim_id}\n{changed}"
+        path.write_text(f"{before}{kept}{following}{after}", encoding="utf-8")
+        entry = f"  - tool: {{0}}\n    claim:\n      namespace: {{0}}\n      claim_id: {owed}\n".format("get_expression_grammar")
+        backlog.write_text(owing.replace("additions:", f"{entry if owed else ''}additions:"), encoding="utf-8")
+
+    def check(*, page: bool = False) -> tuple[int, str]:
+        code = main(["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD"), *(["--write-page"] if page else [])])
+        said = capsys.readouterr()
+        return code, said.out + said.err
+
+    question = "      kind: finding\n      question: What does it change?\n"
+    because = "      because: A run changed a file.\n"
+    write("effects.open", question, "effects.none", "effects.open")
+    code, said = check()
+    assert code == 1 and "does not say why it takes the place of a claim" in said
+    # The tool cannot stay out of the backlog, and the page cannot stay silent.
+    write("effects.open", question + because, "effects.none", "")
+    assert check()[0] == 1
+    write("effects.open", question + because, "effects.none", "effects.open")
+    code, said = check()
+    assert code == 1 and "differs from the live tools" in said
+    code, said = check(page=True)
+    assert code == 0 and "verified=0" in said
+    shown = public.read_text(encoding="utf-8")
+    assert "`effects.open`: What does it change? An earlier rule was taken back: A run changed a file." in shown
+    assert "0 of them have a verified contract" in shown
+    _git(repo, "add", "--", str(config))
+    _git(repo, "commit", "-qm", "an open question")
+    # Once it is on the base it cannot vanish, neither from the backlog nor from the claims.
+    write("effects.open", question + because, "effects.none", "")
+    assert check()[0] == 1
+    write(None, question, "effects.none", "")
+    code, said = check(page=True)
+    assert code == 1
+    write("effects.proven", "      kind: implementation\n", "effects.open", "")
+    code, said = check(page=True)
+    assert code == 0 and "verified=1" in said
 
 
 def test_candidates_are_exclusive_and_never_approved_by_the_writer(tmp_path: Path) -> None:

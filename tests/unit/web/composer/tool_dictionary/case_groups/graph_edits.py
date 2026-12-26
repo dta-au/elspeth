@@ -1,6 +1,6 @@
 """Edits of single parts of the draft."""
 
-from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, PLAIN, STAGED, WEB, CaseGroup
+from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, PLAIN, PLANNER, SENIOR, STAGED, WEB, CaseGroup
 
 GROUP = CaseGroup(
     tools=(
@@ -61,6 +61,8 @@ GROUP = CaseGroup(
         ("set_metadata", "root-repair"): (*WEB, "mcp", *STAGED),
         ("set_metadata", "waiting"): STAGED,
         ("set_metadata", "waiting-moved"): STAGED,
+        # The planner has no writes. It refuses the call at both of its stages.
+        ("set_metadata", "excluded"): (*PLANNER, *SENIOR),
         ("set_metadata", "approval-accept"): WEB,
         ("set_metadata", "approval-reject"): WEB,
         ("set_metadata", "approval-stale"): WEB,

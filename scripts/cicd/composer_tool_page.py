@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import TypedDict
 
 from pydantic import JsonValue, TypeAdapter
@@ -13,7 +14,8 @@ from elspeth.web.composer.pipeline_planner import planner_terminal_tool_definiti
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 from elspeth.web.composer.tool_dictionary.eligibility import EntryMember, EntryPath
 from elspeth.web.composer.tool_dictionary.owners import Registrar
-from elspeth.web.composer.tool_dictionary.records import ComputedInventoryVerdict, InventoryRecord, InventoryVerdict
+from elspeth.web.composer.tool_dictionary.records import ClaimRef, ComputedInventoryVerdict, InventoryRecord, InventoryVerdict
+from elspeth.web.composer.tool_dictionary.yaml_contracts import EntryDocument, FindingBasis, ReviewedClaim
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.declarations import ToolKind
 
@@ -122,18 +124,34 @@ def _effect(record: InventoryRecord) -> str:
     return f"Changes {' and '.join(changed)}" if changed else "Reads"
 
 
-def _contract(verdict: ComputedInventoryVerdict) -> str:
+def open_questions(entries: tuple[EntryDocument, ...]) -> dict[ClaimRef, FindingBasis]:
+    return {
+        ClaimRef(entry.namespace, claim.id): claim.basis
+        for entry in entries
+        for claim in entry.claims
+        if isinstance(claim, ReviewedClaim) and isinstance(claim.basis, FindingBasis)
+    }
+
+
+def _contract(verdict: ComputedInventoryVerdict, questions: Mapping[ClaimRef, FindingBasis]) -> str:
     if verdict.verdict is InventoryVerdict.VERIFIED:
         text = f"Verified: one argument contract on {len(verdict.entry_members)} paths"
         return f"{text}, with the shared difference below" if verdict.shared_exception else text
     if verdict.verdict is InventoryVerdict.DIVERGENT:
         return "Known difference from its rule"
+    asked = sum(claim in questions for claim in verdict.outstanding)
+    if asked:
+        return f"Not yet verified: {asked} open question{'' if asked == 1 else 's'}, below"
     if {claim.claim_id for claim in verdict.outstanding} == {"qualification.complete"}:
         return "Not yet verified: its rules are not reviewed"
     return f"Not yet verified: {len(verdict.outstanding)} rules not fully shown"
 
 
-def render_block(records: tuple[InventoryRecord, ...], verdicts: tuple[ComputedInventoryVerdict, ...]) -> str:
+def render_block(
+    records: tuple[InventoryRecord, ...],
+    verdicts: tuple[ComputedInventoryVerdict, ...],
+    questions: Mapping[ClaimRef, FindingBasis],
+) -> str:
     """Render every tool of the inventory. A tool without a definition, or the reverse, is an error."""
     definitions = live_tool_definitions()
     names = tuple(record.tool.value for record in records)
@@ -145,7 +163,8 @@ def render_block(records: tuple[InventoryRecord, ...], verdicts: tuple[ComputedI
     lines = [
         BEGIN,
         "",
-        f"The Composer has {len(names)} tools. {verified} of them have a verified contract: every rule of the tool is shown by an",
+        f"The Composer has {len(names)} tools. {verified} of them {'has' if verified == 1 else 'have'} a verified contract: "
+        "every rule of the tool is shown by an",
         "executed test on every path that can call it. That covers its arguments, refusals, effects, teaching and own results.",
         "The shape of the result envelope that the tools share is proven once for each path, not for each tool. Where a contract",
         "says that something always or never happens, every recorded run of the tool agrees with it, and no run outside them",
@@ -159,7 +178,15 @@ def render_block(records: tuple[InventoryRecord, ...], verdicts: tuple[ComputedI
         name = record.tool.value
         summary = re.split(r"(?<=[.!?])\s", " ".join(definitions[name]["description"].split()), maxsplit=1)[0]
         paths = ", ".join(_member(member) for member in record.members)
-        lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {_contract(verdict)} |")
+        lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {_contract(verdict, questions)} |")
+    asked = [(claim, questions[claim]) for verdict in verdicts for claim in verdict.outstanding if claim in questions]
+    if questions.keys() != {claim for claim, _ in asked}:
+        raise ValueError("an open question belongs to no tool that owes it")
+    if asked:
+        lines += ["", "The open questions. Nobody has settled yet which rule is right:", ""]
+    for claim, basis in asked:
+        taken_back = "" if basis.because is None else f" An earlier rule was taken back: {_cell(basis.because)}"
+        lines.append(f"- `{claim.namespace.value}`, `{claim.claim_id}`: {_cell(basis.question)}{taken_back}")
     lines += ["", "The paths are:", ""]
     lines += [f"- `{path.value}`: {label}" for path, label in _PATHS.items()]
     lines += [

@@ -8,12 +8,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from itertools import count
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
 import pytest
-from sqlalchemy import func, select
 
 from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
@@ -31,12 +32,11 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, Lifecycle, SurfaceKey, eligibility_for
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier, Lifecycle, Reach, SurfaceCapability, SurfaceKey, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
-from elspeth.web.sessions.models import composition_proposals_table
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.unit.web.composer._helpers import (
@@ -69,6 +69,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireObservation,
     capture_step,
 )
+from tests.unit.web.composer.tool_dictionary.session_store import SAVED_DRAFT, Holdings, counted, fill, held
 from tests.unit.web.conftest import _make_session
 
 _STRICT = ToolContractDialect.OPENAI_STRICT
@@ -80,7 +81,7 @@ _REPAIR = {
 
 
 _EDITS = {**EDITS, **UNCONFORMING}
-_READS = ("read", "repeat")
+_READS = ("read", "repeat", "explicit")
 _REFUSED = ("extra", "array", "unmarked", "false-marker", "true-marker", "text-marker", "marked-extra")
 _MARKERS: dict[str, dict[str, object]] = {
     "unmarked": {},
@@ -249,7 +250,8 @@ class WebExecution:
         return VariantObservation(self.ref, self.surface, tuple(step.observation() for step in self.steps))
 
 
-async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
+async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> WebExecution:
+    """Make the calls of one case in one turn. A staging surface is a session whose user approves each change."""
     name = ref.tool.value
     dialect = surface.member.dialect
     assert dialect is not None
@@ -257,7 +259,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
     cases = _sequence(name, ref.case_id)
     session_id = UUID(int=1, version=4)
     sid = str(session_id)
-    settings = _settings_for(dialect)
+    settings = _settings_for(dialect).model_copy(update={"data_dir": data_dir})
     sessions = build_test_sessions_service(data_dir=settings.data_dir)
     with sessions._engine.begin() as connection:
         _make_session(connection, session_id=sid, user_id="test-user")
@@ -282,14 +284,13 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
     outcomes: list[ToolResult | ToolArgumentError | RefusedFrameObservation] = []
     admissions: dict[int, str] = {}
     ids = tuple(f"call_{index}" for index in range(len(cases)))
-    pending: list[int] = []
+    holdings: list[Holdings] = []
 
     async def completion(**kwargs: Any) -> Any:
         index = len(requests)
         requests.append(deepcopy({"messages": kwargs["messages"], "tools": kwargs["tools"]}))
         with sessions._engine.connect() as connection:
-            proposals = composition_proposals_table
-            pending.append(connection.scalar(select(func.count()).select_from(proposals).where(proposals.c.session_id == sid)))
+            holdings.append(held(connection, sid, data_dir))
         if index >= len(cases):
             assert index <= len(cases) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
@@ -352,7 +353,8 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         ticks = count(0, 1_000_000)
         patch.setattr(audit, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 1, 1, tzinfo=UTC).astimezone(tz)))
         patch.setattr(audit, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks)))
-        _patch_auto_commit_preferences(patch, sessions)
+        if surface.lifecycle is not Lifecycle.STAGE:
+            _patch_auto_commit_preferences(patch, sessions)
         patch.setattr(composer._advisor_checkpoint, "_run_advisor_checkpoint", _clean_advisor_checkpoint)
         patch.setattr("litellm.acompletion", completion)
         patch.setattr(tool_batch, "run_tool_batch", observe_batch)
@@ -361,14 +363,27 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
         _observe_schema_rejection(patch, outcomes)
         patch.setattr(tool_batch, "decode_wire_arguments", observe_decode)
         async with acquire_compose_context(sessions, session_id) as context:
+            head = await fill(sessions, sessions._engine, session_id, data_dir, context, before)
+            if surface.lifecycle is Lifecycle.STAGE:
+                changed = await sessions.update_composer_preferences(
+                    session_id, trust_mode="explicit_approve", density_default="high", actor="test-user"
+                )
+                assert changed.current.trust_mode == "explicit_approve"
             message = await sessions.add_message(
                 session_id, "user", "Edit this draft.", writer_principal="route_user_message", session_operation_context=context
             )
             result = await composer.compose(
-                message.content, [], before, session_id=sid, user_message_id=str(message.id), session_operation_context=context
+                message.content,
+                [],
+                before,
+                session_id=sid,
+                current_state_id=head,
+                user_message_id=str(message.id),
+                session_operation_context=context,
             )
 
-    assert len(requests) == len(ids) + 1, [request["messages"][-1] for request in requests[len(ids) + 1 :]]
+    # The open review makes the product ask once more before the turn ends. That is after the last recorded call.
+    assert len(requests) > len(ids)
     assert len(outcomes) == len(batches) == len(ids)
     assert batches[0][0] == before and batches[-1][1].state == result.state
     rows = await sessions.get_messages(session_id, limit=None)
@@ -402,7 +417,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey) -> WebExecution:
                 invocation,
                 stored[index],
                 wire,
-                ResourceObservation((pending[index], pending[index + 1]), None, None),
+                counted(holdings[index], holdings[index + 1]),
             )
         )
     if name == "set_metadata" and cases[-1] in _EDITS:
@@ -417,6 +432,18 @@ async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) 
     """Run the case on each dialect that has it. The two forms of the arguments do not have all their faults in common."""
     name = tool.value
     variants = VARIANTS[name, case_id] if (name, case_id) in VARIANTS else ()
+    if case_id == "explicit":
+        surfaces = [
+            row.surface
+            for row in eligibility_for(snapshot, name).rows
+            if row.capability is SurfaceCapability.STAGEABLE and row.reach is Reach.EXCLUDED
+        ]
+        assert tuple(f"staged.{surface.member.dialect}" for surface in surfaces) == variants
+        found = []
+        for surface, variant in zip(surfaces, variants, strict=True):
+            with TemporaryDirectory(prefix="web-case-") as folder:
+                found.append(await _execute(ObservationRef(tool, case_id, variant), surface, Path(folder)))
+        return tuple(found)
     if name not in _REPAIR or case_id.startswith("approval-") or not any(variant.startswith("web.") for variant in variants):
         raise ValueError(f"unknown Web case: {name}/{case_id}")
     record = InventoryRecord(
@@ -429,7 +456,8 @@ async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) 
             assert surface.member.dialect is not None
             variant = f"web.{surface.member.dialect.value}"
             if variant in variants:
-                runs.append(await _execute(ObservationRef(tool, case_id, variant), surface))
+                with TemporaryDirectory(prefix="web-case-") as folder:
+                    runs.append(await _execute(ObservationRef(tool, case_id, variant), surface, Path(folder)))
     return tuple(runs)
 
 
@@ -453,7 +481,7 @@ def _assert_targets(state: CompositionState, data: dict[str, Any]) -> None:
             }
         )
     assert any(item["size_bytes"] > item["length_chars"] for item in expected)
-    assert data == {"state_id": None, "targets": expected}
+    assert data == {"state_id": str(SAVED_DRAFT), "targets": expected}
 
 
 def assert_web_meaning(run: WebExecution) -> None:
@@ -467,7 +495,7 @@ def assert_web_meaning(run: WebExecution) -> None:
         assert inv.tool_call_id == f"call_{index}" and inv.tool_name == name
         assert inv.version_before == step.before.version
         assert step.before == (run.steps[index - 1].after if index else run.steps[0].before)
-        assert step.resources.pending_proposals == (0, 0)
+        assert step.resources.pending_proposals == (1, 1)
         # The wire schema cannot say that a name is not blank. The tool's own model refuses such a name.
         conformant = expected == "blank-name" or not (_refused(name, expected) or expected in UNCONFORMING)
         assert step.wire.wire_conformant is conformant

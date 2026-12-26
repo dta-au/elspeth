@@ -33,7 +33,7 @@ from elspeth.web.composer.provider_gateway import (
     composer_loop_tool_definitions,
 )
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
-from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, TOOL_NOT_OFFERED_ERROR, ToolOffer
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools import ToolContext
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer import _helpers as composer_helpers
@@ -71,8 +71,9 @@ def _assert_stored_as_refused(invocation: Any) -> None:
 def _refusal_of(offer: tuple[str, ...]) -> dict[str, object]:
     return {
         "success": False,
-        "error_code": TOOL_NOT_OFFERED_CODE,
-        "error": TOOL_NOT_OFFERED_ERROR,
+        # Written out: a model acts on these words, so that a change of them has to be meant.
+        "error_code": "tool_not_offered",
+        "error": "This tool was not offered in this request. Nothing ran and nothing changed.",
         "repair_instruction": "Call only a tool offered in this request: " + ", ".join(offer) + ".",
     }
 
@@ -106,7 +107,7 @@ def test_refusal_names_the_offered_tools_and_never_the_name_received() -> None:
     offer = ToolOffer(("list_sinks", "handoff_to_user"))
 
     assert offer.refusal_payload() == _refusal_of(("list_sinks", "handoff_to_user"))
-    assert offer.refusal().code == TOOL_NOT_OFFERED_CODE
+    assert offer.refusal().code == "tool_not_offered"
     assert offer.refusal().category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
     assert ToolOffer(()).refusal_payload()["repair_instruction"] == "No tools are offered in this request. Reply in text."
 

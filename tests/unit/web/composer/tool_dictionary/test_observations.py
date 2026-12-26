@@ -8,7 +8,7 @@ from hashlib import sha256
 
 import pytest
 
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_dictionary.eligibility import (
@@ -29,6 +29,7 @@ from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_result
 from tests.unit.web.composer.tool_dictionary.observations import (
+    REVISION,
     CrashObservation,
     EvidenceObservation,
     FrameBoundary,
@@ -37,6 +38,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     RefusedFrameObservation,
     ResourceObservation,
     ReturnedObservation,
+    StepObservation,
     TerminalObservation,
     ToolArgumentErrorObservation,
     VariantObservation,
@@ -51,6 +53,8 @@ _DIRECT = SurfaceKey(EntryMember(EntryPath.DIRECT, None), AdmissionMode.DEFAULT,
 _WEB = SurfaceKey(
     EntryMember(EntryPath.WEB, ToolContractDialect.NONE), AdmissionMode.ADAPTER, Lifecycle.CALL, OfferProfile.FULL, Carrier.WEB_TURN
 )
+_PLANNER = replace(_WEB, member=EntryMember(EntryPath.PLANNER, ToolContractDialect.NONE), carrier=Carrier.PLANNER_TURN)
+_SENIOR = replace(_PLANNER, carrier=Carrier.SENIOR_HATCH)
 _MCP = SurfaceKey(EntryMember(EntryPath.MCP, None), AdmissionMode.ADAPTER, Lifecycle.CALL, OfferProfile.DIRECT, Carrier.MCP_CALL)
 _TOOL = ToolId("get_expression_grammar")
 _REF = ObservationRef(_TOOL, "empty", "direct.default")
@@ -132,10 +136,10 @@ def test_argument_error_is_structured_and_crash_cannot_qualify_by_byte_equality(
     crash = _step(RuntimeError("untrusted exception detail"))
     assert type(crash.actual) is CrashObservation
     variant = VariantObservation(_REF, _DIRECT, (crash,))
-    raw = case_bytes(_TOOL, "empty", "test", (variant,))
+    raw = case_bytes(_TOOL, "empty", REVISION, (variant,))
     assert b"builtins.RuntimeError" in raw and b"untrusted exception detail" not in raw
     with pytest.raises(AssertionError, match="crash"):
-        assert_observed(raw, _TOOL, "empty", "test", (variant,))
+        assert_observed(raw, _TOOL, "empty", REVISION, (variant,))
 
 
 def test_full_capture_rejects_identity_order_and_partial_observations() -> None:
@@ -145,18 +149,18 @@ def test_full_capture_rejects_identity_order_and_partial_observations() -> None:
         replace(_REF, variant_id="direct.raising"), replace(_DIRECT, admission=AdmissionMode.SCHEMA_RAISING), (step,)
     )
     variants = (variant, other)
-    raw = case_bytes(_TOOL, "empty", "test", variants)
-    assert_observed(raw, _TOOL, "empty", "test", variants)
+    raw = case_bytes(_TOOL, "empty", REVISION, variants)
+    assert_observed(raw, _TOOL, "empty", REVISION, variants)
     for changed in ((other, variant), (replace(variant, steps=variant.steps[::-1]), other), (variant,)):
         with pytest.raises(AssertionError):
-            assert_observed(raw, _TOOL, "empty", "test", changed)
+            assert_observed(raw, _TOOL, "empty", REVISION, changed)
     for invalid in ((), (variant, variant), (replace(variant, ref=replace(_REF, tool=ToolId("set_metadata"))),)):
         with pytest.raises(ValueError):
-            case_bytes(_TOOL, "empty", "test", invalid)
+            case_bytes(_TOOL, "empty", REVISION, invalid)
     doc = json.loads(raw)
     doc["variants"][0]["steps"][0]["state"] = {"capture_scope": "illustrative-excerpt"}
     with pytest.raises(AssertionError):
-        assert_observed(json.dumps(doc).encode(), _TOOL, "empty", "test", variants)
+        assert_observed(json.dumps(doc).encode(), _TOOL, "empty", REVISION, variants)
     with pytest.raises((TypeError, ValueError)):
         replace(variant, steps=[step])
     with pytest.raises((TypeError, ValueError)):
@@ -201,12 +205,12 @@ def test_wire_bytes_flags_terminal_and_block_order_are_independent_of_nominal_re
     blocks = (WireBlock("tool", "tc-1", "  first\n"), WireBlock("user", None, "second  "))
     wire = WireObservation(blocks, strict_stamp=None, wire_conformant=True, sdk_is_error=None, next_provider_request_count=1)
     variant = VariantObservation(replace(_REF, variant_id="web.none"), _WEB, (replace(step, wire=wire),))
-    raw = case_bytes(_TOOL, "empty", "test", (variant,))
+    raw = case_bytes(_TOOL, "empty", REVISION, (variant,))
     assert b"  first\\n" in raw
     for items in (blocks[::-1], (replace(blocks[0], text="first"), blocks[1])):
         changed = replace(variant, steps=(replace(step, wire=replace(wire, blocks=items)),))
         with pytest.raises(AssertionError):
-            assert_observed(raw, _TOOL, "empty", "test", (changed,))
+            assert_observed(raw, _TOOL, "empty", REVISION, (changed,))
     with pytest.raises((ValueError, TypeError)):
         replace(wire, sdk_is_error=0)
     with pytest.raises((ValueError, TypeError)):
@@ -216,10 +220,10 @@ def test_wire_bytes_flags_terminal_and_block_order_are_independent_of_nominal_re
     with pytest.raises(ValueError):
         replace(variant, surface=_MCP)
     terminal = replace(variant, steps=(replace(step, wire=TerminalObservation("finished", 0)),))
-    assert b"absent-terminal" in case_bytes(_TOOL, "empty", "test", (terminal,))
+    assert b"absent-terminal" in case_bytes(_TOOL, "empty", REVISION, (terminal,))
     sdk = WireObservation((WireBlock("text", "tc-1", "opaque\n"),), None, None, False, 0)
     mcp = VariantObservation(replace(_REF, variant_id="mcp"), _MCP, (replace(step, wire=sdk),))
-    assert json.loads(case_bytes(_TOOL, "empty", "test", (mcp,)))["variants"][0]["steps"][0]["wire"]["sdk_is_error"] is False
+    assert json.loads(case_bytes(_TOOL, "empty", REVISION, (mcp,)))["variants"][0]["steps"][0]["wire"]["sdk_is_error"] is False
 
 
 @pytest.mark.parametrize(
@@ -255,9 +259,56 @@ def test_refused_frame_is_bound_to_the_path_that_refuses_it(surface: SurfaceKey,
             observe()
         return
     variant = observe()
-    assert json.loads(case_bytes(_TOOL, "empty", "test", (variant,)))["variants"][0]["steps"][0]["actual"]["kind"] == "refused-frame"
+    assert json.loads(case_bytes(_TOOL, "empty", REVISION, (variant,)))["variants"][0]["steps"][0]["actual"]["kind"] == "refused-frame"
     with pytest.raises(ValueError, match="never admitted"):
         replace(variant.steps[0], admitted_arguments_json="{}")
+
+
+def test_only_the_senior_model_ends_the_planning_with_an_unreadable_reply() -> None:
+    frame = RefusedFrameObservation(FrameBoundary.PLANNER_REPLY, "arguments_not_object", "Send one object.")
+    asked_again = capture_step(
+        call_id="tc-1",
+        actual=frame,
+        before=_empty_state(),
+        after=_empty_state(),
+        received_arguments_json="[]",
+        admitted_arguments_json=None,
+        meaningful_fields=(),
+        wire=None,
+        resources=_RESOURCES,
+        evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT, _NA, Missing.ABSENT),
+    )
+    ended = replace(asked_again, wire=TerminalObservation("finished", 0))
+    VariantObservation(_REF, _PLANNER, (asked_again,))
+    VariantObservation(_REF, _SENIOR, (ended,))
+    for surface, steps in ((_PLANNER, (ended,)), (_SENIOR, (asked_again,)), (_SENIOR, (ended, replace(ended, call_id="tc-2")))):
+        with pytest.raises(ValueError, match="ends the planning at the senior stage, and nowhere else"):
+            VariantObservation(_REF, surface, steps)
+
+
+def test_only_a_planner_call_outside_the_offer_has_no_strict_stamp() -> None:
+    outside = _step(ToolArgumentError(argument="tool", expected="an offered tool", actual_type="unknown", code="tool_not_offered"))
+    shape = ToolArgumentErrorCategory.SCHEMA_SHAPE
+    another = _step(
+        ToolArgumentError(argument="tool", expected="an object", actual_type="unknown", code="schema_validation", category=shape)
+    )
+    evidence = replace(_audited_step().evidence, settled=Missing.ABSENT)
+    unread = WireObservation((WireBlock("tool", "tc-1", "refused"),), None, None, None, 1)
+    member = EntryMember(EntryPath.PLANNER, ToolContractDialect.OPENAI_STRICT)
+    planner, web = replace(_PLANNER, member=member), replace(_WEB, member=replace(member, path=EntryPath.WEB))
+
+    def observe(surface: SurfaceKey, step: StepObservation, wire: WireObservation) -> VariantObservation:
+        return VariantObservation(_REF, surface, (replace(step, wire=wire, evidence=evidence),))
+
+    observe(planner, outside, unread)
+    observe(planner, another, replace(unread, strict_stamp=True, wire_conformant=False))
+    for surface, step, wire in (
+        (web, outside, unread),
+        (planner, another, unread),
+        (planner, outside, replace(unread, wire_conformant=True)),
+    ):
+        with pytest.raises(ValueError, match="provider step requires wire or terminal outcome"):
+            observe(surface, step, wire)
 
 
 def test_validation_with_semantic_requirements_is_recorded_in_a_stable_order() -> None:

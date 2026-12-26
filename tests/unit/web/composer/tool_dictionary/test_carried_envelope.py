@@ -18,7 +18,7 @@ from tests.unit.web.composer.tool_dictionary import mcp_cases
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_paths, filled_result, shown_envelope
 from tests.unit.web.composer.tool_dictionary.evidence import decode_runs
 from tests.unit.web.composer.tool_dictionary.mcp_cases import run_mcp_case
-from tests.unit.web.composer.tool_dictionary.observations import VariantObservation, case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, VariantObservation, case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 from tests.unit.web.composer.tool_dictionary.web_cases import run_web_case
@@ -43,7 +43,7 @@ def _fill(monkeypatch: pytest.MonkeyPatch, *, draft: bool) -> None:
 
 
 def _answers(variants: tuple[VariantObservation, ...]) -> list[Mapping[str, Any]]:
-    return [run.steps[0].answer() for run in decode_runs(case_bytes(_TOOL, "read", "test", variants), _TOOL, "read")]
+    return [run.steps[0].answer() for run in decode_runs(case_bytes(_TOOL, "read", REVISION, variants), _TOOL, "read")]
 
 
 def _assert_carried(answer: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
@@ -67,7 +67,8 @@ async def test_planner_shows_the_filled_envelope_unchanged(
 ) -> None:
     _fill(monkeypatch, draft=False)
     answers = _answers(tuple(run.observation() for run in await run_planner_case(live, tmp_path, _TOOL, "read")))
-    assert len(answers) == 2
+    # Each wire at both stages.
+    assert len(answers) == 4
     for answer in answers:
         _assert_carried(answer, shown_envelope("planner"))
 

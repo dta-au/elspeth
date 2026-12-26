@@ -204,6 +204,7 @@ class TerminalObservation:
 class ResourceObservation:
     """Measured before/after counts, or None when the resource is inapplicable.
 
+    ``changed`` names those whose content is another one after the call, or is None when nobody compared it.
     ``information`` holds what the planner recorded for the attempt: the information classes the call asked for, and
     those it was credited with as new. ``attempt`` holds how that record says the attempt ended: its outcome, then its codes.
     """
@@ -211,6 +212,7 @@ class ResourceObservation:
     pending_proposals: tuple[int, int] | None
     blob_writes: tuple[int, int] | None
     review_writes: tuple[int, int] | None
+    changed: tuple[str, ...] | None = None
     information: tuple[tuple[str, ...], tuple[str, ...]] | None = None
     attempt: tuple[str, ...] | None = None
 
@@ -219,7 +221,7 @@ class ResourceObservation:
             requested, credited = self.information
             for name in (*requested, *credited):
                 _identifier(name)
-        for name in self.attempt or ():
+        for name in (*(self.changed or ()), *(self.attempt or ())):
             _identifier(name)
         for pair in (self.pending_proposals, self.blob_writes, self.review_writes):
             if pair is not None and (type(pair) is not tuple or len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair)):
@@ -283,7 +285,8 @@ class StepObservation:
     call_id: str
     actual: ReturnedObservation | ToolArgumentErrorObservation | CrashObservation | RefusedFrameObservation
     state: StateObservation
-    received_arguments_json: str
+    # None stands for a request that left its arguments out, which only an MCP client can do.
+    received_arguments_json: str | None
     admitted_arguments_json: str | None
     meaningful_fields: tuple[str, ...]
     wire: WireObservation | TerminalObservation | None
@@ -300,7 +303,8 @@ class StepObservation:
             or type(self.evidence) is not EvidenceObservation
         ):
             raise TypeError("incomplete observation")
-        _document(self.received_arguments_json)
+        if self.received_arguments_json is not None:
+            _document(self.received_arguments_json)
         if self.admitted_arguments_json is not None:
             _document(self.admitted_arguments_json)
         if type(self.meaningful_fields) is not tuple or len(set(self.meaningful_fields)) != len(self.meaningful_fields):
@@ -315,7 +319,10 @@ class StepObservation:
             raise ValueError("receipt names another call")
         if type(self.actual) is RefusedFrameObservation:
             answered = self.actual.boundary is FrameBoundary.WEB_REPLY
-            if self.admitted_arguments_json is not None or (self.wire is not None) != answered or bool(self.evidence.receipts) != answered:
+            # The senior model's reply ends the planning. Then no next request exists that could tell it anything.
+            ended = self.actual.boundary is FrameBoundary.PLANNER_REPLY and type(self.wire) is TerminalObservation
+            told = self.wire is not None and not ended
+            if self.admitted_arguments_json is not None or told != answered or bool(self.evidence.receipts) != answered:
                 raise ValueError("a refused frame is never admitted, and only the Web answers and records it as a call")
 
 
@@ -392,7 +399,10 @@ class VariantObservation:
             raise ValueError("ordered steps required")
         for step in self.steps:
             wire = step.wire
-            if type(step.actual) is RefusedFrameObservation and wire is None:
+            if type(step.actual) is RefusedFrameObservation and type(wire) is not WireObservation:
+                # Only the senior model's unreadable reply ends the planning. The planner itself is asked again.
+                if (wire is not None) is not (surface.carrier is Carrier.SENIOR_HATCH) or (wire is not None and step is not self.steps[-1]):
+                    raise ValueError("an unreadable reply ends the planning at the senior stage, and nowhere else")
                 if (path, step.actual.boundary) not in (
                     (EntryPath.PLANNER, FrameBoundary.PLANNER_REPLY),
                     (EntryPath.MCP, FrameBoundary.MCP_REQUEST),
@@ -422,11 +432,7 @@ class VariantObservation:
                         (wire.strict_stamp is not None)
                         != (
                             surface.member.dialect is ToolContractDialect.OPENAI_STRICT
-                            and not (
-                                path is EntryPath.PLANNER
-                                and surface.offer_profile is OfferProfile.NARROWED
-                                and wire.wire_conformant is None
-                            )
+                            and not (path is EntryPath.PLANNER and _outside_the_offer(step) and wire.wire_conformant is None)
                         )
                     )
                 ):
@@ -437,6 +443,11 @@ class VariantObservation:
                 raise ValueError("receipt names another tool")
             if surface.carrier is not Carrier.DIRECT and type(step.evidence.received) is not Receipt:
                 raise ValueError("audited step requires a reloaded receipt")
+
+
+def _outside_the_offer(step: StepObservation) -> bool:
+    """The planner refuses such a call undecoded, so that its record says nothing of the form."""
+    return type(step.actual) is ToolArgumentErrorObservation and step.actual.code == "tool_not_offered"
 
 
 def _step_document(step: StepObservation) -> dict[str, object]:
@@ -472,6 +483,10 @@ def _step_document(step: StepObservation) -> dict[str, object]:
         "resources": asdict(step.resources),
         "evidence": evidence,
     }
+
+
+# Stands in the files that a test writes for itself. An approved file names the commit whose code was observed.
+REVISION = "0" * 40
 
 
 def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[VariantObservation, ...]) -> bytes:

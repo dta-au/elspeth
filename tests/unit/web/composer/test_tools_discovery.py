@@ -40,6 +40,20 @@ from tests.unit.web.composer.test_tools import (
 from tests.unit.web.composer.test_transform_rejection_contracts import _assert_refusal
 
 
+def _section(text: str, start: str, end: str) -> str:
+    """The text between two marks. A mark that is gone is an error: without it the section would run on unnoticed."""
+    for mark in (start, end):
+        assert text.count(mark) == 1, f"the reference has {mark!r} {text.count(mark)} times, so its section cannot be cut out"
+    return text.partition(start)[2].partition(end)[0]
+
+
+@pytest.mark.parametrize("text", ["Operators: ==", "Literals: 1", "Operators: == Literals: 1 Literals: 2"])
+def test_a_section_without_its_marks_is_an_error(text: str) -> None:
+    assert _section("Operators: == Literals: 1", "Operators:", "Literals:") == " == "
+    with pytest.raises(AssertionError, match="its section cannot be cut out"):
+        _section(text, "Operators:", "Literals:")
+
+
 class TestDiscoveryTools:
     def test_list_sources_delegates(self) -> None:
         catalog = _mock_catalog()
@@ -202,7 +216,7 @@ class TestDiscoveryTools:
         assert set(token_table) == set(_COMPARISON_OPS) | set(_BINARY_OPS) | set(_UNARY_OPS) | set(_BOOL_OPS)
 
         grammar = get_expression_grammar()
-        operators_section = grammar.split("Operators:", 1)[1].split("Literals:", 1)[0]
+        operators_section = _section(grammar, "Operators:", "Literals:")
         documented_tokens: set[str] = set()
         for line in operators_section.strip().splitlines():
             # Two or more spaces separate the entry list from its description;
@@ -258,7 +272,7 @@ class TestDiscoveryTools:
         from elspeth.core.expression_parser import _SAFE_BUILTINS
 
         grammar = get_expression_grammar()
-        builtins_section = grammar.split("Built-in functions")[1].split("Type coercion functions")[0]
+        builtins_section = _section(grammar, "Built-in functions", "int(), str(), float() and bool() are NOT available.")
 
         for name in _SAFE_BUILTINS:
             assert f"{name}(" in builtins_section, f"builtin {name!r} undocumented"

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -25,7 +27,6 @@ from mcp.types import (
     JSONRPCError,
     JSONRPCMessage,
     JSONRPCResponse,
-    ListToolsRequest,
     TextContent,
 )
 
@@ -44,7 +45,6 @@ from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.dependencies import create_catalog_service
-from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
@@ -66,6 +66,13 @@ from tests.unit.web.composer.tool_dictionary.observations import (
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
 from tests.unit.web.composer.tool_dictionary.web_cases import _sequence
 
+_SESSION = "012345abcdef"
+_CONTROL = "get_expression_grammar"
+# A request that sends null for the arguments, and one that leaves them out. Both ask for a call without arguments.
+_WITHOUT_ARGUMENTS: dict[str, str | None] = {"null-arguments": "null", "left-out": None}
+
+type _Ask = Callable[[str, dict[str, Any]], Awaitable[JSONRPCResponse | JSONRPCError]]
+
 
 class McpDifference(StrEnum):
     NESTED_REFUSAL = "nested-domain-refusal"
@@ -80,7 +87,7 @@ class McpExecution:
     invocation: ComposerToolInvocation
     before: CompositionState
     after: CompositionState
-    received: str
+    received: str | None
     admitted: str | None
     meaningful_fields: tuple[str, ...]
     revision: str | None
@@ -138,6 +145,54 @@ def _invocation(row: dict[str, Any], name: str, loaded_id: str) -> ComposerToolI
     return invocation
 
 
+@asynccontextmanager
+async def _client(sdk: Any) -> AsyncIterator[_Ask]:
+    """Talk to the server over the SDK's own transport, so that each request is read as that of any client."""
+    ids = count(1)
+    async with (
+        create_client_server_memory_streams() as ((receive, send), (server_receive, server_send)),
+        anyio.create_task_group() as group,
+    ):
+        group.start_soon(sdk.run, server_receive, server_send, sdk.create_initialization_options())
+
+        async def tell(message: dict[str, Any]) -> None:
+            await send.send(SessionMessage(JSONRPCMessage.model_validate({"jsonrpc": "2.0", **message})))
+
+        async def ask(method: str, params: dict[str, Any]) -> JSONRPCResponse | JSONRPCError:
+            number = next(ids)
+            await tell({"id": number, "method": method, "params": params})
+            reply = await receive.receive()
+            assert type(reply) is SessionMessage
+            root = reply.message.root
+            assert isinstance(root, (JSONRPCResponse, JSONRPCError)) and root.id == number
+            return root
+
+        hello = {"protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "contract", "version": "1"}}
+        assert type(await ask("initialize", hello)) is JSONRPCResponse
+        await tell({"method": "notifications/initialized"})
+        yield ask
+        group.cancel_scope.cancel()
+
+
+def _result(reply: JSONRPCResponse | JSONRPCError) -> CallToolResult:
+    assert type(reply) is JSONRPCResponse
+    return CallToolResult.model_validate(reply.result)
+
+
+async def _load(ask: _Ask) -> None:
+    assert _result(await ask("tools/call", {"name": "load_session", "arguments": {"session_id": _SESSION}})).isError is False
+
+
+async def _save(ask: _Ask) -> None:
+    assert _result(await ask("tools/call", {"name": "save_session", "arguments": {"session_id": _SESSION}})).isError is False
+
+
+def _recorded_tools(root: Path) -> list[str]:
+    path = events_sidecar_path(root, _SESSION)
+    verify_events_sidecar_integrity(path)
+    return [json.loads(line)["tool_name"] for line in path.read_bytes().splitlines()]
+
+
 def _surface(snapshot: RegistrarSnapshot, name: str) -> SurfaceKey:
     (surface,) = (
         row.surface
@@ -164,14 +219,13 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
     surface = _surface(snapshot, name)
     # An independent, meaning-checked direct execution of each call supplies the same input recipe and data control.
     cases = _sequence(name, case)
-    controls = [run_direct_case(snapshot, tool, sent)[1] for sent in cases]
+    controls = [run_direct_case(snapshot, tool, "read" if sent in _WITHOUT_ARGUMENTS else sent)[1] for sent in cases]
     for control in controls:
         assert_direct_meaning(control)
     direct = controls[0]
     manager = SessionManager(root)
-    session_id = "012345abcdef"
-    manager.save(session_id, direct.before)
-    before = manager.checkout(session_id).state
+    manager.save(_SESSION, direct.before)
+    before = manager.checkout(_SESSION).state
     assert before == direct.before
     outcomes: list[ReturnedObservation | ToolArgumentErrorObservation] = []
     admitted: list[str] = []
@@ -213,43 +267,46 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
         source.setattr(server, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 1, 1, tzinfo=UTC).astimezone(tz)))
         source.setattr(server, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks)))
         sdk = server.create_server(catalog, root, runtime_preflight=None, runtime_preflight_settings_hash=None)
-        handlers = sdk.request_handlers
-        listing = (await handlers[ListToolsRequest](ListToolsRequest(method="tools/list"))).root
-        assert tuple(item.name for item in listing.tools) == snapshot.mcp
-        loaded = (await _call_handler(handlers, "load_session", {"session_id": session_id})).root
-        assert not loaded.isError
-        with pytest.MonkeyPatch.context() as observer:
-            observer.setattr(server, "_validate_tool_arguments", observe_validation)
-            observer.setattr(server, "execute_tool", observe_execution)
-            observer.setattr(ToolArgumentBinding, "admit", observe_admission)
-            replies: list[Any] = []
-            received: list[Any] = []
-            for control in controls:
-                arguments = json.loads(control.received)
-                if replies and replies[-1].isError:
-                    # The repaired call is the one that the refusal asks for.
-                    arguments = instructed_arguments(json.loads(replies[-1].content[0].text), received[-1])
-                    assert arguments is not None, "the refusal does not say which call to make"
-                received.append(arguments)
-                replies.append((await _call_handler(handlers, name, arguments)).root)
-        invocations = _reload(events_sidecar_path(root, session_id), name)
+        async with _client(sdk) as ask:
+            listing = await ask("tools/list", {})
+            assert type(listing) is JSONRPCResponse
+            assert tuple(item["name"] for item in listing.result["tools"]) == snapshot.mcp
+            await _load(ask)
+            replies: list[CallToolResult] = []
+            received: list[str | None] = []
+            with pytest.MonkeyPatch.context() as observer:
+                observer.setattr(server, "_validate_tool_arguments", observe_validation)
+                observer.setattr(server, "execute_tool", observe_execution)
+                observer.setattr(ToolArgumentBinding, "admit", observe_admission)
+                for sent, control in zip(cases, controls, strict=True):
+                    raw = _WITHOUT_ARGUMENTS[sent] if sent in _WITHOUT_ARGUMENTS else control.received
+                    if replies and replies[-1].isError:
+                        # The repaired call is the one that the refusal asks for.
+                        (told,), last = replies[-1].content, received[-1]
+                        assert type(told) is TextContent and last is not None
+                        repaired = instructed_arguments(json.loads(told.text), json.loads(last))
+                        assert repaired is not None, "the refusal does not say which call to make"
+                        raw = json.dumps(repaired)
+                    received.append(raw)
+                    params = {"name": name} if raw is None else {"name": name, "arguments": json.loads(raw)}
+                    answer = await ask("tools/call", params)
+                    replies.append(_result(answer))
+                    (content,) = replies[-1].content
+                    assert type(answer) is JSONRPCResponse and type(content) is TextContent
+                    told_all = {"content": [{"type": "text", "text": content.text}], "isError": replies[-1].isError}
+                    assert answer.result == told_all, "the answer says more than its one text"
+            invocations = _reload(events_sidecar_path(root, _SESSION), name)
+            await _save(ask)
         wires = []
         for reply, invocation in zip(replies, invocations, strict=True):
-            assert type(reply) is CallToolResult
             (content,) = reply.content
             assert type(content) is TextContent
-            assert reply.model_dump(by_alias=True, exclude_none=True) == {
-                "content": [{"type": "text", "text": content.text}],
-                "isError": reply.isError,
-            }
             wires.append(WireObservation((WireBlock("text", invocation.tool_call_id, content.text),), None, None, reply.isError, 0))
-        saved = (await _call_handler(handlers, "save_session", {"session_id": session_id})).root
-        assert not saved.isError
-    after = SessionManager(root).checkout(session_id).state
+    after = SessionManager(root).checkout(_SESSION).state
     runs = []
     reached = before
     taken = list(zip(admitted, revisions, strict=True)) if admitted else []
-    for actual, wire, invocation, control, sent, arguments in zip(outcomes, wires, invocations, controls, cases, received, strict=True):
+    for actual, wire, invocation, control, sent, raw in zip(outcomes, wires, invocations, controls, cases, received, strict=True):
         admission = revision = expected_data = None
         if type(actual) is ReturnedObservation:
             admission, revision = taken.pop(0)
@@ -268,7 +325,7 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
                 invocation,
                 entered,
                 reached,
-                json.dumps(arguments, separators=(",", ":")),
+                None if raw is None else json.dumps(json.loads(raw), separators=(",", ":")),
                 admission,
                 control.meaningful_fields,
                 revision,
@@ -282,40 +339,33 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
 
 
 async def run_mcp_frame(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, raw: str) -> VariantObservation:
-    """Send a tools/call request whose arguments are not an object over the SDK's own transport."""
+    """Send a tools/call request whose arguments are not an object. A read after it shows that the session keeps records."""
     arguments = json.loads(raw)
     assert type(arguments) is not dict
-    state = _empty_state()
+    manager = SessionManager(root)
+    manager.save(_SESSION, _empty_state())
+    before = manager.checkout(_SESSION).state
     sdk = server.create_server(create_catalog_service(), root, runtime_preflight=None, runtime_preflight_settings_hash=None)
     executed = Mock(wraps=server._dispatch_tool)
-
-    async def answer(request: dict[str, Any]) -> JSONRPCResponse | JSONRPCError:
-        await send.send(SessionMessage(JSONRPCMessage.model_validate({"jsonrpc": "2.0", **request})))
-        reply = await receive.receive()
-        assert type(reply) is SessionMessage and type(reply.message.root) in (JSONRPCResponse, JSONRPCError)
-        return reply.message.root
-
     with pytest.MonkeyPatch.context() as observer:
         observer.setattr(server, "_dispatch_tool", executed)
-        async with (
-            create_client_server_memory_streams() as ((receive, send), (server_receive, server_send)),
-            anyio.create_task_group() as group,
-        ):
-            group.start_soon(sdk.run, server_receive, server_send, sdk.create_initialization_options())
-            hello = {"protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "contract", "version": "1"}}
-            assert type(await answer({"id": 1, "method": "initialize", "params": hello})) is JSONRPCResponse
-            await send.send(SessionMessage(JSONRPCMessage.model_validate({"jsonrpc": "2.0", "method": "notifications/initialized"})))
-            refused = await answer({"id": 2, "method": "tools/call", "params": {"name": tool.value, "arguments": arguments}})
-            # The refused request does not end the session.
-            assert type(await answer({"id": 3, "method": "ping"})) is JSONRPCResponse
-            group.cancel_scope.cancel()
-    assert type(refused) is JSONRPCError and refused.id == 2
-    executed.assert_not_called()
+        async with _client(sdk) as ask:
+            await _load(ask)
+            executed.reset_mock()
+            refused = await ask("tools/call", {"name": tool.value, "arguments": arguments})
+            assert type(refused) is JSONRPCError
+            executed.assert_not_called()
+            kept = _recorded_tools(root)
+            # The refused request does not end the session, and the next call is recorded as ever.
+            assert _result(await ask("tools/call", {"name": _CONTROL, "arguments": {}})).isError is False
+            assert (kept, _recorded_tools(root)) == (["load_session"], ["load_session", _CONTROL])
+            await _save(ask)
+    after = SessionManager(root).checkout(_SESSION).state
     absent = Missing.ABSENT
     step = StepObservation(
-        "2",
+        str(refused.id),
         RefusedFrameObservation(FrameBoundary.MCP_REQUEST, str(refused.error.code), refused.error.message),
-        StateObservation(state, state),
+        StateObservation(before, after),
         raw,
         None,
         (),
@@ -336,6 +386,12 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
     """Check SDK, admission, persisted outcome and data separately from byte equality."""
     row = run.invocation
     name, case = run.ref.tool.value, run.sent
+    if case in _WITHOUT_ARGUMENTS:
+        assert run.received == _WITHOUT_ARGUMENTS[case]
+        arguments: Any = {}
+    else:
+        assert run.received is not None
+        arguments = json.loads(run.received)
     (block,) = run.wire.blocks
     assert row.tool_name == name and row.tool_call_id == block.call_id
     assert row.version_before == run.before.version and row.actor == "composer-mcp:cli" and row.cache_hit is False
@@ -352,7 +408,7 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
         assert json.loads(row.arguments_canonical) == {
             "_redaction_status": "invalid_tool_arguments",
             "error_class": "ToolArgumentError",
-            "field_count": len(json.loads(run.received)),
+            "field_count": len(arguments),
         }
         expected_error: dict[str, object] = {
             "success": False,
@@ -369,8 +425,8 @@ def assert_mcp_meaning(run: McpExecution) -> McpDifference | None:
         assert row.result_canonical == canonical_json(expected_error)
         return None
     assert type(run.actual) is ReturnedObservation
-    assert run.admitted is not None and json.loads(run.admitted) == json.loads(run.received)
-    assert row.arguments_canonical == canonical_json(json.loads(run.received))
+    assert run.admitted is not None and json.loads(run.admitted) == arguments
+    assert row.arguments_canonical == canonical_json(arguments)
     assert row.version_after == run.after.version and row.error_category is None
     body = json.loads(block.text)
     assert block.text == json.dumps(body, indent=2)

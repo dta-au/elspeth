@@ -86,6 +86,17 @@ def test_admission_modes_staging_and_replay_require_distinct_obligations() -> No
         ] == [(SurfaceCapability.STAGEABLE, expected), (SurfaceCapability.STAGEABLE, expected), (SurfaceCapability.REPLAYABLE, expected)]
 
 
+def test_the_senior_stage_owes_what_the_planner_owes() -> None:
+    live = snapshot.snapshot_live_registrars()
+    for name in live.universe:
+        rows = [row for row in eligibility_for(live, name).rows if row.surface.member.path is EntryPath.PLANNER]
+        stages = {
+            carrier: [(row.surface.member.dialect, row.capability, row.reach) for row in rows if row.surface.carrier is carrier]
+            for carrier in (Carrier.PLANNER_TURN, Carrier.SENIOR_HATCH)
+        }
+        assert stages[Carrier.PLANNER_TURN] == stages[Carrier.SENIOR_HATCH] != []
+
+
 def test_listing_and_offer_do_not_establish_execution() -> None:
     live = snapshot.snapshot_live_registrars()
     result = eligibility_for(live, "set_metadata")

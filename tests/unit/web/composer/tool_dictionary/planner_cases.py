@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from sqlalchemy import Engine
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
@@ -27,10 +28,18 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, Reach, SurfaceCapability, SurfaceKey, eligibility_for
+from elspeth.web.composer.tool_dictionary.eligibility import (
+    Carrier,
+    EntryPath,
+    OfferProfile,
+    Reach,
+    SurfaceCapability,
+    SurfaceKey,
+    eligibility_for,
+)
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, TOOL_NOT_OFFERED_ERROR, ToolOffer
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools import get_expression_grammar
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
@@ -40,6 +49,7 @@ from tests.unit.web.composer.conftest import build_test_sessions_service
 from tests.unit.web.composer.test_authoring_reconciliation import _trained_context
 from tests.unit.web.composer.test_llm_call_audit_summary import _PlannerAuditHost
 from tests.unit.web.composer.test_pipeline_planner import (
+    _budget,
     _custody,
     _empty_state,
     _plan,
@@ -59,17 +69,22 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     Missing,
     Receipt,
     RefusedFrameObservation,
-    ResourceObservation,
     StepObservation,
+    TerminalObservation,
     VariantObservation,
     WireObservation,
     capture_step,
 )
+from tests.unit.web.composer.tool_dictionary.session_store import Holdings, counted, fill, held
 from tests.unit.web.composer.tool_dictionary.snapshot import _provider_names
 from tests.unit.web.composer.tool_dictionary.web_cases import _MARKERS, _feedback, _instruction
 
 _STRICT = ToolContractDialect.OPENAI_STRICT
+_NO_ANSWER = "planning ended"
+_NOT_OFFERED = "This tool was not offered in this request. Nothing ran and nothing changed."
 _GRAMMAR = "get_expression_grammar"
+# The planner asks this often for a usable reply before the senior model takes over.
+_UNUSABLE_REPLIES = 3
 _CLOSED = "All declared information gaps are closed; emit the terminal proposal now."
 
 
@@ -81,6 +96,8 @@ class PlannerStep:
     received: str
     invocation: ComposerToolInvocation
     wire: WireObservation
+    held: Holdings
+    held_after: Holdings
 
     def observation(self, attempt: ComposerPlannerAttempt) -> StepObservation:
         inv = self.invocation
@@ -94,7 +111,7 @@ class PlannerStep:
             admitted_arguments_json=self.admitted,
             meaningful_fields=(),
             wire=self.wire,
-            resources=ResourceObservation(None, None, None, _information(attempt), _ended(attempt)),
+            resources=counted(self.held, self.held_after, information=_information(attempt), attempt=_ended(attempt)),
             evidence=EvidenceObservation(
                 Receipt(inv.arguments_canonical, inv.arguments_hash, inv),
                 Missing.ABSENT,
@@ -115,24 +132,31 @@ def _ended(attempt: ComposerPlannerAttempt) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class PlannerFrame:
-    """A reply that the planner could not read as a call. It records no invocation and asks the model again."""
+    """A reply that the planner could not read as a call. It records no invocation. The planner asks the model again.
+
+    The senior model is not asked again: its reply ends the planning, and nobody is told why.
+    """
 
     before: CompositionState
     received: str
-    notice: dict[str, Any]
+    notice: dict[str, Any] | None
+    held: Holdings
+    held_after: Holdings
 
     def observation(self, attempt: ComposerPlannerAttempt) -> StepObservation:
         assert attempt.planner_code is not None
         return capture_step(
             call_id="call_0",
-            actual=RefusedFrameObservation(FrameBoundary.PLANNER_REPLY, attempt.planner_code.value, self.notice["content"]),
+            actual=RefusedFrameObservation(
+                FrameBoundary.PLANNER_REPLY, attempt.planner_code.value, _NO_ANSWER if self.notice is None else self.notice["content"]
+            ),
             before=self.before,
             after=self.before,
             received_arguments_json=self.received,
             admitted_arguments_json=None,
             meaningful_fields=(),
-            wire=None,
-            resources=ResourceObservation(None, None, None, _information(attempt), _ended(attempt)),
+            wire=TerminalObservation(attempt.outcome.value, 0) if self.notice is None else None,
+            resources=counted(self.held, self.held_after, information=_information(attempt), attempt=_ended(attempt)),
             evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT, Missing.NOT_APPLICABLE, Missing.ABSENT),
         )
 
@@ -175,7 +199,9 @@ def _inputs(name: str, case: str, strict: bool) -> tuple[Any, ...]:
     raise ValueError(case)
 
 
-async def _reload(sessions: Any, sid: UUID, context: Any, recorder: audit.BufferingRecorder, completion: _ScriptedCompletion) -> list[str]:
+async def _reload(
+    sessions: Any, sid: UUID, context: Any, recorder: audit.BufferingRecorder, completion: _ScriptedCompletion, lead: int
+) -> list[str]:
     await PlanningApplication._persist_pipeline_planner_audit(
         _PlannerAuditHost(sessions),
         session_id=sid,
@@ -218,7 +244,7 @@ async def _reload(sessions: Any, sid: UUID, context: Any, recorder: audit.Buffer
         assert visible.tool_call_id == inv.tool_call_id and visible.tool_name == inv.tool_name
         payload = json.loads(visible.payload_json)
         assert payload["effective_arguments"] == inv.arguments_canonical
-        assert _shown(payload["selected_result"]) == _feedback(completion.requests[index + 1]["messages"], inv.tool_call_id)[0].text
+        assert _shown(payload["selected_result"]) == _feedback(completion.requests[lead + index + 1]["messages"], inv.tool_call_id)[0].text
         received.append(payload["received_arguments"])
     return received
 
@@ -231,16 +257,36 @@ def _shown(selected: str) -> str:
     return json.dumps({**result, "post_call_hints": [hint["text"] for hint in result["post_call_hints"]]}, ensure_ascii=False)
 
 
-class _Obedient(_ScriptedCompletion):
+class _Counting(_ScriptedCompletion):
+    """Counts what the session holds whenever the planner sends a request."""
+
+    def __init__(self, engine: Engine, session_id: str, data_dir: Path, *responses: Any) -> None:
+        super().__init__(*responses)
+        self._engine = engine
+        self._session_id = session_id
+        self._data_dir = data_dir
+        self.holdings: list[Holdings] = []
+
+    def count(self) -> None:
+        with self._engine.connect() as connection:
+            self.holdings.append(held(connection, self._session_id, self._data_dir))
+
+    async def __call__(self, **kwargs: Any) -> Any:
+        self.count()
+        return await super().__call__(**kwargs)
+
+
+class _Obedient(_Counting):
     """Answers the refusal of its first call with the call that the refusal asks for."""
 
-    def __init__(self, sent: Any, *responses: Any) -> None:
-        super().__init__(*responses)
+    def __init__(self, sent: Any, lead: int, engine: Engine, session_id: str, data_dir: Path, *responses: Any) -> None:
+        super().__init__(engine, session_id, data_dir, *responses)
         self._sent = sent
+        self._lead = lead
 
     async def __call__(self, **kwargs: Any) -> Any:
         scripted = await super().__call__(**kwargs)
-        if len(self.requests) != 2:
+        if len(self.requests) != self._lead + 2:
             return scripted
         told = instructed_arguments(json.loads(_feedback(kwargs["messages"], "call_0")[0].text), self._sent)
         assert told is not None, "the refusal does not say which call to make"
@@ -253,11 +299,18 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
     strict = dialect is _STRICT
     name, case = ref.tool.value, ref.case_id
     inputs = _inputs(name, case, strict)
+    senior = surface.carrier is Carrier.SENIOR_HATCH
+    lead = _UNUSABLE_REPLIES if senior else 0
     replies = (
+        *(_response_with_call_id(f"lead_{i}", name, []) for i in range(lead)),
         *(_response_with_call_id(f"call_{i}", name, arguments) for i, arguments in enumerate(inputs)),
         _text_response("I cannot propose a change."),
     )
-    completion = _Obedient(inputs[0], *replies) if case == "root-repair" else _ScriptedCompletion(*replies)
+    advisor = {
+        "escape_hatch_model": "openrouter/advisor-under-test",
+        "escape_hatch_provider": "openrouter",
+        "escape_hatch_tool_contract_dialect": dialect,
+    }
     recorder = audit.BufferingRecorder()
     state = _empty_state()
     frame = case == "array"
@@ -304,9 +357,12 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         return replace(policy, discovery_tool_names=tuple(tool for tool in policy.discovery_tool_names if tool != name))
 
     engine, origin = await _session_context(content="Explain the expression syntax.")
+    counting = (engine, origin.session_id, tmp_path, *replies)
+    completion = _Obedient(inputs[0], lead, *counting) if case == "root-repair" else _Counting(*counting)
     try:
         sessions = build_test_sessions_service(engine=engine, data_dir=tmp_path)
         with fenced_operation_context(engine, origin.session_id) as context:
+            await fill(sessions, engine, UUID(origin.session_id), tmp_path, context, state)
             custody = replace(
                 _custody(tmp_path),
                 session_engine=engine,
@@ -338,10 +394,17 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
                         originating_message=origin,
                         custody_config=custody,
                         information_aware=True,
-                        model_overrides={"tool_contract_dialect": dialect, "model_identifier": _PLANNER_MODEL},
+                        budget=_budget(max_total_provider_calls=len(replies)),
+                        model_overrides={
+                            "tool_contract_dialect": dialect,
+                            "model_identifier": _PLANNER_MODEL,
+                            **(advisor if senior else {}),
+                        },
                     )
-            assert terminal.value.planner_code is ComposerPlannerCode.DECLINED
-            received = await _reload(sessions, UUID(origin.session_id), context, recorder, completion)
+            ended = ComposerPlannerCode.MALFORMED_RESPONSE if frame and senior else ComposerPlannerCode.DECLINED
+            assert terminal.value.planner_code is ended
+            completion.count()
+            received = await _reload(sessions, UUID(origin.session_id), context, recorder, completion, lead)
     finally:
         engine.dispose()
 
@@ -352,13 +415,15 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
     # A refusal comes from the offer of the request that carried the call.
     assert len(offers) == (1 if case in {"omitted", "excluded"} else 0)
     for offer in offers:
-        assert offer.names == tuple(tool["function"]["name"] for tool in completion.requests[0]["tools"]) and not offer.admits(name)
-    assert len(completion.requests) == len(recorder.planner_attempts) == len(inputs) + 1
+        assert offer.names == tuple(tool["function"]["name"] for tool in completion.requests[lead]["tools"]) and not offer.admits(name)
+    requests, attempts, holdings = completion.requests[lead:], recorder.planner_attempts[lead:], completion.holdings[lead:]
+    assert len(requests) == len(attempts) == (1 if frame and senior else len(inputs) + 1)
     assert len(outcomes) == (0 if frame else len(inputs))
-    for request in completion.requests:
+    assert {request["model"] for request in requests} == {advisor["escape_hatch_model"] if senior else _PLANNER_MODEL}
+    for request in requests:
         assert _provider_names(request["tools"], dialect) == palette
-    aid = json.loads(completion.requests[0]["messages"][1]["content"])["authoring_aids"]["expression_grammar"]
-    manifest = json.loads(completion.requests[0]["messages"][2]["content"])["information_manifest"]
+    aid = json.loads(requests[0]["messages"][1]["content"])["authoring_aids"]["expression_grammar"]
+    manifest = json.loads(requests[0]["messages"][2]["content"])["information_manifest"]
     if case == "repeat":
         assert "grammar" not in aid and aid["grammar_omitted"]["sha256"] == sha256(get_expression_grammar().encode()).hexdigest()
         assert "expression_grammar" not in manifest["supplied"] and "expression.grammar" in manifest["discoverable_classes"]
@@ -366,30 +431,37 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         assert aid["grammar"] == get_expression_grammar() and manifest["supplied"]["expression_grammar"] == "authoring_aids"
     if frame:
         assert not recorder.invocations and not received and not admissions
-        first, second = (request["messages"] for request in completion.requests)
-        # The refused reply leaves no trace in the conversation. The next request only adds the notice.
-        assert second[:-1] == first
-        return PlannerExecution(ref, surface, recorder.planner_attempts, (PlannerFrame(state, json.dumps(inputs[0]), second[-1]),))
+        notice = None
+        if not senior:
+            first, second = (request["messages"] for request in requests)
+            # The refused reply leaves no trace in the conversation. The next request only adds the notice.
+            assert second[:-1] == first
+            notice = second[-1]
+        return PlannerExecution(ref, surface, attempts, (PlannerFrame(state, json.dumps(inputs[0]), notice, *holdings[:2]),))
     steps = []
     for i, (actual, inv, raw) in enumerate(zip(outcomes, recorder.invocations, received, strict=True)):
-        blocks = _feedback(completion.requests[i + 1]["messages"], inv.tool_call_id)
+        blocks = _feedback(requests[i + 1]["messages"], inv.tool_call_id)
         wire = WireObservation(blocks, inv.strict_sent, inv.wire_conformant, None, 1)
-        steps.append(PlannerStep(state, actual, admissions.get(i), raw, inv, wire))
-    return PlannerExecution(ref, surface, recorder.planner_attempts, tuple(steps))
+        steps.append(PlannerStep(state, actual, admissions.get(i), raw, inv, wire, holdings[i], holdings[i + 1]))
+    return PlannerExecution(ref, surface, attempts, tuple(steps))
 
 
 async def run_planner_case(snapshot: RegistrarSnapshot, tmp_path: Path, tool: ToolId, case_id: str) -> tuple[PlannerExecution, ...]:
     runs = []
-    for row in eligibility_for(snapshot, tool.value).rows:
-        if row.surface.member.path is not EntryPath.PLANNER or row.capability is not SurfaceCapability.OFFERED:
-            continue
+    offered = [
+        row
+        for row in eligibility_for(snapshot, tool.value).rows
+        if row.surface.member.path is EntryPath.PLANNER and row.capability is SurfaceCapability.OFFERED
+    ]
+    for row in sorted(offered, key=lambda row: row.surface.carrier is Carrier.SENIOR_HATCH):
         assert (row.reach is Reach.EXCLUDED) is (case_id == "excluded")
         surface = replace(row.surface, offer_profile=OfferProfile.NARROWED) if case_id == "omitted" else row.surface
         assert surface.member.dialect is not None
         strict = surface.member.dialect is _STRICT
         if (case_id in ("unmarked", "text-marker", "marked-extra") and not strict) or (case_id == "true-marker" and strict):
             continue
-        ref = ObservationRef(tool, case_id, f"planner.{surface.member.dialect.value}")
+        stage = "senior" if surface.carrier is Carrier.SENIOR_HATCH else "planner"
+        ref = ObservationRef(tool, case_id, f"{stage}.{surface.member.dialect.value}")
         runs.append(await _execute(snapshot, tmp_path, ref, surface))
     return tuple(runs)
 
@@ -397,12 +469,15 @@ async def run_planner_case(snapshot: RegistrarSnapshot, tmp_path: Path, tool: To
 def assert_planner_meaning(run: PlannerExecution) -> None:
     case = run.ref.case_id
     strict = run.surface.member.dialect is _STRICT
-    *discoveries, terminal = run.attempts
-    assert terminal.outcome is ComposerPlannerAttemptOutcome.DECLINED
+    senior = run.surface.carrier is Carrier.SENIOR_HATCH
+    discoveries = run.attempts
+    if not (case == "array" and senior):
+        *discoveries, terminal = run.attempts
+        assert terminal.outcome is ComposerPlannerAttemptOutcome.DECLINED
     if case == "array":
         (frame,), (attempt,) = run.steps, discoveries
         assert type(frame) is PlannerFrame and frame.received == "[]"
-        assert frame.notice == {"role": "user", "content": _MALFORMED_NOTICE}
+        assert frame.notice == (None if senior else {"role": "user", "content": _MALFORMED_NOTICE})
         assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
         assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
         assert not attempt.selected_tools and _information(attempt) == ((), ())
@@ -419,14 +494,15 @@ def assert_planner_meaning(run: PlannerExecution) -> None:
         assert step.wire.strict_stamp is None and step.wire.wire_conformant is None
         assert inv.status is ComposerToolStatus.ARG_ERROR and inv.version_after is None
         assert inv.error_category is step.actual.category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED
-        assert step.actual.code == TOOL_NOT_OFFERED_CODE
-        assert json.loads(inv.arguments_canonical) == {"_redaction_status": TOOL_NOT_OFFERED_CODE}
+        assert step.actual.code == "tool_not_offered"
+        assert json.loads(inv.arguments_canonical) == {"_redaction_status": "tool_not_offered"}
         (block,) = step.wire.blocks
         assert block.role == "tool" and block.call_id == inv.tool_call_id
         payload = json.loads(block.text)
         assert inv.result_canonical == canonical_json(payload)
         assert set(payload) == {"success", "error_code", "error", "repair_instruction"}
-        assert (payload["success"], payload["error_code"], payload["error"]) == (False, TOOL_NOT_OFFERED_CODE, TOOL_NOT_OFFERED_ERROR)
+        assert (payload["success"], payload["error_code"]) == (False, "tool_not_offered")
+        assert payload["error"] == _NOT_OFFERED
         assert name not in block.text and "emit_pipeline_proposal" in payload["repair_instruction"]
         assert attempt.outcome is ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED
         assert attempt.selected_tools == ((name,) if case == "omitted" else ("undeclared_tool",))

@@ -11,7 +11,16 @@ from typing import Any
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceKey
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario
 from elspeth.web.composer.tools import get_expression_grammar
-from tests.unit.web.composer.tool_dictionary.claim_rules import LEFT_OUT, ClaimRule, Facet, Ground, decided, never_filled, result_rule
+from tests.unit.web.composer.tool_dictionary.claim_rules import (
+    LEFT_OUT,
+    ClaimRule,
+    Facet,
+    Ground,
+    decided,
+    never_filled,
+    reads_again,
+    result_rule,
+)
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
 from tests.unit.web.composer.tool_dictionary.reference_sentences import check_reference
 
@@ -71,20 +80,21 @@ _BROKEN_WIRE = "invalid_wire_envelope"
 def attempt_recorded(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     """The record names what a call asked for as soon as its wire form could be read, also if the tool then refuses it.
 
-    Only a call that got the reference can bring new information.
+    A usual request carries the reference already, so that no call brings new information. The request of a repeated read
+    does not, so that its first read brings it.
     """
-    if cell.scenario is not Scenario.REVIEWED or cell.subject != (ATTEMPT,) or run.surface.offer_profile is not OfferProfile.FULL:
+    if cell.scenario is not Scenario.REVIEWED or cell.subject != (ATTEMPT,) or run.surface.offer_profile is OfferProfile.NARROWED:
         return None
-    for step in run.steps:
+    for index, step in enumerate(run.steps):
         asked, new = step.resources["information"]
         assert asked == ([] if step.unread or _broke_the_wire(step) else _ASKED), (asked, step.received)
-        assert new in ([], _ASKED) and (step.succeeded or not new)
+        assert new == (_ASKED if index == 0 and reads_again(run) else []), (new, step.received)
     return Facet.SHOWN
 
 
 def attempt_says_unread(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     """A record that names nothing says why: the reply was no call, or the call broke the wire form."""
-    if cell.scenario is not Scenario.REVIEWED or cell.subject != (UNREAD,) or run.surface.offer_profile is not OfferProfile.FULL:
+    if cell.scenario is not Scenario.REVIEWED or cell.subject != (UNREAD,) or run.surface.offer_profile is OfferProfile.NARROWED:
         return None
     shown = None
     for step in run.steps:
