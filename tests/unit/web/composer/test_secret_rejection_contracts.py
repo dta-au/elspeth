@@ -586,12 +586,14 @@ def test_real_review_drift_refuses_wire_as_whole_graph_operation(
     reconcile = secrets.reconcile_authoritative_reviews
     observed: list[CompositionState] = []
 
-    def observe_private_proposal(prior: CompositionState, proposed: CompositionState) -> CompositionState:
+    def observe_private_proposal(
+        prior: CompositionState, proposed: CompositionState, *, turn_start: CompositionState | None
+    ) -> CompositionState:
         assert prior is state
         assert proposed is not prior and proposed.version == 8
         assert proposed.to_dict() != prior.to_dict()
         observed.append(proposed)
-        return reconcile(prior, proposed)
+        return reconcile(prior, proposed, turn_start=turn_start)
 
     monkeypatch.setattr(secrets, "reconcile_authoritative_reviews", observe_private_proposal)
     if dispatch:

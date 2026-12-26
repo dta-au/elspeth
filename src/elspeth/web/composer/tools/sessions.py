@@ -2244,7 +2244,7 @@ def _build_set_pipeline_candidate(
         message, error_code = invariant_error
         return _failure_result(state, message, error_code=error_code, rejected_component=None)
     try:
-        new_state = reconcile_authoritative_reviews(state, new_state)
+        new_state = reconcile_authoritative_reviews(state, new_state, turn_start=context.turn_start_state)
     except UnknownInterpretationRequirementError as exc:
         # Only the proposed-node renderer stamps component_id. Unattributed
         # failures must not disclose an inventory from an unknown custodian.

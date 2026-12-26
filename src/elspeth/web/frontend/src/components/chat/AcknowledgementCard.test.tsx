@@ -203,6 +203,56 @@ describe("AcknowledgementCard — per-kind copy", () => {
     ).toBeTruthy();
   });
 
+  describe("a decision shown by its values", () => {
+    const GATE_MATTER = {
+      facts: [
+        { name: "condition" as const, value: "row['score'] >= 50", label: null },
+        { name: "route" as const, value: "discard", label: "false" },
+        { name: "route" as const, value: "main", label: "true" },
+      ],
+      llm_gave_text: true,
+    };
+    const gateEvent = (overrides: Partial<InterpretationEvent> = {}) =>
+      makeEvent({
+        kind: "pipeline_decision",
+        user_term: "gate_condition_authored",
+        llm_draft: "Use 80 as cutoff.",
+        decision: GATE_MATTER,
+        ...overrides,
+      });
+
+    it("shows condition and routes from the draft before the LLM's words", () => {
+      renderCard(gateEvent(), { showAmend: false });
+      const facts = screen.getByText("row['score'] >= 50").closest("dl")!;
+      expect(within(facts).getByText("When true, rows go to").nextElementSibling).toHaveTextContent("main");
+      expect(within(facts).getByText("When false, rows go to").nextElementSibling).toHaveTextContent("discard");
+      const words = screen.getByText("The LLM wrote: Use 80 as cutoff.");
+      expect(facts.compareDocumentPosition(words) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+
+    it("says that the LLM gave no reason instead of showing the marker", () => {
+      renderCard(
+        gateEvent({ llm_draft: "(no text from the LLM)", decision: { ...GATE_MATTER, llm_gave_text: false } }),
+        { showAmend: false },
+      );
+      expect(screen.getByText("The LLM gave no reason for this decision.")).toBeTruthy();
+      expect(screen.queryByText(/the llm wrote/i)).toBeNull();
+      expect(screen.queryByText(/no text from the llm/i)).toBeNull();
+    });
+
+    it.each([
+      ["no values in the draft", { facts: [], llm_gave_text: true }],
+      ["no matter at all", null],
+    ])("cannot be acknowledged with %s", async (_label, decision) => {
+      renderCard(gateEvent({ decision }), { showAmend: false });
+      const accept = screen.getByRole("button", { name: /acknowledge the pipeline decision/i });
+      expect(accept).toHaveAttribute("aria-disabled", "true");
+      expect(accept).toHaveAccessibleDescription(/current values of this step are not available/i);
+      await userEvent.click(accept);
+      expect(api.resolveInterpretation).not.toHaveBeenCalled();
+    });
+  });
+
   it("pipeline_decision: strips a trailing [user_term: ...] annotation from the draft", () => {
     // Backward compatibility: events persisted before the register-leak fix
     // (elspeth-9665dcca32) carry the raw registry-key trailer inside the

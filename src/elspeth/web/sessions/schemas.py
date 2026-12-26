@@ -43,6 +43,7 @@ from elspeth.web.execution.schemas import (
     RunAccountingCorruption,
     check_discard_summary_reconciliation,
 )
+from elspeth.web.interpretation_state import DecisionFactName
 from elspeth.web.sessions.composer_operations import (
     ComposerOperationError as ComposerOperationError,
 )
@@ -565,6 +566,31 @@ class RunResponse(_StrictResponse):
 # All field caps are documented in spec lines 1428-1459.
 
 
+class DecisionFactResponse(_StrictResponse):
+    """One value an open decision is about, as it stands in the draft of its card."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: DecisionFactName
+    value: str
+    label: str | None = None
+
+
+class DecisionMatterResponse(_StrictResponse):
+    """What an open decision card puts before the user.
+
+    ``facts`` come from the draft the card belongs to, which is the draft an
+    accept is bound to. ``llm_gave_text`` is false when ``llm_draft`` holds
+    only the marker for a missing text. ``facts`` is empty when that draft
+    does not state the values; such a card cannot be accepted.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    facts: tuple[DecisionFactResponse, ...]
+    llm_gave_text: bool
+
+
 class InterpretationEventResponse(_StrictResponse):
     """Wire mirror of :class:`InterpretationEventRecord`.
 
@@ -609,6 +635,9 @@ class InterpretationEventResponse(_StrictResponse):
     # differ from inline tool/amendment limits; reads must not reject an
     # already admitted staged artifact or its accepted-as-drafted value.
     llm_draft: str | None = None
+    # Only on open cards of a gate, web request or prompt shield decision, and
+    # only in the list response. Read from the draft, never from the LLM's text.
+    decision: DecisionMatterResponse | None = None
     accepted_value: str | None = None
     choice: InterpretationChoice
     created_at: datetime

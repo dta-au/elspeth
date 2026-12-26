@@ -30,6 +30,7 @@ import { Button } from "@/components/ui";
 import { promptQueryCopyName, promptQueryEntries } from "@/lib/blobBindings";
 import { PromptCopyButton } from "@/components/inspector/PromptCopyButton";
 import { CodeBlock } from "./CodeBlock";
+import { DecisionMatterBody } from "./DecisionMatterBody";
 import {
   PENDING_INTERPRETATION_DISPLAY_TEXT,
   promptReviewDisplay,
@@ -53,6 +54,7 @@ import {
 import {
   INTERPRETATION_AMENDMENT_MAX_BYTES,
   useInterpretationResolver,
+  type DisplayedError,
 } from "@/hooks/useInterpretationResolver";
 import { preferredScrollBehavior } from "@/utils/motion";
 
@@ -66,6 +68,16 @@ type PromptReviewState =
   | { status: "loading" }
   | { status: "ready"; snapshot: PromptReviewSnapshotResponse; display: PromptDisplayResult }
   | { status: "error"; reason: string };
+
+/** The decisions whose card shows the values it is about (`InterpretationEvent.decision`). */
+const DECISIONS_SHOWN_BY_VALUE: ReadonlySet<string> = new Set([
+  "gate_condition_authored",
+  "web_scrape_http_identity",
+  "prompt_injection_shield_recommendation",
+]);
+
+const DECISION_VALUES_MISSING =
+  "The current values of this step are not available, so this decision cannot be acknowledged. Ask the composer to check the step.";
 
 const PROMPT_CHANGED_NOTICE =
   "This prompt changed since you opened it. The card now shows the current version; view it again before approving.";
@@ -408,6 +420,8 @@ export interface AcknowledgementCardProps {
    * banner.
    */
   onResolved?: (newState: CompositionState | null) => void;
+  /** See `UseInterpretationResolverParams.onCardReplaced`. */
+  onCardReplaced?: (notice: DisplayedError) => void;
   /**
    * Callback ref for the Acknowledge button.  The stack uses it to restore
    * focus to the NEXT card's primary action after this card resolves and
@@ -430,6 +444,7 @@ export function AcknowledgementCard({
   stepTitle,
   showAmend = false,
   onResolved,
+  onCardReplaced,
   acceptButtonRef,
   sectionRef,
 }: AcknowledgementCardProps) {
@@ -490,6 +505,7 @@ export function AcknowledgementCard({
     event,
     sessionId,
     onResolved,
+    onCardReplaced,
     reviewedAnchor: promptReview.status === "ready" ? promptReview.snapshot.anchor : null,
     onPromptReviewChanged: () => {
       // Never auto-approve the replacement: re-fetch, re-gate on viewing it,
@@ -506,6 +522,7 @@ export function AcknowledgementCard({
   const amendInputId = `${reactId}-amend`;
   const errorId = `${reactId}-error`;
   const promptGateId = `${reactId}-prompt-gate`;
+  const decisionGateId = `${reactId}-decision-gate`;
   const valueRegionId = `${reactId}-value`;
 
   const llmDraft = event.llm_draft ?? "";
@@ -554,6 +571,11 @@ export function AcknowledgementCard({
   const hasInlineValue = event.kind === "invented_source" && !valueIsLong;
 
   const acceptDisabled = primaryButtonsDisabled;
+  // A decision that is shown by value is acknowledged by value: no values, no
+  // acknowledgement.
+  const shownByValue = event.kind === "pipeline_decision" && DECISIONS_SHOWN_BY_VALUE.has(event.user_term ?? "");
+  const decisionMatter = shownByValue && event.decision != null && event.decision.facts.length > 0 ? event.decision : null;
+  const decisionGated = shownByValue && decisionMatter === null;
   // An open disclosure shows the complete prompt as soon as loading finishes.
   // A closed preview never counts as viewing the subsequently loaded content.
   const approveGated = requiresPromptView && (!promptReviewAvailable || (!promptViewed && !expanded));
@@ -580,7 +602,9 @@ export function AcknowledgementCard({
     stepLabel,
     stepTitle ?? defaultStepTitle(stepLabel),
   );
-  const cardLine = !requiresPromptView
+  const cardLine = decisionMatter !== null
+    ? "This is how the step stands in the pipeline now."
+    : !requiresPromptView
     ? presentation.line
     : promptReview.status !== "ready"
       ? "This step's instruction is waiting for your approval."
@@ -864,6 +888,12 @@ export function AcknowledgementCard({
           <p role="status" className="ack-card-review-notice">{promptChangedNotice}</p>
         )}
         {dataContractBody}
+        {decisionMatter !== null && (
+          <DecisionMatterBody matter={decisionMatter} llmText={stripUserTermAnnotation(llmDraft)} />
+        )}
+        {decisionGated && (
+          <p id={decisionGateId} className="ack-card-gate-note">{DECISION_VALUES_MISSING}</p>
+        )}
         {/* Gate note: says WHY Approve is disabled and names the unlock
             condition, so the gated primary is never an unexplained dead
             control (successor of the old scroll-gate note, elspeth-3b35abf148
@@ -898,7 +928,7 @@ export function AcknowledgementCard({
               // decision-naming accept label; the disclosure semantics live
               // on the separate small View-prompt toggle.
               aria-label={presentation.acceptAriaLabel}
-              aria-describedby={approveGated ? promptGateId : undefined}
+              aria-describedby={approveGated ? promptGateId : decisionGated ? decisionGateId : undefined}
               onClick={() => {
                 // The VIEW GATE uses aria-disabled + a no-op click, the house
                 // idiom for a gated primary carrying an attached reason
@@ -910,11 +940,11 @@ export function AcknowledgementCard({
                 // so there is no visual change.  An in-flight resolve keeps
                 // NATIVE disabled: that one must hard-block a double submit
                 // and carries no explanatory note.
-                if (approveGated) return;
+                if (approveGated || decisionGated) return;
                 void handleUseMine();
               }}
               disabled={acceptDisabled}
-              aria-disabled={approveGated ? true : undefined}
+              aria-disabled={approveGated || decisionGated ? true : undefined}
             >
               {resolveInFlight
                 ? spinner
