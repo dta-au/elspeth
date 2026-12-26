@@ -451,20 +451,20 @@ def _says_that_the_tool_ran(step: dict[str, Any]) -> None:
     _change_record(step, status="success", error_category=None, version_after=step["after"]["version"])
 
 
-def _notes_a_form_that_nobody_read(step: dict[str, Any]) -> None:
-    step["wire"]["wire_conformant"] = 1
-    _change_record(step, wire_conformant=1)
+def _notes_of_the_form(note: object) -> Callable[[dict[str, Any]], None]:
+    """The run and its stored record say the same of the wire form."""
+
+    def change(step: dict[str, Any]) -> None:
+        step["wire"]["wire_conformant"] = note
+        _change_record(step, wire_conformant=note)
+
+    return change
 
 
 def _forgets_the_form(step: dict[str, Any]) -> None:
     settled = step["evidence"]["settled"]
     row = json.loads(settled["reloaded_json"])
     settled["reloaded_json"] = json.dumps({key: value for key, value in row.items() if key != "wire_conformant"})
-
-
-def _keeps_quiet_about_the_form(step: dict[str, Any]) -> None:
-    step["wire"]["wire_conformant"] = None
-    _change_record(step, wire_conformant=None)
 
 
 def _made_by_the_planner(step: dict[str, Any]) -> None:
@@ -494,11 +494,22 @@ def _zero_success(step: dict[str, Any]) -> None:
         ("read", "web.none", 0, lambda step: step["resources"].update(blob_writes=[1, 1.0]), r"is not complete.*blob_writes"),
         ("omitted", "planner.none", 0, lambda step: step["resources"].update(review_writes=[1.0, 1.0]), r"is not complete.*review_writes"),
         ("omitted", "planner.none", 0, _says_that_the_tool_ran, r"contradicts reach\.omitted"),
-        ("omitted", "planner.none", 0, _notes_a_form_that_nobody_read, r"is not complete.*wire_conformant"),
+        ("omitted", "planner.none", 0, lambda step: _change_record(step, status="success"), r"contradicts reach\.omitted"),
+        (
+            "omitted",
+            "planner.none",
+            0,
+            lambda step: _change_record(step, error_category="schema_validation"),
+            r"contradicts reach\.omitted",
+        ),
+        ("omitted", "planner.none", 0, _notes_of_the_form(1), r"is not complete.*wire_conformant"),
+        ("omitted", "planner.none", 0, _notes_of_the_form(False), r"is not complete.*wire_conformant"),
         ("omitted", "planner.none", 0, lambda step: _change_record(step, wire_conformant=False), r"is not complete.*wire_conformant"),
         ("omitted", "planner.none", 0, _forgets_the_form, r"is not complete.*wire_conformant"),
-        ("read", "web.none", 0, _keeps_quiet_about_the_form, r"is not complete.*wire_conformant"),
-        ("unmarked", "planner.openai_strict", 0, _keeps_quiet_about_the_form, r"is not complete.*wire_conformant"),
+        ("read", "web.none", 0, _notes_of_the_form(None), r"is not complete.*wire_conformant"),
+        ("read", "web.none", 0, _notes_of_the_form(1), r"is not complete.*wire_conformant"),
+        ("read", "web.none", 0, lambda step: _change_record(step, wire_conformant=1), r"is not complete.*wire_conformant"),
+        ("unmarked", "planner.openai_strict", 0, _notes_of_the_form(None), r"is not complete.*wire_conformant"),
         ("read", "web.none", 0, _made_by_the_planner, r"is not complete.*actor"),
         ("true-marker", "web.none", 0, _broken_kind, r"an outcome that nobody can approve: .*crash"),
         ("extra", "planner.none", 0, _broken_kind, r"an outcome that nobody can approve: .*crash"),
@@ -512,10 +523,15 @@ def _zero_success(step: dict[str, Any]) -> None:
         "count-float",
         "count-outside-the-offer",
         "record-of-a-run",
+        "status-outside-the-offer",
+        "category-outside-the-offer",
         "form-outside-the-offer",
+        "form-false-outside-the-offer",
         "form-in-the-record-alone",
         "form-not-in-the-record",
         "form-of-a-read-call",
+        "form-of-a-read-call-as-a-number",
+        "form-in-its-record-as-a-number",
         "form-of-a-refused-call",
         "another-actor",
         "crash-in-the-web",
