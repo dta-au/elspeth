@@ -791,14 +791,19 @@ class GateSettings(BaseModel):
     Example YAML:
         gates:
           - name: quality_check
+            input: scored
             condition: "row['confidence'] >= 0.85"
+            on_error: review_sink
             routes:
-              high: quality_ok
-              low: review_sink
+              "true": quality_ok
+              "false": review_sink
           - name: parallel_analysis
+            input: quality_ok
             condition: "True"
+            on_error: discard
             routes:
-              all: fork
+              "true": fork
+              "false": discard
             fork_to:
               - path_a
               - path_b
@@ -813,19 +818,27 @@ class GateSettings(BaseModel):
         max_length=32,
         description="Maps route labels to destinations (connection name, sink name, 'fork', or virtual 'discard')",
     )
-    on_error: str | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description=(
-            "Optional per-row expression-evaluation failure policy: a sink name "
-            "to divert the row, or 'discard'. Omission preserves fail-fast execution."
-        ),
+    on_error: str = Field(
+        description="A sink name, 'discard', or — from inside a bound region — that region's closer "
+        "for rows whose condition cannot be evaluated or gives no configured route",
     )
     fork_to: list[str] | None = Field(
         default=None,
         max_length=32,
         description="List of paths for fork operations",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_on_error(cls, data: Any) -> Any:
+        if type(data) is not dict or ("on_error" in data and data["on_error"] is not None):
+            return data
+        raw_name = data["name"] if "name" in data else None
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "<unnamed>"
+        raise ValueError(
+            f"Gate '{name}' is missing required field 'on_error'. Set on_error to a sink name "
+            "that receives the rows the gate cannot route, or to 'discard' to drop them."
+        )
 
     @field_validator("name")
     @classmethod
@@ -907,20 +920,10 @@ class GateSettings(BaseModel):
 
     @field_validator("on_error")
     @classmethod
-    def validate_on_error(cls, v: str | None) -> str | None:
-        """Validate the optional row-error policy: a sink name, 'discard', or omitted.
-
-        Shape-only at parse time — this validator accepts any reasonably-shaped
-        identifier, so a name that turns out to be neither a sink nor omitted
-        also passes here when it names a bound region's closer (coalesce/
-        row_union/collector; spec §7 rule 9), from inside that region. Whether
-        the name resolves to a sink or a legal in-region closer is a build-time
-        (DAG compilation) concern, not this parser's.
-        """
-        if v is None:
-            return None
+    def validate_on_error(cls, v: str) -> str:
+        """Validate the name or 'discard'. DAG compilation resolves sinks and closers."""
         if not v.strip():
-            raise ValueError("on_error must be a sink name, 'discard', or omitted")
+            raise ValueError("on_error must be a sink name or 'discard'")
         value = v.strip()
         if value == "discard":
             return value
@@ -996,7 +999,7 @@ class GateSettings(BaseModel):
         elif parser.is_provably_non_routable():
             # The expression statically returns a numeric value, which GateExecutor
             # cannot turn into a route label (it accepts only bool or str). Reject at
-            # config time rather than deferring the TypeError to the first row.
+            # config time because every row would fail.
             raise ValueError(
                 f"Gate '{self.name}' condition ({self.condition!r}) statically returns a numeric value, "
                 f"which can never be a route label. Gate conditions must evaluate to a boolean "
