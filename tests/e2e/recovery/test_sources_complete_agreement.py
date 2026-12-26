@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import update
+from sqlalchemy import insert, update
 
 from elspeth.contracts.coordination import StoreUnansweredPolicy
 from elspeth.core.checkpoint.recovery import check_source_lifecycle_resumable
 from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
-from elspeth.core.landscape.schema import RunSourceLifecycleState, run_sources_table
+from elspeth.core.landscape.schema import RunSourceLifecycleState, run_sources_table, validation_errors_table
 from elspeth.core.landscape.source_lifecycle import incomplete_sources
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_successor
@@ -23,9 +24,18 @@ def test_the_resume_gate_the_abandonment_sweep_and_this_ending_agree_on_complete
     blip = SQLiteBeginBusy("the write lock was not obtained")
     complete = set()
 
+    refusal = {"error_id": "verr_agreement", "run_id": crashed.run_id, "row_hash": "0" * 64, "error": "the rest cannot be read"}
+    with crashed.db.engine.begin() as conn:
+        conn.execute(
+            insert(validation_errors_table).values(**refusal, schema_mode="parse", destination="discard", created_at=datetime.now(UTC))
+        )
+
     for state in RunSourceLifecycleState:
+        # Only a source that was cut short, and every such source, names the refusal that says why.
+        error_id = "verr_agreement" if state is RunSourceLifecycleState.CUT_SHORT else None
+        recorded = {"lifecycle_state": state.value, "cut_short_error_id": error_id}
         with crashed.db.engine.begin() as conn:
-            conn.execute(update(run_sources_table).where(run_sources_table.c.run_id == crashed.run_id).values(lifecycle_state=state.value))
+            conn.execute(update(run_sources_table).where(run_sources_table.c.run_id == crashed.run_id).values(**recorded))
 
         gate = check_source_lifecycle_resumable(crashed.db, crashed.run_id)
         with crashed.db.engine.connect() as conn:
