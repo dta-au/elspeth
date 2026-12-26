@@ -850,6 +850,27 @@ def test_import_non_text_pipeline_name_is_refused_without_creating_a_session(
     assert _stored_session_ids(client, _CHRIS) == before
 
 
+def test_a_shared_pipeline_that_could_not_be_opened_is_refused_and_creates_nothing(
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]
+) -> None:
+    shared = _tom_shares(client, actor)
+    saved = _snapshot(client, shared)
+    sources = saved["composition_snapshot"]["sources"]
+    name = next(iter(sources))
+    sources[name.upper()] = sources.pop(name)
+    token = _issue_snapshot(client, shared, saved)
+    before = _stored_session_ids(client, _CHRIS)
+    created_sessions.clear()
+
+    response = _import(client, actor, token)
+
+    assert response.status_code == 400, response.text
+    assert f"Source name '{name.upper()}' must be lowercase. Suggested fix: '{name}'." in response.json()["detail"]
+    assert response.json()["detail"].endswith("Ask the person who shared it to correct the pipeline and share it again.")
+    assert created_sessions == []
+    assert _stored_session_ids(client, _CHRIS) == before
+
+
 @pytest.mark.parametrize("damage", ["missing-field", "non-text-plugin", "undeclared-field"])
 def test_unreadable_shared_composition_is_a_final_refusal_on_resolve_and_import(
     client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], damage: str

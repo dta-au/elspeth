@@ -65,6 +65,7 @@ from elspeth.web.sessions.routes.composer.state import (
     SharedImportFile,
     SinkPathBindingRequest,
     SourceBlobRowsBindingRequest,
+    require_draft_that_can_be_opened,
 )
 from elspeth.web.sessions.shared_imports import (
     CopyManifest,
@@ -347,6 +348,7 @@ def _plan_seed(snapshot: ParsedSnapshot) -> _SeedPlan:
         composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
     except CompositionRestoreError as exc:
         raise unreadable_shared_composition(exc) from exc
+    require_draft_that_can_be_opened(composition, remedy="Ask the person who shared it to correct the pipeline and share it again.")
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids
     # (the YAML length cap) before anything is created. 422 matches what

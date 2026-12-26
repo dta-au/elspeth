@@ -30,6 +30,7 @@ from elspeth.web.blobs.protocol import BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
+from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
@@ -1454,6 +1455,28 @@ async def import_state_yaml(
         raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
 
 
+def require_draft_that_can_be_opened(state: CompositionState, *, remedy: str = "Correct the YAML file and import it again.") -> None:
+    """Refuse a draft that ``GET .../state`` would refuse to open, before anything of it is stored.
+
+    Both ask ``qualify_editable_checkpoint``. An unfinished or faulty draft
+    that can be opened passes.
+    """
+    if qualify_editable_checkpoint(state).eligible:
+        return
+    problems = [sentence for _, sentence in checkpoint_identity_problems(state)]
+    raise HTTPException(
+        status_code=400,
+        detail=" ".join(
+            [
+                "This pipeline was not imported, because it could not be opened afterwards.",
+                *(problems or ["Its content cannot be stored as it is written."]),
+                "Sources, outputs and queues take names in lower case, and two names may not differ only in capitals.",
+                remedy,
+            ]
+        ),
+    )
+
+
 async def seed_state_from_runtime_yaml(
     *,
     session: SessionRecord,
@@ -1540,6 +1563,7 @@ async def seed_state_from_runtime_yaml(
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
             )
+            await run_sync_in_worker(require_draft_that_can_be_opened, imported_state)
             _reject_redacted_sources_without_rebind(imported_state, yaml_text=body.yaml)
             _reject_unbound_blob_storage_sources(
                 imported_state,

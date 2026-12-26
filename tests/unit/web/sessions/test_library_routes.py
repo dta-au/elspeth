@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import yaml
 from httpx import AsyncClient, Response
 from sqlalchemy import func, insert, null, select, update
 
@@ -514,6 +515,44 @@ def test_a_fork_with_a_credential_in_an_option_is_refused_and_creates_no_session
         client.post(f"/api/library/{published['entry_id']}/fork")
 
     assert credential not in str(refusal.value.to_payload())
+    assert seeded == []
+    with engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before
+
+
+def test_a_fork_that_could_not_be_opened_is_refused_and_creates_no_session(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, actor, _events = library_client
+    _session_id, published = _publish(client)
+    actor.identity_id = "carol"
+    assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
+    actor.identity_id = "bob"
+    authorize = client.app.state.library_authority.authorize_fork_source
+
+    def stored_source(self: RepositoryLibraryAuthority, **kwargs: Any) -> Any:
+        source = authorize(**kwargs)
+        document = yaml.safe_load(source.payload_yaml)
+        document["sources"] = {name.upper(): written for name, written in document["sources"].items()}
+        return replace(source, payload_yaml=yaml.safe_dump(document, sort_keys=False))
+
+    monkeypatch.setattr(RepositoryLibraryAuthority, "authorize_fork_source", stored_source)
+    seeded: list[object] = []
+
+    async def seed(**kwargs: object) -> SimpleNamespace:
+        seeded.append(kwargs)
+        return SimpleNamespace(id="seeded-state-id")
+
+    client.app.state.library_state_seeder = seed
+    engine = client.app.state.session_engine
+    with engine.connect() as conn:
+        before = conn.execute(select(func.count()).select_from(sessions_table)).scalar_one()
+
+    refused = client.post(f"/api/library/{published['entry_id']}/fork")
+
+    assert refused.status_code == 400, refused.text
+    assert "must be lowercase" in refused.json()["detail"]
+    assert refused.json()["detail"].endswith("Ask its publisher to correct the pipeline and publish it again.")
     assert seeded == []
     with engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before
