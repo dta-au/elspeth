@@ -828,6 +828,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.
+- The model looks up a validation error by its code. By the text of the message it could get the explanation of another error.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only

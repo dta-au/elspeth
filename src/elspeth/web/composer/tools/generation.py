@@ -2175,6 +2175,26 @@ def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
     return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
 
 
+_LABELLED_CODE: Final = re.compile(r"""\berror_code["']?\s*[:=]\s*["']?(\w+)""")
+_LEADING_CODE: Final = re.compile(r"(\w+):\s")
+
+
+def _explanation_of_the_code_in(error_text: str) -> tuple[str, str, str] | None:
+    """``(code, explanation, fix)`` when ``error_text`` is a code, an entry with its ``error_code``, or ``code: message``.
+
+    The code names the fault; the message can fit the explanation of another.
+    A code elsewhere in the text does not count: a node or field may have the
+    name of one.
+    """
+    text = error_text.strip()
+    leading = _LEADING_CODE.match(text)
+    codes = {text} if _exact_validation_explanation(text) is not None else set(_LABELLED_CODE.findall(text))
+    if not codes and leading is not None:
+        codes = {leading[1]}
+    named = [(code, *guidance) for code in codes if (guidance := _exact_validation_explanation(code)) is not None]
+    return named[0] if len(named) == 1 else None
+
+
 # Static usage line, never per-request data. Live planners called
 # explain_validation_error with junk ({"error_text": "ValidationError"})
 # because nothing said the exact code string is the lookup key. Kept
@@ -2293,15 +2313,15 @@ def _execute_explain_validation_error(
                 "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
             ),
         )
-    exact = _exact_validation_explanation(error_text)
-    if exact is not None:
-        explanation, fix = exact
+    named = _explanation_of_the_code_in(error_text)
+    if named is not None:
+        named_code, explanation, fix = named
         return ToolResult(
             success=True,
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data=_explanation_with_code_payload(error_text, error_text, explanation, fix),
+            data=_explanation_with_code_payload(error_text, named_code, explanation, _augment_with_expected_hint(fix, error_text)),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2377,15 +2397,15 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
-    "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
-    "that is all you have. Returns the `error_text` echoed, an `explanation`, a "
+    "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
+    "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
     "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
     json_schema={
         "type": "object",
         "properties": {
             "error_text": {
                 "type": "string",
-                "description": "The validation error message to explain.",
+                "description": "The entry's exact error_code, or its full message when it has no code.",
             },
         },
         "required": ["error_text"],
