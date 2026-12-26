@@ -1,6 +1,6 @@
 {
   "case_id": "false-marker",
-  "observed_on": "528b9bf543a860d594908cc1da1cd4021959c846",
+  "observed_on": "17d650e5836486e99364ae00d36b2ed6c769e4d1",
   "schema_version": 1,
   "tool": "get_expression_grammar",
   "variants": [
@@ -63,17 +63,18 @@
           "resources": {
             "attempt": null,
             "blob_writes": [
-              0,
-              0
+              1,
+              1
             ],
+            "changed": [],
             "information": null,
             "pending_proposals": [
-              0,
-              0
+              1,
+              1
             ],
             "review_writes": [
-              0,
-              0
+              1,
+              1
             ]
           },
           "state": {
@@ -219,17 +220,18 @@
           "resources": {
             "attempt": null,
             "blob_writes": [
-              0,
-              0
+              1,
+              1
             ],
+            "changed": [],
             "information": null,
             "pending_proposals": [
-              0,
-              0
+              1,
+              1
             ],
             "review_writes": [
-              0,
-              0
+              1,
+              1
             ]
           },
           "state": {
@@ -383,9 +385,10 @@
               "discovery_executed"
             ],
             "blob_writes": [
-              0,
-              0
+              1,
+              1
             ],
+            "changed": [],
             "information": [
               [
                 "expression.grammar"
@@ -393,12 +396,12 @@
               []
             ],
             "pending_proposals": [
-              0,
-              0
+              1,
+              1
             ],
             "review_writes": [
-              0,
-              0
+              1,
+              1
             ]
           },
           "state": {
@@ -448,7 +451,7 @@
               "_validation_snapshot_hash": "e6e54f65ac0e6200c110a676c47b5d8fc9d9c6f0df3c4582d54e07e7df639169",
               "affected_nodes": [],
               "data": {
-                "grammar": "Expression Syntax Reference\n===========================\nApplies to gate conditions, value_transform expressions and LLM result_checks.\n\nVariables:\n  row      - The current row as a dict. Access fields via row['field_name'].\n\nField access:\n  row['field_name']       Direct access (expression evaluation fails if missing)\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\n\nOperators:\n  ==, !=, <, >, <=, >=   Comparison\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\n  and, or, not            Boolean logic\n  in, not in              Membership test\n  +, -, *, /, //, %       Arithmetic\n  x if condition else y   Ternary conditional\n\nLiterals:\n  Strings, numbers, and the constants True, False, None\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\n\nBuilt-in functions (only these are allowed):\n  len()       Length of a sequence or string\n  abs()       Absolute value of a number\n  lower()     Lowercase a string, e.g. lower(row['name'])\n  upper()     Uppercase a string\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\n  casefold()  Aggressive lowercase for caseless matching\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\n\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\n\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\nType coercion functions (int, str, float, bool) are NOT available.\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\nA stored value_transform result cannot be a set: use a list. Its target type is\nderived when the expression is provable over declared inputs; otherwise it is any.\nNested subscript results may be any.\n\nExamples:\n  row['confidence'] >= 0.85\n  row['status'] == 'approved'\n  row['category'] in ('A', 'B', 'C')\n  row.get('optional_field') is not None\n  row['score'] > 0.5 and row['status'] != 'rejected'\n  len(row['name']) > 0\n\nForbidden:\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\n  int(row['x'])               Type coercion — coerce at source schema instead\n  row['x'] is row['y']        'is'/'is not' compare against None only\n  Imports, lambdas, comprehensions, attribute access (except row.get)\n"
+                "grammar": "Expression Syntax Reference\n===========================\nApplies to gate conditions, value_transform expressions and LLM result_checks.\n\nVariables:\n  row      - The current row as a dict. Access fields via row['field_name'].\n\nField access:\n  row['field_name']       Direct access (expression evaluation fails if missing)\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\n\nOperators:\n  ==, !=, <, >, <=, >=   Comparison\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\n  and, or, not            Boolean logic\n  in, not in              Membership test\n  +, -, *, /, //, %       Arithmetic\n  x if condition else y   Ternary conditional\n\nLiterals:\n  Strings, numbers, and the constants True, False, None\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\n\nBuilt-in functions (only these are allowed):\n  len()       Length of a sequence or string\n  abs()       Absolute value of a number\n  lower()     Lowercase a string, e.g. lower(row['name'])\n  upper()     Uppercase a string\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\n  casefold()  For comparing without case\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\n\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\n\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\nint(), str(), float() and bool() are NOT available.\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\ntext % x formats x, and True/False count as 1/0.\nA stored value_transform result cannot be a set: use a list. Its target type is\nderived when the expression is provable over declared inputs; otherwise it is any.\nNested subscript results may be any.\n\nExamples:\n  row['confidence'] >= 0.85\n  row['status'] == 'approved'\n  row['category'] in ('A', 'B', 'C')\n  row.get('optional_field') is not None\n  row['score'] > 0.5 and row['status'] != 'rejected'\n  len(row['name']) > 0\n\nForbidden:\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\n  int(row['x'])               Type coercion — coerce at source schema instead\n  row['x'] is row['y']        'is'/'is not' compare against None only\n  Imports, lambdas, comprehensions, attribute access (except row.get)\n"
               },
               "post_call_hints": [],
               "success": true,
@@ -515,16 +518,16 @@
               "call_id": "call_1",
               "canonical": "{}",
               "digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  Aggressive lowercase for caseless matching\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nType coercion functions (int, str, float, bool) are NOT available.\\\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"e532894f1ec14e4f88ffa906a61240609b069472cb9cf7689106c9e7d7b40f78\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":null,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":null,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
               "status": "success",
               "tool": "get_expression_grammar"
             },
             "settled": {
               "availability": "present",
               "call_id": "call_1",
-              "canonical": "{\"affected_nodes\":[],\"data\":{\"grammar\":\"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  Aggressive lowercase for caseless matching\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\nType coercion functions (int, str, float, bool) are NOT available.\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\n  int(row['x'])               Type coercion — coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"},\"success\":true,\"validation\":{\"errors\":[{\"component\":\"source\",\"error_code\":\"no_source_configured\",\"message\":\"No source configured.\",\"severity\":\"high\"},{\"component\":\"pipeline\",\"error_code\":\"no_sinks_configured\",\"message\":\"No sinks configured.\",\"severity\":\"high\"}],\"graph_repair_suggestions\":[],\"is_valid\":false,\"semantic_contracts\":[],\"suggestions\":[],\"warnings\":[]},\"version\":1}",
-              "digest": "e532894f1ec14e4f88ffa906a61240609b069472cb9cf7689106c9e7d7b40f78",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  Aggressive lowercase for caseless matching\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nType coercion functions (int, str, float, bool) are NOT available.\\\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"e532894f1ec14e4f88ffa906a61240609b069472cb9cf7689106c9e7d7b40f78\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":null,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "canonical": "{\"affected_nodes\":[],\"data\":{\"grammar\":\"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\n  int(row['x'])               Type coercion — coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"},\"success\":true,\"validation\":{\"errors\":[{\"component\":\"source\",\"error_code\":\"no_source_configured\",\"message\":\"No source configured.\",\"severity\":\"high\"},{\"component\":\"pipeline\",\"error_code\":\"no_sinks_configured\",\"message\":\"No sinks configured.\",\"severity\":\"high\"}],\"graph_repair_suggestions\":[],\"is_valid\":false,\"semantic_contracts\":[],\"suggestions\":[],\"warnings\":[]},\"version\":1}",
+              "digest": "17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":null,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
               "status": "success",
               "tool": "get_expression_grammar"
             }
@@ -536,9 +539,10 @@
               "discovery_executed"
             ],
             "blob_writes": [
-              0,
-              0
+              1,
+              1
             ],
+            "changed": [],
             "information": [
               [
                 "expression.grammar"
@@ -546,12 +550,12 @@
               []
             ],
             "pending_proposals": [
-              0,
-              0
+              1,
+              1
             ],
             "review_writes": [
-              0,
-              0
+              1,
+              1
             ]
           },
           "state": {
@@ -584,7 +588,7 @@
               {
                 "call_id": "call_1",
                 "role": "tool",
-                "text": "{\"success\": true, \"validation\": {\"is_valid\": false, \"errors\": [{\"component\": \"source\", \"message\": \"No source configured.\", \"severity\": \"high\", \"error_code\": \"no_source_configured\"}, {\"component\": \"pipeline\", \"message\": \"No sinks configured.\", \"severity\": \"high\", \"error_code\": \"no_sinks_configured\"}], \"warnings\": [], \"suggestions\": [], \"semantic_contracts\": [], \"graph_repair_suggestions\": []}, \"affected_nodes\": [], \"version\": 1, \"data\": {\"grammar\": \"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts \\u2014 consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  Aggressive lowercase for caseless matching\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only \\u2014 row['x'].lower(), .startswith(), .split() and slices are rejected.\\nType coercion functions (int, str, float, bool) are NOT available.\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data \\u2014 use 'is not None' test\\n  int(row['x'])               Type coercion \\u2014 coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"}}"
+                "text": "{\"success\": true, \"validation\": {\"is_valid\": false, \"errors\": [{\"component\": \"source\", \"message\": \"No source configured.\", \"severity\": \"high\", \"error_code\": \"no_source_configured\"}, {\"component\": \"pipeline\", \"message\": \"No sinks configured.\", \"severity\": \"high\", \"error_code\": \"no_sinks_configured\"}], \"warnings\": [], \"suggestions\": [], \"semantic_contracts\": [], \"graph_repair_suggestions\": []}, \"affected_nodes\": [], \"version\": 1, \"data\": {\"grammar\": \"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts \\u2014 consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only \\u2014 row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data \\u2014 use 'is not None' test\\n  int(row['x'])               Type coercion \\u2014 coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"}}"
               },
               {
                 "call_id": null,
@@ -657,20 +661,21 @@
               "invalid_wire_envelope"
             ],
             "blob_writes": [
-              0,
-              0
+              1,
+              1
             ],
+            "changed": [],
             "information": [
               [],
               []
             ],
             "pending_proposals": [
-              0,
-              0
+              1,
+              1
             ],
             "review_writes": [
-              0,
-              0
+              1,
+              1
             ]
           },
           "state": {
@@ -720,7 +725,7 @@
               "_validation_snapshot_hash": "e6e54f65ac0e6200c110a676c47b5d8fc9d9c6f0df3c4582d54e07e7df639169",
               "affected_nodes": [],
               "data": {
-                "grammar": "Expression Syntax Reference\n===========================\nApplies to gate conditions, value_transform expressions and LLM result_checks.\n\nVariables:\n  row      - The current row as a dict. Access fields via row['field_name'].\n\nField access:\n  row['field_name']       Direct access (expression evaluation fails if missing)\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\n\nOperators:\n  ==, !=, <, >, <=, >=   Comparison\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\n  and, or, not            Boolean logic\n  in, not in              Membership test\n  +, -, *, /, //, %       Arithmetic\n  x if condition else y   Ternary conditional\n\nLiterals:\n  Strings, numbers, and the constants True, False, None\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\n\nBuilt-in functions (only these are allowed):\n  len()       Length of a sequence or string\n  abs()       Absolute value of a number\n  lower()     Lowercase a string, e.g. lower(row['name'])\n  upper()     Uppercase a string\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\n  casefold()  Aggressive lowercase for caseless matching\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\n\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\n\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\nType coercion functions (int, str, float, bool) are NOT available.\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\nA stored value_transform result cannot be a set: use a list. Its target type is\nderived when the expression is provable over declared inputs; otherwise it is any.\nNested subscript results may be any.\n\nExamples:\n  row['confidence'] >= 0.85\n  row['status'] == 'approved'\n  row['category'] in ('A', 'B', 'C')\n  row.get('optional_field') is not None\n  row['score'] > 0.5 and row['status'] != 'rejected'\n  len(row['name']) > 0\n\nForbidden:\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\n  int(row['x'])               Type coercion — coerce at source schema instead\n  row['x'] is row['y']        'is'/'is not' compare against None only\n  Imports, lambdas, comprehensions, attribute access (except row.get)\n"
+                "grammar": "Expression Syntax Reference\n===========================\nApplies to gate conditions, value_transform expressions and LLM result_checks.\n\nVariables:\n  row      - The current row as a dict. Access fields via row['field_name'].\n\nField access:\n  row['field_name']       Direct access (expression evaluation fails if missing)\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\n\nOperators:\n  ==, !=, <, >, <=, >=   Comparison\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\n  and, or, not            Boolean logic\n  in, not in              Membership test\n  +, -, *, /, //, %       Arithmetic\n  x if condition else y   Ternary conditional\n\nLiterals:\n  Strings, numbers, and the constants True, False, None\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\n\nBuilt-in functions (only these are allowed):\n  len()       Length of a sequence or string\n  abs()       Absolute value of a number\n  lower()     Lowercase a string, e.g. lower(row['name'])\n  upper()     Uppercase a string\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\n  casefold()  For comparing without case\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\n\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\n\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\nint(), str(), float() and bool() are NOT available.\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\ntext % x formats x, and True/False count as 1/0.\nA stored value_transform result cannot be a set: use a list. Its target type is\nderived when the expression is provable over declared inputs; otherwise it is any.\nNested subscript results may be any.\n\nExamples:\n  row['confidence'] >= 0.85\n  row['status'] == 'approved'\n  row['category'] in ('A', 'B', 'C')\n  row.get('optional_field') is not None\n  row['score'] > 0.5 and row['status'] != 'rejected'\n  len(row['name']) > 0\n\nForbidden:\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\n  int(row['x'])               Type coercion — coerce at source schema instead\n  row['x'] is row['y']        'is'/'is not' compare against None only\n  Imports, lambdas, comprehensions, attribute access (except row.get)\n"
               },
               "post_call_hints": [],
               "success": true,
@@ -787,16 +792,16 @@
               "call_id": "call_1",
               "canonical": "{}",
               "digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  Aggressive lowercase for caseless matching\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nType coercion functions (int, str, float, bool) are NOT available.\\\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"e532894f1ec14e4f88ffa906a61240609b069472cb9cf7689106c9e7d7b40f78\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":true,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":true,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
               "status": "success",
               "tool": "get_expression_grammar"
             },
             "settled": {
               "availability": "present",
               "call_id": "call_1",
-              "canonical": "{\"affected_nodes\":[],\"data\":{\"grammar\":\"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  Aggressive lowercase for caseless matching\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\nType coercion functions (int, str, float, bool) are NOT available.\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\n  int(row['x'])               Type coercion — coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"},\"success\":true,\"validation\":{\"errors\":[{\"component\":\"source\",\"error_code\":\"no_source_configured\",\"message\":\"No source configured.\",\"severity\":\"high\"},{\"component\":\"pipeline\",\"error_code\":\"no_sinks_configured\",\"message\":\"No sinks configured.\",\"severity\":\"high\"}],\"graph_repair_suggestions\":[],\"is_valid\":false,\"semantic_contracts\":[],\"suggestions\":[],\"warnings\":[]},\"version\":1}",
-              "digest": "e532894f1ec14e4f88ffa906a61240609b069472cb9cf7689106c9e7d7b40f78",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  Aggressive lowercase for caseless matching\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nType coercion functions (int, str, float, bool) are NOT available.\\\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"e532894f1ec14e4f88ffa906a61240609b069472cb9cf7689106c9e7d7b40f78\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":true,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "canonical": "{\"affected_nodes\":[],\"data\":{\"grammar\":\"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\n  int(row['x'])               Type coercion — coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"},\"success\":true,\"validation\":{\"errors\":[{\"component\":\"source\",\"error_code\":\"no_source_configured\",\"message\":\"No source configured.\",\"severity\":\"high\"},{\"component\":\"pipeline\",\"error_code\":\"no_sinks_configured\",\"message\":\"No sinks configured.\",\"severity\":\"high\"}],\"graph_repair_suggestions\":[],\"is_valid\":false,\"semantic_contracts\":[],\"suggestions\":[],\"warnings\":[]},\"version\":1}",
+              "digest": "17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":true,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
               "status": "success",
               "tool": "get_expression_grammar"
             }
@@ -808,9 +813,10 @@
               "discovery_executed"
             ],
             "blob_writes": [
-              0,
-              0
+              1,
+              1
             ],
+            "changed": [],
             "information": [
               [
                 "expression.grammar"
@@ -818,12 +824,12 @@
               []
             ],
             "pending_proposals": [
-              0,
-              0
+              1,
+              1
             ],
             "review_writes": [
-              0,
-              0
+              1,
+              1
             ]
           },
           "state": {
@@ -856,7 +862,7 @@
               {
                 "call_id": "call_1",
                 "role": "tool",
-                "text": "{\"success\": true, \"validation\": {\"is_valid\": false, \"errors\": [{\"component\": \"source\", \"message\": \"No source configured.\", \"severity\": \"high\", \"error_code\": \"no_source_configured\"}, {\"component\": \"pipeline\", \"message\": \"No sinks configured.\", \"severity\": \"high\", \"error_code\": \"no_sinks_configured\"}], \"warnings\": [], \"suggestions\": [], \"semantic_contracts\": [], \"graph_repair_suggestions\": []}, \"affected_nodes\": [], \"version\": 1, \"data\": {\"grammar\": \"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts \\u2014 consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  Aggressive lowercase for caseless matching\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only \\u2014 row['x'].lower(), .startswith(), .split() and slices are rejected.\\nType coercion functions (int, str, float, bool) are NOT available.\\nTypes come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data \\u2014 use 'is not None' test\\n  int(row['x'])               Type coercion \\u2014 coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"}}"
+                "text": "{\"success\": true, \"validation\": {\"is_valid\": false, \"errors\": [{\"component\": \"source\", \"message\": \"No source configured.\", \"severity\": \"high\", \"error_code\": \"no_source_configured\"}, {\"component\": \"pipeline\", \"message\": \"No sinks configured.\", \"severity\": \"high\", \"error_code\": \"no_sinks_configured\"}], \"warnings\": [], \"suggestions\": [], \"semantic_contracts\": [], \"graph_repair_suggestions\": []}, \"affected_nodes\": [], \"version\": 1, \"data\": {\"grammar\": \"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts \\u2014 consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only \\u2014 row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data \\u2014 use 'is not None' test\\n  int(row['x'])               Type coercion \\u2014 coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"}}"
               },
               {
                 "call_id": null,
@@ -872,6 +878,561 @@
         }
       ],
       "variant_id": "planner.openai_strict"
+    },
+    {
+      "admission": "adapter",
+      "carrier": "senior-hatch",
+      "dialect": "none",
+      "lifecycle": "call",
+      "offer_profile": "senior",
+      "path": "planner",
+      "steps": [
+        {
+          "actual": {
+            "actual_type": "invalid_schema",
+            "argument": "tool arguments",
+            "category": "schema_shape",
+            "code": "schema_validation",
+            "expected": "an object conforming to the declared argument schema",
+            "kind": "raised",
+            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema",
+            "schema_violations": [
+              {
+                "code": "unexpected",
+                "loc": [],
+                "remove_root_extras": true
+              }
+            ]
+          },
+          "admitted_arguments_json": null,
+          "call_id": "call_0",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"_elspeth_no_arguments\":false}",
+              "digest": "c881119e2a0bff7b5c218deb6a5c2e6365e48092bf4c5c23799fff6cb809e1b0",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_elspeth_no_arguments\\\":false}\",\"arguments_hash\":\"c881119e2a0bff7b5c218deb6a5c2e6365e48092bf4c5c23799fff6cb809e1b0\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"repair_instruction\\\":\\\"This tool takes no arguments. Call it with {}.\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Unexpected value\\\",\\\"type\\\":\\\"unexpected\\\"}]}\",\"result_hash\":\"800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments do not match the declared schema.\",\"error_code\":\"schema_validation\",\"repair_instruction\":\"This tool takes no arguments. Call it with {}.\",\"success\":false,\"validation_errors\":[{\"loc\":[],\"msg\":\"Unexpected value\",\"type\":\"unexpected\"}]}",
+              "digest": "800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_elspeth_no_arguments\\\":false}\",\"arguments_hash\":\"c881119e2a0bff7b5c218deb6a5c2e6365e48092bf4c5c23799fff6cb809e1b0\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema, got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"repair_instruction\\\":\\\"This tool takes no arguments. Call it with {}.\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Unexpected value\\\",\\\"type\\\":\\\"unexpected\\\"}]}\",\"result_hash\":\"800e0aaf398f3a8d70e2786917b311e47525a787aa27967d28a4ea0b6352720c\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{\"_elspeth_no_arguments\": false}",
+          "resources": {
+            "attempt": [
+              "discovery_executed"
+            ],
+            "blob_writes": [
+              1,
+              1
+            ],
+            "changed": [],
+            "information": [
+              [
+                "expression.grammar"
+              ],
+              []
+            ],
+            "pending_proposals": [
+              1,
+              1
+            ],
+            "review_writes": [
+              1,
+              1
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_0",
+                "role": "tool",
+                "text": "{\"success\": false, \"error_code\": \"schema_validation\", \"error\": \"Tool 'get_expression_grammar' arguments do not match the declared schema.\", \"validation_errors\": [{\"loc\": [], \"msg\": \"Unexpected value\", \"type\": \"unexpected\"}], \"repair_instruction\": \"This tool takes no arguments. Call it with {}.\"}"
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": null,
+            "wire_conformant": false
+          }
+        },
+        {
+          "actual": {
+            "kind": "returned",
+            "members": {
+              "_state_validation_withheld": false,
+              "_validation_snapshot_hash": "e6e54f65ac0e6200c110a676c47b5d8fc9d9c6f0df3c4582d54e07e7df639169",
+              "affected_nodes": [],
+              "data": {
+                "grammar": "Expression Syntax Reference\n===========================\nApplies to gate conditions, value_transform expressions and LLM result_checks.\n\nVariables:\n  row      - The current row as a dict. Access fields via row['field_name'].\n\nField access:\n  row['field_name']       Direct access (expression evaluation fails if missing)\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\n\nOperators:\n  ==, !=, <, >, <=, >=   Comparison\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\n  and, or, not            Boolean logic\n  in, not in              Membership test\n  +, -, *, /, //, %       Arithmetic\n  x if condition else y   Ternary conditional\n\nLiterals:\n  Strings, numbers, and the constants True, False, None\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\n\nBuilt-in functions (only these are allowed):\n  len()       Length of a sequence or string\n  abs()       Absolute value of a number\n  lower()     Lowercase a string, e.g. lower(row['name'])\n  upper()     Uppercase a string\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\n  casefold()  For comparing without case\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\n\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\n\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\nint(), str(), float() and bool() are NOT available.\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\ntext % x formats x, and True/False count as 1/0.\nA stored value_transform result cannot be a set: use a list. Its target type is\nderived when the expression is provable over declared inputs; otherwise it is any.\nNested subscript results may be any.\n\nExamples:\n  row['confidence'] >= 0.85\n  row['status'] == 'approved'\n  row['category'] in ('A', 'B', 'C')\n  row.get('optional_field') is not None\n  row['score'] > 0.5 and row['status'] != 'rejected'\n  len(row['name']) > 0\n\nForbidden:\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\n  int(row['x'])               Type coercion — coerce at source schema instead\n  row['x'] is row['y']        'is'/'is not' compare against None only\n  Imports, lambdas, comprehensions, attribute access (except row.get)\n"
+              },
+              "post_call_hints": [],
+              "success": true,
+              "updated_state": {
+                "edges": [],
+                "metadata": {
+                  "description": "",
+                  "name": "Untitled Pipeline"
+                },
+                "nodes": [],
+                "outputs": [],
+                "sources": {},
+                "version": 1
+              },
+              "validation": {
+                "edge_contracts": [],
+                "errors": [
+                  {
+                    "coalesce_union_type": null,
+                    "component": "source",
+                    "contract": null,
+                    "error_code": "no_source_configured",
+                    "message": "No source configured.",
+                    "missing_controls": [],
+                    "plugin_identity": null,
+                    "rejected_component": null,
+                    "review_reference": null,
+                    "row_union_schema": null,
+                    "severity": "high"
+                  },
+                  {
+                    "coalesce_union_type": null,
+                    "component": "pipeline",
+                    "contract": null,
+                    "error_code": "no_sinks_configured",
+                    "message": "No sinks configured.",
+                    "missing_controls": [],
+                    "plugin_identity": null,
+                    "rejected_component": null,
+                    "review_reference": null,
+                    "row_union_schema": null,
+                    "severity": "high"
+                  }
+                ],
+                "is_valid": false,
+                "semantic_contracts": [],
+                "suggestions": [],
+                "warnings": []
+              }
+            },
+            "python_type": "elspeth.web.composer.tools._common.ToolResult"
+          },
+          "admitted_arguments_json": "{}",
+          "call_id": "call_1",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_1",
+              "canonical": "{}",
+              "digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":null,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "status": "success",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_1",
+              "canonical": "{\"affected_nodes\":[],\"data\":{\"grammar\":\"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\n  int(row['x'])               Type coercion — coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"},\"success\":true,\"validation\":{\"errors\":[{\"component\":\"source\",\"error_code\":\"no_source_configured\",\"message\":\"No source configured.\",\"severity\":\"high\"},{\"component\":\"pipeline\",\"error_code\":\"no_sinks_configured\",\"message\":\"No sinks configured.\",\"severity\":\"high\"}],\"graph_repair_suggestions\":[],\"is_valid\":false,\"semantic_contracts\":[],\"suggestions\":[],\"warnings\":[]},\"version\":1}",
+              "digest": "17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":null,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "status": "success",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{}",
+          "resources": {
+            "attempt": [
+              "discovery_executed"
+            ],
+            "blob_writes": [
+              1,
+              1
+            ],
+            "changed": [],
+            "information": [
+              [
+                "expression.grammar"
+              ],
+              []
+            ],
+            "pending_proposals": [
+              1,
+              1
+            ],
+            "review_writes": [
+              1,
+              1
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_1",
+                "role": "tool",
+                "text": "{\"success\": true, \"validation\": {\"is_valid\": false, \"errors\": [{\"component\": \"source\", \"message\": \"No source configured.\", \"severity\": \"high\", \"error_code\": \"no_source_configured\"}, {\"component\": \"pipeline\", \"message\": \"No sinks configured.\", \"severity\": \"high\", \"error_code\": \"no_sinks_configured\"}], \"warnings\": [], \"suggestions\": [], \"semantic_contracts\": [], \"graph_repair_suggestions\": []}, \"affected_nodes\": [], \"version\": 1, \"data\": {\"grammar\": \"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts \\u2014 consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only \\u2014 row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data \\u2014 use 'is not None' test\\n  int(row['x'])               Type coercion \\u2014 coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"}}"
+              },
+              {
+                "call_id": null,
+                "role": "user",
+                "text": "All declared information gaps are closed; emit the terminal proposal now."
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": null,
+            "wire_conformant": true
+          }
+        }
+      ],
+      "variant_id": "senior.none"
+    },
+    {
+      "admission": "adapter",
+      "carrier": "senior-hatch",
+      "dialect": "openai_strict",
+      "lifecycle": "call",
+      "offer_profile": "senior",
+      "path": "planner",
+      "steps": [
+        {
+          "actual": {
+            "actual_type": "invalid_schema",
+            "argument": "tool arguments",
+            "category": "wire_envelope",
+            "code": "invalid_wire_envelope",
+            "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
+            "kind": "raised",
+            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
+            "schema_violations": []
+          },
+          "admitted_arguments_json": null,
+          "call_id": "call_0",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"_invalid_wire_arguments\":true,\"field_count\":1}",
+              "digest": "95a6186e75f3176a69ff43a903a77aa8e33521679312f09467648e5d391333d9",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_invalid_wire_arguments\\\":true,\\\"field_count\\\":1}\",\"arguments_hash\":\"95a6186e75f3176a69ff43a903a77aa8e33521679312f09467648e5d391333d9\",\"cache_hit\":false,\"error_category\":\"wire_envelope\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\\\\\"_elspeth_no_arguments\\\\\\\": true} exactly.\\\",\\\"error_code\\\":\\\"invalid_wire_envelope\\\",\\\"success\\\":false}\",\"result_hash\":\"b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_0",
+              "canonical": "{\"error\":\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\",\"error_code\":\"invalid_wire_envelope\",\"success\":false}",
+              "digest": "b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_invalid_wire_arguments\\\":true,\\\"field_count\\\":1}\",\"arguments_hash\":\"95a6186e75f3176a69ff43a903a77aa8e33521679312f09467648e5d391333d9\",\"cache_hit\":false,\"error_category\":\"wire_envelope\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\\\\\"_elspeth_no_arguments\\\\\\\": true} exactly.\\\",\\\"error_code\\\":\\\"invalid_wire_envelope\\\",\\\"success\\\":false}\",\"result_hash\":\"b88657fbbfb7a83e6dc25b8deb751d4e937fff73b4f11ea3057a0b6fcf6507e7\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":false}",
+              "status": "arg_error",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{\"_elspeth_no_arguments\": false}",
+          "resources": {
+            "attempt": [
+              "discovery_executed",
+              "invalid_wire_envelope"
+            ],
+            "blob_writes": [
+              1,
+              1
+            ],
+            "changed": [],
+            "information": [
+              [],
+              []
+            ],
+            "pending_proposals": [
+              1,
+              1
+            ],
+            "review_writes": [
+              1,
+              1
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_0",
+                "role": "tool",
+                "text": "{\"success\": false, \"error_code\": \"invalid_wire_envelope\", \"error\": \"Tool 'get_expression_grammar' takes no semantic arguments. Call it with {\\\"_elspeth_no_arguments\\\": true} exactly.\"}"
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": true,
+            "wire_conformant": false
+          }
+        },
+        {
+          "actual": {
+            "kind": "returned",
+            "members": {
+              "_state_validation_withheld": false,
+              "_validation_snapshot_hash": "e6e54f65ac0e6200c110a676c47b5d8fc9d9c6f0df3c4582d54e07e7df639169",
+              "affected_nodes": [],
+              "data": {
+                "grammar": "Expression Syntax Reference\n===========================\nApplies to gate conditions, value_transform expressions and LLM result_checks.\n\nVariables:\n  row      - The current row as a dict. Access fields via row['field_name'].\n\nField access:\n  row['field_name']       Direct access (expression evaluation fails if missing)\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\n\nOperators:\n  ==, !=, <, >, <=, >=   Comparison\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\n  and, or, not            Boolean logic\n  in, not in              Membership test\n  +, -, *, /, //, %       Arithmetic\n  x if condition else y   Ternary conditional\n\nLiterals:\n  Strings, numbers, and the constants True, False, None\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\n\nBuilt-in functions (only these are allowed):\n  len()       Length of a sequence or string\n  abs()       Absolute value of a number\n  lower()     Lowercase a string, e.g. lower(row['name'])\n  upper()     Uppercase a string\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\n  casefold()  For comparing without case\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\n\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\n\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\nint(), str(), float() and bool() are NOT available.\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\ntext % x formats x, and True/False count as 1/0.\nA stored value_transform result cannot be a set: use a list. Its target type is\nderived when the expression is provable over declared inputs; otherwise it is any.\nNested subscript results may be any.\n\nExamples:\n  row['confidence'] >= 0.85\n  row['status'] == 'approved'\n  row['category'] in ('A', 'B', 'C')\n  row.get('optional_field') is not None\n  row['score'] > 0.5 and row['status'] != 'rejected'\n  len(row['name']) > 0\n\nForbidden:\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\n  int(row['x'])               Type coercion — coerce at source schema instead\n  row['x'] is row['y']        'is'/'is not' compare against None only\n  Imports, lambdas, comprehensions, attribute access (except row.get)\n"
+              },
+              "post_call_hints": [],
+              "success": true,
+              "updated_state": {
+                "edges": [],
+                "metadata": {
+                  "description": "",
+                  "name": "Untitled Pipeline"
+                },
+                "nodes": [],
+                "outputs": [],
+                "sources": {},
+                "version": 1
+              },
+              "validation": {
+                "edge_contracts": [],
+                "errors": [
+                  {
+                    "coalesce_union_type": null,
+                    "component": "source",
+                    "contract": null,
+                    "error_code": "no_source_configured",
+                    "message": "No source configured.",
+                    "missing_controls": [],
+                    "plugin_identity": null,
+                    "rejected_component": null,
+                    "review_reference": null,
+                    "row_union_schema": null,
+                    "severity": "high"
+                  },
+                  {
+                    "coalesce_union_type": null,
+                    "component": "pipeline",
+                    "contract": null,
+                    "error_code": "no_sinks_configured",
+                    "message": "No sinks configured.",
+                    "missing_controls": [],
+                    "plugin_identity": null,
+                    "rejected_component": null,
+                    "review_reference": null,
+                    "row_union_schema": null,
+                    "severity": "high"
+                  }
+                ],
+                "is_valid": false,
+                "semantic_contracts": [],
+                "suggestions": [],
+                "warnings": []
+              }
+            },
+            "python_type": "elspeth.web.composer.tools._common.ToolResult"
+          },
+          "admitted_arguments_json": "{}",
+          "call_id": "call_1",
+          "evidence": {
+            "admitted": {
+              "availability": "absent"
+            },
+            "prepared": {
+              "availability": "not-applicable"
+            },
+            "received": {
+              "availability": "present",
+              "call_id": "call_1",
+              "canonical": "{}",
+              "digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":true,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "status": "success",
+              "tool": "get_expression_grammar"
+            },
+            "settled": {
+              "availability": "present",
+              "call_id": "call_1",
+              "canonical": "{\"affected_nodes\":[],\"data\":{\"grammar\":\"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\n  int(row['x'])               Type coercion — coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"},\"success\":true,\"validation\":{\"errors\":[{\"component\":\"source\",\"error_code\":\"no_source_configured\",\"message\":\"No source configured.\",\"severity\":\"high\"},{\"component\":\"pipeline\",\"error_code\":\"no_sinks_configured\",\"message\":\"No sinks configured.\",\"severity\":\"high\"}],\"graph_repair_suggestions\":[],\"is_valid\":false,\"semantic_contracts\":[],\"suggestions\":[],\"warnings\":[]},\"version\":1}",
+              "digest": "17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b",
+              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{}\",\"arguments_hash\":\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"cache_hit\":false,\"error_category\":null,\"error_class\":null,\"error_message\":null,\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"affected_nodes\\\":[],\\\"data\\\":{\\\"grammar\\\":\\\"Expression Syntax Reference\\\\n===========================\\\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\\\n\\\\nVariables:\\\\n  row      - The current row as a dict. Access fields via row['field_name'].\\\\n\\\\nField access:\\\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\\\n\\\\nOperators:\\\\n  ==, !=, <, >, <=, >=   Comparison\\\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\\\n  and, or, not            Boolean logic\\\\n  in, not in              Membership test\\\\n  +, -, *, /, //, %       Arithmetic\\\\n  x if condition else y   Ternary conditional\\\\n\\\\nLiterals:\\\\n  Strings, numbers, and the constants True, False, None\\\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts — consume sets inside expressions (e.g. membership or len); never store a set in a row value\\\\n\\\\nBuilt-in functions (only these are allowed):\\\\n  len()       Length of a sequence or string\\\\n  abs()       Absolute value of a number\\\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\\\n  upper()     Uppercase a string\\\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\\\n  casefold()  For comparing without case\\\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\\\n\\\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\\\n\\\\nHelpers are function-call form only — row['x'].lower(), .startswith(), .split() and slices are rejected.\\\\nint(), str(), float() and bool() are NOT available.\\\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\\\ntext % x formats x, and True/False count as 1/0.\\\\nA stored value_transform result cannot be a set: use a list. Its target type is\\\\nderived when the expression is provable over declared inputs; otherwise it is any.\\\\nNested subscript results may be any.\\\\n\\\\nExamples:\\\\n  row['confidence'] >= 0.85\\\\n  row['status'] == 'approved'\\\\n  row['category'] in ('A', 'B', 'C')\\\\n  row.get('optional_field') is not None\\\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\\\n  len(row['name']) > 0\\\\n\\\\nForbidden:\\\\n  row.get('field', default)   Default values fabricate data — use 'is not None' test\\\\n  int(row['x'])               Type coercion — coerce at source schema instead\\\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\\\n\\\"},\\\"success\\\":true,\\\"validation\\\":{\\\"errors\\\":[{\\\"component\\\":\\\"source\\\",\\\"error_code\\\":\\\"no_source_configured\\\",\\\"message\\\":\\\"No source configured.\\\",\\\"severity\\\":\\\"high\\\"},{\\\"component\\\":\\\"pipeline\\\",\\\"error_code\\\":\\\"no_sinks_configured\\\",\\\"message\\\":\\\"No sinks configured.\\\",\\\"severity\\\":\\\"high\\\"}],\\\"graph_repair_suggestions\\\":[],\\\"is_valid\\\":false,\\\"semantic_contracts\\\":[],\\\"suggestions\\\":[],\\\"warnings\\\":[]},\\\"version\\\":1}\",\"result_hash\":\"17aa1a0e7edba13f55055115650a50dbc097219d383043535d728a757268f92b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"success\",\"strict_sent\":true,\"tool_call_id\":\"call_1\",\"tool_name\":\"get_expression_grammar\",\"version_after\":1,\"version_before\":1,\"wire_conformant\":true}",
+              "status": "success",
+              "tool": "get_expression_grammar"
+            }
+          },
+          "meaningful_fields": [],
+          "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
+          "resources": {
+            "attempt": [
+              "discovery_executed"
+            ],
+            "blob_writes": [
+              1,
+              1
+            ],
+            "changed": [],
+            "information": [
+              [
+                "expression.grammar"
+              ],
+              []
+            ],
+            "pending_proposals": [
+              1,
+              1
+            ],
+            "review_writes": [
+              1,
+              1
+            ]
+          },
+          "state": {
+            "after": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            },
+            "before": {
+              "edges": [],
+              "metadata": {
+                "description": "",
+                "name": "Untitled Pipeline"
+              },
+              "nodes": [],
+              "outputs": [],
+              "sources": {},
+              "version": 1
+            }
+          },
+          "wire": {
+            "availability": "present",
+            "blocks": [
+              {
+                "call_id": "call_1",
+                "role": "tool",
+                "text": "{\"success\": true, \"validation\": {\"is_valid\": false, \"errors\": [{\"component\": \"source\", \"message\": \"No source configured.\", \"severity\": \"high\", \"error_code\": \"no_source_configured\"}, {\"component\": \"pipeline\", \"message\": \"No sinks configured.\", \"severity\": \"high\", \"error_code\": \"no_sinks_configured\"}], \"warnings\": [], \"suggestions\": [], \"semantic_contracts\": [], \"graph_repair_suggestions\": []}, \"affected_nodes\": [], \"version\": 1, \"data\": {\"grammar\": \"Expression Syntax Reference\\n===========================\\nApplies to gate conditions, value_transform expressions and LLM result_checks.\\n\\nVariables:\\n  row      - The current row as a dict. Access fields via row['field_name'].\\n\\nField access:\\n  row['field_name']       Direct access (expression evaluation fails if missing)\\n  row.get('field_name')   Returns None if missing (NO default argument allowed)\\n\\nOperators:\\n  ==, !=, <, >, <=, >=   Comparison\\n  is, is not              Identity (None checks only, e.g. row.get('x') is not None)\\n  and, or, not            Boolean logic\\n  in, not in              Membership test\\n  +, -, *, /, //, %       Arithmetic\\n  x if condition else y   Ternary conditional\\n\\nLiterals:\\n  Strings, numbers, and the constants True, False, None\\n  [..] lists, (..) tuples, {..} sets, {'k': v} dicts \\u2014 consume sets inside expressions (e.g. membership or len); never store a set in a row value\\n\\nBuilt-in functions (only these are allowed):\\n  len()       Length of a sequence or string\\n  abs()       Absolute value of a number\\n  lower()     Lowercase a string, e.g. lower(row['name'])\\n  upper()     Uppercase a string\\n  strip()     Trim whitespace (or given characters: strip(row['x'], 'z'))\\n  casefold()  For comparing without case\\n  starts_with(value, prefix)  Exact case-sensitive leading prefix; exactly two strings, no offsets or tuple prefixes\\n  word_count(value)  Whitespace-delimited token count of a string; punctuation within a token does not split it\\n  decimal_within(left, right, tolerance)  Inclusive absolute difference of numeric decimal spellings, no epsilon\\n\\ndecimal_within requires finite int/float values (not bool or strings) and a nonnegative tolerance.\\nIt compares the values received; it does not recover source text or undo earlier binary-float arithmetic.\\nword_count scans the full string and temporarily splits on Python whitespace; empty/all-whitespace text gives zero.\\n\\nHelpers are function-call form only \\u2014 row['x'].lower(), .startswith(), .split() and slices are rejected.\\nint(), str(), float() and bool() are NOT available.\\nTypes come from upstream (source, conversions, authored outputs). No field is cast, but\\ntext % x formats x, and True/False count as 1/0.\\nA stored value_transform result cannot be a set: use a list. Its target type is\\nderived when the expression is provable over declared inputs; otherwise it is any.\\nNested subscript results may be any.\\n\\nExamples:\\n  row['confidence'] >= 0.85\\n  row['status'] == 'approved'\\n  row['category'] in ('A', 'B', 'C')\\n  row.get('optional_field') is not None\\n  row['score'] > 0.5 and row['status'] != 'rejected'\\n  len(row['name']) > 0\\n\\nForbidden:\\n  row.get('field', default)   Default values fabricate data \\u2014 use 'is not None' test\\n  int(row['x'])               Type coercion \\u2014 coerce at source schema instead\\n  row['x'] is row['y']        'is'/'is not' compare against None only\\n  Imports, lambdas, comprehensions, attribute access (except row.get)\\n\"}}"
+              },
+              {
+                "call_id": null,
+                "role": "user",
+                "text": "All declared information gaps are closed; emit the terminal proposal now."
+              }
+            ],
+            "next_provider_request_count": 1,
+            "sdk_is_error": null,
+            "strict_stamp": true,
+            "wire_conformant": true
+          }
+        }
+      ],
+      "variant_id": "senior.openai_strict"
     }
   ]
 }
