@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, get_args
 from uuid import UUID
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
@@ -19,6 +19,7 @@ from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
@@ -57,6 +58,38 @@ class PromptFileReviewStale(ValueError):
         super().__init__(f"Node {node_id}: {PROMPT_FILE_CHANGED_MESSAGE}" if node_id is not None else PROMPT_FILE_CHANGED_MESSAGE)
 
 
+class PromptFileAnchorRecord(TypedDict):
+    """One bound prompt file as the review's anchor hashes it."""
+
+    field_path: str
+    blob_id: str
+    content_sha256: str
+    encoding: str
+    byte_length: int
+    filename: str
+    creation_modality: str
+    created_by: str
+    provenance: dict[str, str | None]
+
+
+class PromptFileBindingRecord(PromptFileAnchorRecord):
+    """One bound prompt file in a stored review, with the text that was shown."""
+
+    text: str
+
+
+class PromptReviewSnapshotRecord(TypedDict):
+    """The stored evidence of one prompt review."""
+
+    version: int
+    session_id: str
+    node_id: str
+    authored_surface: PluginOptions
+    bindings: list[PromptFileBindingRecord]
+    anchor: str
+    effective_artifact_hash: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class PromptFileBinding:
     field_path: str
@@ -73,7 +106,7 @@ class PromptFileBinding:
     def __post_init__(self) -> None:
         freeze_fields(self, "provenance")
 
-    def anchor_payload(self) -> dict[str, object]:
+    def anchor_payload(self) -> PromptFileAnchorRecord:
         return {
             "field_path": self.field_path,
             "blob_id": str(self.blob_id),
@@ -86,7 +119,7 @@ class PromptFileBinding:
             "provenance": deep_thaw(self.provenance),
         }
 
-    def payload(self) -> dict[str, object]:
+    def payload(self) -> PromptFileBindingRecord:
         return {**self.anchor_payload(), "text": self.text}
 
 
@@ -94,7 +127,7 @@ class PromptFileBinding:
 class PromptReviewSnapshot:
     session_id: UUID
     node_id: str
-    authored_surface: Mapping[str, Any]
+    authored_surface: PluginOptions
     bindings: tuple[PromptFileBinding, ...]
     anchor: str
     effective_artifact_hash: str | None
@@ -103,7 +136,7 @@ class PromptReviewSnapshot:
     def __post_init__(self) -> None:
         freeze_fields(self, "authored_surface")
 
-    def payload(self) -> dict[str, object]:
+    def payload(self) -> PromptReviewSnapshotRecord:
         return {
             "version": self.version,
             "session_id": str(self.session_id),

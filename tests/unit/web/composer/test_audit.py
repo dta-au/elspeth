@@ -20,7 +20,7 @@ from enum import StrEnum
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, LLMCallPublicRecord
 from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerAttempt,
     ComposerPlannerAttemptLedTo,
@@ -510,6 +510,12 @@ def test_llm_call_audit_envelope_omits_provider_reasoning_artifacts() -> None:
     assert "reasoning_details" not in payload
     assert "thinking_blocks" not in payload
     assert "hidden" not in json.dumps(env)
+    # Every other recorded field is stored, unchanged, in the order the record type names.
+    recorded = call.to_dict()
+    withheld = {"reasoning_content", "reasoning_details", "thinking_blocks"}
+    assert set(payload) == set(recorded) - withheld
+    assert tuple(payload) == tuple(LLMCallPublicRecord.__annotations__)
+    assert all(payload[name] == recorded[name] for name in payload)
 
 
 @pytest.mark.asyncio

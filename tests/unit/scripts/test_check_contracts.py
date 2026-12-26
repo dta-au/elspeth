@@ -1,18 +1,36 @@
 """Tests for contracts enforcement script."""
 
+import ast
 import inspect
 import os
+import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import yaml
 from scripts.check_contracts import (
+    ADAPTER_POSITION,
+    BARE_JSON_FORM,
+    BASE_POSITION,
+    CALLABLE_FORM,
+    CAST_POSITION,
     CENSUS_METHOD,
+    JSON_FORM,
+    KEY_READ_FORM,
+    NESTED_FORM,
+    OPEN_TYPE_LIMIT,
+    OPEN_TYPES,
+    RATCHET_SCOPE_LIMIT,
+    READ_POSITION,
     SOFT_MAPPING_FORMS,
+    STORED_OBJECT_RULE,
+    WIDER_FORM,
     CensusDrift,
+    CensusIdentity,
     CensusSite,
     DictAliasIndex,
     FieldCoverageViolation,
@@ -23,6 +41,11 @@ from scripts.check_contracts import (
     ImportIndex,
     SettingsAccessVisitor,
     SettingsViolation,
+    SoftAliasIndex,
+    _parse_census_policy,
+    _parse_open_type_counts,
+    _parse_places,
+    build_census,
     census_file,
     census_totals,
     check_field_name_mappings,
@@ -31,6 +54,7 @@ from scripts.check_contracts import (
     check_settings_alignment,
     check_soft_mapping_census,
     compare_census,
+    erasure_forms,
     extract_from_settings_accesses,
     extract_from_settings_field_mappings,
     extract_from_settings_hardcodes,
@@ -1963,6 +1987,10 @@ def test_soft_mapping_census_recognises_every_form_and_spelling(tmp_path: Path) 
         "MutableMapping[str, Any]",
         "dict[str, object]",
         "Mapping[str, object]",
+        WIDER_FORM,
+        "PluginOptions",
+        "JsonSchemaNode",
+        "UnparsedObject",
     }
 
 
@@ -2049,7 +2077,6 @@ def test_soft_mapping_census_ignores_hard_mappings(tmp_path: Path) -> None:
                 "def b(p: dict[int, Any]) -> Mapping[bytes, object]: ...",
                 "def c(p: Sequence[Any]) -> list[object]: ...",
                 "def d(p: dict) -> Mapping: ...",
-                "def e(p: dict[str, list[Any]]) -> None: ...",
                 "",
             ]
         )
@@ -2102,11 +2129,16 @@ def test_soft_mapping_census_scores_a_trust_boundary_source_param_as_boundary(tm
     assert census_totals(table) == {
         "soft": 4,
         "boundary": 1,
+        JSON_FORM: 0,
         "dict[str, Any]": 3,
         "Mapping[str, Any]": 1,
         "MutableMapping[str, Any]": 0,
         "dict[str, object]": 0,
         "Mapping[str, object]": 0,
+        WIDER_FORM: 0,
+        "PluginOptions": 0,
+        "JsonSchemaNode": 0,
+        "UnparsedObject": 0,
     }
 
 
@@ -2126,9 +2158,8 @@ def test_soft_mapping_census_resolves_dict_aliases(tmp_path: Path) -> None:
         )
     )
 
-    index = DictAliasIndex.build(package)
-    aliases = index.names_in_scope(consumer, package)
-    assert _census_forms(census_file(consumer, aliases)) == [("get_run", "return", "dict[str, Any]", False)]
+    resolve = SoftAliasIndex(package).resolver(consumer)
+    assert _census_forms(census_file(consumer, resolve)) == [("get_run", "return", "dict[str, Any]", False)]
     # Without the alias set the site is invisible — the laundering the index closes.
     assert census_file(consumer) == []
 
@@ -2173,6 +2204,61 @@ def test_compare_census_reports_a_rewrite_as_a_swap_not_a_retirement() -> None:
     ]
 
 
+_ALIAS_SOURCES = {
+    "pkg/__init__.py": "",
+    "pkg/types.py": (
+        "type Detail = dict[str, Any]\n"
+        "Row = dict[str, object]\n"
+        "Header: TypeAlias = Mapping[str, Any]\n"
+        "type Either = dict[str, Any] | list[Mapping[str, object]]\n"
+        "type Clean = dict[str, int]\n"
+    ),
+    "pkg/again.py": "from .types import Detail as Shown\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("header", "annotation", "expected"),
+    [
+        ("from pkg.types import Detail", "Detail", ["dict[str, Any]"]),
+        ("from pkg.types import Row", "Row | None", ["dict[str, object]"]),
+        ("from pkg.types import Header as Renamed", "list[Renamed]", ["Mapping[str, Any]"]),
+        ("from pkg.types import Either", "Either", ["dict[str, Any]", "Mapping[str, object]"]),
+        ("from pkg.again import Shown", "Shown", ["dict[str, Any]"]),
+        ("from pkg import types as t", "t.Detail", ["dict[str, Any]"]),
+        ("import pkg.types", "pkg.types.Row", ["dict[str, object]"]),
+        ("from pkg.types import Detail", "'Detail | None'", ["dict[str, Any]"]),
+        ("type Local = Mapping[str, Any]", "Local", ["Mapping[str, Any]"]),
+        ("", "dict[str, Any | None]", [WIDER_FORM]),
+        ("", "Mapping[str, list[object]]", [WIDER_FORM]),
+        ("", "dict[str, dict[str, Any]]", ["dict[str, Any]"]),
+        ("", "Mapping[str, JsonValue]", [JSON_FORM]),
+        ("from pkg.types import Clean", "Clean", []),
+        ("", "dict[str, Callable[..., Any]]", []),
+        ("", "Literal['dict[str, Any]']", []),
+        ("", "Unknown", []),
+    ],
+)
+def test_soft_mapping_census_follows_names_and_wider_values(tmp_path: Path, header: str, annotation: str, expected: list[str]) -> None:
+    """A soft mapping keeps its count under every alias spelling, import route and wider value type."""
+    for name, source in {**_ALIAS_SOURCES, "pkg/use.py": f"{header}\ndef read(value: {annotation}) -> None: ...\n"}.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(source)
+    consumer = tmp_path / "pkg/use.py"
+    resolve = SoftAliasIndex(tmp_path / "pkg").resolver(consumer)
+    assert [site.form for site in census_file(consumer, resolve)] == expected
+
+
+def test_json_mappings_have_a_column_outside_the_soft_total(tmp_path: Path) -> None:
+    """A swap to JSON values is visible, and parsing one at a boundary retires no soft site."""
+    module = tmp_path / "mod.py"
+    module.write_text(
+        "@trust_boundary(source_param='raw')\ndef read(raw: dict[str, JsonValue], other: Mapping[str, JsonValue]) -> dict[str, Any]: ...\n"
+    )
+    totals = census_totals(tabulate_census(census_file(module)))
+    assert (totals["soft"], totals[JSON_FORM], totals["boundary"]) == (1, 2, 0)
+
+
 def test_census_round_trips_through_yaml_with_the_method_stated(tmp_path: Path) -> None:
     """The pin file carries the counting rule in its header and reloads to the same table."""
     table = {"z.py": {"dict[str, Any]": 1, "boundary": 2}, "a.py": {"Mapping[str, object]": 3}}
@@ -2197,26 +2283,26 @@ def test_check_soft_mapping_census_fails_on_drift_and_repins_on_request(tmp_path
     module.write_text("from typing import Any\n\ndef f(p: dict[str, Any]) -> None: ...\n")
     census_path = tmp_path / "census.yaml"
 
-    missing = check_soft_mapping_census(src_dir, census_path, DictAliasIndex.build(src_dir), write=False)
+    missing = check_soft_mapping_census(src_dir, census_path, SoftAliasIndex(src_dir), write=False)
     assert missing.ok is False
     assert any("--write-census" in line for line in missing.lines)
 
-    written = check_soft_mapping_census(src_dir, census_path, DictAliasIndex.build(src_dir), write=True)
+    written = check_soft_mapping_census(src_dir, census_path, SoftAliasIndex(src_dir), write=True)
     assert written.ok is True
     assert written.totals["soft"] == 1
 
-    clean = check_soft_mapping_census(src_dir, census_path, DictAliasIndex.build(src_dir), write=False)
+    clean = check_soft_mapping_census(src_dir, census_path, SoftAliasIndex(src_dir), write=False)
     assert clean.ok is True
 
     module.write_text(
         "from collections.abc import Mapping\nfrom typing import Any\n\ndef f(p: dict[str, Any]) -> None: ...\n\nX: Mapping[str, Any] = {}\n"
     )
-    drifted = check_soft_mapping_census(src_dir, census_path, DictAliasIndex.build(src_dir), write=False)
+    drifted = check_soft_mapping_census(src_dir, census_path, SoftAliasIndex(src_dir), write=False)
     assert drifted.ok is False
     assert drifted.drifts == (CensusDrift(file=str(module), form="Mapping[str, Any]", pinned=0, live=1),)
     assert any("annassign:X" in line for line in drifted.lines)
 
-    repinned = check_soft_mapping_census(src_dir, census_path, DictAliasIndex.build(src_dir), write=True)
+    repinned = check_soft_mapping_census(src_dir, census_path, SoftAliasIndex(src_dir), write=True)
     assert repinned.ok is True
     assert repinned.totals["soft"] == 2
 
@@ -2273,22 +2359,44 @@ def _write_ratchet_probe(repo: Path, source: str, path: str = _RATCHET_FILE) -> 
     module.write_text(source)
 
 
-def _write_ratchet_policy(repo: Path, *reasons: dict[str, str | bool | int]) -> None:
-    (repo / _RATCHET_CONFIG).write_text(
-        yaml.safe_dump({"scope": [_RATCHET_SCOPE, "src/elspeth/contracts/composer"], "reasons": list(reasons)})
-    )
+type _Site = dict[str, str | bool | int]
+type _Entry = dict[str, str | list[_Site]]
 
 
-def _ratchet_reason(count: int = 1) -> dict[str, str | bool | int]:
-    return {
+def _write_ratchet_policy(
+    repo: Path, *reasons: _Entry, unsorted: int = 2, files: dict[str, int] | None = None, scope: list[str] | None = None, **lists: object
+) -> None:
+    """Write a policy that leaves the places of the base probe unsorted, unless ``unsorted`` or ``files`` says otherwise."""
+    counts = files if files is not None else {_RATCHET_FILE: unsorted} if unsorted else {}
+    policy = {
+        "scope": scope or [_RATCHET_SCOPE, "src/elspeth/contracts/composer"],
+        "reasons": list(reasons),
+        "unsorted": {"wait_for": "Another package.", "files": counts},
+        **lists,
+    }
+    (repo / _RATCHET_CONFIG).write_text(yaml.safe_dump(policy))
+
+
+def _site(count: int = 1, **changes: str) -> _Site:
+    place: _Site = {
         "file": _RATCHET_FILE,
         "context": "added",
         "position": "param:value",
         "form": "dict[str, Any]",
         "boundary": False,
         "count": count,
-        "reason": "The example consumes open metadata.",
     }
+    return {**place, **changes}
+
+
+def _ratchet_reason(count: int = 1, reason: str = "The example consumes open metadata.", **site: str) -> _Entry:
+    return {"reason": reason, "sites": [_site(count, **site)]}
+
+
+def _owed_entry(
+    count: int = 1, *, data: str = "A stored record of ours", closes_with: str = "The reader returns it.", **site: str
+) -> _Entry:
+    return {"data": data, "closes_with": closes_with, "sites": [_site(count, **site)]}
 
 
 @pytest.fixture
@@ -2412,10 +2520,7 @@ def test_census_ratchet_accepts_owned_parameter_and_line_shifts(tmp_path: Path, 
     [("matched", 1, 0), ("stale", 1, 1), ("overstated", 2, 1), ("understated", 1, 1), ("blank", 1, 1)],
 )
 def test_census_ratchet_requires_exact_reason_counts(tmp_path: Path, ratchet_base: str, case: str, count: int, expected: int) -> None:
-    reason = _ratchet_reason(count)
-    if case == "blank":
-        reason["reason"] = "  "
-    _write_ratchet_policy(tmp_path, reason)
+    _write_ratchet_policy(tmp_path, _ratchet_reason(count, "  " if case == "blank" else "The example consumes open metadata."))
     if case == "understated":
         _write_ratchet_probe(tmp_path, _BASE_PROBE + "def added(value: tuple[dict[str, Any], dict[str, Any]]) -> None: ...\n")
     elif case != "stale":
@@ -2424,51 +2529,256 @@ def test_census_ratchet_requires_exact_reason_counts(tmp_path: Path, ratchet_bas
     result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
     assert result.returncode == expected, result.stdout + result.stderr
     expected_text = {
-        "matched": "Recorded reason",
-        "stale": "Stale reason",
-        "overstated": "Stale reason",
+        "matched": f"{_RATCHET_SCOPE}: 3 = 0 + 1 + 2",
+        "stale": "(owed 0, with a reason 1, live 0)",
+        "overstated": "(owed 0, with a reason 2, live 1)",
         "understated": "Unexplained addition",
         "blank": "non-empty reason",
     }
     assert expected_text[case] in result.stdout
 
 
-def test_census_ratchet_ignores_unchanged_carried_reason(tmp_path: Path, reasoned_ratchet_base: str) -> None:
+def test_a_listed_place_that_nobody_touched_passes(tmp_path: Path, reasoned_ratchet_base: str) -> None:
     _ratchet_commit(tmp_path, "fixture head with unchanged site and reason", reasoned_ratchet_base)
     result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "0 additions, 0 removals" in result.stdout
-    assert "Carried reason entries: 1" in result.stdout
-    assert "Recorded reason" not in result.stdout
+    assert f"{_RATCHET_SCOPE}: 3 = 0 + 1 + 2" in result.stdout
 
 
-def test_census_ratchet_carried_reason_does_not_cover_another_identical_site(tmp_path: Path, reasoned_ratchet_base: str) -> None:
+def test_a_reason_of_the_base_does_not_cover_another_identical_site(tmp_path: Path, reasoned_ratchet_base: str) -> None:
     _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM * 2)
     _repin_ratchet_head(tmp_path, reasoned_ratchet_base)
     result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "Carried reason entries: 1" in result.stdout
     assert "Unexplained addition" in result.stdout and "added param:value" in result.stdout
+    assert "Entry removed" not in result.stdout
+
+    _write_ratchet_policy(tmp_path, _ratchet_reason(2))
+    settled = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
+    assert settled.returncode == 0, settled.stdout + settled.stderr
 
 
-def test_census_ratchet_rejects_new_reason_for_carried_site_without_additions(tmp_path: Path, reasoned_ratchet_base: str) -> None:
-    reason = _ratchet_reason()
-    new_reason = reason | {"reason": "A different explanation for the same site."}
-    _write_ratchet_policy(tmp_path, reason, new_reason)
-    _ratchet_commit(tmp_path, "fixture head with new unmatched reason", reasoned_ratchet_base)
-    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "Carried reason entries: 1" in result.stdout
-    assert "Stale reason" in result.stdout and "recorded 1, scoped additions 0" in result.stdout
+@pytest.mark.parametrize("listed", ["reasons", "owed"])
+def test_an_entry_of_the_base_is_still_compared_with_the_tree(tmp_path: Path, ratchet_base: str, listed: str) -> None:
+    """A row stays exact after the base holds it: the place may not go without the row, nor the row without the place."""
+    entry = _ratchet_reason() if listed == "reasons" else _owed_entry()
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM)
+    _write_ratchet_policy(tmp_path, **{listed: [entry]})
+    base = _repin_ratchet_head(tmp_path, ratchet_base, allow_added=True)
 
-
-def test_census_ratchet_allows_deleting_carried_reason(tmp_path: Path, reasoned_ratchet_base: str) -> None:
     _write_ratchet_policy(tmp_path)
-    _ratchet_commit(tmp_path, "fixture head without the carried reason", reasoned_ratchet_base)
-    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "0 additions, 0 removals" in result.stdout
-    assert "Carried reason entries: 0" in result.stdout
+    row_gone = _ratchet_cli(tmp_path, "--census-base", base)
+    assert row_gone.returncode == 1, row_gone.stdout + row_gone.stderr
+    assert f"Not sorted, above its number: {_RATCHET_FILE} (recorded 2, live 3)" in row_gone.stdout
+    assert f"Entry removed, place still there: {_RATCHET_FILE}: added param:value dict[str, Any]" in row_gone.stdout
+
+    _write_ratchet_policy(tmp_path, unsorted=3)
+    hidden = _ratchet_cli(tmp_path, "--census-base", base)
+    assert hidden.returncode == 1, hidden.stdout + hidden.stderr
+    assert f"Not sorted, number raised: {_RATCHET_FILE} (base 2, now 3)" in hidden.stdout
+
+    _write_ratchet_policy(tmp_path, **{listed: [entry]})
+    _write_ratchet_probe(tmp_path, _BASE_PROBE)
+    whitelist = tmp_path / "config/cicd/contracts-whitelist.yaml"
+    whitelist.write_text(whitelist.read_text().replace(f"  - {_RATCHET_FILE}:added:value\n", ""))
+    _repin_ratchet_head(tmp_path, base)
+    place_gone = _ratchet_cli(tmp_path, "--census-base", base)
+    assert place_gone.returncode == 1, place_gone.stdout + place_gone.stderr
+    assert "Listed more often than it is there" in place_gone.stdout and "live 0)" in place_gone.stdout
+
+    _write_ratchet_policy(tmp_path)
+    settled = _ratchet_cli(tmp_path, "--census-base", base)
+    assert settled.returncode == 0, settled.stdout + settled.stderr
+
+
+def test_an_owed_place_may_turn_out_to_stay_open(tmp_path: Path, ratchet_base: str) -> None:
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM)
+    _write_ratchet_policy(tmp_path, owed=[_owed_entry()])
+    base = _repin_ratchet_head(tmp_path, ratchet_base, allow_added=True)
+    _write_ratchet_policy(tmp_path, _ratchet_reason(), owed=[_owed_entry()])
+    both = _ratchet_cli(tmp_path, "--census-base", base)
+    assert both.returncode == 1 and "(owed 1, with a reason 1, live 1)" in both.stdout, both.stdout + both.stderr
+    _write_ratchet_policy(tmp_path, _ratchet_reason())
+    moved = _ratchet_cli(tmp_path, "--census-base", base)
+    assert moved.returncode == 0, moved.stdout + moved.stderr
+    assert f"Owed in the base, now open for a reason: {_RATCHET_FILE}: added param:value dict[str, Any] (1)" in moved.stdout
+    assert "Owed in the base" not in both.stdout
+
+
+@pytest.mark.parametrize("listed", ["owed", "reason"])
+@pytest.mark.parametrize("other", ["typed", "judged", "untouched"])
+def test_a_row_cannot_go_behind_another_place_of_its_file(tmp_path: Path, ratchet_base: str, listed: str, other: str) -> None:
+    """The number of the file stays the same when a second place leaves it. The lost row is named all the same."""
+    row = {"context": "existing", "position": "annassign:previous"}
+    reasons, owed = ([], [_owed_entry(**row)]) if listed == "owed" else ([_ratchet_reason(**row)], [])
+    _write_ratchet_policy(tmp_path, *reasons, unsorted=1, owed=owed)
+    base = _repin_ratchet_head(tmp_path, ratchet_base)
+
+    if other == "typed":
+        _write_ratchet_probe(tmp_path, _BASE_PROBE.replace("handler(value: dict[str, Any])", "handler(value: dict[str, int])"))
+        assert "handler(value: dict[str, int])" in (tmp_path / _RATCHET_FILE).read_text()
+        (tmp_path / "config/cicd/contracts-whitelist.yaml").write_text("allowed_dict_patterns: []\n")
+    judged = [_ratchet_reason(context="handler", reason="Another example.")] if other == "judged" else []
+    unsorted = 1 if other == "untouched" else 0
+    _write_ratchet_policy(tmp_path, *reasons, *judged, unsorted=unsorted, owed=owed)
+    assert _ratchet_cli(tmp_path, "--write-census").returncode == 0
+    kept = _ratchet_cli(tmp_path, "--census-base", base)
+    assert kept.returncode == 0, kept.stdout + kept.stderr
+    assert "Entry removed" not in kept.stdout
+
+    _write_ratchet_policy(tmp_path, *judged, unsorted=unsorted + 1)
+    lost = _ratchet_cli(tmp_path, "--census-base", base)
+    assert lost.returncode == 1, lost.stdout + lost.stderr
+    assert f"Entry removed, place still there: {_RATCHET_FILE}: existing annassign:previous dict[str, Any] (1 of 1)" in lost.stdout
+
+
+@pytest.mark.parametrize(("recorded", "message"), [(1, "above its number"), (3, "number too high"), (2, None)])
+def test_the_number_of_unsorted_places_is_exact(tmp_path: Path, ratchet_base: str, recorded: int, message: str | None) -> None:
+    _write_ratchet_policy(tmp_path, unsorted=recorded)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == (0 if message is None else 1), result.stdout + result.stderr
+    if message is not None:
+        assert f"Not sorted, {message}: {_RATCHET_FILE} (recorded {recorded}, live 2)" in result.stdout
+    if recorded == 1:
+        assert f"{_RATCHET_FILE}: existing annassign:previous dict[str, Any]" in result.stdout
+
+
+def test_the_output_says_what_is_not_sorted_until_nothing_is(tmp_path: Path, ratchet_base: str) -> None:
+    """The four numbers of a line add up, and no line calls the owed number what is left."""
+    first = _ratchet_reason(context="handler")
+    second = _owed_entry(context="existing", position="annassign:previous")
+    _write_ratchet_policy(tmp_path, first, unsorted=1)
+    open_places = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert open_places.returncode == 0, open_places.stdout + open_places.stderr
+    assert "    Sum: 2 = 0 + 1 + 1" in open_places.stdout.splitlines()
+    assert "Not sorted: 1. They wait for: Another package." in open_places.stdout
+    assert " left" not in open_places.stdout
+
+    _write_ratchet_policy(tmp_path, first, unsorted=0, owed=[second])
+    sorted_places = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert sorted_places.returncode == 0, sorted_places.stdout + sorted_places.stderr
+    assert "    Sum: 2 = 1 + 1 + 0" in sorted_places.stdout.splitlines()
+    assert "They wait for" not in sorted_places.stdout
+
+
+def test_a_base_from_before_the_unsorted_numbers_gives_its_scope_only(tmp_path: Path, ratchet_base: str) -> None:
+    (tmp_path / _RATCHET_CONFIG).write_text(
+        yaml.safe_dump({"scope": [_RATCHET_SCOPE, "src/elspeth/core/"], "reasons": [_site() | {"reason": "x"}]})
+    )
+    base = _ratchet_commit(tmp_path, "fixture base in the older format", ratchet_base)
+    _write_ratchet_policy(tmp_path)
+    result = _ratchet_cli(tmp_path, "--census-base", base)
+    assert "The base records no unsorted places" in result.stdout
+    assert result.returncode == 1 and "Scope line removed: src/elspeth/core/" in result.stdout, result.stdout + result.stderr
+    _write_ratchet_policy(tmp_path, scope=[_RATCHET_SCOPE, "src/elspeth/core/"])
+    settled = _ratchet_cli(tmp_path, "--census-base", base)
+    assert settled.returncode == 0, settled.stdout + settled.stderr
+
+
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [([_RATCHET_SCOPE], 1), ([_RATCHET_SCOPE, "src/elspeth/contracts/config/"], 0), ([_RATCHET_SCOPE, "src/elspeth/contracts/"], 0)],
+    ids=["dropped", "kept", "wider"],
+)
+def test_a_scope_line_cannot_go_while_its_files_exist(tmp_path: Path, ratchet_base: str, scope: list[str], expected: int) -> None:
+    _write_ratchet_policy(tmp_path, scope=[_RATCHET_SCOPE, "src/elspeth/contracts/config/"])
+    base = _ratchet_commit(tmp_path, "fixture base with a second folder", ratchet_base)
+    _write_ratchet_policy(tmp_path, scope=scope)
+    result = _ratchet_cli(tmp_path, "--census-base", base)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert ("Scope line removed: src/elspeth/contracts/config/ (1 files leave the scope" in result.stdout) is bool(expected)
+
+    shutil.rmtree(tmp_path / "src/elspeth/contracts/config")
+    assert "Scope line removed" not in _ratchet_cli(tmp_path, "--census-base", base).stdout
+
+
+def test_a_place_that_moves_out_of_the_scope_is_reported(tmp_path: Path, ratchet_base: str) -> None:
+    """Moving a module does not type it. Naming its new place in the scope keeps it counted."""
+    moved = "src/elspeth/web/moved.py"
+    (tmp_path / moved).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / _RATCHET_FILE).rename(tmp_path / moved)
+    (tmp_path / "config/cicd/contracts-whitelist.yaml").write_text(f"allowed_dict_patterns:\n  - {moved}:handler:value\n")
+    _write_ratchet_policy(tmp_path, unsorted=0)
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    for place in ("handler param:value", "existing annassign:previous"):
+        assert f"Moved out of the scope: {_RATCHET_FILE}: {place} dict[str, Any] is now in {moved}" in result.stdout
+
+    entries = [_owed_entry(file=moved, context="handler"), _owed_entry(file=moved, context="existing", position="annassign:previous")]
+    merged = {**entries[0], "sites": [entry["sites"][0] for entry in entries]}
+    _write_ratchet_policy(tmp_path, unsorted=0, scope=[_RATCHET_SCOPE, "src/elspeth/contracts/composer", moved], owed=[merged])
+    settled = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert settled.returncode == 0, settled.stdout + settled.stderr
+
+
+@pytest.mark.parametrize(
+    ("position", "form", "expected"),
+    [("value", "object", 1), ("value", "dict[str, object]", 1), ("value", "int", 0), ("other", "dict[str, Any]", 0)],
+)
+def test_a_move_out_of_the_scope_is_seen_when_the_form_changes(
+    tmp_path: Path, ratchet_base: str, position: str, form: str, expected: int
+) -> None:
+    """Typing the place on the way is no debt. A renamed place shows in the list of additions only, as CONTRIBUTING.md says."""
+    moved = "src/elspeth/web/moved.py"
+    _write_ratchet_probe(tmp_path, f"from typing import Any\ndef handler({position}: {form}) -> None: ...\n", moved)
+    _write_ratchet_probe(tmp_path, _BASE_PROBE.replace("handler(value: dict[str, Any])", "handler()"))
+    (tmp_path / "config/cicd/contracts-whitelist.yaml").write_text(
+        f"allowed_dict_patterns:\n  - {moved}:handler:{position}\n" if form == "dict[str, Any]" else "allowed_dict_patterns: []\n"
+    )
+    _write_ratchet_policy(tmp_path, unsorted=1)
+    assert _ratchet_cli(tmp_path, "--write-census").returncode == 0
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert ("Moved out of the scope" in result.stdout) is bool(expected)
+    assert (f"+1 {moved}: handler param:{position} " in result.stdout) is (form != "int")
+
+
+@pytest.mark.parametrize("name", ["Any", "JsonValue"])
+@pytest.mark.parametrize("renamed", [True, False])
+def test_an_open_name_keeps_its_name_on_import(tmp_path: Path, ratchet_base: str, name: str, renamed: bool) -> None:
+    source = f"from {'typing' if name == 'Any' else 'pydantic'} import {name}{' as Text' if renamed else ''}\n"
+    _write_ratchet_probe(tmp_path, source, "src/elspeth/core/names.py")
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == int(renamed), result.stdout + result.stderr
+    assert (f"Renamed import: src/elspeth/core/names.py:1: {name} as Text" in result.stdout) is renamed
+
+
+@pytest.mark.parametrize(
+    "repeated",
+    [
+        "owed: []\nowed: []\n",
+        "reasons:\n  - reason: one\n    reason: two\n    sites: []\n",
+        "unsorted: {wait_for: x, files: {a: 1, a: 2}}\n",
+    ],
+    ids=["list", "field", "file"],
+)
+def test_a_repeated_key_in_the_policy_is_refused(repeated: str) -> None:
+    with pytest.raises(ValueError, match="repeated key"):
+        _parse_census_policy(f"scope: [{_RATCHET_SCOPE}]\n{repeated}", _RATCHET_CONFIG)
+
+
+@pytest.mark.parametrize(
+    "unsorted",
+    [
+        {"files": {_RATCHET_FILE: 1}},
+        {"wait_for": " ", "files": {}},
+        {"wait_for": "x", "files": {_RATCHET_FILE: 0}},
+        {"wait_for": "x", "files": {_RATCHET_FILE: True}},
+        {"wait_for": "x", "files": {"tests/probe.py": 1}},
+        {"wait_for": "x", "files": [_RATCHET_FILE]},
+    ],
+)
+def test_the_unsorted_numbers_say_what_they_wait_for(unsorted: object) -> None:
+    with pytest.raises(ValueError, match="unsorted"):
+        _parse_census_policy(yaml.safe_dump({"scope": [_RATCHET_SCOPE], "unsorted": unsorted}), _RATCHET_CONFIG)
+
+
+def test_an_unknown_policy_section_is_refused() -> None:
+    with pytest.raises(ValueError, match="unknown section key_reads"):
+        _parse_census_policy(yaml.safe_dump({"scope": [_RATCHET_SCOPE], "key_reads": []}), _RATCHET_CONFIG)
 
 
 @pytest.mark.parametrize("policy", ["scope: [", "scope: []\nreasons: []\n"], ids=["yaml-syntax", "invalid-schema"])
@@ -2481,18 +2791,8 @@ def test_census_ratchet_rejects_malformed_base_policy(tmp_path: Path, ratchet_ba
     _ratchet_commit(tmp_path, "fixture head with valid reasons policy", malformed_base)
     result = _ratchet_cli(tmp_path, "--census-base", malformed_base)
     assert result.returncode == 1, result.stdout + result.stderr
-    assert "Cannot read census base reasons policy" in result.stdout
+    assert "Cannot read census base policy" in result.stdout
     assert str(_RATCHET_CONFIG) in result.stdout and malformed_base in result.stdout
-
-
-def test_census_ratchet_matches_carried_rows_with_multiplicity(tmp_path: Path, reasoned_ratchet_base: str) -> None:
-    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM * 2)
-    _write_ratchet_policy(tmp_path, _ratchet_reason(), _ratchet_reason())
-    _repin_ratchet_head(tmp_path, reasoned_ratchet_base)
-    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Carried reason entries: 1" in result.stdout
-    assert "Recorded reason" in result.stdout and "added param:value" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -2545,3 +2845,382 @@ def test_census_ratchet_rejects_missing_base_history(tmp_path: Path, ratchet_bas
     result = _ratchet_cli(shallow, "--census-base", ratchet_base)
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Cannot resolve census base" in result.stdout and ratchet_base in result.stdout
+
+
+_OPEN_MODULE = "src/elspeth/contracts/open_mappings.py"
+
+
+def _open_entry(name: str, count: int = 1, **changes: str | int) -> dict[str, str | int]:
+    return {
+        "file": _RATCHET_FILE,
+        "type": name,
+        "count": count,
+        "data": "Provider reply",
+        "reason": "The provider decides the keys; the reply is not parsed yet.",
+        **changes,
+    }
+
+
+def _write_open_policy(repo: Path, *entries: dict[str, str | int]) -> None:
+    """``handler`` leaves the open places when its parameter takes an open type, so one place is not sorted."""
+    _write_ratchet_policy(repo, unsorted=1, open_types=list(entries))
+
+
+def _move_handler_into(repo: Path, base: str, name: str) -> None:
+    """Rename the soft parameter of ``handler``, as an attempt to park a contract of ours would."""
+    source = Path(__file__).resolve().parents[3] / _OPEN_MODULE
+    _write_ratchet_probe(repo, source.read_text(), _OPEN_MODULE)
+    probe = _BASE_PROBE.replace("handler(value: dict[str, Any])", f"handler(value: {name})")
+    _write_ratchet_probe(repo, f"from elspeth.contracts.open_mappings import {name}\n{probe}")
+    (repo / "config/cicd/contracts-whitelist.yaml").write_text("allowed_dict_patterns: []\n")
+    _repin_ratchet_head(repo, base)
+
+
+@pytest.mark.parametrize("name", sorted(OPEN_TYPES.values()))
+@pytest.mark.parametrize("recorded", [0, 1, 2], ids=["unrecorded", "exact", "one-too-many"])
+def test_open_type_count_is_exact_in_both_directions(tmp_path: Path, ratchet_base: str, name: str, recorded: int) -> None:
+    """A contract of ours cannot leave the count by taking the name of an open type."""
+    _write_open_policy(tmp_path, *([_open_entry(name, recorded)] if recorded else []))
+    _move_handler_into(tmp_path, ratchet_base, name)
+
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == (0 if recorded == 1 else 1), result.stdout + result.stderr
+    drift = f"Open type count: {_RATCHET_FILE}: {name} (recorded {recorded}, live 1)"
+    assert (drift in result.stdout) is (recorded != 1)
+    assert OPEN_TYPE_LIMIT in result.stdout
+
+
+def test_open_type_count_holds_against_a_base_that_already_has_the_use(tmp_path: Path, ratchet_base: str) -> None:
+    """Dropping a recorded use later is red too, although it is no addition against the base."""
+    _write_open_policy(tmp_path, _open_entry("PluginOptions"))
+    _move_handler_into(tmp_path, ratchet_base, "PluginOptions")
+    base = _ratchet_git(tmp_path, "rev-parse", "HEAD")
+    _write_ratchet_probe(tmp_path, _BASE_PROBE.replace("def handler(value: dict[str, Any]) -> None: ...\n", ""))
+    _repin_ratchet_head(tmp_path, base)
+
+    result = _ratchet_cli(tmp_path, "--census-base", base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{_RATCHET_FILE}: PluginOptions (recorded 1, live 0)" in result.stdout
+
+
+def test_open_type_uses_outside_the_ratchet_scope_are_counted(tmp_path: Path, ratchet_base: str) -> None:
+    _write_open_policy(tmp_path, _open_entry("PluginOptions"))
+    _move_handler_into(tmp_path, ratchet_base, "PluginOptions")
+    outside = "src/elspeth/engine/probe.py"
+    _write_ratchet_probe(
+        tmp_path, "from elspeth.contracts.open_mappings import PluginOptions as P\ndef read(value: list[P]) -> None: ...\n", outside
+    )
+    _repin_ratchet_head(tmp_path, ratchet_base)
+
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"{outside}: PluginOptions (recorded 0, live 1)" in result.stdout
+
+
+def test_two_kinds_of_data_under_one_open_type_add_up() -> None:
+    policy = {"open_types": [_open_entry("UnparsedObject", 2), _open_entry("UnparsedObject", 1, data="Uploaded file")]}
+    assert _parse_open_type_counts(policy, _RATCHET_CONFIG) == {(_RATCHET_FILE, "UnparsedObject"): 3}
+
+
+@pytest.mark.parametrize("change", [{"data": " "}, {"reason": ""}, {"count": 0}, {"count": True}, {"type": "Options"}, {"note": "x"}])
+def test_open_type_entry_says_whose_data_and_why(change: dict[str, str | int]) -> None:
+    policy = {"open_types": [_open_entry("PluginOptions", **change)]}
+    with pytest.raises(ValueError, match="open_types entry 1"):
+        _parse_open_type_counts(policy, _RATCHET_CONFIG)
+
+
+@pytest.mark.parametrize("recorded", [1, 2], ids=["exact", "one-too-many"])
+def test_owed_site_passes_only_with_its_exact_count(tmp_path: Path, ratchet_base: str, recorded: int) -> None:
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM)
+    _write_ratchet_policy(tmp_path, owed=[_owed_entry(recorded)])
+    _repin_ratchet_head(tmp_path, ratchet_base, allow_added=True)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == recorded - 1, result.stdout + result.stderr
+    if recorded == 1:
+        assert f"{_RATCHET_SCOPE}: 3 = 1 + 0 + 2" in result.stdout
+    assert RATCHET_SCOPE_LIMIT in result.stdout
+    assert STORED_OBJECT_RULE in result.stdout
+
+
+def _owed(policy: dict[str, list[_Entry]]) -> Counter[CensusIdentity]:
+    return _parse_places(policy, "owed", ("data", "closes_with"), _RATCHET_CONFIG)
+
+
+@pytest.mark.parametrize("change", [{"data": " "}, {"closes_with": ""}, {"form": "PluginOptions"}, {"form": "dict"}, {"reason": "x"}])
+def test_owed_entry_says_whose_record_and_what_closes_it(change: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="owed entry 1"):
+        _owed({"owed": [_owed_entry(**change)]})
+
+
+def test_owed_entry_lists_the_places_of_one_record() -> None:
+    """The places add up, an entry without a place is refused, and no place is listed twice."""
+    entry = _owed_entry()
+    both = {**entry, "sites": [*entry["sites"], *_owed_entry(2, context="other")["sites"]]}
+    assert _owed({"owed": [both]}).total() == 3
+    with pytest.raises(ValueError, match="at least one site"):
+        _owed({"owed": [{**entry, "sites": []}]})
+    with pytest.raises(ValueError, match="repeated site"):
+        _owed({"owed": [entry, entry]})
+
+
+@pytest.mark.parametrize(
+    ("file", "source", "position", "form"),
+    [
+        (_RATCHET_FILE, "def added(value: dict[str, JsonValue]) -> None: ...", "param:value", JSON_FORM),
+        (_RATCHET_FILE, "def added(value: list[JsonValue]) -> None: ...", "param:value", BARE_JSON_FORM),
+        (_RATCHET_FILE, "def added(value: Any) -> None: ...", "param:value", "erasure:Any"),
+        (_RATCHET_FILE, "class added:\n    value: Any", "annassign:value", "erasure:Any"),
+        (_RATCHET_FILE, "def added(value: Any | None) -> None: ...", "param:value", NESTED_FORM),
+        (_RATCHET_FILE, "type Loose = list[Any]\ndef added(value: Loose) -> None: ...", "param:value", NESTED_FORM),
+        (_RATCHET_FILE, "def added(value: Callable[[], Any]) -> None: ...", "param:value", CALLABLE_FORM),
+        (_RATCHET_FILE, "def added(value: int) -> int:\n    return cast(Any, value)", CAST_POSITION, "erasure:Any"),
+        (_RATCHET_FILE, "def added(value: int) -> int:\n    return cast(dict[str, Any], value)", CAST_POSITION, "dict[str, Any]"),
+        (_RATCHET_FILE, "type Own = list[Own] | str\ndef added(value: Own) -> None: ...", "param:value", BARE_JSON_FORM),
+        (_RATCHET_FILE, "class added(dict[str, Any]): ...", BASE_POSITION, "dict[str, Any]"),
+        (_RATCHET_FILE, "def added(held) -> None:\n    held.value['kind']", READ_POSITION, KEY_READ_FORM),
+    ],
+    ids=[
+        "json-mapping",
+        "json-in-a-list",
+        "bare",
+        "bare-field",
+        "nested",
+        "behind-an-alias",
+        "callable",
+        "cast-to-any",
+        "cast-to-a-mapping",
+        "json-under-a-name-of-ours",
+        "base-class",
+        "key-read",
+    ],
+)
+def test_each_way_past_the_soft_count_is_red_until_it_is_owed(
+    tmp_path: Path, ratchet_base: str, file: str, source: str, position: str, form: str
+) -> None:
+    way = file.replace("probe.py", "way.py")
+    _write_ratchet_probe(tmp_path, f"from typing import Any, Mapping\n{source}\n", way)
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    red = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert red.returncode == 1, red.stdout + red.stderr
+    assert f"added {position} {form} (needs an entry for 1)" in red.stdout
+
+    _write_ratchet_policy(tmp_path, owed=[_owed_entry(file=way, position=position, form=form)])
+    settled = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert settled.returncode == 0, settled.stdout + settled.stderr
+
+
+_SCOPE_LINES = (
+    "src/elspeth/composer_mcp/",
+    "src/elspeth/contracts/composer",
+    "src/elspeth/contracts/prompt_guard",
+    "src/elspeth/web/catalog/",
+    "src/elspeth/web/composer/",
+    "src/elspeth/web/execution/",
+    "src/elspeth/web/interpretation_state",
+    "src/elspeth/web/plugin_policy/",
+    "src/elspeth/web/preferences/",
+    "src/elspeth/web/sessions/",
+    "src/elspeth/web/shareable_reviews/",
+)
+
+
+def test_the_tracked_scope_is_the_one_checked_here() -> None:
+    project = Path(__file__).resolve().parents[3]
+    assert sorted(yaml.safe_load((project / _RATCHET_CONFIG).read_text())["scope"]) == list(_SCOPE_LINES)
+
+
+@pytest.mark.parametrize("line", _SCOPE_LINES)
+def test_every_scope_line_holds_its_files(tmp_path: Path, ratchet_base: str, line: str) -> None:
+    """A new open place under any line is red, and the line itself cannot be dropped."""
+    _write_ratchet_policy(tmp_path, scope=list(_SCOPE_LINES))
+    base = _ratchet_commit(tmp_path, "fixture base with the tracked scope", ratchet_base)
+    inside = f"{line}inside.py" if line.endswith("/") else f"{line}.py"
+    _write_ratchet_probe(tmp_path, "from typing import Any\ndef added(value: Any) -> None: ...\n", inside)
+    head = _repin_ratchet_head(tmp_path, base)
+    red = _ratchet_cli(tmp_path, "--census-base", base)
+    assert red.returncode == 1, red.stdout + red.stderr
+    assert f"Unexplained addition: {inside}: added param:value erasure:Any" in red.stdout
+
+    _write_ratchet_policy(tmp_path, scope=[other for other in _SCOPE_LINES if other != line])
+    dropped = _ratchet_cli(tmp_path, "--census-base", head)
+    assert dropped.returncode == 1, dropped.stdout + dropped.stderr
+    assert f"Scope line removed: {line}" in dropped.stdout
+
+
+@pytest.mark.parametrize(
+    ("annotation", "forms"),
+    [
+        ("Any", ["erasure:Any"]),
+        ("Any | None", [NESTED_FORM]),
+        ("tuple[list[object], object]", [NESTED_FORM, NESTED_FORM]),
+        ("'list[Any]'", [NESTED_FORM]),
+        ("list[Any]", [NESTED_FORM]),
+        ("tuple[Any, ...]", [NESTED_FORM]),
+        ("Sequence[Any]", [NESTED_FORM]),
+        ("dict[int, Any]", [NESTED_FORM]),
+        ("JsonValue | None", [BARE_JSON_FORM]),
+        ("tuple[Any, JsonValue]", [NESTED_FORM, BARE_JSON_FORM]),
+        ("tuple[JsonValue, dict[int, JsonValue], Any]", [NESTED_FORM, BARE_JSON_FORM, BARE_JSON_FORM]),
+        ("Callable[[object], Any]", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("dict[str, Any]", []),
+        ("dict[str, JsonValue]", []),
+        ("Callable[..., Any]", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("Callable[[list[JsonValue]], int] | None", [CALLABLE_FORM]),
+        ("Callable[[Callable[[Any], int]], None]", [CALLABLE_FORM]),
+        ("dict[str, Callable[[object], int]]", [CALLABLE_FORM]),
+        ("Callable[[dict[str, Any]], int]", []),
+        ("Callable[..., int]", [CALLABLE_FORM]),
+        ("tuple[Callable[..., int], Callable[..., bool]]", [CALLABLE_FORM, CALLABLE_FORM]),
+        ("Callable[[tuple[int, ...]], int]", []),
+        ("tuple[int, ...]", []),
+        ("type[Any]", []),
+        ("Literal['Any']", []),
+        ("dict[str, int] | None", []),
+    ],
+)
+def test_open_data_outside_the_mapping_columns_has_a_form(annotation: str, forms: list[str]) -> None:
+    """Mappings with a column of their own are not counted a second time, and a callable is a form of its own."""
+    assert erasure_forms(ast.parse(annotation, mode="eval").body) == forms
+
+
+def test_open_data_is_followed_through_aliases_of_other_modules(tmp_path: Path) -> None:
+    """An alias counts as what it stands for, by import and by module name, and a recursive one ends."""
+    package = tmp_path / "src/elspeth"
+    package.mkdir(parents=True)
+    (package / "names.py").write_text(
+        "from typing import Any\nLoose = Any\ntype Row = tuple[Loose, int]\ntype Tree = tuple[Tree, Tree] | int\ntype Closed = list[int]\n"
+    )
+    (package / "uses.py").write_text(
+        "import elspeth.names as names\nfrom elspeth.names import Closed, Loose as Free, Tree\n"
+        "def f(a: Free, b: names.Row, c: Tree, d: Closed) -> None: ...\n"
+    )
+    sites = build_census(package, SoftAliasIndex(package), include_erasure=True)
+    assert [(site.position, site.form) for site in sites if site.file.endswith("uses.py")] == [
+        ("param:a", NESTED_FORM),
+        ("param:b", NESTED_FORM),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("definitions", "forms"),
+    [
+        ("type Own = str | tuple[Own, ...] | Mapping[str, Own]", [BARE_JSON_FORM]),
+        ("type Own = str | list[Own]", [BARE_JSON_FORM]),
+        ("type Own = str | dict[str, 'Own']", [BARE_JSON_FORM]),
+        ("type Own = str | Part\ntype Part = Sequence[Own]", [BARE_JSON_FORM]),
+        ("type Own = str | tuple[Own, Own]", []),
+        ("type Own = str | None | Own", []),
+        ("type Own = dict[str, list[int]]", []),
+        ("type Own = Callable[[Own], int]", []),
+    ],
+    ids=["frozen-json", "list", "text-mapping", "mutual", "pair", "union", "closed", "callable"],
+)
+def test_an_alias_that_holds_many_of_itself_is_json(tmp_path: Path, definitions: str, forms: list[str]) -> None:
+    """Such a type names no key, whatever its leaves are. A fixed pair of itself is a closed shape."""
+    package = tmp_path / "src/elspeth"
+    package.mkdir(parents=True)
+    (package / "names.py").write_text(f"{definitions}\n")
+    (package / "uses.py").write_text("from elspeth.names import Own\ndef f(a: Own, b: Mapping[str, Own]) -> None: ...\n")
+    sites = build_census(package, SoftAliasIndex(package), include_erasure=True)
+    found = [(site.position, site.form) for site in sites if site.file.endswith("uses.py")]
+    assert found == [(position, form) for position in ("param:a", "param:b") for form in forms]
+
+
+@pytest.mark.parametrize(
+    ("bases", "forms"),
+    [
+        ("dict[str, Any]", ["dict[str, Any]"]),
+        ("list[Any]", [NESTED_FORM]),
+        ("Mapping", ["erasure:Mapping"]),
+        ("object", []),
+        ("dict[str, int]", []),
+    ],
+)
+def test_a_class_that_is_an_open_mapping_is_a_site(tmp_path: Path, bases: str, forms: list[str]) -> None:
+    module = tmp_path / "probe.py"
+    module.write_text(f"class Outer:\n    class Inner({bases}): ...\n")
+    assert census_file(module) == []
+    found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
+    assert found == [("Outer.Inner", BASE_POSITION, form) for form in forms]
+
+
+@pytest.mark.parametrize(
+    ("made_for", "forms"),
+    [("JsonValue", [BARE_JSON_FORM]), ("dict[str, Any]", ["dict[str, Any]"]), ("list[Any]", [NESTED_FORM]), ("int", []), ("Spec", [])],
+)
+def test_a_type_adapter_for_an_open_type_is_a_site(tmp_path: Path, made_for: str, forms: list[str]) -> None:
+    module = tmp_path / "probe.py"
+    module.write_text(f"def read(raw: str) -> int:\n    return TypeAdapter({made_for}).validate_json(raw)\n")
+    assert census_file(module) == []
+    found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
+    assert found == [("read", ADAPTER_POSITION, form) for form in forms]
+
+
+@pytest.mark.parametrize(
+    ("body", "reads"),
+    [
+        ('return held.value["kind"]', True),
+        ('return held.to_wire()["kind"]', True),
+        ('plain = held.to_wire()\n    return plain["kind"]', True),
+        ('plain = held.value if ready else other\n    return plain.get("kind")', True),
+        ('return "kind" in held.value', True),
+        ("return held.value[_KIND_KEY]", True),
+        ("return send(held.value)", False),
+        ("plain = held.to_wire()\n    return send(plain)", False),
+        ("return held.value[name]", False),
+        ('return held.values["kind"]', False),
+        ('plain = dict(held.value)\n    return plain["kind"]', False),
+    ],
+    ids=["value", "to-wire", "local", "either-branch", "membership", "constant", "whole", "whole-local", "any-key", "other-field", "copy"],
+)
+def test_a_fixed_key_read_from_a_holder_is_a_site(tmp_path: Path, body: str, reads: bool) -> None:
+    """The last case is a limit of the check: it does not follow a copy."""
+    module = tmp_path / "probe.py"
+    module.write_text(f"def outer(held, other, ready, name):\n    {body}\n")
+    assert census_file(module) == []
+    found = [(site.context, site.position, site.form) for site in census_file(module, include_erasure=True)]
+    assert found == ([("outer", READ_POSITION, KEY_READ_FORM)] if reads else [])
+
+
+def test_a_key_read_carries_the_name_of_the_function_that_reads(tmp_path: Path) -> None:
+    module = tmp_path / "probe.py"
+    module.write_text(
+        "class Owner:\n    def outer(self, held):\n        plain = held.value\n"
+        '        def inner():\n            return plain["a"], plain["b"]\n        return inner\n'
+    )
+    assert [site.context for site in census_file(module, include_erasure=True)] == ["Owner.outer.inner"] * 2
+
+
+def test_every_read_of_a_fixed_key_stands_on_a_list(tmp_path: Path, ratchet_base: str) -> None:
+    """One more read is red, also in a function that is already listed, and so is an entry without its read."""
+    read = {"position": READ_POSITION, "form": KEY_READ_FORM, "context": "reader"}
+
+    def check(reads: int, *reasons: _Entry, owed: list[_Entry] | None = None) -> subprocess.CompletedProcess[str]:
+        body = "".join(f"    held.value['key{number}']\n" for number in range(reads))
+        _write_ratchet_probe(tmp_path, f"{_BASE_PROBE}def reader(held) -> None:\n{body}")
+        _write_ratchet_policy(tmp_path, *reasons, owed=owed or [])
+        return _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+
+    assert check(2, _ratchet_reason(2, **read)).returncode == 0
+    assert check(2, owed=[_owed_entry(2, **read)]).returncode == 0
+    assert check(2, _ratchet_reason(1, **read), owed=[_owed_entry(1, **read)]).returncode == 0
+    more = check(3, _ratchet_reason(2, **read))
+    assert more.returncode == 1 and f"{_RATCHET_FILE}: reader read key read (needs an entry for 1)" in more.stdout
+    gone = check(1, _ratchet_reason(2, **read))
+    assert gone.returncode == 1 and "(owed 0, with a reason 2, live 1)" in gone.stdout
+
+
+def test_census_ratchet_counts_a_new_site_behind_a_type_statement(tmp_path: Path, ratchet_base: str) -> None:
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + "type Hidden = dict[str, Any]\ndef added(value: Hidden) -> None: ...\n")
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Unexplained addition" in result.stdout and "added param:value dict[str, Any]" in result.stdout
+
+
+def test_open_types_are_the_ones_the_census_names() -> None:
+    """Each named type exists in the module the census reads, and nothing else there is a type."""
+    project = Path(__file__).resolve().parents[3]
+    tree = ast.parse((project / _OPEN_MODULE).read_text())
+    defined = {("elspeth.contracts.open_mappings", node.name.id) for node in tree.body if isinstance(node, ast.TypeAlias)}
+    assert defined == set(OPEN_TYPES)

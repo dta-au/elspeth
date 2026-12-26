@@ -39,7 +39,7 @@ from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.literal_values import literal_values
-from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.contracts.schema import FieldDefinition
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
@@ -52,7 +52,6 @@ _MAX_ROWS: Final[int] = 100
 SourceKind = Literal["csv", "jsonl", "json", "text", "unknown"]
 
 InferredType = Literal["int", "float", "bool", "str", "null"]
-DeclaredFieldSpec = str | Mapping[str, Any]
 SOURCE_INSPECTION_INTEGRITY_ERRORS = (BlobContentMissingError, BlobIntegrityError)
 
 
@@ -1298,79 +1297,9 @@ def facts_from_dict(d: Mapping[str, Any]) -> SourceInspectionFacts:
         raise InvariantError(f"facts_from_dict: malformed record {d!r}") from exc
 
 
-@trust_boundary(
-    tier=3,
-    source="declared field spec from external / LLM-authored composer source options (str form or Mapping form)",
-    source_param="field",
-    suppresses=("R5",),
-    invariant="raises ValueError when a Mapping field spec carries a non-str 'name'; never coerces",
-    test_ref="tests/unit/web/composer/test_source_inspection.py::TestDeclaredFieldName::test_non_str_name_raises",
-    test_fingerprint="31ed5061e5b5a8994074e3c87f706605707d195c23d00d2456049933aa4fd745",
-)
-def _declared_field_name(field: DeclaredFieldSpec) -> str | None:
-    # ``DeclaredFieldSpec = str | Mapping[str, Any]`` is a first-party union
-    # over the two composer field-spec authoring shapes. ``isinstance(field,
-    # str)`` is union-type discrimination on that typed sum (selecting the
-    # string-spec arm vs the Mapping-spec arm), which is the permitted form —
-    # not a defensive shape-probe on our own data.
-    #
-    # In the Mapping arm there are two distinct, legitimate cases that both
-    # legitimately yield no name:
-    #   * the YAML single-key form ``{"id": "int"}`` carries no "name" key at
-    #     all (the name is the key, recovered elsewhere) — honest absence, the
-    #     caller drops the entry.
-    #   * an explicit ``{"name": ...}`` spec MUST carry a ``str`` name; every
-    #     authoring path is validated by ``FieldDefinition.parse`` /
-    #     ``_normalize_field_spec`` at the config-loading boundary, which RAISE
-    #     on a non-str name. A non-str name reaching here is therefore an
-    #     upstream-validation invariant break, not recoverable input — assert it
-    #     offensively rather than silently skipping it behind an isinstance
-    #     guard (the judge's mandated remedy: validate at the boundary or assert
-    #     here; never wrap each access in an isinstance-skip). Never coerce.
-    if isinstance(field, str):
-        name = field.split(":", 1)[0].strip()
-        return name or None
-    # The YAML single-key form ``{"id": "int"}`` carries no "name" key at all
-    # (the name is the key, recovered elsewhere) — honest absence, the caller
-    # drops the entry. Test membership directly rather than masking the absence
-    # behind ``field.get("name")``.
-    if "name" not in field:
-        return None
-    name_raw = field["name"]
-    if name_raw is None:
-        return None
-    if type(name_raw) is not str:
-        raise ValueError(f"declared field spec 'name' must be str when present; got {type(name_raw).__name__}")
-    name = name_raw.strip()
-    return name or None
-
-
-@trust_boundary(
-    tier=3,
-    source="declared field spec from external / LLM-authored composer source options (str form or Mapping form)",
-    source_param="field",
-    suppresses=("R1", "R5"),
-    invariant="raises ValueError when a Mapping field spec carries a non-bool 'required' flag; never coerces",
-    test_ref="tests/unit/web/composer/test_source_inspection.py::TestDeclaredFieldIsRequiredBoundary::test_rejects_non_bool_required_flag",
-    test_fingerprint="7cfd5b89542cfb57906389e828fe42fec6b6266a08e4ab0ac80d791794c11eeb",
-)
-def _declared_field_is_required(field: DeclaredFieldSpec) -> bool:
-    if isinstance(field, str):
-        parts = field.split(":", 1)
-        if len(parts) != 2:
-            return True
-        return not parts[1].strip().endswith("?")
-    required = field.get("required")
-    if required is None:
-        return True
-    if type(required) is not bool:
-        raise ValueError(f"field spec required flag must be bool when present; got {type(required).__name__}")
-    return required
-
-
 def derive_extra_column_risk(
     facts: SourceInspectionFacts,
-    declared_fields: tuple[DeclaredFieldSpec, ...] | None,
+    declared_fields: tuple[FieldDefinition, ...] | None,
     *,
     field_mapping: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
@@ -1387,7 +1316,7 @@ def derive_extra_column_risk(
     # headers resolved through the same normalization the source applies,
     # against declared names verbatim. Case-folding here hid exactly the
     # mismatch this check exists to flag — the runtime never folds case.
-    declared = {name for field in declared_fields if (name := _declared_field_name(field)) is not None}
+    declared = {field.name for field in declared_fields}
     resolved_headers = _runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
     missing = tuple(h for h in resolved_headers if h not in declared)
     return missing
@@ -1395,7 +1324,7 @@ def derive_extra_column_risk(
 
 def derive_required_header_mismatch_risk(
     facts: SourceInspectionFacts,
-    declared_fields: tuple[DeclaredFieldSpec, ...] | None,
+    declared_fields: tuple[FieldDefinition, ...] | None,
     *,
     field_mapping: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
@@ -1405,12 +1334,7 @@ def derive_required_header_mismatch_risk(
     if facts.source_kind == "csv" and facts.runtime_headers is None:
         return ()
 
-    required_names: list[str] = []
-    for field in declared_fields:
-        name = _declared_field_name(field)
-        if name is not None and _declared_field_is_required(field):
-            required_names.append(name)
-
+    required_names = [field.name for field in declared_fields if field.required]
     if not required_names:
         return ()
 

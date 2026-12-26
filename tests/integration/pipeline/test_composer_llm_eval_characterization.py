@@ -43,7 +43,7 @@ from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer import yaml_generator as composer_yaml_generator
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError, ToolCallCapEvidence
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.redaction import (
     REDACTED_UNKNOWN_RESPONSE_FIELD,
@@ -943,7 +943,7 @@ async def test_cl_pp_12_tool_call_cap_exceeded_writes_no_rows_and_counts(
         await _run_one_turn_for_characterization(service, llm=llm, session_id=session_id)
 
     assert exc_info.value.reason == "tool_call_cap_exceeded"
-    assert exc_info.value.evidence == {"observed": 17, "cap": 16}
+    assert exc_info.value.evidence == ToolCallCapEvidence(observed=17, cap=16)
     assert execute_calls == 0
     assert observed_value(telemetry.tool_call_cap_exceeded_total) == 1
     assert _chat_rows(sessions_service, session_id=session_id) == []

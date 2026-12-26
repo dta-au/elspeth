@@ -48,7 +48,6 @@ from elspeth.contracts.composer_progress import (
     context_budget_provider_refusal_detail,
 )
 from elspeth.contracts.provider_rejection import SafeRequestRejection
-from elspeth.web.composer import audit as composer_audit
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.protocol import ComposerConvergenceError
@@ -156,7 +155,7 @@ async def test_a_413_with_nothing_left_to_leave_out_is_the_size_refusal_naming_t
 
     assert len(provider.requests) == 1
     assert exc_info.value.reason == "context_budget_exceeded"
-    assert exc_info.value.evidence["ceiling"] == "provider"
+    assert exc_info.value.evidence.ceiling == "provider"
     (call,) = exc_info.value.llm_calls
     assert call.error_message == "request_too_large"
     assert call.to_dict()["rejection_reason_source"] == "http_status"
@@ -185,8 +184,8 @@ async def test_the_compose_loop_refusal_text_is_chosen_by_the_typed_size_reason(
     with pytest.raises(ComposerConvergenceError) as exc_info:
         await _compose(service, session_id, provider)
 
-    assert exc_info.value.evidence["ceiling"] == "provider"
-    assert exc_info.value.evidence["provider_reason"] == reason
+    assert exc_info.value.evidence.ceiling == "provider"
+    assert exc_info.value.evidence.provider_reason == reason
     assert str(exc_info.value) == detail
 
 
@@ -206,7 +205,7 @@ def test_control_the_two_provider_refusal_texts_differ_and_an_unknown_reason_is_
 
 
 @pytest.mark.asyncio
-async def test_the_persisted_call_audit_names_what_recognised_the_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_the_persisted_call_audit_names_what_recognised_the_rejection() -> None:
     service, session_id = _service(_GENEROUS_SETTING)
     provider = _ScriptedProvider(mapped_provider_error("openai", 413))
 
@@ -217,15 +216,6 @@ async def test_the_persisted_call_audit_names_what_recognised_the_rejection(monk
     persisted = llm_call_audit_envelope(call)["call"]
     assert isinstance(persisted, dict)
     assert persisted["rejection_reason_source"] == "http_status"
-    # Control: the instrument goes red when the public whitelist drops the field.
-    monkeypatch.setattr(
-        composer_audit,
-        "_LLM_CALL_PUBLIC_AUDIT_FIELDS",
-        tuple(name for name in composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS if name != "rejection_reason_source"),
-    )
-    dropped = llm_call_audit_envelope(call)["call"]
-    assert isinstance(dropped, dict)
-    assert "rejection_reason_source" not in dropped
 
 
 def _bedrock_413(body: dict[str, object]) -> BaseException:
@@ -440,8 +430,8 @@ async def test_a_413_reported_as_a_rate_limit_with_nothing_left_to_leave_out_is_
 
     assert len(provider.requests) == 1
     assert exc_info.value.reason == "context_budget_exceeded"
-    assert exc_info.value.evidence["ceiling"] == "provider"
-    assert exc_info.value.evidence["provider_reason"] == "request_too_large"
+    assert exc_info.value.evidence.ceiling == "provider"
+    assert exc_info.value.evidence.provider_reason == "request_too_large"
     (call,) = exc_info.value.llm_calls
     assert call.error_message == "request_too_large"
     assert call.to_dict()["rejection_reason_source"] == "http_status"

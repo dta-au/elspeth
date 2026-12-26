@@ -40,13 +40,13 @@ class VisibilityPredicate(TypedDict):
     """Conditional-visibility predicate for a ``KnobField``.
 
     ``field`` must reference an earlier-declared ``KnobField`` in the same
-    ``KnobSchema``. ``equals`` is an exact value match against current form
+    ``KnobSchema``. ``equals`` is an exact text match against current form
     state. No other keys are permitted; invalid predicates raise
     ``KnobSchemaLoweringError`` at catalog load.
     """
 
     field: str
-    equals: Any
+    equals: str
 
 
 _PREDICATE_KEYS: frozenset[str] = frozenset({"field", "equals"})
@@ -82,13 +82,6 @@ class KnobField(TypedDict):
 
 class KnobSchema(TypedDict):
     fields: list[KnobField]
-
-
-class SchemaFormPayload(TypedDict):
-    mode: Literal["plugin_options"]
-    plugin: str
-    knobs: KnobSchema
-    prefilled: dict[str, object]
 
 
 class KnobSchemaLoweringError(Exception):
@@ -444,7 +437,10 @@ def _attach_required_when(field: KnobField, info: FieldInfo) -> None:
     target = predicate["field"]
     if type(target) is not str or not target:
         raise TypeError(f"json_schema_extra['composer_required_when']['field'] must be a non-empty str, got {target!r}")
-    field["required_when"] = {"field": target, "equals": predicate["equals"]}
+    expected = predicate["equals"]
+    if type(expected) is not str:
+        raise TypeError(f"json_schema_extra['composer_required_when']['equals'] must be a str, got {expected!r}")
+    field["required_when"] = {"field": target, "equals": expected}
 
 
 def lower_model_to_knob_schema(

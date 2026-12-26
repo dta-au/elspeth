@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast, final
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, cast, final
 from uuid import UUID
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
@@ -81,7 +81,7 @@ from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
 if TYPE_CHECKING:
     from elspeth.contracts.blobs import BlobRecord
-    from elspeth.web.composer.state import CompositionState
+    from elspeth.web.composer.state import CompositionState, NodeSpec
     from elspeth.web.execution.schemas import ValidationResult
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -103,6 +103,28 @@ class _InterpretationHashDomainV2Payload(TypedDict):
     model_version: str | None
     provider: str | None
     composer_skill_hash: str | None
+
+
+class _ReviewRequirementIdentity(TypedDict):
+    """The part of a pending review row that says what the review is about."""
+
+    id: str
+    kind: str
+    user_term: str
+    draft: str
+
+
+class _ReviewedContentIdentity(TypedDict):
+    """What one interpretation event reviews; ``stable_hash`` of it is the identity. The kind decides the last four keys."""
+
+    version: Literal[1]
+    kind: str
+    affected_node_id: str
+    user_term: str
+    requirement: NotRequired[_ReviewRequirementIdentity]
+    artifact_hash: NotRequired[str]
+    prompt_structure_hash: NotRequired[str]
+    legacy_prompt_hash: NotRequired[str]
 
 
 def _interpretation_hash_domain_v2(
@@ -218,7 +240,7 @@ def _find_interpretation_review_node(
     raise InterpretationNodeMissingError(f"{context}: node {affected_node_id!r} is not present in the composition state's nodes")
 
 
-def _node_specs_from_state_record(state_record: CompositionStateRecord) -> tuple[Any, ...]:
+def _node_specs_from_state_record(state_record: CompositionStateRecord) -> tuple[NodeSpec, ...]:
     from elspeth.web.composer.state import NodeSpec
 
     return tuple(NodeSpec.from_dict(deep_thaw(node)) for node in state_record.nodes or ())
@@ -229,7 +251,7 @@ def _find_node_spec_from_state_record(
     *,
     affected_node_id: str,
     context: str,
-) -> tuple[Any, tuple[Any, ...]]:
+) -> tuple[NodeSpec, tuple[NodeSpec, ...]]:
     all_nodes_spec = _node_specs_from_state_record(state_record)
     target = next((n for n in all_nodes_spec if n.id == affected_node_id), None)
     if target is None:
@@ -335,7 +357,7 @@ def _review_requirement_identity(
     kind: InterpretationKind,
     user_term: str,
     context: str,
-) -> Mapping[str, str]:
+) -> _ReviewRequirementIdentity:
     requirements, matching_index = _matching_pending_requirement_index(
         options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None,
         kind=kind,
@@ -436,7 +458,7 @@ def _reviewed_content_identity(
     unchanged.
     """
 
-    domain: dict[str, Any] = {
+    domain: _ReviewedContentIdentity = {
         "version": 1,
         "kind": kind.value,
         "affected_node_id": affected_node_id,
@@ -1592,7 +1614,7 @@ def _resolve_source_data_contract(
             "(explicit schema.fields, non-observed mode, or malformed schema block)"
         )
 
-    requirement_row: dict[str, Any] = {
+    requirement_row: InterpretationRequirement = {
         "id": f"source-data-contract-{source_name}",
         "kind": InterpretationKind.SOURCE_DATA_CONTRACT.value,
         "user_term": user_term.strip(),
@@ -1606,7 +1628,7 @@ def _resolve_source_data_contract(
     # Validated accessor, not a hand walk: a malformed persisted row is a
     # Tier-1 audit anomaly and crashes here rather than being coerced.
     parsed_rows = parse_interpretation_requirements(options)
-    requirements: list[dict[str, Any]] = [dict(row) for row in parsed_rows] if parsed_rows is not None else []
+    requirements = list(parsed_rows) if parsed_rows is not None else []
     replaced = False
     for index, existing in enumerate(requirements):
         if InterpretationKind(existing["kind"]) is InterpretationKind.SOURCE_DATA_CONTRACT:

@@ -101,7 +101,7 @@ class _BlobMetadataEvaluation:
     aggregate_binding_count: int = 0
 
 
-def _discover_blob_content_refs(config: dict[str, Any]) -> list[BlobInlineRef]:
+def _discover_blob_content_refs(config: Mapping[str, object]) -> list[BlobInlineRef]:
     """Return inline-content refs from a YAML-shaped config dict.
 
     The returned field paths use the canonical audit form:
@@ -558,7 +558,7 @@ def _inline_list_index(segment: str, length: int) -> int:
 
 
 def _walk_source(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:
@@ -577,7 +577,7 @@ def _walk_source(
 
 
 def _walk_sources(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:
@@ -599,7 +599,7 @@ def _walk_sources(
 
 
 def _walk_nodes(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:
@@ -623,7 +623,7 @@ def _walk_nodes(
 
 
 def _walk_outputs(
-    config: dict[str, Any],
+    config: Mapping[str, object],
     refs: list[BlobInlineRef],
     malformed: list[tuple[str, str]],
 ) -> None:

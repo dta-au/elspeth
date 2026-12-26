@@ -7,7 +7,7 @@ import hmac
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, TypedDict
 from uuid import UUID
 
 from sqlalchemy import Connection, select
@@ -22,6 +22,7 @@ from elspeth.contracts.blobs import (
 from elspeth.contracts.blobs_inline import BlobContentResolutionError, BlobInlineRef
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.core.blobs_inline import (
     BLOB_INLINE_AGGREGATE_BYTE_CAP,
     BLOB_INLINE_PER_REF_BYTE_CAP,
@@ -56,7 +57,7 @@ class InlinePreflightState:
 
 class _DiscoveryNode(TypedDict):
     name: str
-    options: object
+    options: PluginOptions
 
 
 class _DiscoveryConfig(TypedDict):
@@ -96,7 +97,7 @@ def malformed_inline_blob_marker_paths(config: InlinePreflightState) -> tuple[st
     a value from the options, and these reach an HTTP response.
     """
     try:
-        _discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config)))
+        _discover_blob_content_refs(_inline_discovery_config(config))
     except BlobContentResolutionError as exc:
         return tuple(field_path for field_path, _reason in exc.malformed)
     return ()
@@ -105,7 +106,7 @@ def malformed_inline_blob_marker_paths(config: InlinePreflightState) -> tuple[st
 def inline_blob_refs(config: InlinePreflightState) -> tuple[BlobInlineRef, ...]:
     """Every inline-content binding in ``config``, one per place a file is bound; empty if a marker is malformed."""
     try:
-        return tuple(_discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config))))
+        return tuple(_discover_blob_content_refs(_inline_discovery_config(config)))
     except BlobContentResolutionError:
         return ()
 
@@ -144,7 +145,7 @@ class SessionInlineBlobSnapshot:
 
     def assert_covers(self, config: InlinePreflightState) -> bool:
         """A changed or newly introduced marker must not reuse prior bytes."""
-        return set(_discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config)))).issubset(self.refs)
+        return set(_discover_blob_content_refs(_inline_discovery_config(config))).issubset(self.refs)
 
     def assert_current_rows(self, conn: Connection, *, session_id: UUID) -> None:
         """Recheck metadata on the existing SESSIONS connection, without custody I/O."""
@@ -199,7 +200,7 @@ def prepare_session_inline_blob_snapshot(
     metadata_hint: Callable[[UUID], tuple[str, str | None, int] | None] | None = None,
 ) -> SessionInlineBlobSnapshot | None:
     try:
-        refs = _discover_blob_content_refs(cast(dict[str, Any], _inline_discovery_config(config)))
+        refs = _discover_blob_content_refs(_inline_discovery_config(config))
     except BlobContentResolutionError:
         # Runtime validation reports the malformed field in blob_inline_refs.
         return None

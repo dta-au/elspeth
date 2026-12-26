@@ -196,6 +196,43 @@ def test_reviewed_content_identity_rejects_malformed_requirements() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("kind", "content"),
+    [
+        (InterpretationKind.LLM_PROMPT_TEMPLATE, {}),
+        (InterpretationKind.LLM_MODEL_CHOICE, {"model": "gpt-test"}),
+        (
+            InterpretationKind.VAGUE_TERM,
+            {
+                "prompt_template_parts": [
+                    {"kind": "text", "text": "Rate "},
+                    {"kind": "interpretation_ref", "requirement_id": "row-one"},
+                ]
+            },
+        ),
+    ],
+)
+def test_reviewed_content_identity_changes_with_the_reviewed_row(kind: InterpretationKind, content: dict[str, object]) -> None:
+    row = {"id": "row-one", "kind": kind.value, "user_term": "recent", "status": "pending", "draft": "last 30 days"}
+
+    def identity(changed: dict[str, str]) -> str:
+        return _reviewed_content_identity(
+            _state_record(
+                [_llm_node({"prompt_template": "Rate {{ row.colour }}", **content, INTERPRETATION_REQUIREMENTS_KEY: [{**row, **changed}]})]
+            ),
+            kind=kind,
+            affected_node_id="n1",
+            user_term="recent",
+            context="ctx",
+        )
+
+    reviewed = identity({})
+    assert identity({"display_title": "Another title"}) == reviewed
+    assert identity({"draft": "last 60 days"}) != reviewed
+    if kind is not InterpretationKind.VAGUE_TERM:
+        assert identity({"id": "row-two"}) != reviewed
+
+
 def test_pending_interpretation_plan_rejects_malformed_requirements() -> None:
     state = _state_record([_llm_node({"interpretation_requirements": "not-a-list"})])
     command = SessionPendingInterpretationCommand(

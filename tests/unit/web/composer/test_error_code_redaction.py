@@ -167,6 +167,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("composer/tools/generation.py", "_execute_explain_validation_error", "code"): (_GUIDANCE_CODES, _FUZZY_GUIDANCE_CODES),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "error_text"): (_GUIDANCE_CODES, _EXACT_GUIDANCE_CODES),
     ("composer/tools/generation.py", "_execute_explain_validation_error", "matched_code"): (_GUIDANCE_CODES,),
+    ("composer/tools/generation.py", "_structural_preview_block", "error.error_code"): (_PIPELINE_VALIDATION_ERRORS,),
     ("composer/tools/sessions.py", "_legacy_source_rejection", "header_conflict.error_code"): (
         CodeSlot("composer/tools/sources.py", "_InlineCsvSourceRefusal"),
     ),

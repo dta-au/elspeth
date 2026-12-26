@@ -21,16 +21,14 @@ from __future__ import annotations
 import csv
 import io
 import json
-from types import MappingProxyType
 from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.schema import FieldDefinition
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
     SourceInspectionFacts,
-    _declared_field_is_required,
-    _declared_field_name,
     derive_extra_column_risk,
     derive_required_header_mismatch_risk,
     facts_from_dict,
@@ -38,71 +36,6 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
 )
-
-
-class TestDeclaredFieldIsRequiredBoundary:
-    """Trust-boundary honesty tests for ``_declared_field_is_required``.
-
-    A declared field spec arrives inside external / LLM-authored composer
-    source options (Tier-3): it is either a ``str`` (``"name"`` / ``"name?"``)
-    or a ``Mapping`` carrying an optional ``required`` flag. A non-bool
-    ``required`` flag must be rejected with ``ValueError`` (offensive
-    validation at the boundary), never coerced. Binds the invariant claimed
-    by the ``@trust_boundary(source_param='field', suppresses=('R1','R5'))``
-    decorator.
-    """
-
-    def test_rejects_non_bool_required_flag(self) -> None:
-        with pytest.raises(ValueError, match="required flag must be bool when present"):
-            _declared_field_is_required({"name": "id", "required": "yes"})
-
-    def test_string_spec_optional_suffix(self) -> None:
-        # "name:type?" form — the optional marker follows the type after the colon.
-        assert _declared_field_is_required("email:str?") is False
-        assert _declared_field_is_required("name:str") is True
-        # No colon → treated as required (the suffix only applies to the typed form).
-        assert _declared_field_is_required("email?") is True
-
-    def test_mapping_spec_bool_required(self) -> None:
-        assert _declared_field_is_required({"name": "id", "required": False}) is False
-        assert _declared_field_is_required({"name": "id"}) is True
-
-
-class TestDeclaredFieldName:
-    """``_declared_field_name`` over the ``str | Mapping`` field-spec union.
-
-    The string arm and the two legitimate no-name Mapping cases (the
-    single-key YAML form ``{"col": "type"}`` carrying no ``name`` key, and an
-    empty/whitespace name) return ``None`` so the caller drops the entry. A
-    Mapping spec whose ``name`` is *present but not a str* is an upstream-
-    validation invariant break — every authoring path is parsed by
-    ``FieldDefinition.parse`` / ``_normalize_field_spec`` at the config-
-    loading boundary, which raise on a non-str name — so it is asserted
-    offensively here rather than silently skipped behind an isinstance guard.
-    """
-
-    def test_string_spec_returns_name(self) -> None:
-        assert _declared_field_name("id: int") == "id"
-        assert _declared_field_name("price: float?") == "price"
-
-    def test_named_mapping_spec_returns_name(self) -> None:
-        assert _declared_field_name({"name": "id", "type": "int", "required": True, "nullable": False}) == "id"
-        # The JSON-Schema authoring shape (field_type) is also a str-named Mapping.
-        assert _declared_field_name(MappingProxyType({"name": "price", "field_type": "float"})) == "price"
-
-    def test_single_key_yaml_form_has_no_name_key(self) -> None:
-        # ``{"id": "int"}`` (unquoted YAML form) carries no "name" key — honest
-        # absence, not a malformed name; the caller recovers the name elsewhere.
-        assert _declared_field_name({"id": "int"}) is None
-
-    def test_empty_name_returns_none(self) -> None:
-        assert _declared_field_name({"name": "   "}) is None
-        assert _declared_field_name("   : int") is None
-
-    def test_non_str_name_raises(self) -> None:
-        with pytest.raises(ValueError, match="declared field spec 'name' must be str when present"):
-            _declared_field_name({"name": 123})
-
 
 # --------------------------------------------------------------------------
 # Source-kind detection
@@ -877,6 +810,10 @@ class TestFrozenInvariants:
 # --------------------------------------------------------------------------
 
 
+def _fields(*specs: str) -> tuple[FieldDefinition, ...]:
+    return tuple(FieldDefinition.parse(spec) for spec in specs)
+
+
 class TestDeriveExtraColumnRisk:
     def _facts_with_headers(self, headers: tuple[str, ...]) -> SourceInspectionFacts:
         body = (",".join(headers) + "\n" + ",".join("1" for _ in headers) + "\n").encode()
@@ -888,34 +825,12 @@ class TestDeriveExtraColumnRisk:
 
     def test_all_declared_no_risk(self) -> None:
         f = self._facts_with_headers(("id", "name", "price"))
-        declared = ("id: int", "name: str", "price: float")
-        assert derive_extra_column_risk(f, declared) == ()
-
-    def test_structured_declared_fields_no_risk(self) -> None:
-        f = self._facts_with_headers(("id", "name", "price"))
-        declared = (
-            MappingProxyType({"name": "id", "field_type": "str"}),
-            MappingProxyType({"name": "name", "field_type": "str"}),
-            MappingProxyType({"name": "price", "field_type": "float"}),
-        )
-        assert derive_extra_column_risk(f, declared) == ()
-
-    def test_round_trip_dict_form_no_false_extras(self) -> None:
-        # The to_dict() bridge in compute_proof_diagnostics feeds field specs
-        # in {"name","type","required","nullable"} form. Each carries a str
-        # name, so every declared column is matched and no observed header is a
-        # false "extra".
-        f = self._facts_with_headers(("id", "name", "price"))
-        declared = (
-            {"name": "id", "type": "int", "required": True, "nullable": False},
-            {"name": "name", "type": "str", "required": True, "nullable": False},
-            {"name": "price", "type": "float", "required": True, "nullable": False},
-        )
+        declared = _fields("id: int", "name: str", "price: float")
         assert derive_extra_column_risk(f, declared) == ()
 
     def test_missing_column_returned(self) -> None:
         f = self._facts_with_headers(("id", "name", "price", "extra"))
-        declared = ("id: int", "name: str", "price: float")
+        declared = _fields("id: int", "name: str", "price: float")
         assert derive_extra_column_risk(f, declared) == ("extra",)
 
     def test_normalized_headers_match_declared_names_exactly(self) -> None:
@@ -924,13 +839,13 @@ class TestDeriveExtraColumnRisk:
         # comes from resolution, not case-insensitive comparison — the
         # runtime never folds case (elspeth-3664e213c4).
         f = self._facts_with_headers(("ID", "Name"))
-        declared = ("id: int", "name: str")
+        declared = _fields("id: int", "name: str")
         assert derive_extra_column_risk(f, declared) == ()
 
     def test_no_observed_headers_no_risk(self) -> None:
         f = inspect_blob_content(content=b"plain text\n", filename="x.txt", mime_type="text/plain")
         # text source has no observed_headers
-        assert derive_extra_column_risk(f, ("text: str",)) == ()
+        assert derive_extra_column_risk(f, _fields("text: str")) == ()
 
 
 class TestDeriveRequiredHeaderMismatchRisk:
@@ -942,22 +857,22 @@ class TestDeriveRequiredHeaderMismatchRisk:
             delimiter=",",
             skip_rows=0,
         )
-        assert derive_required_header_mismatch_risk(f, ("url: str",)) == ("url",)
+        assert derive_required_header_mismatch_risk(f, _fields("url: str")) == ("url",)
 
     def test_header_overlap_suppresses_risk(self) -> None:
         f = inspect_blob_content(content=b"URL\nhttps://example.com/a\n", filename="x.csv", mime_type="text/csv")
-        assert derive_required_header_mismatch_risk(f, ("url: str",)) == ()
+        assert derive_required_header_mismatch_risk(f, _fields("url: str")) == ()
 
     def test_normalized_header_overlap_suppresses_risk(self) -> None:
         f = inspect_blob_content(content=b"Customer ID\n123\n", filename="x.csv", mime_type="text/csv")
-        assert derive_required_header_mismatch_risk(f, ("customer_id: str",)) == ()
+        assert derive_required_header_mismatch_risk(f, _fields("customer_id: str")) == ()
 
     def test_field_mapping_overlap_suppresses_risk(self) -> None:
         f = inspect_blob_content(content=b"External ID\n123\n", filename="x.csv", mime_type="text/csv")
         assert (
             derive_required_header_mismatch_risk(
                 f,
-                ("customer_id: str",),
+                _fields("customer_id: str"),
                 field_mapping={"external_id": "customer_id"},
             )
             == ()
@@ -971,7 +886,7 @@ class TestDeriveRequiredHeaderMismatchRisk:
             delimiter=",",
             skip_rows=0,
         )
-        assert derive_required_header_mismatch_risk(f, ("url: str?",)) == ()
+        assert derive_required_header_mismatch_risk(f, _fields("url: str?")) == ()
 
 
 # --------------------------------------------------------------------------
@@ -1302,7 +1217,7 @@ class TestRiskChecksCompareInRuntimeNameSpace:
 
     def test_required_mismatch_flags_mixed_case_declared_fields(self) -> None:
         facts = self._mixed_case_facts()
-        declared = ("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
+        declared = _fields("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
 
         assert derive_required_header_mismatch_risk(facts, declared) == (
             "TicketID",
@@ -1313,7 +1228,7 @@ class TestRiskChecksCompareInRuntimeNameSpace:
 
     def test_extra_column_flags_headers_unmatched_by_mixed_case_declared_fields(self) -> None:
         facts = self._mixed_case_facts()
-        declared = ("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
+        declared = _fields("TicketID: str", "CustomerName: str", "Priority: str", "Summary: str")
 
         assert derive_extra_column_risk(facts, declared) == (
             "ticketid",
@@ -1333,19 +1248,19 @@ class TestRiskChecksCompareInRuntimeNameSpace:
         runtime accepts (json source resolves TicketID -> ticketid)."""
         facts = self._mixed_case_json_facts()
         assert facts.source_kind == "json"
-        declared = ("ticketid: str", "customername: str")
+        declared = _fields("ticketid: str", "customername: str")
 
         assert derive_extra_column_risk(facts, declared) == ()
 
     def test_json_extra_column_flags_undeclared_key_in_resolved_form(self) -> None:
         facts = self._mixed_case_json_facts()
-        declared = ("ticketid: str",)
+        declared = _fields("ticketid: str")
 
         assert derive_extra_column_risk(facts, declared) == ("customername",)
 
     def test_json_required_mismatch_resolves_keys_like_the_runtime(self) -> None:
         facts = self._mixed_case_json_facts()
-        declared = ("ticketid: str", "customername: str")
+        declared = _fields("ticketid: str", "customername: str")
 
         assert derive_required_header_mismatch_risk(facts, declared) == ()
 

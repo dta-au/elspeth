@@ -244,7 +244,7 @@ async def test_control_must_go_content_just_over_the_byte_cap_is_refused_with_th
 
     assert provider.requests == []
     assert exc_info.value.reason == "context_budget_exceeded"
-    assert exc_info.value.evidence["ceiling"] == "bytes"
+    assert exc_info.value.evidence.ceiling == "bytes"
 
 
 @pytest.mark.asyncio
@@ -521,7 +521,7 @@ async def _discovery_run(*, every_plugin: bool, max_prompt_tokens: int, calls: t
         result = await _compose_with_real_tools(service, session_id, provider)
     except ComposerConvergenceError as refusal:
         print(
-            f"MEASURED every_plugin={every_plugin} setting={max_prompt_tokens} REFUSED reason={refusal.reason} evidence={dict(refusal.evidence)}"
+            f"MEASURED every_plugin={every_plugin} setting={max_prompt_tokens} REFUSED reason={refusal.reason} evidence={refusal.evidence}"
         )
         return provider, None
     sizes = _tool_result_sizes(provider.requests[1])

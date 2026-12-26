@@ -109,7 +109,8 @@ def test_corrupt_schema_keyword_is_framework_bug(fragment: dict[str, object]) ->
     [
         {"name": "x", "kind": "text", "required": "yes"},
         {"name": "x", "kind": "text", "required": True, "unexpected": 1},
-        {"name": "x", "kind": "text", "required": True, "visible_when": {"field": "y", "equals": 1, "extra": 2}},
+        {"name": "x", "kind": "text", "required": True, "visible_when": {"field": "y", "equals": 1}},
+        {"name": "x", "kind": "text", "required": True, "visible_when": {"field": "y", "equals": "z", "extra": 2}},
     ],
 )
 def test_corrupt_knob_field_is_framework_bug(field: dict[str, object]) -> None:

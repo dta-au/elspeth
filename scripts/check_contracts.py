@@ -50,6 +50,11 @@ a removal. The exact counting rule is :data:`CENSUS_METHOD`, emitted verbatim
 into the pin file. Re-pin with ``--write-census`` in the same commit that
 changes a soft site.
 
+With ``--census-base`` every open place in the scope folders of
+``config/cicd/soft-mapping-increases.yaml`` must also be owed, have a reason to
+stay open, or count in the number of unsorted places of its file, which may only
+fall. The header of that file defines an open place.
+
 Usage:
     python scripts/check_contracts.py --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
     python scripts/check_contracts.py --census-base REF --no-fail-on-stale
@@ -70,12 +75,12 @@ import os
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, cast
 
 import yaml
 
@@ -1468,14 +1473,38 @@ SOFT_MAPPING_FORMS: Final[tuple[str, ...]] = (
     "MutableMapping[str, Any]",
     "dict[str, object]",
     "Mapping[str, object]",
+    "mapping[str, wider Any]",
+    "PluginOptions",
+    "JsonSchemaNode",
+    "UnparsedObject",
 )
-"""The five soft mapping forms, keyed on container and value type.
+"""Every soft column: five by container and value type, one for an ``Any`` or
+``object`` inside a wider value type, and the three named open types.
 
 ``object``-valued forms are soft here even though check 2 excludes them: they
 force narrowing at every use site instead of at a boundary, which is the shape
 the failed ``Any`` -> ``object`` sweep produced. Counting them is what stops
 that sweep from ever scoring again.
 """
+
+WIDER_FORM: Final = "mapping[str, wider Any]"
+"""``Any`` or ``object`` inside the value type: ``dict[str, Any | None]``, ``Mapping[str, list[Any]]``."""
+
+OPEN_TYPES: Final[dict[tuple[str, str], str]] = {
+    ("elspeth.contracts.open_mappings", name): name for name in ("PluginOptions", "JsonSchemaNode", "UnparsedObject")
+}
+"""The named types for a mapping whose keys ELSPETH does not own.
+
+Each counts in its own column and stays in the ``soft`` total. The policy file
+records the exact number of uses per file and name, with whose data it is and
+why ELSPETH does not own its shape, so a record of ours cannot take an open
+name without turning the gate red.
+"""
+
+JSON_FORM: Final = "mapping[str, JsonValue]"
+"""Shown in its own column, outside the ``soft`` total. It is stricter than
+``Any`` but not a closed contract, so a swap into it is visible and is not
+progress."""
 
 BOUNDARY_COLUMN: Final = "boundary"
 
@@ -1484,7 +1513,10 @@ CENSUS_METHOD: Final = (
     "annotation (unions, Optional and container wrappers included, each occurrence counted) on any "
     "function parameter (positional-only, ordinary, *args, keyword-only, **kwargs), any return, and any "
     "AnnAssign at module, class or function scope, in every parseable .py file under src/elspeth "
-    "including contracts/; module-level dict[str, Any] aliases resolved by import through DictAliasIndex. "
+    "including contracts/. A module-level alias (assignment, TypeAlias or type statement) counts at each use "
+    "as the forms it stands for, through imports, renames, re-exports, module attributes and string "
+    "annotations. Any or object inside a wider value type counts once in its own column, and so does each "
+    "named open type of elspeth.contracts.open_mappings. Mappings of JsonValue are shown but are not soft. "
     "A parameter named as source_param by a @trust_boundary decorator on the same function counts in the "
     "'boundary' column (a boundary conversion scores as a removal), not in its form column. Measured "
     "2,739 soft + 63 boundary occurrences across 386 files at release/0.8.0@e8998f20a, six of them "
@@ -1512,6 +1544,213 @@ _ERASURE_ANNOTATIONS: Final = {
     "typing.Mapping": "erasure:Mapping",
     "collections.abc.Mapping": "erasure:Mapping",
 }
+
+NESTED_FORM: Final = "erasure:nested Any"
+"""``Any`` or ``object`` as data inside a wider annotation: ``Any | None``, ``list[object]``."""
+
+BARE_JSON_FORM: Final = "erasure:JsonValue"
+"""``JsonValue`` as data outside a mapping with text keys: ``JsonValue``, ``list[JsonValue]``."""
+
+CALLABLE_FORM: Final = "erasure:open callable"
+"""A callable that takes or returns ``Any``, ``object`` or ``JsonValue``, or takes ``...``: a value passed through it loses its type."""
+
+CAST_POSITION: Final = "cast"
+"""The position of a ``cast`` to one of the open forms. It drops a type where no annotation is written."""
+
+ADAPTER_POSITION: Final = "adapter"
+"""The position of a ``TypeAdapter`` made for an open type: what it returns is open, with or without an annotation."""
+
+BASE_POSITION: Final = "base"
+"""The position of an open mapping that a class inherits from."""
+
+READ_POSITION: Final = "read"
+KEY_READ_FORM: Final = "key read"
+"""A fixed key read out of an argument holder. No annotation shows it. See :func:`iter_key_reads`."""
+
+LISTED_FORMS: Final = frozenset(
+    {*SOFT_MAPPING_FORMS, JSON_FORM, *_ERASURE_ANNOTATIONS.values(), NESTED_FORM, BARE_JSON_FORM, CALLABLE_FORM, KEY_READ_FORM}
+) - frozenset(OPEN_TYPES.values())
+"""The forms of an open place, which is owed, has a reason or is not sorted. Open types are counted per file instead."""
+
+OPEN_NAMES: Final = ("Any", "JsonValue", "object")
+"""The names an open value is written with. An import may not rename them, because the count goes by name."""
+
+
+type SoftForms = tuple[str, ...]
+
+
+class SoftAliasIndex:
+    """What each module-level name stands for, in soft forms.
+
+    ``DictAliasIndex`` above serves check 2 and keeps its narrower, pinned
+    scope. The census must not lose a site to a new name, so this index follows
+    all three alias spellings, imports with and without ``as``, re-exports and
+    ``module.Name``. Aliases bound inside a function or class are not followed.
+    """
+
+    def __init__(self, src_dir: Path, *, sources: Mapping[Path, str] | None = None) -> None:
+        self._src_dir = src_dir
+        self._aliases: dict[str, dict[str, ast.expr]] = {}
+        self._imports: dict[str, dict[str, tuple[str, str | None]]] = {}
+        self._resolved: dict[tuple[str, str], SoftForms] = {}
+        self._json_like: dict[tuple[str, str], bool] = {}
+        for py_file in src_dir.rglob("*.py") if sources is None else sources:
+            tree = _parse_census_source(py_file, None if sources is None else sources[py_file])
+            if tree is not None:
+                module = DictAliasIndex._module_name(py_file, src_dir)
+                self._aliases[module] = _module_aliases(tree)
+                self._imports[module] = _module_imports(tree, module, is_package=py_file.name == "__init__.py")
+
+    def resolver(self, py_file: Path) -> Callable[[ast.expr], SoftForms | None]:
+        """Return the lookup for names written in ``py_file``."""
+        module = DictAliasIndex._module_name(py_file, self._src_dir)
+        return lambda expr: self._lookup(module, expr)
+
+    def _lookup(self, module: str, expr: ast.expr) -> SoftForms | None:
+        dotted = _dotted_name(expr)
+        if dotted is None:
+            return None
+        head, *rest = dotted.split(".")
+        return self._resolve(module, head, tuple(rest))
+
+    def _resolve(self, module: str, head: str, rest: tuple[str, ...]) -> SoftForms | None:
+        """Forms of a name, or ``None`` when it is not an alias this index knows."""
+        owner = self._owner_of(module, head, rest)
+        return None if owner is None else self._forms_of(*owner)
+
+    def _owner_of(self, module: str, head: str, rest: tuple[str, ...]) -> tuple[str, str] | None:
+        """The module and name that define an alias, followed through imports and re-exports."""
+        if head in self._aliases.get(module, {}):
+            return None if rest else (module, head)
+        if head not in self._imports.get(module, {}):
+            return None
+        source, name = self._imports[module][head]
+        path = [source, *([name] if name is not None else []), *rest]
+        # The longest prefix that is a module of this tree owns the rest.
+        for cut in range(len(path) - 1, 0, -1):
+            target = ".".join(path[:cut])
+            if target in self._aliases:
+                return None if target == module else self._owner_of(target, path[cut], tuple(path[cut + 1 :]))
+        return None
+
+    def scope(self, py_file: Path) -> AliasScope:
+        """Return the reader for names written in ``py_file``."""
+        return AliasScope(self, DictAliasIndex._module_name(py_file, self._src_dir))
+
+    def definition(self, module: str, expr: ast.expr) -> tuple[tuple[str, str], ast.expr] | None:
+        """The module, name and written type of an alias, or ``None`` when ``expr`` names no alias of this tree."""
+        dotted = _dotted_name(expr)
+        if dotted is None:
+            return None
+        head, *rest = dotted.split(".")
+        owner = self._owner_of(module, head, tuple(rest))
+        return None if owner is None else (owner, self._aliases[owner[0]][owner[1]])
+
+    def is_json_like(self, owner: tuple[str, str]) -> bool:
+        """Whether an alias holds a list or a mapping of itself: ``JsonValue`` under a name of our own.
+
+        Such a type says nothing about keys, whatever its leaves are. A fixed
+        tuple of itself does, so a binary tree stays closed.
+        """
+        if owner not in self._json_like:
+            self._json_like[owner] = self._holds_many_of(owner, owner[0], self._aliases[owner[0]][owner[1]], False, set())
+        return self._json_like[owner]
+
+    def _holds_many_of(
+        self, target: tuple[str, str], module: str, expr: ast.expr, inside: bool, entered: set[tuple[tuple[str, str], bool]]
+    ) -> bool:
+        expr = _unquoted(expr)
+        if isinstance(expr, ast.Name | ast.Attribute):
+            found = self.definition(module, expr)
+            if found is None:
+                return False
+            owner, definition = found
+            if owner == target:
+                return inside
+            if (owner, inside) in entered:
+                return False
+            entered.add((owner, inside))
+            return self._holds_many_of(target, owner[0], definition, inside, entered)
+        if isinstance(expr, ast.BinOp):
+            return any(self._holds_many_of(target, module, part, inside, entered) for part in (expr.left, expr.right))
+        if not isinstance(expr, ast.Subscript) or _annotation_name(expr.value) in ("Callable", "type", "Literal"):
+            return False
+        parts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
+        fixed = _annotation_name(expr.value) == "tuple" and not any(isinstance(part, ast.Constant) and part.value is ... for part in parts)
+        many = inside or not (fixed or _annotation_name(expr.value) in ("Annotated", "Optional", "Union"))
+        return any(self._holds_many_of(target, module, part, many, entered) for part in parts)
+
+    def _forms_of(self, module: str, name: str) -> SoftForms:
+        key = (module, name)
+        if key in OPEN_TYPES:
+            return (OPEN_TYPES[key],)
+        if key not in self._resolved:
+            self._resolved[key] = ()  # a recursive alias adds nothing through itself
+            self._resolved[key] = tuple(iter_soft_mapping_forms(self._aliases[module][name], lambda expr: self._lookup(module, expr)))
+        return self._resolved[key]
+
+
+@dataclass(frozen=True)
+class AliasScope:
+    """Reads names as one module writes them, to see what an alias stands for."""
+
+    index: SoftAliasIndex
+    module: str
+    entered: frozenset[tuple[str, str]] = frozenset()
+
+    def expand(self, expr: ast.expr) -> tuple[ast.expr, AliasScope] | None:
+        """The definition of an alias with the scope it is written in, or ``None``. A recursive alias ends here."""
+        found = self.index.definition(self.module, expr)
+        if found is None or found[0] in self.entered or found[0] in OPEN_TYPES:
+            return None
+        owner, definition = found
+        return definition, AliasScope(self.index, owner[0], self.entered | {owner})
+
+    def is_json_like(self, expr: ast.expr) -> bool:
+        """Whether ``expr`` names an alias that is ``JsonValue`` under another name."""
+        found = self.index.definition(self.module, expr)
+        return found is not None and self.index.is_json_like(found[0])
+
+
+def _unquoted(expr: ast.expr) -> ast.expr:
+    """The type a string annotation spells, or ``expr`` itself."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        try:
+            return ast.parse(expr.value, mode="eval").body
+        except SyntaxError:
+            return expr
+    return expr
+
+
+def _module_aliases(tree: ast.Module) -> dict[str, ast.expr]:
+    """Module-level names bound to an expression, by any of the three alias spellings."""
+    aliases: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.TypeAlias):
+            aliases[node.name.id] = node.value
+        elif isinstance(node, ast.Assign):
+            aliases.update((target.id, node.value) for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            aliases[node.target.id] = node.value
+    return {name: value for name, value in aliases.items() if isinstance(value, ast.Subscript | ast.BinOp | ast.Name | ast.Attribute)}
+
+
+def _module_imports(tree: ast.Module, module: str, *, is_package: bool) -> dict[str, tuple[str, str | None]]:
+    """Local name -> (module, name), or (module, None) for a plain import."""
+    imports: dict[str, tuple[str, str | None]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports[alias.asname or alias.name.split(".")[0]] = (alias.name if alias.asname else alias.name.split(".")[0], None)
+        elif isinstance(node, ast.ImportFrom):
+            source = node.module or ""
+            if node.level:
+                package = module.split(".")
+                base = package[: len(package) - node.level + is_package]
+                source = ".".join([*base, *([node.module] if node.module else [])])
+            for alias in node.names:
+                imports[alias.asname or alias.name] = (source, alias.name)
+    return imports
 
 
 @dataclass(frozen=True)
@@ -1555,37 +1794,119 @@ def _annotation_name(expr: ast.expr) -> str | None:
     return None
 
 
-def soft_mapping_form(node: ast.AST, aliases: frozenset[str] = frozenset()) -> str | None:
-    """Classify ONE annotation node as a soft mapping form, or ``None``.
+def _no_aliases(expr: ast.expr) -> SoftForms | None:
+    return None
+
+
+def _count_data_of(
+    expr: ast.expr,
+    names: tuple[str, ...],
+    *,
+    enter_mappings: bool = False,
+    aliases: AliasScope | None = None,
+    in_callable: bool = False,
+) -> int:
+    """How often one of ``names`` is reachable as data in ``expr``, also behind an alias.
+
+    Unions and containers are entered. A mapping with a column of its own is
+    not: it is a site of its own. ``Callable`` and ``type`` hold no data, and
+    ``Literal`` no types. With ``in_callable`` only what a ``Callable`` takes
+    or returns is looked at, and arguments written as ``...`` are open too. A recursive alias that is ``JsonValue`` under
+    another name counts as ``JsonValue``.
+    """
+    expr = _unquoted(expr)
+
+    def inside(part: ast.expr, *, scope: AliasScope | None = aliases, callable_only: bool = in_callable) -> int:
+        return _count_data_of(part, names, enter_mappings=enter_mappings, aliases=scope, in_callable=callable_only)
+
+    if isinstance(expr, ast.Name | ast.Attribute):
+        if _annotation_name(expr) in names or ("JsonValue" in names and aliases is not None and aliases.is_json_like(expr)):
+            return int(not in_callable)
+        expanded = aliases.expand(expr) if aliases is not None else None
+        return 0 if expanded is None else inside(expanded[0], scope=expanded[1])
+    if isinstance(expr, ast.BinOp):
+        return inside(expr.left) + inside(expr.right)
+    if isinstance(expr, ast.List):
+        return sum(inside(part) for part in expr.elts)
+    if not isinstance(expr, ast.Subscript):
+        return 0
+    head = _annotation_name(expr.value)
+    parts = expr.slice.elts if isinstance(expr.slice, ast.Tuple) else [expr.slice]
+    if head == "Callable":
+        if not in_callable:
+            return 0
+        unchecked = isinstance(parts[0], ast.Constant) and parts[0].value is ...
+        return unchecked + sum(inside(part, callable_only=False) + inside(part) for part in parts)
+    if head in ("type", "Literal"):
+        return 0
+    if head in _SOFT_CONTAINERS and (not enter_mappings or (not in_callable and soft_mapping_form(expr) is not None)):
+        return 0
+    return sum(inside(part) for part in parts)
+
+
+def _has_loose_value(expr: ast.expr) -> bool:
+    """Whether ``Any`` or ``object`` is reachable as data in a value type."""
+    return _count_data_of(expr, ("Any", "object")) > 0
+
+
+def erasure_forms(annotation: ast.expr, aliases: AliasScope | None = None) -> list[str]:
+    """What an annotation leaves open outside the mapping columns, one entry per open part."""
+    whole = _ERASURE_ANNOTATIONS.get(_dotted_name(annotation) or "")
+    nested = 0 if whole is not None else _count_data_of(annotation, ("Any", "object"), enter_mappings=True, aliases=aliases)
+    json_parts = _count_data_of(annotation, ("JsonValue",), enter_mappings=True, aliases=aliases)
+    callables = _count_data_of(annotation, OPEN_NAMES, enter_mappings=True, aliases=aliases, in_callable=True)
+    return [
+        *([whole] if whole is not None else []),
+        *[NESTED_FORM] * nested,
+        *[BARE_JSON_FORM] * json_parts,
+        *[CALLABLE_FORM] * callables,
+    ]
+
+
+def soft_mapping_form(node: ast.AST) -> str | None:
+    """Classify ONE annotation node as a soft mapping form or a JSON mapping, or ``None``.
 
     ``typing.Mapping`` / ``collections.abc.Mapping`` / bare ``Mapping`` all read
-    as the same container; ``typing.Any`` and ``Any`` as the same value. A name
-    in ``aliases`` is a module-level ``dict[str, Any]`` alias resolved by import.
+    as the same container; ``typing.Any`` and ``Any`` as the same value.
     """
-    if isinstance(node, ast.Name) and node.id in aliases:
-        return "dict[str, Any]"
     if not (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 2):
         return None
     container = _SOFT_CONTAINERS.get(_annotation_name(node.value) or "")
     key_type, value_type = node.slice.elts
     value = _annotation_name(value_type)
-    if container is None or _annotation_name(key_type) != "str" or value not in ("Any", "object"):
+    if container is None or _annotation_name(key_type) != "str":
         return None
-    return f"{container}[str, {value}]"
+    if value in ("Any", "object"):
+        return f"{container}[str, {value}]"
+    if value == "JsonValue":
+        return JSON_FORM
+    return WIDER_FORM if _has_loose_value(value_type) else None
 
 
-def iter_soft_mapping_forms(annotation: ast.expr, aliases: frozenset[str] = frozenset()) -> list[str]:
-    """Every soft form occurring anywhere inside ``annotation``, in source order.
+def iter_soft_mapping_forms(annotation: ast.expr, resolve: Callable[[ast.expr], SoftForms | None] = _no_aliases) -> list[str]:
+    """Every soft form occurring anywhere inside ``annotation``.
 
     Walks the whole expression so a union carrying two soft forms yields two
-    and a wrapper such as ``list[dict[str, Any]]`` yields one — per-occurrence
-    counting is what turns a form-to-form rewrite into a visible swap.
+    and a wrapper such as ``list[dict[str, Any]]`` yields one: per-occurrence
+    counting is what turns a form-to-form rewrite into a visible swap. A name
+    yields the forms it stands for; a string annotation is read as its type.
     """
-    forms: list[str] = []
-    for node in ast.walk(annotation):
-        form = soft_mapping_form(node, aliases)
-        if form is not None:
-            forms.append(form)
+    if isinstance(annotation, ast.Constant):
+        if not isinstance(annotation.value, str):
+            return []
+        try:
+            return iter_soft_mapping_forms(ast.parse(annotation.value, mode="eval").body, resolve)
+        except SyntaxError:
+            return []
+    if isinstance(annotation, ast.Name | ast.Attribute):
+        return list(resolve(annotation) or ())
+    if isinstance(annotation, ast.Subscript) and _annotation_name(annotation.value) == "Literal":
+        return []
+    form = soft_mapping_form(annotation)
+    forms = [] if form is None else [form]
+    for child in ast.iter_child_nodes(annotation):
+        if isinstance(child, ast.expr):
+            forms.extend(iter_soft_mapping_forms(child, resolve))
     return forms
 
 
@@ -1613,14 +1934,73 @@ def _parse_census_source(file_path: Path, source: str | None) -> ast.Module | No
         return None
 
 
+def _is_held_content(expr: ast.expr) -> bool:
+    """Whether ``expr`` is ``x.value`` or ``x.to_wire()``, also as a branch of a conditional expression."""
+    if isinstance(expr, ast.IfExp):
+        return _is_held_content(expr.body) or _is_held_content(expr.orelse)
+    if isinstance(expr, ast.Call):
+        return isinstance(expr.func, ast.Attribute) and expr.func.attr == "to_wire"
+    return isinstance(expr, ast.Attribute) and expr.attr == "value"
+
+
+def _is_fixed_key(expr: ast.expr) -> bool:
+    """A key written as text, or as the name of a constant."""
+    if isinstance(expr, ast.Name):
+        return expr.id.isupper()
+    return isinstance(expr, ast.Constant) and isinstance(expr.value, str)
+
+
+def iter_key_reads(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[ast.expr]:
+    """Every place in ``function`` that reads a fixed key out of ``x.value`` or ``x.to_wire()``.
+
+    A holder says where an open object comes from, not which keys it has. The
+    object is followed through one local without an annotation; an annotated
+    local is a site of its own. Handing the whole object on is no read.
+
+    Not seen: a read from a copy (``dict(x.value)``), from a second local, or
+    in another function that gets the object in a call. Only names are
+    compared, so a local of the same name in a nested function counts too, and
+    so does a key read from a closed record that ``to_wire`` returns.
+    """
+    nodes = list(ast.walk(function))
+    held = {
+        target.id
+        for node in nodes
+        if isinstance(node, ast.Assign) and _is_held_content(node.value)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    for node in nodes:
+        match node:
+            case ast.Subscript(value=source, slice=key):
+                pass
+            case ast.Call(func=ast.Attribute(value=source, attr="get" | "pop" | "setdefault"), args=[key, *_]):
+                pass
+            case ast.Compare(left=key, ops=[ast.In() | ast.NotIn()], comparators=[source]):
+                pass
+            case _:
+                continue
+        if _is_fixed_key(key) and (_is_held_content(source) or (isinstance(source, ast.Name) and source.id in held)):
+            yield node
+
+
+def _outermost_functions(node: ast.AST) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+            yield child
+        else:
+            yield from _outermost_functions(child)
+
+
 def census_file(
     file_path: Path,
-    aliases: frozenset[str] = frozenset(),
+    resolve: Callable[[ast.expr], SoftForms | None] = _no_aliases,
     *,
     source: str | None = None,
     include_erasure: bool = False,
+    aliases: AliasScope | None = None,
 ) -> list[CensusSite]:
-    """Every soft-mapping occurrence, with optional bare parameter and return forms."""
+    """Every soft-mapping occurrence, with casts and the forms outside the mapping columns on request."""
     tree = _parse_census_source(file_path, source)
     if tree is None:
         return []
@@ -1643,12 +2023,10 @@ def census_file(
     sites: list[CensusSite] = []
     relative_path = str(file_path)
 
-    def record(line: int, context: str, position: str, annotation: ast.expr, *, boundary: bool, signature: bool = True) -> None:
-        forms = iter_soft_mapping_forms(annotation, aliases)
-        if include_erasure and signature and not forms:
-            erasure = _ERASURE_ANNOTATIONS.get(_dotted_name(annotation) or "")
-            if erasure is not None:
-                forms.append(erasure)
+    def record(line: int, context: str, position: str, annotation: ast.expr, *, boundary: bool) -> None:
+        forms = iter_soft_mapping_forms(annotation, resolve)
+        if include_erasure:
+            forms.extend(erasure_forms(annotation, aliases))
         for form in forms:
             sites.append(CensusSite(relative_path, line, context, position, form, boundary))
 
@@ -1670,13 +2048,27 @@ def census_file(
             if node.returns is not None:
                 record(node.lineno, context, "return", node.returns, boundary=False)
         elif isinstance(node, ast.AnnAssign):
-            record(node.lineno, context_of(node), f"annassign:{_annassign_target(node)}", node.annotation, boundary=False, signature=False)
+            record(node.lineno, context_of(node), f"annassign:{_annassign_target(node)}", node.annotation, boundary=False)
+        elif include_erasure and isinstance(node, ast.Call) and _annotation_name(node.func) == "cast" and node.args:
+            record(node.lineno, context_of(node), CAST_POSITION, node.args[0], boundary=False)
+        elif include_erasure and isinstance(node, ast.Call) and _annotation_name(node.func) == "TypeAdapter" and node.args:
+            record(node.lineno, context_of(node), ADAPTER_POSITION, node.args[0], boundary=False)
+        elif include_erasure and isinstance(node, ast.ClassDef):
+            own_context = context_of(node)
+            context = f"{own_context}.{node.name}" if own_context != "<module>" else node.name
+            for base in node.bases:
+                # ``object`` as a base says nothing; a mapping as a base makes the class one.
+                if _dotted_name(base) not in ("object", "builtins.object"):
+                    record(node.lineno, context, BASE_POSITION, base, boundary=False)
+    if include_erasure:
+        reads = sorted((context_of(read), read.lineno) for function in _outermost_functions(tree) for read in iter_key_reads(function))
+        sites.extend(CensusSite(relative_path, line, reader, READ_POSITION, KEY_READ_FORM, False) for reader, line in reads)
     return sites
 
 
 def build_census(
     src_dir: Path,
-    alias_index: DictAliasIndex | None = None,
+    alias_index: SoftAliasIndex | None = None,
     *,
     sources: Mapping[Path, str] | None = None,
     include_erasure: bool = False,
@@ -1686,8 +2078,9 @@ def build_census(
     paths = src_dir.rglob("*.py") if sources is None else sources
     for py_file in sorted(paths):
         source = None if sources is None else sources[py_file]
-        aliases = alias_index.names_in_scope(py_file, src_dir, source=source) if alias_index is not None else frozenset()
-        sites.extend(census_file(py_file, aliases, source=source, include_erasure=include_erasure))
+        resolve = alias_index.resolver(py_file) if alias_index is not None else _no_aliases
+        aliases = alias_index.scope(py_file) if alias_index is not None else None
+        sites.extend(census_file(py_file, resolve, source=source, include_erasure=include_erasure, aliases=aliases))
     return sites
 
 
@@ -1695,15 +2088,17 @@ def tabulate_census(sites: list[CensusSite]) -> dict[str, dict[str, int]]:
     """Per-file counts: ``{file: {form: n, ..., "boundary": n}}`` with zero columns omitted."""
     table: dict[str, dict[str, int]] = {}
     for site in sites:
-        column = BOUNDARY_COLUMN if site.boundary else site.form
+        # A JSON mapping never was soft, so parsing it at a boundary retires nothing.
+        column = BOUNDARY_COLUMN if site.boundary and site.form != JSON_FORM else site.form
         row = table.setdefault(site.file, {})
         row[column] = row.get(column, 0) + 1
     return table
 
 
 def census_totals(table: dict[str, dict[str, int]]) -> dict[str, int]:
-    """The score: ``soft`` (every form column summed), ``boundary``, and one entry per form."""
+    """The score: ``soft`` (every soft column summed), ``boundary``, JSON mappings, and one entry per form."""
     totals = dict.fromkeys(SOFT_MAPPING_FORMS, 0)
+    totals[JSON_FORM] = 0
     totals[BOUNDARY_COLUMN] = 0
     for row in table.values():
         for column, count in row.items():
@@ -1711,6 +2106,7 @@ def census_totals(table: dict[str, dict[str, int]]) -> dict[str, int]:
     return {
         "soft": sum(totals[form] for form in SOFT_MAPPING_FORMS),
         BOUNDARY_COLUMN: totals[BOUNDARY_COLUMN],
+        JSON_FORM: totals[JSON_FORM],
         **{form: totals[form] for form in SOFT_MAPPING_FORMS},
     }
 
@@ -1780,7 +2176,7 @@ def load_census(path: Path) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
             raise ValueError(f"{path}: malformed files row {file!r}")
         counts: dict[str, int] = {}
         for column, count in row.items():
-            if column not in SOFT_MAPPING_FORMS and column != BOUNDARY_COLUMN:
+            if column not in (*SOFT_MAPPING_FORMS, JSON_FORM, BOUNDARY_COLUMN):
                 raise ValueError(f"{path}: {file}: unknown census column {column!r}")
             if type(count) is not int or count < 0:
                 raise ValueError(f"{path}: {file}: {column} count must be a non-negative int, got {count!r}")
@@ -1797,7 +2193,7 @@ def load_census(path: Path) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
 def check_soft_mapping_census(
     src_dir: Path,
     census_path: Path,
-    alias_index: DictAliasIndex | None,
+    alias_index: SoftAliasIndex | None,
     *,
     write: bool,
 ) -> CensusReport:
@@ -1836,7 +2232,7 @@ def check_soft_mapping_census(
     ]
     by_key: dict[tuple[str, str], list[CensusSite]] = {}
     for site in sites:
-        by_key.setdefault((site.file, BOUNDARY_COLUMN if site.boundary else site.form), []).append(site)
+        by_key.setdefault((site.file, BOUNDARY_COLUMN if site.boundary and site.form != JSON_FORM else site.form), []).append(site)
     for drift in drifts:
         lines.append(f"  {drift.file}: {drift.form} pinned {drift.pinned} -> live {drift.live}")
         for site in by_key.get((drift.file, drift.form), [])[:20]:
@@ -1860,12 +2256,6 @@ class CensusIdentity:
 
     def describe(self) -> str:
         return f"{self.file}: {self.context} {self.position} {self.form}" + (" [boundary]" if self.boundary else "")
-
-
-@dataclass(frozen=True)
-class CensusIncreaseReason:
-    count: int
-    reason: str
 
 
 def _census_git(*args: str, input_data: bytes | None = None) -> bytes:
@@ -1912,6 +2302,40 @@ def _read_census_base(ref: str, src_dir: Path) -> tuple[str, dict[Path, str]]:
         raise ValueError(f"Cannot read census base {ref!r} ({commit}): {exc}") from exc
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Refuses a repeated key. Plain YAML keeps the last one, so a second list would silently replace the first."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Hashable, object]:
+        seen: set[str] = set()
+        for key_node, _ in node.value:
+            line = key_node.start_mark.line + 1
+            if not isinstance(key_node, yaml.ScalarNode):
+                raise ValueError(f"line {line}: a key must be plain text")
+            if key_node.value in seen:
+                raise ValueError(f"line {line}: repeated key {key_node.value!r}")
+            seen.add(key_node.value)
+        return super().construct_mapping(node, deep=deep)
+
+
+type OpenTypeUse = tuple[str, str]
+"""A file and the open type it uses."""
+
+
+@dataclass(frozen=True)
+class CensusPolicy:
+    """The tracked judgement on every open place in scope."""
+
+    scopes: tuple[str, ...]
+    open_types: Counter[OpenTypeUse]
+    owed: Counter[CensusIdentity]
+    """Holds data of ours and waits for its type."""
+    reasoned: Counter[CensusIdentity]
+    """Read, and open for a stated reason."""
+    unsorted: Mapping[str, int] | None
+    """Per file, how many places nobody has judged. ``None`` in a policy from before this list."""
+    unsorted_wait_for: str
+
+
 def _policy_text(entry: Mapping[object, object], key: str, location: str) -> str:
     value = entry.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -1919,12 +2343,45 @@ def _policy_text(entry: Mapping[object, object], key: str, location: str) -> str
     return value
 
 
-def _parse_census_increases(source: str, path: Path) -> tuple[tuple[str, ...], dict[CensusIdentity, list[CensusIncreaseReason]]]:
-    data = yaml.safe_load(source)
-    if not isinstance(data, dict) or not isinstance(data.get("scope"), list) or not isinstance(data.get("reasons"), list):
-        raise ValueError(f"{path}: expected scope and reasons lists")
+def _policy_count(value: object, location: str) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{location}: expected a positive integer count")
+    return value
+
+
+def _policy_entries(
+    data: Mapping[object, object], section: str, fields: frozenset[str], path: Path
+) -> Iterator[tuple[str, dict[object, object]]]:
+    """Every entry of a list section with the text that locates it."""
+    entries = data.get(section, [])
+    if not isinstance(entries, list):
+        raise ValueError(f"{path}: {section} must be a list")
+    for number, entry in enumerate(entries, 1):
+        location = f"{path}: {section} entry {number}"
+        if not isinstance(entry, dict) or entry.keys() != fields:
+            raise ValueError(f"{location}: expected fields {', '.join(sorted(fields))}")
+        yield location, entry
+
+
+def _parse_policy_site(entry: Mapping[object, object], location: str) -> tuple[CensusIdentity, int]:
+    """Read one listed place with its count."""
+    form = _policy_text(entry, "form", location)
+    if form in OPEN_TYPES.values():
+        raise ValueError(f"{location}: {form} is counted per file under open_types")
+    if form not in LISTED_FORMS:
+        raise ValueError(f"{location}: unknown form {form!r}")
+    boundary = entry["boundary"]
+    if not isinstance(boundary, bool):
+        raise ValueError(f"{location}: expected a boolean boundary")
+    file, context, position = (_policy_text(entry, key, location) for key in ("file", "context", "position"))
+    return CensusIdentity(file, context, position, form, boundary), _policy_count(entry["count"], location)
+
+
+def _parse_scopes(data: Mapping[object, object], path: Path) -> tuple[str, ...]:
+    if not isinstance(data.get("scope"), list):
+        raise ValueError(f"{path}: expected a scope list")
     scopes: set[str] = set()
-    for scope in data["scope"]:
+    for scope in cast(list[object], data["scope"]):
         if (
             not isinstance(scope, str)
             or not scope.startswith("src/elspeth/")
@@ -1937,42 +2394,233 @@ def _parse_census_increases(source: str, path: Path) -> tuple[tuple[str, ...], d
         scopes.add(scope)
     if not scopes:
         raise ValueError(f"{path}: scope must not be empty")
-
-    reasons: dict[CensusIdentity, list[CensusIncreaseReason]] = defaultdict(list)
-    keys = {"file", "context", "position", "form", "boundary", "count", "reason"}
-    for number, entry in enumerate(data["reasons"], 1):
-        location = f"{path}: reason entry {number}"
-        if not isinstance(entry, dict) or entry.keys() != keys:
-            raise ValueError(f"{location}: expected fields {', '.join(sorted(keys))}")
-        file = _policy_text(entry, "file", location)
-        context = _policy_text(entry, "context", location)
-        position = _policy_text(entry, "position", location)
-        form = _policy_text(entry, "form", location)
-        reason = _policy_text(entry, "reason", location)
-        boundary, count = entry["boundary"], entry["count"]
-        if form not in SOFT_MAPPING_FORMS and form not in _ERASURE_ANNOTATIONS.values():
-            raise ValueError(f"{location}: unknown form {form!r}")
-        if not isinstance(boundary, bool) or type(count) is not int or count < 1:
-            raise ValueError(f"{location}: expected a boolean boundary and positive integer count")
-        reasons[CensusIdentity(file, context, position, form, boundary)].append(CensusIncreaseReason(count, reason))
-    return tuple(sorted(scopes, key=lambda prefix: (-len(prefix), prefix))), dict(reasons)
+    return tuple(sorted(scopes, key=lambda prefix: (-len(prefix), prefix)))
 
 
-def _read_census_base_reasons(commit: str, policy: Path) -> dict[CensusIdentity, list[CensusIncreaseReason]]:
-    """Read reasons from the base policy blob, if the path exists in that tree."""
+def _parse_places(data: Mapping[object, object], section: str, texts: tuple[str, ...], path: Path) -> Counter[CensusIdentity]:
+    """Read ``owed`` or ``reasons``: entries that say something once and list the places it is true of."""
+    places: Counter[CensusIdentity] = Counter()
+    for location, entry in _policy_entries(data, section, frozenset({*texts, "sites"}), path):
+        for text in texts:
+            _policy_text(entry, text, location)
+        listed = entry["sites"]
+        if not isinstance(listed, list) or not listed:
+            raise ValueError(f"{location}: sites must be a list with at least one site")
+        for row, site_entry in enumerate(listed, 1):
+            spot = f"{location}, site {row}"
+            if not isinstance(site_entry, dict) or site_entry.keys() != {"file", "context", "position", "form", "boundary", "count"}:
+                raise ValueError(f"{spot}: expected fields boundary, context, count, file, form, position")
+            site, count = _parse_policy_site(site_entry, spot)
+            if site in places:
+                raise ValueError(f"{spot}: repeated site {site.describe()}")
+            places[site] = count
+    return places
+
+
+def _parse_open_type_counts(data: Mapping[object, object], path: Path) -> Counter[OpenTypeUse]:
+    """Read the recorded uses. Two kinds of data under one name are two entries, and their counts add up."""
+    recorded: Counter[OpenTypeUse] = Counter()
+    for location, entry in _policy_entries(data, "open_types", frozenset({"file", "type", "count", "data", "reason"}), path):
+        name = _policy_text(entry, "type", location)
+        if name not in OPEN_TYPES.values():
+            raise ValueError(f"{location}: unknown open type {name!r}")
+        _policy_text(entry, "data", location)
+        _policy_text(entry, "reason", location)
+        recorded[_policy_text(entry, "file", location), name] += _policy_count(entry["count"], location)
+    return recorded
+
+
+def _parse_unsorted(data: Mapping[object, object], path: Path) -> tuple[dict[str, int] | None, str]:
+    """Read the number of places per file that nobody has judged, and what they wait for."""
+    if "unsorted" not in data:
+        return None, ""
+    entry = data["unsorted"]
+    location = f"{path}: unsorted"
+    if not isinstance(entry, dict) or entry.keys() != {"wait_for", "files"} or not isinstance(entry["files"], dict):
+        raise ValueError(f"{location}: expected fields files, wait_for")
+    counts = {}
+    for file, count in entry["files"].items():
+        if not isinstance(file, str) or not file.startswith("src/elspeth/"):
+            raise ValueError(f"{location}: invalid file {file!r}")
+        counts[file] = _policy_count(count, f"{location}, {file}")
+    return counts, _policy_text(entry, "wait_for", location)
+
+
+def _parse_census_policy(source: str, path: Path) -> CensusPolicy:
+    data = yaml.load(source, Loader=_UniqueKeyLoader)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a mapping")
+    known = {"scope", "open_types", "owed", "reasons", "unsorted"}
+    if unknown := sorted(str(key) for key in data.keys() - known):
+        raise ValueError(f"{path}: unknown section {', '.join(unknown)}")
+    unsorted, wait_for = _parse_unsorted(data, path)
+    return CensusPolicy(
+        scopes=_parse_scopes(data, path),
+        open_types=_parse_open_type_counts(data, path),
+        owed=_parse_places(data, "owed", ("data", "closes_with"), path),
+        reasoned=_parse_places(data, "reasons", ("reason",), path),
+        unsorted=unsorted,
+        unsorted_wait_for=wait_for,
+    )
+
+
+def _read_census_base_policy(commit: str, policy: Path) -> CensusPolicy | None:
+    """Read the policy of the base, or ``None`` when the base has none.
+
+    A base from before the unsorted numbers gives its scope only: its lists
+    did not cover every place, so nothing can be held against them.
+    """
     try:
         entry = _census_git("ls-tree", "-z", "--full-tree", commit, "--", policy.as_posix())
         if not entry:
-            return {}
+            return None
         metadata, _ = entry.split(b"\t", 1)
         mode, kind, oid = metadata.split()
         if kind != b"blob" or mode not in (b"100644", b"100755"):
             raise ValueError("expected a regular file")
         source = _census_git("cat-file", "blob", oid.decode()).decode("utf-8")
-        _, reasons = _parse_census_increases(source, policy)
-        return reasons
+        data = yaml.load(source, Loader=_UniqueKeyLoader)
+        if isinstance(data, dict) and "unsorted" not in data:
+            return CensusPolicy(_parse_scopes(data, policy), Counter(), Counter(), Counter(), None, "")
+        return _parse_census_policy(source, policy)
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        raise ValueError(f"Cannot read census base reasons policy {commit}:{policy}: {exc}") from exc
+        raise ValueError(f"Cannot read census base policy {commit}:{policy}: {exc}") from exc
+
+
+RATCHET_SCOPE_LIMIT: Final = (
+    "Every open place in the scope folders of the policy file is owed, has a reason or counts as not sorted: soft mappings, "
+    "mappings of JsonValue, Any, object or JsonValue as data in any other annotation, and fixed keys read from an argument holder. "
+    "Elsewhere a new soft site shows only in the pinned counts."
+)
+
+STORED_OBJECT_RULE: Final = (
+    "The step that turns stored bytes into a record may hold an open object; whatever is passed on after that step is ours."
+)
+
+OPEN_TYPE_LIMIT: Final = (
+    "Open types are counted per file and name. A swap of one use for another inside the same file and name "
+    "keeps the count, and only reading the diff finds it."
+)
+
+
+def check_open_types(live: Counter[CensusIdentity], recorded: Counter[OpenTypeUse]) -> list[str]:
+    """Return one line per file and open type whose live uses differ from the recorded count, in either direction."""
+    uses: Counter[OpenTypeUse] = Counter()
+    for site, count in live.items():
+        if site.form in OPEN_TYPES.values():
+            uses[site.file, site.form] += count
+    return [
+        f"  Open type count: {file}: {name} (recorded {recorded[file, name]}, live {uses[file, name]})"
+        for file, name in sorted(uses.keys() | recorded.keys())
+        if uses[file, name] != recorded[file, name]
+    ]
+
+
+def check_places(live: Counter[CensusIdentity], policy: CensusPolicy) -> tuple[Counter[CensusIdentity], list[str]]:
+    """Return the places in scope that stand on no list, and one line per place listed more often than it is there."""
+    lines = []
+    for site in sorted(policy.owed.keys() | policy.reasoned.keys()):
+        owed, reasoned = policy.owed[site], policy.reasoned[site]
+        if _scope_for(site.file, policy.scopes) is None:
+            lines.append(f"  Listed outside the scope: {site.describe()}")
+        elif owed + reasoned > live[site]:
+            lines.append(
+                f"  Listed more often than it is there: {site.describe()} (owed {owed}, with a reason {reasoned}, live {live[site]})"
+            )
+    in_scope = Counter(
+        {site: count for site, count in live.items() if site.form in LISTED_FORMS and _scope_for(site.file, policy.scopes) is not None}
+    )
+    return in_scope - policy.owed - policy.reasoned, lines
+
+
+def check_unsorted(unsorted: Counter[CensusIdentity], policy: CensusPolicy, base: CensusPolicy | None) -> list[str]:
+    """Return one line per file whose number of unjudged places is not the recorded one, or was raised.
+
+    The number may only fall. A row of the base that is gone while its place is
+    still there is named by itself: another place of the file that was typed in
+    the same change would keep the number.
+    """
+    recorded = policy.unsorted or {}
+    live: Counter[str] = Counter()
+    for site, count in unsorted.items():
+        live[site.file] += count
+    judged = base.owed + base.reasoned if base is not None else Counter[CensusIdentity]()
+    lost = (judged - policy.owed - policy.reasoned) & unsorted
+    lines = [f"  Entry removed, place still there: {site.describe()} ({count} of {judged[site]})" for site, count in sorted(lost.items())]
+    for file in sorted(live.keys() | recorded.keys()):
+        limit = recorded.get(file, 0)
+        if live[file] > limit:
+            lines.append(f"  Not sorted, above its number: {file} (recorded {limit}, live {live[file]})")
+            lines.extend(f"    {site.describe()}" for site in sorted(unsorted - lost) if site.file == file)
+        elif live[file] < limit:
+            lines.append(f"  Not sorted, number too high: {file} (recorded {limit}, live {live[file]}); lower it")
+        if (
+            base is not None
+            and base.unsorted is not None
+            and _scope_for(file, base.scopes) is not None
+            and limit > base.unsorted.get(file, 0)
+        ):
+            lines.append(f"  Not sorted, number raised: {file} (base {base.unsorted.get(file, 0)}, now {limit}); it may only fall")
+    return lines
+
+
+def check_scope(
+    added: Counter[CensusIdentity], removed: Counter[CensusIdentity], files: Iterable[str], policy: CensusPolicy, base: CensusPolicy | None
+) -> list[str]:
+    """Return one line per scope line that is gone, and per open place that moved to a file outside the scope."""
+    if base is None:
+        return []
+    lines = []
+    for prefix in sorted(base.scopes):
+        uncovered = [file for file in files if _scope_for(file, (prefix,)) is not None and _scope_for(file, policy.scopes) is None]
+        if uncovered:
+            lines.append(f"  Scope line removed: {prefix} ({len(uncovered)} files leave the scope, first {min(uncovered)})")
+    # The form may change with the move, so a place is known by its function and position.
+    outside: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for site in added:
+        if site.form in LISTED_FORMS and _scope_for(site.file, policy.scopes) is None:
+            outside[site.context, site.position].add(site.file)
+    for site in sorted(removed):
+        moved_to = outside.get((site.context, site.position))
+        if moved_to and site.form in LISTED_FORMS and _scope_for(site.file, base.scopes) is not None:
+            lines.append(f"  Moved out of the scope: {site.describe()} is now in {', '.join(sorted(moved_to))}; add that file to the scope")
+    return lines
+
+
+def _judgement_lines(policy: CensusPolicy, base: CensusPolicy | None) -> list[str]:
+    """Return one line per owed place of the base that now has a reason: owed fell by a judgement, not by a type."""
+    if base is None:
+        return []
+    judged = (base.owed - policy.owed) & (policy.reasoned - base.reasoned)
+    return [f"  Owed in the base, now open for a reason: {site.describe()} ({count})" for site, count in sorted(judged.items())]
+
+
+def check_renamed_imports(src_dir: Path) -> list[str]:
+    """Return one line per import that gives ``Any``, ``object`` or ``JsonValue`` another name."""
+    return [
+        f"  Renamed import: {py_file}:{node.lineno}: {alias.name} as {alias.asname}; import it under its own name"
+        for py_file in sorted(src_dir.rglob("*.py"))
+        for node in ast.walk(_parse_census_source(py_file, None) or ast.Module([], []))
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.name in OPEN_NAMES and alias.asname not in (None, alias.name)
+    ]
+
+
+def _accounting_lines(live: Counter[CensusIdentity], unsorted: Counter[CensusIdentity], policy: CensusPolicy) -> list[str]:
+    """Where every open place in scope stands. The numbers of a line add up to its first one."""
+    columns: dict[str, list[int]] = {scope: [0, 0, 0, 0] for scope in sorted(policy.scopes)}
+    for site, count in live.items():
+        scope = _scope_for(site.file, policy.scopes)
+        if scope is not None and site.form in LISTED_FORMS:
+            for index, part in enumerate((count, policy.owed[site], policy.reasoned[site], unsorted[site])):
+                columns[scope][index] += part
+    total = [sum(row[index] for row in columns.values()) for index in range(4)]
+    lines = ["  Open places in scope: live = owed (ours, not yet typed) + with a reason to stay open + not sorted (nobody has judged them)"]
+    lines.extend(f"    {name}: {row[0]} = {row[1]} + {row[2]} + {row[3]}" for name, row in [*columns.items(), ("Sum", total)])
+    if total[3]:
+        lines.append(f"  Not sorted: {total[3]}. They wait for: {policy.unsorted_wait_for or 'an entry'}")
+    return lines
 
 
 def _census_identities(sites: list[CensusSite]) -> Counter[CensusIdentity]:
@@ -2028,53 +2676,42 @@ def _describe_census_forms(forms: Counter[tuple[str, bool]]) -> str:
     )
 
 
-def check_census_ratchet(src_dir: Path, ref: str, policy: Path, alias_index: DictAliasIndex) -> tuple[bool, list[str]]:
-    """Compare live and historical occurrences under one counting rule."""
+def check_census_ratchet(src_dir: Path, ref: str, policy_path: Path, alias_index: SoftAliasIndex) -> tuple[bool, list[str]]:
+    """Account for every open place in scope, and compare the live tree with a base under one counting rule."""
     try:
         commit, sources = _read_census_base(ref, src_dir)
-        scopes, reasons = _parse_census_increases(policy.read_text(encoding="utf-8"), policy)
-        base_reasons = _read_census_base_reasons(commit, policy)
+        policy = _parse_census_policy(policy_path.read_text(encoding="utf-8"), policy_path)
+        base_policy = _read_census_base_policy(commit, policy_path)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         return False, [f"❌ Soft-mapping ratchet: {exc}"]
 
-    carried = 0
-    active_reasons: dict[CensusIdentity, list[CensusIncreaseReason]] = defaultdict(list)
-    for site, entries in reasons.items():
-        prior_entries = Counter(base_reasons.get(site, ()))
-        for entry in entries:
-            if prior_entries[entry]:
-                prior_entries[entry] -= 1
-                carried += 1
-            else:
-                active_reasons[site].append(entry)
-
-    base_aliases = DictAliasIndex.build(src_dir, sources=sources)
+    base_aliases = SoftAliasIndex(src_dir, sources=sources)
     base = _census_identities(build_census(src_dir, base_aliases, sources=sources, include_erasure=True))
     live = _census_identities(build_census(src_dir, alias_index, include_erasure=True))
     added, removed = live - base, base - live
-    baseline_erasure = sum(count for site, count in base.items() if site.form.startswith("erasure:") and _scope_for(site.file, scopes))
+    unsorted, drift = check_places(live, policy)
+    files = [str(py_file) for py_file in sorted(src_dir.rglob("*.py"))]
+    drift = [
+        *check_open_types(live, policy.open_types),
+        *drift,
+        *check_unsorted(unsorted, policy, base_policy),
+        *check_scope(added, removed, files, policy, base_policy),
+        *check_renamed_imports(src_dir),
+        # A place typed in the same file would hide a new one in the number of that file.
+        *(f"  Unexplained addition: {site.describe()} (needs an entry for {count})" for site, count in sorted((added & unsorted).items())),
+    ]
     lines = [
         f"Soft-mapping ratchet against {ref!r} ({commit}): {added.total()} additions, {removed.total()} removals",
-        f"  Base erasure sites in scope: {baseline_erasure}",
-        f"  Carried reason entries: {carried}",
-        *_census_delta_lines(added, removed, scopes),
+        *_census_delta_lines(added, removed, policy.scopes),
+        *(f"  {rule}" for rule in (STORED_OBJECT_RULE, RATCHET_SCOPE_LIMIT, OPEN_TYPE_LIMIT)),
+        *_accounting_lines(live, unsorted, policy),
+        *_judgement_lines(policy, base_policy),
     ]
-    ok = True
-    for site in sorted(added.keys() | active_reasons.keys()):
-        entries = active_reasons.get(site, [])
-        recorded = sum(entry.count for entry in entries)
-        scoped_count = added[site] if _scope_for(site.file, scopes) else 0
-        if recorded > scoped_count:
-            ok = False
-            lines.append(f"  Stale reason: {site.describe()} (recorded {recorded}, scoped additions {scoped_count})")
-        else:
-            for entry in entries:
-                lines.append(f"  Recorded reason: {site.describe()} ({entry.count}): {entry.reason}")
-        if recorded < scoped_count:
-            ok = False
-            lines.append(f"  Unexplained addition: {site.describe()} (needs reason for {scoped_count - recorded})")
-    verdict = "✅ Soft-mapping ratchet passed" if ok else f"❌ Soft-mapping ratchet failed: reconcile scoped additions with {policy}"
-    return ok, [verdict, *lines]
+    if base_policy is None or base_policy.unsorted is None:
+        lines.append("  The base records no unsorted places, so a raised number is not seen against it.")
+    ok = not drift
+    verdict = "✅ Soft-mapping ratchet passed" if ok else f"❌ Soft-mapping ratchet failed: reconcile the open places with {policy_path}"
+    return ok, [verdict, *lines, *drift]
 
 
 def main() -> int:
@@ -2092,9 +2729,11 @@ def main() -> int:
     )
     census_base_choice = parser.add_mutually_exclusive_group()
     census_base_choice.add_argument(
-        "--census-base", metavar="REF", help="Require reviewed reasons for scoped increases against this Git commit"
+        "--census-base", metavar="REF", help="Account for every open place in scope and compare with this Git commit"
     )
-    census_base_choice.add_argument("--no-census-base", action="store_true", help="Skip the census increase-reason ratchet")
+    census_base_choice.add_argument(
+        "--no-census-base", action="store_true", help="Skip the account of open places and the comparison with a base"
+    )
     args = parser.parse_args()
     if args.census_base is None and not args.no_census_base and not args.write_census:
         print(
@@ -2172,7 +2811,8 @@ def main() -> int:
     hardcode_violations = check_hardcode_documentation(runtime_path)
 
     # Soft-mapping census: every form, every position, pinned per file
-    census = check_soft_mapping_census(src_dir, census_path, alias_index, write=args.write_census)
+    soft_aliases = SoftAliasIndex(src_dir)
+    census = check_soft_mapping_census(src_dir, census_path, soft_aliases, write=args.write_census)
 
     has_violations = False
     has_stale = False
@@ -2246,7 +2886,7 @@ def main() -> int:
 
     if args.census_base is not None:
         ratchet_ok, ratchet_lines = check_census_ratchet(
-            src_dir, args.census_base, Path("config/cicd/soft-mapping-increases.yaml"), alias_index
+            src_dir, args.census_base, Path("config/cicd/soft-mapping-increases.yaml"), soft_aliases
         )
         for line in ratchet_lines:
             print(line)

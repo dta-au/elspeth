@@ -102,7 +102,7 @@ async def test_a_capacity_rejection_reaches_the_user_as_one() -> None:
     assert len(provider.requests) == 1
     error = exc_info.value
     assert error.reason == "context_budget_exceeded"
-    assert error.evidence["ceiling"] == "provider"
+    assert error.evidence.ceiling == "provider"
     # The rejected call is on the audit trail with a closed reason, not provider text.
     (call,) = error.llm_calls
     assert call.status is ComposerLLMCallStatus.BAD_REQUEST_ERROR

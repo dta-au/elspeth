@@ -183,4 +183,4 @@ def preview_source_proof_stop(
         for diagnostic in unavailable
     ):
         return None
-    return ProofUnavailable(tuple(diagnostic.model_dump() for diagnostic in preview.proof_diagnostics))
+    return ProofUnavailable(tuple(diagnostic.to_payload() for diagnostic in preview.proof_diagnostics))

@@ -8404,7 +8404,7 @@ class TestRecomposeConvergencePartialState:
 
         from sqlalchemy import select
 
-        from elspeth.web.composer.protocol import ComposerConvergenceError
+        from elspeth.web.composer.protocol import ComposerConvergenceError, ContextBudgetEvidence
         from elspeth.web.sessions.models import composer_async_operations_table
 
         mock_composer = SimpleNamespace()
@@ -8415,14 +8415,14 @@ class TestRecomposeConvergencePartialState:
                 budget_exhausted="composition",
                 partial_state=None,
                 reason="context_budget_exceeded",
-                evidence={
-                    "ceiling": "bytes",
-                    "estimated_tokens": 400_000,
-                    "request_bytes": 1_200_000,
-                    "max_prompt_tokens": 200_000,
-                    "max_request_bytes": 983_040,
-                    "largest_component": "latest_tool_round",
-                },
+                evidence=ContextBudgetEvidence(
+                    ceiling="bytes",
+                    estimated_tokens=400_000,
+                    request_bytes=1_200_000,
+                    max_prompt_tokens=200_000,
+                    max_request_bytes=983_040,
+                    largest_component="latest_tool_round",
+                ),
             ),
         )
         app, _service = _make_app(tmp_path)

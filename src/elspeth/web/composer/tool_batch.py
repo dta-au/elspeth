@@ -149,6 +149,7 @@ from elspeth.web.composer.protocol import (
     ComposerPluginCrashError,
     ComposerRuntimePreflightError,
     ToolArgumentError,
+    ToolCallCapEvidence,
 )
 from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
 from elspeth.web.composer.required_controls import required_control_refusal
@@ -509,11 +510,7 @@ def _pending_proposal_cap_error(
         tool_invocations=ctx.recorder.invocations[invocation_start:],
         llm_calls=ctx.recorder.llm_calls,
         reason="tool_call_cap_exceeded",
-        evidence={
-            "observed": observed,
-            "cap": _MAX_PENDING_PROPOSALS_PER_TURN,
-            "cap_kind": "pending_proposals",
-        },
+        evidence=ToolCallCapEvidence(observed=observed, cap=_MAX_PENDING_PROPOSALS_PER_TURN, cap_kind="pending_proposals"),
         failed_turn=ctx.failed_turn,
     )
 
