@@ -23,6 +23,9 @@ class LLMClientError(PluginRetryableError):
 
     category: LLMErrorCategory = "client"
     call_id: str | None = None
+    # Whether the service itself is busy or away. Another retryable failure can
+    # belong to the one request. Used by the live run only and never recorded.
+    service_away: bool = False
 
     def __init__(self, message: str, *, retryable: bool = False) -> None:
         super().__init__(message, retryable=retryable)

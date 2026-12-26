@@ -481,6 +481,81 @@ class TestContractHeader:
 # ---------------------------------------------------------------------------
 
 
+def _failure_of(provider: GatewayLLMProvider, response: httpx.Response) -> LLMClientError:
+    respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=response)
+    with pytest.raises(LLMClientError) as found:
+        provider.execute_query(
+            messages=[ChatMessage(role="user", content="hi")],
+            model="standard",
+            temperature=0.0,
+            max_tokens=100,
+            audit_parent=LLMAuditParent.for_row(member_token=_MEMBER_TOKEN, work_item=_WORK_ITEM, state_id="state-1", token_id="tok-1"),
+        )
+    return found.value
+
+
+# What a status says when the gateway itself gave no code: tried again, and service away. 599 stands for a status that nobody knows.
+_FINAL, _AWAY, _THIS_REQUEST = (False, False), (True, True), (True, False)
+_BY_STATUS = {
+    **dict.fromkeys((400, 401, 403, 404, 408, 409, 413, 422, 500, 507, 520, 529, 599), _FINAL),
+    **dict.fromkeys((429, 502, 503), _AWAY),
+    504: _THIS_REQUEST,
+}
+_FOREIGN_BODIES: dict[str, dict[str, Any]] = {
+    "page": {"html": "<html><body>private-page-text</body></html>"},
+    "empty": {"content": b""},
+    "document": {"json": {"message": "private-page-text"}},
+    "document-with-a-code": {"json": {"error": {"code": "private-page-text"}}},
+}
+
+
+class TestAnswerInFrontOfTheGateway:
+    @respx.mock
+    @pytest.mark.parametrize("body", _FOREIGN_BODIES)
+    @pytest.mark.parametrize("status", _BY_STATUS)
+    def test_the_status_decides_without_a_gateway_code(self, provider: GatewayLLMProvider, status: int, body: str) -> None:
+        error = _failure_of(provider, httpx.Response(status, **_FOREIGN_BODIES[body]))
+        assert error.retryable is _BY_STATUS[status][0]
+        assert "private-page-text" not in str(error)
+
+    @respx.mock
+    @pytest.mark.parametrize("body", _FOREIGN_BODIES)
+    @pytest.mark.parametrize("status", _BY_STATUS)
+    def test_the_status_says_whether_the_gateway_is_away(self, provider: GatewayLLMProvider, status: int, body: str) -> None:
+        assert _failure_of(provider, httpx.Response(status, **_FOREIGN_BODIES[body])).service_away is _BY_STATUS[status][1]
+
+    @respx.mock
+    @pytest.mark.parametrize("status", _BY_STATUS)
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [
+            ("internal_error", _FINAL),
+            ("a_code_of_a_later_gateway", _FINAL),
+            ("upstream_unavailable", _AWAY),
+            ("oauth_token_unavailable", _AWAY),
+            ("upstream_rate_limited", _AWAY),
+            ("upstream_timeout", _THIS_REQUEST),
+        ],
+    )
+    def test_the_code_of_the_gateway_decides_whatever_the_status(
+        self, provider: GatewayLLMProvider, status: int, code: str, expected: tuple[bool, bool]
+    ) -> None:
+        error = _failure_of(provider, _gateway_response(_error_body(code), status_code=status))
+        assert (error.retryable, error.service_away) == expected
+
+    @respx.mock
+    @pytest.mark.parametrize("status", [429, 502, 503, 504])
+    @pytest.mark.parametrize(
+        "declared", [{"error": {"code": "content_policy_rejected"}}, {"choices": [{"finish_reason": "content_filter"}]}]
+    )
+    def test_a_declared_stop_in_a_broken_answer_decides_first(
+        self, provider: GatewayLLMProvider, status: int, declared: dict[str, Any]
+    ) -> None:
+        """The content type is wrong, so the document is not accepted. Its stop still holds."""
+        response = httpx.Response(status, content=json.dumps(declared).encode(), headers={"content-type": "text/html"})
+        assert _failure_of(provider, response).retryable is False
+
+
 class TestErrorCodeMapping:
     @respx.mock
     @pytest.mark.parametrize(

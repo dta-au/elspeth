@@ -82,6 +82,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     apply_output_contract,
     classify_empty_completion,
     completion_declares_tools,
+    is_unreachable,
     wire_failure,
 )
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
@@ -306,6 +307,14 @@ _GATEWAY_NON_RETRYABLE_CONFIG_CODES = frozenset(
 #: transient condition that may clear on retry.
 _GATEWAY_SERVER_ERROR_CODES = frozenset({"upstream_unavailable", "oauth_token_unavailable"})
 
+#: Every code of the gateway's closed vocabulary. Another code without the
+#: gateway's contract header comes from something in front of the gateway.
+_GATEWAY_CODES = (
+    _GATEWAY_NON_RETRYABLE_CONFIG_CODES
+    | _GATEWAY_SERVER_ERROR_CODES
+    | {"context_length_exceeded", "content_policy_rejected", "upstream_rate_limited", "upstream_timeout"}
+)
+
 
 def _gateway_error_for_code(code: str | None) -> LLMClientError:
     """Map a gateway ``error.code`` to the matching typed ELSPETH exception.
@@ -326,7 +335,7 @@ def _gateway_error_for_code(code: str | None) -> LLMClientError:
     if code == "upstream_timeout":
         return NetworkError(_STATIC_GATEWAY_ERROR)
     if code in _GATEWAY_SERVER_ERROR_CODES:
-        return ServerError(_STATIC_GATEWAY_ERROR)
+        return ServerError(_STATIC_GATEWAY_ERROR, service_away=True)
     # Unknown / missing code: fail closed, non-retryable.
     return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
 
@@ -339,19 +348,34 @@ def _gateway_wire_failure(envelope: object, message: str) -> LLMClientError:
     return wire_failure(envelope, message)
 
 
+def _failure_without_gateway_code(status_code: int) -> LLMClientError:
+    """An HTTP error in which the gateway did not say what is wrong.
+
+    A load balancer in front of the gateway answers for it while it is down,
+    with a page or a document of its own. Only the status decides, and nothing
+    of that body is kept. A status that names no passing state stays final.
+    """
+    if status_code == 429:
+        return RateLimitError(_STATIC_GATEWAY_ERROR)
+    if status_code in (502, 503):
+        return ServerError(_STATIC_GATEWAY_ERROR, service_away=True)
+    if status_code == 504:
+        return NetworkError(_STATIC_GATEWAY_ERROR)
+    return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
+
+
 def _classify_gateway_http_error(response: httpx.Response, contract_major: int, parser: CompletionParser) -> LLMClientError:
     valid = parser.observe_error(response)
     observed = _gateway_wire_failure(parser.data, _STATIC_GATEWAY_ERROR)
     if not observed.retryable:
+        # A declared stop decides first, even if the rest of the reply is malformed.
         return observed
-    if not valid:
-        # Keep a declared stop even if another field is malformed. An unreadable
-        # HTTP error cannot establish a transient gateway code.
-        return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
-    failure = _gateway_error_for_code(_error_code_from_envelope(parser.data))
-    if not failure.retryable:
-        return failure
-    if not _contract_matches(response, contract_major):
+    code = _error_code_from_envelope(parser.data) if valid else None
+    ours = _contract_matches(response, contract_major)
+    if code is None or (code not in _GATEWAY_CODES and not ours):
+        return _failure_without_gateway_code(response.status_code)
+    failure = _gateway_error_for_code(code)
+    if failure.retryable and not ours:
         return observed
     return failure
 
@@ -747,9 +771,9 @@ class GatewayLLMProvider:
         except HTTPResponseAuditRejectedError as e:
             raise LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False) from e
         except httpx.TimeoutException as e:
-            raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+            raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
         except httpx.RequestError as e:
-            raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+            raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
 
         return response
 
@@ -821,9 +845,9 @@ class GatewayLLMProvider:
                     raise MalformedGenerationError("malformed_response", message=_STATIC_GATEWAY_ERROR) from e
                 raise LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False) from e
             except httpx.TimeoutException as e:
-                raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+                raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
             except httpx.RequestError as e:
-                raise NetworkError(_STATIC_GATEWAY_ERROR) from e
+                raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
 
             if not response.is_success:
                 raise LLMClientError("Gateway reports not ready")

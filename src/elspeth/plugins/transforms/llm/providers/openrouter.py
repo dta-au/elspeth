@@ -43,6 +43,7 @@ from elspeth.plugins.infrastructure.clients.http import (
 )
 from elspeth.plugins.infrastructure.clients.llm import (
     CONTEXT_LENGTH_PATTERNS,
+    SERVICE_AWAY_STATUSES,
     ContextLengthError,
     LLMClientError,
     MalformedGenerationError,
@@ -53,6 +54,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     apply_output_contract,
     classify_empty_completion,
     completion_declares_tools,
+    is_unreachable,
     wire_failure,
 )
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
@@ -365,7 +367,7 @@ class OpenRouterLLMProvider:
             LimiterWaitExceeded: local wait budget exhausted before dispatch (not retryable)
             RateLimitError: HTTP 429 (retryable)
             ServerError: HTTP 5xx (retryable)
-            NetworkError: Connection/timeout failures (retryable)
+            NetworkError: Connection/timeout failures and HTTP 408 (retryable)
             ContentPolicyError: Missing content with explicit provider refusal
                 or filtering (not retryable)
             MalformedGenerationError: A bounded re-request can satisfy the contract
@@ -426,8 +428,12 @@ class OpenRouterLLMProvider:
                 body, detail = _summarize_http_error_body(e.response)
                 if status_code == 429:
                     raise RateLimitError(f"Rate limited (HTTP {status_code}){detail}") from e
+                elif status_code == 408:
+                    raise NetworkError(f"Request timed out (HTTP {status_code}){detail}") from e
                 elif status_code >= 500:
-                    raise ServerError(f"Server error (HTTP {status_code}){detail}") from e
+                    raise ServerError(
+                        f"Server error (HTTP {status_code}){detail}", service_away=status_code in SERVICE_AWAY_STATUSES
+                    ) from e
                 else:
                     # Check response body for context length indicators before
                     # falling through to generic LLMClientError. Imports the shared
@@ -453,7 +459,7 @@ class OpenRouterLLMProvider:
                 # bytes the server sent, and this message reaches the audit
                 # row, the transform error and Langfuse. The original stays
                 # on __cause__.
-                raise NetworkError("Network error: OpenRouter request failed") from e
+                raise NetworkError("Network error: OpenRouter request failed", service_away=is_unreachable(e)) from e
 
             data, content, usage, finish_reason, response_model = _validate_chat_completion_response(response, parser=parser)
 
