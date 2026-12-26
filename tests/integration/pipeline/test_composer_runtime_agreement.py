@@ -1075,18 +1075,17 @@ class TestComposerRuntimeAgreement:
         tmp_path: Path,
     ) -> None:
         """Source schema_config aliases must drive the same contract in preview and runtime."""
-        text_path = tmp_path / "input.txt"
-        text_path.write_text("hello\n", encoding="utf-8")
+        csv_path = tmp_path / "input.csv"
+        csv_path.write_text("text\nhello\n", encoding="utf-8")
         output_path = tmp_path / "out.csv"
 
         state = self._empty_state()
         state = state.with_source(
             SourceSpec(
-                plugin="text",
+                plugin="csv",
                 on_success="t1",
                 options={
-                    "path": str(text_path),
-                    "column": "line",
+                    "path": str(csv_path),
                     "schema_config": {"mode": "observed", "guaranteed_fields": ["text"]},
                 },
                 on_validation_failure="discard",
@@ -1146,10 +1145,9 @@ class TestComposerRuntimeAgreement:
         assert source_contract.satisfied is True
 
         graph = self._build_runtime_graph(
-            source_plugin="text",
+            source_plugin="csv",
             source_options={
-                "path": str(text_path),
-                "column": "line",
+                "path": str(csv_path),
                 "schema_config": {"mode": "observed", "guaranteed_fields": ["text"]},
             },
             transform_options={
