@@ -530,6 +530,14 @@ or an image.
 - `elspeth-lints check` no longer accepts `--rule-set`. The option was parsed but had no effect; remove it from any
   command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
 - A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
+- A session with a data-contract card for a source from 0.8.19 or 0.8.20 stays readable but cannot be used further;
+  start a new session.
+- A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
+  where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
+  output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
+  output that takes the rejected rows.
+- A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
+  refused by `elspeth validate` and before a run. Remove the field from the schema.
 
 #### Composer tool and planner codes
 
@@ -774,7 +782,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
-- The closing line of `elspeth run` and `elspeth resume`, and their JSON output, name the rows that a source discarded.
+- The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
 - On shared network storage, a file named in row data that shows late fails only

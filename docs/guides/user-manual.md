@@ -162,12 +162,17 @@ fallback output` name every row that ended once, and `quarantined` is a part of
   `rows were split or combined: the counts are results`.
 - In an interrupted or failed run the rows that had not ended are missing from
   the sum. The report of an interrupted run names how many were in work.
-- Rows that a source drops through `on_validation_failure: discard` are in none
-  of the numbers, not in the rows processed either.
+- `N discarded by the source` appears when a source dropped records, mostly
+  through `on_validation_failure: discard`. It counts records, not rows: all the
+  blank lines that a `text` source skips in a file are one record. They were
+  never processed, so they are in none of the other numbers, not in the rows
+  processed either.
 
 In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
-`quarantined`, `sent_to_fallback` and `rows_split_or_combined`. The result of
-`elspeth resume` names `rows_quarantined` and `rows_sent_to_fallback` too.
+`quarantined`, `sent_to_fallback` and `rows_split_or_combined`, and the
+discarded records as `discarded_by_source`. The result of `elspeth resume` names
+`rows_quarantined` and `rows_sent_to_fallback` too, and the discarded records as
+`rows_discarded_by_source`.
 
 Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
