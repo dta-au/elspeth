@@ -27,7 +27,8 @@ from uuid import UUID, uuid4
 
 import rfc8785
 import structlog
-from pydantic import BaseModel, ConfigDict, JsonValue
+from jsonschema.exceptions import ValidationError
+from pydantic import BaseModel, ConfigDict
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
@@ -76,6 +77,7 @@ from elspeth.contracts.hashing import canonical_json as _primitive_canonical_jso
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.open_mappings import UnparsedObject
 from elspeth.contracts.prompt_guard import (
     DetachedPromptGuardEvidence,
     PromptGuardContentPart,
@@ -163,6 +165,7 @@ from elspeth.web.composer.pipeline_proposal import PipelineProposal, ProposalBas
 from elspeth.web.composer.planner_authoring_aids import (
     PlannerPluginContract,
     SchemaContractProjectionUnsupported,
+    _PlannerAuthoringAids,
     _SchemaContractEvidenceEntry,
     build_planner_authoring_aids,
     build_schema_contract_evidence,
@@ -247,6 +250,7 @@ from elspeth.web.composer.tools._common import (
     _failure_result,
 )
 from elspeth.web.composer.tools._dispatch import _schema_errors, _schema_violation_loc, execute_discovery_tool_with_context
+from elspeth.web.composer.tools._generation_responses import LIST_MODELS_RESPONSE_CONTRACT, ModelListResponse
 from elspeth.web.composer.tools._generation_schema_response import AdmittedPluginSchemaResponse
 from elspeth.web.composer.tools.admitted_arguments import AdmittedArguments
 from elspeth.web.composer.tools.blobs import blob_list_is_incomplete
@@ -316,6 +320,13 @@ def _valid_information_key(key: str) -> bool:
     return key != ComposerPlannerInformationClass.CATALOG_DETAILS_TRANSFORM.value and _lookup_planner_information_class(key) is not None
 
 
+class _PlannerInformationWire(TypedDict):
+    supplied: dict[str, str]
+    discoverable_classes: list[str]
+    unresolved: list[str]
+    discovery_usage: str
+
+
 @dataclass(frozen=True, slots=True)
 class PlannerInformationManifest:
     """Closed request-owned facts already supplied or proven unavailable."""
@@ -375,7 +386,7 @@ class PlannerInformationManifest:
         *,
         discoverable_classes: tuple[str, ...],
         unresolved_keys: frozenset[str],
-    ) -> dict[str, object]:
+    ) -> _PlannerInformationWire:
         supplied: dict[str, str] = {
             "pipeline_state": "current_projection",
             "plugin_selection": "policy_snapshot",
@@ -679,20 +690,16 @@ def _resolved_discovery_information_keys(name: str, arguments: AdmittedArguments
         return keys  # The unfiltered response contains only provider counts.
     assert type(provider) is str  # Successful dispatch admitted the arguments.
     assert discovery.response is not None
-    data = discovery.response.to_wire()
-    assert type(data) is dict
-    truncated = data["truncated"]
-    assert type(truncated) is bool
-    if truncated:
+    listing = LIST_MODELS_RESPONSE_CONTRACT.parse(discovery.response.to_wire())
+    assert type(listing) is ModelListResponse
+    if listing.truncated:
         return keys
-    count = data["count"]
-    models = data["models"]
-    assert type(count) is int and isinstance(models, (list, tuple)) and len(models) == count
+    assert len(listing.models) == listing.count
     normalized = "openrouter" if provider.rstrip("/") == "openrouter" else provider
     return (*keys, "model.catalog.complete:" + canonical_json(normalized))
 
 
-def _aid_supplied_information(authoring_aids: Mapping[str, Any]) -> frozenset[str]:
+def _aid_supplied_information(authoring_aids: _PlannerAuthoringAids) -> frozenset[str]:
     """Return the manifest keys the authoring aids close with complete content.
 
     The two aid sections signal "not supplied" differently, and a manifest
@@ -1430,7 +1437,7 @@ def _value_free_shape(value: object) -> object:
     return "unknown"
 
 
-def _candidate_shape_hash(candidate: Mapping[str, Any]) -> str:
+def _candidate_shape_hash(candidate: UnparsedObject) -> str:
     """Hash only the structural shape of a model-authored candidate."""
     raw_nodes = candidate["nodes"] if "nodes" in candidate else None
     node_types: list[str] = []
@@ -1455,6 +1462,12 @@ class _ActivePlannerAttempt:
     selected_tools: tuple[str, ...]
     requested_information: tuple[ComposerPlannerInformationClass, ...]
     candidate_shape_hash: str | None
+
+
+class _PlannerRejectionHistoryEntry(TypedDict):
+    attempt: int
+    outcome: str
+    codes: list[str]
 
 
 class _PlannerAttemptTrail:
@@ -1494,7 +1507,7 @@ class _PlannerAttemptTrail:
         self.surface = surface
         self.attempts = 0
         self.phase_counts: dict[str, int] = {}
-        self.rejection_history: list[dict[str, Any]] = []
+        self.rejection_history: list[_PlannerRejectionHistoryEntry] = []
         self._recorder = recorder
         self._active: _ActivePlannerAttempt | None = None
         self._awaiting_delivery: list[ComposerPlannerAttempt] = []
@@ -2121,7 +2134,13 @@ def _truncated_response_notice() -> str:
     )
 
 
-def _terminal_call_not_alone_feedback() -> dict[str, object]:
+class _TerminalCallNotAloneFeedback(TypedDict):
+    success: Literal[False]
+    error_code: Literal["terminal_call_not_alone"]
+    message: str
+
+
+def _terminal_call_not_alone_feedback() -> _TerminalCallNotAloneFeedback:
     # Static, value-free protocol rejection returned for every call in a turn
     # that batched emit_pipeline_proposal with other calls.
     return {
@@ -2786,7 +2805,7 @@ def _compile_planner_feedback(feedback: _SchemaFeedback | _CandidateFeedback) ->
     raise AuditIntegrityError("Unknown planner feedback operation")
 
 
-def _schema_violation_path(parts: Sequence[Any]) -> str:
+def _schema_violation_path(parts: Sequence[str | int]) -> str:
     """Name a violation's location inside the candidate the planner authored."""
     return "/".join(str(part) for part in parts) if parts else "pipeline"
 
@@ -2826,7 +2845,7 @@ def _terminal_payload_shape_violations(pipeline: object) -> tuple[_SchemaViolati
     return (violation,)
 
 
-def _structural_schema_violations(errors: Iterable[Any]) -> tuple[list[_SchemaViolation], int]:
+def _structural_schema_violations(errors: Iterable[ValidationError]) -> tuple[list[_SchemaViolation], int]:
     """Project JSON-Schema errors into located, value-free repair facts.
 
     Use the dispatch gate's bounded schema-owned locations: model-named map
@@ -2845,7 +2864,11 @@ def _structural_schema_violations(errors: Iterable[Any]) -> tuple[list[_SchemaVi
             if location in required_locations:
                 continue
             required_locations.add(location)
-            paths = [(*path, name) for name in error.validator_value if name not in error.instance]
+            required = error.validator_value
+            instance = error.instance
+            assert isinstance(required, list)
+            assert isinstance(instance, dict)
+            paths: list[tuple[str | int, ...]] = [(*path, name) for name in required if name not in instance]
         else:
             paths = [path]
         for located_path in paths:
@@ -2887,7 +2910,7 @@ def _pydantic_schema_violations(exc: PydanticValidationError) -> tuple[list[_Sch
     return violations, withheld
 
 
-def _log_schema_precheck_rejection(trail: _PlannerAttemptTrail, errors: Sequence[Any]) -> None:
+def _log_schema_precheck_rejection(trail: _PlannerAttemptTrail, errors: Sequence[ValidationError]) -> None:
     """Emit the opted-in diagnostic for a candidate stopped at the schema pre-check.
 
     The Stage-1 emission (below, in the candidate-rejected arm) never saw
@@ -5544,7 +5567,7 @@ async def _plan_pipeline_inner(
 
             rejection: ArgumentErrorResponse | None = None
 
-            def capture_rejection(exc: ToolArgumentError) -> dict[str, JsonValue]:
+            def capture_rejection(exc: ToolArgumentError) -> ComposerArgErrorPayload:
                 nonlocal rejection
                 if exc.code == TOOL_NOT_OFFERED_CODE:
                     rejection = ArgumentErrorResponse(offer.refusal_payload())
