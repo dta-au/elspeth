@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol, TypedDict
+from typing import Literal, Protocol, TypedDict
 
 
 class ComposerPlannerAttemptPhase(StrEnum):
@@ -143,6 +143,13 @@ class PlannerAttemptPayload(TypedDict):
     led_to: str
 
 
+class PlannerAttemptAuditEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope of one semantic planner attempt."""
+
+    _kind: Literal["planner_attempt_audit"]
+    attempt: PlannerAttemptPayload
+
+
 @dataclass(frozen=True, slots=True)
 class ComposerPlannerAttempt:
     """One exact-once, value-free semantic response disposition."""
@@ -228,5 +235,6 @@ __all__ = [
     "ComposerPlannerAttemptRecorder",
     "ComposerPlannerCode",
     "ComposerPlannerInformationClass",
+    "PlannerAttemptAuditEnvelope",
     "PlannerAttemptPayload",
 ]

@@ -787,7 +787,7 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 8
   src/elspeth/web/composer/_compose_loop_carriers.py:
-    Mapping[str, Any]: 3
+    Mapping[str, Any]: 2
   src/elspeth/web/composer/_producer_resolver.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/_schema_response_grammar.py:
@@ -816,10 +816,9 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/composer/audit.py:
     Mapping[str, Any]: 5
-    dict[str, Any]: 1
-    dict[str, object]: 5
   src/elspeth/web/composer/audit_storage.py:
-    dict[str, object]: 2
+    Mapping[str, Any]: 1
+    dict[str, Any]: 1
   src/elspeth/web/composer/authority_hashing.py:
     Mapping[str, Any]: 4
     mapping[str, JsonValue]: 7
@@ -892,7 +891,6 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 1
   src/elspeth/web/composer/protocol.py:
-    Mapping[str, Any]: 2
     Mapping[str, object]: 1
   src/elspeth/web/composer/provider_context.py:
     mapping[str, JsonValue]: 2
@@ -919,7 +917,6 @@ files:
   src/elspeth/web/composer/reviewed_source_authority.py:
     boundary: 1
   src/elspeth/web/composer/service.py:
-    Mapping[str, Any]: 1
     Mapping[str, object]: 1
     dict[str, object]: 1
   src/elspeth/web/composer/session_tool.py:
@@ -1008,7 +1005,7 @@ files:
     boundary: 1
     dict[str, Any]: 16
   src/elspeth/web/composer/turn_audit.py:
-    Mapping[str, Any]: 2
+    Mapping[str, Any]: 1
   src/elspeth/web/composer/turn_effects.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/tutorial_models.py:
@@ -1016,8 +1013,7 @@ files:
   src/elspeth/web/composer/tutorial_service.py:
     dict[str, Any]: 3
   src/elspeth/web/composer/visible_tool_event.py:
-    Mapping[str, Any]: 5
-    dict[str, Any]: 3
+    Mapping[str, Any]: 4
     mapping[str, JsonValue]: 3
   src/elspeth/web/composer/yaml_generator.py:
     mapping[str, JsonValue]: 14
@@ -1186,14 +1182,14 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 680
+  Mapping[str, Any]: 675
   Mapping[str, object]: 340
   MutableMapping[str, Any]: 9
   PluginOptions: 0
   UnparsedObject: 0
   boundary: 68
-  dict[str, Any]: 830
-  dict[str, object]: 397
+  dict[str, Any]: 827
+  dict[str, object]: 390
   mapping[str, JsonValue]: 222
   mapping[str, wider Any]: 18
-  soft: 2277
+  soft: 2262

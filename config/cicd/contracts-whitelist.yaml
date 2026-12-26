@@ -819,6 +819,7 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/source_inspection.py:facts_to_dict:return"
   # The JSON object of a typed form of tool-call arguments, as it is written
   # out. The tool's own schema decides its keys.
+  - "src/elspeth/web/composer/audit_storage.py:RecordedObject.to_wire:return"
   - "src/elspeth/web/composer/call_arguments.py:_HeldArguments.to_wire:return"
   - "src/elspeth/web/composer/received_arguments.py:ReceivedToolArguments.to_wire:return"
   - "src/elspeth/web/composer/received_arguments.py:ReviewedPipelineArguments.to_wire:return"
@@ -888,8 +889,6 @@ allowed_dict_patterns:
   # session, call, parent and payload bindings; these mappings only serialize,
   # redact or enrich that evidence and never confer dispatch authority.
   - "src/elspeth/web/composer/advisor_transcript.py:_json_object:return"
-  - "src/elspeth/web/composer/visible_tool_event.py:VisibleToolEvent.to_envelope:return"
-  - "src/elspeth/web/composer/visible_tool_event.py:visible_response_gap:return"
 
   # WEB BLOB/SESSION PIPELINE ADAPTERS — canonical runtime/YAML dict shape.
   # These helpers bridge SQL composition rows to the existing YAML/runtime
@@ -904,7 +903,6 @@ allowed_dict_patterns:
   # allowlisted here so the stricter import index can land without rewriting
   # web source in the checker bugfix.
   - "src/elspeth/web/interpretation_state.py:refine_prompt_shield_warnings_for_availability:return (list)"
-  - "src/elspeth/web/composer/audit.py:_public_llm_call_audit_payload:return"
   - "src/elspeth/web/catalog/service.py:CatalogServiceImpl._secret_requirements:schema"
   - "src/elspeth/web/catalog/schema_parse.py:required_secret_fields_from_json_schema:schema"
   - "src/elspeth/web/catalog/schema_parse.py:common_required_secret_fields_from_discriminated:schema"

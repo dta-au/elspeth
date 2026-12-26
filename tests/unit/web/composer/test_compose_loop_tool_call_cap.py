@@ -15,7 +15,7 @@ from elspeth.web.composer import tool_batch as tool_batch_module
 from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorGateBlocked
-from elspeth.web.composer.protocol import ComposerConvergenceError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ToolCallCapEvidence
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 
@@ -247,8 +247,8 @@ async def test_cap_exceeded_raises_before_any_tool_execution(
         await _run_one_turn(fake_composer_service, llm=fake_llm, session_id=result_session_id)
 
     assert excinfo.value.reason == "tool_call_cap_exceeded"
-    assert excinfo.value.evidence["observed"] == 17
-    assert excinfo.value.evidence["cap"] == 16
+    assert excinfo.value.evidence.observed == 17
+    assert excinfo.value.evidence.cap == 16
     assert fake_llm.execute_tool_invocations == 0
 
 
@@ -367,7 +367,7 @@ async def test_bonus_over_cap_raises_shared_cap_error_before_bonus_dispatch(
         await _run_one_turn(service, llm=_fake_llm, session_id=result_session_id)
 
     assert excinfo.value.reason == "tool_call_cap_exceeded"
-    assert excinfo.value.evidence == {"observed": 3, "cap": 2}
+    assert excinfo.value.evidence == ToolCallCapEvidence(observed=3, cap=2)
     assert excinfo.value.max_turns == 1
     assert observed_value(telemetry.tool_call_cap_exceeded_total) == 1
     assert dispatched_names == ["set_metadata"]
@@ -411,6 +411,6 @@ async def test_bonus_exactly_at_cap_keeps_generic_composition_exhaustion(
         await _run_one_turn(service, llm=_fake_llm, session_id=result_session_id)
 
     assert excinfo.value.reason == "convergence_composition_budget"
-    assert excinfo.value.evidence == {}
+    assert excinfo.value.evidence is None
     assert excinfo.value.max_turns == 1
     assert observed_value(telemetry.tool_call_cap_exceeded_total) == 0

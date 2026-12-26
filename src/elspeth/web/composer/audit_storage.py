@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
-from typing import cast, final
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, cast, final
 
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateFailureFacts, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json as primitive_canonical_json
 from elspeth.contracts.hashing import canonical_json_loads, is_lower_sha256_hex
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -230,43 +232,76 @@ def _hash_canonical_payload(canonical_payload: str) -> str:
     return hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
 
 
-def _load_canonical_mapping(canonical_payload: str | None) -> dict[str, object] | None:
-    """Decode Tier-1 canonical audit JSON, failing closed on corruption.
+@final
+@dataclass(frozen=True, slots=True)
+class RecordedObject:
+    """One JSON object read back from canonical audit text, held frozen.
 
-    Dispatch always authors a mapping through ``canonical_json``. A non-None
-    payload that no longer decodes to an object is therefore corruption, not
-    honest absence. Returning ``None`` would also let callers bypass manifest
-    redaction and persist the damaged raw payload.
+    The tool that was called decides its keys, so only a schema or the
+    redaction manifest reads further than :attr:`is_refusal`.
     """
-    if canonical_payload is None:
-        return None
-    try:
-        decoded = canonical_json_loads(canonical_payload)
-    except ValueError as exc:
-        raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload is not valid JSON.") from exc
-    if type(decoded) is not dict:
-        raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload must decode to a JSON object.")
-    return cast(dict[str, object], decoded)
 
+    value: Mapping[str, Any] = field(repr=False)
 
-def _validated_canonical_mapping_pair(
-    canonical_payload: str,
-    payload_hash: str,
-    *,
-    label: str,
-) -> dict[str, object]:
-    payload = _load_canonical_mapping(canonical_payload)
-    assert payload is not None
-    if primitive_canonical_json(payload) != canonical_payload:
-        raise AuditIntegrityError(f"Tier 1 audit anomaly: {label} is not the exact canonical representation.")
-    if _hash_canonical_payload(canonical_payload) != payload_hash:
-        raise AuditIntegrityError(f"Tier 1 audit anomaly: {label} hash mismatch.")
-    return payload
+    def __post_init__(self) -> None:
+        freeze_fields(self, "value")
+
+    @classmethod
+    def decode(cls, canonical_payload: str) -> RecordedObject:
+        """Decode Tier-1 canonical audit JSON, failing closed on corruption.
+
+        Dispatch always authors a mapping through ``canonical_json``. A
+        payload that no longer decodes to an object is therefore corruption,
+        and it must not pass for an absent one: a caller would then bypass
+        manifest redaction and persist the damaged raw payload.
+        """
+        try:
+            decoded = canonical_json_loads(canonical_payload)
+        except ValueError as exc:
+            raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload is not valid JSON.") from exc
+        if type(decoded) is not dict:
+            raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload must decode to a JSON object.")
+        return cls(decoded)
+
+    @classmethod
+    def checked(cls, canonical_payload: str, payload_hash: str, *, label: str) -> RecordedObject:
+        """Decode, and require the exact canonical text and its recorded hash."""
+        recorded = cls.decode(canonical_payload)
+        if primitive_canonical_json(recorded.value) != canonical_payload:
+            raise AuditIntegrityError(f"Tier 1 audit anomaly: {label} is not the exact canonical representation.")
+        if _hash_canonical_payload(canonical_payload) != payload_hash:
+            raise AuditIntegrityError(f"Tier 1 audit anomaly: {label} hash mismatch.")
+        return recorded
+
+    @property
+    def is_refusal(self) -> bool:
+        """Whether a tool result says that the tool refused."""
+        return "success" in self.value and self.value["success"] is False
+
+    def executor_content_hash(self) -> str | None:
+        """Return the pipeline hash the executor put in a ``set_pipeline`` result, or ``None`` when it put none."""
+        if "pipeline_content_hash_schema" not in self.value and "pipeline_content_hash" not in self.value:
+            return None
+        if (
+            "pipeline_content_hash_schema" not in self.value
+            or self.value["pipeline_content_hash_schema"] != "composer.pipeline-dispatch-result.v1"
+        ):
+            raise AuditIntegrityError("pipeline dispatch executor-content schema is malformed")
+        if "pipeline_content_hash" not in self.value:
+            raise AuditIntegrityError("pipeline dispatch content hash is malformed")
+        content_hash = self.value["pipeline_content_hash"]
+        if not is_lower_sha256_hex(content_hash):
+            raise AuditIntegrityError("pipeline dispatch content hash is malformed")
+        return content_hash
+
+    def to_wire(self) -> dict[str, Any]:
+        """Return a fresh plain copy in the recorded key order."""
+        return cast(dict[str, Any], deep_thaw(self.value))
 
 
 def _validated_invocation_arguments(invocation: ComposerToolInvocation) -> RecordedArguments:
     """Validate both argument bindings and restore authored pipeline order."""
-    arguments = _validated_canonical_mapping_pair(
+    arguments = RecordedObject.checked(
         invocation.arguments_canonical,
         invocation.arguments_hash,
         label="composer tool-invocation arguments",
@@ -276,20 +311,20 @@ def _validated_invocation_arguments(invocation: ComposerToolInvocation) -> Recor
     if invocation.tool_name != "set_pipeline":
         if authority_canonical is not None or authority_hash is not None:
             raise AuditIntegrityError("non-set_pipeline invocation carries a set-pipeline authority binding")
-        return RecordedArguments.of_checked_record(arguments)
+        return RecordedArguments.of_checked_record(arguments.value)
     if authority_canonical is None and authority_hash is None:
         if invocation.status is ComposerToolStatus.SUCCESS:
             raise AuditIntegrityError("successful set_pipeline invocation is missing its authority binding")
-        return RecordedArguments.of_checked_record(arguments)
+        return RecordedArguments.of_checked_record(arguments.value)
     if type(authority_canonical) is not str or type(authority_hash) is not str:
         raise AuditIntegrityError("set_pipeline invocation authority binding is incomplete")
-    authority = _validated_canonical_mapping_pair(
+    authority = RecordedObject.checked(
         authority_canonical,
         authority_hash,
         label="set_pipeline authority arguments",
     )
     try:
-        restored = restore_composer_authority_payload(authority)
+        restored = restore_composer_authority_payload(authority.to_wire())
     except ValueError as exc:
         raise AuditIntegrityError("set_pipeline invocation authority projection is malformed") from exc
     if primitive_canonical_json(restored) != invocation.arguments_canonical:
@@ -342,8 +377,9 @@ def _redacted_result_canonical(
 ) -> str | None:
     if invocation.status is ComposerToolStatus.FAILED:
         _validate_refusal_result(invocation)
-    result = _load_canonical_mapping(invocation.result_canonical)
-    _validate_successful_result(invocation.status, result)
+    result = RecordedObject.decode(invocation.result_canonical) if invocation.result_canonical is not None else None
+    if result is not None:
+        _validate_successful_result(invocation.status, result)
     if invocation.status in {ComposerToolStatus.PLUGIN_CRASH, ComposerToolStatus.CANCELLED}:
         return None
     if result is None:
@@ -354,25 +390,25 @@ def _redacted_result_canonical(
                 error_class=invocation.error_class,
                 error_category=invocation.error_category,
                 error_message=invocation.error_message,
-                result=result,
+                result=result.to_wire(),
             )
         )
     if invocation.tool_name not in MANIFEST:
         return canonical_json(unknown_tool_response_redaction())
-    return canonical_json(redact_tool_call_response(invocation.tool_name, result, telemetry=telemetry))
+    return canonical_json(redact_tool_call_response(invocation.tool_name, result.to_wire(), telemetry=telemetry))
 
 
 def _validate_refusal_result(invocation: ComposerToolInvocation) -> None:
     """Validate a completed refusal before projecting it into either audit view."""
     if invocation.result_canonical is None or invocation.result_hash is None:
         raise AuditIntegrityError("Completed tool refusal is missing its result binding")
-    result = _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="completed tool refusal")
-    if "success" not in result or result["success"] is not False:
+    result = RecordedObject.checked(invocation.result_canonical, invocation.result_hash, label="completed tool refusal")
+    if not result.is_refusal:
         raise AuditIntegrityError("Failed tool invocation does not carry a refusal result")
 
 
-def _validate_successful_result(status: ComposerToolStatus, result: object) -> None:
-    if status is ComposerToolStatus.SUCCESS and type(result) is dict and "success" in result and result["success"] is False:
+def _validate_successful_result(status: ComposerToolStatus, result: RecordedObject) -> None:
+    if status is ComposerToolStatus.SUCCESS and result.is_refusal:
         raise AuditIntegrityError("Successful tool invocation carries a refusal result")
 
 
@@ -406,7 +442,7 @@ def redacted_tool_invocation_content_and_record(
             error_class=invocation.error_class,
             error_category=invocation.error_category,
             error_message=invocation.error_message,
-            result=_load_canonical_mapping(invocation.result_canonical),
+            result=RecordedObject.decode(invocation.result_canonical).to_wire() if invocation.result_canonical is not None else None,
         )
         if invocation.status == ComposerToolStatus.ARG_ERROR
         else None
@@ -422,24 +458,19 @@ def redacted_tool_invocation_content_and_record(
         else None
     )
     if invocation.tool_name == "set_pipeline" and invocation.status is ComposerToolStatus.SUCCESS:
-        raw_result = _load_canonical_mapping(invocation.result_canonical)
-        if raw_result is not None and ("pipeline_content_hash_schema" in raw_result or "pipeline_content_hash" in raw_result):
-            if (
-                "pipeline_content_hash_schema" not in raw_result
-                or raw_result["pipeline_content_hash_schema"] != "composer.pipeline-dispatch-result.v1"
-            ):
-                raise AuditIntegrityError("pipeline dispatch executor-content schema is malformed")
-            if "pipeline_content_hash" not in raw_result:
-                raise AuditIntegrityError("pipeline dispatch content hash is malformed")
-            executor_content_hash = raw_result["pipeline_content_hash"]
-            if not is_lower_sha256_hex(executor_content_hash):
-                raise AuditIntegrityError("pipeline dispatch content hash is malformed")
-            redacted_result = _load_canonical_mapping(result_canonical)
-            if redacted_result is None:
+        executor_content_hash = (
+            RecordedObject.decode(invocation.result_canonical).executor_content_hash() if invocation.result_canonical is not None else None
+        )
+        if executor_content_hash is not None:
+            if result_canonical is None:
                 raise AuditIntegrityError("pipeline dispatch redacted result is missing")
-            redacted_result["pipeline_content_hash_schema"] = "composer.pipeline-dispatch-result.v1"
-            redacted_result["pipeline_content_hash"] = executor_content_hash
-            result_canonical = canonical_json(redacted_result)
+            result_canonical = canonical_json(
+                {
+                    **RecordedObject.decode(result_canonical).to_wire(),
+                    "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
+                    "pipeline_content_hash": executor_content_hash,
+                }
+            )
 
     error_projection = arg_error_projection if arg_error_projection is not None else failure_projection
     error_class = error_projection["error_class"] if error_projection is not None else invocation.error_class
@@ -490,7 +521,7 @@ def private_tool_invocation_draft(
     elif invocation.result_canonical is not None:
         if invocation.result_hash is None:
             raise AuditIntegrityError("private tool evidence result has no binding")
-        result = _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="private tool result")
+        result = RecordedObject.checked(invocation.result_canonical, invocation.result_hash, label="private tool result")
         _validate_successful_result(invocation.status, result)
     fence = session_operation_context.fence
     if fence.session_id != session_id:

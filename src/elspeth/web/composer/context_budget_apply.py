@@ -118,16 +118,11 @@ def latest_round_trip_start(messages: Sequence[ComposerMessage]) -> int | None:
     return None
 
 
-def largest_component(named_bytes: Mapping[str, int]) -> str:
+def largest_component[NameT: str](named_bytes: Mapping[NameT, int]) -> NameT:
     """Return the name of the largest component; the first named wins a tie."""
     if not named_bytes:
         raise ValueError("largest_component needs at least one named component")
-    largest_name = ""
-    largest_size = -1
-    for name, size in named_bytes.items():
-        if size > largest_size:
-            largest_name, largest_size = name, size
-    return largest_name
+    return max(named_bytes, key=lambda name: named_bytes[name])
 
 
 def tool_result_segments(

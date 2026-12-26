@@ -50,7 +50,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeIs, assert_never
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, Protocol, TypedDict, TypeIs, assert_never
 from uuid import UUID
 
 import rfc8785
@@ -71,8 +71,10 @@ from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
     ComposerLLMCallRecorder,
     ComposerLLMCallStatus,
+    LLMCallAuditEnvelope,
+    LLMCallPublicRecord,
 )
-from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptRecorder
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptRecorder, PlannerAttemptAuditEnvelope
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
@@ -170,10 +172,18 @@ def _normalize_audit_payload(value: Any) -> Any:
     return value
 
 
+class CanonicalizationSentinel(TypedDict):
+    """What an audit row holds in place of a payload that has no canonical form."""
+
+    _canonicalization_error: str
+    _canonicalization_detail: NotRequired[str]
+    _payload_keys: NotRequired[list[str]]
+
+
 def build_canonicalization_sentinel(
     exc: BaseException,
     payload: Any,
-) -> dict[str, object]:
+) -> CanonicalizationSentinel:
     """Build the sentinel that replaces a non-canonicalizable audit payload.
 
     The status-quo sentinel records only
@@ -214,7 +224,7 @@ def build_canonicalization_sentinel(
     messages from non-allowlisted classes, no recursion into nested
     structures.
     """
-    sentinel: dict[str, object] = {"_canonicalization_error": type(exc).__name__}
+    sentinel: CanonicalizationSentinel = {"_canonicalization_error": type(exc).__name__}
     if type(exc) is rfc8785.CanonicalizationError:
         # Exactly the base class: its messages are type/rule strings. The
         # domain subclasses carry the value (see above). The 512-char cap
@@ -527,52 +537,49 @@ class BufferingRecorder(
         return
 
 
-_LLM_CALL_PUBLIC_AUDIT_FIELDS: Final[tuple[str, ...]] = (
-    "call_id",
-    "model_requested",
-    "model_returned",
-    "status",
-    "finish_reason",
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "cached_prompt_tokens",
-    "cache_creation_input_tokens",
-    "cache_read_input_tokens",
-    "reasoning_tokens",
-    "reasoning_withholds",
-    "latency_ms",
-    "provider_request_id",
-    "messages_hash",
-    "tools_spec_hash",
-    "declared_tool_names",
-    "started_at",
-    "finished_at",
-    "error_class",
-    "error_message",
-    "temperature",
-    "seed",
-    "provider_cost",
-    "provider_cost_source",
-    "pricing_model",
-    "max_completion_tokens_requested",
-    "planner_policy_hash",
-    "planner_call_ordinal",
-    "provider_served",
-    "tool_contract_dialect",
-    "strict_tool_count",
-    "request_byte_split",
-    "context_budget",
-    "rejection_reason_source",
-)
+def _public_llm_call_audit_payload(call: ComposerLLMCall) -> LLMCallPublicRecord:
+    record = call.to_dict()
+    return {
+        "call_id": record["call_id"],
+        "model_requested": record["model_requested"],
+        "model_returned": record["model_returned"],
+        "status": record["status"],
+        "finish_reason": record["finish_reason"],
+        "prompt_tokens": record["prompt_tokens"],
+        "completion_tokens": record["completion_tokens"],
+        "total_tokens": record["total_tokens"],
+        "cached_prompt_tokens": record["cached_prompt_tokens"],
+        "cache_creation_input_tokens": record["cache_creation_input_tokens"],
+        "cache_read_input_tokens": record["cache_read_input_tokens"],
+        "reasoning_tokens": record["reasoning_tokens"],
+        "reasoning_withholds": record["reasoning_withholds"],
+        "latency_ms": record["latency_ms"],
+        "provider_request_id": record["provider_request_id"],
+        "messages_hash": record["messages_hash"],
+        "tools_spec_hash": record["tools_spec_hash"],
+        "declared_tool_names": record["declared_tool_names"],
+        "started_at": record["started_at"],
+        "finished_at": record["finished_at"],
+        "error_class": record["error_class"],
+        "error_message": record["error_message"],
+        "temperature": record["temperature"],
+        "seed": record["seed"],
+        "provider_cost": record["provider_cost"],
+        "provider_cost_source": record["provider_cost_source"],
+        "pricing_model": record["pricing_model"],
+        "max_completion_tokens_requested": record["max_completion_tokens_requested"],
+        "planner_policy_hash": record["planner_policy_hash"],
+        "planner_call_ordinal": record["planner_call_ordinal"],
+        "provider_served": record["provider_served"],
+        "tool_contract_dialect": record["tool_contract_dialect"],
+        "strict_tool_count": record["strict_tool_count"],
+        "request_byte_split": record["request_byte_split"],
+        "context_budget": record["context_budget"],
+        "rejection_reason_source": record["rejection_reason_source"],
+    }
 
 
-def _public_llm_call_audit_payload(call: ComposerLLMCall) -> dict[str, Any]:
-    raw = dict(call.to_dict().items())
-    return {field: raw[field] for field in _LLM_CALL_PUBLIC_AUDIT_FIELDS}
-
-
-def llm_call_audit_envelope(call: ComposerLLMCall) -> dict[str, object]:
+def llm_call_audit_envelope(call: ComposerLLMCall) -> LLMCallAuditEnvelope:
     """Wrap a public-safe LLM call projection in the ``tool_calls`` envelope.
 
     Provider reasoning artifacts (``reasoning_content``, ``reasoning_details``,
@@ -584,7 +591,7 @@ def llm_call_audit_envelope(call: ComposerLLMCall) -> dict[str, object]:
     return {"_kind": "llm_call_audit", "call": _public_llm_call_audit_payload(call)}
 
 
-def planner_attempt_audit_envelope(attempt: ComposerPlannerAttempt) -> dict[str, object]:
+def planner_attempt_audit_envelope(attempt: ComposerPlannerAttempt) -> PlannerAttemptAuditEnvelope:
     """Wrap one value-free semantic planner attempt for durable storage."""
     return {"_kind": "planner_attempt_audit", "attempt": attempt.to_dict()}
 
@@ -669,6 +676,17 @@ def interleave_planner_audit_records(
 _ROUTINE_FINISH_REASONS: Final[frozenset[str]] = frozenset({"stop", "tool_calls"})
 
 
+class _LLMCallAuditSummary(TypedDict):
+    _kind: Literal["llm_call_audit"]
+    status: str
+    model_requested: str
+    model_returned: str | None
+    total_tokens: int | None
+    reasoning_tokens: int | None
+    provider_cost: float | None
+    finish_reason: NotRequired[str]
+
+
 def llm_call_audit_summary(call: ComposerLLMCall) -> str:
     """Build the human-facing ``content`` summary for an LLM-call audit row.
 
@@ -711,7 +729,7 @@ def llm_call_audit_summary(call: ComposerLLMCall) -> str:
     This is presentation only. An abnormal finish reason is now *visible*;
     it is never fatal, and no control flow keys off it.
     """
-    summary: dict[str, object] = {
+    summary: _LLMCallAuditSummary = {
         "_kind": "llm_call_audit",
         "status": call.status.value,
         "model_requested": call.model_requested,

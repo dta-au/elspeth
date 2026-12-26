@@ -18,6 +18,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer._compose_loop_carriers import (
+    StoredAssistantToolCall,
     _AdmittedAssistantMessage,
     _AdmittedToolCall,
     _PersistOutcome,
@@ -285,7 +286,7 @@ async def persist_turn_audit(
         redact_failure_response,
     )
 
-    redacted_assistant_tool_calls: tuple[Mapping[str, Any], ...] = ()
+    redacted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...] = ()
     for index, tool_outcome in enumerate(tool_outcomes):
         tc = tool_outcome.call
         turn_arguments: TurnCallArguments | NonObjectCallArguments | RawCallText
@@ -347,9 +348,6 @@ async def persist_turn_audit(
                     "name": tc.function.name,
                     "arguments": json.dumps(persisted_arguments.to_wire()),
                 },
-                # The call's wire facts (D1): which strict key was sent for the
-                # tool and whether its raw arguments conformed to the W they
-                # were sent under. Always present; null when not applicable.
                 "strict_sent": tool_outcome.strict_sent,
                 "wire_conformant": tool_outcome.wire_conformant,
             },
@@ -436,9 +434,9 @@ async def persist_turn_audit(
         if sessions_service is None:
             raise RuntimeError("sessions_service not wired")
         from elspeth.web.composer.audit_storage import (
+            RecordedObject,
             _validate_refusal_result,
             _validate_successful_result,
-            _validated_canonical_mapping_pair,
             private_failure_evidence,
         )
         from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence, diagnostic_evidence_identity
@@ -469,7 +467,7 @@ async def persist_turn_audit(
             elif invocation.result_canonical is not None:
                 if invocation.result_hash is None:
                     raise AuditIntegrityError("private tool checkpoint result has no binding")
-                checkpoint_result = _validated_canonical_mapping_pair(
+                checkpoint_result = RecordedObject.checked(
                     invocation.result_canonical, invocation.result_hash, label="private checkpoint result"
                 )
                 _validate_successful_result(invocation.status, checkpoint_result)

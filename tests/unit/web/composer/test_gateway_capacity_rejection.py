@@ -176,9 +176,9 @@ async def test_a_capacity_rejection_within_the_estimate_with_nothing_to_leave_ou
     assert len(provider.requests) == 1
     error = exc_info.value
     assert error.reason == "context_budget_exceeded"
-    assert error.evidence["ceiling"] == "provider"
-    assert error.evidence["largest_component"] in {"system", "catalog", "tools", "state", "current_message", "latest_tool_round", "other"}
-    assert error.evidence["request_bytes"] > 0
+    assert error.evidence.ceiling == "provider"
+    assert error.evidence.largest_component in {"system", "catalog", "tools", "state", "current_message", "latest_tool_round", "other"}
+    assert error.evidence.request_bytes > 0
     assert "gateway" in str(error)
     (call,) = error.llm_calls
     assert call.status is ComposerLLMCallStatus.BAD_REQUEST_ERROR

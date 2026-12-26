@@ -106,6 +106,8 @@ from elspeth.web.composer.protocol import (
     ComposerRuntimePreflightError,
     ComposerService,
     ComposerServiceError,
+    ContextBudgetEvidence,
+    ProviderSizeEvidence,
 )
 from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES, classify_provider_failure, public_provider_error_class
 from elspeth.web.composer.provider_gateway import _BadRequestLLMError
@@ -3426,16 +3428,15 @@ async def _handle_convergence_error(
         # names the next practical action for each class" criterion.
         "recovery_text": progress.likely_next,
     }
-    if exc.reason == "context_budget_exceeded":
+    refused = exc.evidence
+    if type(refused) is ContextBudgetEvidence or type(refused) is ProviderSizeEvidence:
         # The compose loop's context budget refusal: the same closed failure
         # code and detail codes as the planner's (see
         # ``_handle_planner_failure``). ``str(exc)`` is already the refusal's
         # user-facing detail. The ceiling and the component are the
         # refusal's own server-authored evidence.
         response_body["failure_code"] = CONTEXT_BUDGET_FAILURE_CODE
-        response_body["detail_codes"] = sorted(
-            (f"context_ceiling_{exc.evidence['ceiling']}", f"largest_component_{exc.evidence['largest_component']}")
-        )
+        response_body["detail_codes"] = sorted((f"context_ceiling_{refused.ceiling}", f"largest_component_{refused.largest_component}"))
     if progress.reason == "convergence_wall_clock_timeout":
         # The elapsed budget, server-authoritative (R2-F9,
         # elspeth-114dd261bc). The SPA's timeout copy names this number, and

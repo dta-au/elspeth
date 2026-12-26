@@ -38,7 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from elspeth.contracts.composer_audit import (
     ComposerArgErrorPayload,
@@ -437,6 +437,28 @@ class _DispatchOutcome:
         freeze_fields(self, "decoded_args_by_call_id", "tool_outcomes")
 
 
+class StoredToolCallFunction(TypedDict):
+    """The tool a stored call names, and its redacted arguments as JSON text."""
+
+    name: str
+    arguments: str
+
+
+class StoredAssistantToolCall(TypedDict):
+    """One tool call as the assistant row of a turn holds it.
+
+    The last two are the call's wire facts: which strict key was sent for the
+    tool, and whether the raw arguments conformed to the schema they were sent
+    under. Both are always present, and null when not applicable.
+    """
+
+    id: str
+    type: Literal["function"]
+    function: StoredToolCallFunction
+    strict_sent: bool | None
+    wire_conformant: bool | None
+
+
 @dataclass(frozen=True, slots=True)
 class _PersistOutcome:
     """Result of redact-and-persist (Phase P4 → P5).
@@ -466,7 +488,7 @@ class _PersistOutcome:
     persisted_assistant_matches_current_dispatch: bool
     unwind_audit_failed: bool
     failed_turn: FailedTurnMetadata | None
-    redacted_assistant_tool_calls: tuple[Mapping[str, Any], ...]
+    redacted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...]
     redacted_tool_rows: tuple[RedactedToolRow, ...]
     audit_outcome: AuditOutcome | None
     # The commit metadata remains authoritative if pure effect verification

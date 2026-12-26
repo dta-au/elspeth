@@ -186,7 +186,7 @@ async def test_gateway_length_code_reaches_compose_size_branch(monkeypatch: pyte
 
     assert len(provider.requests) == 1
     assert caught.value.reason == "context_budget_exceeded"
-    assert caught.value.evidence["ceiling"] == "provider"
+    assert caught.value.evidence.ceiling == "provider"
     (call,) = caught.value.llm_calls
     assert call.error_message == "context_length_exceeded"
     # litellm maps this Bedrock wording to its context-window class itself, and the record says so.

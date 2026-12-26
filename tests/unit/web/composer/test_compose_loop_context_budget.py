@@ -58,6 +58,9 @@ from elspeth.web.composer.prompts import STATE_CONTEXT_PREFIX
 from elspeth.web.composer.protocol import (
     ComposerConvergenceError,
     ComposerHistoryMessage,
+    ContextBudgetEvidence,
+    ProviderSizeEvidence,
+    ToolCallCapEvidence,
 )
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.provider_thinking import attach_provider_thinking
@@ -583,7 +586,7 @@ async def test_a_dispatched_request_never_exceeds_either_ceiling(model: str) -> 
         )
         if isinstance(outcome, ComposerConvergenceError):
             assert outcome.reason == "context_budget_exceeded", outcome.reason
-            assert outcome.evidence["ceiling"] == "bytes", (max_prompt_tokens, max_request_bytes)
+            assert outcome.evidence.ceiling == "bytes", (max_prompt_tokens, max_request_bytes)
             assert provider.requests == [] and outcome.llm_calls == ()
             continue
         sent += 1
@@ -622,10 +625,10 @@ async def test_with_nothing_left_to_shed_a_request_over_the_byte_ceiling_is_refu
     error = exc_info.value
     assert error.reason == "context_budget_exceeded"
     assert error.llm_calls == ()
-    assert error.evidence["ceiling"] == "bytes"
-    assert error.evidence["max_request_bytes"] == max_request_bytes
-    assert error.evidence["request_bytes"] > max_request_bytes
-    assert error.evidence["largest_component"] == "current_message"
+    assert error.evidence.ceiling == "bytes"
+    assert error.evidence.max_request_bytes == max_request_bytes
+    assert error.evidence.request_bytes > max_request_bytes
+    assert error.evidence.largest_component == "current_message"
 
 
 @pytest.mark.asyncio
@@ -674,9 +677,9 @@ async def test_the_final_byte_guard_refuses_a_request_the_decision_did_not_fit(c
     error = exc_info.value
     assert error.reason == "context_budget_exceeded"
     assert error.llm_calls == ()
-    assert error.evidence["ceiling"] == "bytes"
-    assert error.evidence["request_bytes"] == base_wire + 2 * len(growth)
-    assert error.evidence["largest_component"] == "current_message"
+    assert error.evidence.ceiling == "bytes"
+    assert error.evidence.request_bytes == base_wire + 2 * len(growth)
+    assert error.evidence.largest_component == "current_message"
 
 
 # --- Wire bytes against the byte ceiling; content bytes for the token estimate -----------------
@@ -756,10 +759,10 @@ async def test_protected_content_under_the_byte_ceiling_by_content_but_over_it_o
     assert provider.requests == []
     assert refusal.reason == "context_budget_exceeded"
     assert refusal.llm_calls == ()
-    assert refusal.evidence["ceiling"] == "bytes"
+    assert refusal.evidence.ceiling == "bytes"
     # The refusal reports the wire size, the measure the ceiling bounds.
-    assert refusal.evidence["request_bytes"] == full_wire
-    assert refusal.evidence["max_request_bytes"] == max_request_bytes
+    assert refusal.evidence.request_bytes == full_wire
+    assert refusal.evidence.max_request_bytes == max_request_bytes
 
 
 @pytest.mark.asyncio
@@ -813,11 +816,11 @@ async def test_tool_call_arguments_count_toward_the_byte_maximum() -> None:
     assert len(provider.requests) == 1
     refusal = exc_info.value
     assert refusal.reason == "context_budget_exceeded"
-    assert refusal.evidence["ceiling"] == "bytes"
-    assert refusal.evidence["request_bytes"] > base_wire + len(padding)
+    assert refusal.evidence.ceiling == "bytes"
+    assert refusal.evidence.request_bytes > base_wire + len(padding)
     # The refusal names the component that is actually largest on the wire: the tool round
     # whose arguments fill the request, not the largest piece of string content.
-    assert refusal.evidence["largest_component"] == "latest_tool_round"
+    assert refusal.evidence.largest_component == "latest_tool_round"
     assert len(refusal.llm_calls) == 1
 
     # Control: the same turn under generous ceilings sends the second request, whose
@@ -1073,8 +1076,8 @@ async def test_an_escape_heavy_earlier_result_over_the_byte_maximum_in_the_reply
         await _prepare_reply(service, _two_round_turn(service, first, "s"))
 
     assert caught.value.reason == "context_budget_exceeded"
-    assert caught.value.evidence["ceiling"] == "bytes"
-    assert caught.value.evidence["request_bytes"] == full_wire
+    assert caught.value.evidence.ceiling == "bytes"
+    assert caught.value.evidence.request_bytes == full_wire
     # Control: just above the turn's own size, the same reply is sent with the result quoted in full.
     roomy, _ = _service(_GENEROUS_TOKENS, composer_planner_max_request_bytes=full_wire + 1_000)
     selected, tools, record = await _prepare_reply(roomy, _two_round_turn(roomy, first, "s"))
@@ -1256,3 +1259,27 @@ async def test_the_compose_loop_records_its_conservative_estimate() -> None:
     (request,) = provider.requests
     assert call.context_budget.request_wire_bytes == _wire_bytes(request)
     assert call.context_budget.estimated_tokens_before == _wire_bytes(request)
+
+
+_MEASURED = {
+    "estimated_tokens": 9,
+    "request_bytes": 8,
+    "max_prompt_tokens": 7,
+    "max_request_bytes": 6,
+    "largest_component": "state",
+}
+
+
+@pytest.mark.parametrize(
+    ("reason", "evidence"),
+    [
+        ("context_budget_exceeded", None),
+        ("context_budget_exceeded", ToolCallCapEvidence(observed=2, cap=1)),
+        (None, ContextBudgetEvidence(ceiling="bytes", **_MEASURED)),
+        (None, ProviderSizeEvidence(provider_reason="context_length_exceeded", **_MEASURED)),
+    ],
+    ids=["no-evidence", "other-evidence", "unnamed-budget-refusal", "unnamed-provider-refusal"],
+)
+def test_a_size_refusal_and_its_measured_size_belong_together(reason: Any, evidence: Any) -> None:
+    with pytest.raises(TypeError, match="carries the measured size"):
+        ComposerConvergenceError(1, reason=reason, evidence=evidence)

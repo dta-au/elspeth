@@ -53,6 +53,12 @@ key_reads:
   - file: src/elspeth/web/composer/tool_batch.py
     context: run_tool_batch
     reason: Two text keys of a get_plugin_schema call that succeeded, so its schema admitted both. The local is counted at its casts.
+  - file: src/elspeth/web/composer/audit_storage.py
+    context: RecordedObject.is_refusal
+    reason: The one key every tool result of ELSPETH shares. It is tested before use.
+  - file: src/elspeth/web/composer/audit_storage.py
+    context: RecordedObject.executor_content_hash
+    reason: Two keys the executor adds to a set_pipeline result. Schema and hash are checked before the hash is returned.
 # owed lists the sites that hold a record of ELSPETH and have no type yet. It is a
 # debt list, not a justification: "data" says whose record it is, "closes_with" what
 # types it, "sites" where it is held. The count is the live one, so typing a site
@@ -243,10 +249,6 @@ owed:
       - {file: src/elspeth/web/composer/provider_discovery_response.py, context: 'ArgumentErrorResponse.to_wire', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_discovery_response.py, context: '_ProjectedPluginContractResponse.to_wire', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_discovery_response.py, context: '_ProjectedPluginContractResponse.to_wire', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The rows and outcomes of one compose turn, returned to its test driver.
-    closes_with: The typing of the model request.
-    sites:
-      - {file: src/elspeth/web/composer/service.py, context: 'ComposeLoopTestResult', position: 'annassign:persisted_assistant_tool_calls', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: A field type or the marker for one that cannot be resolved.
     closes_with: The typing of source, output and node edits.
     sites:
@@ -522,29 +524,12 @@ owed:
   - data: An audit record of a composer turn.
     closes_with: The typing of the audit records.
     sites:
-      - {file: src/elspeth/web/composer/_compose_loop_carriers.py, context: '_PersistOutcome', position: 'annassign:redacted_assistant_tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_transcript.py, context: '_json_object', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit.py, context: '_public_llm_call_audit_payload', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit.py, context: 'build_canonicalization_sentinel', position: 'annassign:sentinel', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit.py, context: 'build_canonicalization_sentinel', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit.py, context: 'llm_call_audit_envelope', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit.py, context: 'llm_call_audit_summary', position: 'annassign:summary', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit.py, context: 'planner_attempt_audit_envelope', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit_storage.py, context: '_load_canonical_mapping', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/audit_storage.py, context: '_validated_canonical_mapping_pair', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/protocol.py, context: 'ComposerConvergenceError.__init__', position: 'param:evidence', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/protocol.py, context: 'ComposerConvergenceError.capture', position: 'param:evidence', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_telemetry.py, context: 'record_settled_composer_audit_message', position: 'param:tool_calls', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/service.py, context: '_ComposeLoopDiagnostics', position: 'annassign:redacted_assistant_tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/turn_audit.py, context: 'persist_turn_audit', position: 'annassign:redacted_assistant_tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'VisibleToolEvent.capture', position: 'annassign:content', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'VisibleToolEvent.from_envelope', position: 'param:envelope', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'VisibleToolEvent.to_envelope', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_audit_row', position: 'param:envelopes', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_response_gap', position: 'param:gap', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_response_gap', position: 'param:public_call', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'visible_response_gap', position: 'param:public_call', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'visible_response_gap', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: The composition state or a part of it, read back by the Composer.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -931,15 +916,6 @@ reasons:
     reason: >-
       Returns a fresh JsonValue projection of one frozen session column value, or raises ValueError for anything
       that is not JSON.
-  - file: src/elspeth/web/composer/audit_storage.py
-    context: _validate_successful_result
-    position: param:result
-    form: erasure:object
-    boundary: false
-    count: 1
-    reason: >-
-      Checks a decoded canonical tool result: raises AuditIntegrityError when a SUCCESS invocation carries a dict
-      whose success field is False, and returns nothing.
   - file: src/elspeth/web/composer/diagnostic_evidence.py
     context: _is_valid_identity
     position: param:correlation
@@ -2014,3 +1990,30 @@ reasons:
     reason: >-
       One object of a recorded text while it is decoded, with inline content taken out.
       No other key is read.
+  - file: src/elspeth/web/composer/audit_storage.py
+    context: RecordedObject
+    position: annassign:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      One object read back from canonical audit text, held frozen. The tool that was called decides
+      its keys, and the class serves every tool.
+  - file: src/elspeth/web/composer/audit_storage.py
+    context: RecordedObject.to_wire
+    position: return
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      A plain copy for the redaction manifest and the authority decoder, which decide what of it is
+      kept.
+  - file: src/elspeth/web/composer/audit_storage.py
+    context: RecordedObject.to_wire
+    position: cast
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      A plain copy for the redaction manifest and the authority decoder, which decide what of it is
+      kept.

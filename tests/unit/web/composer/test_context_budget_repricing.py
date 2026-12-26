@@ -274,7 +274,7 @@ async def test_a_request_within_the_estimate_that_the_gateway_rejects_as_too_lon
     assert len(requests) == 1
     error = exc_info.value
     assert error.reason == "context_budget_exceeded"
-    assert error.evidence["ceiling"] == "provider"
-    assert error.evidence["estimated_tokens"] <= 200_000
+    assert error.evidence.ceiling == "provider"
+    assert error.evidence.estimated_tokens <= 200_000
     (call,) = error.llm_calls
     assert call.context_budget is not None and call.context_budget.over_estimate is False

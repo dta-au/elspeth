@@ -51,7 +51,7 @@ from elspeth.web.composer.diagnostic_evidence import (
     diagnostic_evidence_identity,
     is_diagnostic_evidence_envelope,
 )
-from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError, ToolCallCapEvidence
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
@@ -2831,7 +2831,7 @@ async def test_proposal_cap_counts_only_admitted_changes(tmp_path: Path, call_ki
                     user_id="proposal-prevalidation-user",
                     user_message_id=harness.user_message_id,
                 )
-            assert dict(raised.value.evidence) == {"observed": 11, "cap": 10, "cap_kind": "pending_proposals"}
+            assert raised.value.evidence == ToolCallCapEvidence(observed=11, cap=10, cap_kind="pending_proposals")
             assert len(raised.value.tool_invocations) == 10
         else:
             result = await harness.service.compose(

@@ -14,8 +14,8 @@ sent:
 - anything else (a mix, or a non-bool stamp) → ``AuditIntegrityError``;
 - no tools → ``None`` / ``None``.
 
-``_LLM_CALL_PUBLIC_AUDIT_FIELDS`` is a closed whitelist, so the persisted
-projection is pinned end to end, with a mutation control per key.
+``LLMCallPublicRecord`` names every persisted field, so the persisted
+projection is pinned end to end; ``test_audit.py`` pins the whole record.
 """
 
 from __future__ import annotations
@@ -27,10 +27,10 @@ from typing import Any
 
 import pytest
 
-import elspeth.web.composer.audit as composer_audit
 from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
     ComposerLLMCallStatus,
+    LLMCallPublicRecord,
     ToolContractDialect,
 )
 from elspeth.contracts.errors import AuditIntegrityError
@@ -105,7 +105,7 @@ class TestDeclaredFields:
 
     @pytest.mark.parametrize("field_name", _NEW_FIELDS)
     def test_public_audit_whitelist_carries_the_field(self, field_name: str) -> None:
-        assert field_name in composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS
+        assert field_name in LLMCallPublicRecord.__required_keys__
 
     def test_both_default_to_none(self) -> None:
         call = _llm_call()
@@ -225,14 +225,3 @@ class TestSurvivesToThePersistedProjection:
         for field_name in _NEW_FIELDS:
             assert field_name in call_payload
             assert call_payload[field_name] is None
-
-    @pytest.mark.parametrize("field_name", _NEW_FIELDS)
-    def test_mutation_control_dropping_the_whitelist_entry_loses_the_field(self, monkeypatch: pytest.MonkeyPatch, field_name: str) -> None:
-        """The instrument above must go red when the whitelist entry is removed."""
-        mutated = tuple(field for field in composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS if field != field_name)
-        assert len(mutated) == len(composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS) - 1
-        monkeypatch.setattr(composer_audit, "_LLM_CALL_PUBLIC_AUDIT_FIELDS", mutated)
-
-        call_payload = _envelope_call(_llm_call(tool_contract_dialect=ToolContractDialect.OPENAI_STRICT, strict_tool_count=3))
-
-        assert field_name not in call_payload

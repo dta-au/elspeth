@@ -16,7 +16,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import update
 
-from elspeth.web.composer.protocol import ComposerConvergenceError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ToolCallCapEvidence
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.sessions.models import sessions_table
 from elspeth.web.sessions.routes._helpers import _llm_calls_from_exception
@@ -64,7 +64,7 @@ async def test_proposal_cap_rejection_is_convergence_error_carrying_llm_calls(
     assert type(caught) is ComposerConvergenceError
     assert caught.budget_exhausted == "composition"
     assert caught.reason == "tool_call_cap_exceeded"
-    assert dict(caught.evidence) == {"observed": 11, "cap": 10, "cap_kind": "pending_proposals"}
+    assert caught.evidence == ToolCallCapEvidence(observed=11, cap=10, cap_kind="pending_proposals")
     # The admitted prefix staged ten proposals without applying graph state.
     # The denied call never acquires a fabricated invocation.
     assert caught.partial_state is None

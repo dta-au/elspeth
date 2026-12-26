@@ -180,6 +180,58 @@ class LLMCallRecord(TypedDict):
     rejection_reason_source: ReasonSource | None
 
 
+class LLMCallPublicRecord(TypedDict):
+    """The part of a recorded model call that session messages may show, in stored order.
+
+    The provider's reasoning is left out, because it can repeat hidden prompt or
+    tool text: ``reasoning_content``, ``reasoning_details`` and ``thinking_blocks``.
+    """
+
+    call_id: str | None
+    model_requested: str
+    model_returned: str | None
+    status: str
+    finish_reason: str | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    cached_prompt_tokens: int | None
+    cache_creation_input_tokens: int | None
+    cache_read_input_tokens: int | None
+    reasoning_tokens: int | None
+    reasoning_withholds: list[ReasoningWithholdRecord]
+    latency_ms: int
+    provider_request_id: str | None
+    messages_hash: str
+    tools_spec_hash: str | None
+    declared_tool_names: list[str]
+    started_at: str
+    finished_at: str
+    error_class: str | None
+    error_message: str | None
+    temperature: float | None
+    seed: int | None
+    provider_cost: float | None
+    provider_cost_source: ComposerLLMProviderCostSource
+    pricing_model: str | None
+    max_completion_tokens_requested: int | None
+    planner_policy_hash: str | None
+    planner_call_ordinal: int | None
+    provider_served: str | None
+    tool_contract_dialect: str | None
+    strict_tool_count: int | None
+    request_byte_split: RequestByteSplitRecord | None
+    context_budget: ContextBudgetWire | None
+    rejection_reason_source: ReasonSource | None
+
+
+class LLMCallAuditEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope of one public model-call record."""
+
+    _kind: Literal["llm_call_audit"]
+    call: LLMCallPublicRecord
+
+
 @dataclass(frozen=True, slots=True)
 class ReasoningWithhold:
     """Value-free evidence of one removed provider reasoning field."""
