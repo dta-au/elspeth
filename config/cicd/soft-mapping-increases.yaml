@@ -958,8 +958,6 @@ owed:
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_count_by_value', position: 'param:column', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_count_by_value', position: 'param:table', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/locking.py, context: 'sqlite_transaction_session_lock._remove_listener', position: 'param:fn', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/schema.py, context: '_dialect_where', position: 'param:index', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/schema.py, context: '_dialect_where', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
   - data: One component entry of the settings document of a run, or an index or list of them.
     closes_with: The typing of the run document.
     sites:
@@ -1007,15 +1005,8 @@ owed:
       - {file: src/elspeth/web/execution/routes.py, context: 'create_execution_router.get_run_output_content', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/composer_async_worker.py, context: 'ComposerAsyncWorker._verify_terminal_before_release', position: 'param:terminal', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_reject_fabricated_secret_literals', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_surface_reverted_interpretation_reviews', position: 'param:state_record', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/state.py, context: 'revert_state._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/sessions.py, context: 'register_session_routes.fork_from_message._replay', position: 'param:result', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ExecutionServiceLike.validate', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ExecutionServiceLike.validate_state', position: 'param:state', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ExecutionServiceLike.validate_state', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_SessionServiceLike.get_current_state', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_SessionServiceLike.get_session', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_build_snapshot', position: 'param:state_record', form: 'erasure:Any', boundary: false, count: 1}
   - data: The error body of a run route.
     closes_with: The typing of the web services outside the Composer.
     sites:
@@ -1101,11 +1092,7 @@ owed:
   - data: A part of a stored share snapshot, written by ELSPETH.
     closes_with: The typing of the web services outside the Composer.
     sites:
-      - {file: src/elspeth/web/shareable_reviews/file_manifest.py, context: 'file_binding_to_json', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: 'ShareFileEntry', position: 'annassign:bindings', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:audit_readiness', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:composition_snapshot', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_BlobShape', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_SnapshotShape', position: 'annassign:audit_readiness', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: A runtime plugin.
     closes_with: The typing of the runtime plugins in the preflight.
     sites:
@@ -1121,6 +1108,12 @@ owed:
     sites:
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_s3_source_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_textract_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
+  - data: A part of a stored share snapshot, held as found and passed on to a later reader.
+    closes_with: Parsing it into an owned record in parse_snapshot.
+    sites:
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:audit_readiness', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
 reasons:
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:

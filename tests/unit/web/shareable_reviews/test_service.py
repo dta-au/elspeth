@@ -3193,6 +3193,27 @@ def test_parse_blob_preserves_canonical_double_in_snapshot() -> None:
     assert type(parsed.blob["composition_snapshot"]["threshold"]) is float
 
 
+def test_parse_blob_holds_each_field_under_its_own_name() -> None:
+    """The values that a later reader checks are held as decoded, and the username keeps its spaces."""
+    blob = _v2_blob(
+        pipeline_metadata=["not checked here"],
+        composition_snapshot=7,
+        audit_readiness=None,
+        created_by_user_id=5,
+        created_by_username=" Alice ",
+        compartment_id="team-a",
+    )
+
+    assert ShareableReviewService.parse_snapshot(canonical_json(blob).encode()).blob == {
+        "pipeline_metadata": ["not checked here"],
+        "composition_snapshot": 7,
+        "audit_readiness": None,
+        "created_by_user_id": 5,
+        "created_by_username": " Alice ",
+        "compartment_id": "team-a",
+    }
+
+
 def _file_entry(**overrides: object) -> dict[str, Any]:
     entry: dict[str, Any] = dict(_v2_blob()["files"][0])
     entry.update(overrides)
@@ -3670,7 +3691,7 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("defect", ["missing", "surplus", "scope"])
+@pytest.mark.parametrize("defect", ["missing", "surplus", "scope", "user"])
 async def test_snapshot_and_exact_grant_dependencies_must_agree(
     payload_store: ReviewStore, session_engine_with_row, session_record, state_record, signer, defect: str
 ) -> None:
@@ -3683,7 +3704,7 @@ async def test_snapshot_and_exact_grant_dependencies_must_agree(
         validation=_ok_validation(),
         readiness=_readiness_snapshot(session_record.id),
     )
-    blob = _v2_blob(files=[_file_entry()] if defect == "missing" else [])
+    blob = _v2_blob(files=[_file_entry()] if defect == "missing" else [], created_by_user_id=5 if defect == "user" else "alice")
     now = datetime.now(UTC)
     grant = payload_store.grants.create(
         grant_id=str(uuid4()),
@@ -3702,7 +3723,7 @@ async def test_snapshot_and_exact_grant_dependencies_must_agree(
             expires_at=grant.expires_at,
             nonce_hex="ab" * 16,
             payload_digest=f"sha256:{grant.grant_hash}",
-            created_by_user_id=blob["created_by_user_id"],
+            created_by_user_id="alice",
         )
     )
     with pytest.raises(InvalidToken, match="snapshot does not match grant"):
