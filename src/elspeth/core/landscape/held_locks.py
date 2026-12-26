@@ -26,6 +26,7 @@ from sqlalchemy.engine import Connection, Engine, ExceptionContext
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.core.landscape.connection_keepalive import keep_connections_alive
 from elspeth.core.landscape.server_lock_waits import (
     end_waits,
@@ -282,7 +283,7 @@ class _ServerWatch:
         self.ended_waits = False
         # The waits of a run may use up all connections of its pool.
         self._looks = create_engine(
-            engine.url,
+            parse_database_url(engine.url.render_as_string(hide_password=False)),
             pool_size=1,
             max_overflow=0,
             pool_pre_ping=True,

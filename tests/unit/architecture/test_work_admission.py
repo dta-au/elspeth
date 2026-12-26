@@ -270,6 +270,7 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     # A worker that leaves the run, or the export of a run that has ended: the wait that a Ctrl-C cut is that Ctrl-C.
     ("orchestrator/shutdown.py", "interrupt_context", "refusal handler"): (1, _LEAVES_THE_RUN),
     ("orchestrator/run_finalization.py", "cleanup_after_the_end", "refusal handler"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/run_finalization.py", "may_be_left_open", "refusal handler"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/follower.py", "_run_bound", "refusal handler"): (1, _LEAVES_THE_RUN),
     ("orchestrator/run_lifecycle.py", "run", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/resume.py", "resume", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
