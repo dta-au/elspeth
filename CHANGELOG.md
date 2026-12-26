@@ -1208,6 +1208,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A Composer turn whose session has a damaged lease record no longer makes the
   web server stop itself. That one turn stays as it is stored and is reported
   in the server log; the other sessions go on.
+- A web server that is stopped just after the session database gave no answer
+  asks once more for the release of a run's lease, and then stops in order. It
+  used to end with an error, and the session stayed held for up to 30 seconds.
 - A stop that ends a lock wait inside a row gives the row back to the queue,
   and a resume begins it again at once. The attempt that was cut off is
   recorded like that of any row a stop hands back: status `failed` with the
