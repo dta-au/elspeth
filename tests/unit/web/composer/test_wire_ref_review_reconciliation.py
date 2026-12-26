@@ -389,7 +389,7 @@ def test_web_scrape_http_identity_review_refuses_blob_wire_at_the_tool(blob_env:
         merge=None,
     )
     base = replace(blob_tools._inline_ref_state(), nodes=(scrape,))
-    identity_hash = pipeline_decision_artifact_hash(scrape, base.nodes, user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM)
+    identity_hash = pipeline_decision_artifact_hash(scrape, base, user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM)
     options = dict(deep_thaw(scrape.options))
     options[INTERPRETATION_REQUIREMENTS_KEY] = [
         _resolved(

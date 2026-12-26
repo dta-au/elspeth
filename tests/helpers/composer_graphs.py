@@ -46,7 +46,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
 
 __all__ = [
     "CanonicalGraph",
@@ -562,3 +562,8 @@ def public_pipeline_semantics(state: CompositionState) -> dict[str, Any]:
     from elspeth.web.composer.yaml_generator import generate_public_pipeline_dict
 
     return _canon_value(generate_public_pipeline_dict(state))
+
+
+def state_of(*nodes: NodeSpec) -> CompositionState:
+    """A draft that holds these steps and nothing else, for readers that take the whole draft."""
+    return CompositionState(source=None, nodes=nodes, edges=(), outputs=(), metadata=PipelineMetadata(), version=1)

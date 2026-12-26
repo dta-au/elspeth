@@ -66,6 +66,15 @@ sites:
     It rejects effective settings changes beyond run_mode, replay_from and the deliberate serial worker
     invocation. Composer YAML has no run_mode or replay_from surface and supplies no archive; these are
     run invocation concerns explicitly refused by yaml_importer and the web runtime loader.
+- key: a307f6121d0b2460
+  path: src/elspeth/config_loading.py
+  qualname: _refuse_two_variables_for_one_setting
+  exception: ValueError
+  message: The environment variables {} and {} name the same setting; remove one of them
+  ordinal: 0
+  disposition: not_authorable
+  note: load_settings is the CLI file loader and the only caller. The composer path reads no ELSPETH_
+    variables (load_settings_from_config_dict and load_settings_from_yaml_string skip Dynaconf).
 - key: fe6f2834f0f46258
   path: src/elspeth/config_loading.py
   qualname: _reject_sensitive_plugin_env_placeholders_before_expansion
@@ -184,6 +193,15 @@ sites:
   disposition: not_authorable
   note: Same CLI-only file loader (config.py:2912); the unknown-key check reads the YAML file from disk,
     which the composer path never provides (validation.py:221-223).
+- key: 3c6324b2a507c9c7
+  path: src/elspeth/config_loading.py
+  qualname: load_settings
+  exception: ValueError
+  message: '{}: the key in line {} stands twice in its section; rename or remove one of them'
+  ordinal: 0
+  disposition: not_authorable
+  note: load_settings is the CLI file loader. A composer draft holds its sections as mappings, in which
+    a key cannot stand twice, and its YAML import refuses such a text before a draft exists.
 - key: 76fae481860b23b9
   path: src/elspeth/config_loading.py
   qualname: load_settings_from_config_dict

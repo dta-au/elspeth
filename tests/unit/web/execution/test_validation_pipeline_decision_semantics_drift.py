@@ -18,6 +18,7 @@ from elspeth.web.composer.state import CompositionState
 from elspeth.web.execution.protocol import YamlGenerator
 from elspeth.web.execution.schemas import CHECK_INTERPRETATION_REVIEW
 from elspeth.web.interpretation_state import pipeline_decision_artifact_hash
+from tests.helpers.composer_graphs import state_of
 from tests.unit.web.execution.test_validation import (
     _make_node,
     _make_settings,
@@ -31,7 +32,7 @@ _CLEANUP_USER_TERM = "drop_raw_html_fields"
 
 def _cleanup_state(*, select_only: bool) -> CompositionState:
     reviewed = _make_node(plugin="field_mapper", options=_pipeline_decision_options(status="resolved"))
-    accepted_hash = pipeline_decision_artifact_hash(reviewed, (reviewed,), user_term=_CLEANUP_USER_TERM)
+    accepted_hash = pipeline_decision_artifact_hash(reviewed, state_of(reviewed), user_term=_CLEANUP_USER_TERM)
     options = _pipeline_decision_options(status="resolved", artifact_hash=accepted_hash)
     options["select_only"] = select_only
     return _make_state(nodes=(_make_node(plugin="field_mapper", options=options),))

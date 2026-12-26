@@ -346,7 +346,7 @@ def _composer_node_id_validation_message(node_id: str, node_type: str) -> str | 
         return f"{label} '{node_id}' must be lowercase. Suggested fix: '{node_id.lower()}'."
     if len(node_id) > _MAX_NODE_NAME_LENGTH:
         return f"{label} exceeds max length {_MAX_NODE_NAME_LENGTH} (got {len(node_id)})"
-    if not _VALID_NODE_NAME_RE.match(node_id):
+    if not _VALID_NODE_NAME_RE.fullmatch(node_id):
         return (
             f"{label} '{node_id}' contains invalid characters. "
             "Node names must start with a letter and contain only letters, digits, underscores, and hyphens."
@@ -666,7 +666,7 @@ def _composer_source_name_validation_message(source_name: str) -> str | None:
         return f"Source name '{source_name}' must be lowercase. Suggested fix: '{source_name.lower()}'."
     if len(source_name) > _MAX_NODE_NAME_LENGTH:
         return f"Source name exceeds max length {_MAX_NODE_NAME_LENGTH} (got {len(source_name)})"
-    if not _VALID_NODE_NAME_RE.match(source_name):
+    if not _VALID_NODE_NAME_RE.fullmatch(source_name):
         return (
             f"Source name '{source_name}' contains invalid characters. "
             "Node names must start with a letter and contain only letters, digits, underscores, and hyphens."

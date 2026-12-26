@@ -30,6 +30,7 @@ from elspeth.web.sessions.converters import (
 from elspeth.web.sessions.pending_interpretation import _pipeline_decision_artifact_hash_from_state_record
 from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.routes.workflow.reviews import review_payload_digest
+from tests.helpers.composer_graphs import state_of
 
 
 def _make_record(**overrides: Any) -> CompositionStateRecord:
@@ -211,7 +212,7 @@ def test_pending_interpretation_hash_reads_the_actual_frozen_node_row() -> None:
         record,
         affected_node_id=gate.id,
         user_term=GATE_CONDITION_AUTHORED_USER_TERM,
-    ) == pipeline_decision_artifact_hash(gate, (gate,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    ) == pipeline_decision_artifact_hash(gate, state_of(gate), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 @pytest.mark.parametrize(("node", "first"), [({"node_type": "gate", "branches": None}, "id"), ({"branches": ["z", "a"]}, "node_type")])

@@ -709,6 +709,21 @@ async def test_check_and_import_refuse_a_comment_naming_an_absent_step(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_the_check_refuses_a_pipeline_that_could_not_be_opened(tmp_path: Path) -> None:
+    """The user reads it before filling in files, in the words of the import. Nothing is stored."""
+    env = _env(tmp_path)
+    session_id = await env.session()
+    document = _yaml(COMMON + MAPPING).replace("  main:", "  MAIN:")
+    checked = env.client.post(f"/api/sessions/{session_id}/state/yaml/missing-files", json={"yaml": document})
+    imported = await _import(env, session_id, document, sink_path_bindings={"MAIN": SINKS["main"]})
+    assert checked.status_code == imported.status_code == 400
+    assert checked.json() == imported.json()
+    assert "could not be opened afterwards" in checked.json()["detail"] and "'MAIN'" in checked.json()["detail"]
+    assert _tables_holding_marker(env.service._engine, "MAIN") == set()
+    assert await env.service.get_current_state(session_id) is None
+
+
+@pytest.mark.asyncio
 async def test_check_and_import_accept_a_renamed_step_with_its_comment_updated(tmp_path: Path) -> None:
     env = _env(tmp_path)
     session_id = await env.session()

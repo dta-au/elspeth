@@ -325,7 +325,7 @@ def _reviewed_modules(src: Path) -> Iterator[tuple[str, ast.Module]]:
     # The per-function targets below are sets. Also catch an extra raw read
     # in an already-reviewed function or a raw import behind a route alias.
     expected = {
-        "web/sessions/converters.py": 3,  # definition, committed adapter, copy check
+        "web/sessions/converters.py": 4,  # definition, committed adapter, copy check, import preview
         "web/composer/turn_effects.py": 2,  # import and guarded comparison
         "web/sessions/pending_interpretation.py": 2,  # import and unsaved candidate
         "web/sessions/service.py": 5,  # import, two fresh rows, two patch paths
@@ -557,6 +557,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"state_from_committed_record"}),
         Producer("record-to-runtime-dict helper; its caller is the site"),
     ),
+    "web/sessions/converters.py:preview_stored_graph": (
+        frozenset({"state_from_record"}),
+        ReadOnlyRender("previews the unsaved graph for import admission without writing it or acting on reviews"),
+    ),
     "web/sessions/converters.py:require_copyable_state": (
         frozenset({"state_from_record"}),
         Refuses(),
@@ -596,6 +600,14 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     "web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__": (
         frozenset({"state_from_record"}),
         Behind((_EVENT_WRITER,), "validates a candidate inside the event writer's transaction, refused before commit"),
+    ),
+    "web/sessions/pending_interpretation.py:_find_node_spec_from_state_record": (
+        frozenset({"state_from_committed_record"}),
+        Behind(
+            (_EVENT_WRITER, _RESOLVE),
+            "reads the workflow of a decision inside the event writer, the resolve, the sweep of open reviews at a new head "
+            "or the replay of an accepted proposal, each refused before commit",
+        ),
     ),
     "web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record": (
         frozenset({"state_from_committed_record"}),

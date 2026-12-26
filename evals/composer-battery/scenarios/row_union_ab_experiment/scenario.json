@@ -32,7 +32,8 @@
         "fork_to": [
           "control_branch",
           "treatment_branch"
-        ]
+        ],
+        "on_error": "discard"
       },
       {
         "id": "tag_control",

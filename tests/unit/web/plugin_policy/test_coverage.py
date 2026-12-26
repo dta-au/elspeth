@@ -751,7 +751,7 @@ def test_prompt_shield_cycle_fails_safe() -> None:
 
 def test_extracted_graph_preserves_error_stream_producers() -> None:
     producer = replace(_node("producer", "passthrough", "raw", "success"), on_error="failure")
-    graph = build_output_stream_graph((producer,))
+    graph = build_output_stream_graph((producer,), {})
 
     assert graph.producers_by_stream["failure"] == (producer,)
 
@@ -1027,6 +1027,30 @@ def test_llm_source_validation_failure_sink_is_unrepairable_even_when_success_is
             "quarantine",
         )
     ]
+
+
+@pytest.mark.parametrize("name", ["stop", "discard", "quarantine"])
+@pytest.mark.parametrize("exists", [True, False], ids=["output_of_that_name", "no_output"])
+def test_llm_source_failure_target_counts_as_dropped_only_as_discard(
+    llm_source_policy_manager: PluginManager, name: str, exists: bool
+) -> None:
+    """A run drops failed rows at ``discard`` also beside an output of that name."""
+    state = _llm_source_state(
+        _safety("safety", "safe_in", "main"),
+        on_success="safe_in",
+        on_validation_failure=name,
+        sinks=("main", name) if exists else ("main",),
+    )
+
+    assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is (name == "discard")
+
+
+@pytest.mark.parametrize("name", ["stop", "discard"])
+@pytest.mark.parametrize("exists", [True, False], ids=["output_of_that_name", "no_output"])
+def test_llm_source_success_stream_needs_the_control(llm_source_policy_manager: PluginManager, name: str, exists: bool) -> None:
+    state = _llm_source_state(on_success=name, sinks=("main", name) if exists else ("main",))
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
 
 
 def test_llm_source_validation_failure_discard_is_accepted_when_success_is_covered(
