@@ -3547,6 +3547,14 @@ def _gate_evaluation_failure_text(
                 f"not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
                 "Rework the arithmetic so it cannot yield NaN or infinity (guard the operands), then re-run preview_pipeline.",
             )
+        case "result_too_large":
+            return (
+                f"{subject} makes a value that is too long for a sampled row: repeated, joined or %-formatted text or lists may be "
+                "at most 4,194,304 characters or items longer than the longest value they are made from, and a product of whole "
+                f"numbers may have 4,300 digits. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                "Shorten what the condition builds: compare the fields themselves instead of a repeated or combined copy. If the "
+                "combined value is needed, make it in a step of its own before the gate, then re-run preview_pipeline.",
+            )
         case "unexpected_error":
             return (
                 f"{subject} failed with an unexpected evaluation error against sampled observed CSV "

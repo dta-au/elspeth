@@ -4055,6 +4055,23 @@ recovered. Invalid operands produce expression evaluation errors.
 These scalar helpers expose no arbitrary string methods, splitting operation,
 regex, slice syntax or type-coercion functions.
 
+#### Length of a computed value
+
+A value that an expression makes may be at most 4,194,304 characters or items
+longer than the longest value it is made from. The sum over one evaluation
+counts, so each `value_transform` operation has its own allowance. A product of
+whole numbers may have at most 4,300 digits.
+
+- Reading, comparing and copying a field is allowed at any length, and so is
+  putting a long text into a short one: `'Title: %s' % row['text']`.
+- Repeating (`*`), joining (`+`), `%` formatting and list, tuple, set and
+  mapping literals count. Joining two texts that are both longer than
+  4,194,304 characters is therefore refused.
+
+The value is not made. The evaluation fails, and the row goes where the
+`on_error` of the gate or step says. If you need a longer text, write the parts
+to separate fields.
+
 ### Forbidden Constructs
 
 | Forbidden | Reason |

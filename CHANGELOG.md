@@ -599,6 +599,9 @@ or an image.
 - A row without a field that a step's own `guaranteed_fields` promises no longer ends `elspeth run` with exit code 4. The
   row goes where the step's `on_error` says, and the run ends with exit code 1, or 2 if no row got through. Set `on_error`
   to an output if such rows must be kept.
+- A value that an expression makes may be at most 4,194,304 characters or items longer than the longest value it is made from,
+  and a product of whole numbers may have at most 4,300 digits. Otherwise the row goes where `on_error` says. This includes
+  joining two texts that are both longer than that. Keep such parts in separate fields.
 - A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
   refused by `elspeth validate` and before a run. Remove the field from the schema.
 - The plugin hash of every source except `null` changed. Runs admitted before the change refuse to resume.
