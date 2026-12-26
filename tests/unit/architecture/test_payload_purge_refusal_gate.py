@@ -809,7 +809,7 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
             "return require_ready_payload_root(db, other.get_payload_store_path())",
         ),
         ("web/execution/service.py", "FilesystemPayloadStore.open_existing(binding)", "FilesystemPayloadStore.open_existing(other)"),
-        ("web/shareable_reviews/service.py", "snapshot=snapshot.canonical_bytes,", "snapshot=other.canonical_bytes,"),
+        ("web/shareable_reviews/service.py", "snapshot=snapshot.snapshot_bytes,", "snapshot=other.snapshot_bytes,"),
         ("plugins/transforms/llm/transform.py", "execute = self._execute_parallel if", "execute = self._execute_sequential if"),
         ("plugins/transforms/llm/transform.py", '"payload_store": payload_store,', '"other_store": payload_store,'),
         ("plugins/transforms/llm/transform.py", 'work["payload_store"],', 'other["payload_store"],'),
@@ -862,7 +862,7 @@ def test_payload_operand_change(path: str, before: str, after: str) -> None:
             "ShareableReviewService.mark_ready_for_review",
             "grant value",
             "run_sync_in_worker(self.grants.create, grant_id=str(event_id), scope=scope, expires_at=expires_at, "
-            "snapshot=snapshot.canonical_bytes, files=tuple((frozen.content for frozen in frozen_files)))",
+            "snapshot=snapshot.snapshot_bytes, files=tuple((frozen.content for frozen in frozen_files)))",
         ),
         ("web/blobs/service.py", "_unlink_custody_file", "filesystem", "os.unlink(path.name, dir_fd=directory_fd)"),
         (
