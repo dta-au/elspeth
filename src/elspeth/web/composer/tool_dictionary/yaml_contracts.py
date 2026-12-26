@@ -35,14 +35,48 @@ class Replacement:
 
 
 @dataclass(frozen=True, slots=True)
+class Admitted:
+    """The tool ran, and its answer says that the call succeeded."""
+
+
+@dataclass(frozen=True, slots=True)
+class Refused:
+    """The tool did not receive the call."""
+
+    code: str
+
+
+@dataclass(frozen=True, slots=True)
+class StatedError:
+    """One error of a failed call: its code, or its whole text where the answer has no code."""
+
+    code: str | None
+    text: str | None
+
+    def __post_init__(self) -> None:
+        if (self.code is None) is (self.text is None):
+            raise ValueError("an error has a code, or a text if it has no code")
+
+
+@dataclass(frozen=True, slots=True)
+class Failed:
+    """The tool ran, and its answer says that the call failed. These are all errors of the answer, in their order."""
+
+    errors: tuple[StatedError, ...]
+
+
+type Outcome = Admitted | Refused | Failed
+
+
+@dataclass(frozen=True, slots=True)
 class StatedCall:
-    """One call as its arguments are sent, and what has to come of it: the code of its refusal, or ``None`` if it is admitted.
+    """One call as its arguments are sent, and what has to come of it.
 
     ``sends`` is ``None`` for a request that leaves the arguments out. That is not the same as sending ``null``.
     """
 
     sends: str | None
-    refused: str | None
+    outcome: Outcome
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,10 +121,12 @@ class ClaimSelector(StrEnum):
     WEB_PLANNER_FRAMING = "web_planner_framing"
     WEB_TURN = "web_turn"
     PLANNER_TURN = "planner_turn"
+    MCP_SESSION = "mcp_session"
+    EVERY_PATH = "every_path"
 
 
-# Claims about a whole answer of the Web or of the planner. No single call shows them, so that named tests hold them.
-TURN_CLAIMS = frozenset({ClaimSelector.WEB_TURN, ClaimSelector.PLANNER_TURN})
+# Claims about a path and not about a tool. No single call shows them, so that named tests hold them.
+PATH_CLAIMS = frozenset(ClaimSelector) - {ClaimSelector.WEB_PLANNER_FRAMING}
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +174,14 @@ class ClaimOwner:
 
 
 @dataclass(frozen=True, slots=True)
+class OutOfReach:
+    """A path on which no call can show what the claim says, and why. A run on it that does is an error."""
+
+    path: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class ReviewedClaim:
     id: str
     kind: RequirementKind
@@ -151,21 +195,41 @@ class ReviewedClaim:
     applies: ClaimSelector | None = None
     # What the schemas of the tool forbid, written out as (layer, place). The live schemas have to say the same.
     constraints: tuple[tuple[str, str], ...] = ()
+    out_of_reach: tuple[OutOfReach, ...] = ()
 
 
-type Claim = InventoryClaim | ReviewedClaim
+@dataclass(frozen=True, slots=True)
+class SharedQuestion:
+    """A matter of a path that nothing settles yet. It names no assertion, so that nobody can take it for a proof.
+
+    It takes nothing from the verdict of a tool. The dictionary is not complete while one is open.
+    """
+
+    id: str
+    kind: RequirementKind
+    rule: str
+    basis: FindingBasis
+    owners: tuple[ClaimOwner, ...]
+    replaces: tuple[Replacement, ...]
+    applies: ClaimSelector
+
+
+type Claim = InventoryClaim | ReviewedClaim | SharedQuestion
 
 
 @dataclass(frozen=True, slots=True)
 class EntryDocument:
     namespace: ToolId
     claims: tuple[Claim, ...]
+    # A tool that a strict request sends without the strict form, and the open objects in its arguments that are the reason.
+    not_strict_because_open: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class SharedDocument:
     namespace: SharedNamespace
     claims: tuple[ReviewedClaim, ...]
+    questions: tuple[SharedQuestion, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,18 +334,43 @@ def _constraints(value: JsonValue) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(found))
 
 
+def _error(value: JsonValue) -> StatedError:
+    row = _object(value, frozenset({"code", "text"}), frozenset())
+    if len(row) != 1:
+        raise ValueError("an error has a code, or a text if it has no code")
+    return StatedError(_string(row["code"]) if "code" in row else None, _string(row["text"]) if "text" in row else None)
+
+
+def _outcome(row: dict[str, JsonValue]) -> Outcome:
+    outcome, told = _string(row["outcome"]), row.keys() & {"code", "errors"}
+    if outcome == "admitted" and not told:
+        return Admitted()
+    if outcome == "refused" and told == {"code"}:
+        return Refused(_string(row["code"]))
+    if outcome == "failed" and told == {"errors"} and (errors := tuple(_error(item) for item in _sequence(row["errors"]))):
+        return Failed(errors)
+    raise ValueError(f"a call is admitted, refused with a code, or failed with errors: {outcome}")
+
+
+def _out_of_reach(value: JsonValue) -> tuple[OutOfReach, ...]:
+    found: list[OutOfReach] = []
+    for item in _sequence(value):
+        row = _object(item, frozenset({"paths", "reason"}), frozenset({"paths", "reason"}))
+        reason, paths = _string(row["reason"]), [_string(path) for path in _sequence(row["paths"])]
+        found.extend(OutOfReach(path, reason) for path in paths)
+    if not found or len({item.path for item in found}) != len(found):
+        raise ValueError("a path out of reach is named once, with its reason")
+    return tuple(found)
+
+
 def _call(value: JsonValue) -> StatedCall:
-    row = _object(value, frozenset({"sends", "leaves_out", "outcome", "code"}), frozenset({"outcome"}))
+    row = _object(value, frozenset({"sends", "leaves_out", "outcome", "code", "errors"}), frozenset({"outcome"}))
     if ("sends" in row) is ("leaves_out" in row) or ("leaves_out" in row and row["leaves_out"] != "arguments"):
         raise ValueError("a call sends its arguments or leaves them out")
-    sends, outcome = _string(row["sends"]) if "sends" in row else None, _string(row["outcome"])
+    sends = _string(row["sends"]) if "sends" in row else None
     if sends is not None:
         json.loads(sends, object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
-    if outcome == "admitted" and "code" not in row:
-        return StatedCall(sends, None)
-    if outcome == "refused" and "code" in row:
-        return StatedCall(sends, _string(row["code"]))
-    raise ValueError(f"a call is admitted, or refused with a code: {sends}")
+    return StatedCall(sends, _outcome(row))
 
 
 def _case(value: JsonValue) -> ReviewedCase:
@@ -402,6 +491,14 @@ def parse_entry(path: Path) -> EntryDocument:
     return parse_entry_text(path.read_text(encoding="utf-8"), path.stem, source_root=path.parents[3])
 
 
+def _open_objects(value: JsonValue, namespace: ToolId) -> tuple[str, ...]:
+    """The strict form cannot describe an object whose keys the schema leaves open. The file names each by its JSON pointer."""
+    paths = tuple(_string(item) for item in _sequence(value))
+    if namespace.value == "shared" or not paths or paths != tuple(sorted(set(paths))) or any(not path.startswith("/") for path in paths):
+        raise ValueError(f"a tool names its open objects once each and in order: {namespace.value}")
+    return paths
+
+
 def names_a_test(text: str) -> bool:
     return NAMED_TEST.fullmatch(text) is not None
 
@@ -410,9 +507,38 @@ def parse_shared(path: Path) -> SharedDocument:
     if path.stem != "shared":
         raise ValueError("shared document has wrong stem")
     document = parse_entry_text(path.read_text(encoding="utf-8"), "shared", source_root=path.parents[3])
-    if any(not isinstance(claim, ReviewedClaim) or claim.applies is None for claim in document.claims):
+    if any(isinstance(claim, InventoryClaim) or claim.applies is None for claim in document.claims):
         raise ValueError("shared claims require a selector and reviewed claim shape")
-    return SharedDocument(SharedNamespace.SHARED, tuple(claim for claim in document.claims if isinstance(claim, ReviewedClaim)))
+    return SharedDocument(
+        SharedNamespace.SHARED,
+        tuple(claim for claim in document.claims if isinstance(claim, ReviewedClaim)),
+        tuple(claim for claim in document.claims if isinstance(claim, SharedQuestion)),
+    )
+
+
+def _shared_question(
+    claim_id: str,
+    row: dict[str, JsonValue],
+    replacements: tuple[Replacement, ...],
+) -> SharedQuestion:
+    basis = _basis(row["basis"])
+    if not isinstance(basis, FindingBasis):
+        raise ValueError(f"a shared claim names its review. Only an open question has a basis: {claim_id}")
+    if row.keys() & {"assertion", "cases", "exceptions", "constraints", "out_of_reach"}:
+        raise ValueError(f"an open shared question proves nothing, so that it names no assertion and no run: {claim_id}")
+    if basis.because is not None and not replacements:
+        raise ValueError(f"a question says why it takes the place of a claim, and names none: {claim_id}")
+    applies = _selector(row)
+    if applies not in PATH_CLAIMS:
+        raise ValueError(f"a shared question is about a path: {claim_id}")
+    return SharedQuestion(claim_id, RequirementKind(_string(row["kind"])), _string(row["rule"]), basis, _owners(row), replacements, applies)
+
+
+def _selector(row: dict[str, JsonValue]) -> ClaimSelector | None:
+    if "applies" not in row:
+        return None
+    selector = _object(row["applies"], frozenset({"selector"}), frozenset({"selector"}))
+    return ClaimSelector(_string(selector["selector"]))
 
 
 def parse_entry_text(
@@ -420,7 +546,7 @@ def parse_entry_text(
 ) -> EntryDocument:
     root = _object(
         _load_document(text),
-        frozenset({"schema_version", "namespace", "cases", "claims"}),
+        frozenset({"schema_version", "namespace", "not_strict_because_open", "cases", "claims"}),
         frozenset({"schema_version", "namespace", "claims"}),
     )
     if type(root["schema_version"]) is not int or root["schema_version"] != 1:
@@ -428,6 +554,7 @@ def parse_entry_text(
     namespace = ToolId(_string(root["namespace"]))
     if namespace.value != stem:
         raise ValueError(f"entry stem/namespace mismatch: {stem} != {namespace.value}")
+    opens = _open_objects(root["not_strict_because_open"], namespace) if "not_strict_because_open" in root else ()
     stated = [_case(item) for item in _sequence(root["cases"])] if "cases" in root else []
     by_id = {case.id: case for case in stated}
     if len(by_id) != len(stated):
@@ -452,6 +579,7 @@ def parse_entry_text(
                     "exceptions",
                     "applies",
                     "constraints",
+                    "out_of_reach",
                 }
             ),
             frozenset({"id", "kind"}),
@@ -465,9 +593,13 @@ def parse_entry_text(
             continue
         if kind not in RequirementKind:
             raise ValueError(f"unknown claim kind: {kind}")
-        if not {"rule", "assertion"} <= row.keys() or len(row.keys() & {"implementation_owner", "implementation_owners"}) != 1:
+        asked = namespace.value == "shared" and "basis" in row and "ruling" not in row
+        if (
+            not {"rule"} | (set() if asked else {"assertion"}) <= row.keys()
+            or len(row.keys() & {"implementation_owner", "implementation_owners"}) != 1
+        ):
             raise ValueError("reviewed claim requires rule, assertion and either one owner or a list of them")
-        source = "ruling" if namespace.value == "shared" else "basis"
+        source = "ruling" if namespace.value == "shared" and not asked else "basis"
         if row.keys() & {"ruling", "basis"} != {source}:
             raise ValueError(f"reviewed claim must name its {source} and nothing else as its source: {namespace.value}/{claim_id}")
         replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row["replaces"])) if "replaces" in row else ()
@@ -482,6 +614,9 @@ def parse_entry_text(
             if old in replaced:
                 raise ValueError(f"duplicate replacement pair: {old.namespace.value}/{old.claim_id} -> {namespace.value}/{claim_id}")
             replaced.add(old)
+        if asked:
+            claims.append(_shared_question(claim_id, row, replacements))
+            continue
         case_rows = _sequence(row["cases"]) if "cases" in row else []
         if case_rows and namespace.value == "shared":
             raise ValueError(f"a shared claim is held by a named test, not by a tool's runs: {claim_id}")
@@ -503,15 +638,13 @@ def parse_entry_text(
             if exception.id in exception_ids:
                 raise ValueError(f"duplicate exception id: {namespace.value}/{claim_id}: {exception.id}")
             exception_ids.add(exception.id)
-        if "applies" in row:
-            selector_row = _object(row["applies"], frozenset({"selector"}), frozenset({"selector"}))
-            applies = ClaimSelector(_string(selector_row["selector"]))
-        else:
-            applies = None
+        applies = _selector(row)
         if (namespace.value == "shared") != (applies is not None):
             raise ValueError("only shared claims use the closed selector")
-        if applies in TURN_CLAIMS and not names_a_test(_string(row["assertion"])):
-            raise ValueError(f"a claim about a whole answer is held by a named test, not by a tool's runs: {claim_id}")
+        if applies in PATH_CLAIMS and not names_a_test(_string(row["assertion"])):
+            raise ValueError(f"a claim about a path is held by a named test, not by a tool's runs: {claim_id}")
+        if "out_of_reach" in row and namespace.value == "shared":
+            raise ValueError(f"a shared claim names its paths by its selector: {claim_id}")
         claims.append(
             ReviewedClaim(
                 claim_id,
@@ -525,13 +658,14 @@ def parse_entry_text(
                 exceptions,
                 applies,
                 _constraints(row["constraints"]) if "constraints" in row else (),
+                _out_of_reach(row["out_of_reach"]) if "out_of_reach" in row else (),
             )
         )
     if len(claims) != len({claim.id for claim in claims}):
         raise ValueError("duplicate claim identity")
     if by_id.keys() - cited:
         raise ValueError(f"no claim cites the case: {namespace.value}: {sorted(by_id.keys() - cited)}")
-    return EntryDocument(namespace, tuple(claims))
+    return EntryDocument(namespace, tuple(claims), opens)
 
 
 def parse_backlog(path: Path) -> Backlog:

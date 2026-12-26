@@ -29,6 +29,10 @@ class RegistrarSnapshot:
     mcp_management: tuple[str, ...]
     planner_discovery: tuple[str, ...]
     proposal: tuple[str, ...]
+    # Each tool that a strict request sends with "strict": false, and the open objects in its arguments.
+    not_strict: tuple[tuple[str, tuple[str, ...]], ...]
+    # The tools whose declaration names data for a failed call.
+    data_on_failure: tuple[str, ...]
 
     @property
     def universe(self) -> frozenset[str]:
@@ -145,6 +149,19 @@ def inventory_records(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument,
     return tuple(records)
 
 
+def _check_strict_form(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, ...]) -> None:
+    """A stored record says whether its tool was sent in the strict form. A person has to have said the same, and why."""
+    live = dict(snapshot.not_strict)
+    for entry in entries:
+        name = entry.namespace.value
+        opens = live[name] if name in live else ()
+        if entry.not_strict_because_open != opens:
+            raise ValueError(
+                f"the claim file and the live tool disagree on the strict form: {name}: "
+                f"file {list(entry.not_strict_because_open)}, tool {list(opens)}"
+            )
+
+
 def check_inventory(
     snapshot: RegistrarSnapshot,
     entries: tuple[EntryDocument, ...],
@@ -153,6 +170,7 @@ def check_inventory(
 ) -> tuple[InventoryRecord, ...]:
     """Hold the backlog to exactly the claims the proof still owes. A tool without an assessment owes them all."""
     records = inventory_records(snapshot, entries)
+    _check_strict_form(snapshot, entries)
     proofs = {assessment.tool: assessment for assessment in assessments}
     if len(proofs) != len(assessments) or not proofs.keys() <= {record.tool for record in records}:
         raise ValueError("duplicate or unknown assessment")

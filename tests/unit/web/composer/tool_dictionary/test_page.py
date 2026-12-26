@@ -10,16 +10,25 @@ from scripts.cicd import composer_tool_page as page
 
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES
 from elspeth.web.composer.tool_dictionary.checker import inventory_records
+from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     ClaimRef,
     ComputedInventoryVerdict,
     InventoryRecord,
     InventoryVerdict,
+    RequirementKind,
     evaluate_inventory,
 )
-from elspeth.web.composer.tool_dictionary.yaml_contracts import FindingBasis
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    ClaimOwner,
+    ClaimSelector,
+    FindingBasis,
+    OutOfReach,
+    SharedQuestion,
+    parse_shared,
+)
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
-from tests.unit.web.composer.tool_dictionary.test_step1a import ROOT, _assessments, _entries
+from tests.unit.web.composer.tool_dictionary.test_step1a import ENTRIES, ROOT, _assessments, _entries
 
 type _Inventory = tuple[tuple[InventoryRecord, ...], tuple[ComputedInventoryVerdict, ...]]
 
@@ -39,7 +48,15 @@ def _row(block: str, name: str) -> str:
 def test_public_page_lists_every_live_tool_and_all_its_arguments(inventory: _Inventory) -> None:
     text = (ROOT / page.PAGE_PATH).read_text(encoding="utf-8")
     block = text[text.index(page.BEGIN) : text.index(page.END) + len(page.END)]
-    assert page.render_block(*inventory, page.open_questions(_entries())) == block
+    assert (
+        page.render_block(
+            *inventory,
+            page.open_questions(_entries()),
+            parse_shared(ENTRIES / "shared.yaml").questions,
+            page.paths_out_of_reach(_entries()),
+        )
+        == block
+    )
     definitions = page.live_tool_definitions()
     assert definitions.keys() == snapshot_live_registrars().universe and len(definitions) == 55
     for name, definition in definitions.items():
@@ -56,7 +73,7 @@ def _find(block: str, name: str) -> list[str]:
 
 
 def test_the_page_takes_the_effect_of_a_session_tool_from_its_declaration(inventory: _Inventory) -> None:
-    block = page.render_block(*inventory, {})
+    block = page.render_block(*inventory, {}, (), ())
     effects = {name: _row(block, name).split(" | ")[2] for name in SESSION_TOOL_NAMES}
     assert effects == {
         "new_session": "Changes saved sessions and the draft",
@@ -72,9 +89,9 @@ def test_the_page_takes_the_effect_of_a_session_tool_from_its_declaration(invent
 def test_a_tool_cannot_be_missing_from_the_page(inventory: _Inventory) -> None:
     records, verdicts = inventory
     with pytest.raises(ValueError, match=rf"tools and definitions differ.*{records[0].tool.value}"):
-        page.render_block(records[1:], verdicts[1:], {})
+        page.render_block(records[1:], verdicts[1:], {}, (), ())
     with pytest.raises(ValueError, match="verdicts and tools differ"):
-        page.render_block(records, verdicts[::-1], {})
+        page.render_block(records, verdicts[::-1], {}, (), ())
 
 
 def test_the_page_names_an_open_question_and_why_a_rule_was_taken_back(inventory: _Inventory) -> None:
@@ -85,13 +102,67 @@ def test_the_page_names_an_open_question_and_why_a_rule_was_taken_back(inventory
     verdict = replace(evaluate_inventory(records[index], None), outstanding=(first, second))
     changed = (*verdicts[:index], verdict, *verdicts[index + 1 :])
     questions = {first: FindingBasis("What does it change?", "A run changed a file."), second: FindingBasis("What does it return?")}
-    block = page.render_block(records, changed, questions)
+    block = page.render_block(records, changed, questions, (), ())
     assert "Not yet verified: 2 open questions, below" in _row(block, name)
     assert f"- `{name}`, `effects.open`: What does it change? An earlier rule was taken back: A run changed a file.\n" in block
     assert f"- `{name}`, `result.open`: What does it return?\n" in block
-    assert "open question" not in page.render_block(records, verdicts, {})
+    assert "open question" not in page.render_block(records, verdicts, {}, (), ())
     with pytest.raises(ValueError, match="belongs to no tool that owes it"):
-        page.render_block(records, verdicts, questions)
+        page.render_block(records, verdicts, questions, (), ())
+
+
+def _asked(name: str, selector: ClaimSelector, because: str | None = None) -> SharedQuestion:
+    owner = ClaimOwner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")), None)
+    return SharedQuestion(name, RequirementKind.TEACHING, "rule", FindingBasis(f"Is {name} so?", because), (owner,), (), selector)
+
+
+def test_the_page_lists_a_shared_question_once_and_counts_it_for_each_tool_of_its_path(inventory: _Inventory) -> None:
+    records, verdicts = inventory
+    web, planner = _asked("turn.a", ClaimSelector.WEB_TURN), _asked("planner.b", ClaimSelector.PLANNER_TURN, "A run showed more.")
+    mcp, change = _asked("mcp.c", ClaimSelector.MCP_SESSION), _asked("change.d", ClaimSelector.GRAPH_MUTATIONS)
+    every = _asked("path.e", ClaimSelector.EVERY_PATH)
+    block = page.render_block(records, verdicts, {}, (web, planner, mcp, change, every), ())
+    assert "\n5 questions about what a path does with every call are open." in block
+    assert block.count("- `turn.a`: Is turn.a so?\n") == 1
+    assert "- `planner.b`: Is planner.b so? An earlier rule was taken back: A run showed more.\n" in block
+    # A verified tool stays verified. The grammar is read on the Web, by the planner and over MCP, and changes nothing.
+    assert _row(block, "get_expression_grammar").endswith(
+        "| Verified: one argument contract on 7 paths, with the shared difference below. 4 open questions about its paths |"
+    )
+    assert _row(block, "set_metadata").endswith("its rules are not reviewed. 4 open questions about its paths |")
+    assert _row(block, "list_sessions").endswith("its rules are not reviewed. 2 open questions about its paths |")
+    assert _row(block, "request_advisor_hint").endswith("its rules are not reviewed. 2 open questions about its paths |")
+    one = page.render_block(records, verdicts, {}, (planner,), ())
+    assert "\nOne question about what a path does with every call is open." in one
+    assert _row(one, "get_expression_grammar").endswith(". 1 open question about its paths |")
+    assert "question" not in _row(one, "set_metadata")
+    assert "question" not in page.render_block(records, verdicts, {}, (), ())
+
+
+def test_the_page_shows_each_path_on_which_a_tool_is_said_never_to_fail(inventory: _Inventory) -> None:
+    records, verdicts = inventory
+    grammar, blobs = ToolId("get_expression_grammar"), ToolId("list_blobs")
+    beyond = (
+        (grammar, OutOfReach("web", "It has a session.")),
+        (grammar, OutOfReach("planner", "It has a | session.")),
+        (blobs, OutOfReach("web", "It has a session.")),
+    )
+    block = page.render_block(records, verdicts, {}, (), beyond)
+    listed = block.partition("This was read in the code, and no run has shown it:\n\n")[2].partition("\n\n")[0]
+    assert listed.split("\n") == [
+        "- `get_expression_grammar`, `web`: It has a session.",
+        "- `get_expression_grammar`, `planner`: It has a \\| session.",
+        "- `list_blobs`, `web`: It has a session.",
+    ]
+    # A verified contract does not hide it.
+    assert _row(block, "get_expression_grammar").endswith(
+        "with the shared difference below. On 2 paths no call can fail, which was read and not run |"
+    )
+    assert _row(block, "list_blobs").endswith("On 1 path no call can fail, which was read and not run |")
+    assert "no call" not in _row(block, "set_metadata")
+    assert "read in the code" not in page.render_block(records, verdicts, {}, (), ())
+    with pytest.raises(ValueError, match="belongs to no tool"):
+        page.render_block(records, verdicts, {}, (), ((ToolId("no_such_tool"), beyond[0][1]),))
 
 
 def test_the_page_says_what_the_proof_says(inventory: _Inventory) -> None:
@@ -100,16 +171,16 @@ def test_the_page_says_what_the_proof_says(inventory: _Inventory) -> None:
     index = next(i for i, record in enumerate(records) if record.tool.value == name)
 
     def row(verdict: ComputedInventoryVerdict) -> str:
-        return _row(page.render_block(records, (*verdicts[:index], verdict, *verdicts[index + 1 :]), {}), name)
+        return _row(page.render_block(records, (*verdicts[:index], verdict, *verdicts[index + 1 :]), {}, (), ()), name)
 
     base = evaluate_inventory(records[index], None)
     assert "Verified: one argument contract on 7 paths, with the shared difference below" in _row(
-        page.render_block(records, verdicts, {}), name
+        page.render_block(records, verdicts, {}, (), ()), name
     )
-    assert "1 of them has a verified contract" in page.render_block(records, verdicts, {})
+    assert "1 of them has a verified contract" in page.render_block(records, verdicts, {}, (), ())
     none = tuple(evaluate_inventory(record, None) for record in records)
-    assert "0 of them have a verified contract" in page.render_block(records, none, {})
-    assert "Not yet verified: its rules are not reviewed" in _row(page.render_block(records, none, {}), "set_metadata")
+    assert "0 of them have a verified contract" in page.render_block(records, none, {}, (), ())
+    assert "Not yet verified: its rules are not reviewed" in _row(page.render_block(records, none, {}, (), ()), "set_metadata")
     rules = tuple(ClaimRef(base.tool, f"rule.{number}") for number in range(3))
     assert "Not yet verified: 3 rules not fully shown" in row(replace(base, outstanding=rules))
     verified = replace(base, verdict=InventoryVerdict.VERIFIED, outstanding=())

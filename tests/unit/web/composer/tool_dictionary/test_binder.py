@@ -27,10 +27,12 @@ from elspeth.web.composer.tool_dictionary.records import (
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     WITNESS_ROOT,
+    Admitted,
     ClaimOwner,
     EntryDocument,
     FindingBasis,
     ImplementationBasis,
+    Refused,
     ReviewedClaim,
     StatedCall,
     StatedRun,
@@ -282,10 +284,10 @@ def _stating(claim: ReviewedClaim, variant: str, *calls: StatedCall) -> Reviewed
         (lambda claim: replace(claim, kind=RequirementKind.TEACHING), "speak of different things"),
         (lambda claim: replace(claim, cases=()), "has no cases"),
         (lambda claim: replace(claim, cases=(replace(claim.cases[0], recipe="by_hand"),)), "unknown recipe"),
-        (lambda claim: _stating(claim, "direct.default", StatedCall('{"a":1}', None)), r"call 1 sends \{\}"),
-        (lambda claim: _stating(claim, "direct.default", StatedCall("{}", "schema_validation")), "call 1 is admitted"),
-        (lambda claim: _stating(claim, "direct.default", *[StatedCall("{}", None)] * 2), "1 calls, stated 2"),
-        (lambda claim: _stating(claim, "direct.other", StatedCall("{}", None)), "no approved run"),
+        (lambda claim: _stating(claim, "direct.default", StatedCall('{"a":1}', Admitted())), r"call 1 sends \{\}"),
+        (lambda claim: _stating(claim, "direct.default", StatedCall("{}", Refused("schema_validation"))), "call 1 is admitted"),
+        (lambda claim: _stating(claim, "direct.default", *[StatedCall("{}", Admitted())] * 2), "1 calls, stated 2"),
+        (lambda claim: _stating(claim, "direct.other", StatedCall("{}", Admitted())), "no approved run"),
     ],
     ids=["assertion", "kind", "no-case", "recipe", "input", "outcome", "calls", "run"],
 )

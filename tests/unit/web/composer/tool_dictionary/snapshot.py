@@ -22,11 +22,13 @@ from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRe
 from elspeth.web.composer.tools._dispatch import _lookup_tool_declaration, get_tool_definitions
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, ASYNC_TOOL_EFFECTS
 from elspeth.web.composer.tools.discovery import is_discovery_tool, is_proposal_eligible_tool
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.sessions import (
     _SESSION_AWARE_TOOL_HANDLERS,
     RequestAdvisorHintArgumentsModel,
     _RequestInterpretationReviewArgumentsModel,
 )
+from elspeth.web.composer.tools.strict_profile import StrictViolationKind, check_openai_strict
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, wire_tool_definitions
 
 
@@ -65,20 +67,43 @@ def _provider_names(definitions: list[dict[str, Any]], dialect: ToolContractDial
         if definition["type"] != "function" or type(name) is not str:
             raise ValueError("invalid provider tool identity")
         if dialect is ToolContractDialect.OPENAI_STRICT:
-            if name == PLANNER_TERMINAL_TOOL_NAME:
-                strict = False
-            elif name in RECOVERY_TOOL_NAMES:
-                strict = True
-            elif name in _WIRE_TOOL_DEFS[dialect]:
-                strict = _WIRE_TOOL_DEFS[dialect][name].strict_capable
-            else:
-                raise ValueError(f"unknown provider tool: {name}")
+            strict = strict_capable(name)
             if "strict" not in function or type(strict) is not bool or function["strict"] is not strict:
                 raise ValueError(f"strict stamp mismatch: {name}")
         elif "strict" in function:
             raise ValueError(f"unexpected strict stamp: {name}")
         names.append(name)
     return tuple(names)
+
+
+def strict_capable(name: str) -> bool:
+    """Whether a strict request sends the tool with ``"strict": true``. A tool that no request sends has no answer."""
+    if name == PLANNER_TERMINAL_TOOL_NAME:
+        return False
+    if name in RECOVERY_TOOL_NAMES:
+        return True
+    wire = _WIRE_TOOL_DEFS[ToolContractDialect.OPENAI_STRICT]
+    if name not in wire:
+        raise ValueError(f"unknown provider tool: {name}")
+    return wire[name].strict_capable
+
+
+def _not_strict(semantic: list[Any]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The tools without the strict form, with the reason that their own schema gives. The two have to agree."""
+    found = []
+    for definition in semantic:
+        name, rows = definition["name"], check_openai_strict(definition["parameters"], tool=definition["name"])
+        opens = tuple(sorted({row.path for row in rows if row.kind is StrictViolationKind.FREE_FORM_OBJECT}))
+        if strict_capable(name) is bool(opens):
+            raise ValueError(f"the strict form of a tool and its open objects disagree: {name}: {list(opens)}")
+        if opens:
+            found.append((name, opens))
+    return tuple(found)
+
+
+def _data_on_failure() -> tuple[str, ...]:
+    contracts = {tool.name: tool.response_contract for tool in _REGISTERED_TOOLS}
+    return tuple(name for name, contract in contracts.items() if isinstance(contract, MutationResponseContract) and contract.failure)
 
 
 def snapshot_live_registrars() -> RegistrarSnapshot:
@@ -154,4 +179,6 @@ def snapshot_live_registrars() -> RegistrarSnapshot:
         management,
         PLANNER_DISCOVERY_TOOL_NAMES,
         tuple(name for name in flat if is_proposal_eligible_tool(name)),
+        _not_strict([*definitions, planner_terminal_tool_definition(dialect=ToolContractDialect.OPENAI_STRICT)["function"]]),
+        _data_on_failure(),
     )

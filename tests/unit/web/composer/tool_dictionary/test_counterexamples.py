@@ -28,9 +28,11 @@ from elspeth.web.composer.tool_dictionary.records import (
     evaluate_inventory,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    Admitted,
     EntryDocument,
     ExcusedRun,
     FindingBasis,
+    Refused,
     ReviewedCase,
     ReviewedClaim,
     StatedCall,
@@ -300,14 +302,19 @@ def test_a_lost_call_is_missed_whether_or_not_the_case_still_states_it(
 @pytest.mark.parametrize(
     ("case_id", "variant", "call", "says"),
     [
-        ("read", "web.openai_strict", StatedCall('{"_elspeth_no_arguments":1}', None), "call 1 sends"),
-        ("read", "web.none", StatedCall("{}", "schema_validation"), "call 1 is admitted"),
-        ("extra", "web.none", StatedCall('{"extra":true}', None), "call 1 is refused with schema_validation"),
-        ("extra", "web.openai_strict", StatedCall('{"extra":true}', "schema_validation"), "call 1 is refused with invalid_wire_envelope"),
-        ("extra", "mcp", StatedCall('{"extra":1}', "schema_validation"), "call 1 sends"),
-        ("array", "mcp", StatedCall("[]", "schema_validation"), "call 1 is refused with -32602"),
-        ("null-arguments", "mcp", StatedCall(None, None), "call 1 sends null"),
-        ("left-out", "mcp", StatedCall("null", None), "call 1 leaves its arguments out"),
+        ("read", "web.openai_strict", StatedCall('{"_elspeth_no_arguments":1}', Admitted()), "call 1 sends"),
+        ("read", "web.none", StatedCall("{}", Refused("schema_validation")), "call 1 is admitted"),
+        ("extra", "web.none", StatedCall('{"extra":true}', Admitted()), "call 1 is refused with schema_validation"),
+        (
+            "extra",
+            "web.openai_strict",
+            StatedCall('{"extra":true}', Refused("schema_validation")),
+            "call 1 is refused with invalid_wire_envelope",
+        ),
+        ("extra", "mcp", StatedCall('{"extra":1}', Refused("schema_validation")), "call 1 sends"),
+        ("array", "mcp", StatedCall("[]", Refused("schema_validation")), "call 1 is refused with -32602"),
+        ("null-arguments", "mcp", StatedCall(None, Admitted()), "call 1 sends null"),
+        ("left-out", "mcp", StatedCall("null", Admitted()), "call 1 leaves its arguments out"),
     ],
     ids=[
         "one-for-true",
@@ -585,6 +592,9 @@ def _parts(value: Mapping[str, Any], way: tuple[str, ...] = ()) -> Iterator[tupl
 def _left_to_what_follows(run: Run, part: tuple[str, ...]) -> str | None:
     """The few losses that the check on completeness leaves to the case or to a claim, and what is then said of them."""
     if part[0] == "received" and (len(part) > 1 or run.surface.member.path is EntryPath.MCP):
+        if len(part) > 1 and run.steps[0].wire["wire_conformant"] is True:
+            # The record then says of the changed arguments that they keep the form.
+            return "approved run is not true"
         # Null is a value there. The case states what was sent.
         return "approved run differs from its case"
     if run.surface.lifecycle is Lifecycle.STAGE and part in {("resources", name) for name in ("blob_writes", "review_writes", "changed")}:

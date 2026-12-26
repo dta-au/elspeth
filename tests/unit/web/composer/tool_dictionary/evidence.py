@@ -20,7 +20,15 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
 )
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, decode_witness_identities
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    WITNESS_ROOT,
+    Admitted,
+    Failed,
+    Outcome,
+    Refused,
+    StatedError,
+    decode_witness_identities,
+)
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     Receipt,
@@ -32,6 +40,18 @@ from tests.unit.web.composer.tool_dictionary.observations import (
 
 _WIRE_PATHS = frozenset({EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP})
 _WHEN_FILLED = ("runtime_preflight", "post_call_hints", "plugin_schemas", "validation_guidance", "applied_component")
+
+
+# The refusals that a Web turn gives before the tool receives the call. Their answer has the form of a result all the same.
+BEFORE_THE_TOOL = frozenset(
+    {
+        "approval_batch_not_atomic",
+        "approval_proposal_pending",
+        "batch_dependency_refused",
+        "inspect_after_uncheckpointed_mutation",
+        "interpretation_review_blocked",
+    }
+)
 
 
 def same(one: Any, other: Any) -> bool:
@@ -80,19 +100,31 @@ class Step:
         return same(self.before, self.after)
 
     @property
-    def refusal(self) -> str | None:
-        """The one code that says why the call was refused, or ``None`` if the tool ran and succeeded."""
+    def outcome(self) -> Outcome:
+        """What came of the call. The errors of a failed one are all that its answer has, those of the draft too."""
         if self.succeeded:
-            return None
+            return Admitted()
         if self.actual["kind"] != "returned":
-            return str(self.actual["code"])
+            return Refused(str(self.actual["code"]))
         members = self.actual["members"]
         if self.refused_arguments:
-            return str(members["data"]["error_code"])
-        codes = {entry["error_code"] for entry in members["validation"]["errors"] if entry["error_code"] is not None}
-        if len(codes) != 1:
-            raise ValueError(f"a failed call names no single code: {sorted(codes)}")
-        return str(*codes)
+            return Refused(str(members["data"]["error_code"]))
+        errors = members["validation"]["errors"]
+        if errors and errors[0]["error_code"] in BEFORE_THE_TOOL:
+            # The refusal comes first. The errors behind it are those that the saved draft has anyway.
+            return Refused(errors[0]["error_code"])
+        return Failed(
+            tuple(
+                StatedError(None, entry["message"]) if entry["error_code"] is None else StatedError(entry["error_code"], None)
+                for entry in errors
+            )
+        )
+
+    @property
+    def refusal(self) -> str | None:
+        """The code of a call that the tool did not receive, or ``None`` if the tool ran."""
+        outcome = self.outcome
+        return outcome.code if isinstance(outcome, Refused) else None
 
     def receipt(self, name: str) -> Mapping[str, Any] | None:
         item = self.evidence[name]

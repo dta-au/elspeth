@@ -9,12 +9,14 @@ import sys
 from pathlib import Path
 
 import pytest
-from scripts.cicd.check_composer_tool_dictionary import main
+import yaml
+from scripts.cicd import composer_tool_page
+from scripts.cicd.check_composer_tool_dictionary import completeness, main
 from scripts.cicd.composer_tool_page import PAGE_PATH
 
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, parse_entry_text
+from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, OutOfReach, parse_entry_text
 from tests.unit.web.composer.tool_dictionary.binder import FRAMING_TESTS, GUARDS
 from tests.unit.web.composer.tool_dictionary.capture import audit_observations, write_candidate
 from tests.unit.web.composer.tool_dictionary.test_base import _WITNESS_PATH, _envelope, _git, _repo, _stated_case, _with_cases
@@ -125,6 +127,81 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     capsys.readouterr()
     assert main(args) == 1
     assert "shared claim meaning changed" in capsys.readouterr().err
+
+
+def test_the_dictionary_is_complete_only_with_every_tool_and_without_an_open_question() -> None:
+    assert completeness(55, 55, 0, 0) == "shared_questions=0 out_of_reach=0 complete=yes"
+    assert completeness(55, 55, 1, 0) == "shared_questions=1 out_of_reach=0 complete=no"
+    assert completeness(54, 55, 0, 0) == "shared_questions=0 out_of_reach=0 complete=no"
+    # What was only read stays in sight, also when nothing is owed any more.
+    assert completeness(55, 55, 0, 7) == "shared_questions=0 out_of_reach=7 complete=yes"
+
+
+def _with_question(shared: str, rule: str, qualname: str) -> str:
+    """The shared file with one more open question. The text of a rule may hold any character."""
+    document = yaml.safe_load(shared)
+    question = {
+        "id": "turn.asked_here",
+        "kind": "teaching",
+        "basis": {"kind": "finding", "question": "Is it asked here?"},
+        "rule": rule,
+        "implementation_owner": {"module": "elspeth.web.composer.tool_offer", "qualname": qualname},
+        "applies": {"selector": "web_turn"},
+    }
+    return yaml.safe_dump({**document, "claims": [*document["claims"], question]}, sort_keys=False)
+
+
+def test_dictionary_command_counts_an_open_shared_question_and_keeps_the_tool_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo, public = _checkout(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    shared = repo / "config/cicd/composer-tool-contracts/shared.yaml"
+    whole, page = shared.read_text(encoding="utf-8"), public.read_text(encoding="utf-8")
+    args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
+    assert main(args) == 0
+    before = capsys.readouterr().out
+    (count,) = re.findall(r"^shared_questions=(\d+) out_of_reach=0 complete=no$", before, re.M)
+
+    def ask(rule: str, qualname: str) -> None:
+        shared.write_text(_with_question(whole, rule, qualname), encoding="utf-8")
+
+    ask("The Web sends a request.", "ToolOffer")
+    assert main(args) == 1
+    assert "differs from the live tools" in capsys.readouterr().err
+    assert main([*args, "--write-page"]) == 0
+    after = capsys.readouterr().out
+    assert f"\nshared_questions={int(count) + 1} out_of_reach=0 complete=no\n" in after
+    # No tool loses its verdict by it, and the page shows the question.
+    assert re.findall(r"^tools=.*$", after, re.M) == re.findall(r"^tools=.*$", before, re.M)
+    assert "- `turn.asked_here`: Is it asked here?\n" in public.read_text(encoding="utf-8")
+    # Its owner and the tests that its rule names have to exist, as those of a claim.
+    for rule, qualname, said in (
+        ("It holds: tests/unit/web/composer/test_tool_offer.py::test_nobody_wrote_it.", "ToolOffer", "names a test that does not exist"),
+        ("The Web sends a request.", "NoSuchOffer", "cites a name that its module does not define"),
+    ):
+        ask(rule, qualname)
+        assert main(args) == 1
+        assert said in capsys.readouterr().err
+    shared.write_text(whole, encoding="utf-8")
+    public.write_text(page, encoding="utf-8")
+    assert main(args) == 0
+
+
+def test_dictionary_command_counts_what_was_only_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No approved file has such a path yet, so that the two stand in for the ones that a claim would name."""
+    repo, public = _checkout(tmp_path)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    beyond = tuple((ToolId("list_blobs"), OutOfReach(path, "It has a session.")) for path in ("web", "planner"))
+    monkeypatch.setattr(composer_tool_page, "paths_out_of_reach", lambda entries: beyond)
+    args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
+    assert main(args) == 1
+    assert "differs from the live tools" in capsys.readouterr().err
+    assert main([*args, "--write-page"]) == 0
+    assert re.search(r"^shared_questions=\d+ out_of_reach=2 complete=no$", capsys.readouterr().out, re.M)
+    assert "- `list_blobs`, `planner`: It has a session.\n" in public.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("weaker", [True, False], ids=["weaker", "equal"])

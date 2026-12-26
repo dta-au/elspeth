@@ -1,5 +1,13 @@
 schema_version: 1
 namespace: emit_pipeline_proposal
+not_strict_because_open:
+  - /properties/pipeline/properties/nodes/items/properties/branches
+  - /properties/pipeline/properties/nodes/items/properties/options
+  - /properties/pipeline/properties/nodes/items/properties/routes
+  - /properties/pipeline/properties/outputs/items/properties/options
+  - /properties/pipeline/properties/source/properties/options
+  - /properties/pipeline/properties/sources
+  - /properties/pipeline/properties/sources/additionalProperties/properties/options
 claims:
   - id: qualification.complete
     kind: inventory

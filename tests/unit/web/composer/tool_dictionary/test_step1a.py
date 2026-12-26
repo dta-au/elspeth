@@ -7,9 +7,11 @@ from dataclasses import replace
 from datetime import date
 from functools import cache
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 import yaml
+from scripts.cicd.composer_tool_page import paths_out_of_reach
 
 from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, check_backlog_members, check_inventory
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath
@@ -32,7 +34,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     mcp_session_arguments_record,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
-    TURN_CLAIMS,
+    PATH_CLAIMS,
     Backlog,
     BacklogMember,
     Basis,
@@ -40,6 +42,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     FindingBasis,
     ImplementationBasis,
     InventoryClaim,
+    OutOfReach,
     ReviewedClaim,
     RulingBasis,
     parse_backlog,
@@ -85,7 +88,7 @@ def test_live_universe_and_inventory() -> None:
     audit = next(record for record in records if record.tool.value == "get_audit_info")
     assert len(audit.members) == 7
     shared = parse_shared(ENTRIES / "shared.yaml").claims
-    assert [claim.id for claim in shared if claim.applies not in TURN_CLAIMS] == ["framing.q1b_i"]
+    assert [claim.id for claim in shared if claim.applies not in PATH_CLAIMS] == ["framing.q1b_i"]
 
 
 @pytest.mark.parametrize("family", ("declared", "async_names", "mcp", "planner"))
@@ -124,6 +127,81 @@ def test_g4_orphan_entry() -> None:
     entries = (*_entries(), EntryDocument(ToolId("synthetic_tool"), (InventoryClaim("qualification.complete", "reviewed"),)))
     with pytest.raises(ValueError, match=r"orphan entries.*synthetic_tool"):
         check_inventory(snapshot_live_registrars(), entries, parse_backlog(BACKLOG))
+
+
+# Written out by hand. The strict form cannot describe an object with open keys, so that these tools go without it.
+_NOT_STRICT = {
+    "change_substring",
+    "emit_pipeline_proposal",
+    "patch_node_options",
+    "patch_output_options",
+    "patch_source_options",
+    "set_output",
+    "set_pipeline",
+    "set_source",
+    "set_source_from_blob",
+    "set_source_from_blobs",
+    "splice_transform",
+    "upsert_node",
+}
+
+
+def test_the_claim_files_say_which_tools_have_no_strict_form_and_why() -> None:
+    stated = {entry.namespace.value: entry.not_strict_because_open for entry in _entries() if entry.not_strict_because_open}
+    assert stated.keys() == _NOT_STRICT
+    assert stated["set_source"] == ("/properties/options",)
+    assert stated["upsert_node"] == ("/properties/branches", "/properties/options", "/properties/routes")
+    assert stated == dict(snapshot_live_registrars().not_strict)
+
+
+@pytest.mark.parametrize("change", ["file-silent", "file-wrong", "file-too-much", "tool-lost-it", "tool-got-it", "tool-other-reason"])
+def test_a_tool_cannot_change_its_strict_form_in_silence(change: str) -> None:
+    """File and tool have to say the same, whichever of the two moved."""
+    snapshot, entries = snapshot_live_registrars(), _entries()
+    live = dict(snapshot.not_strict)
+    moved: dict[str, tuple[str, ...]] = {}
+    match change:
+        case "file-silent":
+            name, moved = "set_source", {"set_source": ()}
+        case "file-wrong":
+            name, moved = "set_source", {"set_source": ("/properties/plugin",)}
+        case "file-too-much":
+            name, moved = "set_metadata", {"set_metadata": ("/properties/patch",)}
+        case "tool-lost-it":
+            name = "set_metadata"
+            live[name] = ("/properties/patch",)
+        case "tool-got-it":
+            name = "set_source"
+            del live[name]
+        case _:
+            name = "set_source"
+            live[name] = ("/properties/options", "/properties/plugin")
+    entries = tuple(
+        replace(entry, not_strict_because_open=moved[entry.namespace.value]) if entry.namespace.value in moved else entry
+        for entry in entries
+    )
+    with pytest.raises(ValueError, match=rf"disagree on the strict form: {name}: file "):
+        check_inventory(replace(snapshot, not_strict=tuple(live.items())), entries, parse_backlog(BACKLOG))
+
+
+def test_a_path_out_of_reach_is_listed_once_for_each_path_and_its_reason_names_real_tests() -> None:
+    """Several paths in one line of the file still count one by one."""
+    (entry,) = (entry for entry in _entries() if entry.namespace.value == "get_expression_grammar")
+    (claim,) = (claim for claim in entry.claims if claim.id == "refusal.arguments")
+    assert isinstance(claim, ReviewedClaim)
+    named = "It holds: tests/unit/web/composer/test_tool_offer.py::test_nobody_wrote_it."
+    items = (OutOfReach("web", named), OutOfReach("planner", named))
+    changed = replace(entry, claims=(replace(claim, out_of_reach=items),))
+    assert paths_out_of_reach((changed,)) == tuple((entry.namespace, item) for item in items)
+    assert paths_out_of_reach(_entries()) == tuple(
+        (one.namespace, item)
+        for one in _entries()
+        for claim in one.claims
+        if isinstance(claim, ReviewedClaim)
+        for item in claim.out_of_reach
+    )
+    with pytest.raises(ValueError, match="names a test that does not exist"):
+        assess_entries(ROOT, snapshot_live_registrars(), (changed,), parse_shared(ENTRIES / "shared.yaml"))
 
 
 def test_g4_swap_backlog_names() -> None:
@@ -188,8 +266,9 @@ def test_g4_rejects_surface_drift_even_when_all_entries_still_exist() -> None:
     }.items():
         foreign = "request_advisor_hint" if field == "mcp" else "foreign_tool"
         for drift in (names[1:], (*names, foreign), (*names, names[0]), names[::-1], (foreign, *names[1:])):
+            changed: dict[str, Any] = {field: drift}
             with pytest.raises(ValueError, match=field):
-                check_inventory(replace(snapshot, **{field: drift}), entries, backlog)
+                check_inventory(replace(snapshot, **changed), entries, backlog)
 
 
 def test_g4_rejects_conflicting_origins_and_swapped_owner_refs() -> None:

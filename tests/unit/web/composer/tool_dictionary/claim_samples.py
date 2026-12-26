@@ -39,7 +39,7 @@ def sample_claim(tool: ToolId, assertion: str, cases: tuple[str, ...], runs: tup
         named = tuple(
             StatedRun(
                 run.ref.variant_id,
-                tuple(StatedCall(None if step.left_out else json.dumps(step.received), step.refusal) for step in run.steps),
+                tuple(StatedCall(None if step.left_out else json.dumps(step.received), step.outcome) for step in run.steps),
             )
             for run in runs
             if run.ref.case_id == case

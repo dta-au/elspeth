@@ -17,12 +17,14 @@ import yaml
 
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
-    TURN_CLAIMS,
+    PATH_CLAIMS,
     WITNESS_ROOT,
     Backlog,
     EntryDocument,
+    InventoryClaim,
     ReviewedClaim,
     SharedDocument,
+    SharedQuestion,
     parse_backlog_text,
     parse_entry_text,
 )
@@ -261,11 +263,14 @@ def compare_named_base(
 
 
 def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) -> None:
-    """Hold the shared claims to the base. They speak for every tool, and no backlog names them.
+    """Hold the shared claims and questions to the base. They speak for every tool, and no backlog names them.
 
-    A shared claim keeps its meaning. To correct or retire one, give the new rule its own name and let it name the
-    old claim of the same kind that it replaces. A claim about a whole answer may be new, because it can hold no
-    difference between paths and only adds a demand. Any other shared claim needs such a predecessor.
+    Each keeps its meaning. To correct or retire one, give the new rule its own name and let it name the old one of the
+    same kind that it replaces. A claim or question about a path may be new, because it can hold no difference between
+    paths and only adds a demand. Any other shared claim needs such a predecessor.
+
+    So an open question leaves only through a claim or a question that takes its place. A question takes the place of one
+    predecessor alone, so that no question is lost in another, and says why if that one was a claim.
     """
     raw = _base_blob(repo, merge_base, SHARED_PATH)
     if raw is None:
@@ -275,24 +280,43 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
         raise ValueError(f"base shared claim file unreadable: {exc}") from exc
     before = {claim.id: claim for claim in document.claims}
-    kinds = {claim.id: claim.applies if isinstance(claim, ReviewedClaim) else None for claim in document.claims}
-    after = {claim.id: claim for claim in current.claims}
+    kinds = {claim.id: None if isinstance(claim, InventoryClaim) else claim.applies for claim in document.claims}
+    after: dict[str, ReviewedClaim | SharedQuestion] = {claim.id: claim for claim in current.claims}
+    after |= {question.id: question for question in current.questions}
+    if len(after) != len(current.claims) + len(current.questions):
+        raise ValueError("duplicate shared claim identity")
     changed = sorted(name for name in before.keys() & after.keys() if before[name] != after[name])
     if changed:
         raise ValueError(f"shared claim meaning changed: {changed}")
     replaced: set[str] = set()
     for name in sorted(after.keys() - before.keys()):
-        old = {replacement.old.claim_id for replacement in after[name].replaces}
-        if not old and after[name].applies in TURN_CLAIMS:
+        new = after[name]
+        old = {replacement.old.claim_id for replacement in new.replaces}
+        if not old and new.applies in PATH_CLAIMS:
             continue
         if not old or not old <= before.keys() - after.keys():
             raise ValueError(f"new shared claim must replace a removed one: {name}")
-        if any(kinds[lost] is not after[name].applies for lost in old):
+        if any(kinds[lost] is not new.applies for lost in old):
             raise ValueError(f"shared claim cannot replace a claim of another kind: {name}")
+        if isinstance(new, SharedQuestion):
+            if len(old) != 1:
+                raise ValueError(f"an open question takes the place of one other alone: {name}")
+            (gone,) = (before[lost] for lost in old)
+            if new.basis.because is None and not (isinstance(gone, SharedQuestion) and gone.basis.because is None):
+                raise ValueError(f"an open question does not say why it takes the place of a claim: {name}")
         replaced |= old
     lost = before.keys() - after.keys() - replaced
     if lost:
         raise ValueError(f"shared claims removed without a replacement: {sorted(lost)}")
+
+
+def completeness(verified: int, tools: int, shared_questions: int, out_of_reach: int) -> str:
+    """A tool answers for its own claims. The dictionary also answers for its paths.
+
+    ``out_of_reach`` counts what a person read and no run has shown: each path on which a tool is said never to fail.
+    """
+    complete = verified == tools and not shared_questions
+    return f"shared_questions={shared_questions} out_of_reach={out_of_reach} complete={'yes' if complete else 'no'}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
     from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, evaluate_inventory
     from elspeth.web.composer.tool_dictionary.yaml_contracts import parse_backlog, parse_entry, parse_shared
-    from scripts.cicd.composer_tool_page import PAGE_PATH, open_questions, render_block, with_block
+    from scripts.cicd.composer_tool_page import PAGE_PATH, open_questions, paths_out_of_reach, render_block, with_block
 
     entries_dir = root / "config/cicd/composer-tool-contracts"
     try:
@@ -348,8 +372,9 @@ def main(argv: list[str] | None = None) -> int:
             claims = by_tool[item.tool].claims
             heirs = tuple(claim for claim in claims if isinstance(claim, ReviewedClaim) and claim.id in item.new)
             check_succession(snapshot, record, item.old, tuple(base_runs), heirs, approved_runs(root, item.tool))
+        beyond = paths_out_of_reach(entries)
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
-        generated = with_block(page, render_block(records, verdicts, open_questions(entries)))
+        generated = with_block(page, render_block(records, verdicts, open_questions(entries), shared.questions, beyond))
         if args.write_page:
             (root / PAGE_PATH).write_text(generated, encoding="utf-8")
         elif generated != page:
@@ -363,6 +388,7 @@ def main(argv: list[str] | None = None) -> int:
         f"tools={len(verdicts)} verified={counts[InventoryVerdict.VERIFIED]} divergent={counts[InventoryVerdict.DIVERGENT]} "
         f"inventory_only={counts[InventoryVerdict.INVENTORY_ONLY]}"
     )
+    print(completeness(counts[InventoryVerdict.VERIFIED], len(verdicts), len(shared.questions), len(beyond)))
     print(
         f"observations={len(observations)} bootstrap={comparison.bootstrap} "
         f"added={len(comparison.added)} removed={len(comparison.removed)} earned={len(comparison.earned)}"
