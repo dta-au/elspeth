@@ -7,7 +7,8 @@ whose data cannot be preflight-checked (uploaded file, path-bound, external
 fetch, continuous feed — anything without a ``source_authoring``-bound blob)
 the guarantee cannot come from content: it is a forward-looking PROMISE the
 user makes, surfaced as the ``source_data_contract`` interpretation card and
-enforced per-row at runtime by ADR-016's ``SourceGuaranteedFieldsContract``.
+enforced per row by the source, which rejects a row without a promised field
+(ADR-016).
 
 This module computes the card's field set — the MINIMAL set of fields the
 pipeline genuinely requires from one source — by DELTA-RUNNING the Stage-1
@@ -56,6 +57,9 @@ SOURCE_DATA_CONTRACT_USER_TERM: Final[str] = "source_data_contract"
 # Wire/audit shape version for the canonical card draft JSON. Version 2
 # re-binds acknowledgement authority after the user-facing consequence was
 # corrected from quarantine-and-continue to ADR-016's fail-closed behaviour.
+# Since 2026-12-26 a row that breaks the promise costs that row and no longer
+# the run. The fields and the per-row check that the user agreed to are the
+# same and the consequence is milder, so version and token below stay.
 SOURCE_DATA_CONTRACT_DRAFT_VERSION: Final[int] = 2
 
 # Stable semantic identity included in the acknowledgement artifact domain.
@@ -454,11 +458,10 @@ def build_source_data_contract_draft(
     Deterministic compact JSON (sorted keys) so draft equality checks at the
     tool boundary and the writer boundary compare the same bytes. The
     commitment wording — "whatever I feed this pipeline will carry these
-    columns" — and the fail-closed consequence of breaking that producer
-    guarantee are frontend card copy, not draft payload: the draft carries the
+    columns" — and the consequence of a row that breaks it (the source rejects
+    that row) are frontend card copy, not draft payload: the draft carries the
     FACTS (demanded fields, sample evidence, per-field sample misses), the
-    renderer carries the prose. Source-validation quarantine is a distinct,
-    earlier path whose rows never reach ADR-016's boundary check.
+    renderer carries the prose.
     """
     demanded = sorted(set(demanded_fields))
     missing_from_sample = sorted(set(demanded) - set(sample_header)) if sample_header is not None else []

@@ -278,14 +278,13 @@ describe("AcknowledgementCard — source data contract", () => {
     expect(
       screen.getByText(/whatever you feed this pipeline/i),
     ).toBeTruthy();
-    // A broken acknowledged producer guarantee is a Tier-1 declaration
-    // violation, distinct from Tier-3 source validation quarantine.
+    // A row that breaks the promise costs that row, never the run.
+    expect(screen.getByText(/the value may be empty/i)).toBeTruthy();
+    expect(screen.getByText(/a row without one is rejected/i)).toBeTruthy();
     expect(
-      screen.getByText(/both its data and emitted schema contract/i),
+      screen.getByText(/the run continues with the other rows/i),
     ).toBeTruthy();
-    expect(screen.getByText(/the run stops/i)).toBeTruthy();
-    expect(screen.getByText(/source data-contract failure/i)).toBeTruthy();
-    expect(screen.queryByText(/the run continues/i)).toBeNull();
+    expect(screen.queryByText(/the run stops/i)).toBeNull();
     expect(
       screen.getByRole("button", {
         name: /acknowledge the source data contract/i,

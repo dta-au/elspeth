@@ -936,6 +936,8 @@ schema:
 | `guaranteed_fields` | Fields the producer guarantees will exist (for observed schemas) |
 | `required_fields` | Fields the consumer requires in input (for observed schemas) |
 
+A source rejects a row that lacks a guaranteed field: the row follows the source's `on_validation_failure`, and the run goes on. A field that is present with an empty or null value counts as present. A source with a fixed set of fields (`text`, `blob_rows`, `llm`) refuses a guarantee of any other field before a run.
+
 The DAG validates at construction time that upstream `guaranteed_fields` satisfy downstream `required_fields`. For explicit schemas (`mode: fixed` or `flexible`), declared fields are implicitly guaranteed.
 
 ### Field names in declarations
