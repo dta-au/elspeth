@@ -472,7 +472,7 @@ const RUN_BLOCK_REASON_TEXT: Record<RunBlockReason, string> = {
  *
  * Gating predicate (spec 18b lines 698-722):
  *
- *   isRunBlocked = !optedOut && Object.keys(pendingBySession[sessionId] ?? {}).length > 0
+ *   isRunBlocked = Object.keys(pendingBySession[sessionId] ?? {}).length > 0
  *
  * When `isRunBlocked` is true the button:
  *   - stays in the tab order (NO native `disabled` — that would remove the
@@ -493,10 +493,10 @@ const RUN_BLOCK_REASON_TEXT: Record<RunBlockReason, string> = {
  * from a mouseless/AT user if left natively disabled. They still get a
  * plain-language reason: see `primaryRunBlockReason` below.
  *
- * The opt-out path is the gate's complement: a session that has opted out
- * of interpretation review runs freely (the backend bakes auto-
- * interpretations directly into prompt templates and records them as
- * `interpretation_source='auto_interpreted_opt_out'` in the audit trail).
+ * In a session that has opted out of interpretation review the backend
+ * settles most reviews itself and records them as
+ * `interpretation_source='auto_interpreted_opt_out'` in the audit trail. A
+ * card that still waits there blocks the run as in any other session.
  *
  * Egress disclosure (elspeth-c18ad229cc): a runnable click first opens a
  * ConfirmDialog summarising what the run will reach (derived from the live
@@ -545,9 +545,6 @@ export function ExecuteButton(): JSX.Element | null {
   const pendingInterpretationsBySession = useInterpretationEventsStore(
     (s) => s.pendingBySession,
   );
-  const optedOutInterpretationsBySession = useInterpretationEventsStore(
-    (s) => s.optedOutBySession,
-  );
 
   // Gate legibility (elspeth-088bf83922 T-2): the version-matched audit
   // snapshot, read the same way AuditReadinessPanel.tsx guards its own
@@ -579,13 +576,10 @@ export function ExecuteButton(): JSX.Element | null {
   const [showRunDisclosure, setShowRunDisclosure] = useState(false);
   const [skipFutureDisclosure, setSkipFutureDisclosure] = useState(false);
 
-  const optedOut = activeSessionId
-    ? optedOutInterpretationsBySession[activeSessionId] ?? false
-    : false;
   const pendingCount = activeSessionId
     ? Object.keys(pendingInterpretationsBySession[activeSessionId] ?? {}).length
     : 0;
-  const isRunBlocked = !optedOut && pendingCount > 0;
+  const isRunBlocked = pendingCount > 0;
   const sessionOperationInFlight = useSessionOperationInFlight(activeSessionId);
 
   const canExecute =

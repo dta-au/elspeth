@@ -1186,6 +1186,38 @@ describe("sessionStore", () => {
       });
     });
 
+    it("shows the cards that are still open after a message in a session that asks for no reviews", async () => {
+      const sessionId = "20000000-0000-4000-8000-000000000001";
+      resetStore(useInterpretationEventsStore);
+      useInterpretationEventsStore.setState({ optedOutBySession: { [sessionId]: true } });
+      const apiMod = await import("@/api/client");
+      vi.mocked(apiMod.sendMessage).mockResolvedValueOnce({
+        message: {
+          id: "asst-1",
+          session_id: sessionId,
+          role: "assistant",
+          content: "Drafted.",
+          tool_calls: null,
+          created_at: new Date().toISOString(),
+        },
+        state: null,
+      });
+      const card: InterpretationEvent = {
+        ...makePendingInterpretationEvent("evt-shield"),
+        kind: "pipeline_decision",
+        user_term: "prompt_injection_shield_recommendation",
+        llm_draft: "Run without a prompt shield.",
+      };
+      vi.mocked(apiMod.listInterpretationEvents).mockResolvedValue([card]);
+
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: sessionId });
+      await useSessionStore.getState().sendMessage("rate these pages");
+
+      await vi.waitFor(() => {
+        expect(useInterpretationEventsStore.getState().pendingBySession[sessionId]).toEqual({ [card.id]: card });
+      });
+    });
+
     it("refreshes pending interpretation events after a successful recompose (retry)", async () => {
       // Same bug class as the freeform sendMessage path: recompose can mint new
       // interpretive decisions, and without a refresh the inline review widgets

@@ -391,8 +391,8 @@ describe("interpretationEventsStore", () => {
       expect(state.resolvedBySession["sess-1"]).toEqual([optedOutEvt]);
     });
 
-    it("rehydrates opt-out from history and suppresses stale pending entries", async () => {
-      const stalePendingEvt = makePendingEvent({ id: "evt-stale-pending" });
+    it("rehydrates opt-out from history and keeps a card that still waits", async () => {
+      const waitingEvt = makePendingEvent({ id: "evt-waiting" });
       const optedOutEvt = makePendingEvent({
         id: "evt-optout",
         choice: "opted_out",
@@ -401,7 +401,7 @@ describe("interpretationEventsStore", () => {
         kind: null,
       });
       vi.mocked(api.listInterpretationEvents).mockResolvedValue([
-        stalePendingEvt,
+        waitingEvt,
         optedOutEvt,
       ]);
 
@@ -409,7 +409,7 @@ describe("interpretationEventsStore", () => {
 
       const state = useInterpretationEventsStore.getState();
       expect(state.optedOutBySession["sess-1"]).toBe(true);
-      expect(state.pendingBySession["sess-1"]).toEqual({});
+      expect(state.pendingBySession["sess-1"]).toEqual({ [waitingEvt.id]: waitingEvt });
       expect(state.resolvedCountBySession["sess-1"]).toEqual({
         accepted_as_drafted: 0,
         amended: 0,
@@ -719,6 +719,28 @@ describe("interpretationEventsStore", () => {
         opted_out: 1,
       });
     });
+
+    it.each(["refreshPending", "refreshAll", "addPendingEvent"] as const)(
+      "shows a card that still waits for the user after the opt-out (%s)",
+      async (entry) => {
+        const waiting = makePendingEvent({ id: "evt-a" });
+        vi.mocked(api.optOutOfInterpretations).mockResolvedValue({
+          session_id: "sess-1",
+          interpretation_review_disabled: true,
+          opted_out_at: "2026-05-18T00:05:00Z",
+        });
+        await useInterpretationEventsStore.getState().optOut("sess-1");
+
+        vi.mocked(api.listInterpretationEvents).mockResolvedValue([waiting]);
+        const store = useInterpretationEventsStore.getState();
+        if (entry === "addPendingEvent") store.addPendingEvent("sess-1", waiting);
+        else await store[entry]("sess-1");
+
+        const state = useInterpretationEventsStore.getState();
+        expect(state.optedOutBySession["sess-1"]).toBe(true);
+        expect(state.pendingBySession["sess-1"]).toEqual({ "evt-a": waiting });
+      },
+    );
 
     it("does not mutate the store on API error (atomicity)", async () => {
       const evt = makePendingEvent();

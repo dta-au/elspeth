@@ -248,6 +248,9 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
     );
     const dialog = screen.getByRole("alertdialog");
     expect(dialog.textContent).toMatch(/this session/i);
+    expect(dialog.textContent).toMatch(
+      /still ask about the identity of web requests, an LLM step without a prompt shield, and a prompt read from a file/i,
+    );
     await user.click(
       screen.getByRole("button", { name: /stop reviewing for this session/i }),
     );

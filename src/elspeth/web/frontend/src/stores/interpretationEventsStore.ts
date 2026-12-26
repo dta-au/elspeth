@@ -29,11 +29,10 @@
 //     remains canonical for the readiness gauge.
 //
 //  3. optedOutBySession[sid] — boolean
-//     Mirror of sessions.interpretation_review_disabled.  When true,
-//     pending events for that session are cleared (the UX is
-//     "interpretations silenced from now on for this session"); the
-//     backend may still hold pending DB rows but they're no longer
-//     surfaced.
+//     Mirror of sessions.interpretation_review_disabled.  Opting out
+//     clears the cards on the page. The server settles most reviews of
+//     such a session itself; a card it still lists as pending waits for
+//     the user and blocks the run, so a later refresh shows it.
 //
 // Wire validation belongs at the API boundary; TypeScript annotations
 // alone do not validate responses. This store consumes the declared event
@@ -341,7 +340,7 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         return {
           pendingBySession: {
             ...state.pendingBySession,
-            [sessionId]: state.optedOutBySession[sessionId] ? {} : map,
+            [sessionId]: map,
           },
         };
       });
@@ -438,7 +437,7 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
           },
           pendingBySession: {
             ...state.pendingBySession,
-            [sessionId]: optedOut ? {} : nextPending,
+            [sessionId]: nextPending,
           },
           resolvedCountBySession: {
             ...state.resolvedCountBySession,
@@ -560,9 +559,9 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         return {
           mutationRequests: withoutMutationRequest(state.mutationRequests, request),
           optedOutBySession: { ...state.optedOutBySession, [sessionId]: true },
-          // Clear pending events for the session — the UX is "interpretations
-          // silenced from now on". The backend may still hold pending rows
-          // in the DB; the panel owns the lazy opt-out summary fetch.
+          // Clear the cards of the session: the next message settles most of
+          // them. What the server still lists after that is shown again; the
+          // panel owns the lazy opt-out summary fetch.
           pendingBySession: { ...state.pendingBySession, [sessionId]: {} },
           // Count the opt-out event itself.
           resolvedCountBySession: incrementResolvedCount(
@@ -577,12 +576,9 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
     addPendingEvent(sessionId: string, event: InterpretationEvent) {
       // Defensive note: this entry point exists for inline-add from the
       // compose-loop response path.  The caller is responsible for only
-      // dispatching pending events here; counts/opt-out are not touched.
+      // dispatching pending events here; counts are not touched.
       set((state) => {
-        if (
-          state.optedOutBySession[sessionId] ||
-          state.terminalIdsBySession[sessionId]?.has(event.id)
-        ) {
+        if (state.terminalIdsBySession[sessionId]?.has(event.id)) {
           return state;
         }
         const sessionPending = state.pendingBySession[sessionId] ?? {};
