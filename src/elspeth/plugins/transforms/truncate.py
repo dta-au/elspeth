@@ -94,9 +94,10 @@ class Truncate(BaseTransform):
     """
 
     name = "truncate"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:8e56c776dee5009e"
+    source_file_hash: str | None = "sha256:646929eb34191e75"
     config_model = TruncateConfig
     usage_when_to_use: str = (
         "Use for a deterministic character-length cap on selected text fields, optionally reserving "

@@ -27,7 +27,10 @@
 > `missing_field` with the promised names from the options, or `contract_violation` with only the number of the fields
 > that the data named.
 >
-> **Where.** `row_side_miss` in `engine/executors/schema_config_mode.py` decides. As in ADR-013, a declaration contract
+> **Where.** Before a row step runs, the executor checks the author's output promises that only the arriving row can
+> satisfy. This requires the concrete step to declare `declares_all_new_fields = True` and to emit at least one row on
+> success. A step that learns names from data, such as `blob_csv_expand`, leaves the decision to the output check.
+> For emissions, `row_side_miss` in `engine/executors/schema_config_mode.py` decides. As in ADR-013, a declaration contract
 > never routes. At a step `post_emission_check` stands back for an emission that is the row's alone, and
 > `verify_schema_promises_of_row` raises right after the dispatch, so a fault that any contract finds wins. A step that
 > makes several rows fails its one input row and releases none. At an aggregation and a collector

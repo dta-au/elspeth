@@ -664,6 +664,12 @@ class BaseTransform(ABC):
     # the transform. Empty frozenset = no fields added = no check needed.
     declared_output_fields: frozenset[str] = frozenset()
 
+    # Opt in on the concrete class only when every name absent from the
+    # input that the step can emit is covered by declared_created_fields
+    # or carried_output_fields(). Leave this unset when the data supplies
+    # new names, as a CSV header can.
+    declares_all_new_fields: ClassVar[bool] = False
+
     # Input-field declaration for ADR-013.
     # Normalized from TransformDataConfig.required_input_fields at construction
     # time via _initialize_declared_input_fields(). Empty frozenset means the

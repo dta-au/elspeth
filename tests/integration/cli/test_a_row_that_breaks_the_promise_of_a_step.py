@@ -17,17 +17,24 @@ from sqlalchemy import create_engine, select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
-from elspeth.contracts import TransformResult
+from elspeth.contracts import Determinism, TransformResult
+from elspeth.contracts.contexts import TransformContext
+from elspeth.contracts.contract_propagation import propagate_contract
+from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape.schema import node_states_table, token_outcomes_table, transform_errors_table
+from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
+from elspeth.plugins.infrastructure.manager import PluginManager, scoped_plugin_manager
 from elspeth.plugins.transforms.batch_rank import BatchRank
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.integration.cli import test_llm_source_transient_errors as local_llm
 from tests.integration.cli.test_rows_no_output_can_hold import _die
 
 runner = CliRunner()
+provider = local_llm.provider
 
 _OBSERVED = {"mode": "observed"}
 _AMOUNT = {"mode": "observed", "guaranteed_fields": ["amount"]}
@@ -131,6 +138,86 @@ def test_a_promised_field_that_holds_null_is_there(tmp_path: Path) -> None:
     result = _run(tmp_path, [{"id": 1, "amount": 5}, {"id": 2, "amount": None}], transforms=[_step("passthrough", {"schema": _AMOUNT})])
     assert result.exit_code == 0, result.output
     assert _ids(tmp_path, "out") == [1, 2]
+
+
+@pytest.mark.parametrize("accepted, exit_code", [([], 2), ([2, 4, 6], 1)], ids=["all_missing", "half_missing"])
+def test_llm_only_calls_the_provider_for_rows_that_can_keep_the_promise(
+    tmp_path: Path, provider: local_llm._ScriptedProvider, accepted: list[int], exit_code: int
+) -> None:
+    rows = [{"id": i, "amount": i} if i in accepted else {"id": i} for i in range(1, 7)]
+    options = {
+        "provider": "openrouter",
+        "api_key": "local-test-key",
+        "base_url": f"http://127.0.0.1:{provider.server_address[1]}/v1",
+        "model": "local/model",
+        "prompt_template": "Describe {{ row.id }}",
+        "required_input_fields": [],
+        "response_field": "brief",
+        "schema": {"mode": "observed", "guaranteed_fields": ["amount", "brief"]},
+    }
+    result = _run(tmp_path, rows, transforms=[_step("llm", options)])
+    assert result.exit_code == exit_code, result.output
+    # The operation-level readiness call happens once, even when no row can pass.
+    assert local_llm._calls(tmp_path) == [("runtime_preflight", "success")]
+    assert provider.answered == [200] + [200] * len(accepted)
+    assert sorted(_ids(tmp_path, "out")) == accepted
+    refused = [i for i in range(1, 7) if i not in accepted]
+    assert sorted(_ids(tmp_path, "bad")) == refused
+    assert [(r["reason"], r["fields"]) for r in _reasons(tmp_path)] == [("missing_field", ["amount"])] * len(refused)
+
+
+def test_a_step_can_compute_the_field_it_promises(tmp_path: Path) -> None:
+    step = _step("value_transform", {"schema": _AMOUNT, "operations": [{"target": "amount", "expression": "1"}]})
+    result = _run(tmp_path, [{"id": 1}], transforms=[step])
+    assert result.exit_code == 0, result.output
+    assert json.loads((tmp_path / "out.jsonl").read_text()) == {"id": 1, "amount": 1}
+
+
+def test_a_projection_need_not_keep_an_input_guarantee_it_does_not_make_on_output(tmp_path: Path) -> None:
+    step = _step("field_mapper", {"schema": _AMOUNT, "mapping": {"id": "number"}, "select_only": True})
+    result = _run(tmp_path, [{"id": 1}], transforms=[step])
+    assert result.exit_code == 0, result.output
+    assert json.loads((tmp_path / "out.jsonl").read_text()) == {"number": 1}
+
+
+def test_a_mapper_can_write_a_promised_header_from_its_normalized_key(tmp_path: Path) -> None:
+    (tmp_path / "in.csv").write_text("Name\nAnn\n", encoding="utf-8")
+    source = {"path": str(tmp_path / "in.csv"), "on_validation_failure": "discard", "schema": _OBSERVED}
+    step = _step("field_mapper", {"schema": {"mode": "flexible", "fields": ["Name: str"]}, "mapping": {"Name": "Name"}})
+    result = _run(tmp_path, [], sources={"main": {"plugin": "csv", "on_success": "rows", "options": source}}, transforms=[step])
+    assert result.exit_code == 0, result.output
+    assert json.loads((tmp_path / "out.jsonl").read_text()) == {"Name": "Ann"}
+
+
+class _AddsColumn(PassThrough):
+    """A plugin outside the built-ins can name a new field only when it sees the row."""
+
+    name = "test_adds_column"
+    determinism = Determinism.DETERMINISTIC
+
+    def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        name = row["column"]
+        values = {**row.to_dict(), name: 7}
+        contract = propagate_contract(row.contract, values)
+        if row["stamp"]:
+            contract = self._apply_declared_output_field_contracts(contract, dynamic_created_fields=(FieldDefinition(name, "int"),))
+        return TransformResult.success(PipelineRow(values, contract), success_reason={"action": "enriched", "fields_added": [name]})
+
+
+@pytest.mark.parametrize("stamp", [True, False], ids=["declared_on_emission", "undeclared"])
+def test_a_new_field_outside_the_static_declarations_is_judged_on_emission(tmp_path: Path, stamp: bool) -> None:
+    manager = PluginManager()
+    manager.register_builtin_plugins()
+    manager.register(create_dynamic_hookimpl([_AddsColumn], "elspeth_get_transforms"))
+    with scoped_plugin_manager(manager):
+        result = _run(tmp_path, [{"id": 1, "column": "amount", "stamp": stamp}], transforms=[_step(_AddsColumn.name, {"schema": _AMOUNT})])
+    if stamp:
+        assert result.exit_code == 0, result.output
+        assert json.loads((tmp_path / "out.jsonl").read_text())["amount"] == 7
+    else:
+        _assert_the_run_ended(tmp_path, result, rows=1)
+        errors = [json.loads(error)["type"] for error in _audit(tmp_path, node_states_table.c.error_json) if error is not None]
+        assert errors == ["UndeclaredOutputFieldsViolation"]
 
 
 def _expand(schema: dict[str, Any], **options: Any) -> dict[str, Any]:
@@ -281,6 +368,10 @@ _X = _step("value_transform", {"schema": _AMOUNT, "operations": [{"target": "x",
 def test_a_step_that_loses_a_field_ends_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: Any, step: dict[str, Any], lost: str, row: int
 ) -> None:
+    if row == 1:
+        # Give the faulty step an open set of output names, like a CSV header.
+        # Only its emission can settle the missing promise alongside the lost field.
+        monkeypatch.setattr(plugin, "declares_all_new_fields", False)
     _plant(monkeypatch, plugin, lambda position, made: _without(made, lost) if position in (0, 2) else made)
     result = _run(tmp_path, _rows(items=[1, 2, 3])[row : row + 1], transforms=[step])
     _assert_the_run_ended(tmp_path, result, rows=1)

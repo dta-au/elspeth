@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
+    from elspeth.contracts.plugin_protocols import TransformProtocol
     from elspeth.contracts.schema import FieldDefinition, OutputFieldDeclarer
 
 
@@ -162,11 +163,25 @@ class AuthorPromisingPlugin(ContractablePlugin, Protocol):
 def require_author_promised_output_fields(plugin: object) -> frozenset[str]:
     """Return the names that only the author's options promise on every emitted row.
 
-    Asked when an emission breaks its schema, not per row.
+    Asked at node preflight and when an emission breaks its schema.
     """
     promised = cast(AuthorPromisingPlugin, plugin).author_promised_output_fields()
     _require_contractable_plugin(plugin)
     return _validated_string_frozenset(promised, owner_name=type(plugin).__name__, attr_name="author_promised_output_fields()")
+
+
+def author_promised_input_fields(plugin: TransformProtocol, *, static_contract: frozenset[str]) -> frozenset[str]:
+    """Output promises that only the arriving payload can satisfy.
+
+    A subclass can add fields its parent never emitted, so only the concrete
+    class can opt in. A successful empty emission owes no fields.
+    """
+    namespace = vars(type(plugin))
+    if "declares_all_new_fields" not in namespace or namespace["declares_all_new_fields"] is not True or plugin.can_drop_rows:
+        return frozenset()
+    # A projection can remove an input promise. A mapper can also write an
+    # original header as a new key typed only by the author's schema.
+    return (static_contract & require_author_promised_output_fields(plugin)) - plugin.declared_created_fields
 
 
 def require_output_declaring_plugin(plugin: object) -> OutputDeclaringPlugin:

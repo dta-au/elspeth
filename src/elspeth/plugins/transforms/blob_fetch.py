@@ -319,9 +319,10 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
         }
     )
     name = "blob_fetch"
+    declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:850223460c2f51ee"
+    source_file_hash: str | None = "sha256:8e42bf77a8fd88d6"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True

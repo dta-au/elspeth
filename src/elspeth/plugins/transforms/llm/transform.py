@@ -1436,11 +1436,12 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     # ("Field name for LLM response in output"), not a column that is read.
     output_naming_config_keys = frozenset({"response_field"})
     name = "llm"
+    declares_all_new_fields = True
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c83e0e1c2bdb2e6d"
+    source_file_hash: str | None = "sha256:088e134d46b9f974"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True

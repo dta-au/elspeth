@@ -220,9 +220,10 @@ class KeywordFilter(BaseTransform):
     """
 
     name = "keyword_filter"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:39874b3665a1552f"
+    source_file_hash: str | None = "sha256:0ada72a7f28ee64c"
     config_model = KeywordFilterConfig
     usage_when_to_use: str = (
         "Use for regex content screening when a pattern match must return an error for the node's "

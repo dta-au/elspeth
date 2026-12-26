@@ -907,9 +907,10 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     # node configuration. These two keys choose where fetched content is written.
     output_naming_config_keys = frozenset({"content_field", "fingerprint_field"})
     name = "web_scrape"
+    declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:92c01df1cc7d4dcb"
+    source_file_hash: str | None = "sha256:16fcb0829a7af5cb"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True

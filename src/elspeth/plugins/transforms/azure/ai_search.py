@@ -103,8 +103,9 @@ class AzureAISearchTransform(RetrievalTransformBase, TimeBoundedCall):
     """RAG retrieval against an existing Azure AI Search index."""
 
     name = "azure_ai_search"
+    declares_all_new_fields = True
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:91c9bad419b1e7b1"
+    source_file_hash: str | None = "sha256:20ddf57b29ed9a6d"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True

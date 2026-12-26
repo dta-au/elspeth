@@ -1146,7 +1146,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # recorded gate settings. The gate node keys, the settings digest of the run and
 # the projection digests derived from them move; with those mapped back, every
 # case equals its previous run. Previous registry pin 696da74e...
-EXPECTED_CASE_REGISTRY_SHA256 = "083880a09c09adddc7dc16eac2aabb0058406e58b592ae66509c175132d86f04"
+EXPECTED_CASE_REGISTRY_SHA256 = "942a2e16a7764d089c301a6010f5c4176fc77b4194c0597d604e04ed860e41f5"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

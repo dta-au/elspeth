@@ -945,6 +945,8 @@ A source rejects a row that lacks a guaranteed field: the row follows the source
 
 A step that passes its rows on treats its own `schema` the same way. A row that arrives without a field that the step's `guaranteed_fields` promises, and that the step does not write itself, fails at that step and follows `on_error`; the run goes on. The reason is `missing_field`, or `contract_violation` if the step's `schema` also declares the field as required, because the row then does not fit the step's input. A step that makes several rows from one releases none of them. In an aggregation the whole batch follows `on_error`, and in a collector the whole group fails. Promise only what every row carries.
 
+When the step declares every field it can add, the engine checks the remaining promises before calling the step. For example, `llm` makes no provider request for a row missing such a field. Its startup check still runs. A step such as `blob_csv_expand` can get a promised column from the document header, so the engine checks its output.
+
 The DAG validates at construction time that upstream `guaranteed_fields` satisfy downstream `required_fields`. For explicit schemas (`mode: fixed` or `flexible`), declared fields are implicitly guaranteed, except optional ones (`amount: int?`).
 
 ### Field names in declarations
@@ -4066,7 +4068,8 @@ whole numbers may have at most 4,300 digits.
   putting a long text into a short one: `'Title: %s' % row['text']`.
 - Repeating (`*`), joining (`+`), `%` formatting and list, tuple, set and
   mapping literals count. Joining two texts that are both longer than
-  4,194,304 characters is therefore refused.
+  4,194,304 characters is therefore refused. A list literal on the right of
+  `in` also counts by the size of its contents.
 - In `'%s-%s' % (row['a'], row['b'])` only the formatting counts. A mapping
   literal that fills a template counts as well.
 - A float in `%` formatting counts as at least 340 characters, unless `%s`,

@@ -885,7 +885,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
 - A row that reaches a step without a field that the step's own `schema` promises (`guaranteed_fields`) no longer ends the
-  run. It fails at that step with reason `missing_field` and goes where `on_error` says. The same holds for a document whose
+  run. It fails at that step with reason `missing_field` and goes where `on_error` says. If the step declares all the fields
+  it can add and cannot supply the missing field, it makes no service call for that row. The same routing applies to a document whose
   header names a column that the `mode: fixed` schema of `blob_csv_expand` does not name (reason `contract_violation`). In an
   aggregation the whole batch goes to `on_error`, as for a value of a wrong type. A collector used to release such a group;
   now the group fails. A step that loses a field it received, or does not write its own, still ends the run; so does an

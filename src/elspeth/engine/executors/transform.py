@@ -44,6 +44,7 @@ from elspeth.contracts.errors import (
     RunMembershipLostError,
     RunWorkerEvictedError,
     SchedulerLeaseLostError,
+    SchemaPromiseUnmetByRowViolation,
     ZeroEmissionSuccessContractViolation,
 )
 from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
@@ -51,6 +52,7 @@ from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.limiter_wait import cancel_limiter_waits_on, exclude_limiter_waits, renew_claim_during_limiter_waits
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
+from elspeth.contracts.plugin_roles import author_promised_input_fields
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import NodeID, StepResolver
@@ -305,6 +307,7 @@ class TransformExecutor:
         # resolved on the node's first row (a pure function of the build).
         self._declared_input_proof = declared_input_proof
         self._declared_input_proven: dict[str, frozenset[str]] = {}
+        self._promised_input_fields: dict[str, frozenset[str]] = {}
         # OpenTelemetry counter for pass-through cross-check violations now lives
         # at module scope in engine.executors.pass_through (ADR-009 §Clause 2).
         # Both this executor and the processor's batch-flush cross-check share
@@ -622,6 +625,19 @@ class TransformExecutor:
                 f"Transform '{transform.name}' input validation failed: {safe_validation_error_text(e, transform.input_schema)}."
             )
             raise input_violation from e
+
+        # Check the payload itself, as in row_side_miss. A contract entry
+        # alone cannot satisfy a promise, and a present null does satisfy it.
+        if node_id not in self._promised_input_fields:
+            self._promised_input_fields[node_id] = author_promised_input_fields(transform, static_contract=static_contract)
+        promised = self._promised_input_fields[node_id]
+        if promised and (absent := promised.difference(input_dict)):
+            raise SchemaPromiseUnmetByRowViolation(
+                component=f"Transform '{transform.name}'",
+                absent_fields=tuple(sorted(absent)),
+                unnamed_field_count=0,
+                several_inputs=False,
+            )
 
         return effective_input_fields, static_contract
 
