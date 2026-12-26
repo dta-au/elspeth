@@ -689,7 +689,6 @@ class AdvisorCheckpointOwner:
             raise AdvisorAbandonmentContextUnavailable("Abandonment evidence exceeds an existing safe-input boundary")
         private_request: PrivateProviderContext | None = captured_request
         try:
-            kwargs: ProviderRequestKwargs = {**options, "messages": projection.evidence.for_transport(messages)}
             prepared_content: list[PreparedAdvisorContent] = []
             for index, request_message in enumerate(messages):
                 if request_message["role"] != "user":
@@ -697,6 +696,7 @@ class AdvisorCheckpointOwner:
                 if "content" not in request_message or type(content := request_message["content"]) is not str:
                     raise AuditIntegrityError("Advisor user message lacks its complete text")
                 prepared_content.append(PreparedAdvisorContent(index, content))
+            kwargs: ProviderRequestKwargs = {**options, "messages": projection.evidence.for_transport(messages)}
             response = await asyncio.wait_for(
                 provider_gateway._litellm_acompletion(
                     provider_custody=provider_custody,
