@@ -30,7 +30,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
-from elspeth.contracts.audited_url import fingerprint_url, is_sensitive_query_param
+from elspeth.contracts.audited_url import QueryFieldJudge, fingerprint_url
 from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import (
     HTTPCallRequest,
@@ -415,9 +415,11 @@ class WebScrapeConfig(TransformDataConfig):
         duplicate_names = self.query.keys() & self.query_fields.keys()
         if duplicate_names:
             raise ValueError("query and query_fields repeat a parameter")
-        for name in self.query.keys() | self.query_fields.keys():
-            if not name or is_sensitive_query_param(name):
-                raise ValueError("query parameter must be nonempty and must not carry credentials")
+        judge = QueryFieldJudge.for_address(self.url or "")
+        # The row gives the value of a query_fields name, and the record of the request judges it.
+        for name, value in (*self.query.items(), *((name, "") for name in self.query_fields)):
+            if not name or judge.is_sensitive(name, value):
+                raise ValueError("query parameter must be nonempty and must not carry credentials; a fixed key belongs in url")
         for field_name in self.query_fields.values():
             if not field_name:
                 raise ValueError("query_fields row field names must not be empty")
@@ -905,7 +907,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     name = "web_scrape"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:50a1d2f61ba2a2c9"
+    source_file_hash: str | None = "sha256:9cd82af688ef4529"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True

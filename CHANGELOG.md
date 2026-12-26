@@ -173,6 +173,8 @@ or an image.
   `environment_url` of Dataverse as the steps record their requests: the host and the path stay readable, and a
   fingerprint stands in the place of a value such as `api_key`, `sig`, `jwt` or the `code` of an Azure function. Without
   the key, such a run is refused before it starts. An address without a credential needs no key and is recorded without its `#` part.
+- **Move a function key or `jwt` from the `query` options of `web_scrape` into its fixed `url`.** The options `query` and
+  `query_fields` refuse them, like every other credential name. An ordinary `code`, such as `code: US`, is accepted.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional
