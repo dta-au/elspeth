@@ -97,6 +97,24 @@ def _text_cases(exception: type[BaseException], baseline: Mapping[str, Any], *fi
     )
 
 
+def _exercise_stage_of_a_stopped_start() -> None:
+    """Each stage tells its user something else: start again, resume, or run the same resume again."""
+    said = {
+        "start": "Stopped before the run started; nothing was written",
+        "activation": "Stopped while the run was starting, before its first row",
+        "takeover": "Stopped before the run was taken over; nothing was changed",
+    }
+    messages = {
+        "start": str(errors.RunStartStoppedError("fixed-run", stage="start")),
+        "activation": str(errors.RunStartStoppedError("fixed-run", stage="activation")),
+        "takeover": str(errors.RunStartStoppedError("fixed-run", stage="takeover")),
+    }
+    for stage, message in messages.items():
+        assert "run_id=fixed-run" in message, "diagnostic fragment missing: the run"
+        for other, text in said.items():
+            assert (text in message) == (other == stage), f"diagnostic fragment of {other} in the message of {stage}"
+
+
 def _exercise_join_not_ready_inherited() -> None:
     try:
         raise errors.JoinNotReadyError("fixed-run", "graph registration is pending")
@@ -459,6 +477,13 @@ DIAGNOSTIC_CASES = (
         "control",
         "An owned no-argument settlement marker preserves its cause, precedence, and safe public projection.",
         _exercise_owned_settlement_failure,
+    ),
+    DiagnosticCase(
+        errors.RunStartStoppedError,
+        frozenset({"stage", "args"}),
+        "message",
+        "The message names the stage, and with it what the stopped start or takeover left behind.",
+        _exercise_stage_of_a_stopped_start,
     ),
     *_text_cases(errors.GracefulShutdownError, {"rows_processed": 7, "run_id": "fixed-run"}, "run_id"),
     DiagnosticCase(
