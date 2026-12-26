@@ -31,6 +31,8 @@ from elspeth.contracts.composer_state import (
     CompositionOutputPayload,
     CompositionSourcePayload,
     CompositionStatePayload,
+    StandingDecisionTerm,
+    StoredCompositionMetadataPayload,
 )
 from elspeth.contracts.composer_state import EdgeType as EdgeType
 from elspeth.contracts.composer_state import NodeType as NodeType
@@ -678,27 +680,43 @@ def _composer_source_name_validation_message(source_name: str) -> str | None:
     return None
 
 
+STANDING_DECISION_TERMS: Final[tuple[StandingDecisionTerm, ...]] = get_args(StandingDecisionTerm)
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineMetadata:
     """Pipeline-level metadata.
 
-    All fields are scalars or None. frozen=True is sufficient.
+    ``owed_decisions`` is the server's own note, never an author's: for each
+    kind of decision whose step went without being replaced by a decided one,
+    the ids of the steps of that kind that stood then and have stood ever
+    since. Every other step of the kind owes the decision. Only
+    ``reconcile_authoritative_reviews``, the user's decision on such a step
+    and a draft the user picks change it.
     """
 
     name: str = "Untitled Pipeline"
     description: str = ""
+    owed_decisions: Mapping[StandingDecisionTerm, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _restore_metadata_name(self.name)
         _restore_text(self.description, "metadata.description")
+        freeze_fields(self, "owed_decisions")
+        for term, node_ids in self.owed_decisions.items():
+            if term not in STANDING_DECISION_TERMS:
+                raise CompositionRestoreError("metadata.owed_decisions names an unknown decision")
+            if node_ids != tuple(sorted({_restore_text(node_id, "metadata.owed_decisions") for node_id in node_ids})):
+                raise CompositionRestoreError("metadata.owed_decisions must list each step once, in order")
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
         """Admit both required text fields before constructing owned metadata."""
-        d = _restore_object(data, "metadata", allowed_fields={"name", "description"})
+        d = _restore_object(data, "metadata", allowed_fields={"name", "description", "owed_decisions"})
         return cls(
             name=_restore_metadata_name(d["name"]),
             description=_restore_text(d["description"], "metadata.description"),
+            owed_decisions=_restore_owed_decisions(d) if "owed_decisions" in d else {},
         )
 
 
@@ -716,6 +734,20 @@ class CompositionNormalizationMismatchError(CompositionRestoreError):
 
 class CompositionMetadataNameError(CompositionRestoreError):
     """A saved pipeline name is not text."""
+
+
+def _restore_owed_decisions(metadata: CompositionObjectPayload) -> dict[StandingDecisionTerm, tuple[str, ...]]:
+    """Restore the note; the writer leaves the key out when there is nothing to note."""
+    stored = _restore_object(metadata["owed_decisions"], "metadata.owed_decisions", allowed_fields=set(STANDING_DECISION_TERMS))
+    if not stored:
+        raise CompositionRestoreError("metadata.owed_decisions must name a decision")
+    return {
+        term: tuple(
+            _restore_text(node_id, "metadata.owed_decisions") for node_id in _restore_array(stored[term], "metadata.owed_decisions")
+        )
+        for term in STANDING_DECISION_TERMS
+        if term in stored
+    }
 
 
 def _restore_metadata_name(value: object) -> str:
@@ -8915,10 +8947,19 @@ def _deferred_sink_notice(output: OutputSpec) -> ValidationEntry:
 
 
 def _serialize_composition_metadata(metadata: PipelineMetadata) -> CompositionMetadataPayload:
+    """The metadata as its author wrote it: what a tool answer shows and ``set_pipeline`` accepts."""
     return {
         "name": _restore_metadata_name(metadata.name),
         "description": _restore_text(metadata.description, "metadata.description"),
     }
+
+
+def serialize_stored_metadata(metadata: PipelineMetadata) -> StoredCompositionMetadataPayload:
+    authored = _serialize_composition_metadata(metadata)
+    stored: StoredCompositionMetadataPayload = {"name": authored["name"], "description": authored["description"]}
+    if metadata.owed_decisions:
+        stored["owed_decisions"] = {term: list(node_ids) for term, node_ids in metadata.owed_decisions.items()}
+    return stored
 
 
 def _serialize_composition_source(source: SourceSpec) -> CompositionSourcePayload:
@@ -9148,11 +9189,7 @@ class CompositionState:
         current = self.metadata
         name = patch["name"] if "name" in patch else current.name
         description = patch["description"] if "description" in patch else current.description
-        new_meta = PipelineMetadata(
-            name=name,
-            description=description,
-        )
-        return replace(self, metadata=new_meta, version=self.version + 1)
+        return replace(self, metadata=replace(current, name=name, description=description), version=self.version + 1)
 
     # --- Serialization ---
 
@@ -9165,7 +9202,7 @@ class CompositionState:
 
         return {
             "version": self.version,
-            "metadata": _serialize_composition_metadata(self.metadata),
+            "metadata": serialize_stored_metadata(self.metadata),
             "sources": {name: _serialize_composition_source(source) for name, source in self.sources.items()},
             "nodes": [_serialize_composition_node(node) for node in self.nodes],
             "edges": [_serialize_composition_edge(edge) for edge in self.edges],

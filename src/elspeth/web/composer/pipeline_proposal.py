@@ -24,6 +24,7 @@ from elspeth.contracts.composer_state import (
     CompositionContentPayload,
     CompositionGraphPayload,
     CompositionJsonObject,
+    CompositionMetadataPayload,
     CompositionNodePayload,
     CompositionObjectPayload,
     CompositionOutputPayload,
@@ -120,6 +121,7 @@ class _OwnedCompositionExecutionOutput(TypedDict):
 class OwnedCompositionStateSetPipelineArguments(CompositionGraphPayload):
     """Internal lossless set_pipeline execution/review projection."""
 
+    metadata: CompositionMetadataPayload
     outputs: list[_OwnedCompositionExecutionOutput]
 
 
@@ -490,7 +492,8 @@ def _execution_arguments(
         nodes=payload["nodes"],
         edges=payload["edges"],
         outputs=[_execution_output_from_restored(output) for output in payload["outputs"]],
-        metadata=payload["metadata"],
+        # The note of owed decisions is no argument: the write derives it from the draft it is applied to.
+        metadata=CompositionMetadataPayload(name=payload["metadata"]["name"], description=payload["metadata"]["description"]),
     )
 
 

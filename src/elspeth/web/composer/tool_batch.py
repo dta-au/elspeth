@@ -3171,8 +3171,6 @@ async def run_tool_batch(
             )
             if session_aware_outcome.state_id is not None:
                 current_state_id = session_aware_outcome.state_id
-                if ctx.turn_evidence is not None:
-                    ctx.turn_evidence.follow_decision(current_state_id)
             if session_aware_outcome.is_discovery:
                 turn_has_discovery = True
             else:

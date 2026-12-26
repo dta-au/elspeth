@@ -11,23 +11,13 @@
 // read can leave that state behind the server, and the card would show one
 // prompt while the approval recorded another.
 //
-// The snapshot is frozen when the review is surfaced. This review approves
-// the prompt skeleton; each slot value is attested by its own vague_term
-// review. A structured prompt's slots (the snapshot's frozen
-// `prompt_template_parts`) are shown by `promptSlotViews`:
-//   - a slot whose frozen `event_id` is set names a term accepted before this
-//     card was made (carried across a wording edit, or resolved before the
-//     card was issued). It shows THAT event's `accepted_value` in place,
-//     whole, marked as approved earlier: this card is the only step before a
-//     run uses the definition at its new place. The values must reproduce
-//     the snapshot's rendered `prompt_template` (the text the anchor covers);
-//     an event that is not loaded or does not match the slot, or values that
-//     do not reproduce it, leave the card with no Approve and a stated reason.
-//   - a slot with a null `event_id` was not accepted when the card was made.
-//     It says the term is reviewed in its own card, with that review's live
-//     STATUS from the interpretation events, and never a definition: a
-//     frozen card does not show live values.
-// A snapshot without parts (legacy, or no slots) renders its stored text as-is.
+// The card approves the wording around the terms. For each frozen slot,
+// promptSlotViews shows the linked vague_term event's full `accepted_value`
+// and identifies whether the user answered or stopped reviews. Every link
+// must match its term and the values together must reproduce the snapshot's
+// rendered `prompt_template` exactly. Otherwise the card explains why it
+// cannot be approved. A slot with no event link shows only live status.
+// A snapshot without parts renders its stored text as-is.
 //
 // Tier discipline: `authored_surface` is untyped JSON from the backend, so
 // parsing is lenient; any shape that does not describe a prompt yields
@@ -544,12 +534,25 @@ function renderSnapshot(
 }
 
 /** The live state of a slot's own review, as the card shows it. */
-export type PromptSlotStatus = "pending" | "accepted" | "unknown";
+export type PromptSlotStatus = "pending" | "accepted" | "opted_out" | "unknown";
+
+type TermDefinition = { value: string; choice: "accepted_as_drafted" | "amended" | "opted_out" };
+
+function termDefinition(event: InterpretationEvent): TermDefinition | null {
+  const { choice, accepted_value: value } = event;
+  if (event.kind !== "vague_term" || typeof value !== "string") return null;
+  if (choice === "accepted_as_drafted" || choice === "amended") return { value, choice };
+  if (choice === "opted_out" && event.interpretation_source === "auto_interpreted_opt_out") {
+    return { value, choice };
+  }
+  return null;
+}
 
 /**
  * A slot's status, read from the interpretation events (never from
  * compositionState): pending while its review event is outstanding, accepted
- * once that event was accepted or amended. The card shows it for a slot with
+ * once that event was accepted or amended, or opted out when the term was
+ * used without review. The card shows it for a slot with
  * a null `event_id`; a slot naming an event shows that event's definition
  * instead (`promptSlotViews`).
  *
@@ -557,7 +560,7 @@ export type PromptSlotStatus = "pending" | "accepted" | "unknown";
  * server writes it only once the vague term resolves, so at surfacing it is
  * usually null; the review is then the ONE vague_term event on the card's
  * node with the slot's user_term. No such event, more than one, or an event
- * that ended any other way (superseded, opted out, abandoned) is "unknown",
+ * that ended any other way (superseded, abandoned) is "unknown",
  * never accepted. This is display only: the anchor is the binding control.
  */
 export function promptSlotStatus(
@@ -581,14 +584,15 @@ export function promptSlotStatus(
   if (review === undefined) return "unknown";
   if (review.choice === "pending") return "pending";
   if (review.choice === "accepted_as_drafted" || review.choice === "amended") return "accepted";
+  if (termDefinition(review)?.choice === "opted_out") return "opted_out";
   return "unknown";
 }
 
 /** What the card shows at one slot of the displayed prompt. */
 export type PromptSlotView =
-  /** A term accepted before this card was made: its approved definition, in place. */
-  | { kind: "definition"; userTerm: string | null; value: string; choice: "accepted_as_drafted" | "amended" }
-  /** A term not accepted when this card was made: reviewed in its own card, no definition. */
+  /** A linked term shows its definition and how it was settled. */
+  | ({ kind: "definition"; userTerm: string | null } & TermDefinition)
+  /** A term unresolved when this card was made shows only its live status. */
   | { kind: "own_card"; userTerm: string | null; status: PromptSlotStatus }
   /** A slot naming an event the card cannot show; the card is not approvable. */
   | { kind: "not_shown"; userTerm: string | null };
@@ -604,31 +608,35 @@ function termName(userTerm: string | null): string {
   return userTerm === null ? "this term" : `“${userTerm}”`;
 }
 
-/** The visible wording of a slot that shows its approved definition. */
+export const USED_WITHOUT_REVIEW = "used without your review because you stopped reviews";
+
+/** The visible wording of a slot that shows its definition. */
 export function promptSlotDefinitionLabel(
   userTerm: string | null,
-  choice: "accepted_as_drafted" | "amended",
+  choice: TermDefinition["choice"],
   value: string,
 ): string {
-  const how = choice === "amended" ? "amended by you" : "accepted as drafted";
-  return userTerm === null ? `approved earlier, ${how}: ${value}` : `${termName(userTerm)}, approved earlier, ${how}: ${value}`;
+  const how = choice === "opted_out"
+    ? USED_WITHOUT_REVIEW
+    : `approved earlier, ${choice === "amended" ? "amended by you" : "accepted as drafted"}`;
+  return userTerm === null ? `${how}: ${value}` : `${termName(userTerm)}, ${how}: ${value}`;
 }
 
-/** The visible wording of a slot whose approved definition cannot be shown. */
+/** The visible wording of a slot whose definition cannot be shown. */
 export function promptSlotNotShownLabel(userTerm: string | null): string {
-  return userTerm === null ? "approved definition cannot be shown" : `${termName(userTerm)}, approved definition cannot be shown`;
+  return userTerm === null ? "definition cannot be shown" : `${termName(userTerm)}, definition cannot be shown`;
 }
 
 function definitionNotLoaded(userTerm: string | null): string {
-  return `The approved definition of ${termName(userTerm)} is not loaded, so this prompt cannot be approved. Reload the session to load it.`;
+  return `The definition of ${termName(userTerm)} is not loaded, so this prompt cannot be approved. Reload the session to load it. If this stays, ask Composer to write this prompt again.`;
 }
 
 function definitionMismatch(userTerm: string | null): string {
-  return `The approved definition of ${termName(userTerm)} does not match this prompt review, so it cannot be approved. Reload the session to see the current review.`;
+  return `The definition of ${termName(userTerm)} does not match this prompt review, so it cannot be approved. Reload the session to see the current review.`;
 }
 
 const RENDERED_PROMPT_MISMATCH =
-  "The approved definitions do not reproduce the reviewed prompt, so it cannot be approved. Reload the session to see the current review.";
+  "The definitions do not match the wording of this prompt, so it cannot be approved. Reload the session to see the current review.";
 
 /** Pending and resolved events by id; resolution is terminal, so a resolved row wins. */
 function eventsById(
@@ -677,12 +685,12 @@ function reproducesRenderedPrompt(
  * event's bounded `llm_draft`, never from live requirement rows, and never
  * from the rendered `prompt_template` alone (it is the check, not the source).
  *
- * A slot naming an event shows the event's `accepted_value` when the event is
- * loaded, is the vague_term review of the slot's term, and was accepted as
- * drafted or amended with an accepted value, and when the values together
- * reproduce the snapshot's rendered prompt. Anything else fails closed: every
- * slot naming an event is "not shown" and `failure` says why. A slot with a
- * null event is reviewed in its own card and carries its live status.
+ * Each link must name a loaded vague_term event for that term with a text
+ * `accepted_value`. The user either accepted or amended the definition, or
+ * the server recorded opted_out with source auto_interpreted_opt_out.
+ * Show how each definition was settled only if all values together reproduce
+ * the rendered prompt. Otherwise every linked slot is "not shown" and
+ * `failure` says why. Unlinked slots carry only live status.
  */
 export function promptSlotViews(
   display: PromptDisplayResult,
@@ -693,26 +701,21 @@ export function promptSlotViews(
 ): PromptSlotViews {
   const slots = display.segments.flatMap((segment) => segment.kind === "slot" ? [segment] : []);
   const events = eventsById(pending, resolved);
-  const definitions = new Map<string, { value: string; choice: "accepted_as_drafted" | "amended" }>();
+  const definitions = new Map<string, TermDefinition>();
   let failure: string | null = null;
   for (const slot of slots) {
-    if (slot.eventId === null || definitions.has(slot.eventId)) continue;
+    if (slot.eventId === null) continue;
     const event = events.get(slot.eventId);
     if (event === undefined) {
       failure = definitionNotLoaded(slot.userTerm);
       break;
     }
-    const { choice, accepted_value: value } = event;
-    if (
-      event.kind !== "vague_term" ||
-      event.user_term !== slot.userTerm ||
-      (choice !== "accepted_as_drafted" && choice !== "amended") ||
-      typeof value !== "string"
-    ) {
+    const definition = termDefinition(event);
+    if (definition === null || event.user_term !== slot.userTerm) {
       failure = definitionMismatch(slot.userTerm);
       break;
     }
-    definitions.set(slot.eventId, { value, choice });
+    definitions.set(slot.eventId, definition);
   }
   if (failure === null && definitions.size > 0) {
     const values = new Map([...definitions].map(([eventId, definition]) => [eventId, definition.value]));

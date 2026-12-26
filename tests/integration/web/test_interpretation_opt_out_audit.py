@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import partial
 from uuid import uuid4
 
 import pytest
@@ -10,7 +11,7 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY, SOURCE_COMPONENT_ID
-from elspeth.web.sessions.protocol import CompositionStateData
+from elspeth.web.sessions.protocol import CompositionStateData, StaleComposeStateError
 from tests.integration.web.conftest import _make_session, _save_composition_state_with_compose_authority
 
 
@@ -143,10 +144,11 @@ async def test_opted_out_session_still_records_surface_specific_rows(composer_te
             "Read {{ row.html }} and return JSON.",
         ),
     ]
+    head_id = state.id
     for index, (kind, affected_node_id, user_term, llm_draft) in enumerate(requests):
-        await service.create_pending_interpretation_event(
+        decide_on = partial(
+            service.create_pending_interpretation_event,
             session_id=session_id,
-            composition_state_id=state.id,
             affected_node_id=affected_node_id,
             tool_call_id=f"call_opt_out_{index}",
             user_term=user_term,
@@ -157,6 +159,16 @@ async def test_opted_out_session_still_records_surface_specific_rows(composer_te
             provider="anthropic",
             composer_skill_hash="a" * 64,
         )
+        if head_id != state.id:
+            # The draft before the first decision is refused; the events below show that nothing was written for it.
+            with pytest.raises(StaleComposeStateError):
+                await decide_on(composition_state_id=state.id)
+            assert (await service.get_current_state(session_id)).id == head_id
+        written = await decide_on(composition_state_id=head_id)
+        # Each decision writes a draft, and the next one is taken on that draft.
+        assert written.decided_on is not None
+        assert written.decided_on.id == head_id
+        head_id = (await service.get_current_state(session_id)).id
 
     events = await service.list_interpretation_events(session_id, status="all")
     surface_opt_outs = [

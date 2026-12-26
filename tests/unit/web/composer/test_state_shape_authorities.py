@@ -7,13 +7,13 @@ import pytest
 from elspeth.contracts.composer_state import (
     CompositionEdgePayload,
     CompositionJsonObject,
-    CompositionMetadataPayload,
     CompositionNodePayload,
     CompositionObjectPayload,
     CompositionOutputPayload,
     CompositionSourcePayload,
     CompositionStatePayload,
     NodeType,
+    StoredCompositionMetadataPayload,
 )
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.literal_values import literal_values
@@ -41,7 +41,7 @@ def test_composition_root_admission_matches_storage_payload(monkeypatch: pytest.
 @pytest.mark.parametrize(
     ("spec", "payload"),
     [
-        (state.PipelineMetadata, CompositionMetadataPayload),
+        (state.PipelineMetadata, StoredCompositionMetadataPayload),
         (state.SourceSpec, CompositionSourcePayload),
         (state.NodeSpec, CompositionNodePayload),
         (state.EdgeSpec, CompositionEdgePayload),

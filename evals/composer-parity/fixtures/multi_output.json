@@ -23,7 +23,8 @@
         "node_type": "gate",
         "input": "scored",
         "condition": "row['priority'] == 'high'",
-        "routes": {"true": "priority_out", "false": "standard_out"}
+        "routes": {"true": "priority_out", "false": "standard_out"},
+        "on_error": "discard"
       }
     ],
     "edges": [],

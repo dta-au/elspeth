@@ -13,6 +13,8 @@ from pydantic import JsonValue
 
 NodeType = Literal["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"]
 EdgeType = Literal["on_success", "on_error", "route_true", "route_false", "fork"]
+# The pipeline decisions that stay owed while a step of their kind stands.
+StandingDecisionTerm = Literal["gate_condition_authored", "web_scrape_http_identity", "prompt_injection_shield_recommendation"]
 
 # Session columns carry source entries without validating their shapes.
 # In-memory snapshots can also retain non-string keys, so keep both outer
@@ -23,8 +25,19 @@ type CompositionJsonObject = dict[str, JsonValue]
 
 
 class CompositionMetadataPayload(TypedDict):
+    """The metadata an author writes."""
+
     name: str
     description: str
+
+
+class StoredCompositionMetadataPayload(CompositionMetadataPayload):
+    """The metadata a stored draft holds: the author's, and the server's own note.
+
+    ``owed_decisions`` is written only when there is something to note.
+    """
+
+    owed_decisions: NotRequired[dict[StandingDecisionTerm, list[str]]]
 
 
 class CompositionSourcePayload(TypedDict):
@@ -78,7 +91,6 @@ class CompositionOutputPayload(TypedDict):
 class CompositionGraphPayload(TypedDict):
     """The sections shared by stored state and internal execution arguments."""
 
-    metadata: CompositionMetadataPayload
     sources: dict[str, CompositionSourcePayload]
     nodes: list[CompositionNodePayload]
     edges: list[CompositionEdgePayload]
@@ -87,6 +99,7 @@ class CompositionGraphPayload(TypedDict):
 class CompositionContentPayload(CompositionGraphPayload):
     """The content sections shared by state and owned proposal authority."""
 
+    metadata: StoredCompositionMetadataPayload
     outputs: list[CompositionOutputPayload]
 
 

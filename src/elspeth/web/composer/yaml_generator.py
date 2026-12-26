@@ -667,10 +667,12 @@ def generate_public_composition_dict(state: CompositionState) -> CompositionStat
     The shape remains ``CompositionState.to_dict()`` compatible so graph
     consumers retain source/node/edge/output structure. Only public facts
     survive: source/sink path carriers, nested transform persistence paths,
-    blob identifiers, bind-source markers, and recursively nested authoring
-    metadata are excluded.
+    blob identifiers, bind-source markers, recursively nested authoring
+    metadata and the note of owed decisions are excluded.
     """
     projected = state.to_dict()
+    if "owed_decisions" in projected["metadata"]:
+        del projected["metadata"]["owed_decisions"]
 
     for source in projected["sources"].values():
         source["options"] = _recursive_public_option_projection(

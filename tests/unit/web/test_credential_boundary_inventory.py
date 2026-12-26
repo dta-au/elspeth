@@ -662,6 +662,8 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # written or published.
     "src/elspeth/web/sessions/converters.py:require_readable_stored_state.state_from_committed_record": "stored_state_admission_check",
     "src/elspeth/web/sessions/composer_turn.py:_run_composer_turn._state_from_record": "provider_guard_downstream",
+    # Reads the draft a decision was taken on, only to write its metadata into the next draft.
+    "src/elspeth/web/sessions/converters.py:stored_metadata_after_decision.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_committed_record": "interpretation_internal",

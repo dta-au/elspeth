@@ -63,7 +63,11 @@ from elspeth.web.sessions.interpretation_validation import (
     SessionInterpretationValidationInputs,
     validate_composition_state_with_interpretation_inputs,
 )
-from elspeth.web.sessions.prompt_file_review import PromptReviewSnapshot, node_binds_prompt_file, prompt_file_binding_paths
+from elspeth.web.sessions.prompt_file_review import (
+    PromptReviewSnapshot,
+    prompt_file_binding_paths,
+    review_follows_opt_out,
+)
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateRecord,
@@ -75,6 +79,7 @@ from elspeth.web.sessions.protocol import (
     InterpretationPlaceholderConsumedError,
     InterpretationResolveError,
     PendingInterpretationPolicy,
+    ReviewedStateReader,
     SessionCompositionStateCreation,
     SessionPendingInterpretationCommand,
     SessionPendingInterpretationDecision,
@@ -1772,6 +1777,7 @@ class _SessionPendingInterpretationValidator:
         "__expected_anchor",
         "__expected_live",
         "__inline_blob_snapshot",
+        "__read_reviewed_state",
         "__runtime_preflight",
         "__session_id",
         "__user_id",
@@ -1782,6 +1788,7 @@ class _SessionPendingInterpretationValidator:
         self,
         *,
         validation_inputs: SessionInterpretationValidationInputs,
+        read_reviewed_state: ReviewedStateReader,
         runtime_preflight: SessionRuntimePreflight | None = None,
         inline_blob_snapshot: SessionInlineBlobSnapshot | None = None,
         expected_anchor: CompositionStateRecord | None = None,
@@ -1798,6 +1805,7 @@ class _SessionPendingInterpretationValidator:
         if runtime_preflight is not None and not callable(runtime_preflight):
             raise TypeError("pending interpretation runtime_preflight must be callable")
         self.__validation_inputs = validation_inputs
+        self.__read_reviewed_state = read_reviewed_state
         self.__runtime_preflight = runtime_preflight
         self.__inline_blob_snapshot = inline_blob_snapshot
         self.__expected_anchor = expected_anchor
@@ -1824,6 +1832,11 @@ class _SessionPendingInterpretationValidator:
     def inline_blob_snapshot(self) -> SessionInlineBlobSnapshot | None:
         """Expose immutable preflight evidence to the DB-owning repository."""
         return self.__inline_blob_snapshot
+
+    @property
+    def read_reviewed_state(self) -> ReviewedStateReader:
+        """Expose the reader of committed graph reviews to the DB-owning repository."""
+        return self.__read_reviewed_state
 
     def __call__(
         self,
@@ -2156,11 +2169,10 @@ class _SessionPendingInterpretationPlanner:
                 superseded_event_ids=stale,
             )
 
-        # A file-backed prompt card ignores the session's review opt-out: it
-        # stays pending until a person approves the file's bytes. Other kinds,
-        # including a vague term on the same node, follow the opt-out.
-        review_disabled = snapshot.review_disabled and not (
-            kind is InterpretationKind.LLM_PROMPT_TEMPLATE and node_binds_prompt_file(live_state, affected_node_id)
+        # Some reviews keep their card in a session that asks for none; they
+        # stay pending until a person decides (``review_follows_opt_out``).
+        review_disabled = snapshot.review_disabled and review_follows_opt_out(
+            live_state, node_id=affected_node_id, kind=kind, user_term=user_term
         )
         matching_event_id: UUID | None = None
         rows_to_supersede: list[UUID] = []
@@ -2303,6 +2315,9 @@ class _SessionPendingInterpretationPlanner:
             )
         else:  # pragma: no cover - closed enum
             raise AssertionError(f"unhandled InterpretationKind {kind!r}")
+        reviewed_live_state = snapshot.reviewed_live_state
+        if reviewed_live_state is None:
+            raise AuditIntegrityError("a review decided without the user needs the reviewed session head")
         patched_state = CompositionStateData(
             sources=final_sources,
             nodes=final_nodes,
@@ -2311,7 +2326,7 @@ class _SessionPendingInterpretationPlanner:
             metadata_=live_state.metadata_,
             is_valid=False,
             validation_errors=None,
-            composer_meta=live_state.composer_meta,
+            composer_meta=reviewed_live_state.composer_meta,
         )
         candidate = SessionPendingInterpretationValidationCandidate(
             digest=_pending_interpretation_validation_candidate_digest(live_state, patched_state),

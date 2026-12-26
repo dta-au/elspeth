@@ -28,7 +28,8 @@
         "routes": {
           "true": "high_values",
           "false": "output"
-        }
+        },
+        "on_error": "discard"
       }
     ],
     "edges": [],

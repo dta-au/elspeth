@@ -41,7 +41,8 @@
         "routes": {
           "true": "high_value",
           "false": "standard"
-        }
+        },
+        "on_error": "discard"
       }
     ],
     "edges": [],

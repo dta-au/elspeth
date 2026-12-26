@@ -112,7 +112,8 @@ def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[
     return (
         *compare({edge["id"]: edge for edge in old["edges"]}, {edge["id"]: edge for edge in new["edges"]}, "edges"),
         *compare([edge["id"] for edge in old["edges"]], [edge["id"] for edge in new["edges"]], "edges_order"),
-        *compare(old["metadata"], new["metadata"], "metadata"),
+        *compare(old["metadata"]["name"], new["metadata"]["name"], "metadata.name"),
+        *compare(old["metadata"]["description"], new["metadata"]["description"], "metadata.description"),
         *compare({node["id"]: node for node in old["nodes"]}, {node["id"]: node for node in new["nodes"]}, "nodes"),
         *compare([node["id"] for node in old["nodes"]], [node["id"] for node in new["nodes"]], "nodes_order"),
         *compare({output["name"]: output for output in old["outputs"]}, {output["name"]: output for output in new["outputs"]}, "outputs"),

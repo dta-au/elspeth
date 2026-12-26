@@ -574,6 +574,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"state_from_record"}),
         Producer("record hydration helper; its caller is the site"),
     ),
+    "web/sessions/converters.py:stored_metadata_after_decision": (
+        frozenset({"state_from_committed_record"}),
+        RefusedByCaller(frozenset({_RESOLVE})),
+    ),
     "web/sessions/converters.py:state_from_record": (
         frozenset({"composition_payload_from_record"}),
         Producer("record hydration helper; its caller is the site"),
@@ -722,6 +726,14 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     "web/sessions/service.py:SessionServiceImpl.complete_composer_async_operation._sync": (
         frozenset({"_row_to_state_record"}),
         Behind((_TURN,), _IN_TURN),
+    ),
+    "web/sessions/service.py:SessionServiceImpl._effective_gates_meta_of_head": (
+        frozenset({"_effective_state_record_on_connection"}),
+        Behind(
+            (_TURN,),
+            "reads the gates of the head persist_compose_turn has just compared under its write lock, inside the admitted turn; "
+            "an unreadable row is an integrity failure",
+        ),
     ),
     "web/sessions/service.py:SessionServiceImpl._effective_state_record_on_connection": (
         frozenset({"_row_to_state_record"}),

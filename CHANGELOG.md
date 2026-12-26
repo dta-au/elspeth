@@ -104,6 +104,9 @@ or an image.
   the run over, first end it with `elspeth abandon <run_id> --execute`. A web
   run that has failed or is interrupted can be resumed from the command line
   as before. Change scripts that resume a web run after its server was killed.
+- **A stored pipeline draft may hold one more metadata key.** `owed_decisions`
+  is there only when a step with a decision was removed. Tools that read the
+  Sessions store directly must allow it; the API and the YAML export leave it out.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -869,9 +872,22 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   fields a whole-row prompt can read. It comes up again when one of them changes.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
-  reply, and a proposal it makes can be accepted. If another tab saves the
-  pipeline while the message runs, the message ends in HTTP 409
-  (`stale_compose_state`) and the other tab's pipeline stays.
+  reply, and a proposal it makes can be accepted. A change from another tab is
+  refused while the message runs; one saved between sending and starting stays,
+  and the message ends in HTTP 409 (`stale_compose_state`).
+- After "stop asking", the identity of web requests and an LLM step without a
+  prompt shield still wait for your decision, as a prompt read from a file does.
+- After you stop reviews, you can still answer open cards. If Composer can't
+  load your open decisions, you can try again without starting another run.
+- After you stop reviews, a prompt file's card shows which definitions were used
+  without your review, and you can approve the prompt.
+- The advisor's objection to a pipeline stays with every draft that a message, an
+  accepted proposal or an answered review saves after it, also when a message ends
+  early.
+- When the Composer removes a gate, a web request or an LLM step that has a
+  decision for you, the next step of that kind waits for your decision, also in
+  a later message and under another name. The same holds when it removes a
+  prompt shield that had settled the decision.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

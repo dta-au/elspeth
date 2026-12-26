@@ -253,7 +253,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
     for site in interpretation_sites(state):
         if site.kind is not InterpretationKind.LLM_PROMPT_TEMPLATE:
             continue
-        surfaced = _backend_surface_args_for_site(state, site)
+        surfaced = _backend_surface_args_for_site(held.state, site)
         if surfaced is None:
             continue
         affected_node_id, user_term, review_draft = surfaced
@@ -266,7 +266,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
         try:
             written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
-                composition_state_id=UUID(current_state_id),
+                composition_state_id=UUID(held.state_id),
                 affected_node_id=affected_node_id,
                 tool_call_id=f"{BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX}{uuid4()}",  # (D1)
                 user_term=user_term,
@@ -297,7 +297,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
             # turn a valid replay into a 500 over debt that no longer exists.
             _log_surface_skipped(
                 session_id=session_id,
-                current_state_id=current_state_id,
+                current_state_id=held.state_id,
                 affected_node_id=affected_node_id,
                 kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
                 repair_mode=repair_mode,
@@ -521,15 +521,17 @@ async def surface_pending_interpretation_reviews_for_state(
     composer_skill_hash: str | None,
     session_operation_context: SessionOperationContext,
     only_missing_evidence: bool = False,
-) -> None:
-    """Surface the pending reviews of one persisted state for a caller that holds no draft.
+) -> HeldDraft | None:
+    """Surface the pending reviews of one persisted state (:func:`surface_reviews_on_held_draft`).
 
-    See :func:`surface_reviews_on_held_draft`, which a running turn uses.
+    Returns the draft to go on from, or ``None`` without a persisted state. A
+    caller that goes on with the draft must take it over: a session that asks
+    for no reviews may have a newer head now.
     """
 
     if session_id is None or current_state_id is None:
-        return
-    await surface_reviews_on_held_draft(
+        return None
+    return await surface_reviews_on_held_draft(
         HeldDraft(state, current_state_id),
         sessions_service=sessions_service,
         session_id=session_id,
@@ -710,7 +712,7 @@ async def _surface_pending_interpretation_reviews_under_writer(
     for site in interpretation_sites(state):
         if site.kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
             continue  # handled above
-        surfaced = _backend_surface_args_for_site(state, site)
+        surfaced = _backend_surface_args_for_site(held.state, site)
         if surfaced is None:
             continue
         affected_node_id, user_term, llm_draft = surfaced
@@ -733,7 +735,7 @@ async def _surface_pending_interpretation_reviews_under_writer(
         try:
             written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
-                composition_state_id=UUID(current_state_id),
+                composition_state_id=UUID(held.state_id),
                 affected_node_id=affected_node_id,
                 tool_call_id=f"{BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX}{uuid4()}",
                 user_term=user_term,
@@ -749,7 +751,7 @@ async def _surface_pending_interpretation_reviews_under_writer(
         except InterpretationResolveError as exc:
             _log_surface_skipped(
                 session_id=session_id,
-                current_state_id=current_state_id,
+                current_state_id=held.state_id,
                 affected_node_id=affected_node_id,
                 kind=site.kind,
                 repair_mode=only_missing_evidence,
@@ -879,7 +881,7 @@ class InterpretationSurfacing:
         session_id: str | None,
         current_state_id: str | None,
         session_operation_context: SessionOperationContext | None = None,
-    ) -> None:
+    ) -> HeldDraft | None:
         """Surface a pending ``llm_prompt_template`` review EVENT, backend-derived.
 
         For every LLM node that carries a pending auto-staged
@@ -897,7 +899,7 @@ class InterpretationSurfacing:
         """
 
         if session_id is None or current_state_id is None:
-            return
+            return None
         # (D2 / Task 7 LOW-b) model_version == model_identifier == self._model_identifier
         # is INTENTIONAL here: a backend-derived surface has no LLM response
         # object to resolve a provider-reported model from, so we cannot use
@@ -905,7 +907,7 @@ class InterpretationSurfacing:
         # divergence is the most audit-honest value available at this surface.
         if session_operation_context is None:
             raise RuntimeError("pending interpretation surfacing requires the compose operation context")
-        await _auto_surface_prompt_template_reviews_for_state(
+        return await _auto_surface_prompt_template_reviews_for_state(
             state,
             sessions_service=self._sessions_service_required(),
             session_id=session_id,
@@ -999,8 +1001,11 @@ class InterpretationSurfacing:
         current_state_id: str | None,
         only_missing_evidence: bool = False,
         session_operation_context: SessionOperationContext,
-    ) -> None:
+    ) -> HeldDraft | None:
         """Kind-general backend surfacer for persisted composition state.
+
+        Returns the draft to go on from (``None`` without a persisted state);
+        see :func:`surface_pending_interpretation_reviews_for_state`.
 
         This pass runs after site-creating commits and surfaces a resolvable pending EVENT for every site
         whose writer-boundary precondition holds — covering every
@@ -1034,9 +1039,9 @@ class InterpretationSurfacing:
         """
 
         if session_id is None or current_state_id is None:
-            return
+            return None
         refuse_unregistered_stored_decision_reviews(state)
-        await surface_pending_interpretation_reviews_for_state(
+        return await surface_pending_interpretation_reviews_for_state(
             state,
             sessions_service=self._sessions_service_required(),
             session_id=session_id,

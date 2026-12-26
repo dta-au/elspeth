@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import MappingProxyType
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,9 +12,13 @@ import pytest
 from elspeth.contracts.composer_interpretation import InterpretationEventRecord
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import declared_json, declared_json_loads
 from elspeth.web.composer.held_draft import HeldDraft
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, NodeSpec
 from elspeth.web.sessions.protocol import CompositionStateRecord, PendingInterpretationCreationResult, StaleComposeStateError
+from tests.unit.web.composer.test_coalesce_authority_hashing import _node as _coalesce
+from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
+from tests.unit.web.composer.test_row_union_authority_hashing import _node as _row_union
 from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
 
 SESSION = uuid4()
@@ -83,6 +88,41 @@ def test_part_changed_since_the_saved_draft_keeps_the_turns_own_version(event: I
     options = after.state.sources["source"].options
     assert options["changed_in_this_turn"] is True
     assert "decided" not in options
+
+
+def _after_step_decision(
+    event: InterpretationEventRecord, state: CompositionState, turn: CompositionState
+) -> tuple[CompositionState, CompositionState]:
+    step = state.nodes[0]
+    decided = state.with_node(replace(step, options={**deep_thaw(step.options), "decided": True}))
+    saved = _record(state, version=3)
+    after = HeldDraft(turn, str(saved.id)).after(_decision(event, saved, _record(decided, version=4)))
+    restored = CompositionState.from_dict(declared_json_loads(declared_json(after.state.to_dict())))
+    assert after.state.nodes[0].options["decided"] is True
+    assert restored.nodes[0].options["decided"] is True
+    return after.state, restored
+
+
+@pytest.mark.parametrize("barrier", [_row_union("abc"), _coalesce("abc")], ids=["row_union", "coalesce"])
+def test_turn_keeps_branch_order_after_another_step_is_decided(event: InterpretationEventRecord, barrier: NodeSpec) -> None:
+    state = _approved_state().with_node(barrier)
+    turn = state.with_node(replace(barrier, branches={"a": "a_in", "c": "c_in", "b": "b_in"}))
+
+    for draft in _after_step_decision(event, state, turn):
+        node = draft.nodes[1]
+        assert type(node.branches) is MappingProxyType
+        assert list(node.branches.items()) == [("a", "a_in"), ("c", "c_in"), ("b", "b_in")]
+
+
+def test_turn_keeps_source_option_order_and_untouched_union(event: InterpretationEventRecord) -> None:
+    state = _source_with(_approved_state(), columns={"a": 1, "b": 2, "c": 3}).with_node(_row_union("acb"))
+    turn = _source_with(state, columns={"a": 1, "c": 3, "b": 2})
+
+    for draft in _after_step_decision(event, state, turn):
+        assert list(draft.sources["source"].options["columns"].items()) == [("a", 1), ("c", 3), ("b", 2)]
+        node = draft.nodes[1]
+        assert type(node.branches) is MappingProxyType
+        assert list(node.branches.items()) == [("a", "a_in"), ("c", "c_in"), ("b", "b_in")]
 
 
 def test_part_removed_since_the_saved_draft_does_not_come_back(event: InterpretationEventRecord) -> None:

@@ -957,7 +957,7 @@ def create_execution_router() -> APIRouter:
         """Dry-run validation using real engine code paths.
 
         Before delegating, both arms run the backend surfacer in repair mode
-        over the state they are about to validate (elspeth-03f5728c33): a
+        over the session's newest state (elspeth-03f5728c33): a
         compose that dies after persisting its mutating turn (deferred
         cancellation, convergence timeout, plugin crash) never reaches the
         finalize surfacer, leaving pending interpretation requirements with
@@ -999,16 +999,20 @@ def create_execution_router() -> APIRouter:
             except CompositionStateNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="State not found") from exc
             # The web UI always validates by explicit state_id (executionStore
-            # passes the loaded head), so the requested snapshot gets the same
-            # repair pass as the None arm above, under the same BLOB_READ lease.
+            # passes the loaded head), so the head gets the same repair pass as
+            # in the None arm above, under the same BLOB_READ lease. An older
+            # version is validated as it stands: its reviews are not the newest
+            # draft's, and nothing is decided or carded for that one here.
             composition_state = state_from_committed_record(state_record)
-            await interpretation_surfacing.surface_pending_interpretation_reviews(
-                composition_state,
-                session_id=str(session_id),
-                current_state_id=str(state_record.id),
-                only_missing_evidence=True,
-                session_operation_context=lease.context,
-            )
+            current_record = await session_service.get_current_state(session_id)
+            if current_record is not None and current_record.id == state_record.id:
+                await interpretation_surfacing.surface_pending_interpretation_reviews(
+                    composition_state,
+                    session_id=str(session_id),
+                    current_state_id=str(state_record.id),
+                    only_missing_evidence=True,
+                    session_operation_context=lease.context,
+                )
             return await service.validate_state(
                 composition_state,
                 session_operation_context=lease.context,

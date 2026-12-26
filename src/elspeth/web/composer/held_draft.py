@@ -9,11 +9,12 @@ turn's own, and the turn then ends as stale.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from uuid import UUID
 
-from elspeth.web.composer.state import CompositionState
+from elspeth.contracts.hashing import declared_json
+from elspeth.web.composer.state import CompositionState, _serialize_composition_node, _serialize_composition_source
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.protocol import CompositionStateRecord, PendingInterpretationCreationResult, StaleComposeStateError
 
@@ -48,12 +49,13 @@ class HeldDraft:
         return HeldDraft(
             state=replace(
                 self.state,
-                sources=_with_decisions(mine.sources, before.sources, decided.sources),
+                sources=_with_decisions(mine.sources, before.sources, decided.sources, _serialize_composition_source),
                 nodes=tuple(
                     _with_decisions(
                         {node.id: node for node in mine.nodes},
                         {node.id: node for node in before.nodes},
                         {node.id: node for node in decided.nodes},
+                        _serialize_composition_node,
                     ).values()
                 ),
                 version=self.state.version + 1,
@@ -63,6 +65,13 @@ class HeldDraft:
         )
 
 
-def _with_decisions[Part](mine: Mapping[str, Part], before: Mapping[str, Part], decided: Mapping[str, Part]) -> dict[str, Part]:
-    """Take the decided form of every part the turn still has as it was saved."""
-    return {name: decided[name] if name in decided and name in before and before[name] == part else part for name, part in mine.items()}
+def _with_decisions[Part](
+    mine: Mapping[str, Part], before: Mapping[str, Part], decided: Mapping[str, Part], document: Callable[[Part], object]
+) -> dict[str, Part]:
+    """Take the decided form only when the stored document still matches, including declaration order."""
+    return {
+        name: decided[name]
+        if name in decided and name in before and declared_json(document(before[name])) == declared_json(document(part))
+        else part
+        for name, part in mine.items()
+    }

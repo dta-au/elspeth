@@ -18,13 +18,14 @@ from dataclasses import dataclass, replace
 from difflib import get_close_matches
 from hashlib import sha256
 from types import MappingProxyType
-from typing import Any, ClassVar, Final, Literal, NotRequired, TypedDict, final
+from typing import Any, ClassVar, Final, Literal, NamedTuple, NotRequired, TypedDict, final
 
 from jinja2 import TemplateSyntaxError
 from pydantic import JsonValue, ValidationError
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_state import StandingDecisionTerm
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.field_spelling import header_spelling_canonical
@@ -58,8 +59,10 @@ from elspeth.web.composer.state import (
     SOURCE_AUTHORING_KEY as SOURCE_AUTHORING_KEY,
 )
 from elspeth.web.composer.state import (
+    STANDING_DECISION_TERMS,
     CompositionState,
     NodeSpec,
+    PipelineMetadata,
     SourceSpec,
     _coalesce_branch_connections,
     _well_formed_query_entries,
@@ -114,11 +117,14 @@ GATE_CONDITION_AUTHORED_USER_TERM: Final[str] = "gate_condition_authored"
 # Decisions that stay owed while their step stands, also when a write leaves
 # out the row (see ``_decisions_left_out``). The raw-HTML cleanup is not here:
 # its missing row is a review site of its own (``interpretation_sites``).
-STANDING_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
+STANDING_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(STANDING_DECISION_TERMS)
+# The only decisions a session that asks for no reviews settles without the
+# user (see ``prompt_file_review.review_follows_opt_out``). A decision that is
+# not named here keeps its card in every session.
+OPT_OUT_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
     {
         GATE_CONDITION_AUTHORED_USER_TERM,
-        WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
-        PROMPT_SHIELD_USER_TERM,
+        RAW_HTML_CLEANUP_USER_TERM,
     }
 )
 # The draft of a review row for which the LLM wrote no text.
@@ -4250,6 +4256,14 @@ def _decision_matter_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, user
         return None
 
 
+def _standing_term(row: InterpretationRequirement) -> StandingDecisionTerm:
+    user_term = row["user_term"].strip()
+    for term in STANDING_DECISION_TERMS:
+        if term == user_term:
+            return term
+    raise ValueError(f"no standing decision has user_term {user_term!r}")
+
+
 def _standing_decision_rows(node: NodeSpec) -> tuple[InterpretationRequirement, ...]:
     return tuple(
         row
@@ -4343,27 +4357,61 @@ def _kept_decision_row(
     return row
 
 
+def _stands_as_it_was(
+    node: NodeSpec,
+    nodes: Sequence[NodeSpec],
+    graph: _OutputStreamGraph,
+    before: NodeSpec,
+    earlier_nodes: Sequence[NodeSpec],
+    earlier_graph: _OutputStreamGraph,
+    *,
+    user_term: StandingDecisionTerm,
+) -> bool:
+    """Whether both are the kind of step the decision is about, with the same decided matter."""
+    if not _decision_applies(node, user_term=user_term) or not _decision_applies(before, user_term=user_term):
+        return False
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        # Asked for every LLM step of the draft, so the graphs are built once by the caller.
+        return _prompt_shield_matter(node, nodes, graph=graph) == _prompt_shield_matter(before, earlier_nodes, graph=earlier_graph)
+    matter = _decision_matter_hash(node, nodes, user_term=user_term)
+    return matter is not None and matter == _decision_matter_hash(before, earlier_nodes, user_term=user_term)
+
+
+class _DecisionsLeftOut(NamedTuple):
+    """What a write owes: open or kept rows by node id, and the note its draft carries on."""
+
+    rows: dict[str, list[InterpretationRequirement]]
+    owed_decisions: dict[StandingDecisionTerm, tuple[str, ...]]
+
+
 def _decisions_left_out(
     earlier_states: Sequence[CompositionState],
     proposed: CompositionState,
     proposed_graph: _OutputStreamGraph,
-) -> dict[str, list[InterpretationRequirement]]:
-    """The decision rows ``proposed`` owes and does not carry, by node id.
+) -> _DecisionsLeftOut:
+    """The decisions ``proposed`` owes and does not carry.
 
     A write never settles a decision by leaving out its row. Against each
     earlier state:
 
     - a step that still stands keeps its row, open again when the decided
       matter changed;
-    - where a decided step is gone, or is another kind of step now, every new
-      or changed step of that kind owes the decision. Nothing about ids,
-      names or values is compared to guess a successor: only a step whose
-      decided matter is what it was is left alone.
+    - where a decided step is gone, or is another kind of step now, every
+      step of that kind owes the decision, except those that stand as they
+      were. Nothing about ids, names or values is compared to guess a
+      successor.
+
+    The second rule outlasts the write: the draft notes the kind and the
+    steps that stood (``PipelineMetadata.owed_decisions``), and each later
+    write applies the rule to the draft before it. A step that goes or
+    changes leaves the note, so its name is no exception when it returns.
+    What the write itself says in the note is never read.
 
     A shield decision is settled by an authorized shield on every path to its
-    LLM step. A row counts only under its own kind and term.
+    LLM step, for as long as the shield stands. A row counts only under its
+    own kind and term.
     """
-    present = {(node.id, row["user_term"].strip()) for node in proposed.nodes for row in _standing_decision_rows(node)}
+    present: set[tuple[str, str]] = {(node.id, _standing_term(row)) for node in proposed.nodes for row in _standing_decision_rows(node)}
     owed: dict[str, list[InterpretationRequirement]] = {}
 
     def owe(node: NodeSpec, row: InterpretationRequirement) -> None:
@@ -4376,33 +4424,82 @@ def _decisions_left_out(
         owed.setdefault(node.id, []).append(row)
 
     proposed_by_id = {node.id: node for node in proposed.nodes}
+    standing: dict[StandingDecisionTerm, set[str]] = {}
     for earlier in earlier_states:
-        lost_terms: list[str] = []
+        # Each kind this write or an earlier one lost, with the steps that may stand without a decision.
+        excepted = {term: set(node_ids) for term, node_ids in earlier.metadata.owed_decisions.items()}
         for earlier_node in earlier.nodes:
             for row in _standing_decision_rows(earlier_node):
-                user_term = row["user_term"].strip()
+                user_term = _standing_term(row)
                 if not _decision_applies(earlier_node, user_term=user_term):
                     continue
                 node = proposed_by_id[earlier_node.id] if earlier_node.id in proposed_by_id else None
-                if node is None or not _decision_applies(node, user_term=user_term):
-                    if user_term not in lost_terms:
-                        lost_terms.append(user_term)
-                elif (node.id, user_term) not in present:
-                    owe(node, _kept_decision_row(earlier_node, earlier.nodes, row, node, proposed.nodes))
-        if not lost_terms:
-            continue
-        earlier_by_id = {node.id: node for node in earlier.nodes}
-        for user_term in lost_terms:
-            for node in proposed.nodes:
-                if not _decision_applies(node, user_term=user_term):
+                if (
+                    node is not None
+                    and _decision_applies(node, user_term=user_term)
+                    and not (user_term == PROMPT_SHIELD_USER_TERM and _llm_has_authorized_shield_upstream(node, proposed_graph))
+                ):
+                    if (node.id, user_term) not in present:
+                        owe(node, _kept_decision_row(earlier_node, earlier.nodes, row, node, proposed.nodes))
                     continue
-                before = earlier_by_id[node.id] if node.id in earlier_by_id else None
-                if before is not None and _decision_applies(before, user_term=user_term):
-                    matter = _decision_matter_hash(node, proposed.nodes, user_term=user_term)
-                    if matter is not None and matter == _decision_matter_hash(before, earlier.nodes, user_term=user_term):
-                        continue
+                if user_term not in excepted:
+                    excepted[user_term] = {candidate.id for candidate in earlier.nodes}
+                # Gone, or settled by a shield: without that shield the step owes the decision again.
+                excepted[user_term].discard(earlier_node.id)
+        if not excepted:
+            continue
+        earlier_graph = _output_stream_graph(earlier.nodes)
+        for user_term, node_ids in excepted.items():
+            still = {
+                before.id
+                for before in earlier.nodes
+                if before.id in node_ids
+                and before.id in proposed_by_id
+                and _stands_as_it_was(
+                    proposed_by_id[before.id], proposed.nodes, proposed_graph, before, earlier.nodes, earlier_graph, user_term=user_term
+                )
+            }
+            standing[user_term] = standing[user_term] & still if user_term in standing else still
+    for user_term, node_ids in standing.items():
+        for node in proposed.nodes:
+            if node.id not in node_ids and _decision_applies(node, user_term=user_term):
                 owe(node, _open_decision_row(node.id, user_term))
-    return owed
+    return _DecisionsLeftOut(owed, {term: tuple(sorted(standing[term])) for term in STANDING_DECISION_TERMS if term in standing})
+
+
+def _steps_of_the_kind(state: CompositionState, *, user_term: StandingDecisionTerm) -> tuple[str, ...]:
+    return tuple(sorted(node.id for node in state.nodes if _decision_applies(node, user_term=user_term)))
+
+
+def owed_decisions_after_choice(left: PipelineMetadata, chosen: CompositionState) -> CompositionState:
+    """The draft the user picks (an import, a restore), with the note of the draft it replaces.
+
+    Its steps stand as the user picked them; a later step of a noted kind
+    still owes the decision. The chosen draft's own note is joined to it. A
+    note lists the steps that may stand WITHOUT a decision, so the shorter list
+    asks for more: where both name a kind, the chosen draft's own list, a part
+    of its steps, takes the place of all its steps. A step that went after the
+    chosen draft was written stands in it again and is listed like the others.
+    """
+    noted = {term: _steps_of_the_kind(chosen, user_term=term) for term in left.owed_decisions}
+    owed_decisions = {**noted, **chosen.metadata.owed_decisions}
+    return replace(chosen, metadata=replace(chosen.metadata, owed_decisions=owed_decisions))
+
+
+def metadata_after_decision(state: CompositionState, *, node_id: str, user_term: str) -> PipelineMetadata:
+    """The note after the user decided on ``node_id``: a decision on a step that is not excepted ends it.
+
+    It stays while a shield alone settles the decision on another such step:
+    the user has not been asked about that one.
+    """
+    owed_decisions = dict(state.metadata.owed_decisions)
+    for term, node_ids in state.metadata.owed_decisions.items():
+        if term != user_term.strip() or node_id in node_ids:
+            continue
+        asked = {node.id for node in state.nodes for row in _standing_decision_rows(node) if _standing_term(row) == term}
+        if set(_steps_of_the_kind(state, user_term=term)) <= asked.union(node_ids):
+            del owed_decisions[term]
+    return replace(state.metadata, owed_decisions=owed_decisions)
 
 
 def _profile_supplies_the_model(node: NodeSpec) -> bool:
@@ -4859,6 +4956,7 @@ def reconcile_authoritative_reviews(
     measured against ``previous`` and against ``turn_start``, the draft the
     user last saw: between two writes of one turn the user has decided
     nothing. ``turn_start`` is ``None`` only for a caller that has no turn.
+    The note of owed decisions in ``proposed`` comes from here alone.
 
     Every source and node is reconciled (and so validated) exactly as before.
     A component whose reconciled options reproduce its own options exactly is
@@ -4902,20 +5000,26 @@ def reconcile_authoritative_reviews(
         node_options = _reconcile_node_options(
             previous_nodes[node.id] if node.id in previous_nodes else None,
             node,
-            left_out_decisions=left_out[node.id] if node.id in left_out else (),
+            left_out_decisions=left_out.rows[node.id] if node.id in left_out.rows else (),
             previous_nodes=previous.nodes,
             proposed_nodes=proposed.nodes,
             proposed_graph=proposed_graph,
         )
         reconciled_nodes.append(_kept_unless_reconciled_differently(node, node_options))
-    if all(reconciled_sources[name] is source for name, source in proposed.sources.items()) and all(
-        reconciled is node for reconciled, node in zip(reconciled_nodes, proposed.nodes, strict=True)
+    metadata = proposed.metadata
+    if metadata.owed_decisions != left_out.owed_decisions:
+        metadata = replace(metadata, owed_decisions=left_out.owed_decisions)
+    if (
+        metadata is proposed.metadata
+        and all(reconciled_sources[name] is source for name, source in proposed.sources.items())
+        and all(reconciled is node for reconciled, node in zip(reconciled_nodes, proposed.nodes, strict=True))
     ):
         return proposed
     return replace(
         proposed,
         sources=reconciled_sources,
         nodes=tuple(reconciled_nodes),
+        metadata=metadata,
     )
 
 

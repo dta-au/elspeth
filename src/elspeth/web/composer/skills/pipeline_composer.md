@@ -1258,8 +1258,10 @@ a gate:
   term is valid only on a gate. Changing the condition, route destinations,
   fork targets or `on_error` reopens the review. Leaving
   the requirement out of a later write does not settle it; only the user does,
-  on the card. When you make another kind of step out of a decided step, leave
-  its decision row out: the write is refused with it.
+  on the card. Nor does removing the step: the next step of that kind has a
+  card, also in a later message and under another name. When you make another
+  kind of step out of a decided step, leave its decision row out: the write is
+  refused with it.
 - State the gate's condition and each route's destination in your stage reply,
   in the user's terms, so the routing decision is visible before review.
 
@@ -1531,7 +1533,9 @@ confirmation surface. Every instruction in this section to call
 surfaced by" column, applies where your palette offers that tool; on a
 proposal-only surface the rows you staged ride in the proposal and their cards
 are surfaced from it. When `interpretation_review_disabled=true`, still call the
-tool; opt-out skips the human card, not the audit row.
+tool and go by the `_kind` it returns. Opt-out skips most human cards, never the
+audit row; where the answer says that the review still waits for the user, you
+wait too.
 
 ### Review ownership — the authoritative per-kind matrix
 

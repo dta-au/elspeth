@@ -4,7 +4,7 @@
 // ============================================================================
 
 import { describe, it, expect } from "vitest";
-import { promptReviewDisplay, promptSlotStatus } from "./promptTemplateDisplay";
+import { promptReviewDisplay, promptSlotStatus, promptSlotViews } from "./promptTemplateDisplay";
 import type { InterpretationEvent } from "@/types/interpretation";
 import type { PromptReviewSnapshotResponse } from "@/types/interpretation";
 
@@ -371,9 +371,7 @@ describe("promptReviewDisplay — multi-query surface without a shared template"
   });
 });
 
-// Option (d): a structured prompt's slots come from the snapshot's frozen
-// `prompt_template_parts` skeleton. The card marks each one as reviewed in its
-// own card; the slot's value is never part of this render.
+// The frozen parts identify slots. Only promptSlotViews adds definitions.
 const PARTS_SURFACE = {
   prompt_template: "Summarise pending interpretation for an auditor.",
   prompt_template_parts: [
@@ -431,6 +429,48 @@ describe("promptSlotStatus", () => {
     ({ id, choice, kind: "vague_term", affected_node_id: "node-1", user_term: "punchy", ...overrides }) as InterpretationEvent;
   const linked = { eventId: "e1", userTerm: "punchy" };
   const unlinked = { eventId: null, userTerm: "punchy" };
+  const settled = event("evt-vague", "opted_out", {
+    interpretation_source: "auto_interpreted_opt_out",
+    accepted_value: "short and direct",
+  });
+
+  it("identifies a unique unlinked term used without review", () => {
+    expect(promptSlotStatus(unlinked, "node-1", {}, [settled])).toBe("opted_out");
+    expect(promptSlotStatus(unlinked, "node-1", {}, [settled, event("e2", "amended")])).toBe("unknown");
+    expect(promptSlotStatus(unlinked, "node-1", {}, [{ ...settled, accepted_value: null }])).toBe("unknown");
+    expect(promptSlotStatus(unlinked, "node-1", {}, [{ ...settled, interpretation_source: "user_approved" }])).toBe("unknown");
+  });
+
+  it("uses the linked event's text and keeps its opt-out choice", () => {
+    const review = snapshot({ ...PARTS_SURFACE, prompt_template: "Summarise short and direct for an auditor." });
+    const rendered = promptReviewDisplay("evt-1", review);
+    const other = event("e2", "accepted_as_drafted", { accepted_value: "short and direct" });
+    expect(promptSlotViews(rendered, review, "node-1", {}, [other, settled])).toEqual({
+      failure: null,
+      slots: [{ kind: "definition", userTerm: "punchy", value: "short and direct", choice: "opted_out" }],
+    });
+  });
+
+  it("checks the term at every slot that names the same event", () => {
+    const review = snapshot({
+      prompt_template: "short and direct or short and direct",
+      prompt_template_parts: [
+        { kind: "interpretation_ref", requirement_id: "req-1" },
+        { kind: "text", text: " or " },
+        { kind: "interpretation_ref", requirement_id: "req-2" },
+      ],
+      interpretation_requirements: [
+        ...PARTS_SURFACE.interpretation_requirements,
+        { id: "req-2", event_id: "evt-vague", user_term: "bold" },
+      ],
+    });
+    const views = promptSlotViews(promptReviewDisplay("evt-1", review), review, "node-1", {}, [settled]);
+    expect(views.failure).toContain("The definition of “bold” does not match");
+    expect(views.slots).toEqual([
+      { kind: "not_shown", userTerm: "punchy" },
+      { kind: "not_shown", userTerm: "bold" },
+    ]);
+  });
 
   it("is pending while the slot's own review is outstanding", () => {
     expect(promptSlotStatus(linked, "node-1", { e1: event("e1", "pending") }, [])).toBe("pending");

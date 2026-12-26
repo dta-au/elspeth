@@ -201,6 +201,8 @@ from elspeth.web.sessions.converters import (
     require_copyable_state,
     state_from_committed_record,
     state_from_record,
+    stored_metadata_after_decision,
+    with_owed_decisions_of,
 )
 from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.fork_custody import (
@@ -479,6 +481,7 @@ if TYPE_CHECKING:
     from elspeth.web.composer.audit_storage import ComposerOperationFailureFacts
     from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
     from elspeth.web.composer.state import CompositionState, ValidationSummary
+    from elspeth.web.execution.completion_gates import CompletionGatesDict
     from elspeth.web.execution.envelope import RunExecutionInput
     from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 
@@ -2241,6 +2244,11 @@ class SessionServiceImpl:
                     )
 
                     inserted_state_ids: list[UUID] = []
+                    head_gates_meta = (
+                        self._effective_gates_meta_of_head(conn, session_id=session_id, head_id=current_state_id)
+                        if current_state_id is not None and any(row.composition_state_payload is not None for row in redacted_tool_rows)
+                        else {}
+                    )
                     for offset, tool_row in enumerate(redacted_tool_rows, start=1):
                         state_id: str | None = None
                         if tool_row.composition_state_payload is not None:
@@ -2259,7 +2267,11 @@ class SessionServiceImpl:
                             state_id = self._insert_composition_checkpoint(
                                 conn,
                                 session_id=session_id,
-                                state=payload.data,
+                                # A change to the draft is no review: the
+                                # advisor's word on the head goes along.
+                                state=replace(payload.data, composer_meta={**(payload.data.composer_meta or {}), **head_gates_meta})
+                                if head_gates_meta
+                                else payload.data,
                                 derived_from_state_id=payload.derived_from_state_id,
                                 provenance="tool_call",
                                 created_at=now,
@@ -5406,6 +5418,7 @@ class SessionServiceImpl:
             )
             validator = _SessionPendingInterpretationValidator(
                 validation_inputs=validation_inputs,
+                read_reviewed_state=self._apply_graph_review_on_connection,
                 runtime_preflight=self._runtime_preflight,
                 inline_blob_snapshot=inline_blob_snapshot,
                 expected_anchor=expected_anchor if inline_blob_snapshot is not None else None,
@@ -5436,13 +5449,18 @@ class SessionServiceImpl:
 
         if _prepare_only:
             return prepared
+
+        def _create(transaction: SessionOperationMutationTransaction) -> PendingInterpretationCreationResult:
+            result = transaction.interpretations.create_or_reconcile_pending(command, validator)
+            # A decision without the user counts only on the draft the caller
+            # holds. Raised inside the transaction, so that nothing is written.
+            if result.decided_on is not None and result.decided_on.id != composition_state_id:
+                raise StaleComposeStateError("Another writer changed the session head before a review was decided on it")
+            return result
+
         return cast(
             PendingInterpretationCreationResult,
-            await self._run_sync(
-                self._session_operation_authority.mutate,
-                session_operation_context,
-                lambda transaction: transaction.interpretations.create_or_reconcile_pending(command, validator),
-            ),
+            await self._run_sync(self._session_operation_authority.mutate, session_operation_context, _create),
         )
 
     async def resolve_interpretation_event(
@@ -5868,6 +5886,12 @@ class SessionServiceImpl:
                 else:
                     raise AssertionError(f"unhandled InterpretationKind {kind!r}")
 
+                final_metadata = (
+                    stored_metadata_after_decision(state_record, node_id=event_row.affected_node_id, user_term=event_row.user_term)
+                    if kind is InterpretationKind.PIPELINE_DECISION
+                    else state_record.metadata_
+                )
+
                 # The live state can be invalid solely because an earlier
                 # finalisation/runtime-preflight pass saw the unresolved
                 # ``{{interpretation:<term>}}`` placeholder. Resolving the
@@ -5879,6 +5903,7 @@ class SessionServiceImpl:
                     source=None,
                     sources=final_sources,
                     nodes=final_nodes,
+                    metadata_=final_metadata,
                     is_valid=False,
                     validation_errors=None,
                 )
@@ -5977,7 +6002,7 @@ class SessionServiceImpl:
                             nodes=final_nodes,
                             edges=state_record.edges,
                             outputs=state_record.outputs,
-                            metadata_=state_record.metadata_,
+                            metadata_=final_metadata,
                             is_valid=patched_validation.is_valid,
                             validation_errors=patched_validation_errors,
                             composer_meta=state_record.composer_meta,
@@ -7024,6 +7049,26 @@ class SessionServiceImpl:
             prepared_events.append(prepared)
         return prepared_events
 
+    def _with_owed_decisions_of_head(self, conn: Connection, session_id: str, data: CompositionStateData) -> CompositionStateData:
+        """The draft the user picks, with the head's note of owed decisions.
+
+        A head that cannot be read has no note to give, and picking another
+        draft is the user's way out of it.
+        """
+        from elspeth.web.composer.state import CompositionRestoreError, PipelineMetadata
+
+        try:
+            stored = conn.execute(
+                select(composition_states_table.c.metadata_)
+                .where(composition_states_table.c.session_id == session_id)
+                .order_by(desc(composition_states_table.c.version))
+                .limit(1)
+            ).scalar_one_or_none()
+            left = PipelineMetadata.from_dict(self._unwrap_envelope(stored))
+        except (json.JSONDecodeError, RecursionError, AuditIntegrityError, KeyError, CompositionRestoreError):
+            return data
+        return with_owed_decisions_of(left, data)
+
     async def save_composition_state_with_interpretations(
         self,
         session_id: UUID,
@@ -7074,7 +7119,7 @@ class SessionServiceImpl:
                 self._insert_composition_checkpoint(
                     conn,
                     session_id=sid,
-                    state=state,
+                    state=self._with_owed_decisions_of_head(conn, sid, state) if provenance == "session_seed" else state,
                     provenance=provenance,
                     created_at=now,
                     state_id=state_id,
@@ -7810,6 +7855,22 @@ class SessionServiceImpl:
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
             raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
         return self._apply_graph_review_on_connection(conn, stored)
+
+    def _effective_gates_meta_of_head(self, conn: Connection, *, session_id: str, head_id: str) -> dict[str, CompletionGatesDict]:
+        """Return the head's completion gates as metadata; empty where no review was ever recorded."""
+        from elspeth.web.execution.completion_gates import (
+            COMPLETION_GATES_META_KEY,
+            completion_gates_meta_from_facts,
+            parse_completion_gates,
+        )
+
+        row = conn.execute(
+            select(composition_states_table).where(
+                composition_states_table.c.id == head_id, composition_states_table.c.session_id == session_id
+            )
+        ).one()
+        facts = parse_completion_gates(self._effective_state_record_on_connection(conn, row).composer_meta)
+        return {} if facts is None else {COMPLETION_GATES_META_KEY: completion_gates_meta_from_facts(facts)}
 
     def _apply_graph_review_on_connection(self, conn: Connection, stored: CompositionStateRecord) -> CompositionStateRecord:
         from elspeth.web.execution.completion_gates import project_committed_graph_review
@@ -8944,7 +9005,7 @@ class SessionServiceImpl:
                 new_state_id = self._insert_composition_state(
                     conn,
                     session_id=sid,
-                    payload=StatePayload(data=data, derived_from_state_id=target_state_id),
+                    payload=StatePayload(data=self._with_owed_decisions_of_head(conn, sid, data), derived_from_state_id=target_state_id),
                     provenance="session_seed",
                     created_at=now,
                     session_operation_context=session_operation_context,

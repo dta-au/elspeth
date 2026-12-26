@@ -1311,6 +1311,11 @@ class SessionPendingInterpretationSnapshot:
     pending_sites: tuple[SessionPendingInterpretationSiteSnapshot, ...]
     review_disabled: bool
     opt_out_marker_exists: bool
+    #: ``live_state`` with the graph review committed for it, read under the
+    #: same lock. A state decided in this transaction takes its
+    #: ``composer_meta`` from here: only a review may lift what a review
+    #: withholds. Present exactly where the session asks for no reviews.
+    reviewed_live_state: CompositionStateRecord | None = None
     #: The newest already-SUPERSEDED user-approved row for the same site and term, if any.
     #: The state-commit sweep (``dead_site_supersession``) can retire this
     #: site's card in the commit that extinguished it, and a delayed surfacer
@@ -1324,6 +1329,12 @@ class SessionPendingInterpretationSnapshot:
             raise AuditIntegrityError("pending interpretation state snapshots must be exact")
         if self.anchor_state.session_id != self.live_state.session_id:
             raise AuditIntegrityError("pending interpretation state snapshots must belong to one session")
+        if (self.reviewed_live_state is not None) is not self.review_disabled:
+            raise AuditIntegrityError("pending interpretation needs the reviewed session head exactly where reviews are off")
+        if self.reviewed_live_state is not None and (
+            type(self.reviewed_live_state) is not CompositionStateRecord or self.reviewed_live_state.id != self.live_state.id
+        ):
+            raise AuditIntegrityError("pending interpretation reviewed state must be the locked session head")
         if type(self.pending_sites) is not tuple or any(
             type(site) is not SessionPendingInterpretationSiteSnapshot for site in self.pending_sites
         ):
@@ -1453,6 +1464,17 @@ SessionPendingInterpretationValidator = Callable[
     [SessionPendingInterpretationValidationCandidate],
     SessionPendingInterpretationValidationResult,
 ]
+
+
+class ReviewedStateReader(Protocol):
+    """Reads a stored state together with the graph review committed for it.
+
+    It reads on the caller's connection, so a writer sees the review of the
+    head it has locked. A review that does not belong to that state, or has
+    lost its evidence, is an integrity failure.
+    """
+
+    def __call__(self, conn: Connection, stored: CompositionStateRecord) -> CompositionStateRecord: ...
 
 
 @final

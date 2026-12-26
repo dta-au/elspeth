@@ -434,6 +434,7 @@ def test_pending_interpretation_validator_rejects_any_non_exact_input_carrier() 
         with pytest.raises(TypeError, match=r"validation_inputs must be exact SessionInterpretationValidationInputs"):
             _SessionPendingInterpretationValidator(
                 validation_inputs=types.SimpleNamespace(nested={"catalog": MixedStorageCatalog(engine)}),
+                read_reviewed_state=lambda _conn, stored: stored,
                 session_id="session",
                 user_id=None,
             )
