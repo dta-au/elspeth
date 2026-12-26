@@ -2878,7 +2878,7 @@ class TestPreviewProofStep:
             assert matching
             assert matching[0]["evidence_locator"]["source_name"] == "url_source"
 
-    def test_unrelated_branch_fetcher_does_not_suppress_text_url_blocker(self) -> None:
+    def test_unrelated_branch_fetcher_does_not_suppress_the_text_url_note(self) -> None:
         """Fetcher membership is necessary but must be downstream of this source."""
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             state = self._state_with_csv_source(
@@ -3224,7 +3224,8 @@ class TestPreviewProofStep:
 
     # -- text_source_url_without_web_scrape ---------------------------------
 
-    def test_text_url_without_web_scrape_blocks(self) -> None:
+    def test_text_url_without_web_scrape_is_a_note(self) -> None:
+        """A link in a text file is data like any other; only the request says whether its page is wanted."""
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_text_url_source(
                 session_operation_authority=authority, session_operation_context=context, fetch_plugin=None
@@ -3242,12 +3243,16 @@ class TestPreviewProofStep:
             )
             diagnostics = result.data["proof_diagnostics"]
             codes = [d["code"] for d in diagnostics]
-            assert "text_source_url_without_web_scrape" in codes
-            blocking = [d for d in diagnostics if d["severity"] == "blocking"]
-            assert blocking
-            assert result.data["preview_is_valid"] is False
+            assert codes.count("text_source_url_without_web_scrape") == 1
+            assert [d["code"] for d in diagnostics if d["severity"] == "blocking"] == []
+            (note,) = [d for d in diagnostics if d["code"] == "text_source_url_without_web_scrape"]
+            assert note["severity"] == "warning"
+            # The model has to learn both halves: what to do when the page is wanted, and that nothing is wrong otherwise.
+            assert "HTTP fetch transform" in note["suggested_repair"]
+            assert "change nothing" in note["suggested_repair"]
+            assert "does not stop the run" in note["message"]
 
-    def test_text_url_with_web_scrape_does_not_block(self) -> None:
+    def test_text_url_with_web_scrape_gives_no_note(self) -> None:
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_text_url_source(
                 session_operation_authority=authority, session_operation_context=context, fetch_plugin="web_scrape"
@@ -3266,7 +3271,7 @@ class TestPreviewProofStep:
             codes = [d["code"] for d in result.data["proof_diagnostics"]]
             assert "text_source_url_without_web_scrape" not in codes
 
-    def test_text_url_with_blob_fetch_does_not_block(self) -> None:
+    def test_text_url_with_blob_fetch_gives_no_note(self) -> None:
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_text_url_source(
                 session_operation_authority=authority, session_operation_context=context, fetch_plugin="blob_fetch"

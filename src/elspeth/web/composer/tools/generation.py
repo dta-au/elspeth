@@ -2841,7 +2841,6 @@ _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset(
         "gate_expression_type_mismatch_against_source_schema",
         "declared_input_type_mismatch_against_source_schema",
         "gate_expression_unbounded_string_amplification",
-        "text_source_url_without_web_scrape",
         "source_inspection_failed",
         "source_blob_unavailable",
     }
@@ -4086,10 +4085,9 @@ def _compute_proof_diagnostics_for_source(
       * ``csv_source_field_resolution_error`` — CSVSource-style header
         normalization or field_mapping resolution failed before schema
         comparison could proceed.
-      * ``text_source_url_without_web_scrape`` — text source whose blob
-        content is a single URL but no compatible HTTP-fetch transform is
-        downstream. The URL string itself reaches sinks instead of the URL's
-        content. The stable historical code is retained for API compatibility.
+      * ``text_source_url_without_web_scrape`` — warns when a text source
+        contains URL candidates and no compatible HTTP fetch transform
+        is wired downstream from that source.
       * ``gate_expression_type_mismatch_against_source_schema`` — observed
         CSV source values are still strings, and a gate reached through a
         provably field-preserving path fails against sampled rows before runtime.
@@ -4433,31 +4431,32 @@ def _compute_proof_diagnostics_for_source(
             )
         )
 
-    # 3. Text source containing a single URL but no compatible HTTP fetcher
-    #    reachable from this source. An unrelated fetch branch does not count.
+    # 3. Warn about links in text when no compatible HTTP fetcher is downstream.
+    #    Each line is valid text. Only the request tells us whether to fetch the page.
     if facts.source_kind == "text" and facts.url_candidates:
         fetch_transform_names = http_fetch_transform_names()
         downstream_nodes = _runtime_nodes_downstream_of_connection(source.on_success, state.nodes)
         if not any(node.plugin in fetch_transform_names for node in downstream_nodes):
             diagnostics.append(
-                _blocking_diagnostic(
-                    code="text_source_url_without_web_scrape",
-                    message=(
-                        f"Source blob contains URL(s) {list(facts.url_candidates)} but no "
-                        "compatible HTTP fetch transform is wired downstream from this source. "
-                        "The URL string itself will flow to sinks, not the URL's content."
+                {
+                    "code": "text_source_url_without_web_scrape",
+                    "severity": "warning",
+                    "message": (
+                        f"The source text contains URL candidates {list(facts.url_candidates)}. "
+                        "No compatible HTTP fetch transform is wired downstream from this source, "
+                        "so a link goes on as the text it is. This does not stop the run."
                     ),
-                    suggested_repair=(
-                        "Discover an available compatible HTTP fetch transform, wire its input to "
-                        "this source's on_success connection, configure its URL field, and route "
-                        "the source through it."
+                    "suggested_repair": (
+                        "If the request needs the content of the page, discover an available compatible HTTP fetch transform, "
+                        "wire its input to this source's on_success connection, configure its URL field, and route the source "
+                        "through it. If the link is only part of the text, change nothing."
                     ),
-                    evidence_locator={
+                    "evidence_locator": {
                         "source": "blob",
                         "blob_id": str(blob_id),
                         "url_candidates": list(facts.url_candidates),
                     },
-                )
+                }
             )
 
     # 4. Surface inspection warnings as info-severity diagnostics so the model

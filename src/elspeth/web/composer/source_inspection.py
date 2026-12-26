@@ -1107,7 +1107,7 @@ def _inspect_text(
 
     if len(lines) == 1 and url_candidates and url_candidates[0] == lines[0].strip():
         warnings.append(
-            "text content is a single URL — pipeline must wire a compatible HTTP fetch transform "
+            "text content is a single URL — if the request needs the page's content, wire a compatible HTTP fetch transform "
             "(text source emits the URL string itself, not the URL's content)"
         )
     elif url_candidates:
