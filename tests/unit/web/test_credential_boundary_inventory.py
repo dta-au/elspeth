@@ -58,6 +58,8 @@ _FREE_TEXT_DISPOSITIONS = {
     "src/elspeth/web/blobs/prompt_text_routes.py:SavePromptFileRequest.node_id": "structural_identifier",
     "src/elspeth/web/composer/boot_probe.py:ComposerProbeRequest.model": "server_configuration_probe",
     "src/elspeth/web/composer/pipeline_planner.py:PlannerPriorUserRequest.content": "provider_boundary_guard",
+    "src/elspeth/web/composer/pipeline_planner.py:_PlannerRequest.instruction": "provider_boundary_guard",
+    "src/elspeth/web/composer/pipeline_planner.py:_PlannerRequest.intent": "provider_boundary_guard",
     "src/elspeth/web/composer/advisor_context.py:AdvisorContextRequest.attempted_actions": "provider_boundary_guard",
     "src/elspeth/web/composer/advisor_context.py:AdvisorContextRequest.problem_summary": "provider_boundary_guard",
     "src/elspeth/web/composer/advisor_context.py:AdvisorContextRequest.recent_errors": "provider_boundary_guard",
