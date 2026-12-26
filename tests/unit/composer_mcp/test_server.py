@@ -1254,6 +1254,66 @@ class TestValidationToDictSemanticContracts:
         assert contract["consumer_plugin"] == "line_explode"
         assert contract["producer_plugin"] == "web_scrape"
         assert contract["requirement_code"] == "line_explode.source_field.line_framed_text"
+        assert payload == {
+            "is_valid": False,
+            "errors": [
+                {
+                    "component": "node:scrape",
+                    "message": (
+                        "web_scrape.http.abuse_contact has domain 'example.com' — RFC 2606/6761 reserves 'example.com' for "
+                        "documentation/test use, so the value is not deliverable to anyone and would ship as a fabricated identity "
+                        "in the HTTP header to the scraped host. Set abuse_contact to an operator-supplied or deployment-identity-sourced "
+                        "email (see the web_scrape.http rule in pipeline_composer.md)."
+                    ),
+                    "severity": "high",
+                    "error_code": "web_scrape_http_identity_invalid",
+                },
+                {
+                    "component": "node:explode",
+                    "message": (
+                        "Semantic contract violation: 'scrape' -> 'explode'. Consumer (line_explode) requires field 'content' "
+                        "to satisfy line_explode.source_field.line_framed_text, but producer (web_scrape) declares "
+                        "content_kind=plain_text, text_framing=compact, value_type=str."
+                    ),
+                    "severity": "high",
+                    "error_code": "semantic_contract_violation",
+                    "contract": {"producer": "scrape", "consumer": "explode"},
+                },
+                {
+                    "component": "source",
+                    "message": (
+                        "Source on_validation_failure references 'quarantine' which is not a configured output — "
+                        "validation failures will cause a pipeline build error."
+                    ),
+                    "severity": "high",
+                    "error_code": "quarantine_unknown_output",
+                },
+            ],
+            "warnings": [],
+            "suggestions": [],
+            "edge_contracts": [
+                {
+                    "from": "source",
+                    "to": "scrape",
+                    "producer_guarantees": ["url"],
+                    "consumer_requires": ["url"],
+                    "missing_fields": [],
+                    "satisfied": True,
+                }
+            ],
+            "semantic_contracts": [
+                {
+                    "from_id": "scrape",
+                    "to_id": "explode",
+                    "consumer_plugin": "line_explode",
+                    "producer_plugin": "web_scrape",
+                    "producer_field": "content",
+                    "consumer_field": "content",
+                    "outcome": "conflict",
+                    "requirement_code": "line_explode.source_field.line_framed_text",
+                }
+            ],
+        }
 
     def test_empty_semantic_contracts_emits_empty_list_not_absent(self) -> None:
         """Surface parity: pre-semantic short-circuits emit [], not absent.

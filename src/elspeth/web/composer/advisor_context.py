@@ -1119,18 +1119,7 @@ def _render_schema_for_advisor(raw_schema: object) -> str:
     except ValueError:
         return "<invalid schema>"
 
-    projection: dict[str, Any] = {
-        "mode": schema.mode,
-        "fields": [field.to_dict() for field in schema.fields] if schema.fields is not None else None,
-    }
-    for key, raw_values in (
-        ("guaranteed_fields", schema.guaranteed_fields),
-        ("required_fields", schema.required_fields),
-        ("audit_fields", schema.audit_fields),
-    ):
-        if raw_values is not None:
-            projection[key] = list(raw_values)
-    return json.dumps(projection, separators=(",", ":"))
+    return json.dumps(schema.to_dict(), separators=(",", ":"))
 
 
 def _pipeline_advisor_summary_units(
