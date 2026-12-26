@@ -67,6 +67,7 @@ import pytest
 import respx
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.web.composer.boot_probe import build_composer_probe_requests
 from elspeth.web.composer.capability_skill import PLANNER_TERMINAL_TOOL_NAME
 from elspeth.web.composer.pipeline_planner import build_planner_request_kwargs, planner_tool_definitions
 from elspeth.web.composer.provider_gateway import build_composer_loop_request_kwargs, composer_loop_tool_definitions
@@ -279,6 +280,67 @@ def _route_settings(model: str, base: str | None, setting: str, **overrides: Any
         composer_strict_tools=setting,
         **overrides,
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "base", "loop_order", "planner_order", "advisor_order"),
+    [
+        (
+            "gpt-5.5",
+            None,
+            "model messages num_retries max_retries tools reasoning_effort",
+            "model messages tools max_tokens num_retries max_retries reasoning_effort",
+            "model max_tokens num_retries max_retries reasoning_effort response_format messages",
+        ),
+        (
+            "gpt-5.5",
+            "https://gateway.example.test/v1",
+            "model messages num_retries max_retries tools temperature seed reasoning_effort api_base api_key",
+            "model messages tools max_tokens num_retries max_retries temperature seed reasoning_effort api_base api_key",
+            "model max_tokens num_retries max_retries temperature seed reasoning_effort api_base api_key response_format messages",
+        ),
+        (
+            _OPENROUTER_MODEL,
+            None,
+            "model messages num_retries max_retries tools reasoning",
+            "model messages tools max_tokens num_retries max_retries reasoning",
+            "model max_tokens num_retries max_retries reasoning response_format provider messages",
+        ),
+        (
+            _OPENROUTER_MODEL,
+            "https://openrouter.ai/api/v1",
+            "model messages num_retries max_retries tools temperature seed reasoning api_base api_key",
+            "model messages tools max_tokens num_retries max_retries temperature seed reasoning api_base api_key",
+            "model max_tokens num_retries max_retries temperature seed reasoning api_base api_key response_format provider messages",
+        ),
+    ],
+)
+def test_provider_request_key_order(model: str, base: str | None, loop_order: str, planner_order: str, advisor_order: str) -> None:
+    key = _FAKE_KEY if base else None
+    settings = _route_settings(
+        model,
+        base,
+        "preferred",
+        composer_advisor_model=model,
+        composer_allow_same_advisor_model=True,
+        composer_advisor_endpoint_base_url=base,
+        composer_advisor_endpoint_api_key=key,
+        composer_temperature=0.0 if base else None,
+        composer_seed=0 if base else None,
+    )
+    probes = {request.surface: request.to_litellm_kwargs() for request in build_composer_probe_requests(settings, env={})}
+    loop = build_composer_loop_request_kwargs(
+        model=model,
+        messages=probes["loop_tools"]["messages"],
+        tools=probes["loop_tools"]["tools"],
+        settings=settings,
+        api_base=base,
+        api_key=key,
+    )
+
+    assert list(loop) == loop_order.split()
+    assert list(probes["planner_tools"]) == planner_order.split()
+    assert list(probes["advisor"]) == advisor_order.split()
 
 
 @dataclass(frozen=True, slots=True)

@@ -34,7 +34,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, UserMessage, lower_for_provider
@@ -47,6 +47,7 @@ from elspeth.web.composer.pipeline_planner import (
 )
 from elspeth.web.composer.protocol import ComposerSettings
 from elspeth.web.composer.provider_gateway import build_composer_loop_request_kwargs, composer_loop_tool_definitions
+from elspeth.web.composer.provider_request_kwargs import ProviderRequestKwargs
 from elspeth.web.composer.strict_transport import resolve_composer_tool_contract
 
 ComposerProbeSurface = Literal["loop_tools", "planner_tools", "hatch_terminal", "advisor"]
@@ -70,10 +71,6 @@ LOOP_PROBE_MAX_TOKENS: Final = 16
 ANTHROPIC_MIN_THINKING_BUDGET_TOKENS: Final = 1024
 
 
-# Distinguishes an omitted ``function.strict`` key from any value it can hold.
-_STRICT_KEY_OMITTED: Final = object()
-
-
 class ComposerBootConfigError(RuntimeError):
     """The configured Composer request or advisor capability was rejected."""
 
@@ -90,21 +87,21 @@ class ComposerProbeRequest:
     surface: ComposerProbeSurface
     role: ComposerProbeRole
     model: str
-    kwargs: Mapping[str, Any] = field(repr=False)
+    kwargs: ProviderRequestKwargs = field(repr=False)
 
     def __post_init__(self) -> None:
         freeze_fields(self, "kwargs")
 
-    def to_litellm_kwargs(self) -> dict[str, Any]:
+    def to_litellm_kwargs(self) -> ProviderRequestKwargs:
         """A fresh mutable copy of the request, as LiteLLM receives it."""
-        thawed: dict[str, Any] = deep_thaw(self.kwargs)
+        thawed: ProviderRequestKwargs = deep_thaw(self.kwargs)
         return thawed
 
-    def _strict_flags(self) -> tuple[object, ...]:
-        """Each sent tool's ``function.strict`` value, or the omitted marker when the key is absent."""
+    def _strict_flags(self) -> tuple[bool | None, ...]:
+        """Each sent tool's ``function.strict`` value, or None when the key is absent."""
         if "tools" not in self.kwargs:
             return ()
-        return tuple(tool["function"]["strict"] if "strict" in tool["function"] else _STRICT_KEY_OMITTED for tool in self.kwargs["tools"])
+        return tuple(tool["function"]["strict"] if "strict" in tool["function"] else None for tool in self.kwargs["tools"])
 
     @property
     def tool_count(self) -> int:
@@ -120,7 +117,7 @@ class ComposerProbeRequest:
 
     @property
     def strict_key_omitted(self) -> int:
-        return sum(1 for flag in self._strict_flags() if flag is _STRICT_KEY_OMITTED)
+        return sum(1 for flag in self._strict_flags() if flag is None)
 
     @property
     def thinking_route_unproven(self) -> bool:
@@ -166,9 +163,10 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
         loop_messages, marked_loop_tools = apply_anthropic_cache_markers(loop_messages, loop_tools, mark_history_tail=True)
         assert marked_loop_tools is not None
         loop_tools = marked_loop_tools
+    loop_projection = lower_for_provider(loop_messages)
     loop_kwargs = build_composer_loop_request_kwargs(
         model=model,
-        messages=lower_for_provider(loop_messages).messages,
+        messages=loop_projection.evidence.for_transport(loop_projection.messages),
         tools=loop_tools,
         settings=settings,
         api_base=settings.composer_endpoint_base_url,
@@ -186,9 +184,10 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
         planner_messages, marked_planner_tools = apply_anthropic_cache_markers(planner_messages, planner_tools)
         assert marked_planner_tools is not None
         planner_tools = marked_planner_tools
+    planner_projection = lower_for_provider(planner_messages)
     planner_kwargs = build_planner_request_kwargs(
         model=model,
-        messages=lower_for_provider(planner_messages).messages,
+        messages=planner_projection.evidence.for_transport(planner_projection.messages),
         tools=planner_tools,
         max_completion_tokens=settings.composer_planner_max_completion_tokens,
         temperature=settings.composer_temperature,
@@ -207,9 +206,10 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
     # (D8), so it never gets this request.
     hatch_request: tuple[ComposerProbeRequest, ...] = ()
     if contract.hatch.dialect is not ToolContractDialect.NONE:
+        hatch_projection = lower_for_provider([UserMessage(_PLANNER_PROBE_PROMPT)])
         hatch_kwargs = build_planner_request_kwargs(
             model=settings.composer_advisor_model,
-            messages=lower_for_provider([UserMessage(_PLANNER_PROBE_PROMPT)]).messages,
+            messages=hatch_projection.evidence.for_transport(hatch_projection.messages),
             tools=planner_tool_definitions(dialect=contract.hatch.dialect),
             max_completion_tokens=settings.composer_planner_max_completion_tokens,
             temperature=settings.composer_temperature,
@@ -223,20 +223,22 @@ def build_composer_probe_requests(settings: ComposerSettings, *, env: Mapping[st
             ComposerProbeRequest(surface="hatch_terminal", role="planner", model=settings.composer_advisor_model, kwargs=hatch_kwargs),
         )
 
-    advisor_kwargs: dict[str, Any] = dict(
-        build_advisor_request_options(
-            model=settings.composer_advisor_model,
-            temperature=settings.composer_temperature,
-            seed=settings.composer_seed,
-            max_tokens=settings.composer_advisor_max_completion_tokens,
-            reasoning_effort=settings.composer_advisor_reasoning_effort,
-            api_base=settings.composer_advisor_endpoint_base_url,
-            api_key=advisor_key,
-            structured_output=True,
-            checkpoint_phase="end",
-        )
+    advisor_options = build_advisor_request_options(
+        model=settings.composer_advisor_model,
+        temperature=settings.composer_temperature,
+        seed=settings.composer_seed,
+        max_tokens=settings.composer_advisor_max_completion_tokens,
+        reasoning_effort=settings.composer_advisor_reasoning_effort,
+        api_base=settings.composer_advisor_endpoint_base_url,
+        api_key=advisor_key,
+        structured_output=True,
+        checkpoint_phase="end",
     )
-    advisor_kwargs["messages"] = lower_for_provider([UserMessage(_ADVISOR_PROBE_PROMPT)]).messages
+    advisor_projection = lower_for_provider([UserMessage(_ADVISOR_PROBE_PROMPT)])
+    advisor_kwargs: ProviderRequestKwargs = {
+        **advisor_options,
+        "messages": advisor_projection.evidence.for_transport(advisor_projection.messages),
+    }
 
     return (
         ComposerProbeRequest(surface="loop_tools", role="planner", model=model, kwargs=loop_kwargs),

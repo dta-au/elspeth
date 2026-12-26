@@ -134,6 +134,7 @@ from elspeth.web.composer.provider_quota import (
     quota_provider_calls,
     required_provider_audit_scope,
 )
+from elspeth.web.composer.provider_request_kwargs import ProviderRequestKwargs, ProviderRequestOptions
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
 from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END
@@ -669,7 +670,7 @@ class AdvisorCheckpointOwner:
         error_message: str | None = None
         transport_failure: ProviderTransportEncodingFailure | None = None
         rejection_reason_source: ReasonSource | None = None
-        kwargs: dict[str, Any] = build_advisor_request_options(
+        options: ProviderRequestOptions = build_advisor_request_options(
             model=advisor_model,
             temperature=self._settings.composer_temperature,
             seed=self._settings.composer_seed,
@@ -683,12 +684,12 @@ class AdvisorCheckpointOwner:
         )
         projection = lower_for_provider(request_messages)
         messages = projection.messages
-        kwargs["messages"] = messages
         captured_request = capture_provider_context(messages=messages, tools=None)
         if abandonment_review and captured_request.disposition != "retained":
             raise AdvisorAbandonmentContextUnavailable("Abandonment evidence exceeds an existing safe-input boundary")
         private_request: PrivateProviderContext | None = captured_request
         try:
+            kwargs: ProviderRequestKwargs = {**options, "messages": projection.evidence.for_transport(messages)}
             prepared_content: list[PreparedAdvisorContent] = []
             for index, request_message in enumerate(messages):
                 if request_message["role"] != "user":
