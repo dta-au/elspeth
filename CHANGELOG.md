@@ -27,9 +27,10 @@ or an image.
 
 ### Upgrade notes
 
-- **Only the settings file you name is read.** A `settings.local.yaml` beside it was merged without a message, and so were
-  `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its place. Move such values into
-  the settings file or into `ELSPETH_*` variables.
+- **Only the settings file you name is read.** A `<name>.local.yaml` and a `dynaconf_hooks.py` beside it were used without
+  a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
+  place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
+  library itself, such as `@jinja {{ this.current_env }}`, is no longer filled in.
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by

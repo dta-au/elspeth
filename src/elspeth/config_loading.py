@@ -411,7 +411,7 @@ def load_settings(
     # them into raw_config. These are legitimate runtime env vars, not typos.
     known_fields = set(ElspethSettings.model_fields.keys())
     try:
-        with open(config_path) as stream:
+        with open(config_path, encoding="utf-8") as stream:
             contents = StringIO(stream.read())
     except OSError as exc:
         exc.filename = str(requested_path)

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 
@@ -169,6 +170,44 @@ transforms:
 
         with pytest.raises(FileNotFoundError):
             load_settings(Path("no-such-folder/..") / named_file)
+
+    def test_file_is_utf_8_whatever_the_locale_says(self, named_file: Path) -> None:
+        with named_file.open("a", encoding="utf-8") as stream:
+            stream.write("landscape: {url: 'sqlite:///donn\u00e9es.db'}\n")
+        root = Path(__file__).resolve().parents[3]
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from pathlib import Path\n"
+                "from elspeth.config_loading import load_settings\n"
+                "print(ascii(load_settings(Path('pipeline/settings.yaml')).landscape.url))\n",
+            ],
+            env={
+                "PYTHONPATH": os.pathsep.join(map(str, (root / "src", root / "elspeth-lints/src"))),
+                "LC_ALL": "C",
+                "PYTHONCOERCECLOCALE": "0",
+                "PYTHONUTF8": "0",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.stdout.strip() == "'sqlite:///donn\\xe9es.db'", result.stderr[-500:]
+
+    @pytest.mark.parametrize("reader", ["folder", "malformed"])
+    def test_errors_name_the_path_as_given(self, named_file: Path, reader: str) -> None:
+        from elspeth.config_loading import load_settings
+
+        if reader == "folder":
+            with pytest.raises(IsADirectoryError) as folder:
+                load_settings(named_file.parent)
+            assert folder.value.filename == str(named_file.parent)
+        else:
+            named_file.write_text("a: [")
+            with pytest.raises(yaml.YAMLError) as malformed:
+                load_settings(named_file)
+            assert f'"{named_file}"' in str(malformed.value)
 
     def test_missing_relative_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from elspeth.config_loading import load_settings
