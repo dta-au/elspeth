@@ -7,6 +7,7 @@ operator placeholders into output data.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from elspeth.core.config import (
     _reject_file_backed_template_options_for_in_memory_loader,
     load_bounded_pipeline_yaml,
 )
+from elspeth.core.dynaconf_normalization import USER_DATA_KEYS
 
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
@@ -82,6 +84,23 @@ def _section_value(key: object, value: object) -> object:
     In particular, secrets.mapping holds case-sensitive environment names.
     """
     return value if str(key).lower() in ElspethSettings.model_fields else None
+
+
+def _refuse_two_variables_for_one_setting() -> None:
+    """Refuse two ELSPETH_ variables that Dynaconf would join before the settings are compared.
+
+    Names below options, routes and branches may differ only in capitals.
+    """
+    variables: dict[tuple[str, ...], str] = {}
+    for variable in sorted(os.environ):
+        parts = variable.removeprefix("ELSPETH_").replace("__", ".").split(".")
+        if not variable.startswith("ELSPETH_") or parts[0].lower() not in ElspethSettings.model_fields:
+            continue
+        kept = next((index for index, part in enumerate(parts, 1) if part.lower() in USER_DATA_KEYS), len(parts))
+        setting = (*(part.lower() for part in parts[:kept]), *parts[kept:])
+        if setting in variables:
+            raise ValueError(f"The environment variables {variables[setting]!r} and {variable!r} name the same setting; remove one of them")
+        variables[setting] = variable
 
 
 def load_nonlive_settings_from_config_dict(
@@ -466,6 +485,7 @@ def load_settings(
         normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in document.items()})
         sections = {key.upper(): value for key, value in normalized.items() if key in known_fields}
         dynaconf_settings.update(sections, loader_identifier=str(config_path))
+    _refuse_two_variables_for_one_setting()
     env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
     normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in dynaconf_settings.as_dict().items()})
     raw_config = {key: value for key, value in normalized.items() if key in known_fields}

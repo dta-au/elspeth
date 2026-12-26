@@ -15,7 +15,7 @@ from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _make_app
 
-from elspeth.web.composer.state import CompositionRestoreError
+from elspeth.web.composer.state import CompositionRestoreError, EdgeSpec
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.sessions import converters
 from elspeth.web.sessions.models import composition_states_table
@@ -132,6 +132,42 @@ def test_the_refusal_names_the_output_as_read_back() -> None:
     assert "Output name 'A😀' must be lowercase" in refused.value.detail
 
 
+_CAPITALS = "Sources, outputs and queues take names in lower case, and two names may not differ only in capitals."
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "capitals"),
+    [
+        ("  rows:", "  Rows:", True),
+        ("  main:", "  MAIN:", True),
+        ("sinks:", "queues:\n  Waiting: {}\nsinks:", True),
+        ("  rows:", f"  {'r' * 200}:", False),
+        ("  rows:", "  __rows:", False),
+        ("name: step", f"name: Step{'p' * 200}", False),
+        ("name: step", "name: __Step", False),
+    ],
+)
+def test_the_rule_for_capitals_is_named_only_where_it_was_broken(old: str, new: str, capitals: bool) -> None:
+    draft = composition_state_from_runtime_yaml(_PARTS.replace(old, new).replace("NOTE", "plain"))
+    with pytest.raises(HTTPException) as refused:
+        state.require_draft_that_can_be_opened(draft, dialect=sqlite.dialect())
+    start, end = (
+        "This pipeline was not imported, because it could not be opened afterwards. ",
+        " Correct the YAML file and import it again.",
+    )
+    detail = refused.value.detail
+    assert detail.startswith(start) and detail.endswith(end)
+    assert (_CAPITALS in detail) is capitals
+    reasons = detail.removeprefix(start).removesuffix(end)
+    assert reasons.removesuffix(f" {_CAPITALS}").endswith(".") and ".." not in reasons
+
+
+def test_steps_that_differ_only_in_capitals_are_imported() -> None:
+    step = "  - {name: STEP, plugin: passthrough, input: more, on_success: main, on_error: discard, options: {schema: {mode: observed}}}"
+    text = _PARTS.replace("NOTE", "plain").replace("sinks:", f"{step}\nsinks:")
+    state.require_draft_that_can_be_opened(composition_state_from_runtime_yaml(text), dialect=sqlite.dialect())
+
+
 _PARTS = """sources:
   rows:
     plugin: csv
@@ -152,14 +188,19 @@ sinks:
 """
 
 
-@pytest.mark.parametrize("part", ["sources", "nodes", "outputs", "metadata"])
+@pytest.mark.parametrize("part", ["sources", "nodes", "outputs", "edges", "metadata"])
 def test_every_part_of_the_draft_is_judged_as_it_is_read_back(part: str) -> None:
     draft = composition_state_from_runtime_yaml(_PARTS.replace("NOTE", _PAIR))
     plain = composition_state_from_runtime_yaml(_PARTS.replace("NOTE", "plain"))
     halves = (
         replace(draft.metadata, name="\ud83d\ude00")
         if part == "metadata"
-        else {"sources": draft.sources, "nodes": draft.nodes, "outputs": draft.outputs}[part]
+        else {
+            "sources": draft.sources,
+            "nodes": draft.nodes,
+            "outputs": draft.outputs,
+            "edges": (EdgeSpec("edge", "step", "main", "on_success", "\ud83d\ude00"),),
+        }[part]
     )
     candidate = replace(plain, **{part: halves})
     assert not state.qualify_editable_checkpoint(candidate).eligible

@@ -1472,14 +1472,16 @@ def require_draft_that_can_be_opened(
     else:
         if qualify_editable_checkpoint(stored).eligible:
             return
-        problems = [sentence for _, sentence in checkpoint_identity_problems(stored)]
+        problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]
+        queues = [node.id for node in stored.nodes if node.node_type == "queue"]
+        if any(name != name.lower() for name in (*stored.sources, *(output.name for output in stored.outputs), *queues)):
+            problems.append("Sources, outputs and queues take names in lower case, and two names may not differ only in capitals.")
     raise HTTPException(
         status_code=400,
         detail=" ".join(
             [
                 "This pipeline was not imported, because it could not be opened afterwards.",
                 *(problems or ["Its content cannot be stored as it is written."]),
-                "Sources, outputs and queues take names in lower case, and two names may not differ only in capitals.",
                 remedy,
             ]
         ),

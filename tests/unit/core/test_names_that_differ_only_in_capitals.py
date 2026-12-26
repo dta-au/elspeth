@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, cast, get_args, get_origin
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -159,6 +161,76 @@ def test_variables_of_the_secrets_section_may_differ_in_capitals(tmp_path: Path)
     mapping = {"API_KEY": "one-secret", "api_key": "other-secret"}
     secrets = {"source": "keyvault", "vault_url": "https://example.vault.azure.net", "mapping": mapping}
     assert load_settings(_file(_document(secrets=secrets), tmp_path)).sinks["main"].plugin == "json"
+
+
+PRIVATE = "private-value.csv"
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("ELSPETH_SOURCES__Two", "ELSPETH_SOURCES__two"),
+        ("ELSPETH_SOURCES__TWO__OPTIONS__PATH", "ELSPETH_SOURCES__two__options__PATH"),
+        ("ELSPETH_SOURCES.two", "ELSPETH_SOURCES__TWO"),
+        ("ELSPETH_SINKS__MAIN", "ELSPETH_SINKS__main"),
+        ("ELSPETH_RETRY__MAX_ATTEMPTS", "ELSPETH_retry__max_attempts"),
+        ("ELSPETH_RUN_MODE", "ELSPETH_run_mode"),
+    ],
+)
+def test_two_variables_for_one_setting_are_refused(names: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in names:
+        monkeypatch.setenv(name, PRIVATE)
+    first, second = names
+    sentence = f"The environment variables {first!r} and {second!r} name the same setting; remove one of them"
+    with pytest.raises(ValueError, match=f"^{re.escape(sentence)}$"):
+        load_settings(_file(_document(), tmp_path))
+
+
+def test_variables_that_name_different_settings_are_all_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parts of one source may be spelled differently, and columns may differ only in capitals."""
+    variables = {
+        "ELSPETH_SOURCES__TWO__PLUGIN": "csv",
+        "ELSPETH_SOURCES__TWO__ON_SUCCESS": "rows",
+        "ELSPETH_SOURCES__two__OPTIONS": '@json {"path": "two.csv"}',
+        "ELSPETH_SOURCES__ORDERS__OPTIONS__columns__Name": "first",
+        "ELSPETH_SOURCES__ORDERS__OPTIONS__columns__name": "second",
+        "ELSPETH_SECRETS__MAPPING__KEY": "one",
+        "ELSPETH_SECRETS__MAPPING__key": "other",
+        "ELSPETH_NO_SETTING__KEY": "one",
+        "ELSPETH_NO_SETTING__key": "other",
+        "elspeth_RETRY__MAX_ATTEMPTS": "8",
+        "ELSPETH_RETRY__MAX_ATTEMPTS": "9",
+    }
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    orders = _source("one.csv") | {"options": {"path": "one.csv", "columns": {"Name": "a", "name": "b"}}}
+    settings = load_settings(_file(_document(sources={"orders": orders}), tmp_path))
+    assert settings.sources["two"].options == {"path": "two.csv"}
+    assert settings.sources["orders"].options["columns"] == {"Name": "first", "name": "second"}
+    assert settings.retry.max_attempts == 9
+
+
+def test_two_spellings_inside_one_variable_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sources = {"Two": _source("two.csv"), "two": _source("three.csv")}
+    monkeypatch.setenv("ELSPETH_SOURCES", f"@json {json.dumps(sources)}")
+    with pytest.raises(ValueError, match=_refusal("sources", ("Two", "two"))):
+        load_settings(_file(_document(), tmp_path))
+
+
+def test_a_variable_may_hold_secrets_that_differ_in_capitals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_SECRETS", '@json {"mapping": {"API_KEY": "one-secret", "api_key": "other-secret"}}')
+    assert load_settings(_file(_document(), tmp_path)).sinks["main"].plugin == "json"
+
+
+def test_a_file_for_an_archive_may_hold_secrets_that_differ_in_capitals(tmp_path: Path) -> None:
+    class Reached(Exception):
+        pass
+
+    path = _file(_document(secrets={"mapping": {"API_KEY": "one-secret", "api_key": "other-secret"}}), tmp_path)
+    reader = "elspeth.plugins.infrastructure.power_automate_nonlive.project_power_automate_nonlive"
+    with patch(reader, autospec=True, side_effect=Reached) as project, pytest.raises(Reached):
+        load_nonlive_settings(path, archive=NO_ARCHIVE)
+    assert set(project.call_args.args[0]) == {"sources", "transforms", "sinks"}
 
 
 def test_the_same_name_twice_is_named_by_its_line_without_its_value(tmp_path: Path) -> None:
