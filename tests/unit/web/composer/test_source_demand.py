@@ -461,6 +461,26 @@ class TestDraftAndArtifact:
         assert source_data_contract_artifact_hash(["a"]) != legacy_v1_hash
 
     @pytest.mark.parametrize(
+        ("version", "consequence"),
+        [(2, "payload_presence_incomplete_row_rejected"), (3, "payload_and_emitted_contract_presence_fail_closed")],
+        ids=["another-version", "another-consequence"],
+    )
+    def test_an_acceptance_covers_only_the_consequence_that_its_card_named(self, version: int, consequence: str) -> None:
+        def artifact(contract_version: int, enforcement_semantics: str) -> str:
+            return stable_hash(
+                {
+                    "review_kind": SOURCE_DATA_CONTRACT_USER_TERM,
+                    "contract_version": contract_version,
+                    "enforcement_semantics": enforcement_semantics,
+                    "demanded_fields": ["a"],
+                }
+            )
+
+        current = source_data_contract_artifact_hash(["a"])
+        assert current == artifact(3, "payload_presence_incomplete_row_rejected")
+        assert current != artifact(version, consequence)
+
+    @pytest.mark.parametrize(
         "payload",
         (
             "not json",

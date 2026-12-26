@@ -218,7 +218,8 @@ _CARD: dict[str, Any] = {
 
 
 @pytest.mark.asyncio
-async def test_damaged_acknowledgement_found_by_preview_blocks_only_its_session(tmp_path: Path) -> None:
+@pytest.mark.parametrize("card", ["junk", json.dumps(_CARD | {"contract_version": 2})], ids=["junk", "version-2"])
+async def test_damaged_acknowledgement_found_by_preview_blocks_only_its_session(tmp_path: Path, card: str) -> None:
     damaged, _healthy = _write_sessions(tmp_path)
     state = _stored(None)
     state["sources"] = {
@@ -235,8 +236,8 @@ async def test_damaged_acknowledgement_found_by_preview_blocks_only_its_session(
                         "kind": "source_data_contract",
                         "user_term": "source_data_contract",
                         "status": "resolved",
-                        "draft": "junk",
-                        "accepted_value": "junk",
+                        "draft": card,
+                        "accepted_value": card,
                         "accepted_artifact_hash": source_data_contract_artifact_hash(("a",)),
                         "event_id": "event",
                     }
@@ -269,6 +270,7 @@ async def test_damaged_acknowledgement_found_by_preview_blocks_only_its_session(
         *(
             json.dumps(_CARD | change)
             for change in (
+                {"contract_version": SOURCE_DATA_CONTRACT_DRAFT_VERSION - 1},
                 {"contract_version": SOURCE_DATA_CONTRACT_DRAFT_VERSION + 1},
                 {"kind": "other"},
                 {"demanded_fields": "a"},
