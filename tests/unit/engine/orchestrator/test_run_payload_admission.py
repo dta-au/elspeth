@@ -52,6 +52,7 @@ from elspeth.core.payload_ledger.pins import matches_pin_on, matches_release_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, run_lifecycle
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
 from elspeth.engine.orchestrator.run_state import GraphArtifacts
@@ -97,6 +98,7 @@ def _initialize(
         payload_associations=associations,
         openrouter_catalog_sha256="a" * 64,
         openrouter_catalog_source="bundled",
+        answered_beats=AnsweredBeats(),
     )
     assert run.run_id == token.run_id == _RUN
     return factory, token
@@ -386,6 +388,7 @@ def test_source_pin_covers_preflight_and_activation(db: LandscapeDB, tmp_path: P
             payload_context=borrowed,
             openrouter_catalog_sha256="b" * 64,
             openrouter_catalog_source="bundled",
+            answered_beats=AnsweredBeats(),
         )
         with db.read_only_connection() as conn:
             assert matches_pin_on(conn, pin)
@@ -539,6 +542,7 @@ def test_direct_database_refusal_withdraws_local_stage_before_header(db: Landsca
             run_id=_RUN,
             openrouter_catalog_sha256="invalid",
             openrouter_catalog_source="bundled",
+            answered_beats=AnsweredBeats(),
         )
     with db.read_only_connection() as conn:
         assert conn.execute(select(runs_table)).first() is None
@@ -730,6 +734,7 @@ def test_a_start_that_lost_its_seat_takes_over_no_further_payload(
             payload_context=context,
             openrouter_catalog_sha256="b" * 64,
             openrouter_catalog_source="bundled",
+            answered_beats=AnsweredBeats(),
         )
     assert len(acquired) == lost_after
     assert _beating() == []

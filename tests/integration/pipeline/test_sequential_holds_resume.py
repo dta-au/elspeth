@@ -66,6 +66,7 @@ from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_f
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from tests.fixtures.passthrough_batch_plugins import PassthroughIdentityBatch, passthrough_batch_plugins
 from tests.helpers.group_loss_facts import group_loss_facts
+from tests.helpers.stop_reads import asked_by_a_write
 
 Sections = dict[str, str]
 Step = Callable[[str, str, str, int | None], Sections]
@@ -424,6 +425,8 @@ class CutAtRead(threading.Event):
         self._fault = fault
 
     def is_set(self) -> bool:
+        if asked_by_a_write():
+            return super().is_set()
         self.reads += 1
         if self._cut_at is None:
             exhausted, held = held_state(self._env, self._names)

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import Engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
@@ -89,11 +90,14 @@ def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
     """Whether ``failure`` is the audit store giving no answer, as opposed to an answer that refuses.
 
     No answer is a held lock, a connection that was lost, a connect that
-    ended before a server judged a credential, or a SQLite file that could not
-    be opened or read: a later read may succeed. A damaged store, a refused
+    ended before a server judged a credential, a connection pool that had none
+    free in time, or a SQLite file that could not be opened or read: a later
+    read may succeed. A damaged store, a refused
     credential and a schema that does not fit are answers, and stay the errors
     they are. The worker that leaves a run and the recovery pass that defers
     it both ask here, so a run is never left that every pass then fails on.
+    Each read of the recovery pass opens a pool of its own, so its callers do
+    not need to catch a pool timeout.
 
     ``engine`` is an engine of the audit store: it names the driver whose
     errors are judged. The failure is judged as raised, or one hop down when a
@@ -103,6 +107,9 @@ def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:
     transaction of the same thread left behind.
     """
     cause = failure.__cause__ if isinstance(failure, LandscapeRecordError) else failure
+    if isinstance(cause, PoolTimeoutError):
+        # The engine leaves a run for it too: see ``store_unanswered_reason``.
+        return True
     if not isinstance(cause, DBAPIError):
         return False
     if sqlite_storage_is_away(cause, engine):

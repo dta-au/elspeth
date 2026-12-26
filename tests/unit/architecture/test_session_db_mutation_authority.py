@@ -10982,9 +10982,10 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
                     # Rebound when the confirmation read gained its repeat
                     # loop in _confirm, and again when durable_phase was added
-                    # beside it. _require_local itself is unchanged.
+                    # beside it and a parameter of _attempt got another name.
+                    # _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "d76e391ced5a633a73e6ab81cdc95ad242eec4a698495e4a28d5db54233545a9"
+                    == "574e1f749a99e01fa1b8db3694b4718de0da27d65d8278ca5388b0d4865d6b42"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -18511,7 +18512,7 @@ def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp
         assert findings(changed)[0] == 1, changed
     opened = "with durable_transaction(db, transaction=transaction, confirm=committed) as conn:"
     forwarded = "return _attempt(db, transaction, body, confirm)"
-    assert repeat.count(opened) == repeat.count(forwarded) == repeat.count("done.append(body(conn))") == 1
+    assert repeat.count(opened) == repeat.count(forwarded) == repeat.count("done.append(ledger_step(conn))") == 1
     for before, after, expected in (
         (opened, "with durable_transaction(other, transaction=transaction, confirm=committed) as conn:", (1, 1)),
         (opened, "with durable_transaction(db, transaction=other, confirm=committed) as conn:", (1, 0)),
@@ -18521,8 +18522,8 @@ def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp
         (forwarded, "keep(transaction)\n            return _attempt(db, transaction, body, confirm)", (1, 0)),
         (forwarded, "return _attempt(db, transaction, other, confirm)", (0, 1)),
         (forwarded, "keep(body)\n            return _attempt(db, transaction, body, confirm)", (0, 1)),
-        ("done.append(body(conn))", "done.append(body(other))", (0, 1)),
-        ("done.append(body(conn))", "done.append(body(conn))\n        keep.append(body)", (0, 1)),
+        ("done.append(ledger_step(conn))", "done.append(ledger_step(other))", (0, 1)),
+        ("done.append(ledger_step(conn))", "done.append(ledger_step(conn))\n        keep.append(ledger_step)", (0, 1)),
     ):
         assert findings(caller, repeat.replace(before, after)) == expected, after
 

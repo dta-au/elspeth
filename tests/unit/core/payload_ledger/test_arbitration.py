@@ -6,18 +6,20 @@ import errno
 import fcntl
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import copy_context
 from dataclasses import replace
 from datetime import UTC, timedelta
 from pathlib import Path
 from time import monotonic
-from unittest.mock import patch
+from types import ModuleType
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import Connection, event, select
 from sqlalchemy.exc import OperationalError
 
+from elspeth.contracts import payload_policy
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.contracts.payload_policy import ArbitrationLimits, RunPayloadPolicy
 from elspeth.core.landscape.database import LandscapeDB
@@ -59,6 +61,20 @@ def limits() -> ArbitrationLimits:
         batch_limit=10,
         fallback_batch_limit=2,
     )
+
+
+@contextmanager
+def one_clock(now: float, *modules: ModuleType) -> Iterator[MagicMock]:
+    """The test's own time for the arbitration, the deadlines and ``modules``.
+
+    A deadline measures the work of its operation itself. With a second clock
+    a test would judge how fast the machine is, and not the budget.
+    """
+    clock = MagicMock(return_value=now)
+    with ExitStack() as patches:
+        for module in (arbitration, payload_policy, *modules):
+            patches.enter_context(patch.object(module, "monotonic", clock))
+        yield clock
 
 
 def writer(db: LandscapeDB, binding: PayloadBinding) -> AbstractContextManager[ArbitrationScope]:
@@ -199,7 +215,7 @@ class ArbitrationCases:
         with (
             patch.object(fcntl, "flock", side_effect=check_ticket) as locked,
             patch.object(arbitration, "read_landscape_decision_time", return_value=start),
-            patch.object(arbitration, "monotonic", return_value=monotonic()),
+            one_clock(monotonic()),
             patch.object(arbitration, "liveness_lock", wraps=liveness_lock) as lock,
             arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=policy.limits, deadline=policy.deadline(), owner_id="purger") as first,
         ):
@@ -266,14 +282,13 @@ class ArbitrationCases:
                     cooldown_until=now + timedelta(seconds=20),
                 )
             )
-        clock = [monotonic()]
 
         def advance(seconds: float) -> None:
-            clock[0] += seconds
+            clock.return_value += seconds
 
         policy = RunPayloadPolicy.for_storage(shared=False)
         with (
-            patch.object(arbitration, "monotonic", side_effect=lambda: clock[0]),
+            one_clock(monotonic()) as clock,
             patch.object(arbitration, "sleep", side_effect=advance) as delay,
             patch.object(arbitration, "liveness_lock", wraps=liveness_lock) as lock,
             arbitrate(ledger_db, binding, LockMode.SHARED, limits=policy.limits, deadline=policy.deadline()) as scope,
@@ -308,6 +323,18 @@ class ArbitrationCases:
             arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=limits(), deadline=monotonic() - 1),
         ):
             pytest.fail("past deadline admitted")
+
+    @pytest.mark.parametrize("deadline", ["10", None, True, float("nan"), float("inf")])
+    def test_a_deadline_that_is_no_time_is_the_callers_fault(
+        self, ledger_db: LandscapeDB, binding: PayloadBinding, deadline: float
+    ) -> None:
+        with (
+            pytest.raises(PayloadLedgerError, match="absolute monotonic deadline") as refused,
+            arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=limits(), deadline=deadline),
+        ):
+            pytest.fail("a value that is no time was admitted")
+        # A caller that waits for an operation to end treats a reached deadline as a wait.
+        assert type(refused.value) is PayloadLedgerError
 
 
 class TestSQLiteArbitration(ArbitrationCases):

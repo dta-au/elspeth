@@ -107,7 +107,8 @@ def test_heartbeat_stop_timeout_preserves_integrity_error_flushes_and_retains_se
 
 @pytest.mark.parametrize("guard", ["pre_effect_guard", "check_coordination_latch"])
 def test_release_error_preserves_authority_refusal(guard: str) -> None:
-    primary = KeyboardInterrupt("caller lost ownership")
+    # Not Ctrl-C, which is a stop of the start and gets its own signal.
+    primary = SystemExit("caller lost ownership")
     with LandscapeDB.in_memory() as db:
 
         def lose_authority() -> None:
@@ -117,7 +118,7 @@ def test_release_error_preserves_authority_refusal(guard: str) -> None:
 
         with (
             patch.object(RunCoordinationRepository, "release_seat", side_effect=RuntimeError("release failed")) as release,
-            pytest.raises(KeyboardInterrupt) as raised,
+            pytest.raises(SystemExit) as raised,
         ):
             _run(Orchestrator(db), **{guard: lose_authority})
         assert raised.value is primary

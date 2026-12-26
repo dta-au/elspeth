@@ -60,21 +60,26 @@ _BEGIN_WRITE = """\
 def begin_write(engine, *, sqlite_busy_timeout_ms=None):
     started = monotonic()
     told = False
+    held = HeldLockWait(engine, "the SQLite write lock of the Landscape database")
+    request_ms: Callable[[], int] | None = None
     while True:
-        with _maybe_serialize_shared_connection(engine), engine.connect() as conn:
+        with held.asking(), _maybe_serialize_shared_connection(engine), engine.connect() as conn:
             conn.execution_options(**{WRITE_INTENT_OPTION: True})
             if sqlite_busy_timeout_ms is not None:
                 with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
+                    held.granted()
                     yield conn
                 return
             refusals = _sqlite_begin_refusals(conn)
             try:
-                transaction = conn.begin()
+                with nullcontext() if request_ms is None else sqlite_busy_timeout(conn, request_ms):
+                    transaction = conn.begin()
             except refusals as exc:
                 if _sqlite_write_lock_busy(exc) and monotonic() - started < WINDOW:
                     continue
                 raise
             with transaction:
+                held.granted()
                 yield conn
             return
 """
@@ -295,12 +300,12 @@ def test_write_intent_scan_rejects_another_setter(statement: str) -> None:
 
 
 _MARKER = "            conn.execution_options(**{WRITE_INTENT_OPTION: True})\n"
-_CHECKOUT = "        with _maybe_serialize_shared_connection(engine), engine.connect() as conn:\n"
+_CHECKOUT = "        with held.asking(), _maybe_serialize_shared_connection(engine), engine.connect() as conn:\n"
 _OWN_BUDGET = "                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):\n"
 _PLAIN_BEGIN = "                transaction = conn.begin()\n"
 _ASK_AGAIN = "                    continue\n"
 _GIVE_UP = "                raise\n"
-_ENTER = "            with transaction:\n                yield conn\n"
+_ENTER = "            with transaction:\n                held.granted()\n                yield conn\n"
 
 
 @pytest.mark.parametrize(

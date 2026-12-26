@@ -307,6 +307,29 @@ class ReadPageCases:
         assert ledger.read_held(seal, sound) is not None
         ledger.check_reads({sound: seal})
 
+    def test_a_payload_under_two_attempts_answers_for_the_attempt_it_is_read_under(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        adopted, pin = _adopted(ledger_db, tmp_path, payloads=8)
+        ledger = adopted.store._ledger
+        shared, other = pin.members[0].sha256, pin.members[1].sha256
+        first = adopted.store._receipts.by_digest[shared]
+        second = ledger.acquire_many(supplied=(), adopt=(shared, other), deadline=RunPayloadPolicy().adoption_deadline(2))
+        assert first.attempt_id != second.attempt_id and first.authority == second.authority
+        assert other in {member.sha256 for member in first.members}
+        for seal in (first, second):
+            assert ledger.read_held(seal, shared) is not None
+            ledger.check_reads({shared: seal})
+            ledger.check_reads({shared: seal, other: seal})
+        _drop_triggers(ledger_db, claims)
+        with ledger_db.write_connection() as conn:
+            _damage(conn, ledger.binding, first, shared, "claim")
+        for reads in ({shared: first}, {shared: first, other: second}):
+            with pytest.raises(PayloadAttemptError, match="No matching live payload seal"):
+                ledger.check_reads(reads)
+        with pytest.raises(PayloadAttemptError, match="No matching live payload seal"):
+            ledger.read_held(first, shared)
+        assert ledger.read_held(second, shared) is not None
+        ledger.check_reads({shared: second, other: first})
+
     def test_a_repeated_activation_checks_the_seals_it_kept(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         adopted, _ = _adopted(ledger_db, tmp_path, payloads=12)
         token = promoted(adopted)

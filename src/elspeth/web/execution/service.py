@@ -60,6 +60,7 @@ from elspeth.contracts.errors import (
     GracefulShutdownError,
     IncompleteSourceResumeError,
     RunMembershipLostError,
+    RunStartStoppedError,
     RunWorkerEvictedError,
 )
 from elspeth.contracts.freeze import deep_thaw
@@ -88,8 +89,10 @@ from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManag
 from elspeth.core.config import load_bounded_pipeline_yaml
 from elspeth.core.events import EventBus
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
+from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
 from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
@@ -799,6 +802,18 @@ def _state_has_secret_ref_sites(state: CompositionState, env_ref_names: frozense
 
 def _web_payload_policy(settings: WebSettings) -> RunPayloadPolicy:
     return RunPayloadPolicy.for_storage(shared=resolve_deployment_state_mode(settings) == "external-postgresql")
+
+
+@contextmanager
+def _waits_of_a_start(
+    db: LandscapeDB, run_id: str, *, stop: threading.Event, check_authority: Callable[[], None], prepared: bool
+) -> Iterator[None]:
+    """Wait for a lock that is held as long as the start is wanted. The orchestrator does the same from its first step on."""
+    try:
+        with RunLockWaits(db.engine, stop=stop, check_authority=check_authority).at_work():
+            yield
+    except LockWaitStopped as stopped:
+        raise RunStartStoppedError(run_id, stage="activation" if prepared else "start") from stopped
 
 
 def _stage_web_payloads(
@@ -1715,6 +1730,8 @@ class ExecutionServiceImpl:
         # signal is set, under ``_shutdown_events_lock``; a signal set for any
         # other reason is the server's.
         self._cancelled_by_their_user: set[str] = set()
+        # Set for good, under the same lock, before this server signals its live runs.
+        self._server_stops = False
         # Runs whose stored record recovery last found damaged, with the
         # failure that showed it; replaced as a whole.
         self._damaged_runs: Mapping[str, str] = {}
@@ -2594,6 +2611,7 @@ class ExecutionServiceImpl:
     def stop_live_runs(self) -> None:
         """Tell every live run that this server stops. Waits for nothing; may be called again."""
         with self._shutdown_events_lock:
+            self._server_stops = True
             for event in self._shutdown_events.values():
                 event.set()
 
@@ -2613,6 +2631,17 @@ class ExecutionServiceImpl:
         """
         with self._shutdown_events_lock:
             return StopCause.USER if run_id in self._cancelled_by_their_user else StopCause.HOST
+
+    def _stop_ends_waits(self, run_id: str) -> bool:
+        """Whether the stop that a run has in hand limits its wait for a lock that somebody else holds.
+
+        A cancelled run waits on: it is final, so nothing would decide its
+        row in work or write its finished rows later. When the server stops,
+        the lock gets some time and no more, also after a user's cancel.
+        A lost lease is found by the run's own check in each wait.
+        """
+        with self._shutdown_events_lock:
+            return self._server_stops or run_id not in self._cancelled_by_their_user
 
     async def shutdown(self) -> None:
         """Join independent physical owners before projecting any original fault."""
@@ -5397,14 +5426,25 @@ class ExecutionServiceImpl:
                 binding = require_ready_payload_root(landscape_db, root)
                 payload_store = FilesystemPayloadStore.open_existing(binding)
             else:
-                payload_context = _stage_web_payloads(
+                with _waits_of_a_start(
                     landscape_db,
-                    root=root,
-                    run_id=run_id,
-                    permit=run_start_permit,
-                    expected_blobs=blob_roles,
-                    policy=payload_policy,
-                )
+                    run_id,
+                    stop=shutdown_event,
+                    check_authority=session_operation_lease.guard_external_effect,
+                    prepared=prepared_start,
+                ):
+                    payload_context = repeat_while_held(
+                        landscape_db,
+                        lambda: _stage_web_payloads(
+                            landscape_db,
+                            root=root,
+                            run_id=run_id,
+                            permit=run_start_permit,
+                            expected_blobs=blob_roles,
+                            policy=payload_policy,
+                        ),
+                        policy=payload_policy,
+                    )
                 payload_store = payload_context.store
 
             # Recovery verified each existing seal or the exact committed
@@ -5425,7 +5465,14 @@ class ExecutionServiceImpl:
                             staging_blob_service.read_blob_content(staged_blob_id, session_operation_context=session_operation_context)
                         )
                     session_operation_lease.guard_external_effect()
-                    stored_ref = payload_context.store.store_as(staged_content, field_name=role.field_name, critical=role.critical)
+                    with _waits_of_a_start(
+                        landscape_db,
+                        run_id,
+                        stop=shutdown_event,
+                        check_authority=session_operation_lease.guard_external_effect,
+                        prepared=prepared_start,
+                    ):
+                        stored_ref = payload_context.store.store_as(staged_content, field_name=role.field_name, critical=role.critical)
                     if stored_ref != expected_ref:
                         raise BlobIntegrityError(str(staged_blob_id), expected=expected_ref, actual=stored_ref)
 
@@ -5565,6 +5612,7 @@ class ExecutionServiceImpl:
                             bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
                         ),
                         stop_cause=partial(self._stop_cause, run_id),
+                        stop_ends_waits=partial(self._stop_ends_waits, run_id),
                         resumed_by_admitting_service=True,
                         # This service continues its own runs: see RunRecoveryCoordinator.
                         store_unanswered=StoreUnansweredPolicy.LEAVE,
@@ -5601,6 +5649,7 @@ class ExecutionServiceImpl:
                             bridged_run, session_operation_lease.guard_running_pipeline, landscape_db, shutdown_event
                         ),
                         stop_cause=partial(self._stop_cause, run_id),
+                        stop_ends_waits=partial(self._stop_ends_waits, run_id),
                         pre_effect_guard=session_operation_lease.guard_running_pipeline,
                         run_start_permit=run_start_permit,
                         store_unanswered=StoreUnansweredPolicy.LEAVE,
@@ -5966,6 +6015,28 @@ class ExecutionServiceImpl:
                 # the way, this thread must not record an outcome for the run:
                 # recovery settles it from the audit store.
                 raise
+            if durable_admission and isinstance(gse, RunStartStoppedError):
+                # The lock that this start or takeover waited for may still be
+                # held, so the end is not written here. The next recovery pass
+                # records the user's cancel. Without one, after a server stop,
+                # it starts the admitted run again.
+                slog.warning(
+                    "run_start_stopped", run_id=run_id, stage=gse.stage, operator_action="none; the next recovery pass settles this run"
+                )
+                return None
+            if durable_admission and isinstance(gse.__cause__, LockWaitStopped):
+                # Its user may have cancelled the run too. This server stops,
+                # and the audit database is, or was until now, held by another
+                # writer. The audit record may still say that the run is at
+                # work: a recovery pass ends both records, with the cancel if
+                # one is stored.
+                slog.warning(
+                    "run_stopped_while_waiting_for_a_lock",
+                    run_id=run_id,
+                    rows_processed=gse.rows_processed,
+                    operator_action="none; a recovery pass ends or continues this run",
+                )
+                return None
             if self._stop_cause(run_id) is StopCause.HOST:
                 # The engine wrote the finished rows and ended the audit record
                 # in order. No user asked this run to stop, so its page is told
