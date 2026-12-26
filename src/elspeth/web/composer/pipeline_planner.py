@@ -372,7 +372,13 @@ class _PlannerRequest(TypedDict):
     instruction: str
     conversation_context: NotRequired[PlannerConversationContextDict]
     graph_recovery_context: NotRequired[_GraphRecoveryRecord]
-    retained_operation_history: NotRequired[_RetainedOperationHistory]
+    retained_operation_history: _RetainedOperationHistory
+
+
+class _RenderedPlannerRequest(TypedDict):
+    """A rendered request read back to exchange its conversation context; every other key passes through unread."""
+
+    conversation_context: PlannerConversationContextDict
 
 
 @dataclass(frozen=True, slots=True)
@@ -3325,7 +3331,7 @@ async def _complete_planner_provider(
 _PLANNER_REQUEST_INDEX: Final[int] = 2
 
 
-def _planner_request_message(payload: _PlannerRequest) -> UserMessage:
+def _planner_request_message(payload: _PlannerRequest | _RenderedPlannerRequest) -> UserMessage:
     """Render the planner request message with the prompt-guard content parts of its canonical JSON."""
     request_text = canonical_json(payload)
     return UserMessage(
@@ -3479,7 +3485,7 @@ def _fit_planner_context_budget(
     history_index_by_key: dict[str, int] = {}
     # The request as rendered and sent, not the caller's live mappings: a
     # re-render must change only the conversation context.
-    request_payload: _PlannerRequest | None = None
+    request_payload: _RenderedPlannerRequest | None = None
     if request_conversation_context is not None:
         request_message = messages[_PLANNER_REQUEST_INDEX]
         if not isinstance(request_message, UserMessage):
@@ -3491,7 +3497,7 @@ def _fit_planner_context_budget(
             or parsed_request["conversation_context"] != request_conversation_context.to_dict()
         ):
             raise FrameworkBugError("planner request message does not carry the conversation context the context budget labels")
-        request_payload = cast(_PlannerRequest, parsed_request)
+        request_payload = cast(_RenderedPlannerRequest, parsed_request)
         entries = sorted(
             [
                 *(
@@ -3930,14 +3936,14 @@ async def _plan_pipeline_inner(
             unresolved_keys=frozenset(pending_information),
         ),
         "instruction": PLANNER_TERMINAL_INSTRUCTION,
+        "retained_operation_history": json.loads(retained_operation_context_message(retained_operation_context))[
+            "retained_operation_history"
+        ],
     }
     if conversation_context is not None:
         provider_request["conversation_context"] = conversation_context.to_dict()
     if recovery_context is not None:
         provider_request["graph_recovery_context"] = json.loads(recovery_context_message(recovery_context))
-    provider_request["retained_operation_history"] = json.loads(retained_operation_context_message(retained_operation_context))[
-        "retained_operation_history"
-    ]
 
     transcript_owner = turn_evidence.transcript if turn_evidence is not None else AdvisorTranscriptOwner(request=intent)
     messages: list[ComposerMessage] = [

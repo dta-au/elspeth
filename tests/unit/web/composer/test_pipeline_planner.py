@@ -1750,11 +1750,9 @@ def test_planner_recovery_record_keys() -> None:
         parked_graphs=(GraphRecoveryPark(park_id="park", state_id="saved", version=1),),
     )
     recovery = json.loads(recovery_context_message(context))
-    assert recovery.keys() == pipeline_planner._GraphRecoveryRecord.__required_keys__
-    assert not pipeline_planner._GraphRecoveryRecord.__optional_keys__
     (park,) = recovery["parked_graphs"]
-    assert park.keys() == pipeline_planner._ParkedGraphRecord.__required_keys__
-    assert not pipeline_planner._ParkedGraphRecord.__optional_keys__
+    for row, record in ((recovery, pipeline_planner._GraphRecoveryRecord), (park, pipeline_planner._ParkedGraphRecord)):
+        assert resolve_payload_schema_key_sets(record) == (row.keys(), frozenset())
 
 
 def test_planner_retained_history_keys() -> None:
@@ -1795,6 +1793,7 @@ def test_planner_transport_preserves_manifest_and_size() -> None:
     size = pipeline_planner._planner_request_size(marked_messages, tools)
     transport_messages = projection.evidence.for_transport(marked_messages)
     assert [row["role"] for row in transport_messages] == ["system", "user", "assistant", "tool"]
+    assert all(sent is marked for sent, marked in zip(transport_messages, marked_messages, strict=True))
     assert build_planner_capability_manifest(messages=transport_messages, tools=tools, canonical_schema=schema) == manifest
     assert pipeline_planner._planner_request_size(transport_messages, tools) == size
 
