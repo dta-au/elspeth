@@ -339,7 +339,8 @@ class PhaseRetryCases:
     def test_a_stop_ends_the_wait_for_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)
         stop = Event()
-        with RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop).at_work():
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop)
+        with waits.at_work():
             with hold_database(ledger_db, Event()), ThreadPoolExecutor(1) as pool:
                 pool.submit(lambda: (sleep(1.5), stop.set()))
                 start = monotonic()
@@ -347,12 +348,15 @@ class PhaseRetryCases:
                     store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
                 assert 1.5 <= monotonic() - start < 4
             assert attempt_states(ledger_db) == []
-            # What is written after the stop has its ordinary limit.
-            with hold_database(ledger_db, Event()):
-                start = monotonic()
-                with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
-                    store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
-                assert monotonic() - start < 4
+            # A step that begins after the stop ends the same way. What records the end has its ordinary limit.
+            for ends_as in (LockWaitStopped, (PayloadContentionError, PayloadDeadlineError)):
+                with hold_database(ledger_db, Event()):
+                    start = monotonic()
+                    with pytest.raises(ends_as):
+                        store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
+                    assert monotonic() - start < 4
+                assert attempt_states(ledger_db) == []
+                waits.limit()
 
     @pytest.mark.parametrize("signals", [1, 2, 3])
     def test_an_interrupt_in_the_pause_ends_the_wait_and_the_next_one_the_process(
@@ -400,7 +404,7 @@ class PhaseRetryCases:
 
     @pytest.mark.parametrize("asked", [True, False], ids=["stopped", "no-stop"])
     def test_a_step_of_the_start_that_begins_after_the_stop_ends_as_stopped(self, ledger_db: LandscapeDB, asked: bool) -> None:
-        """It has its own limit only. Without a stop the same failure keeps its own error."""
+        """Without a stop the same failure keeps its own error."""
         refused: list[OperationalError] = []
 
         def step() -> None:
@@ -415,7 +419,8 @@ class PhaseRetryCases:
                 arbitration.repeat_while_held(ledger_db, step, policy=RunPayloadPolicy(operation_seconds=1.0))
         assert refused
         if asked:
-            assert ended.value.__cause__ is not None
+            # The answer of the database stays with it.
+            assert refused[-1] in (ended.value.__cause__, ended.value.__context__)
 
     def test_a_fixed_deadline_ends_the_wait_beside_a_run_at_work(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store = _store(ledger_db, tmp_path)

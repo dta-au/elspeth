@@ -353,6 +353,10 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
         "Only the PostgreSQL branch creates an engine directly. SQLite uses sqlite_inspection_engine.",
     ),
     ("core/landscape/database.py", "LandscapeDB.from_url", "create_engine", 1): _LANDSCAPE_FULL,
+    ("core/landscape/held_locks.py", "_ServerWatch.__init__", "create_engine", 1): (
+        "NOT-SQLITE",
+        "Only a run whose sessions have a name in the server is watched, and name_sessions names those of PostgreSQL only.",
+    ),
     ("core/payload_ledger/activation.py", "_require_fresh_database", "create_engine", 1): (
         "NOT-SQLITE",
         "Only PostgreSQL locations reach create_engine. SQLite enrollment checks absence of the file and its sidecars.",
