@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
 from uuid import UUID
 
 from jinja2 import TemplateSyntaxError
@@ -16,7 +16,7 @@ from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, is_s
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_TEXT_CHARACTERS, PromptGuardContentPart
-from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_fields
 from elspeth.web.composer._validation_probe import inline_content_reference
@@ -1099,6 +1099,27 @@ def _advisor_option_value(value: object, *, key: str | None = None) -> JsonValue
     raise InvariantError("Advisor graph contains an unsupported option value")
 
 
+class _AdvisorSchemaField(TypedDict):
+    name: str
+    type: str
+    required: bool
+    nullable: bool
+
+
+class _AdvisorSchema(TypedDict):
+    """What the advisor sees of a schema. The audit form may grow; this list grows only on purpose."""
+
+    mode: str
+    fields: list[_AdvisorSchemaField] | None
+    guaranteed_fields: NotRequired[list[str]]
+    required_fields: NotRequired[list[str]]
+    audit_fields: NotRequired[list[str]]
+
+
+def _advisor_schema_field(field: FieldDefinition) -> _AdvisorSchemaField:
+    return {"name": field.name, "type": field.field_type, "required": field.required, "nullable": field.nullable}
+
+
 @observation_boundary(
     tier=3,
     source="web-authored plugin schema option (untrusted nested metadata and field declarations)",
@@ -1119,7 +1140,17 @@ def _render_schema_for_advisor(raw_schema: object) -> str:
     except ValueError:
         return "<invalid schema>"
 
-    return json.dumps(schema.to_dict(), separators=(",", ":"))
+    projection: _AdvisorSchema = {
+        "mode": schema.mode,
+        "fields": [_advisor_schema_field(field) for field in schema.fields] if schema.fields is not None else None,
+    }
+    if schema.guaranteed_fields is not None:
+        projection["guaranteed_fields"] = list(schema.guaranteed_fields)
+    if schema.required_fields is not None:
+        projection["required_fields"] = list(schema.required_fields)
+    if schema.audit_fields is not None:
+        projection["audit_fields"] = list(schema.audit_fields)
+    return json.dumps(projection, separators=(",", ":"))
 
 
 def _pipeline_advisor_summary_units(
