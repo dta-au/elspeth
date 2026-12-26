@@ -368,6 +368,7 @@ def test_named_discovery_wire(tool_name: str) -> None:
     wire = admitted.to_wire()
     expected = raw.model_dump(mode="json") if isinstance(raw, BaseModel) else raw
     assert json.dumps(wire) == json.dumps(expected)
+    assert wire == json.loads(json.dumps(wire))  # lists, not tuples
     assert json.dumps(wire) == json.dumps(admitted.readmit(contract).to_wire())
     assert _container_ids(wire).isdisjoint(_container_ids(admitted.to_wire()))
     if tool_name == "read_attachment":

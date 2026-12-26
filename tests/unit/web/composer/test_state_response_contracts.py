@@ -330,6 +330,7 @@ def test_named_state_wire(name: str) -> None:
     wire = admitted.to_wire()
     assert json.dumps(wire) == json.dumps(deep_thaw(raw))
     assert json.dumps(wire) == json.dumps(admitted.readmit(contract).to_wire())
+    assert wire == json.loads(json.dumps(wire))  # lists, not tuples
     assert _container_ids(wire).isdisjoint(_container_ids(admitted.to_wire()))
     record, row_record = {
         "sources": (state_responses.SourceStateWire, _common._DiagnosticSourceStatePayload),

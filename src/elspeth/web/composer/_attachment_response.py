@@ -21,10 +21,12 @@ _ATTACHMENT_GUARD_UNIT_CHARACTERS = 8_000
 class AttachmentContentPayload(TypedDict):
     """Closed content and origin fields shared by both text readers.
 
-    Read ``created_by`` and ``creation_modality`` together. The composer, the
-    upload route and pipeline output all write ``verbatim``; only
-    ``created_by`` separates them. Both are stored columns and say what the
-    row records, so no derived statement about authorship stands beside them.
+    Read ``created_by`` and ``creation_modality`` together. An upload and a
+    text that the composer copied out of the user's message both record
+    ``verbatim``; only ``created_by`` separates them. The copy in a forked
+    session keeps both fields of its source. Both are stored columns and say
+    what the row records, so no derived statement about authorship stands
+    beside them.
     """
 
     blob_id: str
