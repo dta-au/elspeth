@@ -63,6 +63,12 @@ class TestJsonlDetection:
     def test_json_lines_are_told_from_a_wrapped_document(self, text: str, mime_type: str, codec: str) -> None:
         assert detect_mime_type(text.encode(codec)) == mime_type
 
+    @pytest.mark.parametrize("mark", [b"", b"\xef\xbb\xbf"])
+    @pytest.mark.parametrize("size", [100, 5_000, 9_000])
+    def test_a_damaged_first_record_costs_no_other_at_any_size(self, size: int, mark: bytes) -> None:
+        records = "\n".join(f'{{"id":{number},"text":"{"x" * size}"}}' for number in (1, 2))
+        assert detect_mime_type(mark + f'{{"id":\n{records}'.encode()) == "application/x-jsonlines"
+
     @pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "utf-16"])
     @pytest.mark.parametrize(
         ("template", "mime_type"),

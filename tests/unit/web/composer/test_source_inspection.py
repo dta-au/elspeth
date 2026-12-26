@@ -26,6 +26,7 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
     SourceInspectionFacts,
@@ -37,6 +38,7 @@ from elspeth.web.composer.source_inspection import (
     facts_to_dict,
     inspect_blob_content,
     inspect_csv_source_content,
+    inspect_json_source_content,
 )
 
 
@@ -192,8 +194,18 @@ class TestSourceKindDetection:
         assert facts.source_kind == "unknown"
         assert facts.warnings == (
             "json_or_jsonl_undecided: the 8192 bytes inspected show no second line, so this is either one JSON document "
-            "(format json) or one JSON object per line (format jsonl); read on with get_blob_content, or ask the user if the file is too large for it",
+            "(format json) or one JSON object per line (format jsonl); read on with get_blob_content or, if it refuses the file, ask the user",
         )
+
+    @pytest.mark.parametrize(("file_format", "content"), [("jsonl", b'{"id":1}\n{"id":2}\n'), ("json", b'[{"id":1},{"id":2}]')])
+    def test_a_configured_source_reads_past_a_byte_order_mark(self, file_format: str, content: bytes) -> None:
+        options = {"path": "x.json", "format": file_format, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+        config = JSONSourceConfig.from_dict(options, plugin_name="json")
+        marked = b"\xef\xbb\xbf" + content
+        inspection = inspect_json_source_content(
+            content=marked, filename="x.json", mime_type="application/json", config=config, total_size_bytes=len(marked)
+        )
+        assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), True, ())
 
     def test_text_by_mime(self) -> None:
         f = inspect_blob_content(content=b"line1\nline2\n", filename="x", mime_type="text/plain")
@@ -1226,6 +1238,11 @@ class TestInspectBlobContentHostileInputs:
         assert isinstance(f, SourceInspectionFacts)
         assert f.source_kind == "json"
         assert any("full content sampled" in warning for warning in f.warnings)
+
+    def test_a_cut_deeply_nested_object_does_not_crash(self) -> None:
+        payload = '{"a":' * 1_500 + "1" + "}" * 1_500
+        f = inspect_blob_content(content=payload.encode(), filename="x.json", mime_type="application/json")
+        assert f.source_kind == "unknown"
 
     def test_json_deeply_nested_first_line_does_not_crash(self) -> None:
         depth = 1300

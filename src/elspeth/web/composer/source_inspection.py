@@ -337,7 +337,7 @@ def inspect_json_source_content(
         if leading_records and kind == "json":
             text = decode_leading_text(sample, config.encoding, complete=complete)
         else:
-            text = sample.decode(config.encoding, errors="surrogateescape" if kind == "jsonl" else "strict")
+            text = sample.decode(decoding_codec(config.encoding), errors="surrogateescape" if kind == "jsonl" else "strict")
     except LookupError as exc:
         # Registry-known codecs can still be nontext codecs. The plugin config
         # admits them, but file/bytes decoding refuses them at this boundary.
@@ -446,7 +446,7 @@ def _redacted_identity(
 
 _JSON_KIND_UNDECIDED: Final[str] = (
     f"json_or_jsonl_undecided: the {_MAX_BYTES} bytes inspected show no second line, so this is either one JSON document "
-    "(format json) or one JSON object per line (format jsonl); read on with get_blob_content, or ask the user if the file is too large for it"
+    "(format json) or one JSON object per line (format jsonl); read on with get_blob_content or, if it refuses the file, ask the user"
 )
 
 

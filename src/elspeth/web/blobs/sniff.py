@@ -29,9 +29,9 @@ import csv
 import io
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from functools import partial
-from itertools import islice
+from itertools import chain, islice
 from typing import Final, Literal
 
 # Minimum field (column) count to classify content as CSV. At 2 fields
@@ -66,39 +66,48 @@ _LINE_END: Final = re.compile(r"\r\n|\r|\n")
 _JSON_LINES_COMPARED: Final = 100
 
 
-def _object_at_start(line: str) -> tuple[int, str | None]:
-    """The length of the JSON object that ``line`` begins with, or why it begins with none."""
+def _why_no_object_at_start(line: str) -> str | None:
+    """Why ``line`` does not begin with a whole JSON object; ``None`` when it does."""
     if not line.startswith("{"):
-        return 0, "no object"
+        return "no object"
     try:
-        _, length = _JSON_SHAPE.raw_decode(line)
+        _JSON_SHAPE.raw_decode(line)
     except (ValueError, RecursionError) as exc:
-        return 0, str(exc)
-    return length, None
+        return str(exc)
+    return None
+
+
+def _nonblank_lines(text: str) -> Iterator[str]:
+    start = 0
+    for end in _LINE_END.finditer(text):
+        if line := text[start : end.start()].strip():
+            yield line
+        start = end.end()
+    if line := text[start:].strip():
+        yield line
 
 
 def json_layout(text: str, *, truncated: bool) -> JsonLayout | None:
-    """Tell one JSON document from one JSON object per line; ``None`` when a cut text does not show it.
+    """Tell one JSON document from one JSON object per line; ``None`` when a cut text shows only one line.
 
     ``lines`` is certain: no JSON document goes on after its first object, or
     has two objects under each other without a comma. A line that starts with a
     brace proves nothing, because the records of a wrapped document can stand
     one to a line too. Read as lines, it loses each record with a comma after it.
     """
-    text = text.lstrip()
-    line_end = _LINE_END.search(text)
-    first, rest = (text, "") if line_end is None else (text[: line_end.start()], text[line_end.end() :])
+    lines = _nonblank_lines(text)
+    first = next(lines, "")
     if not first.startswith("{"):
         return "document"
-    if not rest or rest.isspace():
+    second = next(lines, None)
+    if second is None:
         return None if truncated else "document"
-    if _object_at_start(first)[1] is None:
+    if _why_no_object_at_start(first) is None:
         return "lines"
     # The first line may be a damaged record, which costs only itself.
     follows_an_object = False
-    lines = (line.strip() for line in io.StringIO(rest, newline=None))
-    for line in islice(filter(None, lines), _JSON_LINES_COMPARED):
-        is_an_object = _object_at_start(line) == (len(line), None)
+    for line in islice(chain((second,), lines), _JSON_LINES_COMPARED):
+        is_an_object = line.endswith("}") and _why_no_object_at_start(line) is None
         if is_an_object and follows_an_object:
             return "lines"
         follows_an_object = is_an_object
@@ -174,7 +183,8 @@ def _detect_from_text(text: str, *, truncated: bool, whole: Callable[[], str]) -
 
     Shared between the UTF-8 and BOM'd-encoding paths so both see
     identical CSV/JSON/JSONL/plain-text classification logic. ``whole`` gives
-    the text of the whole upload, for JSON whose first line fills the sample.
+    the text of the whole upload, for JSON that the sample does not show to be
+    one object per line.
     """
     stripped = text.lstrip()
     if not stripped:
@@ -184,7 +194,9 @@ def _detect_from_text(text: str, *, truncated: bool, whole: Callable[[], str]) -
     if stripped[0] == "[":
         return "application/json"
     if stripped[0] == "{":
-        layout = json_layout(stripped, truncated=truncated) or json_layout(whole(), truncated=False)
+        layout = json_layout(stripped, truncated=truncated)
+        if truncated and layout != "lines":
+            layout = json_layout(whole(), truncated=False)
         return "application/x-jsonlines" if layout == "lines" else "application/json"
 
     # CSV heuristic: require 2+ non-empty lines with consistent field
