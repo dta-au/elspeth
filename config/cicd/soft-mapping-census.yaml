@@ -1105,7 +1105,7 @@ files:
   src/elspeth/web/sessions/fork_custody.py:
     Mapping[str, Any]: 3
   src/elspeth/web/sessions/inline_blob_preflight.py:
-    PluginOptions: 1
+    PluginOptions: 2
   src/elspeth/web/sessions/interpretation_validation.py:
     dict[str, object]: 1
   src/elspeth/web/sessions/mutation_capabilities.py:
@@ -1136,8 +1136,9 @@ files:
     Mapping[str, Any]: 35
     Mapping[str, object]: 2
   src/elspeth/web/sessions/routes/_helpers.py:
-    Mapping[str, Any]: 3
-    mapping[str, JsonValue]: 2
+    Mapping[str, Any]: 2
+    dict[str, object]: 2
+    mapping[str, JsonValue]: 1
   src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:
     Mapping[str, object]: 3
   src/elspeth/web/sessions/routes/composer/proposals.py:
@@ -1164,14 +1165,14 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 638
+  Mapping[str, Any]: 637
   Mapping[str, object]: 346
   MutableMapping[str, Any]: 9
-  PluginOptions: 1
+  PluginOptions: 2
   UnparsedObject: 7
   boundary: 69
   dict[str, Any]: 798
-  dict[str, object]: 375
-  mapping[str, JsonValue]: 213
+  dict[str, object]: 377
+  mapping[str, JsonValue]: 212
   mapping[str, wider Any]: 18
-  soft: 2197
+  soft: 2199

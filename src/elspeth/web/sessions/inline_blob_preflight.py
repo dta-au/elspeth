@@ -60,10 +60,14 @@ class _DiscoveryNode(TypedDict):
     options: PluginOptions
 
 
+class _DiscoveryOutput(TypedDict):
+    options: PluginOptions
+
+
 class _DiscoveryConfig(TypedDict):
     sources: object
     transforms: list[_DiscoveryNode]
-    outputs: object
+    outputs: dict[str, _DiscoveryOutput]
 
 
 def _inline_discovery_config(state: InlinePreflightState) -> _DiscoveryConfig:
@@ -75,7 +79,7 @@ def _inline_discovery_config(state: InlinePreflightState) -> _DiscoveryConfig:
         for node in nodes
         if type(node) is dict and type(node.get("id")) is str and type(node.get("options")) is dict
     ]
-    projected_outputs = {
+    projected_outputs: dict[str, _DiscoveryOutput] = {
         output["name"]: {"options": output["options"]}
         for output in outputs
         if type(output) is dict and type(output.get("name")) is str and type(output.get("options")) is dict

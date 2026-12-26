@@ -66,7 +66,7 @@ open_types:
     reason: The JSON Schema standard decides the keys of a schema.
   - file: src/elspeth/web/sessions/inline_blob_preflight.py
     type: PluginOptions
-    count: 1
+    count: 2
     data: The options of one node, walked for inline file markers.
     reason: The plugin's config model decides the keys. The walk looks for one marker shape at any depth.
   - file: src/elspeth/web/composer/_schema_response_grammar.py
@@ -393,10 +393,9 @@ owed:
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.settle_pipeline_composition_proposal', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.settle_pipeline_composition_proposal_finish_once', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_state_data_from_composer_state', position: 'param:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'param:existing_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'param:updates', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'annassign:merged', form: 'dict[str, object]', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/pipeline_settlement.py, context: '_settle_pipeline_proposal_under_compose_lock', position: 'param:composer_meta', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/pipeline_settlement.py, context: 'settle_auto_commit_intent', position: 'param:composer_meta', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/pipeline_settlement.py, context: 'settle_pipeline_proposal_under_compose_lock', position: 'param:composer_meta', form: 'Mapping[str, object]', boundary: false, count: 1}
@@ -418,7 +417,6 @@ owed:
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:nodes', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:outputs', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:sources', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: '_DiscoveryConfig', position: 'annassign:outputs', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: '_DiscoveryConfig', position: 'annassign:sources', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'annassign:sources_map', form: 'erasure:nested Any', boundary: false, count: 2}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}

@@ -19,7 +19,7 @@ from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Never, NotRequired, TypedDict, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -222,6 +222,8 @@ from elspeth.web.sessions.schemas import (
 if TYPE_CHECKING:
     from elspeth.web.config import WebSettings
     from elspeth.web.secrets.service import ScopedSecretResolver
+    from elspeth.web.sessions.composer_turn import ComposerPostComposeUpdates
+    from elspeth.web.sessions.routes.composer.state import SeedIngressUpdate
 
 slog = structlog.get_logger()
 
@@ -1197,16 +1199,25 @@ async def _durable_completion_gates(
     return completion_gates_meta_from_facts(graph.effective_completion_gates)
 
 
+class _ChatUpdate(TypedDict):
+    ingress: CompositionIngressRecord
+    chat_ingress_inputs: list[ChatIngressInput]
+
+
+class _GateUpdate(TypedDict):
+    completion_gates: CompletionGatesDict
+
+
 def merge_composer_meta_updates(
     existing_meta: Mapping[str, Any] | None,
-    updates: Mapping[str, Any],
-) -> CompositionObject:
+    updates: ComposerPostComposeUpdates | _ChatUpdate | _GateUpdate | SeedIngressUpdate | dict[str, Never],
+) -> dict[str, object]:
     """Merge route-owned updates without dropping opaque lifecycle metadata.
 
     ``composer_meta`` is a shared persistence envelope. Version-changing
     writes retain keys owned by other subsystems.
     """
-    merged = cast(CompositionObject, dict(deep_thaw(existing_meta))) if existing_meta is not None else {}
+    merged: dict[str, object] = dict(deep_thaw(existing_meta)) if existing_meta is not None else {}
     merged.update(updates)
     return merged
 

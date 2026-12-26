@@ -148,6 +148,7 @@ async def test_library_seed_records_fork_provenance_and_ingress_in_one_state(tmp
 
     state = await service.get_current_state(session.id)
     assert state is not None and state.composer_meta is not None and response.id == str(state.id)
+    assert [key for key in state.composer_meta if key in {"library_fork", "ingress"}] == ["library_fork", "ingress"]
     assert deep_thaw(state.composer_meta["library_fork"]) == facts["library_fork"]
     assert deep_thaw(state.composer_meta["ingress"]) == {
         "text_sha256": facts["library_fork"]["payload_digest"],
