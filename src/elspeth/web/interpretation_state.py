@@ -56,6 +56,7 @@ from elspeth.web.composer.state import (
     SourceSpec,
     _coalesce_branch_connections,
     _well_formed_query_entries,
+    llm_queries_without_prompt,
 )
 from elspeth.web.plugin_policy.coverage import (
     OutputStreamGraph as _OutputStreamGraph,
@@ -3438,6 +3439,31 @@ def approved_prompt_artifact_hash_from_options(options: Mapping[str, Any]) -> st
     if prompt is None:
         raise ValueError("Approved prompt artifact requires an effective prompt template")
     return approved_prompt_artifact_hash(prompt_template=prompt, system_prompt=system)
+
+
+def llm_prompt_review_refusal(options: Mapping[str, Any]) -> str | None:
+    """Why no review of this LLM step can be written now, or ``None`` when one can.
+
+    The event writer and the check that decides whether to offer a card both
+    ask here, so a card is offered exactly when it can be written. A step
+    with queries needs a prompt for every one of them, its own or the common
+    ``prompt_template``; only then is the strict artifact hash asked, which
+    refuses a prompt that is not text. Any other step needs a
+    ``prompt_template``. The text continues a sentence that names the step.
+    """
+    try:
+        if multi_query_prompt_surface_from_options(options) is not None:
+            unprompted = llm_queries_without_prompt(options)
+            if unprompted:
+                return f"has no prompt for {', '.join(repr(name) for name in unprompted)}"
+            approved_prompt_artifact_hash_from_options(options)
+            return None
+    except (KeyError, TypeError, ValueError):
+        return "has prompt options that no review can cover"
+    prompt = options["prompt_template"] if "prompt_template" in options else None
+    if type(prompt) is not str and not _is_inline_prompt_blob(prompt):
+        return "options.prompt_template is not a string"
+    return None if prompt else "must declare non-empty options.prompt_template"
 
 
 @observation_boundary(

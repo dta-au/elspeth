@@ -14,10 +14,8 @@ from uuid import UUID, uuid4
 
 import structlog
 
-from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSource, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.composer.invariants import InvariantError
@@ -26,7 +24,7 @@ from elspeth.web.composer.source_demand import (
     parse_source_data_contract_accepted_fields,
     sample_header_for_source,
 )
-from elspeth.web.composer.state import CompositionState, llm_queries_without_prompt
+from elspeth.web.composer.state import CompositionState, llm_prompt_missing
 from elspeth.web.composer.tools.sessions import interpretation_rate_cap_hit, rate_capped_reviews
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.interpretation_state import (
@@ -36,6 +34,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewSite,
     current_source_data_contract_demand,
     interpretation_sites,
+    llm_prompt_review_refusal,
     prompt_review_draft_from_options,
     refuse_unregistered_stored_decision_reviews,
     source_name_from_component_id,
@@ -364,14 +363,14 @@ def _backend_surface_args_for_site(
     if site.kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
         if not is_llm_transform:
             return None
-        if llm_queries_without_prompt(options):
-            # Nothing to approve yet: see _site_waits_for_prompt.
-            return None
         review_draft = prompt_review_draft_from_options(options)
         if not review_draft:
             raise InvariantError(
                 "_auto_surface_prompt_template_reviews: prompt-template interpretation site lost its non-empty prompt surface"
             )
+        if llm_prompt_review_refusal(options) is not None:
+            # A query without a prompt leaves nothing to approve yet: see _site_waits_for_prompt.
+            return None
         # The writer requires exactly one matching pending requirement. A
         # requirement-free legacy site cannot become a resolvable card.
         if not _has_pending_prompt_template_requirement(options, user_term=site.user_term):
@@ -388,18 +387,11 @@ def _backend_surface_args_for_site(
         model = options["model"] if "model" in options else None
         if type(model) is not str or not model:
             return None
-        # W1 (writer-boundary necessary-but-not-sufficient): the writer's
-        # model_choice else-branch routes through _find_llm_transform_node,
-        # which ALSO requires a non-empty prompt_template
-        # (sessions/service.py). The model_choice SITE emitter fires on
-        # `model` alone, so a model-only node yields a site the writer would
-        # REJECT with InterpretationResolveError(ValueError). Guard the
-        # precondition here (mirroring the PT path's
-        # _has_pending_prompt_template_requirement) and leave the site
-        # fail-closed at the run-time gate — the designed advisory polarity.
-        prompt_template = options["prompt_template"] if "prompt_template" in options else None
-        marker = is_widened_blob_ref(deep_thaw(prompt_template))
-        if (type(prompt_template) is not str or not prompt_template) and (marker is None or marker.mode != "inline_content"):
+        # The site arises from `model` alone, but the writer
+        # (_find_llm_transform_node) also requires the step's prompts. Ask the
+        # writer's own condition; without them the site stays fail-closed at
+        # the run-time gate.
+        if llm_prompt_review_refusal(options) is not None:
             return None
         draft = _matching_requirement_draft(options, kind=site.kind, user_term=site.user_term)
         if draft is None or draft != model:
@@ -438,21 +430,18 @@ def _backend_surface_args_for_site(
 
 
 def _site_waits_for_prompt(state: CompositionState, site: InterpretationReviewSite) -> bool:
-    """Whether a review of an LLM step waits until each of its queries has a prompt.
+    """Whether a review of an LLM step waits until the step has all its prompts.
 
     An approval covers the step's whole prompt surface, so no card is offered
-    while a query has nothing to send. The site stays: the step counts as not
-    reviewed and cannot run, and the draft check names the queries
-    (``llm_user_prompt_missing``). The card follows with the version that holds
-    the last missing prompt.
+    while the step or one of its queries has nothing to send. The site stays:
+    the step counts as not reviewed and cannot run, and the draft check says
+    what is missing (``llm_user_prompt_missing``). The card follows with the
+    version that holds the last missing prompt.
     """
     if site.kind not in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
         return False
     return any(
-        node.id == site.component_id
-        and node.node_type == "transform"
-        and node.plugin == "llm"
-        and bool(llm_queries_without_prompt(node.options))
+        node.id == site.component_id and node.node_type == "transform" and node.plugin == "llm" and llm_prompt_missing(node.options)
         for node in state.nodes
     )
 

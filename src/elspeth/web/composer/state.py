@@ -4639,6 +4639,20 @@ def llm_system_prompt_supplied(options: Mapping[str, Any]) -> bool:
     return not _prompt_role_is_unsupplied(options.get("system_prompt"))
 
 
+@observation_boundary(
+    tier=3,
+    source="web-authored llm node options mapping (untrusted prompt_template and queries values)",
+    source_param="options",
+    suppresses=("R1",),
+    invariant="returns whether the step, or one of its well-formed queries, has no prompt to send; never raises",
+)
+def llm_prompt_missing(options: Mapping[str, Any]) -> bool:
+    """Whether a prompt is still to be written: no common one, and no query or a query without its own."""
+    if llm_common_prompt_supplied(options):
+        return False
+    return not _well_formed_query_entries(options.get("queries")) or bool(llm_queries_without_own_prompt(options))
+
+
 def llm_queries_without_prompt(options: Mapping[str, Any]) -> tuple[str, ...]:
     """The queries for which nothing could be sent to the model: no prompt of their own and none to fall back on.
 

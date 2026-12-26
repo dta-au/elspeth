@@ -32,7 +32,6 @@ from elspeth.web.composer.source_demand import (
     source_data_contract_artifact_hash,
     stamp_source_options_with_guarantees,
 )
-from elspeth.web.composer.state import llm_queries_without_prompt
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PENDING_INTERPRETATION_AUTHORING_TEXT,
@@ -44,6 +43,7 @@ from elspeth.web.interpretation_state import (
     InterpretationRequirement,
     approved_prompt_artifact_hash_from_options,
     current_source_data_contract_demand,
+    llm_prompt_review_refusal,
     model_choice_artifact_hash,
     multi_query_prompt_surface_from_options,
     parse_interpretation_requirements,
@@ -194,22 +194,9 @@ def _find_llm_transform_node(
             node["options"] if "options" in node else None,
             message=f"{context}: node {affected_node_id!r} has no options mapping",
         )
-        if multi_query_prompt_surface_from_options(options) is not None:
-            unprompted = llm_queries_without_prompt(options)
-            if unprompted:
-                raise InterpretationPlaceholderConsumedError(
-                    f"{context}: node {affected_node_id!r} has no prompt for {', '.join(repr(name) for name in unprompted)}"
-                )
-            approved_prompt_artifact_hash_from_options(options)
-            return node
-        prompt_value = options["prompt_template"] if "prompt_template" in options else None
-        prompt_marker = is_widened_blob_ref(deep_thaw(prompt_value))
-        if type(prompt_value) is not str and (prompt_marker is None or prompt_marker.mode != "inline_content"):
-            raise InterpretationPlaceholderConsumedError(f"{context}: node {affected_node_id!r} options.prompt_template is not a string")
-        if not prompt_value:
-            raise InterpretationPlaceholderConsumedError(
-                f"{context}: node {affected_node_id!r} must declare non-empty options.prompt_template"
-            )
+        refusal = llm_prompt_review_refusal(options)
+        if refusal is not None:
+            raise InterpretationPlaceholderConsumedError(f"{context}: node {affected_node_id!r} {refusal}")
         return node
     raise InterpretationNodeMissingError(f"{context}: node {affected_node_id!r} is not present in the composition state's nodes")
 
