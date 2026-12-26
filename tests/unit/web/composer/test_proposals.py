@@ -287,7 +287,7 @@ def test_named_inputs_and_mixed_processing_nodes() -> None:
             },
             "nodes": [
                 {"id": "t", "node_type": "transform", "input": "first_rows", "on_error": "discard"},
-                {"id": "g", "node_type": "gate", "input": "second_rows"},
+                {"id": "g", "node_type": "gate", "input": "second_rows", "on_error": "discard"},
                 {"id": "c", "node_type": "collector", "input": "union"},
             ],
             "edges": [],

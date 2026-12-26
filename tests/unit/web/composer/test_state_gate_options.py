@@ -93,7 +93,7 @@ def _gate_arguments(options: dict[str, Any]) -> dict[str, Any]:
         "plugin": None,
         "input": "rows",
         "on_success": None,
-        "on_error": None,
+        "on_error": "discard",
         "options": options,
         "condition": "row['x'] > 1",
         "routes": {"true": "main", "false": "main"},

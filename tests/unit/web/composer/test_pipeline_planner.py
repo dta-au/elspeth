@@ -11303,6 +11303,7 @@ def _pipeline_with_constant_gate(data_dir: Path) -> dict[str, Any]:
         {
             "id": "split",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "rows",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},

@@ -572,10 +572,13 @@ def _require_ordinary_failure_choice(
     entry: Mapping[str, Any],
     *,
     field: Literal["on_error", "on_write_failure"],
-    location: Literal["transforms.item", "aggregations.item", "sinks.item"],
+    location: Literal["transforms.item", "aggregations.item", "gates.item", "sinks.item"],
 ) -> str:
     """Admit an explicit ordinary route without echoing authored identifiers."""
-    message = f"{location}.{field} requires an explicit non-empty failure choice: 'discard' or an eligible named route"
+    if location == "gates.item":
+        message = "gates.item.on_error requires a sink name to keep rows the gate cannot route or 'discard' to drop them."
+    else:
+        message = f"{location}.{field} requires an explicit non-empty failure choice: 'discard' or an eligible named route"
     value = entry.get(field)
     if type(value) is not str:
         raise RuntimeYamlImportError(message)
@@ -820,7 +823,7 @@ def _nodes_from_runtime_list(section: Any, section_name: str, node_type: NodeTyp
                     plugin=None,
                     input=_require_str(entry, "input", path),
                     on_success=None,
-                    on_error=_optional_str(entry, "on_error"),
+                    on_error=_require_ordinary_failure_choice(entry, field="on_error", location="gates.item"),
                     options={},
                     condition=_require_str(entry, "condition", path),
                     routes=_string_mapping(routes, f"{path}.routes") if routes is not None else None,

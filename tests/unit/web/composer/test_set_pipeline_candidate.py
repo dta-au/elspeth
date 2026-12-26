@@ -210,10 +210,7 @@ def test_frozen_output_keeps_gate_order_for_its_admitted_presence(
     assert events == expected
 
 
-def test_omitted_on_error_refuses_transform_and_aggregation_but_preserves_gate_fail_fast(
-    tmp_path: Path,
-) -> None:
-    """Conditional admission requires ordinary choices without altering gates."""
+def test_omitted_on_error_refuses_transform_aggregation_and_gate(tmp_path: Path) -> None:
     transform_args = _linear_args(tmp_path)
     del transform_args["nodes"][0]["on_error"]
     candidate = build_set_pipeline_candidate(transform_args, _empty_state(), _trained_context(data_dir=tmp_path))
@@ -229,10 +226,11 @@ def test_omitted_on_error_refuses_transform_and_aggregation_but_preserves_gate_f
     assert candidate.result.validation.errors[0].error_code == "failure_route_required"
 
     gate_args = _gate_args(tmp_path)
-    assert "on_error" not in gate_args["nodes"][0]
+    del gate_args["nodes"][0]["on_error"]
     candidate = build_set_pipeline_candidate(gate_args, _empty_state(), _trained_context(data_dir=tmp_path))
-    assert candidate.acceptable is True
-    assert candidate.result.updated_state.nodes[0].on_error is None
+    assert candidate.acceptable is False
+    assert not candidate.result.updated_state.nodes
+    assert candidate.result.validation.errors[0].error_code == "failure_route_required"
 
 
 def test_rejected_candidate_reports_only_the_real_error_not_stale_state(tmp_path: Path) -> None:
@@ -1694,6 +1692,7 @@ def _fork_coalesce_args(tmp_path: Path) -> dict[str, Any]:
             # mirrors that (elspeth-2ed41f0a4a).
             "id": "fork_gate",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "rows",
             "condition": "'all'",
             "routes": {"all": "fork"},
@@ -1740,6 +1739,7 @@ def _gate_args(tmp_path: Path) -> dict[str, Any]:
         {
             "id": "threshold",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "rows",
             "condition": "row['score'] >= 0.5",
             "routes": {"true": "high", "false": "low"},
@@ -1923,8 +1923,8 @@ _EXPECTED_STATE_HASHES = {
     "named_multi_source_queue": "965e2b3991d2347b633baf4e54e71e37995c10bc386356b547b7a207f8b65f9c",
     # Structural coalesces carry no plugin options; the gate is named
     # fork_gate because the bare token "fork" is reserved.
-    "fork_coalesce": "21fef020c5ef5d8c9d9b5319446795a57c257ef366d6ddb1c63cfee24d5a4315",
-    "gate": "c0380bca12a88112057ce36547ab39547eb691c03a8751e27f2371593b5abb9e",
+    "fork_coalesce": "1ddeec3f4651913bbcfab572e27851f9f8311810e7b00fe22bc3aea687f52f39",
+    "gate": "412ce2cb0a7df019adf8d99f34f9e5a9efd2c9502117b8d96102a2e4ce4f6c40",
     "aggregation": "427cde0492596be8a65cf854e3183de0c868f31fb7a24884d4bd86963fbb22cd",
     # Re-pinned 2026-09-14: the multi-query llm node's staged prompt review now
     # drafts the rendered prompt SURFACE (per-query templates, system prompt,

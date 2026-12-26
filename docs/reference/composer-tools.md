@@ -350,7 +350,7 @@ row unions, queues, or collectors.
 | `routing_only` | boolean | No | Default `false`. `true` changes only `input`, `on_success` and `on_error` of an existing transform; see below. |
 | `plugin` | string | No | Plugin name. Required for transforms, aggregations, and collectors. Null for gates, coalesces, row unions, and queues. |
 | `on_success` | string | No | Output connection name. Required for transforms, row unions, and collectors. Null for gates and queues. |
-| `on_error` | string | For new transforms/aggregations | Explicit `"discard"` or an eligible named route. An update may omit it to preserve the same node kind's choice. New gates omit it for fail-fast; gate updates preserve an omitted prior choice and clear to fail-fast with null. Collectors reject this field because failures are whole-group verdicts. |
+| `on_error` | string | For new transforms, aggregations and gates | Choose `"discard"` or an eligible named route. Omit it on update only to keep an existing choice for the same node kind. Collectors reject this field because failures are whole-group verdicts. |
 | `options` | object | No | Plugin-specific configuration |
 | `condition` | string | No | Gate expression (gates only) |
 | `routes` | object | No | Gate route mapping to a sink name, downstream connection name, `"fork"`, or virtual `"discard"` target, e.g. `{"true": "sink_name", "false": "discard"}` (gates only) |
@@ -376,7 +376,7 @@ row unions, queues, or collectors.
 | Type | Required fields | Key behaviour |
 |------|----------------|---------------|
 | `transform` | `plugin`, `on_success` | Processes rows, emits to `on_success` |
-| `gate` | `condition`, `routes` | Evaluates condition, routes by result; optional `on_error` handles row-scoped evaluation failures |
+| `gate` | `condition`, `routes`, `on_error` | Uses `on_error` when evaluation fails, the route is unknown, or the result is neither a boolean nor text. |
 | `aggregation` | `plugin` | Batches rows until trigger fires |
 | `coalesce` | `branches`, `policy` | Waits according to `policy`, then merges correlated branch payloads according to `merge` |
 | `row_union` | `branches`, `on_success` | A plugin-free, fixed `require_all` N-to-N barrier that releases every original row unchanged in declared branch order |
@@ -531,7 +531,9 @@ Apply a shallow merge-patch to an output's options.
 
 ### `set_pipeline`
 
-Atomically replace the entire pipeline in one call.
+Atomically replace the entire pipeline in one call. Supply `on_error` for every transform, aggregation and gate, even when replacing a node with the same ID.
+
+To repair a saved draft with no gate error choice, call `upsert_node` with the gate's existing ID, node type, input, condition, routes and any fork targets. Add `on_error` with a declared sink name to keep failed rows or `discard` to drop them. Ask the user if the choice is unclear.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

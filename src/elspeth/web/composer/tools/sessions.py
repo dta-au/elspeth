@@ -1009,7 +1009,7 @@ def _build_set_pipeline_candidate(
         if route is not None:
             source_failure_routes[name] = route
     for index, node in enumerate(validated.nodes):
-        if node.node_type in ("transform", "aggregation"):
+        if node.node_type in ("transform", "aggregation", "gate"):
             route = _required_choice(
                 supplied_failure_route(node.on_error) if "on_error" in node.model_fields_set else OmittedFailureRoute(),
                 field="on_error",
@@ -2155,7 +2155,7 @@ def _build_set_pipeline_candidate(
             plugin=n.plugin,
             input=n.input,
             on_success=n.on_success,
-            on_error=node_failure_routes[node_index].value if nt in ("transform", "aggregation") else n.on_error,
+            on_error=node_failure_routes[node_index].value if nt in ("transform", "aggregation", "gate") else n.on_error,
             options=canonical_node_options[node_index],
             condition=n.condition,
             routes=n.routes,
@@ -2714,9 +2714,9 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                                 "Node-level error policy (transform/aggregation/gate): 'discard' or a declared sink "
                                 "name. A transform or gate inside a valid bound region may instead divert loss to that "
                                 "enclosing region's closer; aggregations cannot. Arbitrary processing inputs are forbidden. "
-                                "Transforms/aggregations require an explicit non-empty choice; full replacement "
-                                "does not reuse prior choices. For a gate it covers row expression-evaluation errors and is authored on the "
-                                "node, never as an edge; omit it to preserve fail-fast behavior. A failed aggregation batch applies this policy to every buffered row; discard records quarantine outcomes."
+                                "Transforms, aggregations and gates require an explicit choice on every replacement. "
+                                "Set it on the gate, never as an edge, for evaluation failures, unknown routes or results other than booleans or text. "
+                                "A failed aggregation batch applies this policy to every buffered row. Discard records quarantine outcomes."
                             ),
                         },
                         "options": {

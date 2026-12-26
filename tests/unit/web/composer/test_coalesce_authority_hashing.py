@@ -432,7 +432,7 @@ def test_restore_accepts_any_json_branch_value(node_type: str, value: object) ->
 
 _LOOP_SOURCE = {"plugin": "csv", "on_success": "rows", "options": {"path": "x.csv", "schema": {"mode": "observed"}}}
 _LOOP_OUTPUTS = [{"sink_name": "out", "plugin": "json", "options": {"path": "o.json", "schema": {"mode": "observed"}}}]
-_LOOP_GATE = {"id": "g", "node_type": "gate", "input": "rows", "condition": "True", "fork_to": ["zb", "ab"]}
+_LOOP_GATE = {"id": "g", "node_type": "gate", "input": "rows", "condition": "True", "fork_to": ["zb", "ab"], "on_error": "discard"}
 
 
 def _loop_pipeline(node: dict[str, Any]) -> dict[str, Any]:
