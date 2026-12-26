@@ -44,7 +44,10 @@ or an image.
 
   Web import refuses a YAML file with a missing gate choice. The message
   names `gates.item.on_error` and gives both choices.
-
+- **Names that differ only in capitals are refused.** Two sources `Orders` and `orders`, two outputs, two queues or two
+  settings that a run reads as one name stop the file or pipeline before it starts. The message names both; rename or
+  remove one. Earlier releases kept only the later of the two without a message, and a file with two such queues ran.
+  Check earlier runs of such a pipeline: rows of one source may be missing, or rows may be in the other output's file.
 - **Only the settings file you name is read.** A `<name>.local.yaml` and a `dynaconf_hooks.py` beside it were used without
   a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
   place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
