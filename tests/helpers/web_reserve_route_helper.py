@@ -89,9 +89,9 @@ def code_for(tree, owners):
 
 
 GRAMMARS = {
-    "_handle_convergence_error": "a0d2db5fee6c73947cd8e27552709d0011ff85be7288fd2056a0ba345783cf85",
-    "_handle_plugin_crash": "e13c7a5de21fca16b7da29fcc2494640a237743894fd2bdb945fe6f53831f081",
-    "_handle_runtime_preflight_failure": "083b4c3a1f2fc1cbbd5a82bd1401613e30ccb1f18fea2013d53dd09b39d4b900",
+    "_handle_convergence_error": "86a5dc2e4ec83fbc5187bd1a3879f3bea533cd02c61504ded2beeff091b85fdf",
+    "_handle_plugin_crash": "736bc091d8918471df8ebe9968672f556e5a2cef9ede5584421651a7d2a08c2a",
+    "_handle_runtime_preflight_failure": "0011e2e22ab47027a10cf7388f367d65a0d6caa9fbc72cf8cbca1baeaeb1d233",
     "_run_composer_turn": "9425c5a269836e2af72e5dc67cf3db3307a4cac2932b9332d33c8c033f937b25",
 }
 IMPORT_GRAMMARS = {

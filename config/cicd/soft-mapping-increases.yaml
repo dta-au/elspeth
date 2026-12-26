@@ -445,7 +445,6 @@ owed:
       - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:source', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:sources', form: 'erasure:nested Any', boundary: false, count: 2}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData.__post_init__', position: 'param:source', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_recovery_partial_state_response', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:edges', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:metadata', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:nodes', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -471,16 +470,11 @@ owed:
       - {file: src/elspeth/web/sessions/routes/composer/proposals.py, context: '_inline_blob_content_for_proposal', position: 'param:arguments', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/composer/proposals.py, context: 'accept_composition_proposal', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionProposalResponse', position: 'annassign:arguments_redacted_json', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The payload of a proposal creation event.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/sessions/mutation_capabilities.py, context: '_SessionComposerMutations.create_pipeline_composition_proposal', position: 'param:payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: One row or connection of the session database, a known library type.
     closes_with: The typing of the session, preference and review records.
     sites:
       - {file: src/elspeth/web/sessions/mutation_capabilities.py, context: '_SessionComposerMutations._validated_blob_effect_receipt', position: 'param:proposal_row', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/mutation_capabilities.py, context: '_SessionComposerMutations._validated_blob_effect_receipt', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/proposal_blob_effects.py, context: 'record_applied_blob_proposal_effect', position: 'param:conn', form: 'erasure:Any', boundary: false, count: 1}
   - data: 'Stored composition state: the sources column holds CompositionSourcePayload records that ELSPETH wrote.'
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -525,19 +519,6 @@ owed:
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.get_prompt_review_snapshot', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/interpretation.py, context: 'register_interpretation_routes.get_interpretation_prompt_snapshot', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_prompt_review_snapshot', position: 'cast', form: 'Mapping[str, Any]', boundary: false, count: 1}
-  - data: The settings and the secret service that the runtime check needs.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_handle_convergence_error', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_handle_convergence_error', position: 'param:settings', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_handle_plugin_crash', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_handle_plugin_crash', position: 'param:settings', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_handle_runtime_preflight_failure', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_handle_runtime_preflight_failure', position: 'param:settings', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_runtime_preflight_for_state', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_runtime_preflight_for_state', position: 'param:settings', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_state_data_from_composer_state', position: 'param:secret_service', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_state_data_from_composer_state', position: 'param:settings', form: 'erasure:Any', boundary: false, count: 1}
   - data: The base of a pipeline proposal.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -738,11 +719,6 @@ owed:
       - {file: src/elspeth/web/composer/received_arguments.py, context: 'ReviewedPipelineArguments.of_accepted_candidate', position: 'param:arguments', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/received_arguments.py, context: 'ReviewedPipelineArguments.to_wire', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/received_arguments.py, context: 'ReviewedPipelineArguments.to_wire', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: A statement of the database library.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/preferences/service.py, context: 'PreferencesService.update_composer_preferences._sync', position: 'annassign:stmt', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/preferences/service.py, context: '_select_preferences_for_user', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
   - data: A value that every caller already holds with its type.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -2914,9 +2890,6 @@ reasons:
   - reason: The stored value that was refused, kept for the operator; it is broken, so it has no type.
     sites:
       - {file: src/elspeth/web/preferences/service.py, context: 'CorruptPreferencesError.__init__', position: 'param:bad_value', form: 'erasure:object', boundary: false, count: 1}
-  - reason: 'The one converter: a database row goes in, ComposerPreferences comes out.'
-    sites:
-      - {file: src/elspeth/web/preferences/service.py, context: 'PreferencesService._row_to_prefs', position: 'param:row', form: 'erasure:Any', boundary: false, count: 1}
   - reason: Raw column value before it is parsed; text, None or a wrong type that is refused here.
     sites:
       - {file: src/elspeth/web/preferences/service.py, context: '_decode_tutorial_completed_at', position: 'param:raw_value', form: 'erasure:object', boundary: false, count: 1}

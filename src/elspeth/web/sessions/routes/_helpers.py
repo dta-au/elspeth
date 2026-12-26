@@ -19,7 +19,7 @@ from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -218,6 +218,10 @@ from elspeth.web.sessions.schemas import (
     UpdateSessionRequest,
     ValidationEntryResponse,
 )
+
+if TYPE_CHECKING:
+    from elspeth.web.config import WebSettings
+    from elspeth.web.secrets.service import ScopedSecretResolver
 
 slog = structlog.get_logger()
 
@@ -1207,10 +1211,10 @@ def merge_composer_meta_updates(
     return merged
 
 
-def _recovery_partial_state_response(state: CompositionStateRecord) -> dict[str, Any]:
-    """Serialize the persisted recovery state, including its server identity."""
+def _recovery_partial_state_response(state: CompositionStateRecord) -> CompositionStateResponse:
+    """Return the persisted recovery state, including its server identity."""
 
-    return _state_response(state).model_dump(mode="json")
+    return _state_response(state)
 
 
 def _interpretation_event_response(event: InterpretationEventRecord) -> InterpretationEventResponse:
@@ -1968,8 +1972,8 @@ def _composer_persisted_validation(
 async def _runtime_preflight_for_state(
     state: CompositionState,
     *,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     user_id: str | None,
     session_id: str | UUID,
     plugin_snapshot: PluginAvailabilitySnapshot,
@@ -2889,8 +2893,8 @@ async def composer_progress_sink_for_lease(
 async def _state_data_from_composer_state(
     state: CompositionState,
     *,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     user_id: str | None,
     session_id: str | UUID,
     plugin_snapshot: PluginAvailabilitySnapshot,
@@ -3360,8 +3364,8 @@ async def _handle_convergence_error(
     user_id: str,
     log_prefix: str,
     llm_composition_state_id: UUID | None,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     plugin_snapshot: PluginAvailabilitySnapshot,
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
@@ -3505,7 +3509,7 @@ async def _handle_convergence_error(
                     required_work=partial_sql,
                 )
             persisted_state_id = partial_record.id
-            response_body["partial_state"] = _recovery_partial_state_response(partial_record)
+            response_body["partial_state"] = _recovery_partial_state_response(partial_record).model_dump(mode="json")
         except SQLAlchemyError as save_err:
             if required_audit:
                 required_state_failure = save_err
@@ -3570,8 +3574,8 @@ async def _handle_plugin_crash(
     user_id: str,
     log_prefix: str,
     llm_composition_state_id: UUID | None,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     plugin_snapshot: PluginAvailabilitySnapshot,
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
@@ -3689,7 +3693,7 @@ async def _handle_plugin_crash(
                     required_work=partial_sql,
                 )
             persisted_state_id_pc = partial_record.id
-            response_body["partial_state"] = _recovery_partial_state_response(partial_record)
+            response_body["partial_state"] = _recovery_partial_state_response(partial_record).model_dump(mode="json")
         except SQLAlchemyError as save_err:
             if required_audit:
                 required_state_failure = save_err
@@ -3766,8 +3770,8 @@ async def _handle_runtime_preflight_failure(
     user_id: str,
     log_prefix: str,
     llm_composition_state_id: UUID | None,
-    settings: Any,
-    secret_service: Any | None,
+    settings: WebSettings,
+    secret_service: ScopedSecretResolver | None,
     plugin_snapshot: PluginAvailabilitySnapshot,
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
@@ -3964,7 +3968,7 @@ async def _handle_runtime_preflight_failure(
                     required_work=partial_sql,
                 )
             persisted_state_id_rpf = partial_record.id
-            response_body["partial_state"] = _recovery_partial_state_response(partial_record)
+            response_body["partial_state"] = _recovery_partial_state_response(partial_record).model_dump(mode="json")
         except SQLAlchemyError as save_err:
             if required_audit:
                 required_state_failure = save_err

@@ -1118,7 +1118,7 @@ files:
   src/elspeth/web/sessions/interpretation_validation.py:
     dict[str, object]: 1
   src/elspeth/web/sessions/mutation_capabilities.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 3
   src/elspeth/web/sessions/operation_receipts.py:
     dict[str, Any]: 1
   src/elspeth/web/sessions/pending_interpretation.py:
@@ -1146,7 +1146,6 @@ files:
     Mapping[str, object]: 2
   src/elspeth/web/sessions/routes/_helpers.py:
     Mapping[str, Any]: 3
-    dict[str, Any]: 1
     mapping[str, JsonValue]: 2
   src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:
     Mapping[str, object]: 3
@@ -1176,14 +1175,14 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 647
+  Mapping[str, Any]: 646
   Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
   PluginOptions: 1
   UnparsedObject: 6
   boundary: 69
-  dict[str, Any]: 816
+  dict[str, Any]: 815
   dict[str, object]: 382
   mapping[str, JsonValue]: 214
   mapping[str, wider Any]: 18
-  soft: 2227
+  soft: 2225
