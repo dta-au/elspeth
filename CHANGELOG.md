@@ -863,7 +863,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   answer, its file or the common prompt. An API client gets the same list from
   `POST /api/sessions/{id}/state/yaml/missing-files` and sends `inline_blob_bindings` or the new
   `common_prompt_queries`. Without them the import answers 400 `import_prompt_files_missing`. The export's comment line
-  now names the options that held a file. An export of an earlier release names only the step.
+  now names the options that held a file. A line without that list names only the step.
+  Both the check and the import refuse a line that names a missing step.
 - A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
   that order. Both had the order of the names, so the copy could compute other values than the original.
 - A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and

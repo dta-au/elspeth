@@ -7,12 +7,53 @@
 # Scope entries ending in '/' name directories. Others are filename prefixes.
 scope:
   - src/elspeth/web/composer/
+  - src/elspeth/web/interpretation_state.py
   - src/elspeth/web/sessions/
   - src/elspeth/web/execution/
   - src/elspeth/composer_mcp/
   - src/elspeth/web/shareable_reviews/
   - src/elspeth/contracts/composer
 reasons:
+  - file: src/elspeth/web/composer/state.py
+    context: llm_common_prompt_supplied
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks the common prompt in step options written by the planner or in YAML.
+      The review writer supplies options from a stored node record.
+  - file: src/elspeth/web/composer/state.py
+    context: llm_queries_without_own_prompt
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks list and mapping query templates in planner or YAML step options,
+      including the stored options the review writer supplies.
+  - file: src/elspeth/web/composer/state.py
+    context: llm_queries_without_prompt
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks which queries lack both prompts in planner or YAML step options.
+      The draft and the review writer use the same check on the stored options.
+  - file: src/elspeth/web/interpretation_state.py
+    context: llm_prompt_review_refusal
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks that the prompts in planner or YAML step options can be reviewed.
+      The event writer has the options of a stored node record without a NodeSpec.
   - file: src/elspeth/web/sessions/schemas.py
     context: RevertStateRequest._parse_expected_head
     position: param:value

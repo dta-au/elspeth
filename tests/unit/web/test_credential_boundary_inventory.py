@@ -69,6 +69,9 @@ _FREE_TEXT_DISPOSITIONS = {
     "src/elspeth/web/preferences/models.py:UpdateComposerPreferencesRequest.tutorial_source_data_hash": "structural_identifier",
     "src/elspeth/web/secrets/schemas.py:CreateSecretRequest.name": "managed_secret_channel",
     "src/elspeth/web/secrets/schemas.py:CreateSecretRequest.value": "managed_secret_channel",
+    # Parsed in memory and answered to the same user; the import scans the text where it enters.
+    "src/elspeth/web/sessions/routes/composer/state.py:ImportMissingFilesRequest.yaml": "parsed_not_persisted",
+    "src/elspeth/web/sessions/routes/composer/state.py:ImportStateYamlRequest.common_prompt_queries": "structural_identifier",
     "src/elspeth/web/sessions/routes/composer/state.py:ImportStateYamlRequest.yaml": "parsed_state_guard",
     "src/elspeth/web/sessions/routes/composer/state.py:InlineBlobBindingRequest.blob_id": "structural_identifier",
     "src/elspeth/web/sessions/routes/composer/state.py:SourceBlobRowsBindingRequest.blob_ids": "structural_identifier",
@@ -173,6 +176,7 @@ def test_every_scoped_request_free_text_field_has_a_closed_disposition() -> None
         "inherited_model_guard",
         "managed_secret_channel",
         "model_guard",
+        "parsed_not_persisted",
         "parsed_state_guard",
         "private_acceptance_probe",
         "provider_boundary_guard",
@@ -180,6 +184,16 @@ def test_every_scoped_request_free_text_field_has_a_closed_disposition() -> None
         "server_configuration_probe",
         "structural_identifier",
         "unused_not_persisted",
+    }
+
+
+def test_only_the_missing_files_check_is_parsed_without_being_stored() -> None:
+    """The kind is true only for a field whose own test shows that its text stays nowhere.
+
+    For this field: test_missing_files_check_neither_stores_nor_logs_the_document.
+    """
+    assert {field for field, kind in _FREE_TEXT_DISPOSITIONS.items() if kind == "parsed_not_persisted"} == {
+        "src/elspeth/web/sessions/routes/composer/state.py:ImportMissingFilesRequest.yaml"
     }
 
 
@@ -673,6 +687,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/routes/composer/state.py:_surface_reverted_interpretation_reviews._state_from_record": "interpretation_internal",
     "src/elspeth/web/sessions/routes/composer/state.py:get_current_state._state_from_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/composer/state.py:get_state_yaml._state_from_record": "authenticated_state_response",
+    "src/elspeth/web/sessions/routes/composer/state.py:list_files_missing_from_import.composition_state_from_runtime_yaml": "read_only_diagnostics",
     "src/elspeth/web/sessions/routes/composer/state.py:seed_state_from_runtime_yaml.composition_state_from_runtime_yaml": "direct_state_guard",
     "src/elspeth/web/sessions/routes/workflow/inspect.py:create_workflow_inspect_router.inspect_workflow_state.state_from_committed_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.fork_entry.composition_state_from_runtime_yaml": "direct_state_guard",

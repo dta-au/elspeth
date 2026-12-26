@@ -32,6 +32,18 @@ it("same-session import refreshes its current session and validation", async () 
   await waitFor(() => expect(validate).toHaveBeenCalledWith(sid, { expectedVersion: 2 }));
   expect(validate).toHaveBeenCalledTimes(1);
 });
+it("can be used again when the check answers after the sign-in changed, and imports nothing", async () => {
+  let release!: (value: api.ImportMissingFiles) => void;
+  vi.mocked(api.listFilesMissingFromImport).mockReturnValue(new Promise((resolve) => { release = resolve; }));
+  render(<ImportYamlModal onClose={vi.fn()} />);
+  fireEvent.change(screen.getByLabelText(/pipeline yaml/i), { target: { value: yaml } });
+  await waitFor(() => expect(screen.getByRole("button", { name: /^import$/i })).toBeEnabled());
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^import$/i })); });
+  expect(screen.queryByRole("button", { name: /^import$/i })).not.toBeInTheDocument();
+  await act(async () => { advanceAuthGeneration(); release({ sources: [], prompts: [], outputs: [], steps_without_names: [] }); });
+  expect(screen.getByRole("button", { name: /^import$/i })).toBeEnabled();
+  expect(api.importCompositionYaml).not.toHaveBeenCalled();
+});
 it.each(["session", "auth"])("a held import cannot publish or reselect after %s ownership changes", async (change) => {
   let release!: (value: typeof result) => void;
   vi.mocked(api.importCompositionYaml).mockReturnValue(new Promise((resolve) => { release = resolve; }));

@@ -363,14 +363,14 @@ def _backend_surface_args_for_site(
     if site.kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
         if not is_llm_transform:
             return None
+        if llm_prompt_review_refusal(options) is not None:
+            # A missing prompt leaves nothing to approve yet: see _site_waits_for_prompt.
+            return None
         review_draft = prompt_review_draft_from_options(options)
         if not review_draft:
             raise InvariantError(
                 "_auto_surface_prompt_template_reviews: prompt-template interpretation site lost its non-empty prompt surface"
             )
-        if llm_prompt_review_refusal(options) is not None:
-            # A query without a prompt leaves nothing to approve yet: see _site_waits_for_prompt.
-            return None
         # The writer requires exactly one matching pending requirement. A
         # requirement-free legacy site cannot become a resolvable card.
         if not _has_pending_prompt_template_requirement(options, user_term=site.user_term):
@@ -441,7 +441,7 @@ def _site_waits_for_prompt(state: CompositionState, site: InterpretationReviewSi
     if site.kind not in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
         return False
     return any(
-        node.id == site.component_id and node.node_type == "transform" and node.plugin == "llm" and llm_prompt_missing(node.options)
+        node.id == site.component_id and node.node_type == "transform" and node.plugin == "llm" and llm_prompt_missing(node)
         for node in state.nodes
     )
 

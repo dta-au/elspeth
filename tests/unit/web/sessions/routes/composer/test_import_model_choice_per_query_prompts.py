@@ -8,6 +8,7 @@ writer can write it: when the step has all its prompts.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,7 +24,9 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.interpretation_surfacing import (
     _backend_surface_args_for_site,
     surface_pending_interpretation_reviews_for_state,
+    unsurfaceable_pending_interpretation_review_sites,
 )
+from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import InterpretationReviewPending, interpretation_sites, materialize_state_for_execution
 from elspeth.web.sessions.converters import state_from_record
@@ -130,6 +133,37 @@ def test_the_check_and_the_writer_give_one_answer(node_options: str, complete: b
         writable = False
 
     assert (offered, writable) == ({complete}, complete)
+
+
+def test_review_guard_accepts_a_prompt_in_each_query_without_a_common_prompt() -> None:
+    from elspeth.web.composer.tools.sessions import _assert_affected_component
+
+    state = composition_state_from_runtime_yaml(_own_model_yaml(OWN_PROMPTS))
+    site = next(site for site in interpretation_sites(state) if site.kind is InterpretationKind.LLM_PROMPT_TEMPLATE)
+    draft = _assert_affected_component(state, NODE, site.kind, site.user_term)
+    assert draft is not None and "ONE" in draft and "TWO" in draft
+
+
+def test_a_pending_prompt_review_waits_when_its_prompt_is_removed() -> None:
+    """The review row of a single-prompt step stays; no card is offered and nothing raises until a prompt is back."""
+    state = composition_state_from_runtime_yaml(_own_model_yaml(COMMON))
+    node = next(node for node in state.nodes if node.id == NODE)
+    reviewed = _options_with_default_prompt_template_review(node_id=NODE, plugin="llm", options=node.options)
+    emptied = state.with_node(replace(node, options={**reviewed, "prompt_template": None}))
+    sites = [site for site in interpretation_sites(emptied) if site.kind is InterpretationKind.LLM_PROMPT_TEMPLATE]
+    assert len(sites) == 1
+
+    assert _backend_surface_args_for_site(emptied, sites[0]) is None
+    assert unsurfaceable_pending_interpretation_review_sites(emptied) == ()
+
+
+@pytest.mark.asyncio
+async def test_an_import_with_a_prompt_that_is_not_text_says_so(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    session_id = await env.session()
+    response = await _import(env, session_id, _own_model_yaml(NOT_TEXT))
+    assert response.status_code == 400, response.text
+    assert "Every prompt of such a step must be text" in response.json()["detail"]
 
 
 @pytest.mark.asyncio

@@ -43,7 +43,8 @@ function wiringSlots(state: CompositionState | null, blob: BlobMetadata, blobs: 
     const withSystem = slots.some((slot) => slot.fieldPath === "system_prompt")
       ? slots : [...slots, { fieldPath: "system_prompt", value: undefined }];
     const commonPrompt = node.options.prompt_template;
-    const hasCommonPrompt = commonPrompt !== undefined && commonPrompt !== null && commonPrompt !== "";
+    // A blank text is no prompt, as the server's draft check says.
+    const hasCommonPrompt = typeof commonPrompt === "string" ? commonPrompt.trim() !== "" : commonPrompt !== undefined && commonPrompt !== null;
     return withSystem.map((slot): WiringSlot => {
       const marker = inlineContentMarker(slot.value);
       const markerFile = marker ? blobs.find((file) => file.id.toLowerCase() === marker.blobId.toLowerCase()) : undefined;

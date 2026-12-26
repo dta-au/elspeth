@@ -49,12 +49,14 @@ describe("FileWiringPad", () => {
     const lost = { nodes: [
       { id: "lost", plugin: "llm", options: { queries: { q01: { input_fields: {} } } } },
       { id: "shared", plugin: "llm", options: { prompt_template: "Common.", queries: { q02: { input_fields: {} } } } },
+      { id: "blank", plugin: "llm", options: { prompt_template: " \n", queries: { q03: { input_fields: {} } } } },
     ] } as unknown as CompositionState;
     const onConnect = vi.fn();
     render(<FileWiringPad blob={blob} state={lost} blobs={[blob]} listComplete disabledReason={null} onConnect={onConnect} onClose={vi.fn()} />);
     const user = userEvent.setup();
     expect(within(step("lost")).getByRole("checkbox", { name: /query q01.*Not connected/ })).toBeEnabled();
     expect(within(step("shared")).getByRole("checkbox", { name: /query q02.*Uses the step's common prompt/ })).toBeEnabled();
+    expect(within(step("blank")).getByRole("checkbox", { name: /query q03.*Not connected/ })).toBeEnabled();
     await user.click(within(step("lost")).getByRole("checkbox", { name: /query q01/ }));
     await user.click(screen.getByRole("button", { name: "Connect selected prompts" }));
     expect(onConnect.mock.calls[0][0]).toContain('"node:lost.options.queries.q01.template"');

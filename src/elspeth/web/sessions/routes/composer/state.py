@@ -36,6 +36,7 @@ from elspeth.web.composer.state import (
     CompositionRestoreError,
     CompositionState,
     NodeSpec,
+    OutputSpec,
     SourceSpec,
     llm_common_prompt_supplied,
     llm_queries_without_own_prompt,
@@ -431,6 +432,10 @@ def _source_options_reference_blob_storage(options: Mapping[str, Any], *, data_d
     return False
 
 
+def _unusable_source_path(source_name: str) -> HTTPException:
+    return HTTPException(status_code=400, detail=f"Source '{source_name}' has a path that no file can have.")
+
+
 # Exporter-authored marker line (see yaml_generator's
 # PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX — the prefix bytes are the
 # shared authority). Source names are runtime-valid component ids, so the
@@ -469,7 +474,7 @@ IMPORT_PROMPT_FILES_MISSING_CODE = "import_prompt_files_missing"
     source_param="yaml_text",
     suppresses=("R5",),
     invariant=(
-        "returns, for each step a marker line names, the option paths that line lists, or None when it lists none "
+        "returns, for each step a marker line names, the option paths its lines list, or None when one of them lists none "
         "or its list is not a JSON list of strings; text without marker lines yields an empty mapping; never raises"
     ),
 )
@@ -487,9 +492,11 @@ def _redaction_marker_node_options(yaml_text: str) -> dict[str, frozenset[str] |
                 parsed = json.loads(listed)
             except (ValueError, RecursionError):
                 parsed = None
-            if isinstance(parsed, list) and all(isinstance(path, str) for path in parsed):
+            if isinstance(parsed, list) and parsed and all(isinstance(path, str) for path in parsed):
                 options = frozenset(_EXPORTED_LIST_POSITION_RE.sub(r".\1", path) for path in parsed)
-        marked[node_id] = options
+        # Several lines for one step add up; a line that does not say which options leaves the step unknown.
+        earlier = marked.get(node_id, frozenset())
+        marked[node_id] = None if options is None or earlier is None else earlier | options
     return marked
 
 
@@ -534,17 +541,17 @@ class ImportMissingFilesResponse(BaseModel):
     steps_without_names: list[str]
 
 
-def _option_at(options: Mapping[str, Any], option_path: str) -> object:
-    """The value at a dotted option path, or ``None`` where the document has nothing."""
-    value: object = options
+def _has_option_at(spec: NodeSpec | OutputSpec, option_path: str) -> bool:
+    """Whether a dotted option path holds a non-null value."""
+    value: object = spec.options
     for part in option_path.split("."):
         if isinstance(value, Mapping):
             value = value[part] if part in value else None
         elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and part.isdecimal() and int(part) < len(value):
             value = value[int(part)]
         else:
-            return None
-    return value
+            return False
+    return value is not None
 
 
 def _step_missing_prompts(node: NodeSpec, lost: frozenset[str] | None) -> list[ImportMissingPrompt]:
@@ -571,15 +578,15 @@ def _step_missing_prompts(node: NodeSpec, lost: frozenset[str] | None) -> list[I
         unprompted = llm_queries_without_own_prompt(node.options)
         prompt_paths = {"system_prompt", "prompt_template", *(option_path for option_path, _label in unprompted)}
         may_be_lost = prompt_paths if lost is None else prompt_paths & lost
-        if "system_prompt" in may_be_lost and not llm_system_prompt_supplied(node.options):
+        if "system_prompt" in may_be_lost and not llm_system_prompt_supplied(node):
             found.append(missing("system_prompt", "system", "system_prompt", True))
         if "prompt_template" in may_be_lost and not llm_common_prompt_supplied(node.options):
-            has_queries = _option_at(node.options, "queries") is not None
+            has_queries = _has_option_at(node, "queries")
             every_query_has_its_own = all(option_path in may_be_lost for option_path, _label in unprompted)
             found.append(missing("prompt_template", "common", "prompt_template", not (has_queries and every_query_has_its_own)))
         found.extend(missing(option_path, "query", label, True) for option_path, label in unprompted if option_path in may_be_lost)
     for option_path in sorted((lost or frozenset()) - prompt_paths):
-        if _option_at(node.options, option_path) is None:
+        if not _has_option_at(node, option_path):
             found.append(missing(option_path, "other", option_path, True))
     return found
 
@@ -610,7 +617,7 @@ def _outputs_without_path(state: CompositionState, catalog: PolicyCatalogView) -
         found.extend(
             ImportMissingOutput(name=output.name, option=option)
             for option in SINK_LOCAL_PATH_OPTION_KEYS
-            if option in required and _option_at(output.options, option) is None
+            if option in required and not _has_option_at(output, option)
         )
     return found
 
@@ -618,7 +625,7 @@ def _outputs_without_path(state: CompositionState, catalog: PolicyCatalogView) -
 def _files_missing_from_import(
     state: CompositionState, *, yaml_text: str, catalog: PolicyCatalogView, data_dir: str, session_id: str
 ) -> ImportMissingFilesResponse:
-    marked = _redaction_marker_node_options(yaml_text)
+    marked = _checked_marker_node_options(state, yaml_text)
     steps = {node.id: _step_missing_prompts(node, marked[node.id]) for node in state.nodes if node.id in marked}
     return ImportMissingFilesResponse(
         sources=[
@@ -632,7 +639,24 @@ def _files_missing_from_import(
     )
 
 
-def _reject_unanswered_lost_prompts(state: CompositionState, *, yaml_text: str, common_prompt_queries: frozenset[str]) -> None:
+def _checked_marker_node_options(state: CompositionState, yaml_text: str) -> dict[str, frozenset[str] | None]:
+    marked = _redaction_marker_node_options(yaml_text)
+    absent = marked.keys() - {node.id for node in state.nodes}
+    if absent:
+        names = _bounded_field_path_list(tuple(sorted(absent)), limit=_LOST_PROMPT_LIMIT)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The document has no step named {names}. "
+                "If you renamed a step, rename it in the comment line too. If you removed it, delete the line."
+            ),
+        )
+    return marked
+
+
+def _reject_unanswered_lost_prompts(
+    state: CompositionState, *, marked: Mapping[str, frozenset[str] | None], common_prompt_queries: frozenset[str]
+) -> None:
     """400 a query that would use the common prompt only because its own file was left out.
 
     Without its file such a query has no template, which is also how a query
@@ -642,7 +666,6 @@ def _reject_unanswered_lost_prompts(state: CompositionState, *, yaml_text: str, 
     question here: it is saved as a draft that cannot run, and the draft check
     names each query (``llm_user_prompt_missing``).
     """
-    marked = _redaction_marker_node_options(yaml_text)
     answerable = {
         f"node:{node.id}.options.{option_path}"
         for node in state.nodes
@@ -740,7 +763,11 @@ def _reject_unbound_blob_storage_sources(state: CompositionState, *, data_dir: s
     for source_name, source in state.sources.items():
         if source.options.get("blob_ref") is not None:
             continue
-        if _source_options_reference_blob_storage(source.options, data_dir=data_dir):
+        try:
+            in_blob_storage = _source_options_reference_blob_storage(source.options, data_dir=data_dir)
+        except ValueError as exc:
+            raise _unusable_source_path(source_name) from exc
+        if in_blob_storage:
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -770,7 +797,10 @@ def _reject_disallowed_source_paths(state: CompositionState, *, data_dir: str, s
             value = source.options.get(key)
             if not isinstance(value, str):
                 continue
-            resolved = resolve_data_path(value, data_dir)
+            try:
+                resolved = resolve_data_path(value, data_dir)
+            except ValueError as exc:
+                raise _unusable_source_path(source_name) from exc
             if not any(resolved.is_relative_to(directory) for directory in allowed_dirs):
                 raise HTTPException(
                     status_code=400,
@@ -1700,6 +1730,11 @@ async def import_state_yaml(
         raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
 
 
+def _runtime_yaml_import_error(exc: RuntimeYamlImportError) -> HTTPException:
+    detail = {"error_code": exc.error_code, "message": str(exc)} if exc.error_code is not None else str(exc)
+    return HTTPException(status_code=400, detail=detail)
+
+
 class ImportMissingFilesRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1722,8 +1757,7 @@ async def list_files_missing_from_import(
     try:
         state = await run_sync_in_worker(composition_state_from_runtime_yaml, body.yaml)
     except RuntimeYamlImportError as exc:
-        detail = {"error_code": exc.error_code, "message": str(exc)} if exc.error_code is not None else str(exc)
-        raise HTTPException(status_code=400, detail=detail) from exc
+        raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
     return await run_sync_in_worker(
         _files_missing_from_import,
@@ -1768,8 +1802,7 @@ async def seed_state_from_runtime_yaml(
             try:
                 imported_state = await run_sync_in_worker(composition_state_from_runtime_yaml, body.yaml)
             except RuntimeYamlImportError as exc:
-                detail = {"error_code": exc.error_code, "message": str(exc)} if exc.error_code is not None else str(exc)
-                raise HTTPException(status_code=400, detail=detail) from exc
+                raise _runtime_yaml_import_error(exc) from exc
             secret_service = request.app.state.scoped_secret_resolver
             env_ref_names = frozenset(item.name for item in secret_service.list_refs(str(user.user_id)))
             await run_sync_in_worker(
@@ -1779,6 +1812,7 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
+            marked = await run_sync_in_worker(_checked_marker_node_options, imported_state, body.yaml)
             await _reject_pasted_inline_prompt_blob_mime(
                 imported_state,
                 request=request,
@@ -1824,7 +1858,7 @@ async def seed_state_from_runtime_yaml(
             _reject_redacted_sources_without_rebind(imported_state, yaml_text=body.yaml)
             _reject_unanswered_lost_prompts(
                 imported_state,
-                yaml_text=body.yaml,
+                marked=marked,
                 common_prompt_queries=body.common_prompt_queries,
             )
             _reject_unbound_blob_storage_sources(
@@ -1884,7 +1918,8 @@ async def seed_state_from_runtime_yaml(
                     status_code=400,
                     detail=(
                         "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: "
-                        f"{site_labels}. Remove or repair the hand-written interpretation_requirements entry and re-import."
+                        f"{site_labels}. Every prompt of such a step must be text, and a hand-written "
+                        "interpretation_requirements entry must fit its step. Repair the step and import again."
                     ),
                 )
 

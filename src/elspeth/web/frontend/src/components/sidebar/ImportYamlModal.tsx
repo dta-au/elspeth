@@ -1045,13 +1045,18 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
     setPhase("submitting");
     try {
       const files = await api.listFilesMissingFromImport(activeSessionId, yamlText);
-      if (!isCurrent()) return false;
+      if (!isCurrent()) {
+        setPhase("draft");
+        return false;
+      }
+      // Answers belong to the text they were given for. The uploaded files stay in the lists.
+      setPromptAnswers({});
+      setOutputNames({});
       setChecked({ sessionId: activeSessionId, yaml: yamlText, files });
       const sources = files.sources.filter((source) => !(source.name in replayedSourceIds));
       if (lacksNothing({ ...files, sources })) return true;
     } catch (err) {
-      if (!isCurrent()) return false;
-      setError(describeImportError(err as ApiError));
+      if (isCurrent()) setError(describeImportError(err as ApiError));
     }
     setPhase("draft");
     return false;

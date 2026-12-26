@@ -901,6 +901,17 @@ describe("ImportYamlModal", () => {
       await waitFor(() => expect(api.listFilesMissingFromImport).toHaveBeenCalledTimes(2));
     });
 
+    it("keeps no answer for another YAML, even at a step and query of the same name", async () => {
+      await open({ prompts: [query("q01", { has_common_prompt: true })] });
+      fireEvent.change(screen.getByRole("combobox", { name: "File for q01 in rate" }), { target: { value: "common-prompt" } });
+      expect(screen.getByRole("combobox", { name: "File for q01 in rate" })).toHaveValue("common-prompt");
+      typeYaml(`${PIPELINE_YAML}# another\n`);
+      await clickImport();
+      await waitFor(() => expect(api.listFilesMissingFromImport).toHaveBeenCalledTimes(2));
+      expect(await screen.findByRole("combobox", { name: "File for q01 in rate" })).toHaveValue("");
+      expect(api.importCompositionYaml).not.toHaveBeenCalled();
+    });
+
     it("shows the server's refusal of the check and imports nothing", async () => {
       vi.mocked(api.listFilesMissingFromImport).mockRejectedValue({ status: 400, detail: "gates.item.on_error requires a sink name" });
       render(<ImportYamlModal onClose={onClose} />);

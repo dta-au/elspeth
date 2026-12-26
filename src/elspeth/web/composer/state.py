@@ -4629,28 +4629,28 @@ def llm_queries_without_own_prompt(options: Mapping[str, Any]) -> tuple[tuple[st
 
 @observation_boundary(
     tier=3,
-    source="web-authored llm node options mapping (untrusted system_prompt value)",
-    source_param="options",
+    source="NodeSpec carrying a web-authored system_prompt value",
+    source_param="node",
     suppresses=("R1",),
     invariant="returns whether system_prompt is neither absent, None nor blank; never raises",
 )
-def llm_system_prompt_supplied(options: Mapping[str, Any]) -> bool:
+def llm_system_prompt_supplied(node: NodeSpec) -> bool:
     """Whether an ``llm`` node has a system prompt."""
-    return not _prompt_role_is_unsupplied(options.get("system_prompt"))
+    return not _prompt_role_is_unsupplied(node.options.get("system_prompt"))
 
 
 @observation_boundary(
     tier=3,
-    source="web-authored llm node options mapping (untrusted prompt_template and queries values)",
-    source_param="options",
+    source="NodeSpec carrying web-authored prompt_template and queries values",
+    source_param="node",
     suppresses=("R1",),
     invariant="returns whether the step, or one of its well-formed queries, has no prompt to send; never raises",
 )
-def llm_prompt_missing(options: Mapping[str, Any]) -> bool:
+def llm_prompt_missing(node: NodeSpec) -> bool:
     """Whether a prompt is still to be written: no common one, and no query or a query without its own."""
-    if llm_common_prompt_supplied(options):
+    if llm_common_prompt_supplied(node.options):
         return False
-    return not _well_formed_query_entries(options.get("queries")) or bool(llm_queries_without_own_prompt(options))
+    return not _well_formed_query_entries(node.options.get("queries")) or bool(llm_queries_without_own_prompt(node.options))
 
 
 def llm_queries_without_prompt(options: Mapping[str, Any]) -> tuple[str, ...]:
