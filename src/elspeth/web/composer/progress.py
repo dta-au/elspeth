@@ -21,7 +21,6 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 from uuid import uuid4
 
 from elspeth.contracts.composer_progress import (
@@ -30,6 +29,7 @@ from elspeth.contracts.composer_progress import (
     ComposerProgressEvent,
     ComposerProgressReason,
     ComposerProgressSink,
+    ConvergenceBudget,
 )
 from elspeth.web.composer.tools import is_discovery_tool
 
@@ -398,7 +398,7 @@ class ComposerProgressRegistry:
 
 def convergence_progress_event(
     *,
-    budget_exhausted: Literal["composition", "discovery", "timeout"],
+    budget_exhausted: ConvergenceBudget,
     reason: ComposerProgressReason | None = None,
 ) -> ComposerProgressEvent:
     """Map a convergence budget discriminator to a discriminated progress event.

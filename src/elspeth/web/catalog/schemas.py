@@ -10,7 +10,7 @@ reaching the UI.
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, JsonValue, PlainSerializer
 
@@ -113,6 +113,17 @@ class _PluginSummaryFields[HintsT](_StrictResponse):
     # Secret availability gate for composer discovery. The composer filters
     # plugins with unsatisfied requirements before exposing them to the LLM.
     secret_requirements: tuple[PluginSecretRequirement, ...] = ()
+
+
+class PluginSummaryUpdate(TypedDict):
+    """The fields of a plugin summary that an operator profile replaces."""
+
+    config_fields: list[ConfigFieldSummary]
+    composer_hints: _CatalogHints
+    secret_requirements: tuple[PluginSecretRequirement, ...]
+    usage_when_not_to_use: str | None
+    usage_when_to_use: NotRequired[str]
+    example_use: NotRequired[str]
 
 
 class PluginSummary(_PluginSummaryFields[_CatalogHints]):

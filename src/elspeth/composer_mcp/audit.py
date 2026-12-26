@@ -38,6 +38,7 @@ import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 from pydantic import JsonValue
 
@@ -116,15 +117,21 @@ def _sidecar_variants(
     return public_result_variants(status, result_canonical is not None)
 
 
+class _ResultVariantTags(TypedDict):
+    """What the events sidecar adds to a recorded call: the variants of its result."""
+
+    display_result_variant: str
+    result_variant: NotRequired[str]
+
+
 def _sidecar_line(invocation: ComposerToolInvocation) -> str:
     variants = _sidecar_variants(
         invocation.status, invocation.arguments_canonical, invocation.arguments_hash, invocation.result_canonical, invocation.result_hash
     )
-    fields = invocation.to_dict()
-    fields["display_result_variant"] = variants.display.value
+    tags: _ResultVariantTags = {"display_result_variant": variants.display.value}
     if variants.canonical is not None:
-        fields["result_variant"] = variants.canonical.value
-    return json.dumps(fields, sort_keys=True, separators=(",", ":")) + "\n"
+        tags["result_variant"] = variants.canonical.value
+    return json.dumps({**invocation.to_dict(), **tags}, sort_keys=True, separators=(",", ":")) + "\n"
 
 
 class JsonlEventRecorder(ComposerToolRecorder):

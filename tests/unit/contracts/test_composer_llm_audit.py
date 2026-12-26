@@ -119,6 +119,14 @@ def test_to_dict_serializes_enum_and_datetimes() -> None:
     assert payload["declared_tool_names"] == ["set_source"]
 
 
+def test_to_dict_records_every_public_field_in_field_order() -> None:
+    private = {"private_failure", "private_diagnostics", "private_request"}
+    names = [field.name for field in dataclasses.fields(ComposerLLMCall)]
+
+    assert private < set(names)
+    assert list(_make_call().to_dict()) == [name for name in names if name not in private]
+
+
 @pytest.mark.parametrize(
     ("declared_tool_names", "exc_type", "match"),
     [
