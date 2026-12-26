@@ -19,7 +19,7 @@ from openai import OpenAIError
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus, ToolContractDialect
 from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
-from elspeth.contracts.composer_provider_request import FunctionTool
+from elspeth.contracts.composer_provider_request import FunctionTool, ProviderMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_provider_headers
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardMode, PromptGuardRole
@@ -541,9 +541,10 @@ async def _litellm_acompletion(
     # intentionally excluded.  The dynamic messages are the Web/Composer
     # control content that crosses the provider boundary.
     kwargs = deepcopy(kwargs)
-    kwargs["messages"] = prompt_guard_evidence.for_transport(kwargs["messages"])
-    credential_messages: list[Mapping[str, Any]] = []
-    for message in kwargs["messages"]:
+    transport_messages = prompt_guard_evidence.for_transport(kwargs["messages"])
+    kwargs["messages"] = transport_messages
+    credential_messages: list[ProviderMessage] = []
+    for message in transport_messages:
         if "thinking_blocks" in message:
             from elspeth.web.composer.provider_thinking import native_thinking_blocks
 
@@ -552,7 +553,9 @@ async def _litellm_acompletion(
             # Scan complete native fields under their closed grammar before
             # applying generic control-content bounds to the other fields.
             native_thinking_blocks(message["thinking_blocks"])
-            credential_messages.append({key: value for key, value in message.items() if key != "thinking_blocks"})
+            other_fields = message.copy()
+            del other_fields["thinking_blocks"]
+            credential_messages.append(other_fields)
         else:
             credential_messages.append(message)
     if prepared_advisor_content is not None:
@@ -652,7 +655,7 @@ class ProviderGateway:
 
     async def _call_llm(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[ProviderMessage],
         tools: list[FunctionTool],
         *,
         provider_custody: ProviderCallCustody | None = None,
@@ -730,7 +733,7 @@ class ProviderGateway:
 
     async def _call_text_llm(
         self,
-        messages: list[dict[str, object]],
+        messages: list[ProviderMessage],
         *,
         provider_custody: ProviderCallCustody | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,

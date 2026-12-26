@@ -103,7 +103,7 @@ files:
   src/elspeth/contracts/prompt_guard.py:
     Mapping[str, Any]: 3
     Mapping[str, object]: 1
-    dict[str, object]: 2
+    dict[str, object]: 1
   src/elspeth/contracts/recorded_error.py:
     mapping[str, JsonValue]: 6
   src/elspeth/contracts/results.py:
@@ -800,8 +800,6 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/composer/advisor_checkpoint.py:
     dict[str, Any]: 5
-  src/elspeth/web/composer/advisor_content.py:
-    Mapping[str, Any]: 3
   src/elspeth/web/composer/advisor_context.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 1
@@ -892,9 +890,8 @@ files:
   src/elspeth/web/composer/provider_context.py:
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/provider_gateway.py:
-    Mapping[str, Any]: 2
-    dict[str, Any]: 6
-    dict[str, object]: 1
+    Mapping[str, Any]: 1
+    dict[str, Any]: 5
   src/elspeth/web/composer/provider_telemetry.py:
     Mapping[str, object]: 1
   src/elspeth/web/composer/reasoning.py:
@@ -1178,14 +1175,14 @@ files:
     dict[str, object]: 1
 totals:
   JsonSchemaNode: 3
-  Mapping[str, Any]: 652
+  Mapping[str, Any]: 648
   Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
   PluginOptions: 3
   UnparsedObject: 1
   boundary: 66
-  dict[str, Any]: 817
-  dict[str, object]: 384
+  dict[str, Any]: 816
+  dict[str, object]: 382
   mapping[str, JsonValue]: 219
   mapping[str, wider Any]: 18
-  soft: 2232
+  soft: 2225

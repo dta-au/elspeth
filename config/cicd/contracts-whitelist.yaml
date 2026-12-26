@@ -875,7 +875,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/provider_gateway.py:build_composer_loop_request_kwargs:return"
   - "src/elspeth/web/composer/pipeline_planner.py:build_planner_request_kwargs:return"
   - "src/elspeth/web/composer/boot_probe.py:ComposerProbeRequest.to_litellm_kwargs:return"
-  - "src/elspeth/web/composer/provider_gateway.py:ProviderGateway._call_llm:messages (list)"
   # Advisor argument validator (F3 fix). Receives the same LLM-tool-call
   # payload; returns the admitted model or an owned AdvisorArgumentRejection.
   - "src/elspeth/web/composer/advisor_checkpoint.py:AdvisorCheckpointOwner._validate_advisor_arguments:arguments"

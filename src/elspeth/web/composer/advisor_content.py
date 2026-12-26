@@ -7,10 +7,11 @@ whole actual UTF-8 extent before the remaining tree receives ordinary limits.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, final
+from typing import final
 
+from elspeth.contracts.composer_provider_request import ProviderMessage
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.credential_guard import require_no_credential_material
@@ -28,25 +29,28 @@ class PreparedAdvisorContent:
 
 
 def scan_prepared_advisor_content(
-    messages: Sequence[Mapping[str, Any]],
+    messages: Sequence[ProviderMessage],
     witnesses: tuple[PreparedAdvisorContent, ...],
     *,
     role: str,
-) -> list[Mapping[str, Any]]:
+) -> list[ProviderMessage]:
     """Inspect complete bound scalars, retaining ordinary residual-tree checks."""
     if role != "advisor" or type(witnesses) is not tuple or any(type(item) is not PreparedAdvisorContent for item in witnesses):
         raise AuditIntegrityError("Complete Advisor credential scan lacks nominal producer custody")
     if len({item.message_index for item in witnesses}) != len(witnesses):
         raise AuditIntegrityError("Prepared Advisor content positions overlap")
-    residual: list[Mapping[str, Any]] = list(messages)
+    residual: list[ProviderMessage] = list(messages)
     for witness in witnesses:
         index = witness.message_index
-        if index >= len(messages) or messages[index].get("role") != "user" or messages[index].get("content") != witness.content:
+        message = messages[index] if index < len(messages) else None
+        if message is None or "role" not in message or message["role"] != "user" or message.get("content") != witness.content:
             raise AuditIntegrityError("Prepared Advisor content differs from the exact physical request")
         require_no_credential_material(
             witness.content,
             surface="composer_advisor_complete_content",
             max_string_bytes=max(DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes, len(witness.content.encode("utf-8"))),
         )
-        residual[index] = dict(messages[index]) | {"content": "[complete Advisor content credential-scanned]"}
+        scanned = message.copy()
+        scanned["content"] = "[complete Advisor content credential-scanned]"
+        residual[index] = scanned
     return residual

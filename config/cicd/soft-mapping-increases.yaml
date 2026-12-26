@@ -205,7 +205,6 @@ owed:
     sites:
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence', position: 'annassign:_bound_messages', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence.for_transport', position: 'param:messages', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/contracts/prompt_guard.py, context: 'DetachedPromptGuardEvidence.for_transport', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_content_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_thinking_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/contracts/prompt_guard.py, context: 'validate_prompt_guard_tool_argument_parts', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -580,9 +579,6 @@ owed:
     closes_with: The typing of the model request.
     sites:
       - {file: src/elspeth/web/composer/advisor_checkpoint.py, context: 'AdvisorCheckpointOwner._call_advisor_with_audit_body', position: 'annassign:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_content.py, context: 'scan_prepared_advisor_content', position: 'annassign:residual', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_content.py, context: 'scan_prepared_advisor_content', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_content.py, context: 'scan_prepared_advisor_content', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_output.py, context: 'advisor_abandonment_response_format', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_request.py, context: 'build_advisor_request_options', position: 'annassign:kwargs', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_request.py, context: 'build_advisor_request_options', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
@@ -610,12 +606,9 @@ owed:
       - {file: src/elspeth/web/composer/provider_context.py, context: '_check_tools_memoized', position: 'param:tools', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_context.py, context: '_message_content', position: 'param:content', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_context.py, context: '_tools_memo_key', position: 'param:tools', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: 'ProviderGateway._call_llm', position: 'param:messages', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: 'ProviderGateway._call_text_llm', position: 'param:messages', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_gateway.py, context: '_apply_endpoint_kwargs', position: 'param:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_gateway.py, context: '_apply_openrouter_app_identity', position: 'param:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_gateway.py, context: '_apply_openrouter_usage_accounting', position: 'param:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_gateway.py, context: '_litellm_acompletion', position: 'annassign:credential_messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_gateway.py, context: 'build_composer_loop_request_kwargs', position: 'annassign:kwargs', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_gateway.py, context: 'build_composer_loop_request_kwargs', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_gateway.py, context: 'build_composer_loop_request_kwargs', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
@@ -945,6 +938,10 @@ owed:
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_handle_request_interpretation_review', position: 'param:create_pending_interpretation_event', form: 'erasure:open callable', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_handle_request_interpretation_review', position: 'param:list_interpretation_events', form: 'erasure:open callable', boundary: false, count: 1}
 reasons:
+  - reason: Compares a wire row with the row its producer lowered and never reads a key; any other value only gives False. The form of the lowered row is the producer's promise and is not checked here.
+    sites:
+      - {file: src/elspeth/contracts/prompt_guard.py, context: '_equals_lowered_message', position: 'param:lowered', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/contracts/prompt_guard.py, context: '_equals_lowered_message', position: 'param:message', form: 'erasure:object', boundary: false, count: 1}
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:
       - {file: src/elspeth/composer_mcp/audit.py, context: '_sidecar_variants', position: 'param:arguments_canonical', form: 'erasure:JsonValue', boundary: false, count: 1}

@@ -44,7 +44,7 @@ def test_complete_scan_refuses_secrets_at_part_seams_and_beyond_default_boundary
         scan_prepared_advisor_content([{"role": "user", "content": text}], (PreparedAdvisorContent(0, text),), role="advisor")
 
 
-@pytest.mark.parametrize("case", ["forged", "overlap", "changed", "position", "wrong_role"])
+@pytest.mark.parametrize("case", ["forged", "overlap", "changed", "position", "wrong_role", "no_role"])
 def test_witness_cannot_be_forged_rebound_or_repurposed(case):
     messages = [{"role": "user", "content": "Actual selected content"}]
     witness = PreparedAdvisorContent(0, messages[0]["content"])
@@ -57,6 +57,8 @@ def test_witness_cannot_be_forged_rebound_or_repurposed(case):
         messages[0]["content"] = "Changed after capture"
     elif case == "position":
         witnesses = (PreparedAdvisorContent(1, messages[0]["content"]),)
+    elif case == "no_role":
+        del messages[0]["role"]
     with pytest.raises(AuditIntegrityError):
         scan_prepared_advisor_content(messages, witnesses, role="composer" if case == "wrong_role" else "advisor")
 
