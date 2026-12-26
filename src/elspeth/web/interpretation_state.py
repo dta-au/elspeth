@@ -3920,8 +3920,10 @@ _DECISION_STEP_WORDS: Final[Mapping[str, str]] = MappingProxyType(
 def _refuse_unfit_decision_rows(previous: CompositionState, proposed: CompositionState) -> None:
     """Refuse a decision row a write brings in under another name, or on a step it is not about.
 
-    A misplaced row that already stood on the component is left alone: it must
-    not stop the writes that repair the draft.
+    A row that stood on a step it was not about before this write is left
+    alone: it must not stop the writes that repair the draft. A row that stood
+    on its own kind of step is judged again, so the write that makes another
+    kind of step out of that one cannot take the row along.
     """
     decision = InterpretationKind.PIPELINE_DECISION.value
     for source_name, source in proposed.sources.items():
@@ -3934,7 +3936,8 @@ def _refuse_unfit_decision_rows(previous: CompositionState, proposed: Compositio
                 )
     previous_nodes = {node.id: node for node in previous.nodes}
     for node in proposed.nodes:
-        stood = _validated_review_index(previous_nodes[node.id].options) if node.id in previous_nodes else {}
+        earlier = previous_nodes[node.id] if node.id in previous_nodes else None
+        stood = _validated_review_index(earlier.options) if earlier is not None else {}
         for identity, row in _validated_review_index(node.options).items():
             if row["kind"] != decision:
                 continue
@@ -3942,13 +3945,14 @@ def _refuse_unfit_decision_rows(previous: CompositionState, proposed: Compositio
             term_error = composer_pipeline_decision_user_term_error(user_term=user_term, context=f"node {node.id!r}")
             if term_error is not None:
                 raise ValueError(term_error)
-            if identity in stood:
+            if user_term not in STANDING_PIPELINE_DECISION_USER_TERMS or _decision_applies(node, user_term=user_term):
                 continue
-            if user_term in STANDING_PIPELINE_DECISION_USER_TERMS and not _decision_applies(node, user_term=user_term):
-                raise ValueError(
-                    f"the decision {user_term!r} is about {_DECISION_STEP_WORDS[user_term]}, and node {node.id!r} is none; "
-                    "move the row to that step or remove it"
-                )
+            if earlier is not None and identity in stood and not _decision_applies(earlier, user_term=user_term):
+                continue
+            raise ValueError(
+                f"the decision {user_term!r} is about {_DECISION_STEP_WORDS[user_term]}, and node {node.id!r} is none; "
+                "move the row to that step or remove it"
+            )
 
 
 def _open_decision_row(node_id: str, user_term: str) -> InterpretationRequirement:

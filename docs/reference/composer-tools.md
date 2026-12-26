@@ -867,6 +867,8 @@ Show the user one assumption for review before it becomes part of the pipeline. 
 
 **When to use:** When the user's review is what still stands in the way. Prompt template reviews appear by themselves and are never requested here.
 
+**Decisions and kinds of step.** `gate_condition_authored` belongs on a gate, `web_scrape_http_identity` on a `web_scrape` step and `prompt_injection_shield_recommendation` on an LLM step. A write that puts the entry on another kind of step is refused (`review_reconciliation_failed`), also when `upsert_node` or `set_pipeline` makes another kind of step out of the one that carries it. Send the step again without the entry. An entry that already stands on another kind of step does not stop other changes; the pipeline runs once it is removed.
+
 ---
 
 ### `request_advisor_hint`
