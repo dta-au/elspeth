@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, get_args
+from typing import TYPE_CHECKING, Any, Literal, ReadOnly, TypedDict, get_args
 from uuid import UUID
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
@@ -58,6 +58,17 @@ class PromptFileReviewStale(ValueError):
         super().__init__(f"Node {node_id}: {PROMPT_FILE_CHANGED_MESSAGE}" if node_id is not None else PROMPT_FILE_CHANGED_MESSAGE)
 
 
+class PromptFileProvenance(TypedDict):
+    """Who made a bound prompt file. Every fact is recorded, and null when it does not apply."""
+
+    created_from_message_id: ReadOnly[str | None]
+    creating_model_identifier: ReadOnly[str | None]
+    creating_model_version: ReadOnly[str | None]
+    creating_provider: ReadOnly[str | None]
+    creating_composer_skill_hash: ReadOnly[str | None]
+    creating_arguments_hash: ReadOnly[str | None]
+
+
 class PromptFileAnchorRecord(TypedDict):
     """One bound prompt file as the review's anchor hashes it."""
 
@@ -69,7 +80,7 @@ class PromptFileAnchorRecord(TypedDict):
     filename: str
     creation_modality: str
     created_by: str
-    provenance: dict[str, str | None]
+    provenance: PromptFileProvenance
 
 
 class PromptFileBindingRecord(PromptFileAnchorRecord):
@@ -100,7 +111,7 @@ class PromptFileBinding:
     filename: str
     creation_modality: str
     created_by: str
-    provenance: Mapping[str, str | None]
+    provenance: PromptFileProvenance
     text: str
 
     def __post_init__(self) -> None:
@@ -148,37 +159,65 @@ class PromptReviewSnapshot:
         }
 
 
+def _stored_text(value: object) -> str:
+    if type(value) is not str:
+        raise ValueError("prompt review field is not text")
+    return value
+
+
+def _stored_count(value: object) -> int:
+    if type(value) is not int:
+        raise ValueError("prompt review field is not a whole number")
+    return value
+
+
+def _stored_provenance(value: object) -> PromptFileProvenance:
+    if type(value) is not dict or value.keys() != PromptFileProvenance.__annotations__.keys():
+        raise ValueError("prompt review binding provenance does not hold its six facts")
+
+    def fact(name: str) -> str | None:
+        return None if value[name] is None else _stored_text(value[name])
+
+    return {
+        "created_from_message_id": fact("created_from_message_id"),
+        "creating_model_identifier": fact("creating_model_identifier"),
+        "creating_model_version": fact("creating_model_version"),
+        "creating_provider": fact("creating_provider"),
+        "creating_composer_skill_hash": fact("creating_composer_skill_hash"),
+        "creating_arguments_hash": fact("creating_arguments_hash"),
+    }
+
+
 def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapshot:
     """Parse a persisted snapshot and prove its text, anchor, and artifact."""
     if type(payload) is not dict:
         raise AuditIntegrityError("prompt review snapshot is not an object")
     value = payload
     try:
-        if value["version"] != 1 or type(value["authored_surface"]) is not dict or type(value["bindings"]) is not list:
+        if _stored_count(value["version"]) != 1 or type(value["authored_surface"]) is not dict or type(value["bindings"]) is not list:
             raise ValueError("unsupported prompt review snapshot shape")
         bindings: list[PromptFileBinding] = []
         for raw in value["bindings"]:
-            if type(raw) is not dict or type(raw["text"]) is not str or type(raw["provenance"]) is not dict:
+            if type(raw) is not dict:
                 raise ValueError("invalid prompt review binding")
-            text_bytes = raw["text"].encode("utf-8")
-            if (
-                raw["encoding"] != "utf-8"
-                or raw["byte_length"] != len(text_bytes)
-                or raw["content_sha256"] != sha256(text_bytes).hexdigest()
-            ):
+            text = _stored_text(raw["text"])
+            text_bytes = text.encode("utf-8")
+            byte_length = _stored_count(raw["byte_length"])
+            content_sha256 = sha256(text_bytes).hexdigest()
+            if raw["encoding"] != "utf-8" or byte_length != len(text_bytes) or raw["content_sha256"] != content_sha256:
                 raise ValueError("prompt review binding text disagrees with hash")
             bindings.append(
                 PromptFileBinding(
-                    field_path=raw["field_path"],
-                    blob_id=UUID(raw["blob_id"]),
-                    content_sha256=raw["content_sha256"],
-                    encoding=raw["encoding"],
-                    byte_length=raw["byte_length"],
-                    filename=raw["filename"],
-                    creation_modality=raw["creation_modality"],
-                    created_by=raw["created_by"],
-                    provenance=raw["provenance"],
-                    text=raw["text"],
+                    field_path=_stored_text(raw["field_path"]),
+                    blob_id=UUID(_stored_text(raw["blob_id"])),
+                    content_sha256=content_sha256,
+                    encoding="utf-8",
+                    byte_length=byte_length,
+                    filename=_stored_text(raw["filename"]),
+                    creation_modality=_stored_text(raw["creation_modality"]),
+                    created_by=_stored_text(raw["created_by"]),
+                    provenance=_stored_provenance(raw["provenance"]),
+                    text=text,
                 )
             )
         # An inline review has no bindings; the marker-set check below then
@@ -222,8 +261,8 @@ def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapsh
         if approved_prompt_artifact_hash_from_options(resolved_surface) != value["effective_artifact_hash"]:
             raise ValueError("prompt review effective artifact hash drifted")
         snapshot = PromptReviewSnapshot(
-            session_id=UUID(value["session_id"]),
-            node_id=value["node_id"],
+            session_id=UUID(_stored_text(value["session_id"])),
+            node_id=_stored_text(value["node_id"]),
             authored_surface=value["authored_surface"],
             bindings=tuple(bindings),
             anchor=anchor,

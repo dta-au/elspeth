@@ -2,14 +2,27 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 from uuid import UUID
 
 import pytest
 
-from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, resolve_prompt_review_snapshot
+from elspeth.contracts.blobs import BlobCreator, BlobRecord, CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import stable_hash
+from elspeth.web.interpretation_state import approved_prompt_artifact_hash_from_options
+from elspeth.web.sessions.prompt_file_review import (
+    PROMPT_REVIEW_DOMAIN,
+    PromptFileReviewStale,
+    resolve_prompt_review_snapshot,
+    verify_prompt_review_snapshot_payload,
+)
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 
 blob_env = blob_tools.blob_env
@@ -147,3 +160,99 @@ def test_run_prompt_inputs_update_refused(tmp_path: Path) -> None:
             )
         with pytest.raises(IntegrityError, match="run_prompt_inputs is append-only"), db.engine.begin() as conn:
             conn.execute(update(run_prompt_inputs_table).values(content_sha256="b" * 64))
+
+
+def _stored_file_review(**changed: Any) -> dict[str, Any]:
+    """The row that surfacing stores for a node whose prompt is one file."""
+    content = b"Rate the page."
+    digest = sha256(content).hexdigest()
+    record = BlobRecord(
+        id=UUID(int=3),
+        session_id=UUID(int=7),
+        filename="prompt.txt",
+        mime_type="text/plain",
+        size_bytes=len(content),
+        content_hash=digest,
+        storage_path="unused",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        created_by="user",
+        source_description=None,
+        status="ready",
+        creation_modality=CreationModality.VERBATIM,
+        created_from_message_id=None,
+        creating_model_identifier=None,
+        creating_model_version=None,
+        creating_provider=None,
+        creating_composer_skill_hash=None,
+        creating_arguments_hash=None,
+    )
+    snapshot = resolve_prompt_review_snapshot(
+        session_id=record.session_id,
+        node_id="classify",
+        options={"prompt_template": {"blob_ref": str(record.id), "mode": "inline_content", "sha256": digest}},
+        read_blob=lambda _blob_id: (replace(record, **changed), content),
+    )
+    assert snapshot is not None
+    stored: dict[str, Any] = json.loads(json.dumps(snapshot.payload()))
+    return stored
+
+
+def _seal(row: dict[str, Any]) -> None:
+    """Give a changed row the anchor of its own content, so that only its form can refuse it."""
+    bindings = [{name: value for name, value in binding.items() if name != "text"} for binding in row["bindings"]]
+    row["anchor"] = stable_hash(
+        {"domain": PROMPT_REVIEW_DOMAIN, "node_id": row["node_id"], "authored_surface": row["authored_surface"], "bindings": bindings}
+    )
+
+
+@pytest.mark.parametrize("modality", CreationModality)
+@pytest.mark.parametrize("creator", get_args(BlobCreator))
+@pytest.mark.parametrize("fact", [None, "recorded"])
+def test_every_row_that_is_stored_today_reads_back_as_it_was_written(modality: CreationModality, creator: Any, fact: str | None) -> None:
+    provenance = dict.fromkeys(_stored_file_review()["bindings"][0]["provenance"], fact)
+    stored = _stored_file_review(creation_modality=modality, created_by=creator, **provenance)
+    assert stored["bindings"][0]["provenance"] == provenance
+    assert json.dumps(verify_prompt_review_snapshot_payload(stored).payload()) == json.dumps(stored)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(lambda row: row.update(version=True), id="version-true"),
+        pytest.param(lambda row: row.update(version=1.0), id="version-1.0"),
+        pytest.param(lambda row: row.update(node_id=5), id="node-id-number"),
+        pytest.param(lambda row: row.update(session_id=7), id="session-id-number"),
+        pytest.param(lambda row: row.pop("effective_artifact_hash"), id="artifact-hash-missing"),
+        pytest.param(lambda row: row["bindings"][0].update(byte_length=14.0), id="byte-length-14.0"),
+        pytest.param(lambda row: row["bindings"][0].update(filename=None), id="filename-null"),
+        pytest.param(lambda row: row["bindings"][0].update(blob_id=3), id="blob-id-number"),
+        pytest.param(lambda row: row["bindings"][0].update(created_by=None), id="creator-null"),
+        pytest.param(lambda row: row["bindings"][0].update(creation_modality=1), id="modality-number"),
+        pytest.param(lambda row: row["bindings"][0].update(note="more"), id="binding-field-unknown"),
+        pytest.param(lambda row: row["bindings"][0]["provenance"].pop("creating_provider"), id="provenance-fact-missing"),
+        pytest.param(lambda row: row["bindings"][0]["provenance"].update(creating_provider=1), id="provenance-fact-number"),
+        pytest.param(lambda row: row["bindings"][0]["provenance"].update(note=None), id="provenance-fact-unknown"),
+    ],
+)
+def test_a_damaged_stored_review_is_refused_and_not_filled_in(damage: Callable[[dict[str, Any]], object]) -> None:
+    stored = _stored_file_review()
+    verify_prompt_review_snapshot_payload(stored)
+    damage(stored)
+    _seal(stored)
+    with pytest.raises(AuditIntegrityError):
+        verify_prompt_review_snapshot_payload(stored)
+
+
+def test_a_one_byte_file_whose_stored_length_is_true_is_refused() -> None:
+    stored = _stored_file_review()
+    text = "x"
+    digest = sha256(text.encode()).hexdigest()
+    stored["authored_surface"]["prompt_template"]["sha256"] = digest
+    stored["bindings"][0].update(text=text, content_sha256=digest, byte_length=1)
+    stored["effective_artifact_hash"] = approved_prompt_artifact_hash_from_options({"prompt_template": text})
+    _seal(stored)
+    verify_prompt_review_snapshot_payload(stored)
+    stored["bindings"][0]["byte_length"] = True
+    _seal(stored)
+    with pytest.raises(AuditIntegrityError):
+        verify_prompt_review_snapshot_payload(stored)
