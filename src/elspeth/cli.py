@@ -4376,7 +4376,7 @@ def resume(
             typer.echo(f"  Rows failed: {result.rows_failed}")
             typer.echo(f"  Rows quarantined (part of the failed): {result.rows_quarantined}")
             typer.echo(f"  Rows sent to a fallback output: {result.rows_sent_to_fallback}")
-            typer.echo(f"  Rows discarded by the source (not processed): {discarded_by_source}")
+            typer.echo(f"  Records discarded by the source (not processed): {discarded_by_source}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
             _echo_incomplete_rows(failures)
