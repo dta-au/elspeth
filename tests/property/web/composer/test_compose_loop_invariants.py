@@ -924,8 +924,8 @@ def _drive_single_example_trace_with(
 
 
 def _assert_provider_settlement_rows(harness: _Harness, rows: tuple[Any, ...], sdk_messages: list[dict[str, Any]]) -> None:
+    from elspeth.contracts.composer_llm_audit import LLMCallPublicRecord
     from elspeth.contracts.hashing import stable_hash
-    from elspeth.web.composer.audit import _LLM_CALL_PUBLIC_AUDIT_FIELDS
     from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, diagnostic_evidence_identity
     from elspeth.web.composer.provider_context import capture_provider_context
     from elspeth.web.composer.visible_tool_event import validate_visible_response_gap
@@ -943,7 +943,7 @@ def _assert_provider_settlement_rows(harness: _Harness, rows: tuple[Any, ...], s
     assert envelopes[1]["operation_id"] == harness.compose_context.fence.operation_id
     assert envelopes[1]["operation_epoch"] == harness.compose_context.fence.operation_epoch
     call = envelopes[0]["call"]
-    assert set(call) == set(_LLM_CALL_PUBLIC_AUDIT_FIELDS)
+    assert set(call) == LLMCallPublicRecord.__required_keys__
     attempts, ledger = _provider_accounting_rows(harness)
     assert len(attempts) == len(ledger) == 1
     assert call["call_id"] == attempts[0].attempt_id

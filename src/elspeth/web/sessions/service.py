@@ -6000,6 +6000,8 @@ class SessionServiceImpl:
         status: Literal["pending", "all"] = "all",
         composition_state_id: UUID | None = None,
         sources: Sequence[InterpretationSource] | None = None,
+        kind: InterpretationKind | None = None,
+        or_created_since: datetime | None = None,
     ) -> list[InterpretationEventRecord]:
         """Read-back of interpretation events for the session.
 
@@ -6022,7 +6024,12 @@ class SessionServiceImpl:
             if status == "pending":
                 stmt = stmt.where(interpretation_events_table.c.choice == InterpretationChoice.PENDING.value)
             if cs_id is not None:
-                stmt = stmt.where(interpretation_events_table.c.composition_state_id == cs_id)
+                in_scope = interpretation_events_table.c.composition_state_id == cs_id
+                if or_created_since is not None:
+                    in_scope = or_(in_scope, interpretation_events_table.c.created_at >= or_created_since)
+                stmt = stmt.where(in_scope)
+            if kind is not None:
+                stmt = stmt.where(interpretation_events_table.c.kind == kind.value)
             if source_values is not None:
                 stmt = stmt.where(interpretation_events_table.c.interpretation_source.in_(source_values))
             stmt = stmt.order_by(

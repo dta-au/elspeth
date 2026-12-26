@@ -10,12 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Final, final
+from dataclasses import dataclass, field, replace
+from typing import Any, Final, Literal, TypedDict, final
 
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, LLMCallAuditEnvelope
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.errors import AuditIntegrityError
@@ -74,6 +74,83 @@ def _inline_custody_safe_text(value: str) -> tuple[str | None, str | None]:
     return (json.dumps(projected, ensure_ascii=False) if changed else value), None
 
 
+def _retained_text(tool_name: str, name: str, value: str | None, gaps: list[str]) -> str | None:
+    """Return one text as it may be stored, or add to ``gaps`` why it is left out."""
+    if value is None:
+        gaps.append(name + "_unavailable")
+        return None
+    if type(value) is not str:
+        raise AuditIntegrityError("Visible tool evidence requires exact serialized strings")
+    holds_pipeline = tool_name in {"set_pipeline", "emit_pipeline_proposal"}
+    if holds_pipeline:
+        value, gap = _inline_custody_safe_text(value)
+        if gap is not None:
+            gaps.append(name + "_" + gap)
+            return None
+        assert value is not None
+    redacted = _redact_sensitive_content(value)
+    if holds_pipeline:
+        projected_redacted, gap = _inline_custody_safe_text(redacted)
+        if gap is not None:
+            gaps.append(name + "_credential_redaction_invalid_json")
+            return None
+        assert projected_redacted is not None
+        redacted = projected_redacted
+    try:
+        require_no_credential_material(
+            redacted,
+            surface="composer_visible_tool_persistence",
+            max_string_bytes=max(DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes, len(redacted.encode("utf-8"))),
+        )
+    except CredentialMaterialRefused:
+        gaps.append(name + "_credential_disclosure_refused")
+        return None
+    return redacted
+
+
+class VisibleToolEventContent(TypedDict):
+    """The stored payload of a visible tool event; the event binds its exact text."""
+
+    received_arguments: str | None
+    effective_arguments: str | None
+    selected_result: str | None
+    result_variant: str
+    display_result_variant: str
+    availability_gaps: list[str]
+
+
+class VisibleToolEventEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope of a visible tool event."""
+
+    _kind: Literal["composer_visible_tool_event"]
+    schema: Literal["composer.visible-tool-event.v1"]
+    session_id: str
+    operation_id: str
+    operation_epoch: int
+    producer_declared_request_id: str | None
+    tool_call_id: str
+    tool_name: str
+    display_arguments_hash: str
+    display_result_hash: str
+    payload_json: str
+    payload_hash: str
+    parent_assistant_id: str | None
+
+
+class VisibleResponseGapEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope that says a call record holds no response bytes."""
+
+    _kind: Literal["composer_visible_response_gap"]
+    schema: Literal["composer.visible-response-gap.v1"]
+    session_id: str
+    operation_id: str
+    operation_epoch: int
+    provider_call_id: str | None
+    status: str
+    public_call_hash: str
+    reason: str
+
+
 @final
 @dataclass(frozen=True, slots=True)
 class VisibleToolEvent:
@@ -109,52 +186,21 @@ class VisibleToolEvent:
     ) -> VisibleToolEvent:
         if type(context) is not SessionOperationContext or context.operation_kind is not SessionOperationKind.COMPOSE:
             raise AuditIntegrityError("Visible tool evidence requires exact COMPOSE custody")
-        content: dict[str, Any] = {}
         gaps: list[str] = []
-        for name, value in (
-            ("received_arguments", received_arguments),
-            ("effective_arguments", effective_arguments),
-            ("selected_result", selected_result),
-        ):
-            if value is None:
-                content[name] = None
-                gaps.append(name + "_unavailable")
-                continue
-            if type(value) is not str:
-                raise AuditIntegrityError("Visible tool evidence requires exact serialized strings")
-            if tool_name in {"set_pipeline", "emit_pipeline_proposal"}:
-                value, gap = _inline_custody_safe_text(value)
-                if gap is not None:
-                    content[name] = None
-                    gaps.append(name + "_" + gap)
-                    continue
-                assert value is not None
-            redacted = _redact_sensitive_content(value)
-            if tool_name in {"set_pipeline", "emit_pipeline_proposal"}:
-                projected_redacted, gap = _inline_custody_safe_text(redacted)
-                if gap is not None:
-                    content[name] = None
-                    gaps.append(name + "_credential_redaction_invalid_json")
-                    continue
-                assert projected_redacted is not None
-                redacted = projected_redacted
-            try:
-                require_no_credential_material(
-                    redacted,
-                    surface="composer_visible_tool_persistence",
-                    max_string_bytes=max(DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes, len(redacted.encode("utf-8"))),
-                )
-            except CredentialMaterialRefused:
-                content[name] = None
-                gaps.append(name + "_credential_disclosure_refused")
-            else:
-                content[name] = redacted
+        received = _retained_text(tool_name, "received_arguments", received_arguments, gaps)
+        effective = _retained_text(tool_name, "effective_arguments", effective_arguments, gaps)
+        selected = _retained_text(tool_name, "selected_result", selected_result, gaps)
         display_variant = result_variant if display_result_variant is None else display_result_variant
         ToolResultOrigin(tool_name, result_variant)
         ToolResultOrigin(tool_name, display_variant)
-        content["result_variant"] = result_variant.value
-        content["display_result_variant"] = display_variant.value
-        content["availability_gaps"] = gaps
+        content: VisibleToolEventContent = {
+            "received_arguments": received,
+            "effective_arguments": effective,
+            "selected_result": selected,
+            "result_variant": result_variant.value,
+            "display_result_variant": display_variant.value,
+            "availability_gaps": gaps,
+        }
         payload = json.dumps(content, ensure_ascii=False)
         return cls(
             context.fence.session_id,
@@ -226,8 +272,22 @@ class VisibleToolEvent:
             raise AuditIntegrityError("Visible tool event parent can be assigned only by its new P4 row")
         return replace(self, parent_assistant_id=assistant_id)
 
-    def to_envelope(self) -> dict[str, Any]:
-        return {"_kind": VISIBLE_TOOL_EVENT_KIND, "schema": VISIBLE_TOOL_EVENT_SCHEMA, **asdict(self)}
+    def to_envelope(self) -> VisibleToolEventEnvelope:
+        return {
+            "_kind": VISIBLE_TOOL_EVENT_KIND,
+            "schema": VISIBLE_TOOL_EVENT_SCHEMA,
+            "session_id": self.session_id,
+            "operation_id": self.operation_id,
+            "operation_epoch": self.operation_epoch,
+            "producer_declared_request_id": self.producer_declared_request_id,
+            "tool_call_id": self.tool_call_id,
+            "tool_name": self.tool_name,
+            "display_arguments_hash": self.display_arguments_hash,
+            "display_result_hash": self.display_result_hash,
+            "payload_json": self.payload_json,
+            "payload_hash": self.payload_hash,
+            "parent_assistant_id": self.parent_assistant_id,
+        }
 
     @classmethod
     def from_envelope(cls, envelope: Mapping[str, Any]) -> VisibleToolEvent:
@@ -311,8 +371,8 @@ class VisibleToolEvent:
 def visible_response_gap(
     call: ComposerLLMCall,
     context: SessionOperationContext,
-    public_call: Mapping[str, Any],
-) -> dict[str, Any]:
+    public_call: LLMCallAuditEnvelope,
+) -> VisibleResponseGapEnvelope:
     """Persist record-scoped missing bytes without claiming operation coverage."""
     if (
         type(call) is not ComposerLLMCall

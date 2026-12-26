@@ -2,11 +2,13 @@ import json
 import math
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistanceExample
@@ -400,3 +402,19 @@ def test_raw_diff_refuses_unchecked_in_memory_component_identity(identity: str, 
     validation = ValidationSummary(True, (), ())
     with pytest.raises(CompositionRestoreError, match=rf"{field} must be text"):
         diff_states(baseline, current, baseline_validation=validation, current_validation=validation)
+
+
+@pytest.mark.parametrize(
+    ("built", "admitted"),
+    [
+        (responses.ProofEvidencePayload, responses.ProofEvidence),
+        (responses.ProofDiagnosticPayload, responses.ProofDiagnostic),
+        (responses.StructuralCheckPayload, responses.StructuralCheck),
+        (responses.StructuralErrorPayload, responses.StructuralError),
+        (responses.StructuralPreviewPayload, responses.StructuralPreview),
+    ],
+)
+def test_a_built_preview_record_has_the_keys_its_admission_expects(built: Any, admitted: Any) -> None:
+    assert tuple(built.__annotations__) == tuple(admitted.model_fields)
+    required, _optional = resolve_payload_schema_key_sets(built)
+    assert required == {name for name, field in admitted.model_fields.items() if field.is_required()}

@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from scripts.cicd import prepare_test_files
+from scripts import ci_prepare_test_files
 
 _NO_ID = 0xFFFFFFFF
 # Version 2, then owner rwx, group rwx, others r-x: what `setfacl -d -m g::rwx` stores.
@@ -30,7 +30,7 @@ def parent(tmp_path: Path) -> Path:
     folder = tmp_path / "work"
     folder.mkdir()
     try:
-        os.setxattr(folder, prepare_test_files.DEFAULT_ACL, _GROUP_WRITABLE)
+        os.setxattr(folder, ci_prepare_test_files.DEFAULT_ACL, _GROUP_WRITABLE)
     except OSError as exc:
         if exc.errno != errno.ENOTSUP:
             raise
@@ -47,13 +47,13 @@ def _mode_of_new(folder: Path) -> int:
 def test_a_folder_below_a_default_acl_obeys_the_umask_again(parent: Path) -> None:
     folder = parent / "test-files"
 
-    said = prepare_test_files.prepare(folder)
+    said = ci_prepare_test_files.prepare(folder)
 
     assert said == f"{folder}: new folder, took the default ACL from it; the umask applies"
     assert list(folder.iterdir()) == []
     assert _mode_of_new(folder / "run") == 0o755
     assert _mode_of_new(folder / "run" / "payloads") == 0o755
-    assert os.getxattr(parent, prepare_test_files.DEFAULT_ACL) == _GROUP_WRITABLE, "only the test folder changes"
+    assert os.getxattr(parent, ci_prepare_test_files.DEFAULT_ACL) == _GROUP_WRITABLE, "only the test folder changes"
 
 
 def test_files_of_an_earlier_run_are_removed(tmp_path: Path) -> None:
@@ -61,7 +61,7 @@ def test_files_of_an_earlier_run_are_removed(tmp_path: Path) -> None:
     (folder / "run").mkdir(parents=True)
     (folder / "run" / "left").write_text("left")
 
-    said = prepare_test_files.prepare(folder)
+    said = ci_prepare_test_files.prepare(folder)
 
     assert said == f"{folder}: replaced an earlier folder, it had no default ACL; the umask applies"
     assert list(folder.iterdir()) == []
@@ -72,4 +72,4 @@ def test_a_folder_that_still_ignores_the_umask_stops_the_job(parent: Path, monke
     monkeypatch.setattr(os, "removexattr", lambda *_args: None)
 
     with pytest.raises(SystemExit, match="has mode 0775 under umask 0022, expected 0755"):
-        prepare_test_files.prepare(parent / "test-files")
+        ci_prepare_test_files.prepare(parent / "test-files")

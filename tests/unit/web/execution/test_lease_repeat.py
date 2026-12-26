@@ -383,3 +383,12 @@ async def test_a_renewal_refused_at_once_is_tried_again_before_the_next_ordinary
             lease.raise_if_lost()
             await asyncio.sleep(0.05)
         assert lease._lease_extended_at is not None and lease._lease_extended_at - returned_at < 6.0
+
+
+@pytest.mark.asyncio
+async def test_renewals_that_keep_failing_are_logged_at_the_first_and_then_about_once_a_minute(tmp_path: Path) -> None:
+    async with _lease(tmp_path) as (lease, _path):
+        with capture_logs() as logs:
+            for failures in range(1, 122):
+                lease._log_renewal_retry(_UNANSWERED, consecutive_failures=failures)
+    assert [entry["consecutive_failures"] for entry in logs] == [1, 61, 121]

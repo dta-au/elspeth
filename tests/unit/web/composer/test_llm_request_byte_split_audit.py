@@ -17,8 +17,8 @@ before context is trimmed. ``build_llm_call_record`` derives
 The hashes are computed from per-message encodings, so they are pinned against
 ``stable_hash`` of the whole list. The planner tests instrument the physical
 SDK boundary (``litellm.acompletion``) and compare per-component content bytes
-with what the client was handed. ``_LLM_CALL_PUBLIC_AUDIT_FIELDS`` is a closed
-whitelist, so the persisted projection is pinned with a mutation control.
+with what the client was handed. ``LLMCallPublicRecord`` names
+every persisted field; ``test_audit.py`` pins the whole projection.
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ from typing import Any
 
 import pytest
 
-import elspeth.web.composer.audit as composer_audit
 from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
     ComposerLLMCallStatus,
@@ -247,17 +246,6 @@ class TestSurvivesToThePersistedProjection:
         assert isinstance(payload, dict)
         assert "request_byte_split" in payload
         assert payload["request_byte_split"] is None
-
-    def test_mutation_control_dropping_the_whitelist_entry_loses_the_field(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The projection pin above must go red when the whitelist entry is removed."""
-        mutated = tuple(field for field in composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS if field != "request_byte_split")
-        assert len(mutated) == len(composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS) - 1
-        monkeypatch.setattr(composer_audit, "_LLM_CALL_PUBLIC_AUDIT_FIELDS", mutated)
-
-        payload = llm_call_audit_envelope(_llm_call(request_byte_split=_valid_split()))["call"]
-
-        assert isinstance(payload, dict)
-        assert "request_byte_split" not in payload
 
 
 def _component_bytes_handed_to_client(message: dict[str, Any]) -> int:

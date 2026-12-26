@@ -18,8 +18,8 @@ Three disciplines are pinned here:
   ``None``.
 - **Real provider objects.** The happy path uses genuine
   ``litellm.types.utils.ModelResponse`` objects (ADR-032).
-- **End-to-end to storage.** ``_LLM_CALL_PUBLIC_AUDIT_FIELDS`` is a closed
-  whitelist; a field left out of it is silently dropped at every drain.
+- **End-to-end to storage.** ``LLMCallPublicRecord`` names every
+  persisted field; ``test_audit.py`` pins that no other field is dropped.
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ from typing import Any
 import pytest
 from litellm.types.utils import Choices, Message, ModelResponse
 
-import elspeth.web.composer.audit as composer_audit
 from elspeth.contracts.composer_llm_audit import (
     PROVIDER_SERVED_UNRECOGNISED,
     ComposerLLMCall,
     ComposerLLMCallStatus,
+    LLMCallPublicRecord,
 )
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
 from elspeth.web.composer.audit import llm_call_audit_envelope
@@ -189,7 +189,7 @@ class TestDeclaredFields:
         assert "provider_served" in {field.name for field in fields(_AdmittedLLMProviderMetadata)}
 
     def test_public_audit_whitelist_carries_provider_served(self) -> None:
-        assert "provider_served" in composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS
+        assert "provider_served" in LLMCallPublicRecord.__required_keys__
 
 
 class TestAdmission:
@@ -251,13 +251,3 @@ class TestSurvivesToThePersistedProjection:
 
         assert "provider_served" in call_payload
         assert call_payload["provider_served"] is None
-
-    def test_mutation_control_dropping_the_whitelist_entry_loses_the_field(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The instrument above must go red when the whitelist entry is removed."""
-        mutated = tuple(field for field in composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS if field != "provider_served")
-        assert len(mutated) == len(composer_audit._LLM_CALL_PUBLIC_AUDIT_FIELDS) - 1
-        monkeypatch.setattr(composer_audit, "_LLM_CALL_PUBLIC_AUDIT_FIELDS", mutated)
-
-        call_payload = _envelope_call(_llm_call(provider_served="DeepInfra"))
-
-        assert "provider_served" not in call_payload

@@ -89,7 +89,7 @@ def code_for(tree, owners):
 
 
 GRAMMARS = {
-    "_handle_convergence_error": "089af65c3f0a804dfe6b6a1b1be2c343210c5d6adcc294b6819a39fb3ed3cc7a",
+    "_handle_convergence_error": "a0d2db5fee6c73947cd8e27552709d0011ff85be7288fd2056a0ba345783cf85",
     "_handle_plugin_crash": "e13c7a5de21fca16b7da29fcc2494640a237743894fd2bdb945fe6f53831f081",
     "_handle_runtime_preflight_failure": "083b4c3a1f2fc1cbbd5a82bd1401613e30ccb1f18fea2013d53dd09b39d4b900",
     "_run_composer_turn": "9425c5a269836e2af72e5dc67cf3db3307a4cac2932b9332d33c8c033f937b25",

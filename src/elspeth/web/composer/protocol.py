@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -48,12 +48,14 @@ from elspeth.contracts.composer_progress import (
     CONTEXT_BUDGET_REFUSAL_DETAIL,
     ComposerProgressReason,
     ComposerProgressSink,
+    ProviderSizeReason,
     context_budget_provider_refusal_detail,
 )
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, FrameworkBugError, carries_audit_integrity_failure
 from elspeth.web.composer.advisor_audit import AdvisorGraphReviewIdentity, AdvisorTerminalPublication
 from elspeth.web.composer.advisor_decision import AdvisorGateDecision
 from elspeth.web.composer.error_codes import ARGUMENT_CATEGORY_BY_CODE, TOOL_ARGUMENT_ERROR_CODES
+from elspeth.web.composer.reply_stage_refusal import ComposeLoopContextBudgetComponent, ContextBudgetCeiling
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
@@ -564,6 +566,46 @@ def _convergence_reason_for_budget(
     return "convergence_wall_clock_timeout"
 
 
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ToolCallCapEvidence:
+    """What a turn asked for and the per-turn cap it exceeded; ``cap_kind`` names the cap when it is not the one on tool calls."""
+
+    observed: int
+    cap: int
+    cap_kind: Literal["pending_proposals"] | None = None
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ContextBudgetEvidence:
+    """The size of a request that ELSPETH did not send; ``request_bytes`` is wire bytes, the measure both ceilings are judged on."""
+
+    ceiling: ContextBudgetCeiling
+    estimated_tokens: int
+    request_bytes: int
+    max_prompt_tokens: int
+    max_request_bytes: int
+    largest_component: ComposeLoopContextBudgetComponent
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ProviderSizeEvidence:
+    """The size of a sent request that the provider refused; the user's text is chosen by ``provider_reason``."""
+
+    provider_reason: ProviderSizeReason
+    estimated_tokens: int
+    request_bytes: int
+    max_prompt_tokens: int
+    max_request_bytes: int
+    largest_component: ComposeLoopContextBudgetComponent
+    ceiling: Literal["provider"] = field(default="provider", init=False)
+
+
+type ConvergenceEvidence = ToolCallCapEvidence | ContextBudgetEvidence | ProviderSizeEvidence
+
+
 class ComposerConvergenceError(ComposerServiceError):
     """Raised when the LLM tool-use loop exhausts its budget or times out.
 
@@ -602,7 +644,7 @@ class ComposerConvergenceError(ComposerServiceError):
         tool_invocations: tuple[ComposerToolInvocation, ...] = (),
         llm_calls: tuple[ComposerLLMCall, ...] = (),
         reason: ComposerProgressReason | None = None,
-        evidence: Mapping[str, Any] | None = None,
+        evidence: ConvergenceEvidence | None = None,
         failed_turn: FailedTurnMetadata | None = None,
     ) -> None:
         # This string is the HTTP ``detail`` the user reads. A turn budget is
@@ -611,14 +653,16 @@ class ComposerConvergenceError(ComposerServiceError):
         # reply, while the END gate re-validates, so the timeout wording claims
         # only what every timeout has in common. A context budget refusal is
         # neither: it is refused before the provider call and says so.
+        size_measured = type(evidence) is ContextBudgetEvidence or type(evidence) is ProviderSizeEvidence
+        if size_measured is not (reason == "context_budget_exceeded"):
+            raise TypeError("a context budget refusal, and no other, carries the measured size of its request")
         if reason == "context_budget_exceeded":
             # The gateway's own rejection is reported as the gateway's, not as
             # ELSPETH's budget, and by its typed reason: over the model's context
             # limit, or refused as too large a request (HTTP 413).
-            provider_ceiling = evidence is not None and "ceiling" in evidence and evidence["ceiling"] == "provider"
             super().__init__(
-                context_budget_provider_refusal_detail(evidence["provider_reason"])
-                if evidence is not None and provider_ceiling
+                context_budget_provider_refusal_detail(evidence.provider_reason)
+                if type(evidence) is ProviderSizeEvidence
                 else CONTEXT_BUDGET_REFUSAL_DETAIL
             )
         else:
@@ -632,7 +676,7 @@ class ComposerConvergenceError(ComposerServiceError):
         self.budget_exhausted = budget_exhausted
         self.partial_state = partial_state
         self.reason = reason or _convergence_reason_for_budget(budget_exhausted)
-        self.evidence = MappingProxyType(dict(evidence or {}))
+        self.evidence = evidence
         # Per-tool-call audit trail accumulated up to the convergence
         # event. Includes the tool calls that did NOT cause a state
         # mutation (cache hits, ARG_ERROR, discovery-only). The route
@@ -666,7 +710,7 @@ class ComposerConvergenceError(ComposerServiceError):
         tool_invocations: tuple[ComposerToolInvocation, ...] = (),
         llm_calls: tuple[ComposerLLMCall, ...] = (),
         reason: ComposerProgressReason | None = None,
-        evidence: Mapping[str, Any] | None = None,
+        evidence: ConvergenceEvidence | None = None,
         failed_turn: FailedTurnMetadata | None = None,
     ) -> ComposerConvergenceError:
         """Build from compose-loop locals, applying the partial-state rule.

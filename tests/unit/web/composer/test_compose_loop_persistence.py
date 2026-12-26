@@ -34,7 +34,7 @@ from elspeth.web.composer.audit import ComposerToolFailure
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, is_diagnostic_evidence_envelope
-from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError, ToolArgumentError
+from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerPluginCrashError, ToolArgumentError, ToolCallCapEvidence
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion, _MalformedLLMResponseError
 from elspeth.web.composer.redaction import redact_tool_call_arguments, redact_tool_call_response
 from elspeth.web.composer.service import ComposerServiceImpl, _ComposeLoopDiagnostics
@@ -1471,7 +1471,7 @@ async def test_explicit_approval_batch_caps_after_first_ten_admitted_publication
         expected_proposals = 10
     else:
         assert type(caught) is ComposerConvergenceError
-        assert dict(caught.evidence) == {"observed": 11, "cap": 10, "cap_kind": "pending_proposals"}
+        assert caught.evidence == ToolCallCapEvidence(observed=11, cap=10, cap_kind="pending_proposals")
         assert [inv.tool_call_id for inv in caught.tool_invocations] == [f"call_proposal_{index}" for index in range(10)]
         assert all(inv.version_before == inv.version_after == 1 for inv in caught.tool_invocations)
         expected_proposals = 10
@@ -1721,7 +1721,7 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
     expected_ids = {f"call_blob_boundary_proposal_{index}" for index in range(change_count)}
     if blob_case == "admitted-eleventh":
         assert type(caught) is ComposerConvergenceError
-        assert dict(caught.evidence) == {"observed": 11, "cap": 10, "cap_kind": "pending_proposals"}
+        assert caught.evidence == ToolCallCapEvidence(observed=11, cap=10, cap_kind="pending_proposals")
         assert [inv.tool_call_id for inv in caught.tool_invocations] == [f"call_blob_boundary_proposal_{index}" for index in range(10)]
         assert all(inv.version_before == inv.version_after == 1 for inv in caught.tool_invocations)
     else:

@@ -197,9 +197,9 @@ async def test_a_multi_round_turn_whose_own_content_exceeds_the_byte_maximum_is_
     assert [request["messages"] for request in provider.requests] == [request["messages"] for request in generous.requests[:3]]
     refusal = caught.value
     assert refusal.reason == "context_budget_exceeded"
-    assert refusal.evidence["ceiling"] == "bytes"
-    assert refusal.evidence["request_bytes"] == wire[3]
-    assert refusal.evidence["max_request_bytes"] == max_request_bytes
+    assert refusal.evidence.ceiling == "bytes"
+    assert refusal.evidence.request_bytes == wire[3]
+    assert refusal.evidence.max_request_bytes == max_request_bytes
     assert len(refusal.llm_calls) == 3
     for call in refusal.llm_calls:
         assert call.context_budget is not None and call.context_budget.stubbed_tool_call_ids == ()

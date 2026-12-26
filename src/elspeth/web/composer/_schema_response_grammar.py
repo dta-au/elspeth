@@ -161,7 +161,7 @@ def _strings(value: object) -> None:
 
 def _predicate(value: object) -> None:
     row = _mapping(value)
-    if set(row) != {"field", "equals"} or type(row["field"]) is not str:
+    if set(row) != {"field", "equals"} or type(row["field"]) is not str or type(row["equals"]) is not str:
         raise SchemaKeywordInvalid
 
 

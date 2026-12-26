@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import Any, Final, Literal, cast
+from typing import Final, Literal, cast
 from uuid import UUID
 
 import structlog
@@ -108,6 +108,7 @@ from elspeth.web.composer.protocol import (
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.reply_stage_refusal import ReplyStageRefusal
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tools._generation_responses import ProofDiagnosticPayload
 from elspeth.web.composer.tools.generation import (
     ComposerProofContext,
     MalformedSourceProofClaim,
@@ -444,15 +445,13 @@ def _rate_capped_vague_term_fallback_message(
 
 
 def _proof_repair_exhausted_validation(
-    blocking_diagnostics: tuple[Mapping[str, Any], ...],
+    blocking_diagnostics: tuple[ProofDiagnosticPayload, ...],
 ) -> ValidationResult:
     """Build a non-runnable result when proof blockers outlive repair."""
 
     if not blocking_diagnostics:
         raise AuditIntegrityError("proof repair exhaustion requires blocking diagnostics")
-    # Diagnostic codes are internal builder-owned discriminants. Direct access
-    # deliberately crashes on contract drift instead of fabricating a fallback.
-    codes = tuple(cast(str, diagnostic["code"]) for diagnostic in blocking_diagnostics)
+    codes = tuple(diagnostic["code"] for diagnostic in blocking_diagnostics)
     detail = (
         "The pre-finalisation proof still has blocking diagnostics after the automatic repair budget was exhausted: "
         + ", ".join(codes[:3])
@@ -874,7 +873,7 @@ class _ProofRepairOutcome:
     """Explicit proof-gate state; budget exhaustion is not proof clearance."""
 
     action: Literal["clear", "repair_injected", "blocked"]
-    blocking_diagnostics: tuple[Mapping[str, Any], ...] = ()
+    blocking_diagnostics: tuple[ProofDiagnosticPayload, ...] = ()
 
     def __post_init__(self) -> None:
         freeze_fields(self, "blocking_diagnostics")
@@ -1265,18 +1264,6 @@ class CompositionCompletion:
         if type(proof) is not ProofEvaluated:
             raise TypeError("Only evaluated source diagnostics may enter configuration repair")
         diagnostics = proof.diagnostics
-        # The diagnostic dict shape is the documented contract of
-        # ``compute_proof_diagnostics`` (see ``tools.py``): every entry
-        # has ``severity``, ``code``, ``message``, ``suggested_repair``,
-        # ``evidence_locator``. This is an internal-package invariant,
-        # not a Tier-3 trust boundary — a missing key is a bug in the
-        # diagnostic builder, not malformed external data, so direct
-        # subscript access is correct and a ``KeyError`` here is the
-        # right failure mode (informative crash) per the
-        # engine-patterns-reference skill §Offensive Programming Examples.
-        # ``.get()`` fallbacks would bury contract drift and ship
-        # ``[unknown]`` codes / empty messages into the audit trail and the
-        # LLM's repair-message context.
         blocking = [d for d in diagnostics if d["severity"] == "blocking"]
         if not blocking:
             return _ProofRepairOutcome(action="clear")

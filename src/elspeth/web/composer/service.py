@@ -22,7 +22,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Final, TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, Final, TypedDict, TypeGuard, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
@@ -68,6 +68,7 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.compartments import ChatIngressInput, CompositionIngressRecord, chat_ingress_input, compartment_ingress_record
 from elspeth.web.composer import no_tool_policy as _no_tool_policy
 from elspeth.web.composer._compose_loop_carriers import (
+    StoredAssistantToolCall,
     _AdmittedAssistantMessage,
     _AdmittedLLMCompletion,
     _AdmittedToolCall,
@@ -162,7 +163,10 @@ from elspeth.web.composer.protocol import (
     ComposerRuntimePreflightError,
     ComposerServiceError,
     ComposerSettings,
+    ContextBudgetEvidence,
+    ProviderSizeEvidence,
     RetainedOperationContext,
+    ToolCallCapEvidence,
     retained_operation_context_message,
 )
 from elspeth.web.composer.provider_config import (
@@ -192,7 +196,7 @@ from elspeth.web.composer.recovery_controls import (
     recovery_context_message,
     recovery_tool_definitions,
 )
-from elspeth.web.composer.reply_stage_refusal import ReplyStageRefusal
+from elspeth.web.composer.reply_stage_refusal import ComposeLoopContextBudgetComponent, ReplyStageRefusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.session_tool import SessionToolOwner
 from elspeth.web.composer.skills import assert_skill_hash_unchanged_on_disk
@@ -709,7 +713,7 @@ class _ContextBudgetRefusalScope:
 
 def _context_budget_component_bytes(
     split: ComposerLLMRequestByteSplit, *, state_index: int, latest_start: int | None, latest_stop: int, sheddable_bytes: int
-) -> dict[str, int]:
+) -> dict[ComposeLoopContextBudgetComponent, int]:
     """Name each component of a request sized per message on the wire; ``other`` excludes what could still be shed.
 
     ``split`` is :func:`message_wire_split` of the request the decision
@@ -724,7 +728,7 @@ def _context_budget_component_bytes(
     sizes = split.message_bytes
     if latest_start is not None and latest_start <= state_index + 1:
         raise InvariantError("compose-loop tool round precedes the current user message")
-    named = {
+    named: dict[ComposeLoopContextBudgetComponent, int] = {
         "system": sizes[0],
         "catalog": sizes[1],
         "tools": split.tools_bytes if split.tools_bytes is not None else 0,
@@ -1583,10 +1587,7 @@ class ComposerServiceImpl:
             tool_invocations=() if persisted_tool_call_turn else recorder.invocations,
             llm_calls=recorder.llm_calls,
             reason="tool_call_cap_exceeded",
-            evidence={
-                "observed": observed,
-                "cap": self._max_tool_calls_per_turn,
-            },
+            evidence=ToolCallCapEvidence(observed=observed, cap=self._max_tool_calls_per_turn),
             failed_turn=failed_turn,
         )
 
@@ -1890,7 +1891,7 @@ class ComposerServiceImpl:
     def _context_budget_refusal(
         self,
         refusal: ContextBudgetRefusal,
-        component_bytes: Mapping[str, int],
+        component_bytes: Mapping[ComposeLoopContextBudgetComponent, int],
         scope: _ContextBudgetRefusalScope,
     ) -> ComposerConvergenceError:
         """Build the pre-dispatch refusal for a request the context budget cannot fit."""
@@ -1902,22 +1903,21 @@ class ComposerServiceImpl:
             tool_invocations=scope.recorder.invocations,
             llm_calls=scope.recorder.llm_calls,
             reason="context_budget_exceeded",
-            evidence={
-                "ceiling": refusal.ceiling,
-                "estimated_tokens": refusal.estimated_tokens,
-                # Wire bytes: the measure both ceilings are judged on.
-                "request_bytes": refusal.request_bytes,
-                "max_prompt_tokens": self._context_budget_policy.max_prompt_tokens,
-                "max_request_bytes": self._context_budget_policy.max_request_bytes,
-                "largest_component": largest_component(component_bytes),
-            },
+            evidence=ContextBudgetEvidence(
+                ceiling=refusal.ceiling,
+                estimated_tokens=refusal.estimated_tokens,
+                request_bytes=refusal.request_bytes,
+                max_prompt_tokens=self._context_budget_policy.max_prompt_tokens,
+                max_request_bytes=self._context_budget_policy.max_request_bytes,
+                largest_component=largest_component(component_bytes),
+            ),
             failed_turn=scope.failed_turn,
         )
 
     def _provider_capacity_refusal(
         self,
         budget_record: ComposerContextBudgetRecord,
-        component_bytes: Mapping[str, int],
+        component_bytes: Mapping[ComposeLoopContextBudgetComponent, int],
         scope: _ContextBudgetRefusalScope,
         provider_reason: ProviderSizeReason,
     ) -> ComposerConvergenceError:
@@ -1938,16 +1938,14 @@ class ComposerServiceImpl:
             tool_invocations=scope.recorder.invocations,
             llm_calls=scope.recorder.llm_calls,
             reason="context_budget_exceeded",
-            evidence={
-                "ceiling": "provider",
-                # The typed reason the user's text is chosen by.
-                "provider_reason": provider_reason,
-                "estimated_tokens": budget_record.estimated_tokens_after,
-                "request_bytes": budget_record.request_wire_bytes,
-                "max_prompt_tokens": self._context_budget_policy.max_prompt_tokens,
-                "max_request_bytes": self._context_budget_policy.max_request_bytes,
-                "largest_component": largest_component(component_bytes),
-            },
+            evidence=ProviderSizeEvidence(
+                provider_reason=provider_reason,
+                estimated_tokens=budget_record.estimated_tokens_after,
+                request_bytes=budget_record.request_wire_bytes,
+                max_prompt_tokens=self._context_budget_policy.max_prompt_tokens,
+                max_request_bytes=self._context_budget_policy.max_request_bytes,
+                largest_component=largest_component(component_bytes),
+            ),
             failed_turn=scope.failed_turn,
         )
 
@@ -2638,16 +2636,19 @@ class ComposerServiceImpl:
                         # call record is written; the refusal's own audit row records
                         # what was measured, and a trusted notice below tells the user
                         # why there is no reply.
+                        measured = refusal.evidence
+                        if type(measured) is not ContextBudgetEvidence:
+                            raise AuditIntegrityError("A refused reply stage requires the measured size of its request") from refusal
                         reply = None
                         reply_refused_by_context_budget = True
                         await self._completion._persist_reply_stage_refusal(
                             ReplyStageRefusal(
-                                ceiling=refusal.evidence["ceiling"],
-                                estimated_tokens=refusal.evidence["estimated_tokens"],
-                                request_wire_bytes=refusal.evidence["request_bytes"],
-                                max_prompt_tokens=refusal.evidence["max_prompt_tokens"],
-                                max_request_bytes=refusal.evidence["max_request_bytes"],
-                                largest_component=refusal.evidence["largest_component"],
+                                ceiling=measured.ceiling,
+                                estimated_tokens=measured.estimated_tokens,
+                                request_wire_bytes=measured.request_bytes,
+                                max_prompt_tokens=measured.max_prompt_tokens,
+                                max_request_bytes=measured.max_request_bytes,
+                                largest_component=measured.largest_component,
                             ),
                             session_id=session_id,
                             session_operation_context=session_operation_context,
@@ -4242,7 +4243,7 @@ class _ComposeLoopDiagnostics:
 
     tool_outcomes: tuple[_ToolOutcome, ...] = ()
     pre_state_id: str | None = None
-    redacted_assistant_tool_calls: tuple[Mapping[str, Any], ...] = ()
+    redacted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...] = ()
     redacted_tool_rows: tuple[RedactedToolRow, ...] = ()
     audit_outcome: AuditOutcome | None = None
 
@@ -4262,7 +4263,7 @@ class ComposeLoopTestResult:
     persisted_assistant_content: str | None = None
     # Whether that row was persisted from the terminal model turn itself.
     persisted_assistant_matches_terminal_model_turn: bool = False
-    persisted_assistant_tool_calls: tuple[Any, ...] = ()
+    persisted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...] = ()
     persisted_tool_row_content: tuple[str, ...] = ()
     audit_outcome: AuditOutcome | None = None
     pre_state_id: str | None = None

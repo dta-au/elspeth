@@ -111,6 +111,11 @@ from elspeth.web.composer.tools._generation_responses import (
     LIST_MODELS_RESPONSE_CONTRACT,
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
+    ProofDiagnosticPayload,
+    ProofEvidencePayload,
+    StructuralCheckPayload,
+    StructuralErrorPayload,
+    StructuralPreviewPayload,
 )
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS, PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.tools.binding import bind_arguments
@@ -2941,7 +2946,7 @@ class ProofNotApplicable:
 class ProofEvaluated:
     """Bounded proof diagnostics were evaluated, including configuration faults."""
 
-    diagnostics: tuple[Mapping[str, Any], ...]
+    diagnostics: tuple[ProofDiagnosticPayload, ...]
 
     def __post_init__(self) -> None:
         freeze_fields(self, "diagnostics")
@@ -2952,7 +2957,7 @@ class ProofEvaluated:
 class ProofUnavailable:
     """At least one claimed source could not supply verified ready evidence."""
 
-    diagnostics: tuple[Mapping[str, Any], ...]
+    diagnostics: tuple[ProofDiagnosticPayload, ...]
 
     def __post_init__(self) -> None:
         if not any(d["code"] == "source_blob_unavailable" and d["severity"] == "blocking" for d in self.diagnostics):
@@ -2988,21 +2993,13 @@ def _admit_source_proof_claims(state: CompositionState) -> tuple[tuple[str, Sour
     return tuple(claims)
 
 
-class _BlockingDiagnosticPayload(TypedDict):
-    code: str
-    severity: Literal["blocking"]
-    message: str
-    suggested_repair: str
-    evidence_locator: Mapping[str, Any]
-
-
 def _blocking_diagnostic(
     *,
     code: str,
     message: str,
     suggested_repair: str,
-    evidence_locator: Mapping[str, Any],
-) -> _BlockingDiagnosticPayload:
+    evidence_locator: ProofEvidencePayload,
+) -> ProofDiagnosticPayload:
     """Construct a blocking diagnostic dict and assert the code is registered.
 
     Offensive: a contributor who adds a new blocker without registering it in
@@ -3028,10 +3025,10 @@ def _blocking_diagnostic(
 
 def _csv_source_field_resolution_error_diagnostic(
     *,
-    blob_id: object,
+    blob_id: str,
     facts: SourceInspectionFacts,
     exc: ValueError,
-) -> _BlockingDiagnosticPayload:
+) -> ProofDiagnosticPayload:
     return _blocking_diagnostic(
         code="csv_source_field_resolution_error",
         message=(
@@ -3049,7 +3046,7 @@ def _csv_source_field_resolution_error_diagnostic(
         ),
         evidence_locator={
             "source": "blob",
-            "blob_id": str(blob_id),
+            "blob_id": blob_id,
             "error_class": type(exc).__name__,
             "observed_header_count": len(facts.observed_headers or ()),
             "observed_headers_redacted": True,
@@ -3059,10 +3056,10 @@ def _csv_source_field_resolution_error_diagnostic(
 
 def _csv_source_schema_config_error_diagnostic(
     *,
-    blob_id: object,
+    blob_id: str,
     facts: SourceInspectionFacts,
     exc: ValueError,
-) -> _BlockingDiagnosticPayload:
+) -> ProofDiagnosticPayload:
     """Distinct repair guidance for a ``schema.*``-block parse failure.
 
     Shares the registered ``csv_source_field_resolution_error`` code (the
@@ -3095,7 +3092,7 @@ def _csv_source_schema_config_error_diagnostic(
         ),
         evidence_locator={
             "source": "blob",
-            "blob_id": str(blob_id),
+            "blob_id": blob_id,
             "error_class": type(exc).__name__,
             "observed_header_count": len(facts.observed_headers or ()),
             "observed_headers_redacted": True,
@@ -3222,7 +3219,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
     filename: str,
     content: bytes,
     total_size_bytes: int,
-) -> list[Mapping[str, Any]]:
+) -> list[ProofDiagnosticPayload]:
     """Evaluate provably field-preserving source-fed gates against sampled rows.
 
     Observed CSV sources emit raw strings because there are no declared field
@@ -3239,7 +3236,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
     if not rows:
         return []
 
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
     gate_nodes = (node for node in state.nodes if node.node_type == "gate" and node.condition is not None)
     for node in gate_nodes:
         condition = node.condition
@@ -3731,7 +3728,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
     observed_headers: tuple[str, ...] | None,
-) -> list[Mapping[str, Any]]:
+) -> list[ProofDiagnosticPayload]:
     """Block observed CSV strings before numeric batch-plugin runtime failures.
 
     Keyed on the PLUGIN alone. There used to be a `node.node_type ==
@@ -3770,7 +3767,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
         return []
 
     observed_header_set = set(observed_headers)
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
     for node in state.nodes:
         if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS:
             continue
@@ -3897,7 +3894,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
     inferred_types: Mapping[str, str] | None,
     observed_headers: tuple[str, ...] | None,
     budget: _DeclaredInputTypeProofBudget,
-) -> list[Mapping[str, Any]]:
+) -> list[ProofDiagnosticPayload]:
     """Block concretely-typed input declarations fed observed CSV strings.
 
     The incident class (elspeth-e6e552ce34): a downstream transform (or output)
@@ -3917,7 +3914,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
         return []
 
     observed_header_set = set(observed_headers)
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
 
     def _declared_concrete_fields(options: Mapping[str, Any], *, owner: str) -> _DeclaredConcreteFields:
         # ``options`` is composer/user-authored config re-read from persisted
@@ -3943,17 +3940,31 @@ def _declared_input_type_diagnostics_for_observed_csv(
 
     def _mismatch_diagnostic(
         *,
-        component_kind: str,
+        component_kind: Literal["Transform", "Output"],
         component_id: str,
         plugin: str | None,
         field_def: FieldDefinition,
-        extra_evidence: Mapping[str, Any],
-    ) -> Mapping[str, Any]:
+    ) -> ProofDiagnosticPayload:
         # ``inferred_types`` is our own Tier-2 derived inspection output —
         # same invariant the aggregation arm documents: a non-None map is
         # guaranteed to carry every observed header, so a missing key must
         # crash (subscript), never coerce to None.
         inferred_type = inferred_types[field_def.name] if inferred_types is not None else None
+        evidence: ProofEvidencePayload = {
+            "source": "blob",
+            "blob_id": blob_id,
+            "plugin": plugin,
+            "field": field_def.name,
+            "declared_type": field_def.field_type,
+            "observed_type": "str",
+            "inferred_sample_type": inferred_type or "unknown",
+            "source_runtime_type": "str",
+            "source_schema_mode": "observed",
+        }
+        if component_kind == "Output":
+            evidence["output_name"] = component_id
+        else:
+            evidence["node_id"] = component_id
         return _blocking_diagnostic(
             code="declared_input_type_mismatch_against_source_schema",
             message=(
@@ -3975,18 +3986,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
                 "a type_coerce conversion determines its output type. A newly created value_transform target "
                 "can separately have an authored or provable output type."
             ),
-            evidence_locator={
-                "source": "blob",
-                "blob_id": str(blob_id),
-                "plugin": plugin,
-                "field": field_def.name,
-                "declared_type": field_def.field_type,
-                "observed_type": "str",
-                "inferred_sample_type": inferred_type or "unknown",
-                "source_runtime_type": "str",
-                "source_schema_mode": "observed",
-                **extra_evidence,
-            },
+            evidence_locator=evidence,
         )
 
     for node in state.nodes:
@@ -4017,7 +4017,6 @@ def _declared_input_type_diagnostics_for_observed_csv(
                     component_id=node.id,
                     plugin=node.plugin,
                     field_def=field_def,
-                    extra_evidence={"node_id": node.id},
                 )
             )
 
@@ -4047,7 +4046,6 @@ def _declared_input_type_diagnostics_for_observed_csv(
                     component_id=output.name,
                     plugin=output.plugin,
                     field_def=field_def,
-                    extra_evidence={"output_name": output.name},
                 )
             )
 
@@ -4062,7 +4060,7 @@ def _compute_proof_diagnostics_for_source(
     blob_id: str,
     blob_resolver: Callable[[str], ResolvedProofBlob | UnresolvedClaimedProofBlob | None],
     declared_input_type_budget: _DeclaredInputTypeProofBudget,
-) -> list[Mapping[str, Any]]:
+) -> list[ProofDiagnosticPayload]:
     """Compute machine-readable proof diagnostics for one blob-backed source.
 
     Promotes ``preview_pipeline`` from a "state validates" check into a
@@ -4112,7 +4110,7 @@ def _compute_proof_diagnostics_for_source(
     Bounded I/O: exactly one attempted blob resolution per call, bounded by
     ``inspect_blob_content``'s 8 KiB / 100 row caps.
     """
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
 
     resolved_blob = blob_resolver(blob_id)
     if resolved_blob is None or type(resolved_blob) is UnresolvedClaimedProofBlob:
@@ -4239,11 +4237,8 @@ def _compute_proof_diagnostics_for_source(
         # (quarantine-equivalent: record what we found, skip the dependent
         # schema-mismatch analysis for this blob) rather than being allowed to
         # escape and crash the preview_pipeline tool. This mirrors the
-        # ``_csv_source_field_mapping`` try/except below. The typed
-        # ``SchemaConfig`` it returns replaces the prior raw-dict probing of
-        # mode/fields; declared field specs are bridged back into the spec form
-        # ``derive_*_risk`` consumes via ``to_dict()`` so the typed field
-        # names/required flags flow through unchanged.
+        # ``_csv_source_field_mapping`` try/except below. The ``derive_*_risk``
+        # checks take the parsed fields of the ``SchemaConfig`` it returns.
         try:
             schema_config = get_raw_schema_config(source.options, owner=f"source:{source.plugin}")
         except ValueError as exc:
@@ -4260,7 +4255,7 @@ def _compute_proof_diagnostics_for_source(
             # ``field_resolution_failed`` short-circuits dependent work below.
             schema_config = None
         if schema_config is not None and schema_config.mode in {"fixed", "flexible"}:
-            declared: tuple[Mapping[str, Any], ...] = tuple(schema_config.to_dict()["fields"] or ())
+            declared = schema_config.fields or ()
             field_mapping: dict[str, str] | None = None
             field_resolution_failed = False
             if source.plugin == "csv":
@@ -4560,18 +4555,14 @@ def _compute_proof_diagnostics_for_source(
 
 
 def _attribute_proof_diagnostic_to_source(
-    diagnostic: Mapping[str, Any],
+    diagnostic: ProofDiagnosticPayload,
     *,
     source_name: str,
-) -> Mapping[str, Any]:
+) -> ProofDiagnosticPayload:
     """Attach the authored source identity to one detector-owned diagnostic."""
-    # ``diagnostic`` is detector-owned Tier-1 data (every producer builds
-    # ``evidence_locator`` as a mapping literal); the ``{**evidence}`` splat
-    # crashes with TypeError on corruption, so no defensive shape re-check.
-    evidence = diagnostic["evidence_locator"]
     return {
         **diagnostic,
-        "evidence_locator": {**evidence, "source_name": source_name},
+        "evidence_locator": {**diagnostic["evidence_locator"], "source_name": source_name},
     }
 
 
@@ -4673,7 +4664,7 @@ def compute_proof_diagnostics(
             resolved_by_blob_id[resolved_blob_id] = uncached_resolver(resolved_blob_id)
         return resolved_by_blob_id[resolved_blob_id]
 
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[ProofDiagnosticPayload] = []
     declared_input_type_budget = _DeclaredInputTypeProofBudget()
     for source_name, source, blob_id in blob_sources:
         source_diagnostics = _compute_proof_diagnostics_for_source(
@@ -4734,27 +4725,7 @@ def _runtime_preflight_not_run_error() -> ValidationEntryDict:
     )
 
 
-class _StructuralPreviewCheckDict(TypedDict):
-    """One failing tolerant-preflight check projected into the preview block."""
-
-    name: str
-    detail: str
-    outcome_code: str | None
-    affected_nodes: list[str]
-
-
-class _StructuralPreviewBlockDict(TypedDict):
-    """The additive ``data["structural_preview"]`` payload (elspeth-229e9e8195)."""
-
-    is_valid: bool
-    confidence: Literal["equivalent", "provisional"]
-    masking_applied: bool
-    failing_checks: list[_StructuralPreviewCheckDict]
-    errors: list[dict[str, Any]]
-    note: str
-
-
-def _structural_preview_block(state: CompositionState, tolerant_result: ValidationResult) -> _StructuralPreviewBlockDict:
+def _structural_preview_block(state: CompositionState, tolerant_result: ValidationResult) -> StructuralPreviewPayload:
     """Project the interpretation-tolerant preflight into an advisory block.
 
     While an interpretation review is pending, the strict Stage-2 ledger
@@ -4781,7 +4752,7 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
     """
     masking_applied = materialize_state_for_authoring(state) is not state
     failing_checks = [
-        _StructuralPreviewCheckDict(
+        StructuralCheckPayload(
             name=check.name,
             detail=check.detail,
             outcome_code=check.outcome_code,
@@ -4790,7 +4761,16 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
         for check in tolerant_result.checks
         if not check.passed and check.outcome_code != CHECK_OUTCOME_SKIPPED_AFTER_FAILURE
     ]
-    errors = [error.model_dump() for error in tolerant_result.errors]
+    errors = [
+        StructuralErrorPayload(
+            component_id=error.component_id,
+            component_type=error.component_type,
+            message=error.message,
+            suggestion=error.suggestion,
+            error_code=error.error_code,
+        )
+        for error in tolerant_result.errors
+    ]
     confidence: Literal["equivalent", "provisional"]
     if masking_applied:
         confidence = "provisional"
@@ -4807,7 +4787,7 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
             "findings were computed against the exact authored pipeline and are as reliable as "
             "a strict preflight. Repair any finding below before completing."
         )
-    return _StructuralPreviewBlockDict(
+    return StructuralPreviewPayload(
         is_valid=tolerant_result.is_valid,
         confidence=confidence,
         masking_applied=masking_applied,
