@@ -237,7 +237,7 @@ Get a human-readable explanation of a validation error with suggested fixes.
 
 **Returns:** Explanation of what the error means and how to fix it.
 
-**When to use:** When a mutation tool or export surface returns validation errors that aren't immediately clear. Pass the entry's `error_code`. A message can fit more than one explanation; when the text carries both, the code decides.
+**When to use:** When a mutation tool or export surface returns validation errors that aren't immediately clear. Pass the entry's `error_code`. A message can fit more than one explanation. In `code: message`, or in one entry as JSON, the code decides.
 
 **Contract-aware behaviour:** Schema contract violations are recognised explicitly. For node contract failures, the guidance directs you to `preview_pipeline` plus `patch_source_options` / `patch_node_options`. For sink contract failures, it can also direct you to `patch_output_options`.
 

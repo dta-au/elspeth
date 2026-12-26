@@ -35,7 +35,7 @@ def test_every_code_of_the_state_is_explained_as_that_code() -> None:
         assert guidance is not None, code
         assert _explained(code) == (code, *guidance)
         for message in _MESSAGES:
-            for text in (f"{code}: {message}", f'{{"message": "{message}", "error_code": "{code}"}}', f"error_code={code} {message}"):
+            for text in (f"{code}: {message}", json.dumps({"message": message, "error_code": code})):
                 assert _explained(text) == (code, *guidance), text
 
 
@@ -63,13 +63,32 @@ def test_without_one_code_the_message_is_looked_up(error_text: str, code: str | 
 
 def test_a_field_named_like_a_code_does_not_hide_the_code_of_the_entry() -> None:
     entry = {"message": "No source configured. Field 'missing_source'.", "error_code": "edge_field_type_incompatible"}
-    for text in (json.dumps(entry), f"Entry: {json.dumps(entry)}"):
-        assert _explained(text)[0] == "edge_field_type_incompatible"
+    assert _explained(json.dumps(entry))[0] == "edge_field_type_incompatible"
 
 
-def test_two_named_codes_name_none() -> None:
-    entries = [{"error_code": code} for code in ("unknown_node_type", "no_sinks_configured")]
-    assert generation._explanation_of_the_code_in(json.dumps(entries)) is None
+@pytest.mark.parametrize("value", ["error_code=missing_source", '{"error_code": "no_source_configured"}'])
+def test_an_option_value_that_reads_like_a_code_is_no_code(value: str) -> None:
+    message = f"Invalid options for source 'csv': schema: Value error, Invalid schema mode {value!r}. Expected 'fixed' or 'observed'."
+    guidance = generation._exact_validation_explanation("plugin_options_invalid")
+    assert guidance is not None
+    expected = ("plugin_options_invalid", guidance[0], f"{guidance[1]} Expected 'fixed' or 'observed'.")
+    assert _explained(f"plugin_options_invalid: {message}") == expected
+    assert _explained(json.dumps({"message": message, "severity": "high", "error_code": "plugin_options_invalid"})) == expected
+    assert generation._explanation_by_code(message) is None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"error_code": "argument_error-extra", "message": "No source configured."},
+        {"error_code": None},
+        {"error_code": ["argument_error"]},
+        {"error_code": "argument_error", "message": 1},
+        [{"error_code": "argument_error"}],
+    ],
+)
+def test_an_entry_without_a_known_code_is_not_looked_up_by_code(entry: object) -> None:
+    assert generation._explanation_by_code(json.dumps(entry)) is None
 
 
 def test_the_umbrella_code_alone_is_explained() -> None:

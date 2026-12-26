@@ -19,6 +19,7 @@ from sqlalchemy import Engine
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
@@ -2175,24 +2176,31 @@ def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
     return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
 
 
-_LABELLED_CODE: Final = re.compile(r"""\berror_code["']?\s*[:=]\s*["']?(\w+)""")
 _LEADING_CODE: Final = re.compile(r"(\w+):\s")
 
 
-def _explanation_of_the_code_in(error_text: str) -> tuple[str, str, str] | None:
-    """``(code, explanation, fix)`` when ``error_text`` is a code, an entry with its ``error_code``, or ``code: message``.
+def _explanation_by_code(error_text: str) -> tuple[str, str, str] | None:
+    """``(code, explanation, fix)`` when ``error_text`` is a code, one entry as JSON with its ``error_code``, or ``code: message``.
 
     The code names the fault; the message can fit the explanation of another.
-    A code elsewhere in the text does not count: a node or field may have the
-    name of one.
+    A code elsewhere in the text does not count: a node, a field or an option
+    value may have the name of one.
     """
     text = error_text.strip()
+    entry, _ = parse_json_strict(text)
     leading = _LEADING_CODE.match(text)
-    codes = {text} if _exact_validation_explanation(text) is not None else set(_LABELLED_CODE.findall(text))
-    if not codes and leading is not None:
-        codes = {leading[1]}
-    named = [(code, *guidance) for code in codes if (guidance := _exact_validation_explanation(code)) is not None]
-    return named[0] if len(named) == 1 else None
+    code, message = text, text
+    if type(entry) is dict and "error_code" in entry:
+        code, message = entry["error_code"], entry["message"] if "message" in entry else ""
+    elif leading is not None:
+        code = leading[1]
+    if type(code) is not str or type(message) is not str:
+        return None
+    guidance = _exact_validation_explanation(code)
+    if guidance is None:
+        return None
+    explanation, fix = guidance
+    return code, explanation, _augment_with_expected_hint(fix, message)
 
 
 # Static usage line, never per-request data. Live planners called
@@ -2313,7 +2321,7 @@ def _execute_explain_validation_error(
                 "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
             ),
         )
-    named = _explanation_of_the_code_in(error_text)
+    named = _explanation_by_code(error_text)
     if named is not None:
         named_code, explanation, fix = named
         return ToolResult(
@@ -2321,7 +2329,7 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data=_explanation_with_code_payload(error_text, named_code, explanation, _augment_with_expected_hint(fix, error_text)),
+            data=_explanation_with_code_payload(error_text, named_code, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
