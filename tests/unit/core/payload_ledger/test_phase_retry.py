@@ -43,6 +43,7 @@ from elspeth.core.payload_ledger.attempts import PayloadAttemptError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_phase
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.retention import purge as retention_purge
+from tests.unit.core.payload_ledger.test_arbitration import one_clock
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
 PHASES = frozenset({"start", "claim", "seal", "abort", "settle", "check", "confirmation"})
@@ -624,10 +625,9 @@ class PhaseRetryCases:
         store = _store(ledger_db, tmp_path)
         store = replace(store, limits=replace(store.limits, completion_timeout_ms=5_000, confirmation_timeout_ms=5_000))
         payloads = (b"first payload", b"second payload", b"third payload")
-        clock = [monotonic()]
 
         def pause(seconds: float) -> None:
-            clock[0] += seconds
+            clock.return_value += seconds
 
         name, original = {
             "claim": ("claim_on", module.claim_on),
@@ -641,13 +641,12 @@ class PhaseRetryCases:
             raise PayloadContentionError("injected lock wait")
 
         with (
-            patch.object(arbitration, "monotonic", lambda: clock[0]),
+            one_clock(monotonic(), module) as clock,
             patch.object(arbitration, "sleep", pause),
-            patch.object(module, "monotonic", lambda: clock[0]),
             patch.object(module, name, side_effect=always_waits),
             pytest.raises(error) as failure,
         ):
-            store.acquire_many(supplied=payloads, adopt=(), deadline=clock[0] + 5)
+            store.acquire_many(supplied=payloads, adopt=(), deadline=clock.return_value + 5)
         # A read that ran out is the cause of the error that reports the unknown outcome.
         carrier = failure.value.__cause__ if step == "confirmation" else failure.value
         assert carrier is not None

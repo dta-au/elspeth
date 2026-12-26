@@ -20,7 +20,7 @@ import pytest
 from sqlalchemy import Connection, event, select
 
 from elspeth.contracts import ReproducibilityGrade as Grade
-from elspeth.contracts import RunStatus
+from elspeth.contracts import RunStatus, payload_policy
 from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
@@ -54,7 +54,7 @@ from elspeth.core.payload_ledger.retirement import PayloadRetirementContradictio
 from elspeth.core.retention.purge import _POLICY
 from tests.fixtures.landscape import make_factory, register_test_node
 from tests.fixtures.run_payload_admission import active_run_payload
-from tests.unit.core.payload_ledger.test_arbitration import limits, purge
+from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock, purge
 from tests.unit.core.payload_ledger.test_closure import _drive, _start
 from tests.unit.core.payload_ledger.test_effects import _local
 from tests.unit.core.payload_ledger.test_grants import _issue
@@ -443,6 +443,7 @@ class ExecutorCases:
             patch.object(semantics, "require_complete_on", slow),
             patch.object(executor, "monotonic", elapsed),
             patch.object(arbitration, "monotonic", elapsed),
+            patch.object(payload_policy, "monotonic", elapsed),
         ):
             result = _execute(ledger_db, binding)
         assert delay > _policy().batch_seconds
@@ -721,7 +722,7 @@ class ExecutorCases:
         binding, (key,) = _retired(ledger_db, tmp_path, b"delayed")
         issue = effects.PayloadIssuer.issue
         dispatch = effects.PayloadIssuer.dispatch
-        with patch.object(arbitration, "monotonic", return_value=100.0) as clock, patch.object(executor, "monotonic", clock):
+        with one_clock(100.0, executor) as clock:
 
             def issue_once(owner: effects.PayloadIssuer, row: issuance.Reservation, *, issuance_id: str) -> issuance.Issuance:
                 permit = issue(owner, row, issuance_id=issuance_id)

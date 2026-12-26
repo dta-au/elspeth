@@ -8,6 +8,7 @@ import json
 import os
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -38,7 +39,7 @@ from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable
 from elspeth.core.payload_ledger.liveness import LockMode, NestedAcquisitionError
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
-from tests.unit.core.payload_ledger.test_arbitration import limits, purge, writer
+from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock, purge, writer
 from tests.unit.core.payload_ledger.test_issuance import _death, _local_identity, _plan, _prior_reservation, _quarantine, reserve_for_test
 
 _SHA = "ab" * 32
@@ -689,7 +690,7 @@ def test_deadline_spent_during_profile_check_prevents_shard_creation(ledger_db: 
         clock.return_value = active.deadline + 1
 
     with (
-        patch.object(effects.arbitration, "monotonic", return_value=10) as clock,
+        one_clock(10) as clock,
         patch.object(os, "unlink", side_effect=AssertionError("unsent permit")),
     ):
         with arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20, owner_id="original") as active:
@@ -714,41 +715,43 @@ def test_deadline_spent_during_profile_check_prevents_shard_creation(ledger_db: 
 
 
 @pytest.mark.parametrize("phase", ["issue", "unknown-issue", "retry", "unknown-retry", "dispatch"])
-def test_expired_confirmation_releases_only_the_unsent_request(ledger_db: LandscapeDB, tmp_path: Path, phase: str) -> None:
+def test_a_confirmation_after_the_deadline_releases_only_the_unsent_request(ledger_db: LandscapeDB, tmp_path: Path, phase: str) -> None:
+    """A read that found the request confirms it, however long it took. The scope's own deadline still bars the removal."""
     binding = provision_payload_root(ledger_db, tmp_path / "root")
     original = issuance.confirm_issuance_on
+    read: list[issuance.Issuance] = []
 
     def expire(conn: Connection, permit: issuance.Issuance) -> bool:
         assert original(conn, permit)
+        read.append(permit)
         clock.return_value = 21
         return not phase.startswith("unknown")
 
-    with patch.object(effects.arbitration, "monotonic", return_value=10) as clock:
+    with one_clock(10) as clock:
         with arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20, owner_id="first") as active:
             issuer = effects.PayloadIssuer(active, storage=effects.StorageProfile.LOCAL, epoch_id="epoch", local=_local(active))
             reservation = _prior_reservation(ledger_db, binding, issuer.epoch, sha256=_SHA)
+            unknown = pytest.raises(PayloadCommitUnknown, match="not confirmed") if phase.startswith("unknown") else nullcontext()
+            late = patch.object(issuance, "confirm_issuance_on", side_effect=expire)
+            removal = patch.object(os, "unlink", side_effect=AssertionError("unsent permit"))
             if phase.endswith("issue"):
-                with patch.object(issuance, "confirm_issuance_on", side_effect=expire), pytest.raises(PayloadCommitUnknown) as refusal:
+                with late, unknown:
                     issuer.issue(reservation, issuance_id="first")
-                assert issuer.unconfirmed is not None
-                permit = issuer.unconfirmed
             elif phase.endswith("retry"):
                 first = issuer.issue(reservation, issuance_id="first")
                 with patch.object(os, "unlink", side_effect=PermissionError(errno.EACCES, "denied")):
                     failed = issuer.dispatch(first)
-                with patch.object(issuance, "confirm_issuance_on", side_effect=expire), pytest.raises(PayloadCommitUnknown) as refusal:
+                with late, unknown:
                     issuer.retry(failed, disposition_id="failed", issuance_id="next")
-                assert issuer.unconfirmed is not None
-                permit = issuer.unconfirmed
                 assert _states(active, first) == (PayloadPermitState.FAILED, PayloadDigestState.DELETING)
             else:
-                permit = issuer.issue(reservation, issuance_id="first")
-                with patch.object(issuance, "confirm_issuance_on", side_effect=expire), pytest.raises(PayloadCommitUnknown) as refusal:
-                    issuer.dispatch(permit)
-            # Even a matching read must complete inside the same budget.
-            assert isinstance(refusal.value.__cause__, PayloadDeadlineError)
+                issued = issuer.issue(reservation, issuance_id="first")
+                with late, removal, pytest.raises(PayloadDeadlineError):
+                    issuer.dispatch(issued)
+            (permit,) = read
+            assert issuer.unconfirmed is (permit if phase.startswith("unknown") else None)
             assert clock.return_value == 21
-            with pytest.raises(PayloadDeadlineError):
+            with removal, pytest.raises(PayloadDeadlineError):
                 issuer.dispatch(permit)
 
         # The executor can permanently stop even after the effect scope exits.
@@ -801,14 +804,13 @@ def test_pending_readback_can_expire_without_losing_unsent_evidence(ledger_db: L
         clock.return_value = 21
         return True
 
-    with patch.object(effects.arbitration, "monotonic", return_value=10) as clock:
+    with one_clock(10) as clock:
         with (
             arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20, owner_id="short") as first,
             patch.object(issuance, "confirm_pending_on", side_effect=expire),
-            pytest.raises(PayloadCommitUnknown) as refusal,
+            pytest.raises(PayloadDeadlineError),
         ):
             issuer.certify_unsent(permit, disposition_scope=first)
-        assert isinstance(refusal.value.__cause__, PayloadDeadlineError)
         with arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=30, owner_id="last") as recovery:
             assert _states(recovery, permit) == (PayloadPermitState.ISSUING, PayloadDigestState.DELETING)
             _settle_unsent(recovery, joined, issuer.certify_unsent(permit, disposition_scope=recovery))
@@ -855,7 +857,7 @@ def test_expiry_after_unlink_allows_settlement_only(ledger_db: LandscapeDB, tmp_
         original(name, dir_fd=dir_fd)
         clock.return_value = 21
 
-    with patch.object(effects.arbitration, "monotonic", return_value=10) as clock, patch.object(os, "unlink", side_effect=expire) as unlink:
+    with one_clock(10) as clock, patch.object(os, "unlink", side_effect=expire) as unlink:
         with arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20, owner_id="first") as active:
             issuer, permit = _issue(active)
             outcome = issuer.dispatch(permit)

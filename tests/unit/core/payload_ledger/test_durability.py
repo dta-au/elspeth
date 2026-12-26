@@ -30,7 +30,7 @@ from elspeth.core.payload_ledger.durability import (
 )
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
-from tests.unit.core.payload_ledger.test_arbitration import limits
+from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock
 
 _INSERT = "INSERT INTO stable_cases VALUES (11, 'ns', 4, 'sealed')"
 
@@ -71,7 +71,7 @@ class DurabilityCases:
             return exact_readback(conn)
 
         with (
-            patch.object(arbitration, "monotonic", return_value=10.0) as clock,
+            one_clock(10.0) as clock,
             arbitration.arbitrate(
                 ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
             ) as scope,
@@ -87,21 +87,52 @@ class DurabilityCases:
             clock.return_value = 10.0
 
     @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
-    def test_arbitration_confirmation_deadline_is_an_unknown_commit(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
+    def test_a_slow_confirmation_that_finds_the_commit_confirms_it(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
+        """The budget limits the waits. How long the read itself works does not make a commit unknown."""
         binding = provision_payload_root(ledger_db, tmp_path / "root")
-        owners: list[Connection] = []
         reads: list[Connection] = []
-        ended = 20.0 + limits().confirmation_timeout_ms / 1000
 
         def readback(conn: Connection) -> bool:
-            assert owners[0].closed and conn is not owners[0] and conn.in_transaction()
             reads.append(conn)
             found = exact_readback(conn)
-            clock.return_value = ended
+            clock.return_value += 3600
             return found
 
         with (
-            patch.object(arbitration, "monotonic", return_value=10.0) as clock,
+            one_clock(10.0) as clock,
+            arbitration.arbitrate(
+                ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
+            ) as scope,
+            durable_transaction(ledger_db, transaction=scope.transaction, confirm=readback) as conn,
+        ):
+            conn.exec_driver_sql(_INSERT)
+            clock.return_value = 20.0
+        assert len(reads) == 1
+
+    @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
+    def test_a_confirmation_whose_attempts_fail_until_its_budget_ends_is_an_unknown_commit(
+        self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode
+    ) -> None:
+        """The time of an attempt that failed counts, and so do the pauses. Only the read is repeated."""
+        binding = provision_payload_root(ledger_db, tmp_path / "root")
+        owners: list[Connection] = []
+        reads: list[float] = []
+        failure = arbitration.PayloadContentionError("the read waited for a lock")
+
+        def readback(conn: Connection) -> bool:
+            assert owners[0].closed and conn is not owners[0] and conn.in_transaction()
+            reads.append(clock.return_value)
+            # The commit is there, and the attempt fails all the same.
+            assert exact_readback(conn)
+            clock.return_value += 0.4
+            raise failure
+
+        def pause(seconds: float) -> None:
+            clock.return_value += seconds
+
+        with (
+            one_clock(10.0) as clock,
+            patch.object(arbitration, "sleep", pause),
             pytest.raises(PayloadCommitUnknown) as unknown,
             arbitration.arbitrate(
                 ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
@@ -110,8 +141,13 @@ class DurabilityCases:
         ):
             conn.exec_driver_sql(_INSERT)
             clock.return_value = 20.0
-        assert isinstance(unknown.value.__cause__, arbitration.PayloadDeadlineError)
-        assert len(owners) == 1 and len(reads) == 1
+        assert unknown.value.__cause__ is failure
+        assert "It is not known whether the step that this read confirms was saved" in failure.__notes__[0]
+        # Two attempts of 0.4 s and their pauses leave too little of the budget of 1 s for a third.
+        assert len(reads) == 2 and reads[0] == 20.0
+        assert clock.return_value == pytest.approx(20.0 + limits().confirmation_timeout_ms / 1000)
+        # The write ran once, and it is saved.
+        assert len(owners) == 1
         with ledger_db.read_only_connection() as check:
             assert exact_readback(check)
 

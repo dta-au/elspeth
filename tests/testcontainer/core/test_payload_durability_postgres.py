@@ -3,13 +3,12 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, create_engine, event, make_url
 from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_arbitration import limits
+from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock
 from tests.unit.core.payload_ledger.test_durability import _INSERT, DurabilityCases, create_cases, exact_readback
 
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
@@ -65,7 +64,7 @@ def test_fresh_read_only_confirmation_has_a_budget_of_its_own(ledger_db: Landsca
         return exact_readback(reader)
 
     with (
-        patch.object(arbitration, "monotonic", return_value=10.0) as clock,
+        one_clock(10.0) as clock,
         arbitration.arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20.0, owner_id="cleanup") as scope,
         durable_transaction(ledger_db, transaction=scope.transaction, confirm=confirm) as writer,
     ):
