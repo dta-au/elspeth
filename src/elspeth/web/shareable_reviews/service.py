@@ -94,6 +94,7 @@ from elspeth.web.composer.yaml_generator import (
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
 from elspeth.web.execution.completion_gates import CompletionGateFacts, parse_completion_gates
+from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import composer_completion_events_table
@@ -193,28 +194,20 @@ class _SessionServiceLike(Protocol):
     the full session-service surface.
     """
 
-    async def get_current_state(self, session_id: UUID) -> Any: ...
-    async def get_session(self, session_id: UUID) -> Any: ...
+    async def get_current_state(self, session_id: UUID) -> CompositionStateRecord | None: ...
 
 
 class _ExecutionServiceLike(Protocol):
-    async def validate(
-        self,
-        session_id: UUID,
-        *,
-        session_operation_context: SessionOperationContext,
-        user_id: str | None = None,
-    ) -> Any: ...
     async def validate_state(
         self,
-        state: Any,
+        state: CompositionState,
         *,
         user_id: str | None = None,
         session_id: UUID | None = None,
         session_operation_context: SessionOperationContext,
         completion_gates: CompletionGateFacts | None = None,
         fresh: bool = False,
-    ) -> Any: ...
+    ) -> ValidationResult: ...
 
 
 class _ReadinessServiceLike(Protocol):
