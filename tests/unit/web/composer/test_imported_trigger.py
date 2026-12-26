@@ -537,7 +537,7 @@ def test_control_the_import_refuses_a_wrong_failure_choice_of_an_aggregation(on_
         pytest.param(_DRAFT.replace("TRIGGER", '{"count": "five"}'), "aggregations.0.trigger.count", id="text-as-count"),
         pytest.param(_DRAFT.replace("TRIGGER", '{"batch": {"size": 5}}'), "aggregations.0.trigger.batch", id="nested"),
         pytest.param(_GATE.replace("ON_ERROR", "discard"), None, id="control-on-error-fits"),
-        pytest.param(_GATE.replace("ON_ERROR", "discard"), "gates.0.on_error", id="empty-on-error"),
+        pytest.param(_GATE.replace("ON_ERROR", "discard"), "Gate 'split' has no on_error", id="empty-on-error"),
     ],
 )
 def test_the_run_check_refuses_an_unfit_draft_and_names_the_field(tmp_path: Path, text: str, refusal: str | None) -> None:
@@ -547,7 +547,7 @@ def test_the_run_check_refuses_an_unfit_draft_and_names_the_field(tmp_path: Path
     sink = tmp_path / "outputs" / "offline-test" / "out.jsonl"
     sink.parent.mkdir(parents=True)
     state = composition_state_from_runtime_yaml(text.replace("input.csv", str(source)).replace("out.jsonl", str(sink)))
-    if refusal == "gates.0.on_error":
+    if refusal == "Gate 'split' has no on_error":
         state = replace(state, nodes=(replace(state.nodes[0], on_error=""),))
 
     result = validate_pipeline_for_trained_operator(state, _make_settings(str(tmp_path)), yaml_generator, session_id="offline-test")
