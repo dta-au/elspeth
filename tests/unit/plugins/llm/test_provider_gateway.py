@@ -497,8 +497,8 @@ def _failure_of(provider: GatewayLLMProvider, response: httpx.Response) -> LLMCl
 # What a status says when the gateway itself gave no code: tried again, and service away. 599 stands for a status that nobody knows.
 _FINAL, _AWAY, _THIS_REQUEST = (False, False), (True, True), (True, False)
 _BY_STATUS = {
-    **dict.fromkeys((400, 401, 403, 404, 408, 409, 413, 422, 500, 507, 520, 529, 599), _FINAL),
-    **dict.fromkeys((429, 502, 503), _AWAY),
+    **dict.fromkeys((400, 401, 403, 404, 408, 409, 413, 422, 500, 507, 520, 524, 529, 599), _FINAL),
+    **dict.fromkeys((429, 502, 503, 521, 522, 523), _AWAY),
     504: _THIS_REQUEST,
 }
 _FOREIGN_BODIES: dict[str, dict[str, Any]] = {
@@ -544,7 +544,7 @@ class TestAnswerInFrontOfTheGateway:
         assert (error.retryable, error.service_away) == expected
 
     @respx.mock
-    @pytest.mark.parametrize("status", [429, 502, 503, 504])
+    @pytest.mark.parametrize("status", [429, 502, 503, 504, 521])
     @pytest.mark.parametrize(
         "declared", [{"error": {"code": "content_policy_rejected"}}, {"choices": [{"finish_reason": "content_filter"}]}]
     )

@@ -90,6 +90,9 @@ _AWAY: dict[_Answer, type[LLMClientError]] = {
     429: RateLimitError,
     502: ServerError,
     503: ServerError,
+    521: ServerError,
+    522: ServerError,
+    523: ServerError,
     529: ServerError,
     httpx.ConnectError: NetworkError,
     httpx.ConnectTimeout: NetworkError,
@@ -101,6 +104,7 @@ _PERHAPS_THIS_REQUEST: dict[_Answer, type[LLMClientError]] = {
     504: ServerError,
     507: ServerError,
     520: ServerError,
+    524: ServerError,
     httpx.ReadTimeout: NetworkError,
     httpx.RemoteProtocolError: NetworkError,
 }

@@ -315,7 +315,8 @@ _RATE_LIMIT_PATTERNS = (
 )
 # The service, or a proxy before it, says that it is busy or away. 504 is not
 # here: it says that an answer took too long, which one request can cause.
-SERVICE_AWAY_STATUSES: Final = frozenset({429, 502, 503, 529})
+# Cloudflare got no connection that works to the service in 521, 522 and 523. 520 (broken answer) and 524 (too slow) can be one request.
+SERVICE_AWAY_STATUSES: Final = frozenset({429, 502, 503, 521, 522, 523, 529})
 _SERVER_ERROR_CODE_PATTERN = re.compile(r"\b(?:500|502|503|504|529)\b")
 _CLIENT_ERROR_CODE_PATTERN = re.compile(r"\b(?:400|401|403|404|422)\b")
 # The request got no whole answer. The other HTTP errors are faults of the request or of its settings.

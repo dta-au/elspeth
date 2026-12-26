@@ -357,7 +357,7 @@ def _failure_without_gateway_code(status_code: int) -> LLMClientError:
     """
     if status_code == 429:
         return RateLimitError(_STATIC_GATEWAY_ERROR)
-    if status_code in (502, 503):
+    if status_code in (502, 503, 521, 522, 523):
         return ServerError(_STATIC_GATEWAY_ERROR, service_away=True)
     if status_code == 504:
         return NetworkError(_STATIC_GATEWAY_ERROR)

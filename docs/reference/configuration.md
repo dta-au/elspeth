@@ -1287,8 +1287,8 @@ Options common to all providers:
 **When the model service gives no answer**, the row waits in this step and asks
 again. Other rows stay where they are, and the run goes on afterwards.
 
-- The service is busy or away (429, 502, 503, 529, or it cannot be reached): the
-  row waits up to `max_capacity_retry_seconds`.
+- The service is busy or away (429, 502, 503, 521, 522, 523, 529, or it cannot be
+  reached): the row waits up to `max_capacity_retry_seconds`.
 - Any other server error, or no answer in time: this can be the fault of one
   request. The step tries at least three times and stops after ten minutes,
   unless the service also reports that it is away. With `pool_size` above 1
