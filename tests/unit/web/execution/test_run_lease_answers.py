@@ -1600,11 +1600,21 @@ async def test_a_stop_ends_the_tries_of_a_close_at_once(store: _Store, execution
 async def _stopped_in_the_pause_after(
     store: _Store, verb: str, waiting: asyncio.Task[Any], registry: ExecutionLeaseReleaseRegistry
 ) -> None:
-    """The first statement got no answer, and the server stops before the second one is sent."""
-    async with asyncio.timeout(10):
-        while not store.planted:
-            assert not waiting.done()
-            await asyncio.sleep(0.01)
+    """The first statement got no answer, and the server stops while the second one waits to be sent."""
+    draining = registry.recovery.instance_draining
+    pauses, wait = threading.Event(), draining.wait
+
+    def pausing(seconds: float | None = None) -> bool:
+        pauses.set()
+        return wait(seconds)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(draining, "wait", pausing)
+        async with asyncio.timeout(10):
+            while not pauses.is_set():
+                assert not waiting.done()
+                await asyncio.sleep(0.01)
+    assert len(store.planted) == 1
     assert store.tries[verb] == 1
     registry.recovery.begin_shutdown()
 
