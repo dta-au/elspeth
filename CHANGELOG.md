@@ -1469,6 +1469,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - An import refuses, with status 400 and the name of the component, a pipeline decision review whose term is not
   registered, and a review block on a sink. Such a pipeline was saved, and the session then refused to load or to
   change it.
+- A gate, web request identity or prompt shield decision stays on its own kind of step: a Composer change that makes
+  another kind of step out of that one is taken only without the decision's `interpretation_requirements` entry.
 - An upload whose file name holds a NUL character is refused with the answer for an invalid file name. It ended as a
   server error.
 - `elspeth-composer` names the extras it needs, `mcp` and `webui`, when one of them is not installed. The guide named
