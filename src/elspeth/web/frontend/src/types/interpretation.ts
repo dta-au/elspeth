@@ -190,10 +190,12 @@ export interface DecisionFact {
 
 /**
  * What an open decision card puts before the user. The facts come from the
- * draft, never from the LLM's text. Empty facts: the draft does not state the
- * values, and the card offers no acknowledgement.
+ * draft, never from the LLM's text. Empty facts on a decision shown by value:
+ * the draft does not state the values, and the card offers no acknowledgement.
  */
 export interface DecisionMatter {
+  /** Whether the card shows the values the decision is about. The server decides it. */
+  shown_by_value: boolean;
   facts: DecisionFact[];
   /** False when `llm_draft` holds only the marker for a missing text. */
   llm_gave_text: boolean;
@@ -213,9 +215,10 @@ export interface InterpretationEvent {
   // specific surfaced assumption.
   kind: InterpretationKind | null;
   llm_draft: string | null;
-  // Open gate, web request and prompt shield decisions from the list response
-  // carry it. The server always sends the key; it is optional here because
-  // the other kinds never have one.
+  // Every open pipeline_decision from the list response carries it. One
+  // without it is a decision the server does not know, and offers no
+  // acknowledgement. The server always sends the key; it is optional here
+  // because the other kinds never have one.
   decision?: DecisionMatter | null;
   // Null until the row is resolved and for session-marker/no-surfaces
   // rows; non-null on surface-specific opt-out rows (= the baked draft).

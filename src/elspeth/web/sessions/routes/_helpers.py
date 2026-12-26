@@ -137,7 +137,9 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.interpretation_state import (
     NO_LLM_TEXT_DRAFT,
     STANDING_PIPELINE_DECISION_USER_TERMS,
+    DecisionValuesMissingError,
     EarlierReleaseStoredDataError,
+    is_registered_decision_term,
     pipeline_decision_facts,
 )
 from elspeth.web.middleware.rate_limit import WebRateLimiter, get_rate_limiter
@@ -165,6 +167,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateRecord,
     CompositionValidationError,
+    InterpretationDecisionValuesMissingError,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
     InterpretationNodeMissingError,
@@ -1195,9 +1198,10 @@ def _open_decision_matter(event: InterpretationEventRecord, state: CompositionSt
         raise AuditIntegrityError(f"Open decision event {event.id} names no step of its own composition state")
     try:
         facts = pipeline_decision_facts(node, state.nodes, user_term=event.user_term)
-    except ValueError:
+    except DecisionValuesMissingError:
         facts = ()
     return DecisionMatterResponse(
+        shown_by_value=True,
         facts=tuple(DecisionFactResponse(name=fact.name, value=fact.value, label=fact.label) for fact in facts),
         llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT,
     )
@@ -1208,7 +1212,11 @@ async def _open_decision_matters(
     session_id: UUID,
     events: Sequence[InterpretationEventRecord],
 ) -> dict[UUID, DecisionMatterResponse]:
-    """The matter of every open standing decision in ``events``; each draft is read once."""
+    """The matter of every open decision in ``events``; each draft is read once.
+
+    An open decision without an entry here is one this release does not know;
+    the page offers no Acknowledge for it.
+    """
     states: dict[UUID, CompositionState] = {}
     matters: dict[UUID, DecisionMatterResponse] = {}
     for event in events:
@@ -1216,9 +1224,12 @@ async def _open_decision_matters(
             event.choice is not InterpretationChoice.PENDING
             or event.kind is not InterpretationKind.PIPELINE_DECISION
             or event.user_term is None
-            or event.user_term.strip() not in STANDING_PIPELINE_DECISION_USER_TERMS
+            or not is_registered_decision_term(event.user_term)
             or event.composition_state_id is None
         ):
+            continue
+        if event.user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
+            matters[event.id] = DecisionMatterResponse(shown_by_value=False, facts=(), llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT)
             continue
         state_id = event.composition_state_id
         if state_id not in states:
@@ -4054,6 +4065,7 @@ __all__ = [
     "GraphValidationError",
     "HTTPException",
     "InterpretationChoice",
+    "InterpretationDecisionValuesMissingError",
     "InterpretationEventAlreadyResolvedError",
     "InterpretationEventNotFoundError",
     "InterpretationEventRecord",

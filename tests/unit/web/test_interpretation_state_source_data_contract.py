@@ -463,7 +463,7 @@ class TestReconcile:
     def test_resolved_row_carries_forward_verbatim(self) -> None:
         previous = _state(_resolved_contract_options(["colour"]), required=["colour"])
         proposed = _state(_resolved_contract_options(["colour"]), required=["colour"])
-        reconciled = reconcile_authoritative_reviews(previous, proposed)
+        reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
         rows = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
         assert len(rows) == 1
         assert rows[0]["status"] == "resolved"
@@ -473,7 +473,7 @@ class TestReconcile:
         previous = _state({"path": "/tmp/upload.csv"}, required=["colour"])
         proposed = _state(_resolved_contract_options(["colour"]), required=["colour"])
         # previous state has no matching resolved identity -> shell, not carry.
-        reconciled = reconcile_authoritative_reviews(previous, proposed)
+        reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
         rows = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
         assert len(rows) == 1
         assert rows[0]["status"] == "pending"

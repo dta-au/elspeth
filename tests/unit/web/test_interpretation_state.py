@@ -3463,7 +3463,7 @@ def test_multi_query_execution_guard_still_reports_a_genuine_drift() -> None:
 def _reconcile_multi_query(previous_options: dict[str, object], proposed_options: dict[str, object]) -> dict[str, object]:
     from elspeth.web.interpretation_state import reconcile_authoritative_reviews
 
-    reconciled = reconcile_authoritative_reviews(_state_with_llm(previous_options), _state_with_llm(proposed_options))
+    reconciled = reconcile_authoritative_reviews(_state_with_llm(previous_options), _state_with_llm(proposed_options), turn_start=None)
     return dict(reconciled.nodes[0].options)
 
 

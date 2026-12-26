@@ -218,7 +218,7 @@ def _two_structured_steps() -> CompositionState:
         row["user_term"] = row["user_term"].replace("code_themes", "second")
     second = replace(first, id="second", input="themes_out", on_success="main", options=second_options)
     state = state.with_node(replace(first, on_success="themes_out")).with_node(second)
-    return reconcile_authoritative_reviews(state, state)
+    return reconcile_authoritative_reviews(state, state, turn_start=None)
 
 
 def test_set_pipeline_with_rows_omitted_for_one_step_and_sent_for_another_keeps_both() -> None:

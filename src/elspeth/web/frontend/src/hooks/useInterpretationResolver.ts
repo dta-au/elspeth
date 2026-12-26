@@ -123,6 +123,12 @@ export function describeError(err: unknown): DisplayedError {
             "The source data contract changed. Reload the session and review the current contract.",
         };
       }
+      if (err.error_type === "interpretation_decision_values_missing") {
+        return {
+          heading: "Nothing to accept yet",
+          body: err.detail || "The step does not state the values of this decision yet. Ask the composer to complete it.",
+        };
+      }
       if (err.error_type === "interpretation_placeholder_unavailable") {
         return {
           heading: "Stale review",

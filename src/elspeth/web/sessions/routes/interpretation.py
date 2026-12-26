@@ -15,6 +15,7 @@ from ._helpers import (
     Depends,
     HTTPException,
     InterpretationChoice,
+    InterpretationDecisionValuesMissingError,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
     InterpretationNodeMissingError,
@@ -213,6 +214,11 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     "code": "interpretation_source_data_contract_drift",
                     "message": str(exc),
                 },
+            ) from exc
+        except InterpretationDecisionValuesMissingError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "interpretation_decision_values_missing", "message": str(exc)},
             ) from exc
         except InterpretationPlaceholderConsumedError as exc:
             raise HTTPException(

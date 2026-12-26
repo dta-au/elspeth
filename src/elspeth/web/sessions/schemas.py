@@ -579,14 +579,16 @@ class DecisionFactResponse(_StrictResponse):
 class DecisionMatterResponse(_StrictResponse):
     """What an open decision card puts before the user.
 
-    ``facts`` come from the draft the card belongs to, which is the draft an
-    accept is bound to. ``llm_gave_text`` is false when ``llm_draft`` holds
-    only the marker for a missing text. ``facts`` is empty when that draft
-    does not state the values; such a card cannot be accepted.
+    ``shown_by_value`` says that the card shows the values the decision is
+    about. ``facts`` are those values, from the draft the card belongs to,
+    which is the draft an accept is bound to; they are empty when that draft
+    does not state them, and such a card cannot be accepted. ``llm_gave_text``
+    is false when ``llm_draft`` holds only the marker for a missing text.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    shown_by_value: bool
     facts: tuple[DecisionFactResponse, ...]
     llm_gave_text: bool
 
@@ -635,8 +637,8 @@ class InterpretationEventResponse(_StrictResponse):
     # differ from inline tool/amendment limits; reads must not reject an
     # already admitted staged artifact or its accepted-as-drafted value.
     llm_draft: str | None = None
-    # Only on open cards of a gate, web request or prompt shield decision, and
-    # only in the list response. Read from the draft, never from the LLM's text.
+    # Only on open pipeline_decision cards, and only in the list response.
+    # Read from the draft, never from the LLM's text.
     decision: DecisionMatterResponse | None = None
     accepted_value: str | None = None
     choice: InterpretationChoice
