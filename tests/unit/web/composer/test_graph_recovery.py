@@ -1,5 +1,6 @@
 """Editable recovery eligibility is independent of execution readiness."""
 
+import json
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Any
@@ -9,6 +10,7 @@ from uuid import UUID
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.graph_recovery import _NODE_SHAPE, GraphRecoveryIntent, qualify_editable_checkpoint
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call
 from elspeth.web.composer.state import (
@@ -186,6 +188,7 @@ def test_canonical_shapes_round_trip_without_changing_checkpoint() -> None:
     [
         ({"count": "invalid"}, True),
         (MappingProxyType({"count": "invalid"}), True),
+        ({"count": True, "extra": [None, 1]}, True),
         (None, True),
         ([], False),
         ("text", False),
@@ -210,7 +213,8 @@ def test_node_shape_preserves_unparsed_trigger_mappings_and_null(trigger: object
         "trigger": trigger,
     }
     if accepted:
-        assert _NODE_SHAPE.validate_python(payload).trigger == trigger
+        stored = _NODE_SHAPE.validate_python(payload).trigger
+        assert json.dumps(deep_thaw(stored)) == json.dumps(deep_thaw(trigger))
     else:
         with pytest.raises(ValidationError) as exc:
             _NODE_SHAPE.validate_python(payload)
