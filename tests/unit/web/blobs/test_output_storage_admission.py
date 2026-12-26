@@ -11,10 +11,12 @@ from typing import Never
 from uuid import UUID
 
 import pytest
+import structlog
 from sqlalchemy import Engine, insert, select, update
 
 from elspeth.contracts.blobs import BlobQuotaExceededError, IdentityStorageQuotaExceededError
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.sink_effects import SinkEffectInputKind, SinkEffectInspectionRequest
 from elspeth.plugins.sinks import _audit_export_bundle_effects as bundle_effects
@@ -31,6 +33,8 @@ from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sinks.text_sink import TextSink
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl, OutputStoreAway, _require_output_store_answers, content_hash
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
+from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
 from elspeth.web.coordination.quota_authority import storage_bytes_used_on_connection
 from elspeth.web.sessions.models import output_storage_reservations_table, quota_policies_table, runs_table
 from tests.helpers.session_fences import seed_live_compose_context, seed_live_operation_context
@@ -153,6 +157,73 @@ async def test_audit_bundle_cumulative_bytes_refuse_manifest_and_cleanup(
         assert observed == [csv_size]
         assert list(target.parent.iterdir()) == []
         assert _reserved(db_engine, target) == 0
+
+
+class _LastLookFails:
+    """The first look at a run's storage is answered, the last one ends with ``error``."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.looks = 0
+
+    def __call__(self, statement: Callable[[], None]) -> None:
+        self.looks += 1
+        if self.looks == 2:
+            raise self.error
+        statement()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "last",
+    [SessionStoreWaitEnded(), SessionOperationFenceLost(FenceLossReason.LEASE_EXPIRED), OutputStoreAway("away")],
+    ids=lambda error: type(error).__name__,
+)
+async def test_a_failed_run_keeps_its_own_error_when_the_last_look_at_its_storage_fails(
+    blob_service: BlobServiceImpl, db_engine: Engine, compose_context: SessionOperationContext, last: Exception
+) -> None:
+    run, execute = await _run(db_engine, compose_context)
+    own = TypeError("the fault of the run itself")
+    cause = own.__cause__ = OSError("its cause")
+    wait = _LastLookFails(last)
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(TypeError) as raised,
+        blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=wait),
+    ):
+        raise own
+    assert wait.looks == 2
+    assert (raised.value, own.__cause__, own.__context__) == (own, cause, None)
+    assert [(entry["event"], entry["exc_class"], entry["run_exc_class"]) for entry in logs] == [
+        ("run_output_storage_not_measured", type(last).__name__, "TypeError")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "last"),
+    [
+        (None, SessionStoreWaitEnded()),
+        (GracefulShutdownError(rows_processed=1, run_id="run"), SessionStoreWaitEnded()),
+        (TypeError("the fault of the run itself"), AuditIntegrityError("damaged")),
+    ],
+    ids=["the run is complete", "the run was stopped", "the record is damaged"],
+)
+async def test_the_last_look_at_a_runs_storage_ends_the_worker_when_it_says_more_than_the_run(
+    blob_service: BlobServiceImpl,
+    db_engine: Engine,
+    compose_context: SessionOperationContext,
+    body: Exception | None,
+    last: Exception,
+) -> None:
+    run, execute = await _run(db_engine, compose_context)
+    with (
+        pytest.raises(type(last)) as raised,
+        blob_service.run_output_write_admission(run, session_operation_context=execute, until_answered=_LastLookFails(last)),
+    ):
+        if body is not None:
+            raise body
+    assert raised.value is last
 
 
 def test_bundle_storage_measurement_counts_all_bodies_and_refuses_symlinks(tmp_path: Path) -> None:

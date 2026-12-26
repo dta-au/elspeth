@@ -36,7 +36,7 @@ from elspeth.contracts.composer_effect_receipts import (
     UserRequest,
 )
 from elspeth.contracts.enums import CreationModality
-from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
+from elspeth.contracts.errors import TIER_1_ERRORS, AuditIntegrityError, GracefulShutdownError, carries_audit_integrity_failure
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
@@ -3736,6 +3736,9 @@ class BlobServiceImpl:
         ``until_answered`` is the run's own wait for a store that does not
         answer. Each statement here sets a target's size and adds nothing to
         it, so one whose reply was lost can be sent again.
+
+        A failed run leaves with its own error, also when the last measurement
+        fails. Damage to the record found by that measurement comes first.
         """
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_admission
         from elspeth.web.paths import allowed_sink_directories
@@ -3762,10 +3765,27 @@ class BlobServiceImpl:
 
         with local_file_storage_admission(roots, _admit):
             until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
+            failure: Exception | None = None
             try:
                 yield
+            except GracefulShutdownError:
+                raise
+            except Exception as error:
+                failure = error
+                raise
             finally:
-                until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
+                try:
+                    until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
+                except Exception as unmeasured:
+                    if failure is None or isinstance(unmeasured, TIER_1_ERRORS):
+                        raise
+                    # What is reserved stays charged, and the run's end measures it again.
+                    slog.warning(
+                        "run_output_storage_not_measured",
+                        run_id=str(run_id),
+                        exc_class=type(unmeasured).__name__,
+                        run_exc_class=type(failure).__name__,
+                    )
 
     def _reconcile_run_output_storage(self, run_id: UUID, *, context: SessionOperationContext) -> None:
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_bytes

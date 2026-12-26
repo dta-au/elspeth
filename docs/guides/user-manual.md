@@ -489,6 +489,10 @@ Resume mode:
   an earlier run's file; with `mode: append` they are
 - Continues from last successful checkpoint
 - Exits with the same [exit codes](#exit-codes) as `elspeth run --execute`
+- Refuses a run that is already complete with `Run already completed
+  successfully` and exit code 1, and changes nothing. This is also the answer
+  when the process ended just after the run's last row was recorded: nothing is
+  missing then
 
 A run that a web server started and that is still `running` belongs to the web
 service: a web server continues it, also after a restart. `elspeth resume
