@@ -336,6 +336,7 @@ def test_multi_row_diversion_reason_names_the_remedy(tmp_path: Path) -> None:
     _prepare(sink, effect_id="b2" * 32, rows=[{"announcement_text": "a"}, {"announcement_text": "b"}])
 
     reasons = {diversion.reason for diversion in sink._get_diversions()}
+    assert [diversion.kind.value for diversion in sink._get_diversions()] == ["output_rejected", "output_rejected"]
     assert len(reasons) == 1
     reason = reasons.pop()
     assert "exactly one value" in reason

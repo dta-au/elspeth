@@ -185,6 +185,9 @@ The **Rows not completed** section groups failed results by step or output and
 reason, then lists the first five in source order. For example, if output
 `checked_numbers` discards a row because it needs an integer, the report says
 `at output checked_numbers — A value had the wrong type.`
+When a batch or collector leaves a row out of its result, the report uses
+`step_omitted_row` and names the step, or shows `unknown` if the audit record
+cannot identify it. The row still counts as quarantined.
 
 In JSON, `execution_result` and the `result` of `resume` report the same
 `rows_failed` and `rows_not_completed_total`. The counts in

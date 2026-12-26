@@ -1063,7 +1063,7 @@ class TestValueFreeEffectReasons:
 
         (refused,) = sink._get_diversions()
         assert refused.row_index == 1
-        assert refused.kind.value == "output_schema_mismatch"
+        assert refused.kind.value == "output_rejected"
         assert refused.reason == (
             "Dataverse alternate key column 'emailaddress1' has the same value as an earlier row of this write; the row was not sent"
         )

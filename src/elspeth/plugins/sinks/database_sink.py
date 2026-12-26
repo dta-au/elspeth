@@ -307,7 +307,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0180d1cb9e126c54"
+    source_file_hash: str | None = "sha256:c34c1485c1010e32"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -853,6 +853,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
                 except (IntegrityError, DataError) as exc:
                     row_savepoint.rollback()
                     reason = _constraint_failure_reason(exc)
+                    kind = OutputRefusalKind.REJECTED if isinstance(exc, DataError) else OutputRefusalKind.CONSTRAINT
             if reason is None:
                 accepted_rows.append(row)
                 accepted_ordinals.append(ordinal)
@@ -862,7 +863,8 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             # If no on_write_failure policy is configured this raises inside
             # the outer transaction, rolling everything back (fail closed) —
             # exactly mirroring the streaming write path.
-            kind = OutputRefusalKind.SCHEMA if refusal is not None else OutputRefusalKind.CONSTRAINT
+            if refusal is not None:
+                kind = OutputRefusalKind.SCHEMA
             self._divert_row(row, row_index=ordinal, reason=reason, kind=kind)
             diverted_ordinals.append(ordinal)
             diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=reason))

@@ -16,6 +16,7 @@ class RowFailure(StrEnum):
     """Terminal reasons outside the transform verdict vocabulary."""
 
     SOURCE = "source_validation_failed"
+    STEP_OMITTED = "step_omitted_row"
     GATE = "gate_evaluation_failed"
     UNROUTED = "unrouted"
     OUTPUT_TYPE = OutputRefusalKind.WRONG_TYPE.value

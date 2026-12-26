@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import pytest
-from pydantic import ConfigDict, ValidationError
+from pydantic import ConfigDict, JsonValue, ValidationError
 
 from elspeth.contracts import PluginSchema, TokenInfo
 from elspeth.contracts.diversion import OutputRefusalKind, RowDiversion
-from elspeth.contracts.errors import DeclaredOutputTypeViolation
+from elspeth.contracts.errors import AuditIntegrityError, DeclaredOutputTypeViolation
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.transform_failures import RowFailure
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
-from elspeth.engine.executors.sink_refusal import refusal_context, schema_refusal
+from elspeth.engine.executors.sink_refusal import refusal_context, schema_refusal, verify_recorded_refusal
 from elspeth.plugins.infrastructure.manager import PluginManager
+
+
+def test_matching_hash_cannot_reconcile_two_different_specific_kinds() -> None:
+    context: dict[str, JsonValue] = {"diversion_reason_hash": "digest", "diversion_kind": "output_encoding_failed"}
+    verify_recorded_refusal({"context": context}, "digest", OutputRefusalKind.REJECTED)
+    verify_recorded_refusal({"context": context}, "digest", OutputRefusalKind.ENCODING)
+    with pytest.raises(AuditIntegrityError, match="recorded reason disagrees"):
+        verify_recorded_refusal({"context": context}, "digest", OutputRefusalKind.SCHEMA)
 
 
 class _Numbers(PluginSchema):

@@ -54,6 +54,11 @@ def _run(root: Path, *, mode: str, policy: str, rejected_new_field: bool) -> dic
     assert result.exit_code in (0, 1), (result.output, result.exception)
     summary = json.loads(result.output.strip().splitlines()[-1])
     run_id = summary.pop("run_id")
+    # The ids of a row and its token are random, and the id of the source holds the hash of its options with the path.
+    for failure in (*summary["rows_not_completed"], *summary["rows_not_completed_by_reason"]):
+        assert failure.pop("node_id").startswith("source_primary_")
+        failure.pop("row_id", None)
+        failure.pop("token_id", None)
     with LandscapeDB.from_url(f"sqlite:///{root / 'landscape.db'}", create_tables=False) as db:
         with db.read_only_connection() as conn:
             source = conn.execute(select(run_sources_table).where(run_sources_table.c.run_id == run_id)).mappings().one()

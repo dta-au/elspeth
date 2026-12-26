@@ -420,7 +420,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:179fa519208844aa"
+    source_file_hash: str | None = "sha256:1b85bf17615a10ab"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -702,7 +702,8 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
             if key_value in keys_to_send:
                 raise _RowRefusedError(
                     f"Dataverse alternate key column '{self._alternate_key}' has the same value as an earlier row "
-                    f"of this write; the row was not sent"
+                    f"of this write; the row was not sent",
+                    kind=OutputRefusalKind.REJECTED,
                 )
             payload = self._map_row(row)
         except _RowRefusedError as exc:

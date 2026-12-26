@@ -406,7 +406,7 @@ def test_diverted_successor_preserves_prior_snapshot_without_publication() -> No
     assert plan.safe_evidence["accepted_ordinals"] == ()
     assert plan.safe_evidence["diverted_ordinals"] == (0,)
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(successor)
-    assert successor._get_diversions()[0].kind.value == "output_schema_mismatch"
+    assert successor._get_diversions()[0].kind.value == "output_rejected"
 
 
 def test_initial_all_diverted_s3_effect_is_virtual_without_upload() -> None:

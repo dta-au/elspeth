@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import json
 import signal
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 import yaml
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 
 from elspeth import cli
 from elspeth.cli import app
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.transform_failures import CompletionSummary
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.completion_failures import read_completion_failures
 from elspeth.core.landscape.schema import node_states_table, rows_table, tokens_table
 from elspeth.engine.executors import sink
 from tests.integration.cli.test_a_row_that_does_not_fit_its_output import _OBSERVED, _VALUE, _run, _settings, runner
 from tests.integration.cli.test_a_row_that_failed_at_a_step_stays_failed import _event
+from tests.integration.cli.test_a_row_that_failed_at_a_step_stays_failed import _settings as step_settings
 from tests.integration.cli.test_a_signal_names_the_cause_of_the_stop import Pipeline
 from tests.integration.cli.test_rejected_rows_that_do_not_fit_their_output import _errors_by_end
 from tests.integration.cli.test_rejected_rows_that_do_not_fit_their_output import _settings as source_settings
@@ -36,6 +39,101 @@ def _numbers(root: Path, *, fallback: bool = False) -> Path:
     config["sources"]["rows"]["on_success"] = "checked_numbers"
     settings.write_text(yaml.safe_dump(config, sort_keys=False))
     return settings
+
+
+@pytest.mark.parametrize("collector", [False, True], ids=["batch", "collector"])
+def test_replicate_omits_the_middle_member_after_source_acceptance(tmp_path: Path, collector: bool) -> None:
+    rows: list[dict[str, object]] = [{"id": 1, "copies": 1}, {"id": 2, "copies": 0}, {"id": 3, "copies": 2}]
+    if collector:
+        rows = [{"id": 1, "pages": [1, 0, 2]}]
+    settings = _settings(tmp_path / "run", rows, _OBSERVED)
+    config = yaml.safe_load(settings.read_text())
+    config["sources"]["rows"]["on_success"] = "work"
+    options = {"schema": _OBSERVED, "copies_field": "copies"}
+    step = {"name": "rep", "plugin": "batch_replicate", "on_success": "out", "options": options}
+    if collector:
+        config["concurrency"] = {"max_workers": 1}
+        config["transforms"] = [
+            {
+                "name": "explode",
+                "plugin": "json_explode",
+                "input": "work",
+                "on_success": "pages",
+                "on_error": "discard",
+                "options": {"array_field": "pages", "output_field": "copies", "schema": _OBSERVED},
+            }
+        ]
+        config["collectors"] = [{**step, "input": "pages"}]
+        config["scopes"] = [{"name": "document_pages", "opener": "explode", "closer": "rep", "policy": "require_all"}]
+    else:
+        config["aggregations"] = [{**step, "input": "work", "trigger": {"count": 3}, "output_mode": "transform", "on_error": "discard"}]
+    settings.write_text(yaml.safe_dump(config, sort_keys=False))
+
+    result = _run(settings, "--format", "json")
+
+    assert result.exit_code == 1, result.output
+    event = _event(result, "execution_result")
+    assert event["rows_failed"] == event["rows_not_completed_total"] == 1
+    [row] = event["rows_not_completed"]
+    assert row["source_row_index"] == (0 if collector else 1)
+    assert row["node_id"].startswith("collector_rep_" if collector else "aggregation_rep_")
+    assert row["reason"] == "step_omitted_row"
+    assert event["rows_not_completed_by_reason"] == [{"node_id": row["node_id"], "reason": "step_omitted_row", "count": 1}]
+
+
+def test_gate_keeps_its_failure_when_the_error_output_refuses_the_row(tmp_path: Path) -> None:
+    result = _run(step_settings(tmp_path / "run", way="discard", failed_at="gate"), "--format", "json")
+    assert result.exit_code == 1, result.output
+    [row] = _event(result, "execution_result")["rows_not_completed"]
+    assert row["node_id"].startswith("config_gate_work_")
+    assert row["reason"] == "gate_evaluation_failed"
+
+
+def test_an_earlier_output_attempt_can_have_a_later_clock(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    result = _run(_numbers(root), "--format", "json")
+    assert result.exit_code == 1, result.output
+    run_id = _event(result, "execution_result")["run_id"]
+    states = node_states_table.c
+    with LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False) as db, db.write_connection() as conn:
+        refused = conn.execute(select(node_states_table).where(states.status == "failed")).mappings().one()
+        conn.execute(update(node_states_table).where(states.state_id == refused["state_id"]).values(attempt=1))
+        conn.execute(
+            insert(node_states_table).values(
+                {
+                    **refused,
+                    "state_id": "earlier",
+                    "attempt": 0,
+                    "claim_first_attempt": 0,
+                    "completed_at": datetime(2099, 1, 1, tzinfo=UTC),
+                    "error_json": '{"type":"OSError","exception":"interrupted"}',
+                }
+            )
+        )
+        report = read_completion_failures(conn, run_id)
+    assert report.error is None
+    assert report.counts == {(refused["node_id"], "output_type_mismatch"): 1}
+
+
+def test_the_deeper_output_wins_even_over_a_later_primary_attempt(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    result = _run(csv_settings(root, ("plain", "日本")), "--format", "json")
+    assert result.exit_code == 1, result.output
+    run_id = _event(result, "execution_result")["run_id"]
+    states = node_states_table.c
+    with LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False) as db, db.write_connection() as conn:
+        primary, fallback = conn.execute(
+            select(states.state_id, states.node_id, states.attempt).where(states.status == "failed").order_by(states.step_index)
+        ).all()
+        assert primary.node_id.startswith("sink_out_") and fallback.node_id.startswith("sink_bad_")
+        conn.execute(
+            update(node_states_table)
+            .where(states.state_id == primary.state_id)
+            .values(attempt=fallback.attempt + 1, completed_at=datetime(2099, 1, 1, tzinfo=UTC))
+        )
+        report = read_completion_failures(conn, run_id)
+    assert report.error is None
+    assert report.counts == {(fallback.node_id, "output_encoding_failed"): 1}
 
 
 @pytest.mark.parametrize("mode", ["console", "json"])
@@ -62,7 +160,7 @@ def test_a_refusal_names_the_output_and_the_reason(tmp_path: Path, mode: str) ->
     ]
 
 
-@pytest.mark.parametrize("change", ["words", "missing", "unknown"])
+@pytest.mark.parametrize("change", ["words", "missing", "unknown", "duplicate"])
 def test_the_last_refusal_is_read_by_exact_kind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     """Even outside the sample, prose cannot change a kind or supply a missing one."""
     rows: list[dict[str, object]] = [{"n": None}]
@@ -87,7 +185,10 @@ def test_the_last_refusal_is_read_by_exact_kind(tmp_path: Path, monkeypatch: pyt
                 del error["context"]["diversion_kind"]
             elif change == "unknown":
                 error["context"]["diversion_kind"] = "output_type_mismatch-private"
-            conn.execute(update(node_states_table).where(states.state_id == state_id).values(error_json=json.dumps(error)))
+            encoded = json.dumps(error)
+            if change == "duplicate":
+                encoded = '{"type":"SinkDiscard",' + encoded[1:]
+            conn.execute(update(node_states_table).where(states.state_id == state_id).values(error_json=encoded))
         return read_completion(db, run_id, status)
 
     monkeypatch.setattr(cli, "_completion_failures", change_record)

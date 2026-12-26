@@ -107,7 +107,7 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1b1928823511d70b"
+    source_file_hash: str | None = "sha256:eb8ad80618892efe"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -318,7 +318,7 @@ class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
             # publishes for a delivery it can already see is larger than one.
             reason = f"Document sinks publish exactly one value per file; this output received {row_count_seen} rows. {_ONE_VALUE_REMEDY}"
             for member in sorted(members, key=lambda candidate: candidate.ordinal):
-                pending_diversions.append((deep_thaw(member.row), member.ordinal, reason, OutputRefusalKind.SCHEMA))
+                pending_diversions.append((deep_thaw(member.row), member.ordinal, reason, OutputRefusalKind.REJECTED))
 
         diverted: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []

@@ -306,7 +306,7 @@ class S3RecordSizeLimitError(S3RecordSerializationError):
 
     def __init__(self) -> None:
         ValueError.__init__(self, "S3 output record exceeds configured character limit.")
-        self.kind = OutputRefusalKind.SCHEMA
+        self.kind = OutputRefusalKind.REJECTED
 
 
 class S3HeaderSerializationError(ValueError):
@@ -737,7 +737,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a7d4887f9ec91f9c"
+    source_file_hash: str | None = "sha256:46edfab84611789a"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
