@@ -563,8 +563,13 @@ def _merge_authoritative_proof_diagnostics(
     errors: list[ValidationError] = []
     blockers: list[ValidationReadinessBlocker] = []
     warnings = list(result.warnings)
+    existing = {(w.warning_code, w.component_id, w.component_type, w.message) for w in warnings}
+    seen: set[tuple[str, str | None, str, str, str | None]] = set()
+    components: set[tuple[str, str | None]] = set()
+    first: list[ValidationWarning] = []
+    additional: list[ValidationWarning] = []
     advisory = [diagnostic for diagnostic in diagnostics if diagnostic["severity"] == "warning"]
-    for diagnostic in (*bounded_blocking, *advisory[:_MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS]):
+    for diagnostic in (*bounded_blocking, *advisory):
         code = _bounded_proof_text(diagnostic["code"], field_name="code")
         message = _bounded_proof_text(diagnostic["message"], field_name="message")
         repair = diagnostic["suggested_repair"]
@@ -576,21 +581,28 @@ def _merge_authoritative_proof_diagnostics(
         node_id = raw_node_id if type(raw_node_id) is str and raw_node_id else None
         component_type = _proof_component_type(code, evidence)
         if diagnostic["severity"] == "warning":
-            warning = ValidationWarning(
-                component_id=node_id,
-                component_type=component_type,
-                message=message,
-                suggestion=suggestion,
-                warning_code=code,
-            )
-            if not any(
-                item.warning_code == code
-                and item.component_id == node_id
-                and item.component_type == component_type
-                and item.message == message
-                for item in warnings
-            ):
-                warnings.append(warning)
+            original = diagnostic["message"]
+            source = evidence["source_name"] if "source_name" in evidence else None
+            key = (code, node_id, component_type, original)
+            if key in existing or (*key, source) in seen:
+                continue
+            seen.add((*key, source))
+            component = (component_type, node_id)
+            # Reserve one place per component before filling the remaining places.
+            target = additional if component in components else first
+            components.add(component)
+            if len(target) < _MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS:
+                if source is not None:
+                    message = _bounded_proof_text(f"Source '{source}': {message}", field_name="message")
+                target.append(
+                    ValidationWarning(
+                        component_id=node_id,
+                        component_type=component_type,
+                        message=message,
+                        suggestion=suggestion,
+                        warning_code=code,
+                    )
+                )
             continue
         if node_id is not None and node_id not in affected_nodes:
             affected_nodes.append(node_id)
@@ -611,6 +623,19 @@ def _merge_authoritative_proof_diagnostics(
                 component_id=node_id,
                 component_type=component_type,
                 detail=f"Bounded source proof blocked execution: {code}.",
+            )
+        )
+
+    warnings.extend((first + additional)[:_MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS])
+    omitted = len(seen) - _MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS
+    if omitted > 0:
+        warnings.append(
+            ValidationWarning(
+                component_id=None,
+                component_type="pipeline",
+                warning_code="proof_diagnostics",
+                suggestion=None,
+                message=f"{omitted} additional source proof warning(s) omitted from this response.",
             )
         )
 

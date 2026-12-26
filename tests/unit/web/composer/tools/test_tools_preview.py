@@ -3960,6 +3960,7 @@ class TestPreviewProofStep:
                 on_success="survey_rows",
                 options={
                     "blob_ref": self.csv_blob_id,
+                    "path": str(self.csv_storage_path),
                     "schema": {"mode": "observed"},
                 },
                 on_validation_failure="discard",
@@ -4978,7 +4979,7 @@ class TestFieldPreservationWalk:
     """
 
     @staticmethod
-    def _observed_csv_state():
+    def _observed_csv_state() -> CompositionState:
         return _empty_state().with_source(
             SourceSpec(
                 plugin="csv",
@@ -5009,10 +5010,10 @@ class TestFieldPreservationWalk:
         return NodeSpec(**base)
 
     def _walk(self, state, connection: str, field: str, proof: str = "text") -> bool:
-        from elspeth.web.composer.tools.generation import _source_field_reaches_connection_without_type_change
+        from elspeth.web.composer.tools.generation import _ProofWalks, _source_field_reaches_connection_without_type_change
 
         return _source_field_reaches_connection_without_type_change(
-            state,
+            _ProofWalks(state),
             connection,
             source_name="source",
             field_name=field,
@@ -5133,7 +5134,32 @@ class TestFieldPreservationWalk:
         assert self._walk(state, "inbound", "price", "some_value") is True
         assert self._walk(state, "inbound", "price", "text") is False
 
-    def test_shared_queue_predecessors_are_evaluated_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize(
+        "plugin, extras",
+        [
+            ("blob_csv_expand", {"include_row_index": False}),
+            ("blob_json_expand", {"include_record_index": False, "format": "json", "fields": ["id"]}),
+        ],
+    )
+    def test_inline_expansion_consumes_its_text_field(self, plugin: str, extras: dict[str, Any]) -> None:
+        from elspeth.web.composer.tools.generation import _probe_written_field_types
+
+        options = {"schema": {"mode": "observed"}, "source": "field", "text_field": "amount", **extras}
+        instance = _probe_written_field_types(plugin, options)
+        assert instance is not None and not instance.passes_through_input
+        assert instance.removed_input_fields == frozenset({"amount"})
+        state = self._observed_csv_state().with_node(self._node("expand", plugin=plugin, options=options))
+        for proof in ("text", "some_value", "absent"):
+            assert not self._walk(state, "done", "amount", proof)
+            assert not self._walk(state, "done", "other", proof)
+
+    def test_invalid_passthrough_proves_nothing(self) -> None:
+        state = self._observed_csv_state().with_node(self._node("copy", options={"schema": {"mode": "invalid"}}))
+        for proof in ("text", "some_value", "absent"):
+            assert not self._walk(state, "done", "amount", proof)
+
+    @pytest.mark.parametrize("proof", ["text", "some_value"])
+    def test_shared_queue_predecessors_are_evaluated_once(self, monkeypatch: pytest.MonkeyPatch, proof: str) -> None:
         """Layered queue fan-in remains linear in the authored graph size."""
         from elspeth.web.composer._producer_resolver import ProducerResolver
 
@@ -5178,7 +5204,8 @@ class TestFieldPreservationWalk:
 
         monkeypatch.setattr(ProducerResolver, "queue_predecessors", counting_queue_predecessors)
 
-        assert self._walk(state, f"queue_{depth}_a", "price") is False
+        # Only the other source feeds the queues.
+        assert self._walk(state, f"queue_{depth}_a", "price", proof) is False
         assert calls <= (2 * depth) + 1
 
 

@@ -11,6 +11,8 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.core.expression_parser import ExpressionParser, _ExpressionEvaluator
+from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.web.composer.csv_source_sample import sample_csv_source
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import generation
 
@@ -98,6 +100,37 @@ def _diagnostics(
     also_blocks: tuple[str, ...] = (),
 ) -> list[Mapping[str, Any]]:
     """The gate findings; ``also_blocks`` names the other codes that refuse the pipeline, so that none goes unseen."""
+    state, blob = _source_and_blob(
+        content,
+        *nodes,
+        on_success=on_success,
+        options=options,
+        plugin=plugin,
+        other_sources=other_sources,
+        on_validation_failure=on_validation_failure,
+    )
+    diagnostics = generation._compute_proof_diagnostics_for_source(
+        state,
+        walks=generation._ProofWalks(state),
+        source_name="main",
+        source=state.sources["main"],
+        blob_id=_BLOB_ID,
+        blob_resolver=lambda _blob_id: blob,
+        declared_input_type_budget=generation._DeclaredInputTypeProofBudget(),
+    )
+    assert tuple(found["code"] for found in diagnostics if found["severity"] == "blocking" and found["code"] != _MISMATCH) == also_blocks
+    return [found for found in diagnostics if found["code"] == _MISMATCH]
+
+
+def _source_and_blob(
+    content: bytes,
+    *nodes: NodeSpec,
+    on_success: str = "rows",
+    options: Mapping[str, Any] | None = None,
+    plugin: str = "csv",
+    other_sources: Mapping[str, SourceSpec] | None = None,
+    on_validation_failure: str = "discard",
+) -> tuple[CompositionState, generation.ResolvedProofBlob]:
     source = SourceSpec(
         plugin=plugin,
         on_success=on_success,
@@ -124,16 +157,235 @@ def _diagnostics(
     blob = generation.ResolvedProofBlob(
         metadata=metadata, verified_prefix=content[: 8 * 1024], verified_content_hash=digest, total_size_bytes=len(content)
     )
-    diagnostics = generation._compute_proof_diagnostics_for_source(
-        state,
-        source_name="main",
-        source=source,
-        blob_id=_BLOB_ID,
-        blob_resolver=lambda _blob_id: blob,
-        declared_input_type_budget=generation._DeclaredInputTypeProofBudget(),
+    return state, blob
+
+
+def _request(state: CompositionState, blob: generation.ResolvedProofBlob) -> tuple[Mapping[str, Any], ...]:
+    result = generation.compute_proof_diagnostics(state, context=generation._AuthoritativeProofContext(resolve=lambda _: blob))
+    assert isinstance(result, generation.ProofEvaluated)
+    return result.diagnostics
+
+
+@pytest.mark.parametrize("condition, expected", [("row['amount'] == '5'", []), ("row['amount'] > 1", ["blocking"] * 8)])
+def test_each_transform_is_built_once_per_request(condition: str, expected: list[str]) -> None:
+    nodes: list[NodeSpec] = []
+    for i in range(8):
+        step = _transform(
+            "value_transform",
+            {
+                "schema": {"mode": "observed"},
+                "operations": [{"target": "size", "expression": f"len(row['status']) + {i}"}],
+            },
+            reads="rows" if i == 0 else f"next{i}",
+            on_success=f"check{i}",
+        )
+        nodes.extend(
+            (
+                replace(step, id=f"step{i}"),
+                _gate(condition, node_id=f"gate{i}", reads=f"check{i}", on_true=f"next{i + 1}" if i < 7 else "out"),
+            )
+        )
+    state, blob = _source_and_blob(b"amount,status\n5,ok\n", *nodes)
+    manager = get_shared_plugin_manager()
+    with (
+        patch.object(manager, "create_transform", wraps=manager.create_transform) as create,
+        patch.object(generation, "sample_csv_source", wraps=sample_csv_source) as sample,
+    ):
+        diagnostics = _request(state, blob)
+    sample.assert_called_once()
+    assert [d["severity"] for d in diagnostics if d["code"] == _MISMATCH] == expected
+    expressions = [call.args[1]["operations"][0]["expression"] for call in create.call_args_list]
+    assert sorted(expressions) == [f"len(row['status']) + {i}" for i in range(8)]
+
+
+@pytest.mark.parametrize("operator", ["/", "//", "%"])
+def test_constant_zero_divisor_is_reported_in_evaluation_order(operator: str) -> None:
+    (first,) = _diagnostics(_ONE_BAD_ROW, _gate(f"1 {operator} 0 == row['id'] + 1"))
+    assert first["severity"] == "blocking" and first["evidence_locator"]["field"] is None
+    assert "divides by zero" in first["message"] and "id: int" not in first["suggested_repair"]
+    (second,) = _diagnostics(_ONE_BAD_ROW, _gate(f"row['id'] + 1 == 1 {operator} 0"))
+    assert second["severity"] == "blocking" and second["evidence_locator"]["field"] == "id"
+    assert "including id: int" in second["suggested_repair"]
+
+
+def test_rewritten_text_failure_warns_without_sampling() -> None:
+    step = _transform("type_coerce", _converted("amount", "str"))
+    with patch.object(ExpressionParser, "evaluate", autospec=True) as evaluate:
+        (found,) = _diagnostics(b"amount\n5\n", step, _gate("row['amount'] + 1 > 0", reads="after"))
+    evaluate.assert_not_called()
+    assert found["severity"] == "warning" and found["evidence_locator"]["sample_row_index"] is None
+    assert "does not stop the run" in found["message"]
+
+
+_REPEATS = "gate_expression_unbounded_string_amplification"
+
+
+def test_the_refusal_of_repeated_text_names_no_field_to_declare_as_a_number() -> None:
+    state, blob = _source_and_blob(b"amount,status\n5,ok\n", _gate("len(row['status']) == 2 and row['amount'] * 2 == '55'"))
+    with patch.object(ExpressionParser, "evaluate", autospec=True) as evaluate:
+        (found,) = [d for d in _request(state, blob) if d["severity"] != "info"]
+    evaluate.assert_not_called()
+    assert (found["code"], found["severity"]) == (_REPEATS, "blocking")
+    assert "type_coerce" in found["suggested_repair"] and "status" not in found["suggested_repair"]
+
+
+def test_repeated_text_is_refused_only_where_the_field_is_the_unchanged_text_of_the_source() -> None:
+    step = _transform("type_coerce", _converted("amount", "int"))
+    state, blob = _source_and_blob(b"amount\n5\n", step, _gate("row['amount'] * 2 > 3", reads="after"))
+    assert [d["severity"] for d in _request(state, blob) if d["severity"] != "info"] == []
+
+
+_NUMERIC = "aggregation_numeric_value_field_type_mismatch_against_source_schema"
+_DECLARED = "declared_input_type_mismatch_against_source_schema"
+
+
+def _consumer(code: str, reads: str, field: str = "amount") -> NodeSpec:
+    if code == _NUMERIC:
+        return _node(
+            "stats",
+            "aggregation",
+            reads,
+            plugin="batch_stats",
+            on_success="out",
+            on_error="discard",
+            options={"schema": {"mode": "observed"}, "value_field": field, "compute_mean": True},
+        )
+    return replace(
+        _transform("passthrough", {"schema": {"mode": "flexible", "fields": [f"{field}: int"]}}, reads=reads, on_success="out"), id="copy"
     )
-    assert tuple(found["code"] for found in diagnostics if found["severity"] == "blocking" and found["code"] != _MISMATCH) == also_blocks
-    return [found for found in diagnostics if found["code"] == _MISMATCH]
+
+
+@pytest.mark.parametrize("code", [_NUMERIC, _DECLARED])
+@pytest.mark.parametrize("other_csv", [True, False])
+def test_queue_inputs_warn_only_for_unchanged_csv_values(code: str, other_csv: bool) -> None:
+    queue = _node("inbound", "queue", "inbound")
+    state, blob = _source_and_blob(b"amount\n5\n", queue, _consumer(code, "inbound"), on_success="inbound")
+    other = (
+        state.sources["main"]
+        if other_csv
+        else SourceSpec(
+            plugin="json",
+            on_success="inbound",
+            options={"path": "numbers.json", "schema": {"mode": "fixed", "fields": ["amount: int"]}},
+            on_validation_failure="discard",
+        )
+    )
+    diagnostics = _request(state.with_named_source("other", other), blob)
+    assert not any(d["severity"] == "blocking" for d in diagnostics)
+    warnings = [d for d in diagnostics if d["code"] == code]
+    assert [(d["evidence_locator"]["source_name"], d["severity"]) for d in warnings] == (
+        [("main", "warning"), ("other", "warning")] if other_csv else [("main", "warning")]
+    )
+    for warning in warnings:
+        assert "arrive unchanged fail" in warning["message"] and "does not stop the run" in warning["message"]
+
+
+def test_warnings_about_many_declared_fields_never_refuse_the_pipeline() -> None:
+    names = [f"n{number}" for number in range(generation._MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS + 1)]
+    content = (",".join(names) + "\n" + ",".join("5" for _ in names) + "\n").encode()
+    schema = {"mode": "flexible", "fields": [f"{name}: int" for name in names]}
+    copy = replace(_transform("passthrough", {"schema": schema}, reads="inbound", on_success="out"), id="copy")
+    numbers = SourceSpec(
+        plugin="json",
+        on_success="inbound",
+        options={"path": "numbers.json", "schema": {"mode": "observed"}},
+        on_validation_failure="discard",
+    )
+    state, blob = _source_and_blob(
+        content, _node("inbound", "queue", "inbound"), copy, on_success="inbound", other_sources={"other": numbers}
+    )
+    assert [d["severity"] for d in _request(state, blob) if d["code"] != "source_inspection_warning"] == ["warning"] * len(names)
+
+
+@pytest.mark.parametrize("through", ["queue", "queue and passthrough"])
+def test_an_output_behind_a_queue_is_not_refused_for_one_of_its_sources(through: str) -> None:
+    reads = "inbound"
+    nodes = [_node("inbound", "queue", "inbound")]
+    nodes.append(replace(_transform("passthrough", {"schema": {"mode": "observed"}}, reads=reads, on_success="out"), id="copy"))
+    if through == "queue":
+        nodes[-1] = _gate("True", reads=reads)
+    numbers = SourceSpec(
+        plugin="json", on_success="inbound", options={"path": "n.json", "schema": {"mode": "observed"}}, on_validation_failure="discard"
+    )
+    state, blob = _source_and_blob(b"id\n5\n", *nodes, on_success="inbound", other_sources={"other": numbers})
+    options = {"path": "outputs/o.json", "schema": {"mode": "flexible", "fields": ["id: int"]}}
+    state = replace(state, outputs=(replace(state.outputs[0], options=options),))
+    assert [(d["code"], d["severity"]) for d in _request(state, blob) if d["severity"] != "info"] == [(_DECLARED, "warning")]
+
+
+@pytest.mark.parametrize("header, mapping", [("id", {}), ("order_id", {"field_mapping": {"order_id": "id"}})])
+def test_an_output_that_wants_a_number_is_refused_by_the_name_that_the_rows_carry(header: str, mapping: dict[str, Any]) -> None:
+    state, blob = _source_and_blob(f"{header}\n5\n".encode(), on_success="out", options=mapping)
+    options = {"path": "outputs/o.json", "schema": {"mode": "flexible", "fields": ["id: int"]}}
+    state = replace(state, outputs=(replace(state.outputs[0], options=options),))
+    assert [(d["code"], d["severity"]) for d in _request(state, blob) if d["severity"] != "info"] == [(_DECLARED, "blocking")]
+
+
+@pytest.mark.parametrize("code", [_NUMERIC, _DECLARED])
+def test_consumers_use_the_mapped_name_and_original_header_for_evidence(code: str) -> None:
+    content = b"Amount Due\n5\n"
+    mapping = {"field_mapping": {"amount_due": "amount"}}
+    (found,) = [d for d in _request(*_source_and_blob(content, _consumer(code, "rows"), options=mapping)) if d["code"] == code]
+    assert found["severity"] == "blocking"
+    assert found["evidence_locator"]["field"] == "amount" and found["evidence_locator"]["inferred_sample_type"] == "int"
+    converted = _transform("type_coerce", _converted("amount", "int"))
+    after = _request(*_source_and_blob(content, converted, _consumer(code, "after"), options=mapping))
+    assert all(d["code"] != code for d in after)
+    empty = _request(*_source_and_blob(b"amount\n", _consumer(code, "rows")))
+    assert all(d["code"] != code for d in empty)
+
+
+def test_numeric_consumer_reads_the_exact_configured_name() -> None:
+    step = _transform("value_transform", {"schema": {"mode": "observed"}, "operations": [{"target": "amount ", "expression": "1"}]})
+    diagnostics = _request(*_source_and_blob(b"amount\n5\n", step, _consumer(_NUMERIC, "after", "amount ")))
+    assert not any(d["code"] == _NUMERIC or d["severity"] == "blocking" for d in diagnostics)
+
+
+@pytest.mark.parametrize("code", [_NUMERIC, _DECLARED])
+def test_mapped_away_header_does_not_type_a_field_from_an_expanded_document(code: str) -> None:
+    options = {"field_mapping": {"amount": "text"}}
+    content = b'amount,document\n5,"[{""amount"":7}]"\n'
+    step = _transform(
+        "blob_json_expand",
+        {
+            "schema": {"mode": "observed"},
+            "source": "field",
+            "text_field": "document",
+            "format": "json",
+            "fields": ["amount"],
+            "include_record_index": False,
+        },
+    )
+    consumer = _consumer(code, "after")
+    diagnostics = _request(*_source_and_blob(content, step, consumer, options=options))
+    direct = _request(*_source_and_blob(content, _consumer(code, "rows"), options=options))
+    assert all(d["code"] != code for d in direct)
+    assert not any(d["code"] == code or d["severity"] == "blocking" for d in diagnostics)
+
+
+@pytest.mark.parametrize("output", [True, False])
+@pytest.mark.parametrize(
+    "plugin,extras,content",
+    [
+        ("blob_csv_expand", {"include_row_index": False}, b'amount\n"id\n1"\n'),
+        ("blob_json_expand", {"include_record_index": False, "format": "json", "fields": ["id"]}, b'amount\n"[{""id"":1}]"\n'),
+    ],
+)
+def test_removed_field_does_not_conflict_with_an_optional_declaration(
+    output: bool, plugin: str, extras: dict[str, Any], content: bytes
+) -> None:
+    step = _transform(
+        plugin,
+        {"schema": {"mode": "observed"}, "source": "field", "text_field": "amount", **extras},
+        on_success="out" if output else "after",
+    )
+    state, blob = _source_and_blob(content, step)
+    options = {"schema": {"mode": "flexible", "fields": ["amount: int?"]}}
+    if output:
+        state = replace(state, outputs=(replace(state.outputs[0], options={"path": "outputs/o.json", **options}),))
+    else:
+        state = state.with_node(replace(_transform("passthrough", options, reads="after", on_success="out"), id="copy"))
+    assert not any(d["code"] == _DECLARED or d["severity"] == "blocking" for d in _request(state, blob))
 
 
 def test_one_failing_row_is_a_warning() -> None:
@@ -318,13 +570,13 @@ def test_a_step_that_preserves_absence_still_allows_value_dependent_errors(step:
 
 
 @pytest.mark.parametrize("guaranteed", [(), ("status",)])
-def test_only_a_field_that_is_still_text_justifies_a_refusal(guaranteed: tuple[str, ...]) -> None:
+def test_rewriting_another_operand_keeps_a_proven_type_failure_as_a_warning(guaranteed: tuple[str, ...]) -> None:
     def verdict(field: str, to: str) -> list[tuple[str, str]]:
         step = _transform("type_coerce", _converted(field, to, guaranteed=guaranteed))
         return _found(_ONE_BAD_ROW, step, _gate("row['id'] > 1 or row['status'][0] == 'o'", reads="after"))
 
     assert verdict("id", "int") == []
-    assert verdict("status", "str") == []
+    assert verdict("status", "str") == [("the_gate", "warning")]
     assert verdict("status2", "str") == [("the_gate", "blocking")]
 
 

@@ -554,4 +554,7 @@ class TestDeepFreezeLeavesDataclassesDiscriminable:
 
         options = _value_transform_node({"target": "amount", "expression": "1"}, schema={"mode": "observed"}).options
 
-        assert _probe_written_field_types("value_transform", options) == {"amount": "int"}
+        proof = _probe_written_field_types("value_transform", options)
+        assert proof is not None
+        assert proof.written == {"amount": "int"}
+        assert proof.passes_through_input and not proof.removed_input_fields
