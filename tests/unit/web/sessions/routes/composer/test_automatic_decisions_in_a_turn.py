@@ -42,7 +42,7 @@ from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review
 )
 from tests.unit.web.sessions.test_routes import _settled_composer_response_async
 
-from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer import interpretation_surfacing
@@ -60,7 +60,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.sessions import prompt_file_review
 from elspeth.web.sessions.converters import state_from_record
-from elspeth.web.sessions.protocol import CompositionStateData
+from elspeth.web.sessions.protocol import CompositionStateData, StaleComposeStateError
 
 Call = tuple[str, dict[str, Any]]
 # What a session that asks for no reviews settles without the user. A new kind
@@ -550,6 +550,49 @@ def test_only_routes_that_hold_no_draft_drop_what_a_surfacer_returns() -> None:
         "execution/routes.py:surface_pending_interpretation_reviews",
         "sessions/routes/composer/state.py:surface_pending_interpretation_reviews_for_state",
     ]
+
+
+@pytest.mark.asyncio
+async def test_every_decision_names_the_draft_it_was_taken_on(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _session(tmp_path, monkeypatch)
+    await _stop_asking(harness)
+
+    assert (await _message(harness, VAGUE)).status_code == 200
+
+    events = await harness.service.list_interpretation_events(harness.session_id)
+    named = [event.composition_state_id for event in events if event.choice is InterpretationChoice.OPTED_OUT and event.kind is not None]
+    assert len(named) > 1
+    assert len(set(named)) == len(named), "two decisions name the same draft"
+    head = await harness.service.get_current_state(harness.session_id)
+    assert head.id not in named
+
+
+@pytest.mark.asyncio
+async def test_no_decision_is_written_on_a_draft_that_is_not_the_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _session(tmp_path, monkeypatch)
+    assert (await _message(harness, PLAIN)).status_code == 200
+    await _stop_asking(harness)
+    held = await harness.service.get_current_state(harness.session_id)
+    async with acquire_compose_context(harness.service, harness.session_id) as context:
+        await _other_tab_writes(harness, context)
+        head = await harness.service.get_current_state(harness.session_id)
+
+        with pytest.raises(StaleComposeStateError):
+            await interpretation_surfacing.surface_pending_interpretation_reviews_for_state(
+                state_from_record(held),
+                sessions_service=harness.service,
+                session_id=str(harness.session_id),
+                current_state_id=str(held.id),
+                surface_origin=InterpretationSurfaceOrigin.STATE_REVERT,
+                model_identifier=None,
+                model_version=None,
+                provider=None,
+                composer_skill_hash=None,
+                session_operation_context=context,
+            )
+
+    assert await _decided(harness) == []
+    assert (await harness.service.get_current_state(harness.session_id)).id == head.id
 
 
 @pytest.mark.asyncio

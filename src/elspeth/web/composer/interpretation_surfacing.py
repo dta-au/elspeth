@@ -252,7 +252,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
     for site in interpretation_sites(state):
         if site.kind is not InterpretationKind.LLM_PROMPT_TEMPLATE:
             continue
-        surfaced = _backend_surface_args_for_site(state, site)
+        surfaced = _backend_surface_args_for_site(held.state, site)
         if surfaced is None:
             continue
         affected_node_id, user_term, review_draft = surfaced
@@ -265,7 +265,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
         try:
             written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
-                composition_state_id=UUID(current_state_id),
+                composition_state_id=UUID(held.state_id),
                 affected_node_id=affected_node_id,
                 tool_call_id=f"{BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX}{uuid4()}",  # (D1)
                 user_term=user_term,
@@ -296,7 +296,7 @@ async def _auto_surface_prompt_template_reviews_for_state(
             # turn a valid replay into a 500 over debt that no longer exists.
             _log_surface_skipped(
                 session_id=session_id,
-                current_state_id=current_state_id,
+                current_state_id=held.state_id,
                 affected_node_id=affected_node_id,
                 kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
                 repair_mode=repair_mode,
@@ -710,7 +710,7 @@ async def _surface_pending_interpretation_reviews_under_writer(
     for site in interpretation_sites(state):
         if site.kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
             continue  # handled above
-        surfaced = _backend_surface_args_for_site(state, site)
+        surfaced = _backend_surface_args_for_site(held.state, site)
         if surfaced is None:
             continue
         affected_node_id, user_term, llm_draft = surfaced
@@ -733,7 +733,7 @@ async def _surface_pending_interpretation_reviews_under_writer(
         try:
             written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
-                composition_state_id=UUID(current_state_id),
+                composition_state_id=UUID(held.state_id),
                 affected_node_id=affected_node_id,
                 tool_call_id=f"{BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX}{uuid4()}",
                 user_term=user_term,
@@ -749,7 +749,7 @@ async def _surface_pending_interpretation_reviews_under_writer(
         except InterpretationResolveError as exc:
             _log_surface_skipped(
                 session_id=session_id,
-                current_state_id=current_state_id,
+                current_state_id=held.state_id,
                 affected_node_id=affected_node_id,
                 kind=site.kind,
                 repair_mode=only_missing_evidence,

@@ -5442,13 +5442,18 @@ class SessionServiceImpl:
 
         if _prepare_only:
             return prepared
+
+        def _create(transaction: SessionOperationMutationTransaction) -> PendingInterpretationCreationResult:
+            result = transaction.interpretations.create_or_reconcile_pending(command, validator)
+            # A decision without the user counts only on the draft the caller
+            # holds. Raised inside the transaction, so that nothing is written.
+            if result.decided_on is not None and result.decided_on.id != composition_state_id:
+                raise StaleComposeStateError("Another writer changed the session head before a review was decided on it")
+            return result
+
         return cast(
             PendingInterpretationCreationResult,
-            await self._run_sync(
-                self._session_operation_authority.mutate,
-                session_operation_context,
-                lambda transaction: transaction.interpretations.create_or_reconcile_pending(command, validator),
-            ),
+            await self._run_sync(self._session_operation_authority.mutate, session_operation_context, _create),
         )
 
     async def resolve_interpretation_event(
