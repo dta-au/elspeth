@@ -7,6 +7,7 @@ import pytest
 from elspeth.contracts.errors import MaxRetriesExceeded, PluginRetryableError, RuntimePreflightFailedError
 from elspeth.contracts.generation import LLMClientError, ModelWaitNotice
 from elspeth.core.service_waits import model_wait_of_run
+from elspeth.engine.admission import CallerLatch
 from elspeth.engine.orchestrator.resume import _repeat_checks
 
 
@@ -18,18 +19,39 @@ def test_repeated_model_check_is_visible_until_it_finishes(monkeypatch: pytest.M
     def check() -> None:
         if not seen:
             assert model_wait_of_run("run") is None
-        if len(seen) < 2 or not recover:
+        if len(seen) < 300:
             cause = LLMClientError("busy", retryable=True)
             raise MaxRetriesExceeded(3, RuntimePreflightFailedError(plugin_name="llm", provider="test", cause=cause))
+        if not recover:
+            raise RuntimePreflightFailedError(plugin_name="llm", provider="test", cause=LLMClientError("refused"))
 
     if recover:
         _repeat_checks("run", check, None, None)
     else:
-        with pytest.raises(MaxRetriesExceeded):
+        with pytest.raises(RuntimePreflightFailedError, match="refused"):
             _repeat_checks("run", check, None, None)
-    assert len(seen) >= 2 and seen[0] is not None
+    assert len(seen) == 300 and seen[0] is not None
     assert seen[0].kind == "startup" and seen[0].until is None
     assert all(wait == seen[0] for wait in seen)
+    assert model_wait_of_run("run") is None
+
+
+def test_repeated_check_stops_on_lease_loss_during_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr(time, "sleep", pauses.append)
+    lost = MaxRetriesExceeded(1, LLMClientError("lost authority", retryable=True))
+
+    def lease() -> None:
+        if pauses:
+            raise lost
+
+    def check() -> None:
+        assert not pauses
+        raise MaxRetriesExceeded(1, LLMClientError("busy", retryable=True))
+
+    with pytest.raises(MaxRetriesExceeded) as caught:
+        _repeat_checks("run", check, None, CallerLatch(lease))
+    assert caught.value is lost and pauses == [5]
     assert model_wait_of_run("run") is None
 
 

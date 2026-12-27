@@ -39,7 +39,7 @@ from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, Rej
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.evidence_excerpt import excerpt_text
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.generation import GenerationReason
+from elspeth.contracts.generation import GenerationReason, ModelKeyRefused
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
@@ -1465,7 +1465,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:06e060bc26aa85f2"
+    source_file_hash: str | None = "sha256:3e9cb8243924283e"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2149,7 +2149,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             raise RuntimePreflightFailedError(
                 plugin_name=self.name,
                 provider=self._config.provider,
-                cause=exc,
+                cause=ModelKeyRefused() if exc.key_refused else exc,
             ) from exc
 
     def _create_provider(self, *, llm_call_governance: LLMCallGovernance | None = None) -> LLMProvider:

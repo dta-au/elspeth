@@ -40,6 +40,7 @@ from elspeth.contracts.errors import (
     EmptyResumeStateError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    ModelCheckStopped,
     RunStartStoppedError,
     RunWorkerEvictedError,
     VerificationMismatchError,
@@ -2296,7 +2297,8 @@ def _write_interrupted(
             )
         )
         return
-    typer.echo(f"\n{exc}" if isinstance(exc, RunStartStoppedError) else f"\n{command} interrupted after {exc.rows_processed} rows.")
+    stopped_at_start = isinstance(exc, (RunStartStoppedError, ModelCheckStopped))
+    typer.echo(f"\n{exc}" if stopped_at_start else f"\n{command} interrupted after {exc.rows_processed} rows.")
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:

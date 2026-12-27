@@ -325,7 +325,7 @@ def _gateway_error_for_code(code: str | None) -> LLMClientError:
     guess at retryability.
     """
     if code in _GATEWAY_NON_RETRYABLE_CONFIG_CODES:
-        return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
+        return LLMClientError(_STATIC_GATEWAY_ERROR, key_refused=code in ("upstream_unauthorized", "inbound_authentication_failed"))
     if code == "context_length_exceeded":
         return ContextLengthError(_STATIC_GATEWAY_ERROR)
     if code == "content_policy_rejected":
@@ -361,7 +361,7 @@ def _failure_without_gateway_code(status_code: int) -> LLMClientError:
         return ServerError(_STATIC_GATEWAY_ERROR, service_away=True)
     if status_code in (504, 524):
         return NetworkError(_STATIC_GATEWAY_ERROR)
-    return LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False)
+    return LLMClientError(_STATIC_GATEWAY_ERROR, key_refused=status_code == 401)
 
 
 def _classify_gateway_http_error(response: httpx.Response, contract_major: int, parser: CompletionParser) -> LLMClientError:
@@ -850,6 +850,9 @@ class GatewayLLMProvider:
                 raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
 
             if not response.is_success:
+                failure = _failure_without_gateway_code(response.status_code)
+                if failure.retryable or failure.key_refused:
+                    raise failure
                 raise LLMClientError("Gateway reports not ready")
             try:
                 self._last_readyz_adapter_identity = parse(response)

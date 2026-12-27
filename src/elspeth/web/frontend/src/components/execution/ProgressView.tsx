@@ -47,7 +47,7 @@ function modelWaitNotice(wait: ModelWait): string {
   const since = waitTime(wait.since);
   const away = `The model service is not answering or is busy since ${since}.`;
   if (wait.kind === "startup") {
-    return `${away} The run repeats its start-up check by itself. If the check still fails after about an hour, the run stops and you can continue it.`;
+    return `${away} The run repeats its start-up check automatically until the service answers. You can stop the run at any time.`;
   }
   const reason = wait.kind === "service_away"
     ? `${away} The run goes on by itself.`
@@ -182,7 +182,7 @@ export function ProgressView({ collapsed = false, announcementInAlert = false } 
   const isTerminal = isTerminalRunStatus(progress.status);
   const cancelRequested = progress.cancel_requested === true && !isTerminal;
   const isPending = progress.status === "pending";
-  const settlementMessage = progress.status === "cancelled" && settledRun?.settlement != null
+  const settlementMessage = progress.status === "cancelled" && settledRun?.status === "cancelled"
     ? settledRun.error
     : null;
   // A settlement explains the cancellation and can arrive in a later list

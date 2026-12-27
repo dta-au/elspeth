@@ -60,11 +60,14 @@ from elspeth.contracts.errors import (
     AuditIntegrityError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    ModelCheckStopped,
     RunMembershipLostError,
     RunStartStoppedError,
+    RuntimePreflightFailedError,
     RunWorkerEvictedError,
 )
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.generation import ModelKeyRefused
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -1109,6 +1112,8 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
         return "One or more secret references could not be resolved. Check the Secrets panel."
     if isinstance(exc, InvalidDatabaseURL):
         return f"Pipeline execution failed (InvalidDatabaseURL: {exc.reason.value})"
+    if isinstance(exc, RuntimePreflightFailedError) and isinstance(exc.cause, ModelKeyRefused):
+        return str(exc.cause)
     return f"Pipeline execution failed ({type(exc).__name__})"
 
 
@@ -6066,6 +6071,7 @@ class ExecutionServiceImpl:
                     self._session_service.update_run_status(
                         run_uuid,
                         status="cancelled",
+                        error=str(gse) if isinstance(gse, ModelCheckStopped) else None,
                         rows_processed=gse.rows_processed,
                         rows_succeeded=gse.rows_succeeded,
                         rows_failed=gse.rows_failed,

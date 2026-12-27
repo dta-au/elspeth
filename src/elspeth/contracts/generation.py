@@ -36,8 +36,15 @@ class LLMClientError(PluginRetryableError):
     # belong to the one request. Used by the live run only and never recorded.
     service_away: bool = False
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    def __init__(self, message: str, *, retryable: bool = False, key_refused: bool = False) -> None:
         super().__init__(message, retryable=retryable)
+        self.key_refused = key_refused
+
+
+# TIER-2: The provider refused authentication for this request.
+class ModelKeyRefused(LLMClientError):
+    def __init__(self) -> None:
+        super().__init__("The model service refused the key.")
 
 
 # TIER-2: Another generation can satisfy the same request.

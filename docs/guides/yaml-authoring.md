@@ -700,7 +700,7 @@ transforms:
       prompt_template: "Summarize this text: {{ row.text }}"
       response_field: summary
       max_tokens: 200
-      max_capacity_retry_seconds: 30
+      max_capacity_retry_seconds: 3600
 ```
 
 The model is an example binding; confirm availability and options with your

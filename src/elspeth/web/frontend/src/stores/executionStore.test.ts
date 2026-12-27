@@ -1699,7 +1699,7 @@ describe("executionStore WebSocket lifecycle", () => {
     expect(screen.queryByText(/model service/)).not.toBeInTheDocument();
     act(() => handlers.onModelWait?.({ kind: "startup", since, until: null }));
     expect(screen.getByText(
-      `${away} The run repeats its start-up check by itself. If the check still fails after about an hour, the run stops and you can continue it.`,
+      `${away} The run repeats its start-up check automatically until the service answers. You can stop the run at any time.`,
     )).toBeInTheDocument();
     act(() => handlers.onDisconnected?.());
     expect(useExecutionStore.getState().modelWait).toBeNull();

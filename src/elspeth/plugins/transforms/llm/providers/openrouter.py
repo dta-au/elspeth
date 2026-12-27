@@ -447,6 +447,7 @@ class OpenRouterLLMProvider:
                     raise LLMClientError(
                         f"HTTP {status_code}{detail}",
                         retryable=False,
+                        key_refused=status_code == 401,
                     ) from e
             except HTTPResponseAuditRejectedError as e:
                 raise LLMClientError("Provider response violated image audit policy", retryable=False) from e

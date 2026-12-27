@@ -409,12 +409,12 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
     status_code = _http_status(exception)
     if status_code is not None:
         if status_code == 429:
-            return "rate_limit"
+            return "context_length" if "request too large" in error_str else "rate_limit"
         if status_code == 408:
             return "network"
         if 500 <= status_code <= 599:
             return "server"
-        if status_code in (400, 401, 403, 404, 422):
+        if status_code in (400, 401, 403, 404, 409, 413, 422, 424):
             return "client"
 
     # Text fallback is for exceptions without a recognized HTTP status. A
@@ -1310,7 +1310,9 @@ class AuditedLLMClient(AuditedClientBase):
             ) from None
         except Exception as exc:
             category = _classify_llm_error(exc)
-            provider_error = _provider_error(category, service_away=is_unreachable(exc) or _http_status(exc) in SERVICE_AWAY_STATUSES)
+            status = _http_status(exc)
+            provider_error = _provider_error(category, service_away=is_unreachable(exc) or status in SERVICE_AWAY_STATUSES)
+            provider_error.key_refused = category == "client" and status == 401
             provider_error.call_id = record_sdk_attempt(
                 None,
                 LLMCallError(

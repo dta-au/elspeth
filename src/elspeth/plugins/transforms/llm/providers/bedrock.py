@@ -337,6 +337,7 @@ def _redacted_bedrock_error(error: LLMClientError) -> LLMClientError:
     else:
         redacted = LLMClientError(_STATIC_BEDROCK_ERROR, retryable=error.retryable)
     redacted.call_id = error.call_id
+    redacted.key_refused = error.key_refused
     return redacted
 
 

@@ -1359,14 +1359,19 @@ Options common to all providers:
 | `max_dispatch_delay_ms` | int | No | `5000` | Ceiling for the delay between dispatches |
 | `backoff_multiplier` | float | No | `2.0` | Delay multiplier applied on a capacity error; must be > 1 |
 | `recovery_step_ms` | int | No | `50` | Delay reduction applied after a success |
-| `max_capacity_retry_seconds` | int | No | `3600` | How long one row may wait for a model service that is busy or away (1 to 3600 seconds) |
+| `max_capacity_retry_seconds` | int | No | `3600` | How long each attempt on a row may wait for a busy or unavailable model service (1 to 3600 seconds) |
 
 **When the model service gives no answer**, the row waits in this step and asks
 again. Other rows stay where they are, and the run goes on afterwards.
 
-- The service is busy or away (429, 502, 503, 521, 522, 523, 529, or it cannot be
-  reached): the row waits up to `max_capacity_retry_seconds`.
-- Any other server error, or no answer in time: this can be the fault of one
+- When the service is busy or away (429, 502, 503, 521, 522, 523, 529, or it
+  cannot be reached), the row waits up to `max_capacity_retry_seconds`.
+  With Azure OpenAI or Bedrock, a 429 that says “request too large” sends
+  the row to `on_error` immediately.
+- For a gateway response without a gateway error code, the step retries
+  only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
+  as final on the first response. The gateway code `internal_error` is also final.
+- Other retryable server errors or timeouts can be the fault of one
   request. The step tries at least three times and stops after ten minutes,
   unless the service also reports that it is away. With `pool_size` above 1
   the row waits up to `max_capacity_retry_seconds` here too.
@@ -1375,7 +1380,17 @@ again. Other rows stay where they are, and the run goes on afterwards.
 A row that is still without an answer goes to `on_error` with the reason
 `retry_timeout`. `retry.max_attempts` does not limit these tries. It counts
 answers that the step cannot use, such as text where JSON was asked for.
+For a single question, a malformed answer after a wait gives the next attempt
+a fresh wait, so three attempts with the default settings can hold the step
+for about three hours on one row.
 Stopping the run ends the wait at once.
+
+When a run continues after an interruption, it repeats its start-up check
+while the service failure is retryable, with pauses from five seconds to five
+minutes. You can stop the run at any time.
+
+The web server runs one pipeline at a time per process, so a run waiting for
+its service holds up the runs behind it until it finishes or you stop it.
 
 Pipeline Jinja templates reject power expressions (`**`). An `{% autoescape %}`
 block accepts only a literal `true` or `false`; an expression in that position
@@ -1712,7 +1727,7 @@ transforms:
       model: anthropic/claude-sonnet-4.6
       api_key: ${OPENROUTER_API_KEY}
       prompt_template: "Assess this review: {{ row.review }}"
-      max_capacity_retry_seconds: 30
+      max_capacity_retry_seconds: 3600
       required_input_fields: [review_text]
       schema:
         mode: observed

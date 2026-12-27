@@ -7112,6 +7112,16 @@ class TestSanitizeErrorForClient:
     """Security boundary: error messages exposed to WebSocket clients
     and persisted in runs.error must not leak internal details."""
 
+    def test_model_check_reports_the_refusal(self) -> None:
+        from elspeth.contracts.errors import RuntimePreflightFailedError
+        from elspeth.contracts.generation import LLMClientError, ModelKeyRefused
+        from elspeth.web.execution.service import _sanitize_error_for_client
+
+        refused = RuntimePreflightFailedError(plugin_name="llm", provider="gateway", cause=ModelKeyRefused())
+        assert _sanitize_error_for_client(refused) == "The model service refused the key."
+        other = RuntimePreflightFailedError(plugin_name="llm", provider="gateway", cause=LLMClientError("provider detail"))
+        assert _sanitize_error_for_client(other) == "Pipeline execution failed (RuntimePreflightFailedError)"
+
     def test_secret_resolution_error_returns_safe_message(self) -> None:
         """SecretResolutionError must NEVER leak secret names."""
         from elspeth.core.secrets import SecretResolutionError

@@ -50,6 +50,7 @@ from elspeth.contracts.errors import (
     GracefulShutdownError,
     IncompleteSourceResumeError,
     MaxRetriesExceeded,
+    ModelCheckStopped,
     OrchestrationInvariantError,
     RunStartStoppedError,
     RuntimePreflightFailedError,
@@ -169,28 +170,34 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Allow about an hour for service recovery while keeping each audited check within its original replay budget.
-_RESUME_PREFLIGHT_ROUNDS = RuntimeRetryConfig(max_attempts=60, base_delay=5.0, max_delay=60.0, exponential_base=2.0, jitter=1.0)
-
 
 def _repeat_checks(run_id: str, check_services: Callable[[], None], stop: threading.Event | None, latch: CallerLatch | None) -> None:
+    delay = 5
     with closing(ModelWait(run_id, stop)) as notice:
-
-        def retry(_attempt: int, error: BaseException) -> None:
-            failure = error.last_error if isinstance(error, MaxRetriesExceeded) else error
+        while True:
+            try:
+                return check_services()
+            except MaxRetriesExceeded as error:
+                if (latch is not None and latch.raised(error)) or not runtime_preflight_round_is_retryable(error):
+                    raise
+                failure = error.last_error
             cause = failure.cause if isinstance(failure, RuntimePreflightFailedError) else failure
             if isinstance(cause, LLMClientError):
                 notice.retry(away=True, remaining=None)
             else:
                 notice.close()
-
-        RetryManager(_RESUME_PREFLIGHT_ROUNDS).execute_with_retry(
-            check_services,
-            is_retryable=runtime_preflight_round_is_retryable,
-            on_retry=retry,
-            shutdown_event=stop,
-            check_coordination_latch=latch,
-        )
+            # Web lease loss also sets the event. Check authority before treating it as a user stop.
+            if stop is None:
+                time.sleep(delay)
+            else:
+                stop.wait(delay)
+            if latch is not None:
+                latch()
+            if stop is not None and stop.is_set():
+                if isinstance(cause, LLMClientError):
+                    raise ModelCheckStopped(0, run_id)
+                raise RetryShutdownRequestedError("Stopped during the start-up check")
+            delay = min(300, delay * 2)
 
 
 def check_original_header_output_for_resume(

@@ -27,7 +27,8 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, RuntimePreflightFailedError
+from elspeth.contracts.generation import ModelKeyRefused
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.engine.orchestrator.runtime_preflight import _runtime_preflight_is_retryable
 from elspeth.engine.retry import RetryManager
@@ -47,6 +48,8 @@ from elspeth.plugins.transforms.llm.providers.gateway import (
     _validate_gateway_success_response,
     _validate_readyz_payload,
 )
+from tests.fixtures.factories import make_context
+from tests.unit.plugins.llm.test_transform import _make_config, _make_transform_with_mock_provider
 
 _ENDPOINT = "https://gateway.example.com/v1"
 _READYZ_ROOT = "https://gateway.example.com"
@@ -1233,6 +1236,45 @@ def test_governance_covers_preflight_completion_without_charging_readiness(
 
 class TestRuntimePreflight:
     @respx.mock
+    @pytest.mark.parametrize(
+        "status, code", [(401, None), (403, None), (401, "inbound_authentication_failed"), (502, "upstream_unauthorized")]
+    )
+    def test_key_refusal_is_only_a_startup_diagnosis(
+        self, provider: GatewayLLMProvider, audit_recorder: FakeAuditRecorder, status: int, code: str | None
+    ) -> None:
+        def response() -> httpx.Response:
+            return httpx.Response(status) if code is None else _gateway_response(_error_body(code), status_code=status)
+
+        row = _failure_of(provider, response())
+        assert type(row) is LLMClientError and str(row) == "Gateway LLM request failed"
+        recorded = audit_recorder.calls[-1]["error"]
+        assert (recorded.type, recorded.message) == ("LLMClientError", str(row))
+        respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=_gateway_response(_readyz_body()))
+        respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=response())
+        transform, mock = _make_transform_with_mock_provider(
+            _make_config(provider="gateway", endpoint=_ENDPOINT, model="standard", api_key="test-key")
+        )
+        mock.runtime_preflight.side_effect = provider.runtime_preflight
+        ctx = make_context(run_id="run-1", coordination_token=_LEADER_TOKEN)
+        ctx.operation_id = "op-1"
+        with pytest.raises(RuntimePreflightFailedError) as caught:
+            transform.runtime_preflight(ctx)
+        assert isinstance(caught.value.cause, ModelKeyRefused) is (status != 403)
+        assert str(caught.value.cause) == ("Gateway LLM request failed" if status == 403 else "The model service refused the key.")
+
+    @respx.mock
+    @pytest.mark.parametrize("status", _BY_STATUS)
+    def test_readyz_http_failure(self, provider: GatewayLLMProvider, status: int) -> None:
+        ready = respx.get(f"{_READYZ_ROOT}/readyz").respond(status)
+        with pytest.raises(LLMClientError) as caught:
+            provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
+        assert ready.call_count == 1
+        assert (caught.value.retryable, caught.value.service_away) == _BY_STATUS[status]
+        assert caught.value.key_refused is (status == 401)
+        if status == 403:
+            assert str(caught.value) == "Gateway reports not ready"
+
+    @respx.mock
     def test_preflight_succeeds_when_ready_and_completion_works(self, provider: GatewayLLMProvider) -> None:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=httpx.Response(200, json=_readyz_body(), headers={_CONTRACT_HEADER: "1"}))
         respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=_gateway_response(_completion_body(content="ok")))
@@ -1279,8 +1321,9 @@ class TestRuntimePreflight:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(
             return_value=httpx.Response(200, json=_readyz_body(capabilities=["text", "usage"]), headers={_CONTRACT_HEADER: "1"})
         )
-        with pytest.raises(LLMClientError):
+        with pytest.raises(LLMClientError) as caught:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
+        assert not caught.value.retryable
 
     @respx.mock
     def test_preflight_fails_when_readyz_ok_but_completion_fails(self, provider: GatewayLLMProvider) -> None:
