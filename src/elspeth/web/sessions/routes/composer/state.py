@@ -81,6 +81,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
+    _is_inline_prompt_blob,
     composer_pipeline_decision_user_term_error,
     parse_interpretation_requirements,
     refuse_unregistered_stored_decision_reviews,
@@ -116,7 +117,7 @@ from elspeth.web.sessions.inline_blob_preflight import (
     prepare_session_inline_blob_snapshot,
 )
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
-from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, prompt_file_binding_paths
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, _surface_slots, prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
     CompositionStateNotFoundError,
     CompositionStateRecord,
@@ -237,9 +238,7 @@ async def _surface_reverted_interpretation_reviews(
     )
 
     state = _state_from_record(state_record)
-    # A replayed revert's result is stored data. One holding a decision review
-    # this release does not register is an earlier release's session, refused
-    # before any debt is computed or any card is written from it.
+    # Refuse an unregistered stored decision before computing review debt.
     refuse_unregistered_stored_decision_reviews(state)
     if not await has_pending_interpretation_review_surfacing_debt(
         state,
@@ -540,7 +539,7 @@ class ImportMissingFilesResponse(BaseModel):
     sources: list[ImportMissingSource]
     prompts: list[ImportMissingPrompt]
     outputs: list[ImportMissingOutput]
-    # Steps whose comment line says that they lost files, where neither the line nor the step shows at which option.
+    # A prompt question cannot account for files the marker did not name.
     steps_without_names: list[str]
 
 
@@ -644,7 +643,7 @@ def _files_missing_from_import(
         ],
         prompts=[prompt for prompts in steps.values() for prompt in prompts],
         outputs=_outputs_without_path(state, catalog),
-        steps_without_names=[step for step, prompts in steps.items() if marked[step] is None and not prompts],
+        steps_without_names=[step for step in steps if marked[step] is None],
     )
 
 
@@ -1768,7 +1767,7 @@ async def list_files_missing_from_import(
     except RuntimeYamlImportError as exc:
         raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
-    await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
+    state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
     return await run_sync_in_worker(
         _files_missing_from_import,
         state,
@@ -1781,8 +1780,8 @@ async def list_files_missing_from_import(
 
 def require_draft_that_can_be_opened(
     state: CompositionState, *, dialect: Dialect, remedy: str = "Correct the YAML file and import it again."
-) -> None:
-    """Refuse a draft that ``GET .../state`` would refuse to open, before anything of it is stored.
+) -> CompositionState:
+    """Return the draft as it will open, or refuse it before anything is stored.
 
     Both ask ``qualify_editable_checkpoint``. An unfinished or faulty draft
     that can be opened passes.
@@ -1793,7 +1792,7 @@ def require_draft_that_can_be_opened(
         problems = []
     else:
         if qualify_editable_checkpoint(stored).eligible:
-            return
+            return stored
         problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]
         queues = [node.id for node in stored.nodes if node.node_type == "queue"]
         if any(name != name.lower() for name in (*stored.sources, *(output.name for output in stored.outputs), *queues)):
@@ -1896,7 +1895,9 @@ async def seed_state_from_runtime_yaml(
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
             )
-            await run_sync_in_worker(require_draft_that_can_be_opened, imported_state, dialect=request.app.state.session_engine.dialect)
+            imported_state = await run_sync_in_worker(
+                require_draft_that_can_be_opened, imported_state, dialect=request.app.state.session_engine.dialect
+            )
             _reject_redacted_sources_without_rebind(imported_state, yaml_text=body.yaml)
             _reject_unanswered_lost_prompts(
                 imported_state,
@@ -1964,6 +1965,14 @@ async def seed_state_from_runtime_yaml(
                         "interpretation_requirements entry must fit its step. Repair the step and import again."
                     ),
                 )
+
+            # A malformed prompt can also leave the step with no review site.
+            for node in imported_state.nodes:
+                if node.plugin != "llm":
+                    continue
+                for path, value in _surface_slots(node.options):
+                    if value is not None and type(value) is not str and not _is_inline_prompt_blob(value):
+                        raise HTTPException(status_code=400, detail=f"Step {node.id!r} needs text or a prompt file for {path}.")
 
             state_data, _validation = await _state_data_from_composer_state(
                 imported_state,
@@ -2592,9 +2601,7 @@ async def get_state_yaml(
         if state_record is None:
             raise HTTPException(status_code=404, detail="No composition state exists")
         state = _state_from_record(state_record)
-        # Public YAML drops review rows. A head holding a decision review this
-        # release does not register is an earlier release's session; refuse it
-        # before either export branch builds the document or writes the event.
+        # Public YAML drops review rows. Check them before building the export.
         refuse_unregistered_stored_decision_reviews(state)
         policy_catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
         # Historical states must remain exportable in their authored, public form

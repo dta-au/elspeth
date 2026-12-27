@@ -384,6 +384,52 @@ describe("NarrativeResults", () => {
     revokeSpy.mockRestore();
   });
 
+  it("labels the first 100 groups only when the preview was cut", async () => {
+    const rows = Array.from({ length: 101 }, (_, i) => ({ summary: `Group ${i + 1}` }));
+    vi.mocked(fetchRunOutputs).mockResolvedValue(outputsResponse([fileArtifact()]));
+    vi.mocked(fetchRunOutputPreview).mockResolvedValueOnce(jsonlPreview(rows.slice(0, 100), { truncated: true }))
+      .mockResolvedValueOnce(jsonlPreview(rows.slice(0, 100)));
+    const { rerender } = render(<NarrativeResults runId="run-1" />);
+    expect(await screen.findByTestId("narrative-results-summary")).toHaveTextContent("Group 100");
+    expect(screen.getByRole("status")).toHaveTextContent(/first 100 groups/i);
+    rerender(<NarrativeResults runId="run-2" />);
+    await screen.findByTestId("narrative-results-summary");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(fetchRunOutputPreview).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the limit and the failure visible together across outputs", async () => {
+    vi.mocked(fetchRunOutputs).mockResolvedValueOnce(outputsResponse([
+      fileArtifact(), fileArtifact({ artifact_id: "art-2" }), fileArtifact({ artifact_id: "art-3" }),
+    ]));
+    vi.mocked(fetchRunOutputPreview)
+      .mockResolvedValueOnce(jsonlPreview([{ summary: "Group one" }], { truncated: true }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(jsonlPreview([{ summary: "Other output" }]));
+    const { rerender } = render(<NarrativeResults runId="run-1" />);
+    expect(await screen.findByTestId("narrative-results-summary")).toHaveTextContent(/Group one.*Other output/);
+    expect(screen.getByRole("status")).toHaveTextContent(/partial.*first group.*unavailable/i);
+    rerender(<NarrativeResults runId="run-1" summaryOverride="Frozen summary" />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(fetchRunOutputPreview).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["manifest", "cut JSON", "malformed JSONL"])("avoids reporting an empty output for %s", async (failure) => {
+    if (failure === "manifest") {
+      vi.mocked(fetchRunOutputs).mockRejectedValueOnce(new Error("offline"));
+    } else {
+      vi.mocked(fetchRunOutputs).mockResolvedValueOnce(outputsResponse([fileArtifact()]));
+      vi.mocked(fetchRunOutputPreview).mockResolvedValueOnce(jsonlPreview([], {
+        content_type: failure === "cut JSON" ? "json" : "jsonl",
+        preview_text: '[{"summary":',
+        truncated: failure === "cut JSON",
+      }));
+    }
+    await act(async () => { render(<NarrativeResults runId="run-1" />); });
+    expect(screen.getByRole("status")).toHaveTextContent(failure === "cut JSON" ? /cut short/i : /unavailable/i);
+    expect(screen.queryByTestId("narrative-results-no-summary")).toBeNull();
+  });
+
   it("downloads the verified publication when an earlier cumulative artifact has drifted", async () => {
     // Measured battery shape: one URI had a historical 24-byte descriptor
     // and a current 34-byte publication. Existence and allowlist eligibility
@@ -401,6 +447,7 @@ describe("NarrativeResults", () => {
 
     render(<NarrativeResults runId="run-1" />);
     await screen.findByText("Current publication summary.");
+    expect(screen.getByRole("status")).toHaveTextContent(/partial.*unavailable/i);
     fireEvent.click(screen.getByTestId("narrative-results-download-link"));
 
     expect(fetchRunOutputPreview).toHaveBeenCalledTimes(2);
@@ -418,6 +465,8 @@ describe("NarrativeResults", () => {
 
     expect(fetchRunOutputPreview).toHaveBeenCalledTimes(2);
     expect(screen.queryByTestId("narrative-results-download-link")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(/unavailable/i);
+    expect(screen.queryByTestId("narrative-results-no-summary")).toBeNull();
     expect(downloadRunOutputContent).not.toHaveBeenCalled();
   });
 

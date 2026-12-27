@@ -459,26 +459,26 @@ function unavailable(message: string): RenderedSurface {
 
 const UNAVAILABLE_MESSAGE = "This prompt review cannot be shown. Reload the session to see the current review.";
 
-/**
- * Whether the reviewed prompt is made only of files a user supplied.
- *
- * Decides card wording and nothing else. True only when every prompt slot of
- * the reviewed surface is one of the snapshot's file bindings and every
- * binding is user-supplied. "User-supplied" is the PAIR the server uses
- * (`is_user_uploaded_blob`): the file's author is the user AND its content
- * was not authored by the LLM. A file the assistant created is not
- * user-supplied even when it holds the user's words verbatim, so the
- * modality alone never decides. "verbatim" is the one modality that is not
- * LLM-authored; a missing or unrecognised author or modality counts as not
- * user-supplied.
- */
-export function promptReviewIsUserSuppliedFiles(snapshot: PromptReviewSnapshotResponse): boolean {
-  if (!snapshot.is_live_review || snapshot.bindings.length === 0) return false;
+/** Wording only. The stack has no prompt snapshot and cannot attribute its text. */
+export function reviewAuthor(
+  event: InterpretationEvent,
+  snapshot?: PromptReviewSnapshotResponse,
+): "llm" | "user-file" | null {
+  if (event.surface_origin !== "composer_llm" || !event.llm_draft) return null;
+  if (event.kind === "pipeline_decision" && !event.decision?.llm_gave_text) return null;
+  if (event.kind === "source_data_contract" || event.kind === null) return null;
+  if (event.kind !== "llm_prompt_template") return "llm";
+  if (!snapshot?.is_live_review || snapshot.event_id !== event.id) return null;
   const filled = promptFileSlots(snapshot.authored_surface).filter((slot) => slot.value !== null && slot.value !== undefined);
+  if (!filled.length) return null;
+  if (!snapshot.bindings.length) return filled.every((slot) => typeof slot.value === "string") ? "llm" : null;
   const bound = new Set(snapshot.bindings.map((binding) => binding.field_path));
-  if (bound.size !== snapshot.bindings.length || filled.length !== bound.size) return false;
-  if (!filled.every((slot) => typeof slot.value === "object" && bound.has(slot.fieldPath))) return false;
-  return snapshot.bindings.every((binding) => binding.created_by === "user" && binding.creation_modality === "verbatim");
+  if (bound.size !== snapshot.bindings.length || filled.length !== bound.size) return null;
+  if (!filled.every((slot) => typeof slot.value === "object" && bound.has(slot.fieldPath))) return null;
+  if (snapshot.bindings.every((b) => b.created_by === "user" && b.creation_modality === "verbatim")) return "user-file";
+  return snapshot.bindings.every((b) =>
+    (b.created_by === "assistant" || b.created_by === "user") && b.creation_modality === "llm_generated",
+  ) ? "llm" : null;
 }
 
 /**

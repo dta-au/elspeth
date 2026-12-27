@@ -54,7 +54,7 @@ from elspeth.web.sessions.telemetry import _FakeCounter
 NODE = "rate"
 SINKS = {"main": {"path": {"folder": "outputs", "relative_path": "out.json"}}}
 COMMON = "    prompt_template: \"COMMON {{ row['review'] }}\"\n"
-# The comment lines of a real export. The first form names the step only.
+# A marker with no list identifies only the step.
 STEP_ONLY = f"# redacted-node: {NODE} stripped=blob-linkage\n"
 MAPPING = "    queries:\n      q01: {input_fields: {review: review}}\n      q02: {input_fields: {review: review}}\n"
 MAPPING_ONE_INLINE = (
@@ -183,6 +183,34 @@ async def test_import_without_the_files_saves_a_draft_that_names_each_query(
     gate = materialize_state_for_execution(state_from_record(record))
     assert isinstance(gate, InterpretationReviewPending)
     assert [(site.component_id, site.kind) for site in gate.sites] == [(NODE, InterpretationKind.LLM_PROMPT_TEMPLATE)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["system_prompt", "prompt_template", "query"])
+async def test_non_text_prompt_names_the_step_before_save(tmp_path: Path, role: str) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+    document = _yaml(COMMON + (MAPPING_ONE_INLINE if role == "query" else ""), marker="")
+    original = {
+        "system_prompt": "You rate reviews.",
+        "prompt_template": "\"COMMON {{ row['review'] }}\"",
+        "query": "\"ONE {{ row['review'] }}\"",
+    }
+    response = await _import(env, session_id, document.replace(original[role], "123"))
+    assert response.status_code == 400, response.text
+    assert NODE in response.json()["detail"] and "text" in response.json()["detail"]
+    assert await env.service.get_current_state(session_id) is None
+
+
+@pytest.mark.asyncio
+async def test_import_reviews_the_prompt_as_stored(tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+    response = await _import(env, session_id, _yaml(COMMON.replace("COMMON", r"\ud83d\ude00"), marker=""))
+    assert response.status_code == 200, response.text
+    [card] = await _prompt_cards(env, session_id)
+    assert "😀" in card.llm_draft
+    assert "😀" in response.json()["nodes"][0]["options"]["prompt_template"]
 
 
 @pytest.mark.asyncio
@@ -537,7 +565,7 @@ async def test_an_import_with_every_listed_row_answered_is_ready(tmp_path: Path)
 
     assert missing["sources"] == [{"name": "source", "takes": "file", "path": None}]
     assert missing["outputs"] == [{"name": "main", "option": "path"}]
-    assert missing["steps_without_names"] == []
+    assert missing["steps_without_names"] == [NODE]
     assert [(row["role"], row["name"], row["needed"]) for row in missing["prompts"]] == [
         ("common", "prompt_template", False),
         ("query", "q01", True),

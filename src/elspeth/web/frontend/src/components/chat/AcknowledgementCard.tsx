@@ -1,5 +1,5 @@
 // ============================================================================
-// AcknowledgementCard.tsx — one LLM-authored decision, reframed as an
+// AcknowledgementCard.tsx — one decision, reframed as an
 // acknowledgement (not an approval gate).
 //
 // Extracted from the retired InterpretationReviewTurn / InterpretationReview-
@@ -30,13 +30,13 @@ import { Button } from "@/components/ui";
 import { promptQueryCopyName, promptQueryEntries } from "@/lib/blobBindings";
 import { PromptCopyButton } from "@/components/inspector/PromptCopyButton";
 import { CodeBlock } from "./CodeBlock";
-import { DecisionMatterBody } from "./DecisionMatterBody";
+import { DecisionMatterBody, MissingDecisionReason } from "./DecisionMatterBody";
 import {
   PENDING_INTERPRETATION_DISPLAY_TEXT,
   PROMPT_REQUEST_HEADING,
   USED_WITHOUT_REVIEW,
   promptReviewDisplay,
-  promptReviewIsUserSuppliedFiles,
+  reviewAuthor,
   promptSlotDefinitionLabel,
   promptSlotLabel,
   promptSlotNotShownLabel,
@@ -279,21 +279,10 @@ export function parseDataContractDraft(draft: string): DataContractDraft | null 
 interface CardPresentation {
   /** Title row: humanised step label · kind (e.g. "Summarise step · model"). */
   title: string;
-  /** One punchy, LLM-attributed line. */
+  /** One line describing the decision. */
   line: ReactNode;
   /** Accessible label for the Acknowledge button (names the decision). */
   acceptAriaLabel: string;
-}
-
-/**
- * Strip a trailing `[user_term: ...]` annotation from a pipeline_decision
- * draft body. The annotation is registry plumbing that older backend draft
- * constants embedded verbatim (removed at the source by elspeth-9665dcca32,
- * but events persisted before that fix still carry it), and the card is a
- * user surface — internal registry keys never render.
- */
-function stripUserTermAnnotation(draft: string): string {
-  return draft.replace(/\s*\[user_term:[^\]]*\]\s*$/, "");
 }
 
 /**
@@ -316,14 +305,20 @@ function getCardPresentation(
   event: InterpretationEvent,
   stepLabel: string,
   stepTitle: string,
+  author = reviewAuthor(event),
 ): CardPresentation {
+  const byLlm = author === "llm";
   const userTerm = event.user_term ?? "this term";
   const llmDraft = event.llm_draft ?? "";
   switch (event.kind) {
     case "llm_prompt_template":
       return {
         title: `${stepTitle} · prompt`,
-        line: "The LLM wrote the instruction for this step.",
+        line: byLlm
+          ? "The LLM wrote the instruction for this step."
+          : author === "user-file"
+            ? "The instruction for this step comes from a file supplied by a user."
+            : "This step's instruction is waiting for your approval.",
         // Prompt cards use the two-stage View→Approve button, so the accept
         // action is named "Approve" (visible label and accessible name must
         // agree — WCAG 2.5.3 label-in-name).
@@ -334,7 +329,7 @@ function getCardPresentation(
         title: `${stepTitle} · decision`,
         line: (
           <span className="ack-card-decision">
-            {stripUserTermAnnotation(llmDraft) || "(no decision recorded)"}
+            {event.decision?.llm_gave_text === false ? <MissingDecisionReason /> : llmDraft || "(no decision recorded)"}
           </span>
         ),
         acceptAriaLabel: "Acknowledge the pipeline decision",
@@ -344,7 +339,7 @@ function getCardPresentation(
         title: `${stepTitle} · model`,
         line: (
           <>
-            The LLM picked{" "}
+            {byLlm ? "The LLM picked" : "This step uses"}{" "}
             <code className="ack-card-model">{llmDraft || "(unspecified)"}</code>
             .
           </>
@@ -354,8 +349,8 @@ function getCardPresentation(
     case "invented_source":
       return {
         title: "Source data",
-        line: "The LLM invented this source data — review before fetching.",
-        acceptAriaLabel: "Acknowledge the invented source data",
+        line: byLlm ? "The LLM invented this source data — review before fetching." : "Review this source data before fetching.",
+        acceptAriaLabel: byLlm ? "Acknowledge the invented source data" : "Acknowledge the source data",
       };
     case "source_data_contract":
       return {
@@ -376,13 +371,13 @@ function getCardPresentation(
         title: "Interpretation",
         line: (
           <>
-            You said{" "}
-            <em className="ack-card-user-term">{userTerm}</em>; the LLM read it
-            as{" "}
+            {byLlm && "You said "}
+            <em className="ack-card-user-term">{userTerm}</em>
+            {byLlm ? "; the LLM read it as " : " means "}
             <em className="ack-card-llm-draft">{llmDraft}</em>.
           </>
         ),
-        acceptAriaLabel: `Acknowledge the LLM's interpretation of ${userTerm}`,
+        acceptAriaLabel: `Acknowledge the ${byLlm ? "LLM's " : ""}interpretation of ${userTerm}`,
       };
     default:
       return assertNever(event.kind);
@@ -533,14 +528,6 @@ export function AcknowledgementCard({
   const llmDraft = event.llm_draft ?? "";
   const userTerm = event.user_term ?? "this term";
 
-  // Wording only. Who wrote the instruction is said only once the stored
-  // snapshot says it: files a user supplied, or (every other loaded case)
-  // the LLM. While the snapshot is loading, or when it cannot be loaded,
-  // the card names no author, so a card for a user's file never shows
-  // "The LLM wrote the instruction", even for a moment. The view gate and
-  // what Approve sends do not read any of this.
-  const promptIsUserSuppliedFiles = promptReview.status === "ready" && promptReviewIsUserSuppliedFiles(promptReview.snapshot);
-
   const promptDisplay: PromptDisplayResult | null = !requiresPromptView
     ? null
     : promptReview.status === "ready"
@@ -603,20 +590,16 @@ export function AcknowledgementCard({
     }
   }, [mode]);
 
+  const author = reviewAuthor(event, promptReview.status === "ready" ? promptReview.snapshot : undefined);
   const presentation = getCardPresentation(
     event,
     stepLabel,
     stepTitle ?? defaultStepTitle(stepLabel),
+    author,
   );
   const cardLine = decisionMatter !== null
     ? "This is how the step stands in the pipeline now."
-    : !requiresPromptView
-    ? presentation.line
-    : promptReview.status !== "ready"
-      ? "This step's instruction is waiting for your approval."
-      : promptIsUserSuppliedFiles
-        ? "The instruction for this step comes from a file supplied by a user."
-        : presentation.line;
+    : presentation.line;
   const chooseMode = mode === "choose" || !showAmend;
 
   // Data-contract body: the demanded columns with per-field sample warnings,
@@ -907,7 +890,7 @@ export function AcknowledgementCard({
         )}
         {dataContractBody}
         {decisionMatter !== null && (
-          <DecisionMatterBody matter={decisionMatter} llmText={stripUserTermAnnotation(llmDraft)} />
+          <DecisionMatterBody matter={decisionMatter} llmText={llmDraft} byLlm={author === "llm"} />
         )}
         {decisionGated && (
           <p id={decisionGateId} className="ack-card-gate-note">{decision?.refusal ?? DECISION_VALUES_MISSING}</p>
@@ -924,7 +907,7 @@ export function AcknowledgementCard({
             ) : (
               <>
             <strong>{ACKNOWLEDGEMENT_VIEW_PROMPT_LABEL}</strong> shows the{" "}
-            {promptIsUserSuppliedFiles ? "file's text" : "LLM's instruction"};{" "}
+            {author === "user-file" ? "file's text" : author === "llm" ? "LLM's instruction" : "instruction"};{" "}
             {ACKNOWLEDGEMENT_APPROVE_LABEL} unlocks once you have viewed it.
               </>
             )}
