@@ -253,6 +253,7 @@ def test_prompt_shield_advisory_credits_shield_for_alternate_llm_name(
         on_success="shielded_rows",
     )
     node = replace(_llm_node(options={"prompt_template": "Summarise {{ row.content }}"}), input="shielded_rows")
+    shield = replace(shield, options={"fields": "all"})
     state = _state(node, upstream_nodes=(shield,))
 
     assert _llm_has_authorized_shield_upstream(node, _output_stream_graph(state.nodes, state.sources))
@@ -297,7 +298,7 @@ def test_reconciliation_retires_moot_shield_review_for_alternate_llm_name(
         on_success="shielded_rows",
     )
     previous = _state(node)
-    proposed = _state(node, upstream_nodes=(shield,))
+    proposed = _state(node, upstream_nodes=(replace(shield, options={"fields": "all"}),))
 
     reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
     reconciled_node = next(candidate for candidate in reconciled.nodes if candidate.id == node.id)

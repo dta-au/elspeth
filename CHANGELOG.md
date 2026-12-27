@@ -878,6 +878,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- The Composer’s optional prompt-shield recommendation names unchecked prompt fields or the step that changes them.
 - A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
   names the open reviews.
 - The card for a term closes when an edit takes the term out of the prompt.
