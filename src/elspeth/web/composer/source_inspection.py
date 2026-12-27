@@ -497,8 +497,8 @@ def _decode_sample(sample: bytes, *, truncated: bool) -> tuple[str, str | None]:
     """Report malformed bytes but leave an unfinished character pending until EOF."""
     for bom, codec in _BOM_CODECS:
         if sample.startswith(bom):
-            payload = sample if codec == "utf-8-sig" else sample[len(bom) :]
-            return decode_leading_text(payload, codec, complete=not truncated, errors="replace"), codec
+            # The decoder consumes this mark; a second U+FEFF is data.
+            return decode_leading_text(sample, codec, complete=not truncated, errors="replace"), codec
     return decode_leading_text(sample, "utf-8", complete=not truncated, errors="replace"), None
 
 

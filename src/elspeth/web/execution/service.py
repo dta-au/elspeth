@@ -3339,15 +3339,10 @@ class ExecutionServiceImpl:
         # check (validation.py, after its ``state = policy_result.executable_state``
         # rebind).
 
-        # Fail-closed pre-run validation gate (notes/composer-advisor-surface-map-2026-06-08.md).
-        # Previously execute() created a run and let an invalid pipeline fail OPAQUELY
-        # at run-init (status=failed, rows_processed=0, error="Pipeline execution failed
-        # (GraphValidationError)"); the tutorial path bypassed validation entirely. Run
-        # the SAME authoritative state preflight the /validate endpoint uses, BEFORE create_run,
-        # and reject with a structured PipelineValidationError when invalid. This catches
-        # the Mechanism-A classes (Graph/ValueSource/generic plugin-config) at the server
-        # boundary and closes the tutorial bypass. Whether a step's output holds what its
-        # schema promises is known only per row and stays a check of the run.
+        # Every execution request, the tutorial's included, passes the same authoritative
+        # preflight as /validate before a run is created, and an invalid pipeline is
+        # rejected with a structured PipelineValidationError. Whether a step's output holds
+        # what its schema promises is known only per row and stays a check of the run.
 
         plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="execution")
 

@@ -538,6 +538,13 @@ class TestCsvInspection:
         # An encoding warning names the detected BOM encoding.
         assert any("utf-16-le" in w and ("encoding" in w or "bom" in w.lower()) for w in f.warnings), f.warnings
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    def test_only_the_leading_mark_is_consumed(self, encoding: str) -> None:
+        """A second U+FEFF is data, for the inspection as for the source that reads the file."""
+        content = "\ufeff\ufeff\nx\n".encode(encoding)
+        f = inspect_blob_content(content=content, filename="notes.txt", mime_type="text/plain")
+        assert f.sample_row_count == 2
+
     def test_utf8_bom_csv_strips_bom_and_warns(self) -> None:
         """A UTF-8 BOM CSV must have its BOM stripped from the first header
         (not retained as ``\\ufeffname``) and must warn that the default
