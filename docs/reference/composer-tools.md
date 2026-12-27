@@ -747,6 +747,7 @@ Create a file in this session from inline text.
 ### `update_blob`
 
 Replace the content of a file. The filename and MIME type stay.
+Edit text files only and use `create_blob` to make a new text file for a PDF or an image.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
