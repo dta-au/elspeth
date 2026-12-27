@@ -96,7 +96,10 @@ class SecretWiringPolicy:
         return stable_hash(
             {
                 "schema_version": 1,
-                "rules": sorted({(rule.secret, rule.component_type, rule.plugin, rule.option_key, rule.origin) for rule in self.rules}),
+                "rules": sorted(
+                    {(rule.secret, rule.component_type, rule.plugin, rule.option_key, rule.origin) for rule in self.rules},
+                    key=lambda row: tuple(part or "" for part in row),
+                ),
             }
         )
 
@@ -259,7 +262,7 @@ def secret_wiring_authorization_error(
     normalized: str | None = None
     if type(address) is str:
         try:
-            normalized = _normalize_secret_wiring_origin(address)
+            normalized = _normalize_secret_wiring_origin(address.strip())
         except ValueError:
             normalized = None
     if normalized is not None and any(rule.origin == normalized for rule in matching):

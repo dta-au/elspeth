@@ -15,6 +15,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
+from elspeth.plugins.infrastructure.azure_auth import AzureAuthConfig
 from elspeth.web.secrets.wiring_policy import (
     EMPTY_SECRET_WIRING_POLICY,
     SecretWiringPolicy,
@@ -203,6 +204,32 @@ class TestSecretWiringPolicyAuthority:
         runtime = runtime_secret_wiring_policy((rule,))
         assert runtime.rules[0].secret is None
         assert runtime.rules[0].origin == "https://teamstore.blob.core.windows.net"
+
+    def test_rules_with_and_without_a_secret_name_share_one_policy_hash(self) -> None:
+        identity = SecretWiringRule(None, "source", "azure_blob", "use_managed_identity", "https://a.example")
+        named = SecretWiringRule("OPENROUTER_API_KEY", "transform", "llm", "api_key")
+
+        both = SecretWiringPolicy(rules=(identity, named)).canonical_hash
+
+        assert both == SecretWiringPolicy(rules=(named, identity)).canonical_hash
+        assert both not in {SecretWiringPolicy(rules=(rule,)).canonical_hash for rule in (identity, named)}
+
+    def test_blob_address_is_judged_without_surrounding_space_as_the_client_uses_it(self) -> None:
+        policy = SecretWiringPolicy(rules=(SecretWiringRule(None, "sink", "azure_blob", "use_managed_identity", "https://a.example"),))
+
+        def denial(address: str) -> str | None:
+            return secret_wiring_authorization_error(
+                policy,
+                secret_name=None,
+                component_type="sink",
+                plugin="azure_blob",
+                option_key="use_managed_identity",
+                component_options={"account_url": address},
+            )
+
+        assert AzureAuthConfig(use_managed_identity=True, account_url=" https://a.example\n").account_url == "https://a.example"
+        assert denial(" https://a.example\n") is None
+        assert denial(" https://b.example\n") is not None
 
     def test_blob_managed_identity_rule_refuses_a_secret_name(self) -> None:
         with pytest.raises(ValidationError, match="must omit secret"):
