@@ -17,6 +17,7 @@ from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from itertools import chain
 from pathlib import Path
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast, final
@@ -152,9 +153,16 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.interpretation_state import (
     EarlierReleaseStoredDataError,
     StoredDecisionReviewRef,
+    _decisions_left_out,
+    _validated_review_index,
+    current_source_data_contract_demand,
+    pending_execution_interpretation_sites,
     refuse_unregistered_stored_decision_review,
     refuse_unregistered_stored_decision_review_refs,
+    resolved_review_evidence_is_coherent,
+    source_component_id,
 )
+from elspeth.web.plugin_policy.coverage import build_output_stream_graph
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_sql_outcomes import RequiredSQLFinishOnce, RequiredSQLRaised, RequiredSQLReturned
 from elspeth.web.required_work import (
@@ -532,6 +540,70 @@ _PIPELINE_SETTLEMENT_COUNTER = _PIPELINE_METER.create_counter("composer.pipeline
 
 
 _INTERPRETATION_IMMUTABLE_TRIGGER_MSG: str = "interpretation_events: resolved rows are immutable"
+
+
+def _same_recovery_decisions(current: CompositionState, parked: CompositionState) -> bool:
+    """Compare complete steps and sources, including review evidence and guarantees.
+
+    Keep order and JSON types. Descriptions are prose. Outputs can change the
+    fields behind a source question even when its site stays the same.
+    """
+
+    def content(state: CompositionState) -> str:
+        payload = state.to_dict()
+        for node in payload["nodes"]:
+            node.pop("description", None)
+        for source in payload["sources"].values():
+            source.pop("description", None)
+        return json.dumps((payload["nodes"], payload["sources"]), allow_nan=False)
+
+    try:
+        return (
+            current.metadata.owed_decisions == parked.metadata.owed_decisions
+            and pending_execution_interpretation_sites(current) == pending_execution_interpretation_sites(parked)
+            and content(current) == content(parked)
+            and all(
+                current_source_data_contract_demand(current, name) == current_source_data_contract_demand(parked, name)
+                for name in current.sources
+            )
+        )
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
+def _answers_displaced_by_reset(current: CompositionState, target: CompositionState) -> set[str]:
+    """Return events whose answers would disappear on a retained step or source."""
+    retained = {node.id: node.options for node in target.nodes}
+    retained.update((source_component_id(name), source.options) for name, source in target.sources.items())
+    displaced: set[str] = set()
+    for component_id, options in chain(
+        ((node.id, node.options) for node in current.nodes),
+        ((source_component_id(name), source.options) for name, source in current.sources.items()),
+    ):
+        if component_id not in retained:
+            continue
+        earlier = {
+            (kind, term): row
+            for (_, kind, term), row in _validated_review_index(retained[component_id]).items()
+            if row["status"] == "resolved"
+        }
+        for (_, kind, term), row in _validated_review_index(options).items():
+            if row["status"] != "resolved":
+                continue
+            event_id = row["event_id"]
+            if event_id is None or not resolved_review_evidence_is_coherent(row, kind):
+                raise AuditIntegrityError("A resolved review has incomplete evidence")
+            if (kind, term) in earlier:
+                prior = earlier[kind, term]
+                if (
+                    prior["event_id"] == event_id
+                    and prior["accepted_value"] == row["accepted_value"]
+                    and prior["accepted_artifact_hash"] == row["accepted_artifact_hash"]
+                    and prior["resolved_prompt_template_hash"] == row["resolved_prompt_template_hash"]
+                ):
+                    continue
+            displaced.add(event_id)
+    return displaced
 
 
 def _enveloped_state_column(value: Any) -> Any:
@@ -7435,7 +7507,7 @@ class SessionServiceImpl:
                 expected_id = recovery_identity(head.id) if head is not None else None
                 version = head.version if head is not None else 0
 
-                def _refusal() -> GraphRecoverySettlement:
+                def _refusal(reason: str = "target_unavailable", *, parked_version: int | None = None) -> GraphRecoverySettlement:
                     return GraphRecoverySettlement(
                         session_id=session_id,
                         operation_id=operation_id,
@@ -7447,8 +7519,9 @@ class SessionServiceImpl:
                         data=None,
                         park_id=None,
                         empty_fallback=False,
-                        failure_reason="target_unavailable",
+                        failure_reason=reason,
                         receipt_id=uuid.uuid4(),
+                        parked_version=parked_version,
                     )
 
                 target_id: UUID | None = None
@@ -7497,6 +7570,10 @@ class SessionServiceImpl:
                 if state is None and target_id is not None:
                     try:
                         state = read_editable_checkpoint(conn, session_id, target_id)
+                        if intent.action == "restore_parked_graph" and target_id != expected_id:
+                            latest = read_editable_checkpoint(conn, session_id, expected_id) if expected_id is not None else None
+                            if latest is None or not _same_recovery_decisions(latest, state):
+                                return _refusal("different_decisions", parked_version=state.version)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                         return _refusal()
                 empty_fallback = state is None
@@ -7505,6 +7582,38 @@ class SessionServiceImpl:
                 from elspeth.web.execution.completion_gates import completion_gates_meta_from_facts, parse_completion_gates
 
                 data = checkpoint_data(state)
+                resetting = intent.action in ("reset_to_turn_start", "reset_to_safe_checkpoint")
+                if resetting and expected_id is not None and target_id != expected_id:
+                    # A readable draft can be ineligible for editing. Count decisions
+                    # on removed steps as well as those already in the head's note.
+                    table = composition_states_table
+                    try:
+                        row = conn.execute(select(table).where(table.c.session_id == sid, table.c.id == str(expected_id))).one()
+                        current = state_from_committed_record(self._row_to_state_record(row))
+                        left = _decisions_left_out((current,), state, build_output_stream_graph(state.nodes, state.sources))
+                        displaced = _answers_displaced_by_reset(current, state)
+                    except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
+                        data = self._with_owed_decisions_of_head(conn, sid, data)
+                    else:
+                        # The target carries its own reviews. Only standing decisions
+                        # can still require a row after the edit itself is undone.
+                        if left.rows:
+                            return _refusal("reset_decisions")
+                        if displaced:
+                            # Automatic resolutions also write resolved rows. Only
+                            # the session's recorded opt-out events establish that.
+                            events = interpretation_events_table.c
+                            automatic = conn.execute(
+                                select(events.id).where(
+                                    events.session_id == sid,
+                                    events.id.in_(displaced),
+                                    events.choice == InterpretationChoice.OPTED_OUT.value,
+                                    events.interpretation_source == InterpretationSource.AUTO_INTERPRETED_OPT_OUT.value,
+                                )
+                            ).scalars()
+                            if displaced.difference(automatic):
+                                return _refusal("reset_decisions")
+                        data = with_owed_decisions_of(replace(current.metadata, owed_decisions=left.owed_decisions), data)
                 prior = None
                 reviewed_state = state
                 if target_id is not None:
@@ -10223,7 +10332,19 @@ class SessionServiceImpl:
         receipt_id = recovery.receipt_id
         if receipt_id is None:
             raise AuditIntegrityError("Graph recovery receipt identity is missing")
-        if recovery.failure_reason is not None:
+        if recovery.failure_reason == "different_decisions":
+            if recovery.parked_version is None:
+                raise AuditIntegrityError("Restore refusal is missing the parked version")
+            notice = (
+                "The parked draft was not restored because its steps or sources differ from the current draft. "
+                f"To restore it, open Composition history on the page and choose Revert to v{recovery.parked_version}."
+            )
+        elif recovery.failure_reason == "reset_decisions":
+            notice = (
+                "Resetting would remove or replace a decision, so the current draft keeps the changes from this message. "
+                "You can restore an earlier version from Composition history on the page."
+            )
+        elif recovery.failure_reason is not None:
             notice = (
                 "Graph recovery did not complete: the requested draft could not be preserved or restored. The current graph is unchanged."
             )
@@ -10429,9 +10550,10 @@ class SessionServiceImpl:
                     raise _ComposerTerminalRetryStateChanged("immutable terminal audit bundle changed")
                 attempted_audit_rows = audit_rows
                 proposals = self._list_composition_proposals_on_connection(conn, session_id=running.claim.session_id)
-                if recovery is not None and recovery.failure_reason is not None:
-                    # A refused recovery must still publish conversation even
-                    # when the unchanged durable head cannot be hydrated.
+                if recovery is not None and recovery.failure_reason == "target_unavailable":
+                    # Unavailable targets can accompany an unreadable head. A
+                    # decision refusal instead returns the latest draft, which
+                    # may include writes made earlier in this same turn.
                     state = None
                 else:
                     state_row = conn.execute(

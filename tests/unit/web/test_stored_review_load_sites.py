@@ -801,6 +801,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_row_to_state_record"}),
         Refuses(),
     ),
+    "web/sessions/service.py:SessionServiceImpl.prepare_graph_recovery._sync": (
+        frozenset({"_row_to_state_record", "state_from_committed_record"}),
+        Behind((_TURN,), "a reset compares the newest draft of its own turn, after the admission of the turn"),
+    ),
     "web/sessions/service.py:SessionServiceImpl._pending_decision_reviews_on_connection": (
         frozenset({_EVENT_TARGET}),
         RefusedByCaller(frozenset({_TURN, _PENDING_PRECHECK})),

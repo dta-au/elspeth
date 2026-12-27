@@ -13,11 +13,17 @@ from tests.unit.web.coordination.test_composer_operation_authority import respon
 
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.state import CompositionRestoreError, NodeSpec, PipelineMetadata
+from elspeth.web.interpretation_state import (
+    GATE_CONDITION_AUTHORED_USER_TERM,
+    _open_decision_row,
+    pending_execution_interpretation_sites,
+    reconcile_authoritative_reviews,
+)
 from elspeth.web.sessions.composer_operations import ComposerOperationAssistantWrite
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.graph_recovery import checkpoint_data, empty_recovery_state, read_editable_checkpoint
 from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table
-from elspeth.web.sessions.protocol import StaleComposeStateError, StoredGraphIntegrityError
+from elspeth.web.sessions.protocol import CompositionStateData, StaleComposeStateError, StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 
 operation_store = composer_operation_store.operation_store
@@ -78,6 +84,55 @@ async def test_safe_reset_empty_fallback_and_terminal_are_atomic(operation_store
         assert row.creator_operation_id == running.session_operation_context.fence.operation_id
         notices = conn.execute(select(chat_messages_table.c.content).where(chat_messages_table.c.role == "system")).scalars().all()
         assert len(notices) == 1 and "empty authoring workspace" in notices[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["reset_to_turn_start", "reset_to_safe_checkpoint"])
+async def test_empty_reset_remembers_the_open_gate_on_the_newest_draft(operation_store, action):
+    _engine, _repo, _authority, service, sid = operation_store
+    running, admission = await begin(operation_store)
+    term = GATE_CONDITION_AUTHORED_USER_TERM
+    gate = NodeSpec(
+        id="g",
+        node_type="gate",
+        plugin=None,
+        input="rows",
+        on_success=None,
+        on_error="discard",
+        condition="row['score'] >= 80",
+        routes={"true": "main", "false": "discard"},
+        fork_to=None,
+        branches=None,
+        policy=None,
+        merge=None,
+        options={"interpretation_requirements": [_open_decision_row("g", term)]},
+    )
+    draft = empty_recovery_state().with_node(gate).to_dict()
+    # A dangling edge leaves the graph readable but ineligible as a safe checkpoint.
+    edges = []
+    if action == "reset_to_safe_checkpoint":
+        edges.append({"id": "unfinished", "from_node": "g", "to_node": "missing", "edge_type": "route_true", "label": None})
+    saved = await service.save_composition_state(
+        sid,
+        CompositionStateData(nodes=draft["nodes"], edges=edges, metadata_=draft["metadata"]),
+        provenance="tool_call",
+        session_operation_context=running.session_operation_context,
+    )
+    assert pending_execution_interpretation_sites(state_from_record(saved))
+    reset = await service.prepare_graph_recovery(
+        sid,
+        context=admission.context,
+        intent=GraphRecoveryIntent(action, "Pause.", None, "reset"),
+        session_operation_context=running.session_operation_context,
+    )
+    assert reset.empty_fallback and reset.failure_reason is None
+    assert (await finish(operation_store, running, reset)).status == "completed"
+    empty = state_from_record(await service.get_current_state(sid))
+    assert not empty.nodes and empty.metadata.owed_decisions == {term: ()}
+    rebuilt = reconcile_authoritative_reviews(empty, empty.with_node(replace(gate, id="next", options={})), turn_start=empty)
+    assert [(site.component_id, site.kind.value, site.user_term) for site in pending_execution_interpretation_sites(rebuilt)] == [
+        ("next", "pipeline_decision", term)
+    ]
 
 
 @pytest.mark.asyncio

@@ -112,21 +112,18 @@ Choose the action that matches the user's need:
 - `handoff_to_user(action="park", message=...)` bookmarks the current draft and
   leaves it visible. Use this to pause and discuss an unresolved requirement.
 - `handoff_to_user(action="reset_to_turn_start", message=...)` asks to restore
-  the exact graph at the start of this user turn as a new version.
+  the graph at the start of this user turn as a new version.
 - `handoff_to_user(action="reset_to_safe_checkpoint", message=...)` asks to
   abandon a broken draft and restore a server-selected editable checkpoint.
   Use this when the draft is inconsistent and cannot be saved or parked.
-- `restore_parked_graph(park_id=..., message=...)` restores the explicitly
-  selected bookmark. Use only a parked ID supplied in the session context;
-  never invent an ID or silently substitute another graph.
+- `restore_parked_graph(park_id=..., message=...)` restores the selected bookmark.
+  Use its ID from the session context. Never invent an ID or substitute another graph.
 
-Reset does not require capturing the broken draft. An editable checkpoint may
-still need inputs, credentials, connections, validation or approval before it
-can run. If no eligible checkpoint exists, safe-checkpoint recovery creates an
-empty authoring state. Turn-start reset and explicit restore never silently
-substitute that fallback. The server receipt reports whether the operation
-succeeded and whether the displaced draft was retained: phrase your message as
-the requested action, not an unverified claim that recovery already succeeded.
+Resets keep decisions owed, and restore requires matching questions and answers in both drafts.
+Reset need not save the broken draft. An editable checkpoint may still need
+inputs, credentials, connections, validation or approval to run. Only a safe
+reset can fall back to an empty draft if no checkpoint qualifies. Describe your request
+and wait for the server receipt to confirm success and retention of the displaced draft.
 Recovery does not undo external effects or grant execution approval. These
 controls take precedence over instructions below to keep building or repairing.
 

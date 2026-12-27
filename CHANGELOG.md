@@ -886,6 +886,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The prompt review of every LLM step also names the lookup data, image columns, answer fields and format, and the row
   fields a whole-row prompt can read. It comes up again when one of them changes.
 - With reviews on, Composer asks you to approve a changed term definition before the pipeline runs.
+- Composer resets keep decisions owed, and Composer restores a parked draft only when its questions and answers match the current draft.
 - In a session where you chose "stop asking", a Composer message goes on from
   the reviews the server decides during that message. The message ends with its
   reply, and a proposal it makes can be accepted. A change from another tab is

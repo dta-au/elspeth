@@ -20,7 +20,7 @@ COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
     TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
-    COMPLETE: "4947b18fec56b611b18c552727355de19b281da98f24f27f207e109f27cddd0a",
+    COMPLETE: "deb4e5322cb0c8ca9370073946ea2fb9e19286676a745696773099fe32d42637",
     FAIL: "2e35cdd2fb84d6663d9a376cdb46849f9e4838c5692c7c13b0ebc7a90237e1fc",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
