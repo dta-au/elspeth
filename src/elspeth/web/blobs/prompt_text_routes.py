@@ -317,18 +317,21 @@ def create_prompt_text_router() -> APIRouter:
                 if stored_hash != replacement.content_hash:
                     raise AuditIntegrityError("stored prompt bytes differ from replacement metadata")
                 now = datetime.now(UTC)
+                # Neither the file edit nor its review revalidates the pipeline.
+                edited = CompositionStateData(
+                    sources=state.sources,
+                    nodes=repin_prompt_bindings(state, bindings, stored_hash),
+                    edges=state.edges,
+                    outputs=state.outputs,
+                    metadata_=state.metadata_,
+                    is_valid=state.is_valid,
+                    validation_errors=state.validation_errors,
+                    composer_meta={**(state.composer_meta or {}), "validation_lane": "authoring_only"},
+                )
                 transaction.composition_states.append_state(
                     SessionCompositionStateCreation(
                         id=uuid4(),
-                        data=CompositionStateData(
-                            sources=state.sources,
-                            nodes=repin_prompt_bindings(state, bindings, stored_hash),
-                            edges=state.edges,
-                            outputs=state.outputs,
-                            metadata_=state.metadata_,
-                            is_valid=False,
-                            composer_meta=state.composer_meta,
-                        ),
+                        data=edited,
                         provenance="interpretation_resolve",
                         created_at=now,
                         derived_from_state_id=state.id,
@@ -417,15 +420,7 @@ def create_prompt_text_router() -> APIRouter:
                         transaction.composition_states.append_state(
                             SessionCompositionStateCreation(
                                 id=uuid4(),
-                                data=CompositionStateData(
-                                    sources=sources,
-                                    nodes=nodes,
-                                    edges=latest_state.edges,
-                                    outputs=latest_state.outputs,
-                                    metadata_=latest_state.metadata_,
-                                    is_valid=False,
-                                    composer_meta=latest_state.composer_meta,
-                                ),
+                                data=replace(edited, sources=sources, nodes=nodes),
                                 provenance="interpretation_resolve",
                                 created_at=now,
                                 derived_from_state_id=latest_state.id,
@@ -450,15 +445,7 @@ def create_prompt_text_router() -> APIRouter:
                             transaction.composition_states.append_state(
                                 SessionCompositionStateCreation(
                                     id=uuid4(),
-                                    data=CompositionStateData(
-                                        sources=latest_state.sources,
-                                        nodes=nodes,
-                                        edges=latest_state.edges,
-                                        outputs=latest_state.outputs,
-                                        metadata_=latest_state.metadata_,
-                                        is_valid=False,
-                                        composer_meta=latest_state.composer_meta,
-                                    ),
+                                    data=replace(edited, sources=latest_state.sources, nodes=nodes),
                                     provenance="interpretation_resolve",
                                     created_at=now,
                                     derived_from_state_id=latest_state.id,

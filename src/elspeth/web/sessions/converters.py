@@ -80,7 +80,13 @@ def preview_stored_graph(state: CompositionState, dialect: Dialect) -> Compositi
         decode = column_type.result_processor(dialect, None)
         if encode is None or decode is None:
             raise TypeError(f"Expected a JSON codec for composition_states.{name}")
-        return decode(encode(envelope_state_column(value)))
+        encoded = encode(envelope_state_column(value))
+        restored = decode(encoded)
+        # A surrogate pair and its scalar have the same JSON spelling. If
+        # both were keys, decoding collapsed them and cannot reproduce it.
+        if encode(restored) != encoded:
+            raise CompositionRestoreError("The session codec cannot preserve the draft's keys.")
+        return restored
 
     # The reader freezes the same columns as a real row. Row identity, time
     # and validation results have no part in graph restoration.

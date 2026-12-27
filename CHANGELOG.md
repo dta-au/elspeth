@@ -878,6 +878,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Narrative results identify partial and unavailable previews and keep the summaries they can show.
+- Prompt cards use neutral wording when an instruction combines file and inline text.
+- Review cards and their headings name the author only when the review establishes who wrote the text.
+- YAML import names the step when a prompt needs text or a file.
+- YAML import uses the checked draft for review and refuses keys that would merge when saved.
+- The import notice lists steps with unnamed missing files even when they also need prompts.
+- Saving a prompt file keeps the previous validation result and marks the edit as awaiting a fresh check.
 - A new term definition needs a place in the replacement prompt and a fresh review. For plain text, omit the definition.
 - To change a structured prompt, edit its parts or replace the whole prompt. Composer refuses a text edit that unchanged parts would overwrite.
 - When you attach a file to an unknown query, Composer lists the available queries and leaves the step unchanged.

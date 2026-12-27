@@ -44,11 +44,12 @@ function factValue(fact: DecisionFact): string {
   return fact.value;
 }
 
-/**
- * The matter of an open decision: the values as they stand in the pipeline
- * first, then the LLM's words as its words. The two are not compared.
- */
-export function DecisionMatterBody({ matter, llmText }: { matter: DecisionMatter; llmText: string }) {
+export function MissingDecisionReason() {
+  return <>No reason was given for this decision.</>;
+}
+
+/** Show the current pipeline values first, then any recorded reason. */
+export function DecisionMatterBody({ matter, llmText, byLlm }: { matter: DecisionMatter; llmText: string; byLlm?: boolean }) {
   return (
     <div className="ack-card-decision-matter">
       <dl className="ack-card-decision-facts">
@@ -65,7 +66,9 @@ export function DecisionMatterBody({ matter, llmText }: { matter: DecisionMatter
         <p className="ack-card-decision-scope">This decision covers these steps and links, not their options.</p>
       )}
       <p className="ack-card-decision">
-        {matter.llm_gave_text ? <>The LLM wrote: {llmText}</> : "The LLM gave no reason for this decision."}
+        {matter.llm_gave_text && llmText
+          ? <>{byLlm ? "The LLM wrote" : "Reason"}: {llmText}</>
+          : <MissingDecisionReason />}
       </p>
     </div>
   );

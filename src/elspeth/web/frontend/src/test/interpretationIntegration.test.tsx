@@ -71,6 +71,7 @@ function makePendingEvent(): InterpretationEvent {
     resolved_at: null,
     actor: "user:owner:u-1",
     interpretation_source: "user_approved",
+    surface_origin: "composer_llm",
     model_identifier: "anthropic/claude-opus-4-7",
     model_version: "20260518",
     provider: "anthropic",

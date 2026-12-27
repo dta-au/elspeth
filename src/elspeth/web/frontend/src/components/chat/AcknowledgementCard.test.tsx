@@ -59,6 +59,7 @@ function makeEvent(
     resolved_at: null,
     actor: "user:owner:u-1",
     interpretation_source: "user_approved",
+    surface_origin: "composer_llm",
     model_identifier: "anthropic/claude-opus-4-7",
     model_version: "20260518",
     provider: "anthropic",
@@ -269,14 +270,18 @@ describe("AcknowledgementCard — per-kind copy", () => {
       expect(screen.getByText("Rows it cannot route go to").nextElementSibling).toHaveTextContent(shown);
     });
 
-    it("says that the LLM gave no reason instead of showing the marker", () => {
+    it.each([true, false])("reports a missing reason without naming an author or showing the marker (has facts: %s)", (hasFacts) => {
       renderCard(
-        gateEvent({ llm_draft: "(no text from the LLM)", decision: { ...GATE_MATTER, llm_gave_text: false } }),
+        gateEvent({
+          llm_draft: "(no text from the LLM)",
+          decision: { ...GATE_MATTER, facts: hasFacts ? GATE_MATTER.facts : [], llm_gave_text: false },
+        }),
         { showAmend: false },
       );
-      expect(screen.getByText("The LLM gave no reason for this decision.")).toBeTruthy();
+      expect(screen.getByText("No reason was given for this decision.")).toBeTruthy();
       expect(screen.queryByText(/the llm wrote/i)).toBeNull();
       expect(screen.queryByText(/no text from the llm/i)).toBeNull();
+      if (!hasFacts) expect(screen.getByRole("button", { name: /acknowledge the pipeline decision/i })).toHaveAttribute("aria-disabled", "true");
     });
 
     it("goes by what the server says, not by the name of the decision", () => {
@@ -328,16 +333,12 @@ describe("AcknowledgementCard — per-kind copy", () => {
     });
   });
 
-  it("pipeline_decision: strips a trailing [user_term: ...] annotation from the draft", () => {
-    // Backward compatibility: events persisted before the register-leak fix
-    // (elspeth-9665dcca32) carry the raw registry-key trailer inside the
-    // draft body. The card is a user surface — the annotation never renders.
+  it("pipeline_decision: shows the actual draft without appending its registry key", () => {
     renderCard(
       makeEvent({
         kind: "pipeline_decision",
-        llm_draft:
-          "Recommend inserting a prompt-injection shield. Continuing without it is allowed. " +
-          "[user_term: prompt_injection_shield_recommendation]",
+        user_term: "prompt_injection_shield_recommendation",
+        llm_draft: "Recommend inserting a prompt-injection shield. Continuing without it is allowed.",
       }),
       { stepLabel: "Invest LLM", showAmend: false },
     );
