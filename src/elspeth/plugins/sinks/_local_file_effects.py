@@ -1,4 +1,4 @@
-"""Bounded, recoverable publication primitives for local-file sinks.
+"""Recoverable publication primitives for local-file sinks.
 
 The durable plan records both content identity and filesystem object identity.
 Content equality alone cannot prove that an atomic replacement was performed by
@@ -41,15 +41,13 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, parse_diversion_attribution
 
-DEFAULT_MAX_BYTES: Final[int | None] = None
 DEFAULT_MAX_ROWS: Final = 10_000_000
-DEFAULT_LOCK_TIMEOUT_SECONDS: Final = float("inf")
 _COPY_CHUNK_BYTES: Final = 64 * 1024
 _EVIDENCE_SCHEMA: Final = "local-file-effect-plan-v1"
 
 # Web admission is bound to session-owned directories rather than thread-local
 # state: sink preparation may run in engine worker threads. CLI callers have no
-# registered authority. Explicit staging bounds still apply to every caller.
+# registered authority. The staging row limit applies to every caller.
 _storage_admission_lock = threading.RLock()
 _storage_admissions: dict[Path, Callable[[Path, int], None]] = {}
 
@@ -116,10 +114,6 @@ class LocalFileEffectError(RuntimeError):
 
 class LocalFileEffectLimitError(LocalFileEffectError):
     """Raised before publication when configured staging bounds are exceeded."""
-
-
-class LocalFileLockTimeout(LocalFileEffectError):
-    """Raised when the bounded target lock cannot be acquired."""
 
 
 class LocalFileUnsupportedIdentity(LocalFileEffectError):
@@ -483,7 +477,6 @@ def prepare_local_effect(
     format_name: str,
     stream_sequence: int,
     diversion_attribution: Sequence[DiversionAttribution] | Callable[[], Sequence[DiversionAttribution]] = (),
-    max_bytes: int | None = DEFAULT_MAX_BYTES,
     max_rows: int = DEFAULT_MAX_ROWS,
 ) -> SinkEffectPlan:
     """Stream an exact candidate into a same-directory effect-addressed file."""
@@ -491,8 +484,8 @@ def prepare_local_effect(
         raise ValueError("local-file effect_id must be a lowercase SHA-256 digest")
     if type(row_count) is not int or row_count < 0:
         raise TypeError("row_count must be a non-negative exact int")
-    if (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1)) or type(max_rows) is not int or max_rows < 1:
-        raise ValueError("local effect bounds must be positive exact integers")
+    if type(max_rows) is not int or max_rows < 1:
+        raise ValueError("max_rows must be a positive exact integer")
     if type(stream_sequence) is not int or stream_sequence < 0:
         raise ValueError("stream_sequence must be a non-negative exact int")
     if type(encoding) is not str or not encoding or type(format_name) is not str or not format_name:
@@ -537,8 +530,6 @@ def prepare_local_effect(
                     raise TypeError("local effect chunks must be exact bytes")
                 if not chunk:
                     continue
-                if max_bytes is not None and total + len(chunk) > max_bytes:
-                    raise LocalFileEffectLimitError(f"byte limit exceeded: {total + len(chunk)} > {max_bytes}")
                 digest.update(chunk)
                 view = memoryview(chunk)
                 while view:
@@ -709,12 +700,10 @@ def _matches(snapshot: _FileSnapshot, *, exists: bool, content_hash: str | None,
 
 
 @contextmanager
-def _bounded_lock(path: Path, timeout_seconds: float) -> Iterator[None]:
-    if timeout_seconds < 0:
-        raise ValueError("lock timeout must be non-negative")
+def _bounded_lock(path: Path) -> Iterator[None]:
+    """The coordinator bounds the wait after a stop through check_publication_wait."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
-        deadline = time.monotonic() + timeout_seconds
         waited = False
         while True:
             try:
@@ -723,9 +712,7 @@ def _bounded_lock(path: Path, timeout_seconds: float) -> Iterator[None]:
             except BlockingIOError:
                 waited = True
                 check_publication_wait(acquired=False)
-                if time.monotonic() >= deadline:
-                    raise LocalFileLockTimeout(f"timed out acquiring local effect lock {path}") from None
-                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                time.sleep(0.01)
         try:
             if waited:
                 check_publication_wait(acquired=True)
@@ -746,16 +733,12 @@ def _after_replace(_target: Path) -> None:
     """Crash-test seam after the observable rename and before return."""
 
 
-def commit_local_effect(
-    plan: SinkEffectPlan,
-    *,
-    lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
-) -> SinkEffectCommitResult:
+def commit_local_effect(plan: SinkEffectPlan) -> SinkEffectCommitResult:
     """CAS the target from its inspected pre-image to the exact staged inode."""
     evidence, target, staging, lock, expected = _parse_plan(plan)
     if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION:
         raise LocalFilePreconditionError("no-publication local effects must be finalized without commit")
-    with _bounded_lock(lock, lock_timeout_seconds):
+    with _bounded_lock(lock):
         current = _snapshot(target)
         if not _matches(
             current,
@@ -923,13 +906,10 @@ def iter_path_chunks(path: Path) -> Iterator[bytes]:
 
 
 __all__ = [
-    "DEFAULT_LOCK_TIMEOUT_SECONDS",
-    "DEFAULT_MAX_BYTES",
     "DEFAULT_MAX_ROWS",
     "LocalFileEffectError",
     "LocalFileEffectLimitError",
     "LocalFileEffectPlanEvidence",
-    "LocalFileLockTimeout",
     "LocalFilePreconditionError",
     "LocalFileUnsupportedIdentity",
     "cleanup_stale_local_effect_building_files",

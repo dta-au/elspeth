@@ -169,8 +169,58 @@ def test_busy_file_lock_warns_by_output_name_after_five_seconds_then_each_minute
     assert json.loads(output.read_text()) == {"id": 1, "value": "once"}
 
 
-@pytest.mark.parametrize("stop_at", ["without_outage", "before_wait", "during_wait"])
-def test_stop_after_publication_keeps_the_commit_intent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: str) -> None:
+@pytest.mark.parametrize(("stop_at", "release_at"), [(0, 1), (0, 5), (0, 6), (60, 61), (60, 66), (0, None)])
+def test_finished_row_gets_five_seconds_for_the_file_lock_after_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: int, release_at: int | None
+) -> None:
+    output = tmp_path / "finished.jsonl"
+    config, graph = _pipeline(output)
+    clock, stop = MockClock(), Event()
+
+    def before_write(coordinator: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            monkeypatch.setattr(coordinator, "_clock", clock)
+            if stop_at == 0:
+                stop.set()
+
+    with _local_file_effects._lock_path(output).open("a+b") as handle, LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+        def wait(_delay: float) -> None:
+            clock.advance(1)
+            if release_at is None:
+                # The signal handler delivers the second Ctrl-C as an interrupt.
+                raise KeyboardInterrupt
+            if clock.monotonic() == stop_at:
+                stop.set()
+            if clock.monotonic() == release_at:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(SinkEffectCoordinator, "_fault", before_write)
+        monkeypatch.setattr(_local_file_effects, "time", Mock(wraps=time, sleep=wait))
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        if release_at is None:
+            with pytest.raises(KeyboardInterrupt):
+                Orchestrator(db).run(config, graph=graph, payload_store=store, shutdown_event=stop)
+            assert clock.monotonic() == 1
+            assert not output.exists()
+        elif release_at <= stop_at + 5:
+            Orchestrator(db).run(config, graph=graph, payload_store=store, shutdown_event=stop)
+            assert clock.monotonic() == release_at
+            assert json.loads(output.read_text()) == {"id": 1, "value": "once"}
+        else:
+            with pytest.raises(GracefulShutdownError):
+                Orchestrator(db).run(config, graph=graph, payload_store=store, shutdown_event=stop)
+            assert clock.monotonic() == stop_at + 5
+            assert not output.exists()
+            with db.read_only_connection() as conn:
+                assert conn.scalars(select(runs_table.c.status)).one() == RunStatus.INTERRUPTED.value
+
+
+@pytest.mark.parametrize("stop_at", ["before_wait", "during_wait"])
+def test_stop_during_unanswered_renewal_after_publication_keeps_the_commit_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: str
+) -> None:
     stop = Event()
     config, graph = _pipeline(tmp_path / "output.jsonl")
     renew = Mock(side_effect=[SQLiteBeginBusy("busy renewing the lease"), AssertionError("retried after stop")])
@@ -184,9 +234,6 @@ def test_stop_after_publication_keeps_the_commit_intent(tmp_path: Path, monkeypa
     def stop_after_write(coordinator: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
         if seam is not SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN:
             return
-        if stop_at == "without_outage":
-            stop.set()
-            coordinator._check_wait_interruptions()
         monkeypatch.setattr(coordinator._effects, "heartbeat_lease", renew)
         monkeypatch.setattr(stop, "wait", wait)
         if stop_at == "before_wait":
@@ -196,7 +243,7 @@ def test_stop_after_publication_keeps_the_commit_intent(tmp_path: Path, monkeypa
     with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
         with pytest.raises(GracefulShutdownError):
             Orchestrator(db).run(config, graph=graph, payload_store=FilesystemPayloadStore(tmp_path / "payloads"), shutdown_event=stop)
-        assert renew.call_count == (0 if stop_at == "without_outage" else 1)
+        renew.assert_called_once()
         assert wait.call_count == (1 if stop_at == "during_wait" else 0)
         with db.read_only_connection() as conn:
             assert conn.scalars(select(runs_table.c.status)).one() == RunStatus.INTERRUPTED.value

@@ -11264,8 +11264,11 @@ _reserve_SINK_OWNER_DIGESTS = {
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
     # already recorded can also name the cause "not sent". The wait for a held write logs one line when it starts.
     # It takes the descriptor of an earlier effect from published_before.
-    # Reviewed: renewal and file lock waits check for stops and the lock wait warns. Repository and sink uses are unchanged.
-    "SinkEffectCoordinator": "9d2ebbc11509e6f29758eac0549a8c12be396b66366c3b06891d2ab585c01378",
+    # Reviewed: the coordinator times lease retries from the claim and gives a busy file five seconds after a stop.
+    # After waiting for the lock it checks authority and makes another fenced lease renewal through the heartbeat
+    # before publication. The reservation receiver and call are unchanged.
+    # Reviewed: the shared shutdown reader starts the file lock grace period. Authority and fenced renewal calls are unchanged.
+    "SinkEffectCoordinator": "0c00e70da66223020fde01e73b00c17f065f543c87af71508e783fbbfd362d43",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (

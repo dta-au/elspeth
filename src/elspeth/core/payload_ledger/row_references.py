@@ -85,9 +85,9 @@ class RowReferences:
         self._known.update(wanted)
 
     def _decided(self, publication_id: str) -> Mapping[str, DependencyFailure]:
-        """The refusals of this envelope. One that was published with a file keeps it when a later envelope finds the file late."""
+        """Keep a settled envelope's own associations across late files and refusals inherited from a later batch."""
         refused = {digest: refusal.failure for digest, refusal in self._refused.items()}
-        if not self._settled or DependencyFailure.NOT_YET_VISIBLE not in refused.values():
+        if not self._settled or not any(r.batch_output or r.failure is DependencyFailure.NOT_YET_VISIBLE for r in self._refused.values()):
             return refused
         with self._store.db.read_only_connection() as conn:
             published = set(conn.scalars(select(associations.c.sha256).where(associations.c.publication_id == publication_id)))

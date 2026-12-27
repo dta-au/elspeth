@@ -3408,8 +3408,8 @@ settings and code-owned defaults are:
 
 | Scope | Limit or setting | Current contract |
 |---|---|---|
-| Local file staging | bytes / rows | Code-owned maximum: 1 GiB and 10,000,000 rows per prepared effect |
-| Local file target lock | lock wait | Code-owned bounded wait: 5 seconds; timeout aborts without publication |
+| Local file staging | bytes / rows | No fixed byte limit. Each prepared effect can contain up to 10,000,000 rows. Storage quotas still apply. |
+| Local file target lock | lock wait | The run waits while it holds authority and a valid lease. It logs a warning after 5 seconds and every minute thereafter. After a stop request it waits up to 5 more seconds to write finished rows. A second Ctrl-C ends the wait immediately. |
 | S3 object | `max_object_bytes`, `max_record_chars` | Defaults: 256 MiB and 1,000,000 characters; hard maxima: 1 GiB and 8,000,000 characters |
 | Azure Blob object | `max_blob_bytes` | Default: 256 MiB; hard maximum: 1 GiB |
 | Effect ownership | lease TTL | Coordinator default: 5 minutes; takeover is allowed only after expiry and increments the generation |

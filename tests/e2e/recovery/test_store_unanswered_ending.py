@@ -37,6 +37,7 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.sink_effects import SinkEffectLease
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import CheckpointSettings
@@ -655,35 +656,53 @@ def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_succes
     assert _duplicate_terminal_outcome_tokens(left.db, left.run_id) == []
 
 
-def _the_database_goes_away_while_the_output_is_in_its_call(
-    monkeypatch: pytest.MonkeyPatch, fault: StatementFault, statements: int
-) -> None:
-    """The output has written, and before its call returns the audit database stops answering and a lease renewal falls due.
-
-    The renewal is the engine's own, and so is what it does with the error it
-    meets. Only its waiting time is ended here: 100 seconds with the lease
-    that the engine sets.
-    """
+def _the_database_goes_away_while_the_output_is_in_its_call(monkeypatch: pytest.MonkeyPatch, fault: StatementFault, *, blip: bool) -> None:
+    """Hold the output call open until the real renewal retries successfully or exhausts its confirmed lease."""
     in_the_call = threading.Event()
     renewal_met_the_outage = threading.Event()
+    retry_succeeded = False
+    lease_elapsed = False
     renew = _SinkEffectLeaseHeartbeat._run
     commit = CollectSink.commit_effect
 
     def renew_once_the_output_is_in_its_call(renewal: _SinkEffectLeaseHeartbeat, coordination_token: CoordinationToken) -> None:
+        nonlocal lease_elapsed
         while not in_the_call.is_set():
             if renewal._stop_event.wait(0.005):
                 return
-        renewal._interval_seconds = 0.001
+        heartbeat = renewal._effects.heartbeat_lease
+
+        def observe_retry(effect_id: str, *, retry: bool, **kwargs: Any) -> SinkEffectLease:
+            nonlocal retry_succeeded
+            if not fault.raised:
+                if not blip:
+                    # Shorten only the process's remaining retry budget. The
+                    # successor must still find the original database lease.
+                    renewal._retry_until = monotonic() + 0.25
+                fault.arm(1 if blip else None)
+            lease = heartbeat(effect_id, retry=retry, **kwargs)
+            if retry:
+                retry_succeeded = True
+                renewal_met_the_outage.set()
+            return lease
+
+        monkeypatch.setattr(renewal._effects, "heartbeat_lease", observe_retry)
+        # Bring the first beat forward from 100 seconds, keeping the ordinary retry delay.
+        renewal._interval_seconds = 0.05
         renew(renewal, coordination_token)
         if renewal.failure_event.is_set():
+            lease_elapsed = monotonic() >= renewal._retry_until
             renewal_met_the_outage.set()
 
     def commit_while_the_database_goes_away(self: CollectSink, plan: Any, ctx: Any) -> Any:
         result = commit(self, plan, ctx)
         if not in_the_call.is_set():
-            fault.arm(statements)
             in_the_call.set()
             assert renewal_met_the_outage.wait(60), "no lease renewal met the outage during the output's call"
+            if blip:
+                assert retry_succeeded
+            else:
+                assert lease_elapsed
         return result
 
     monkeypatch.setattr(_SinkEffectLeaseHeartbeat, "_run", renew_once_the_output_is_in_its_call)
@@ -704,9 +723,23 @@ def _output_leases_of_the_departed_leader_run_out(left: _CrashedRun) -> None:
         expire_sink_effect_lease(left.db.engine, effect_id)
 
 
-@pytest.mark.parametrize("statements", [1, 10_000])
+def test_a_blip_during_the_final_output_lease_renewal_finishes_without_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB
+) -> None:
+    fresh = FreshRun.on(audit_db, tmp_path)
+    fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
+    _the_database_goes_away_while_the_output_is_in_its_call(monkeypatch, fault, blip=True)
+
+    assert fresh.start(store_unanswered=_LEAVE) is RunStatus.COMPLETED
+    assert fault.raised == 1
+    assert fresh.sink.results == _SOURCE_ROWS
+    recorded = fresh.recorded()
+    assert _status(recorded) is RunStatus.COMPLETED
+    assert _duplicate_terminal_outcome_tokens(recorded.db, recorded.run_id) == []
+
+
 def test_an_outage_that_a_lease_renewal_met_during_the_final_output_leaves_the_run_for_a_successor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB, statements: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, audit_db: LandscapeDB
 ) -> None:
     """The error that the renewal stored ends the output's write. It is the database not answering, so the run is left.
 
@@ -716,7 +749,7 @@ def test_an_outage_that_a_lease_renewal_met_during_the_final_output_leaves_the_r
     fault = StatementFault(audit_db.engine, real_sqlite_error("busy", tmp_path / "faults"))
     with monkeypatch.context() as in_the_first_process:
         _answers_again_before_the_end(in_the_first_process, fault)
-        _the_database_goes_away_while_the_output_is_in_its_call(in_the_first_process, fault, statements)
+        _the_database_goes_away_while_the_output_is_in_its_call(in_the_first_process, fault, blip=False)
 
         with pytest.raises((*_DATABASE_FAILURE, AuditIntegrityError)) as ended:
             fresh.start(store_unanswered=_LEAVE)

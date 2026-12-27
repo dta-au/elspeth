@@ -115,7 +115,7 @@ class RecoveryObservation:
     admission_prepared: bool = False
     # The epoch of the run's newest leadership; None when none is recorded.
     leader_epoch: int | None = None
-    # False after a full sequence of leaderships without progress or a day-long gap.
+    # False only after 20 leaderships without progress. A gap of at least a day resets the count.
     advances: bool = True
     # Whether the run wrote rows to an output. Asked only of an interrupted run,
     # whose user is told that a new run writes those rows again.
@@ -128,8 +128,8 @@ class RecoveryObservation:
 # restart) and every later leadership of any kind adds one, a continuation
 # that is then refused included. An ordinary run sees a handful at most: one
 # for each server restart, crash or lost session lease while it is in flight.
-# A day between consecutive leaderships starts a new count. Frequent
-# retries still count even if the whole sequence spans several days.
+# Twenty consecutive leaderships without progress end the run. A gap of at
+# least a day resets the count, even if earlier retries spanned several days.
 RESUME_LEADER_EPOCH_CEILING = 20
 _RESUME_LEADERSHIP_GAP = timedelta(days=1)
 

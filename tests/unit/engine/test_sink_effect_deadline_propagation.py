@@ -13,6 +13,7 @@ from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAt
 from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+from elspeth.engine.clock import MockClock
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, _SinkEffectLeaseHeartbeat
 from tests.fixtures.landscape import expire_sink_effect_lease, leader_coordination_token, make_factory, make_landscape_db
 from tests.unit.core.landscape.test_sink_effect_lifecycle import _claim, _reserved
@@ -77,6 +78,56 @@ def test_unanswered_renewal_requires_a_live_lease_to_retry(outcome: str) -> None
         db.close()
 
 
+@pytest.mark.parametrize("outcome", ["recovers", "expires", "read_overruns", "read_refused"])
+def test_unanswered_lease_read_uses_only_time_left_since_last_confirmed_renewal(outcome: str) -> None:
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db)
+        effect = _reserved(factory)
+        claim = _claim(factory, effect.effect_id, run_id=effect.run_id)
+        token = leader_coordination_token(factory, effect.run_id)
+        repo = factory.execution.sink_effects
+        clock = MockClock()
+        with patch("elspeth.engine.executors.sink_effects.time", clock):
+            heartbeat = _SinkEffectLeaseHeartbeat(effects=repo, claim=claim, ttl=timedelta(seconds=30), coordination_token=token)
+            clock.advance(20)
+            heartbeat.refresh_and_check(coordination_token=token)
+            clock.advance(29.88)
+
+            def read(_effect_id: str) -> float:
+                if outcome == "read_refused":
+                    raise LandscapeRecordError("damaged lease")
+                if outcome == "read_overruns":
+                    clock.advance(1)
+                raise SQLiteBeginBusy("read unanswered")
+
+            def wait(delay: float) -> None:
+                clock.advance(delay)
+                assert clock.monotonic() <= 50
+
+            with (
+                patch.object(heartbeat.failure_event, "wait", side_effect=wait),
+                patch.object(repo, "lease_validity_seconds", side_effect=read),
+                patch.object(repo, "heartbeat_lease", side_effect=SQLiteBeginBusy("renewal unanswered")) as renew,
+            ):
+                if outcome == "recovers":
+                    renew.side_effect = [SQLiteBeginBusy("renewal unanswered"), claim]
+                    heartbeat.refresh_and_check(coordination_token=token)
+                    assert [call.kwargs["retry"] for call in renew.call_args_list] == [False, True]
+                elif outcome == "read_refused":
+                    with pytest.raises(LandscapeRecordError, match="damaged lease"):
+                        heartbeat.refresh_and_check(coordination_token=token)
+                    renew.assert_called_once()
+                else:
+                    with pytest.raises(SQLiteBeginBusy):
+                        heartbeat.refresh_and_check(coordination_token=token)
+                    assert renew.call_count == (1 if outcome == "read_overruns" else 3)
+                    if outcome == "expires":
+                        assert clock.monotonic() == 50
+    finally:
+        db.close()
+
+
 def test_background_heartbeat_latches_original_completion_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     db = make_landscape_db()
     try:
@@ -88,9 +139,10 @@ def test_background_heartbeat_latches_original_completion_timeout(monkeypatch: p
         beats = 0
 
         def refuse(
-            effect_id: str, *, owner: str, generation: int, ttl: timedelta, coordination_token: CoordinationToken
+            effect_id: str, *, owner: str, generation: int, ttl: timedelta, coordination_token: CoordinationToken, retry: bool
         ) -> SinkEffectLease:
             nonlocal beats
+            assert not retry
             assert (effect_id, owner, generation, coordination_token) == (claim.effect_id, claim.owner, claim.generation, token)
             beats += 1
             raise failure
@@ -125,11 +177,13 @@ def test_timeout_after_publication_is_preserved_without_retry(monkeypatch: pytes
         original_heartbeat = factory.execution.sink_effects.heartbeat_lease
 
         def heartbeat(
-            effect_id: str, *, owner: str, generation: int, ttl: timedelta, coordination_token: CoordinationToken
+            effect_id: str, *, owner: str, generation: int, ttl: timedelta, coordination_token: CoordinationToken, retry: bool
         ) -> SinkEffectLease:
             if target.published_rows:
                 raise failure
-            return original_heartbeat(effect_id, owner=owner, generation=generation, ttl=ttl, coordination_token=coordination_token)
+            return original_heartbeat(
+                effect_id, owner=owner, generation=generation, ttl=ttl, coordination_token=coordination_token, retry=retry
+            )
 
         monkeypatch.setattr(factory.execution.sink_effects, "heartbeat_lease", heartbeat)
         coordinator = SinkEffectCoordinator(

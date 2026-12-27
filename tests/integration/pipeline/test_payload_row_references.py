@@ -415,6 +415,13 @@ def _record_batch_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyP
         }
     ]
     _expand(pipeline, "blobs", on_error="failed")
+    _run_with_second_refusal(pipeline, monkeypatch, shared)
+    assert sorted((row["name"], row["early_line"]) for row in pipeline.rows("failed")) == [("a", "registered later"), ("b", "ok")]
+    assert [row["name"] for row in pipeline.rows()] == ["c"]
+    return shared
+
+
+def _run_with_second_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch, shared: str) -> None:
     prepare = RunPayloadStore.prepare
     seen = 0
 
@@ -430,9 +437,44 @@ def _record_batch_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyP
         patch.setattr(RunPayloadStore, "prepare", refuse_second)
         _finished_with_row_errors(pipeline, pipeline.run())
     assert sorted(item["owner_table"] for item in pipeline.refusals()) == ["aggregation_result_outputs", "rows"]
-    assert sorted((row["name"], row["early_line"]) for row in pipeline.rows("failed")) == [("a", "registered later"), ("b", "ok")]
-    assert [row["name"] for row in pipeline.rows()] == ["c"]
-    return shared
+
+
+def test_batch_refusal_preserves_a_waiting_publication_on_the_other_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pipeline = PayloadPipeline.create(tmp_path, sinks=("out", "failed", "out2", "failed2"))
+    shared, good = pipeline.register(_LATE), pipeline.register(b"ok\n")
+    pipeline.source_rows(*({"name": name, "blob_ref": shared if name in "ab" else good} for name in "abcd"))
+    pipeline.config["concurrency"] = {"max_workers": 1}
+    pipeline.config["gates"] = [
+        {
+            "name": "split",
+            "input": "rows",
+            "condition": "True",
+            "on_error": "discard",
+            "routes": {"true": "fork", "false": "fork"},
+            "fork_to": ["left", "right"],
+        }
+    ]
+    pipeline.config["aggregations"] = [
+        {
+            "name": name,
+            "plugin": "batch_replicate",
+            "input": source,
+            "on_success": output,
+            "on_error": "discard",
+            "trigger": {"count": count},
+            "output_mode": "transform",
+            "options": {**OBSERVED, "include_copy_index": False},
+        }
+        for name, source, output, count in (("two", "lx", "l2", 2), ("four", "rx", "r2", 4))
+    ]
+    pipeline.transform("pl", "passthrough", source="left", on_success="lx")
+    pipeline.transform("pr", "passthrough", source="right", on_success="rx")
+    _expand(pipeline, "l2", on_error="failed")
+    pipeline.transform("other", "blob_text_expand", source="r2", on_success="out2", on_error="failed2", include_index=False)
+    _run_with_second_refusal(pipeline, monkeypatch, shared)
+    for suffix in ("", "2"):
+        assert sorted(row["name"] for row in pipeline.rows(f"out{suffix}")) == ["c", "d"]
+        assert sorted(row["name"] for row in pipeline.rows(f"failed{suffix}")) == ["a", "b"]
 
 
 def exercise_batch_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:

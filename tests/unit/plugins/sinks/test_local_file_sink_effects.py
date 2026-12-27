@@ -10,6 +10,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from inspect import signature
 from pathlib import Path
 
 import pytest
@@ -708,6 +709,7 @@ def test_json_and_text_effect_adapters_publish_cumulative_snapshots(tmp_path: Pa
 
 
 def test_large_local_output_is_admitted_in_parts_and_reconciles_as_one_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "max_bytes" not in signature(local_effects.prepare_local_effect).parameters
     target = tmp_path / "parts.txt"
     sink = TextSink({"path": str(target), "field": "message", "schema": _SCHEMA})
     monkeypatch.setattr(local_effects, "_COPY_CHUNK_BYTES", 4)
@@ -722,7 +724,7 @@ def test_large_local_output_is_admitted_in_parts_and_reconciles_as_one_file(tmp_
     assert sink.reconcile_effect(plan, _CTX).kind is SinkEffectReconcileKind.UNKNOWN
 
 
-def test_staging_enforces_streamed_byte_and_row_limits(tmp_path: Path) -> None:
+def test_staging_enforces_the_row_limit(tmp_path: Path) -> None:
     inspection = local_effects.inspect_local_effect(
         target_path=tmp_path / "bounded.txt",
         request=SinkEffectInspectionRequest(effect_id="3" * 64, target="{}", predecessor_descriptor=None),
@@ -740,24 +742,6 @@ def test_staging_enforces_streamed_byte_and_row_limits(tmp_path: Path) -> None:
             format_name="text",
             stream_sequence=0,
             max_rows=1,
-        )
-    with pytest.raises(local_effects.LocalFileEffectLimitError, match="byte limit"):
-        byte_inspection = local_effects.inspect_local_effect(
-            target_path=tmp_path / "bounded.txt",
-            request=SinkEffectInspectionRequest(effect_id="4" * 64, target="{}", predecessor_descriptor=None),
-        )
-        local_effects.prepare_local_effect(
-            effect_id="4" * 64,
-            input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
-            inspection=byte_inspection,
-            chunks=(b"too-large",),
-            row_count=1,
-            accepted_ordinals=(0,),
-            diverted_ordinals=(),
-            encoding="utf-8",
-            format_name="text",
-            stream_sequence=0,
-            max_bytes=4,
         )
 
 
@@ -798,18 +782,6 @@ def test_commit_waits_for_the_lock_and_checks_the_target_again(tmp_path: Path, m
             else:
                 sink.commit_effect(plan, _CTX)
                 assert target.read_bytes() == b"hello\n"
-
-
-def test_commit_times_out_on_busy_advisory_lock(tmp_path: Path) -> None:
-    target = tmp_path / "locked.txt"
-    sink = TextSink({"path": str(target), "field": "message", "schema": _SCHEMA})
-    plan = _prepare(sink, effect_id="5" * 64, rows=[{"message": "hello"}])
-    lock_path = Path(str(plan.safe_evidence["lock_path"]))
-    lock_path.touch()
-    with lock_path.open("rb") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(local_effects.LocalFileLockTimeout):
-            local_effects.commit_local_effect(plan, lock_timeout_seconds=0.01)
 
 
 def test_staging_mismatch_is_unknown(tmp_path: Path) -> None:
