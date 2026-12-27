@@ -125,7 +125,8 @@ class TestAuthoritativeProofDiagnostics:
         blob_id = uuid4()
         path = tmp_path / "amounts.csv"
         path.write_text("amount\n750.00\n", encoding="utf-8")
-        state = _proof_gate_state(source_path=path, blob_id=blob_id)
+        # This condition is refused whatever the other sources deliver.
+        state = _proof_gate_state(source_path=path, blob_id=blob_id, condition="row['amount'] * 2 == '55'")
         blob_service = _install_ready_proof_blob(service, session_id=session_id, blob_id=blob_id, source_path=path)
         ready_record = blob_service.get_blob.return_value
 
@@ -170,7 +171,7 @@ class TestAuthoritativeProofDiagnostics:
         else:
             codes = {error.error_code for error in result.errors}
             assert ("source_blob_unavailable" in codes) is (mode != "configuration_only")
-            assert ("gate_expression_type_mismatch_against_source_schema" in codes) is (mode != "availability_only")
+            assert ("gate_expression_unbounded_string_amplification" in codes) is (mode != "availability_only")
         assert blob_service.get_blob.await_count == unavailable_count + int(mode != "availability_only")
         assert blob_service.read_blob_content_prefix_verified.await_count == int(mode != "availability_only")
 
@@ -442,7 +443,7 @@ class TestAuthoritativeProofDiagnostics:
         assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
 
     @pytest.mark.asyncio
-    async def test_second_observed_csv_source_feeding_numeric_gate_is_rejected(
+    async def test_second_observed_csv_source_feeding_numeric_gate_is_warned_about(
         self,
         service: ExecutionServiceImpl,
         tmp_path: Path,
@@ -490,8 +491,13 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert result.is_valid is False
-        assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
+        # The rows of the other source still arrive, so the run is not refused.
+        assert result.is_valid is True
+        assert result.errors == []
+        (warning,) = result.warnings
+        assert warning.component_id == "amount_gate"
+        assert warning.warning_code == "gate_expression_type_mismatch_against_source_schema"
+        assert warning.message.startswith("Source 'risky':")
         assert blob_service.read_blob_content_prefix_verified.await_count == 2
 
     @pytest.mark.asyncio
@@ -534,8 +540,10 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert result.is_valid is False
-        assert [error.component_id for error in result.errors] == ["order_gate", "refund_gate"]
+        # Each finding covers one source, so each is a warning.
+        assert result.is_valid is True
+        assert result.errors == []
+        assert [warning.component_id for warning in result.warnings] == ["order_gate", "refund_gate"]
         blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(
             blob_id,
             prefix_bytes=8 * 1024,
