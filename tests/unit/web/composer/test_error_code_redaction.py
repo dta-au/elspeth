@@ -187,7 +187,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("sessions/routes/_helpers.py", "_composer_persisted_validation", "error.error_code"): (_ENTRY, _PIPELINE_VALIDATION_ERRORS),
     ("sessions/routes/_helpers.py", "_validation_entry_responses", "e.error_code"): (_ENTRY,),
     ("sessions/routes/composer/proposals.py", "accept_composition_proposal", "entry.error_code"): (_ENTRY,),
-    ("sessions/routes/composer/state.py", "seed_state_from_runtime_yaml", "exc.error_code"): (
+    ("sessions/routes/composer/state.py", "_runtime_yaml_import_error", "exc.error_code"): (
         CodeSlot("composer/yaml_importer.py", "RuntimeYamlImportError"),
     ),
     ("sessions/service.py", "_sync", "error.error_code"): (_ENTRY,),

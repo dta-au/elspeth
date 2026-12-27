@@ -10,7 +10,10 @@ import pytest
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.prompts import project_server_owned_option_metadata
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.yaml_generator import generate_public_composition_dict
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
     GATE_CONDITION_AUTHORED_USER_TERM,
@@ -19,10 +22,11 @@ from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     DecisionValuesMissingError,
-    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     interpretation_sites,
     materialize_state_for_execution,
+    metadata_after_decision,
+    owed_decisions_after_choice,
     pipeline_decision_artifact_hash,
     pipeline_decision_facts,
     reconcile_authoritative_reviews,
@@ -134,8 +138,17 @@ def _rows(state: CompositionState, node_id: str) -> list[dict[str, Any]]:
     return options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else []
 
 
+def _noted(state: CompositionState) -> dict[str, list[str]]:
+    """The note as the stored draft holds it."""
+    metadata = state.to_dict()["metadata"]
+    return dict(metadata["owed_decisions"]) if "owed_decisions" in metadata else {}
+
+
 def _owed(state: CompositionState) -> set[tuple[str, str]]:
-    return {(site.component_id, site.user_term) for site in interpretation_sites(state)}
+    """The open decisions; the prompt and model reviews of an LLM step are not the matter here."""
+    return {
+        (site.component_id, site.user_term) for site in interpretation_sites(state) if site.kind is InterpretationKind.PIPELINE_DECISION
+    }
 
 
 def _whole_pipeline(*nodes: dict[str, Any]) -> Write:
@@ -310,12 +323,13 @@ def test_shield_decision_left_out_on_another_path_is_owed_again() -> None:
         ),
     ],
 )
-def test_decision_goes_with_its_step(write: Write) -> None:
+def test_row_goes_with_its_step_and_the_draft_notes_the_decision(write: Write) -> None:
     before = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
 
     after = _apply(before, write)
 
     assert _owed(after) == set()
+    assert _noted(after) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
 
 
 def test_gate_without_a_decision_may_change_beside_a_decided_gate() -> None:
@@ -496,7 +510,7 @@ def test_gate_changed_before_the_decided_gate_goes_owes_the_decision_within_one_
     assert _owed(after) == {("h", GATE_CONDITION_AUTHORED_USER_TERM)}
 
 
-def test_gate_added_in_a_later_turn_does_not_inherit_the_decision() -> None:
+def test_gate_added_to_a_draft_that_lost_no_decision_owes_none() -> None:
     after = reconcile_authoritative_reviews(_state(), _state(_gate()), turn_start=_state())
 
     assert _owed(after) == set()
@@ -509,12 +523,13 @@ def test_new_gate_without_an_error_route_is_no_decision() -> None:
     assert _owed(after) == set()
 
 
-def test_accepted_row_that_does_not_fit_its_own_step_is_not_carried_on() -> None:
+def test_accepted_row_that_does_not_fit_its_own_step_is_carried_on_open() -> None:
     before = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
-    drifted = _state(replace(before.nodes[0], condition=LOWER))
+    other = _state(replace(before.nodes[0], condition=LOWER))
 
-    with pytest.raises(InterpretationReviewIntegrityError, match="hash drifted"):
-        reconcile_authoritative_reviews(drifted, _state(_gate()), turn_start=None)
+    after = reconcile_authoritative_reviews(other, _state(_gate()), turn_start=None)
+
+    assert _owed(after) == {("g", GATE_CONDITION_AUTHORED_USER_TERM)}
 
 
 def _scraping(node_id: str, http: Mapping[str, Any], *, input_name: str = "rows", output: str = "main") -> NodeSpec:
@@ -609,3 +624,266 @@ def test_shield_card_is_made_for_an_llm_step_only(node_id: str) -> None:
         validate_pipeline_decision_node_semantics(
             node=nodes[node_id], all_nodes=state.nodes, user_term=PROMPT_SHIELD_USER_TERM, draft="No shield.", context="card"
         )
+
+
+def _model(node_id: str) -> NodeSpec:
+    return _node(node_id, "llm", {"prompt_template": "Summarise {{ row.content }}", "schema": {"mode": "observed"}})
+
+
+STEP_OF_THE_KIND = {
+    GATE_CONDITION_AUTHORED_USER_TERM: _gate,
+    WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: lambda node_id: _scraping(node_id, IDENTITY),
+    PROMPT_SHIELD_USER_TERM: _model,
+}
+
+
+def _later(state: CompositionState, *nodes: NodeSpec) -> CompositionState:
+    """The next message: one write, and the user last saw ``state``."""
+    return reconcile_authoritative_reviews(state, replace(_state(*nodes), version=state.version + 1), turn_start=state)
+
+
+@pytest.mark.parametrize("user_term", list(STEP_OF_THE_KIND))
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+@pytest.mark.parametrize("node_id", ["first", "second"], ids=["same_id", "renamed"])
+def test_next_step_of_the_kind_owes_the_decision_some_messages_later(user_term: str, accepted: bool, node_id: str) -> None:
+    step = STEP_OF_THE_KIND[user_term]
+    draft = _decided(_state(step("first")), "first", user_term, accepted=accepted)
+    for _message in range(3):
+        draft = _later(draft)
+
+    assert _owed(_later(draft, step(node_id))) == {(node_id, user_term)}
+
+
+@pytest.mark.parametrize("user_term", list(STEP_OF_THE_KIND))
+def test_step_that_stood_when_the_decision_went_is_asked_only_once_it_changes_or_returns(user_term: str) -> None:
+    step = STEP_OF_THE_KIND[user_term]
+    lost = _later(_decided(_state(step("gone"), step("stood")), "gone", user_term, accepted=True), step("stood"))
+    assert (_owed(lost), _noted(lost)) == (set(), {user_term: ["stood"]})
+
+    still = _later(lost, replace(step("stood"), description="Another text."))
+    assert (_owed(still), _noted(still)) == (set(), {user_term: ["stood"]})
+    assert _owed(_later(still, step("stood"), step("new"))) == {("new", user_term)}
+
+    returned = _later(_later(still), step("stood"))
+    assert (_owed(returned), _noted(returned)) == ({("stood", user_term)}, {user_term: []})
+
+
+def test_standing_gate_that_changes_later_owes_the_decision() -> None:
+    lost = _later(_decided(_state(_gate("gone"), _gate("stood")), "gone", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True), _gate("stood"))
+
+    assert _owed(_later(lost, replace(_gate("stood"), condition=LOWER))) == {("stood", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+
+def test_standing_llm_step_owes_the_shield_decision_once_other_steps_come_before_it() -> None:
+    stood = _unshielded(upstream="scraped")
+    before = replace(stood, metadata=replace(stood.metadata, owed_decisions={PROMPT_SHIELD_USER_TERM: ("model",)}))
+
+    unchanged = _later(before, *stood.nodes)
+    assert (_shield_rows(unchanged), _noted(unchanged)) == ([], {PROMPT_SHIELD_USER_TERM: ["model"]})
+
+    changed = _later(unchanged, *_unshielded(upstream="passed").nodes)
+    [row] = _shield_rows(changed)
+    assert (row["status"], _noted(changed)) == ("pending", {PROMPT_SHIELD_USER_TERM: []})
+
+
+def test_standing_llm_step_owes_the_shield_decision_once_a_step_before_it_reads_another_input() -> None:
+    """The LLM step itself is unchanged: only the path to it is another one."""
+    stood = _unshielded(upstream="passed")
+    before = replace(stood, metadata=replace(stood.metadata, owed_decisions={PROMPT_SHIELD_USER_TERM: ("model",)}))
+    scrape, middle, model = stood.nodes
+
+    changed = _later(before, scrape, replace(middle, input="rows"), model)
+
+    [row] = _shield_rows(changed)
+    assert (row["status"], _noted(changed)) == ("pending", {PROMPT_SHIELD_USER_TERM: []})
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_shield_that_stops_counting_leaves_the_decision_owed(accepted: bool) -> None:
+    """The steps and their order stay the same: only the shield's analysis setting decides whether it counts."""
+    model = _node("model", "llm", {"prompt_template": "Summarise {{ row.content }}", "schema": {"mode": "observed"}}, input_name="checked")
+
+    def shield(analysis_type: str) -> NodeSpec:
+        return _node("shield", "azure_prompt_shield", {**SHIELD_OPTIONS, "analysis_type": analysis_type}, output="checked")
+
+    before = _decided(_state(shield("document"), model), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
+    settled = _later(before, shield("both"), model)
+    assert (_shield_rows(settled), _noted(settled)) == ([], {PROMPT_SHIELD_USER_TERM: []})
+
+    [row] = _shield_rows(_later(settled, shield("document"), model))
+    assert (row["status"], row["draft"]) == ("pending", NO_LLM_TEXT_DRAFT)
+
+
+def test_step_whose_kind_changes_leaves_the_note() -> None:
+    lost = _later(_decided(_state(_gate("gone"), _gate("stood")), "gone", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True), _gate("stood"))
+    passing = _later(lost, _node("stood", "passthrough", {"schema": {"mode": "observed"}}))
+
+    assert _owed(_later(passing, _gate("stood"))) == {("stood", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_queue_written_over_a_gate_leaves_its_decision_owed(accepted: bool) -> None:
+    before = _decided(_state(_gate("rows")), "rows", GATE_CONDITION_AUTHORED_USER_TERM, accepted=accepted)
+    queued = _apply(before, ("upsert_node", {"id": "rows", "node_type": "queue", "input": "rows"}))
+    assert _noted(queued) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+
+    assert _owed(_later(queued, _gate("next"))) == {("next", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+
+def test_gate_dropped_and_written_again_within_one_turn_owes_the_decision_that_went_beside_it() -> None:
+    """The gate stood at the start of the turn, but not in the draft before the last write."""
+    start = _decided(_state(_gate("c"), _gate("d")), "c", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
+    emptied = reconcile_authoritative_reviews(start, _state(), turn_start=start)
+
+    after = reconcile_authoritative_reviews(emptied, _state(_gate("d")), turn_start=start)
+
+    assert _owed(after) == {("d", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+
+def test_gate_made_with_its_row_and_replaced_within_one_turn_owes_the_decision() -> None:
+    """The decision stood in neither the draft before the last write nor the one at the start of the turn."""
+    start = _state()
+    decided = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=False)
+    passing = reconcile_authoritative_reviews(
+        decided, _state(_node("g", "passthrough", {"schema": {"mode": "observed"}})), turn_start=start
+    )
+
+    after = reconcile_authoritative_reviews(passing, _state(_gate()), turn_start=start)
+
+    assert _owed(after) == {("g", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+
+def test_equal_gate_removed_and_added_again_in_one_turn_keeps_the_accepted_row_beside_the_note() -> None:
+    start = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
+    removed = reconcile_authoritative_reviews(start, _state(), turn_start=start)
+    assert _noted(removed) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+
+    after = reconcile_authoritative_reviews(removed, _state(_gate()), turn_start=start)
+
+    assert _rows(after, "g") == _rows(start, "g")
+
+
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
+def test_shield_settles_the_decision_only_while_it_stands(accepted: bool) -> None:
+    unshielded = _unshielded(upstream="scraped")
+    before = _decided(unshielded, "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
+
+    shielded = _later(before, *_shielded(unshielded).nodes)
+    assert _shield_rows(shielded) == []
+    assert _shield_rows(_later(shielded, *_shielded(unshielded).nodes)) == []
+
+    [row] = _shield_rows(_later(shielded, *unshielded.nodes))
+    assert (row["status"], row["draft"]) == ("pending", NO_LLM_TEXT_DRAFT)
+
+
+NOTED = PipelineMetadata(name="decided", owed_decisions={GATE_CONDITION_AUTHORED_USER_TERM: ("stood",)})
+
+
+@pytest.mark.parametrize(
+    "written",
+    [{}, {GATE_CONDITION_AUTHORED_USER_TERM: ("new", "stood")}, {PROMPT_SHIELD_USER_TERM: ()}],
+    ids=["removed", "widened", "another_kind"],
+)
+def test_note_a_write_brings_in_counts_for_nothing(written: dict[Any, tuple[str, ...]]) -> None:
+    before = replace(_state(_gate("stood")), metadata=NOTED)
+    proposed = replace(_state(_gate("stood"), _gate("new")), metadata=replace(NOTED, owed_decisions=written))
+
+    after = reconcile_authoritative_reviews(before, proposed, turn_start=before)
+
+    assert (_noted(after), _owed(after)) == (
+        {GATE_CONDITION_AUTHORED_USER_TERM: ["stood"]},
+        {("new", GATE_CONDITION_AUTHORED_USER_TERM)},
+    )
+    assert _noted(reconcile_authoritative_reviews(_state(), proposed, turn_start=None)) == {}
+
+
+def test_tools_keep_the_note_and_neither_show_nor_accept_it() -> None:
+    before = replace(_state(_gate("stood")), metadata=NOTED)
+    named = _apply(before, ("set_metadata", {"patch": {"name": "Another name"}}))
+    name, arguments = _whole_pipeline({**GATE, "id": "stood"})
+    rewritten = _apply(before, (name, arguments))
+    assert _noted(named) == _noted(rewritten) == {GATE_CONDITION_AUTHORED_USER_TERM: ["stood"]}
+
+    assert project_server_owned_option_metadata(before.to_dict())["metadata"] == {"name": "decided", "description": ""}
+    shown = execute_tool("get_pipeline_state", {}, before, create_catalog_service()).to_dict()
+    assert shown["data"]["metadata"] == {"name": "decided", "description": ""}
+
+    forged = {**arguments, "metadata": {**arguments["metadata"], "owed_decisions": {}}}
+    with pytest.raises(ToolArgumentError, match="SetPipelineArgumentsModel"):
+        execute_tool(name, forged, before, create_catalog_service())
+
+
+def test_draft_the_user_picks_has_the_note_with_its_own_steps_standing() -> None:
+    picked = owed_decisions_after_choice(NOTED, _state(_gate("b"), _gate("a"), _model("m")))
+    assert _noted(picked) == {GATE_CONDITION_AUTHORED_USER_TERM: ["a", "b"]}
+    assert _owed(_later(picked, _gate("a"), _gate("b"), _gate("c"))) == {("c", GATE_CONDITION_AUTHORED_USER_TERM)}
+
+    own = replace(_state(_gate("b"), _gate("a")), metadata=replace(NOTED, owed_decisions={GATE_CONDITION_AUTHORED_USER_TERM: ("a",)}))
+    assert _noted(owed_decisions_after_choice(NOTED, own)) == {GATE_CONDITION_AUTHORED_USER_TERM: ["a"]}
+    assert _noted(owed_decisions_after_choice(PipelineMetadata(), own)) == {GATE_CONDITION_AUTHORED_USER_TERM: ["a"]}
+
+    another = replace(own, metadata=replace(NOTED, owed_decisions={PROMPT_SHIELD_USER_TERM: ()}))
+    assert _noted(owed_decisions_after_choice(NOTED, another)) == {
+        GATE_CONDITION_AUTHORED_USER_TERM: ["a", "b"],
+        PROMPT_SHIELD_USER_TERM: [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("node_id", "user_term", "ends"),
+    [
+        ("new", GATE_CONDITION_AUTHORED_USER_TERM, True),
+        ("stood", GATE_CONDITION_AUTHORED_USER_TERM, False),
+        ("new", PROMPT_SHIELD_USER_TERM, False),
+    ],
+)
+def test_users_decision_on_a_step_that_did_not_stand_ends_the_note(node_id: str, user_term: str, ends: bool) -> None:
+    draft = replace(_state(_gate("stood"), _gate("new")), metadata=NOTED)
+    draft = _decided(draft, "new", GATE_CONDITION_AUTHORED_USER_TERM, accepted=False)
+
+    after = metadata_after_decision(draft, node_id=node_id, user_term=user_term)
+
+    assert after == (replace(NOTED, owed_decisions={}) if ends else NOTED)
+
+
+def test_decision_on_one_llm_step_leaves_the_step_behind_a_shield_noted() -> None:
+    unshielded = _unshielded(upstream="scraped")
+    shielded = _shielded(unshielded).nodes
+    before = _decided(unshielded, "model", PROMPT_SHIELD_USER_TERM, accepted=False)
+    both = _later(_later(before, *shielded), *shielded, _model("other"))
+    assert _owed(both) == {("other", PROMPT_SHIELD_USER_TERM)}
+
+    after = metadata_after_decision(both, node_id="other", user_term=PROMPT_SHIELD_USER_TERM)
+
+    assert after.owed_decisions == {PROMPT_SHIELD_USER_TERM: ()}
+    [row] = _shield_rows(_later(replace(both, metadata=after), *unshielded.nodes))
+    assert row["status"] == "pending"
+
+
+def test_stored_draft_names_the_note_only_when_there_is_one_and_reads_it_back() -> None:
+    plain, noted = _state(), replace(_state(_gate("stood")), metadata=NOTED)
+    assert set(plain.to_dict()["metadata"]) == {"name", "description"}
+    assert noted.to_dict()["metadata"]["owed_decisions"] == {GATE_CONDITION_AUTHORED_USER_TERM: ["stood"]}
+    assert CompositionState.from_dict(noted.to_dict()) == noted
+    assert set(generate_public_composition_dict(noted)["metadata"]) == {"name", "description"}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        None,
+        {},
+        [],
+        {"drop_raw_html_fields": []},
+        {GATE_CONDITION_AUTHORED_USER_TERM: None},
+        {GATE_CONDITION_AUTHORED_USER_TERM: "stood"},
+        {GATE_CONDITION_AUTHORED_USER_TERM: [1]},
+        {GATE_CONDITION_AUTHORED_USER_TERM: ["b", "a"]},
+        {GATE_CONDITION_AUTHORED_USER_TERM: ["a", "a"]},
+    ],
+)
+def test_note_the_writer_cannot_write_makes_the_draft_unreadable(stored: object) -> None:
+    document: dict[str, Any] = {**_state().to_dict(), "metadata": {"name": "decided", "description": "", "owed_decisions": stored}}
+
+    with pytest.raises(CompositionRestoreError, match=r"metadata\.owed_decisions"):
+        CompositionState.from_dict(document)

@@ -40,6 +40,7 @@ from elspeth.web.composer.protocol import (
     INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION,
     INTERPRETATION_RATE_CAP_PER_TERM_EXPECTATION,
     LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
+    LLM_QUERY_PROMPT_EXPECTATION,
     PIPELINE_DECISION_NAME_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_VALUES,
@@ -76,6 +77,7 @@ from elspeth.web.composer.state import (
     _batch_aware_required_input_fields_error,
     _validate_gate_expression,
     _validate_gate_route_parity,
+    llm_queries_without_prompt,
     queue_node_contract_error,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
@@ -149,6 +151,7 @@ from elspeth.web.composer.tools.blobs import (
     _persist_prepared_blob_create,
     _prepare_blob_create,
     _PreparedBlobCreate,
+    _prompt_and_reviews_unchanged,
     _PromptReplacement,
     _resolve_blob_quota_bytes,
     _structured_prompt_template_refusal,
@@ -200,6 +203,8 @@ from elspeth.web.interpretation_state import (
     current_source_data_contract_demand,
     interpretation_sites,
     is_registered_decision_term,
+    llm_prompt_review_refusal,
+    open_unfit_reviews,
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
@@ -211,7 +216,7 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.provider_config_policy import (
     web_aws_s3_endpoint_url_policy_error,
 )
-from elspeth.web.sessions.protocol import InterpretationResolveError
+from elspeth.web.sessions.protocol import InterpretationResolveError, PendingInterpretationCreationResult
 from elspeth.web.validation import (
     _validate_accepted_value_content,
     reject_credential_material,
@@ -1594,7 +1599,7 @@ def _build_set_pipeline_candidate(
     canonical_node_options: dict[int, Mapping[str, Any]] = {}
     current_nodes = {node.id: node for node in state.nodes}
     superseded_review_ids: list[str] = []
-    prompt_unchanged_node_ids: list[str] = []
+    resent_prompt_node_ids: set[str] = set()
     for node_index, node in enumerate(validated.nodes):
         node_id = node.id
         node_ref = f"node:{node_id}"
@@ -1777,7 +1782,7 @@ def _build_set_pipeline_candidate(
             kept_options = _written_options_keeping_an_unchanged_prompt(current_nodes[node_id].options, node_options, merge_patch=False)
             if kept_options is not None:
                 node_options = kept_options
-                prompt_unchanged_node_ids.append(node_id)
+                resent_prompt_node_ids.add(node_id)
             replacement = _whole_prompt_text_replacement(current_nodes[node_id].options, node_options)
         if replacement is not None:
             # A stored row that is already non-canonical is refused first, so
@@ -2223,17 +2228,16 @@ def _build_set_pipeline_candidate(
             )
         )
 
-    # PipelineMetadata's __init__ supplies its own defaults for ``name`` and
-    # ``description``; honour those by passing through only explicitly
-    # supplied fields.  ``validated.metadata`` is None when the LLM omitted
-    # the ``metadata`` key entirely.
-    meta_kwargs: dict[str, str] = {}
+    # PipelineMetadata supplies its own defaults for ``name`` and
+    # ``description``; only explicitly supplied fields replace them.
+    # ``validated.metadata`` is None when the LLM omitted the ``metadata``
+    # key entirely.
+    metadata_spec = PipelineMetadata()
     if validated.metadata is not None:
         if validated.metadata.name is not None:
-            meta_kwargs["name"] = validated.metadata.name
+            metadata_spec = replace(metadata_spec, name=validated.metadata.name)
         if validated.metadata.description is not None:
-            meta_kwargs["description"] = validated.metadata.description
-    metadata_spec = PipelineMetadata(**meta_kwargs)
+            metadata_spec = replace(metadata_spec, description=validated.metadata.description)
 
     # 5. Build new state
     new_state = CompositionState(
@@ -2404,11 +2408,14 @@ def _build_set_pipeline_candidate(
         # the user which definitions no longer apply.
         superseded_payload = {"superseded_review_ids": list(superseded_review_ids)}
         data = superseded_payload if data is None else {**data, **superseded_payload}
+    prompt_unchanged_node_ids = [
+        node.id
+        for node in new_state.nodes
+        if node.id in resent_prompt_node_ids and _prompt_and_reviews_unchanged(current_nodes[node.id], node)
+    ]
     if prompt_unchanged_node_ids:
-        # Nodes whose write carried the stored prompt's own text without its
-        # parts: their stored prompt structure and reviews were kept.
         kept_payload = {
-            PROMPT_UNCHANGED_NODE_IDS_KEY: list(prompt_unchanged_node_ids),
+            PROMPT_UNCHANGED_NODE_IDS_KEY: prompt_unchanged_node_ids,
             PROMPT_UNCHANGED_NOTE_KEY: PROMPT_UNCHANGED_NOTE,
         }
         data = kept_payload if data is None else {**data, **kept_payload}
@@ -3302,11 +3309,27 @@ def _assert_affected_component(
             actual_type=f"node {affected_node_id!r} has plugin={plugin!r}",
         )
 
-    options = node.options if node.options else {}
-    # ``llm_model_choice`` reviews a different field of the same LLM node;
-    # the prompt-template existence guard does not apply (a model can
-    # legitimately be set before the prompt is authored mid-compose).
-    if kind is not InterpretationKind.LLM_MODEL_CHOICE:
+    options = node.options
+    if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+        # The writer of either review requires the step's prompts.
+        if llm_prompt_review_refusal(options) is not None:
+            # Query names belong in the draft diagnostic, not the tool response.
+            if llm_queries_without_prompt(options):
+                expectation = LLM_QUERY_PROMPT_EXPECTATION
+                actual = "missing value"
+            elif options.get("queries") is None:
+                expectation = "the current non-empty options.prompt_template"
+                actual = "invalid prompt_template state"
+            else:
+                expectation = LLM_PROMPT_REVIEW_DRAFT_EXPECTATION
+                actual = "invalid value"
+            raise ToolArgumentError(
+                code="semantic_rule",
+                argument="affected_node_id",
+                expected=expectation,
+                actual_type=actual,
+            )
+    elif kind is InterpretationKind.VAGUE_TERM:
         prompt_template = options.get("prompt_template")
         if not isinstance(prompt_template, str) or not prompt_template:
             raise ToolArgumentError(
@@ -3315,8 +3338,6 @@ def _assert_affected_component(
                 expected=f"node {affected_node_id!r} to declare non-empty options.prompt_template",
                 actual_type=f"options.prompt_template is {type(prompt_template).__name__}",
             )
-    else:
-        prompt_template = None
 
     matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
     if not matched_terms:
@@ -3767,9 +3788,10 @@ async def _handle_request_interpretation_review(
     model_version: str,
     provider: str,
     composer_skill_hash: str,
-    create_pending_interpretation_event: Callable[..., Awaitable[InterpretationEventRecord]],
+    create_pending_interpretation_event: Callable[..., Awaitable[PendingInterpretationCreationResult]],
     list_interpretation_events: Callable[..., Awaitable[list[InterpretationEventRecord]]],
     admission: AdmissionCapture | None = None,
+    on_written: Callable[[PendingInterpretationCreationResult], None] | None = None,
 ) -> ToolResult:
     """Stage a pending interpretation event for user review.
 
@@ -3826,7 +3848,9 @@ async def _handle_request_interpretation_review(
     # the LLM must never need to re-emit staged draft bytes through
     # tool-call JSON, where escape-sequence round-trips made byte-identical
     # re-emission deterministically fail).
-    resolved_draft = _assert_affected_component(state, parsed.affected_node_id, parsed.kind, parsed.user_term, parsed.llm_draft)
+    resolved_draft = _assert_affected_component(
+        open_unfit_reviews(state), parsed.affected_node_id, parsed.kind, parsed.user_term, parsed.llm_draft
+    )
     if resolved_draft is None:
         raise ToolArgumentError(
             code="semantic_rule",
@@ -3896,7 +3920,7 @@ async def _handle_request_interpretation_review(
     # in principle race with another writer; the service is the authoritative
     # consistency gate).
     try:
-        event = await create_pending_interpretation_event(
+        written = await create_pending_interpretation_event(
             session_id=session_id,
             composition_state_id=composition_state_id,
             affected_node_id=parsed.affected_node_id,
@@ -3923,7 +3947,11 @@ async def _handle_request_interpretation_review(
             expected="the current composition state with matching reviewed content; reload the latest state and retry",
             actual_type="stale composition state or reviewed content",
         ) from exc
+    if on_written is not None:
+        on_written(written)
+    event = written.event
     if event.interpretation_source is InterpretationSource.AUTO_INTERPRETED_OPT_OUT:
+        # The dispatcher takes over the decided draft; it holds the session head.
         return ToolResult(
             success=True,
             updated_state=state,

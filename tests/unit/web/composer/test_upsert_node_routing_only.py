@@ -649,20 +649,22 @@ async def _approve_through_service(
             else:
                 draft = next(row["draft"] for row in options[INTERPRETATION_REQUIREMENTS_KEY] if row["user_term"] == user_term)
             assert draft is not None
-            event = await service.create_pending_interpretation_event(
-                session_id=session_id,
-                composition_state_id=current.id,
-                affected_node_id=node_id,
-                tool_call_id=f"reapprove-{node_id}",
-                user_term=user_term,
-                kind=kind,
-                llm_draft=draft,
-                model_identifier="test/model",
-                model_version="test",
-                provider="test",
-                composer_skill_hash="a" * 64,
-                session_operation_context=running.session_operation_context,
-            )
+            event = (
+                await service.create_pending_interpretation_event(
+                    session_id=session_id,
+                    composition_state_id=current.id,
+                    affected_node_id=node_id,
+                    tool_call_id=f"reapprove-{node_id}",
+                    user_term=user_term,
+                    kind=kind,
+                    llm_draft=draft,
+                    model_identifier="test/model",
+                    model_version="test",
+                    provider="test",
+                    composer_skill_hash="a" * 64,
+                    session_operation_context=running.session_operation_context,
+                )
+            ).event
             resolved, _record = await service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event.id,

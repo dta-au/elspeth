@@ -13,6 +13,7 @@ code-only line too.
 
 from __future__ import annotations
 
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -32,8 +33,10 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, ValidationReadinessBlocker, ValidationResult
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.protocol import (
+    InterpretationEventRecord,
     InterpretationPlaceholderConsumedError,
     InterpretationResolveError,
+    PendingInterpretationCreationResult,
     PromptFileTooLargeError,
 )
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -56,13 +59,14 @@ class _Sessions:
         self.attempts: list[InterpretationKind] = []
         self.created: list[tuple[str, InterpretationKind]] = []
 
-    async def create_pending_interpretation_event(self, **kwargs: object) -> None:
+    async def create_pending_interpretation_event(self, **kwargs: object) -> PendingInterpretationCreationResult:
         kind = kwargs["kind"]
         assert type(kind) is InterpretationKind
         self.attempts.append(kind)
         if kind in self.refusals:
             raise self.refusals[kind]
         self.created.append((str(kwargs["affected_node_id"]), kind))
+        return PendingInterpretationCreationResult(event=cast(InterpretationEventRecord, None), produced_state=None)
 
 
 def _context(session_id: str) -> SessionOperationContext:

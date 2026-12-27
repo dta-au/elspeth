@@ -128,6 +128,7 @@ from elspeth.web.composer.discovery_cache import (
 )
 from elspeth.web.composer.discovery_response import admit_discovery_result, preview_source_proof_stop
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, qualify_editable_checkpoint
+from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
 from elspeth.web.composer.invariants import InvariantError
@@ -1424,7 +1425,7 @@ class ComposerServiceImpl:
                         request_deadline=deadline,
                         context_budget_history=context_budget_history,
                     )
-                return await self._compose_loop(
+                result = await self._compose_loop(
                     message,
                     messages,
                     state,
@@ -1446,6 +1447,8 @@ class ComposerServiceImpl:
                     turn_evidence=turn_evidence,
                     context_budget_history=context_budget_history,
                 )
+                final_state_id = turn_evidence.effects.latest_committed_state_id
+                return replace(result, final_persisted_state_id=UUID(final_state_id) if final_state_id is not None else None)
             except ComposerConvergenceError as exc:
                 await emit_progress(
                     progress,
@@ -2299,6 +2302,28 @@ class ComposerServiceImpl:
             llm_messages=llm_messages,
         )
 
+    async def _with_automatic_decisions(
+        self,
+        state: CompositionState,
+        current_state_id: str | None,
+        *,
+        session_id: str | None,
+        session_operation_context: SessionOperationContext | None,
+        turn_evidence: TurnEvidence,
+    ) -> tuple[CompositionState, str | None]:
+        """Return the draft and session head to go on from, with what is decided without a card.
+
+        Both come back unchanged where the session asks for reviews.
+        """
+        if session_id is None or current_state_id is None or session_operation_context is None:
+            return state, current_state_id
+        held = await self._interpretation_surfacing.settle_automatic_decisions(
+            HeldDraft(state, current_state_id), session_id=session_id, session_operation_context=session_operation_context
+        )
+        if held.state_id != current_state_id:
+            turn_evidence.follow_decision(held.state_id)
+        return held.state, held.state_id
+
     async def _classify_and_budget_turn(
         self,
         *,
@@ -2403,6 +2428,13 @@ class ComposerServiceImpl:
                 repair_turns_delta=1,
             )
         if source_stop is not None:
+            state, current_state_id = await self._with_automatic_decisions(
+                state,
+                persist.current_state_id,
+                session_id=session_id,
+                session_operation_context=session_operation_context,
+                turn_evidence=turn_evidence,
+            )
             stopped = await self._completion._terminate_source_proof(
                 proof=source_stop,
                 state=state,
@@ -2410,7 +2442,7 @@ class ComposerServiceImpl:
                 turn_evidence=turn_evidence,
                 message=message,
                 session_id=session_id,
-                current_state_id=persist.current_state_id,
+                current_state_id=current_state_id,
                 session_operation_context=session_operation_context,
                 user_id=user_id,
                 initial_version=initial_version,
@@ -2579,12 +2611,30 @@ class ComposerServiceImpl:
             if runtime_result is None or runtime_result.is_valid or _is_pending_interpretation_handoff(runtime_result):
                 if session_operation_context is None:
                     raise RuntimeError("pending interpretation surfacing requires the compose operation context")
-                await self._interpretation_surfacing.surface_pending_interpretation_reviews(
+                current_state_id = persist.current_state_id
+                held = await self._interpretation_surfacing.surface_pending_interpretation_reviews(
                     state,
                     session_id=session_id,
-                    current_state_id=persist.current_state_id,
+                    current_state_id=current_state_id,
                     session_operation_context=session_operation_context,
                 )
+                if held is not None and held.state_id != current_state_id:
+                    # The card the model asked for waits; what this session lets
+                    # the server decide is decided. The reply and its review
+                    # stand on that draft.
+                    state, current_state_id = held.state, held.state_id
+                    turn_evidence.follow_decision(current_state_id)
+                    runtime_result = await self._preflight.cached_runtime_preflight(
+                        state,
+                        user_id=user_id,
+                        session_id=session_id,
+                        cache=runtime_preflight_cache,
+                        initial_version=initial_version,
+                        session_scope=session_scope,
+                        llm_calls=recorder.llm_calls,
+                        plugin_snapshot=plugin_snapshot,
+                        session_operation_context=session_operation_context,
+                    )
                 reply: _AdmittedAssistantMessage | None = None
                 reply_refused_by_context_budget = False
                 remaining = deadline - asyncio.get_event_loop().time()
@@ -2742,7 +2792,7 @@ class ComposerServiceImpl:
                             turn_evidence=turn_evidence,
                             session_operation_context=session_operation_context,
                             session_id=session_id,
-                            current_state_id=persist.current_state_id,
+                            current_state_id=current_state_id,
                             assistant_message=reply,
                             llm_messages=llm_messages,
                             recorder=recorder,
@@ -2792,7 +2842,7 @@ class ComposerServiceImpl:
                         state=state,
                         turn_start_state=turn_evidence.effects.initial_state,
                         session_id=session_id,
-                        current_state_id=persist.current_state_id,
+                        current_state_id=current_state_id,
                         progress=progress,
                         recorder=recorder,
                         initial_version=initial_version,
@@ -2936,13 +2986,20 @@ class ComposerServiceImpl:
                 # A last-chance recovery control above can still abandon the draft.
                 # Prose alone cannot turn a dangling graph into a checkpoint.
                 if not completion.tool_batch.calls and (await run_sync_in_worker(qualify_editable_checkpoint, state)).eligible:
+                    state, current_state_id = await self._with_automatic_decisions(
+                        state,
+                        persist.current_state_id,
+                        session_id=session_id,
+                        session_operation_context=session_operation_context,
+                        turn_evidence=turn_evidence,
+                    )
                     try:
                         advisor_gate = await self._completion._evaluate_terminal_no_tool_advisor_gate(
                             state=state,
                             turn_evidence=turn_evidence,
                             session_operation_context=session_operation_context,
                             session_id=session_id,
-                            current_state_id=persist.current_state_id,
+                            current_state_id=current_state_id,
                             assistant_message=assistant_message,
                             llm_messages=llm_messages,
                             recorder=recorder,
@@ -3011,7 +3068,7 @@ class ComposerServiceImpl:
                     # tools. The loop persists any mutation BEFORE
                     # classify (dispatch -> persist -> ``current_state_id =
                     # persist.current_state_id`` -> classify), so ``state`` matches
-                    # ``persist.current_state_id`` and the create_pending gate
+                    # ``current_state_id`` and the create_pending gate
                     # holds. Thread the already-consumed repair budget through
                     # this alternate terminal return just as P2 does.
                     result = await self._completion._surface_and_finalize_no_tools(
@@ -3020,7 +3077,7 @@ class ComposerServiceImpl:
                         state=state,
                         turn_start_state=turn_evidence.effects.initial_state,
                         session_id=session_id,
-                        current_state_id=persist.current_state_id,
+                        current_state_id=current_state_id,
                         progress=progress,
                         recorder=recorder,
                         initial_version=initial_version,
@@ -3384,6 +3441,14 @@ class ComposerServiceImpl:
                 return recovery_result
             # If no tool calls, the LLM is done — apply the final gate and return
             if not call_model.completion.tool_batch.calls:
+                # Before anything judges the draft the turn may end with.
+                state, current_state_id = await self._with_automatic_decisions(
+                    state,
+                    current_state_id,
+                    session_id=session_id,
+                    session_operation_context=session_operation_context,
+                    turn_evidence=turn_evidence,
+                )
                 # A repair gate below may answer this reply with a user-role
                 # injection and continue. The reply has to be in the provider
                 # context first, or the next call shows a repair message
@@ -3635,7 +3700,7 @@ class ComposerServiceImpl:
                         crash_pending=(dispatch_result.plugin_crash is not None or dispatch_result.advisor_failure is not None),
                         session_id=session_id,
                         session_operation_context=session_operation_context,
-                        current_state_id=_current_state_id,
+                        current_state_id=dispatch_result.current_state_id,
                         persisted_tool_call_turn=_persisted_tool_call_turn,
                         persisted_assistant_message_id=_persisted_assistant_message_id,
                         persisted_assistant_content=_persisted_assistant_content,

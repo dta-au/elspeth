@@ -97,6 +97,73 @@ describe("interpretationEventsStore", () => {
   });
 
   describe("snapshot ordering", () => {
+    it("uses an earlier answer when the newer request fails", async () => {
+      let finish!: (events: InterpretationEvent[]) => void;
+      const failure = new Error("Offline");
+      vi.mocked(api.listInterpretationEvents)
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+        .mockRejectedValueOnce(failure);
+      const { refreshAll } = useInterpretationEventsStore.getState();
+      const older = refreshAll("sess-1");
+      await expect(refreshAll("sess-1")).rejects.toBe(failure);
+      expect(useInterpretationEventsStore.getState().refreshFailedBySession["sess-1"]).toBe(true);
+      const card = makePendingEvent();
+      finish([card]);
+      await older;
+      expect(useInterpretationEventsStore.getState().pendingBySession["sess-1"]).toEqual({ [card.id]: card });
+      expect(useInterpretationEventsStore.getState().refreshFailedBySession["sess-1"]).toBe(true);
+      vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce([card]);
+      await refreshAll("sess-1");
+      expect(useInterpretationEventsStore.getState().refreshFailedBySession["sess-1"]).toBe(false);
+    });
+
+    it("replaces an earlier list while keeping a card delivered inline", async () => {
+      let finish!: (events: InterpretationEvent[]) => void;
+      const previous = makePendingEvent({ id: "previous" });
+      const inline = makePendingEvent({ id: "inline" });
+      vi.mocked(api.listInterpretationEvents)
+        .mockResolvedValueOnce([previous])
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+      const { refreshAll, addPendingEvent } = useInterpretationEventsStore.getState();
+      const older = refreshAll("sess-1");
+      const newer = refreshAll("sess-1");
+      addPendingEvent("sess-1", inline);
+      await older;
+      expect(useInterpretationEventsStore.getState().pendingBySession["sess-1"]).toEqual({ previous, inline });
+      finish([]);
+      await newer;
+      expect(useInterpretationEventsStore.getState().pendingBySession["sess-1"]).toEqual({ inline });
+    });
+
+    it("keeps a newer success clear of an earlier failure", async () => {
+      let fail!: (error: Error) => void;
+      const current = makePendingEvent({ id: "current" });
+      vi.mocked(api.listInterpretationEvents)
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }))
+        .mockResolvedValueOnce([current]);
+      const { refreshAll } = useInterpretationEventsStore.getState();
+      const older = refreshAll("sess-1");
+      await refreshAll("sess-1");
+      fail(new Error("Offline"));
+      await expect(older).rejects.toThrow("Offline");
+      expect(useInterpretationEventsStore.getState().refreshFailedBySession["sess-1"]).toBe(false);
+      expect(useInterpretationEventsStore.getState().pendingBySession["sess-1"]).toEqual({ current });
+    });
+
+    it("keeps the newer successful list when the earlier answer arrives last", async () => {
+      let finish!: (events: InterpretationEvent[]) => void;
+      const current = makePendingEvent({ id: "current" });
+      vi.mocked(api.listInterpretationEvents)
+        .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+        .mockResolvedValueOnce([current]);
+      const { refreshAll } = useInterpretationEventsStore.getState();
+      const older = refreshAll("sess-1");
+      await refreshAll("sess-1");
+      finish([makePendingEvent({ id: "previous" })]);
+      await older;
+      expect(useInterpretationEventsStore.getState().pendingBySession["sess-1"]).toEqual({ current });
+    });
+
     it("does not restore a resolution after a store reset", async () => {
       let finish!: (response: InterpretationResolveResponse) => void;
       vi.mocked(api.resolveInterpretation).mockImplementationOnce(
@@ -391,8 +458,8 @@ describe("interpretationEventsStore", () => {
       expect(state.resolvedBySession["sess-1"]).toEqual([optedOutEvt]);
     });
 
-    it("rehydrates opt-out from history and suppresses stale pending entries", async () => {
-      const stalePendingEvt = makePendingEvent({ id: "evt-stale-pending" });
+    it("rehydrates opt-out from history and keeps a card that still waits", async () => {
+      const waitingEvt = makePendingEvent({ id: "evt-waiting" });
       const optedOutEvt = makePendingEvent({
         id: "evt-optout",
         choice: "opted_out",
@@ -401,7 +468,7 @@ describe("interpretationEventsStore", () => {
         kind: null,
       });
       vi.mocked(api.listInterpretationEvents).mockResolvedValue([
-        stalePendingEvt,
+        waitingEvt,
         optedOutEvt,
       ]);
 
@@ -409,7 +476,7 @@ describe("interpretationEventsStore", () => {
 
       const state = useInterpretationEventsStore.getState();
       expect(state.optedOutBySession["sess-1"]).toBe(true);
-      expect(state.pendingBySession["sess-1"]).toEqual({});
+      expect(state.pendingBySession["sess-1"]).toEqual({ [waitingEvt.id]: waitingEvt });
       expect(state.resolvedCountBySession["sess-1"]).toEqual({
         accepted_as_drafted: 0,
         amended: 0,
@@ -719,6 +786,64 @@ describe("interpretationEventsStore", () => {
         opted_out: 1,
       });
     });
+
+    it("counts one opt-out and keeps a card when two calls are answered one after the other", async () => {
+      const answers: Array<() => void> = [];
+      vi.mocked(api.optOutOfInterpretations).mockImplementation(() => new Promise((resolve) => {
+        answers.push(() => resolve({
+          session_id: "sess-1", interpretation_review_disabled: true, opted_out_at: "2026-05-18T00:05:00Z",
+        }));
+      }));
+      const { optOut, addPendingEvent } = useInterpretationEventsStore.getState();
+      const first = optOut("sess-1");
+      const second = optOut("sess-1");
+      answers[0]();
+      await first;
+      const card = makePendingEvent({ id: "waiting" });
+      addPendingEvent("sess-1", card);
+      answers[1]();
+      await second;
+      const state = useInterpretationEventsStore.getState();
+      expect(state.pendingBySession["sess-1"]).toEqual({ waiting: card });
+      expect(state.resolvedCountBySession["sess-1"].opted_out).toBe(1);
+    });
+
+    it("counts one opt-out and keeps a card received before the second call", async () => {
+      vi.mocked(api.optOutOfInterpretations).mockResolvedValue({
+        session_id: "sess-1", interpretation_review_disabled: true, opted_out_at: "2026-05-18T00:05:00Z",
+      });
+      const { optOut, addPendingEvent } = useInterpretationEventsStore.getState();
+      await optOut("sess-1");
+      const card = makePendingEvent({ id: "waiting" });
+      addPendingEvent("sess-1", card);
+      await optOut("sess-1");
+      const state = useInterpretationEventsStore.getState();
+      expect(state.pendingBySession["sess-1"]).toEqual({ waiting: card });
+      expect(state.resolvedCountBySession["sess-1"].opted_out).toBe(1);
+      expect(api.optOutOfInterpretations).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["refreshPending", "refreshAll", "addPendingEvent"] as const)(
+      "shows a card that still waits for the user after the opt-out (%s)",
+      async (entry) => {
+        const waiting = makePendingEvent({ id: "evt-a" });
+        vi.mocked(api.optOutOfInterpretations).mockResolvedValue({
+          session_id: "sess-1",
+          interpretation_review_disabled: true,
+          opted_out_at: "2026-05-18T00:05:00Z",
+        });
+        await useInterpretationEventsStore.getState().optOut("sess-1");
+
+        vi.mocked(api.listInterpretationEvents).mockResolvedValue([waiting]);
+        const store = useInterpretationEventsStore.getState();
+        if (entry === "addPendingEvent") store.addPendingEvent("sess-1", waiting);
+        else await store[entry]("sess-1");
+
+        const state = useInterpretationEventsStore.getState();
+        expect(state.optedOutBySession["sess-1"]).toBe(true);
+        expect(state.pendingBySession["sess-1"]).toEqual({ "evt-a": waiting });
+      },
+    );
 
     it("does not mutate the store on API error (atomicity)", async () => {
       const evt = makePendingEvent();

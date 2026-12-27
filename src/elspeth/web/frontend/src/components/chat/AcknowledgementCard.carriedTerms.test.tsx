@@ -1,16 +1,14 @@
 // ============================================================================
 // AcknowledgementCard — what the prompt card shows at each term slot of a
-// structured prompt, now that accepted terms carry across a wording edit.
+// structured prompt.
 //
 // A carried term has no card of its own waiting: this prompt card is the
 // only step before a run uses the term's definition at its new place. So:
 //
 //   - A slot whose frozen `event_id` is set shows THAT event's
-//     `accepted_value` in place, whole, marked as approved earlier and as
-//     "accepted as drafted" or "amended by you" (the amendment, never the
-//     LLM's draft).
-//   - A slot with `event_id: null` says the term is reviewed in its own card
-//     and shows no definition. It never reads live state.
+//     `accepted_value` in place, whole, and distinguishes a user answer
+//     from a definition used without review.
+//   - A slot with `event_id: null` shows live status only.
 //   - Fail closed: an event that is not loaded, or does not match the slot
 //     (wrong term, wrong kind, not resolved, no accepted value), or values
 //     that do not reproduce the snapshot's rendered `prompt_template`, leaves
@@ -23,6 +21,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AcknowledgementCard } from "./AcknowledgementCard";
+import { AcknowledgementStack } from "./AcknowledgementStack";
+import { makeComposition } from "@/test/composerFixtures";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import { resetStore } from "@/test/store-helpers";
@@ -47,8 +47,9 @@ const CATEGORY_DRAFT = "narrow categories";
 const AUDIENCE_DRAFT = "LLM DRAFT for the audience";
 const AUDIENCE_AMENDED = "new enterprise users";
 
-const DEFINED_COPY =
-  "Terms shown with a definition keep their approved definitions, shown in place; this card approves the wording around them.";
+const DEFINED_COPY = "Check the definitions where they appear. Approve this card to confirm the wording around them.";
+const WITHOUT_REVIEW = "used without your review because you stopped reviews";
+const WITHOUT_REVIEW_KEY = "Used without your review because you stopped reviews";
 const MIXED_OWN_CARD_COPY = "A term marked “reviewed in its own card” has its value approved in that card.";
 const OWN_CARD_ONLY_COPY =
   "A marked term is reviewed in its own card, which approves its value; this card approves the prompt around it.";
@@ -98,6 +99,11 @@ const CATEGORY_EVENT = baseEvent({
   choice: "accepted_as_drafted",
   resolved_at: "2026-11-19T00:01:00Z",
 });
+const SETTLED_CATEGORY = baseEvent({
+  ...CATEGORY_EVENT,
+  choice: "opted_out",
+  interpretation_source: "auto_interpreted_opt_out",
+});
 const AUDIENCE_EVENT = baseEvent({
   id: "evt-aud",
   user_term: "audience",
@@ -122,7 +128,7 @@ const RUN_VALUES: Record<string, string> = { "req-cat": CATEGORY_DRAFT, "req-aud
 
 /**
  * A structured snapshot surface. `prompt_template` is rendered the way the
- * server renders it: each slot naming an event gets that term's accepted
+ * server renders it: each slot naming an event gets that term's recorded
  * value, each slot with a null event gets "pending interpretation".
  */
 function structuredSurface(
@@ -211,15 +217,18 @@ function approveButton(): HTMLElement {
 const drafted = (term: string, value: string) => `[“${term}”, approved earlier, accepted as drafted: ${value}]`;
 const amended = (term: string, value: string) => `[“${term}”, approved earlier, amended by you: ${value}]`;
 const ownCard = (term: string, status: string) => `[“${term}”, reviewed in its own card: ${status}]`;
-const notShown = (term: string) => `[“${term}”, approved definition cannot be shown]`;
+const notShown = (term: string) => `[“${term}”, definition cannot be shown]`;
 
 /** Approve is offered and sends the snapshot's anchor. */
-async function expectApprovable(): Promise<void> {
+async function expectApprovable(): Promise<InterpretationEvent> {
   const user = userEvent.setup();
+  const answer = baseEvent({
+    ...PROMPT_EVENT, choice: "accepted_as_drafted", accepted_value: PROMPT_EVENT.llm_draft, resolved_at: "2026-11-19T00:03:00Z",
+  });
   vi.mocked(api.resolveInterpretation).mockResolvedValue({
-    event: { ...PROMPT_EVENT, choice: "accepted_as_drafted", accepted_value: "x", resolved_at: "2026-11-19T00:03:00Z" },
-    new_state: null,
-  } as unknown as Awaited<ReturnType<typeof api.resolveInterpretation>>);
+    event: answer,
+    new_state: makeComposition(2, { session_id: SESSION }),
+  });
   const approve = approveButton();
   expect(approve).not.toHaveAttribute("aria-disabled");
   await user.click(approve);
@@ -228,6 +237,7 @@ async function expectApprovable(): Promise<void> {
     choice: "accepted_as_drafted",
     reviewed_anchor: ANCHOR,
   });
+  return answer;
 }
 
 /** No Approve: gated with the stated reason, and a click sends nothing. */
@@ -243,17 +253,113 @@ async function expectFailClosed(reason: string): Promise<void> {
 }
 
 const notLoaded = (term: string) =>
-  `The approved definition of “${term}” is not loaded, so this prompt cannot be approved. Reload the session to load it.`;
+  `The definition of “${term}” is not loaded, so this prompt cannot be approved. Reload the session to load it. If this stays, ask Composer to write this prompt again.`;
 const mismatched = (term: string) =>
-  `The approved definition of “${term}” does not match this prompt review, so it cannot be approved. Reload the session to see the current review.`;
+  `The definition of “${term}” does not match this prompt review, so it cannot be approved. Reload the session to see the current review.`;
 const RENDER_MISMATCH =
-  "The approved definitions do not reproduce the reviewed prompt, so it cannot be approved. Reload the session to see the current review.";
+  "The definitions do not match the wording of this prompt, so it cannot be approved. Reload the session to see the current review.";
 
 beforeEach(() => {
   resetStore(useInterpretationEventsStore);
   useSessionStore.setState({ compositionState: null });
+  vi.mocked(api.listInterpretationEvents).mockReset();
   vi.mocked(api.resolveInterpretation).mockReset();
   vi.mocked(api.getPromptReviewSnapshot).mockReset();
+});
+
+describe("prompt card after stopping interpretation reviews", () => {
+  const parts: Part[] = ["Sort into ", { ref: "req-cat" }, "."];
+  const category = `[“category”, ${WITHOUT_REVIEW}: ${CATEGORY_DRAFT}]`;
+  const prefix = `interpretation slot, ${WITHOUT_REVIEW}: `;
+
+  it("keeps the file card pending after refreshAll until you view and approve the prompt", async () => {
+    const user = userEvent.setup();
+    const marker = { blob_ref: "blob-1", mode: "inline_content", sha256: "a".repeat(64) };
+    const text = "Classify each row.";
+    const snapshot = snapshotOf(structuredSurface(parts, [CAT_REQ], { system_prompt: marker }));
+    snapshot.bindings = [{
+      field_path: "system_prompt", blob_id: marker.blob_ref, content_sha256: marker.sha256,
+      encoding: "utf-8", byte_length: text.length, filename: "prompt.txt", creation_modality: "verbatim",
+      created_by: "user", provenance: {}, text,
+    }];
+    snapshot.effective_artifact_hash = "c".repeat(64);
+    vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(snapshot);
+    vi.mocked(api.listInterpretationEvents).mockResolvedValue([SETTLED_CATEGORY, PROMPT_EVENT]);
+    await useInterpretationEventsStore.getState().refreshAll(SESSION);
+    expect(api.listInterpretationEvents).toHaveBeenCalledWith(SESSION, "all");
+    const loaded = useInterpretationEventsStore.getState();
+    expect(loaded.optedOutBySession[SESSION]).toBe(true);
+    expect(loaded.resolvedBySession[SESSION]).toEqual([SETTLED_CATEGORY]);
+    expect(loaded.pendingBySession[SESSION]).toEqual({ [PROMPT_EVENT.id]: PROMPT_EVENT });
+
+    render(<AcknowledgementStack sessionId={SESSION} />);
+    expect(approveButton()).toHaveAttribute("aria-disabled", "true");
+    await user.click(screen.getByRole("button", { name: "View prompt" }));
+    const region = screen.getByRole("region", { name: /prompt template review/i });
+    await waitFor(() => expect(region).toHaveTextContent("File: prompt.txt"));
+    expect(region).toHaveTextContent(text);
+    expect(slotTexts(region)).toEqual([category]);
+    expect(srPrefixes(region)).toEqual([prefix]);
+    expect(region.querySelectorAll("pre.ack-card-prompt-pre")[1].textContent).toBe(`Sort into ${prefix}${category}.`);
+    expect(legend(region)).toEqual([WITHOUT_REVIEW_KEY]);
+    expect(notes(region)).toEqual([DEFINED_COPY]);
+    expect(region).not.toHaveTextContent(/approved|accepted/i);
+    expect(region.querySelector(".ack-card-prompt-slot--accepted")).toBeNull();
+    expect(api.resolveInterpretation).not.toHaveBeenCalled();
+
+    const answer = await expectApprovable();
+    await waitFor(() => expect(screen.queryByTestId("acknowledgement-card")).not.toBeInTheDocument());
+    const resolved = useInterpretationEventsStore.getState();
+    expect(resolved.pendingBySession[SESSION]).toEqual({});
+    expect(resolved.resolvedBySession[SESSION]).toEqual([SETTLED_CATEGORY, answer]);
+  });
+
+  it("distinguishes a term used without review from a term you amended", async () => {
+    setEvents([], [SETTLED_CATEGORY, AUDIENCE_EVENT]);
+    const region = await openCard(structuredSurface(TWO_TERMS, [CAT_REQ, AUD_REQ]));
+    expect(slotTexts(region)).toEqual([category, amended("audience", AUDIENCE_AMENDED)]);
+    expect(srPrefixes(region)).toEqual([prefix, "interpretation slot, accepted: "]);
+    expect(legend(region)).toEqual(["Accepted — its own review is approved", WITHOUT_REVIEW_KEY]);
+    expect(notes(region)).toEqual([DEFINED_COPY]);
+    await expectApprovable();
+  });
+
+  it("shows only the status for an unlinked term used without review", async () => {
+    setEvents([], [SETTLED_CATEGORY]);
+    const region = await openCard(structuredSurface(parts, [{ ...CAT_REQ, event_id: null }]));
+    expect(slotTexts(region)).toEqual([`[“category”, ${WITHOUT_REVIEW}]`]);
+    expect(srPrefixes(region)).toEqual([prefix]);
+    expect(legend(region)).toEqual([WITHOUT_REVIEW_KEY]);
+    expect(notes(region)).toEqual([]);
+    expect(region).not.toHaveTextContent(CATEGORY_DRAFT);
+    expect(region).not.toHaveTextContent(/approved|accepted|own card/i);
+  });
+
+  it("requires the term used without review to reproduce the rendered prompt", async () => {
+    setEvents([], [SETTLED_CATEGORY, AUDIENCE_EVENT]);
+    const region = await openCard(structuredSurface(TWO_TERMS, [CAT_REQ, AUD_REQ], {
+      prompt_template: "Sort {{ row.text }} into broad categories for new enterprise users.",
+    }));
+    expect(slotTexts(region)).toEqual([notShown("category"), notShown("audience")]);
+    expect(region).not.toHaveTextContent(CATEGORY_DRAFT);
+    expect(region).not.toHaveTextContent(AUDIENCE_AMENDED);
+    await expectFailClosed(RENDER_MISMATCH);
+  });
+
+  it.each([
+    ["superseded", { choice: "superseded" }],
+    ["abandoned", { choice: "abandoned" }],
+    ["from another source", { interpretation_source: "user_approved" }],
+    ["without a value", { accepted_value: null }],
+    ["of another kind", { kind: "llm_model_choice" }],
+    ["for another term", { user_term: "audience" }],
+  ] as const)("requires a matching definition when the event is %s", async (_case, overrides) => {
+    setEvents([], [{ ...SETTLED_CATEGORY, ...overrides }]);
+    const region = await openCard(structuredSurface(parts, [CAT_REQ]));
+    expect(slotTexts(region)).toEqual([notShown("category")]);
+    expect(region).not.toHaveTextContent(CATEGORY_DRAFT);
+    await expectFailClosed(mismatched("category"));
+  });
 });
 
 describe("prompt card — each slot by state (i)-(vi)", () => {

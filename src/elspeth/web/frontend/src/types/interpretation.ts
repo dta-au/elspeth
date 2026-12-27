@@ -173,21 +173,32 @@ export function isInterpretationKind(value: unknown): value is InterpretationKin
  * One value an open decision is about, as it stands in the draft of its card.
  * Mirrors `DecisionFactResponse` in src/elspeth/web/sessions/schemas.py.
  */
-export interface DecisionFact {
-  name:
-    | "condition"
-    | "route"
-    | "fork_to"
-    | "on_error"
-    | "abuse_contact"
-    | "scraping_reason"
-    | "allowed_hosts"
-    | "llm_step"
-    | "step_before";
+export type DecisionFact = {
   value: string;
-  /** The route's name, or the plugin of a step before; null otherwise. */
+  /** Route name, source field, upstream plugin, receiving step, or merge step. */
   label: string | null;
-}
+} & (
+  | { name: "step_before" | "shield_before"; feeds: string[] }
+  | {
+      name:
+        | "condition"
+        | "route"
+        | "fork_to"
+        | "on_error"
+        | "abuse_contact"
+        | "scraping_reason"
+        | "allowed_hosts"
+        | "llm_step"
+        | "shield_field"
+        | "shield_scope"
+        | "source_before"
+        | "branch_order"
+        | "select_only"
+        | "mapping"
+        | "removed_field";
+      feeds?: [];
+    }
+);
 
 /**
  * What an open decision card puts before the user. The facts come from the
@@ -198,6 +209,8 @@ export interface DecisionMatter {
   /** Whether the card shows the values the decision is about. The server decides it. */
   shown_by_value: boolean;
   facts: DecisionFact[];
+  /** Specific reason for a disabled decision, when the server can name the repair. */
+  refusal?: string | null;
   /** False when `llm_draft` holds only the marker for a missing text. */
   llm_gave_text: boolean;
 }

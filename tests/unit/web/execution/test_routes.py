@@ -544,10 +544,11 @@ class TestValidateEndpoint:
         svc.validate.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_validate_state_id_backstops_the_requested_state(self) -> None:
+    @pytest.mark.parametrize("newest", [True, False], ids=["newest", "older_version"])
+    async def test_validate_state_id_backstops_the_newest_state_only(self, newest: bool) -> None:
         """The web UI always validates by explicit state_id (executionStore
         passes the loaded head), so the state_id arm must run the same repair
-        pass over the requested snapshot."""
+        pass over the head. An older version is validated as it stands."""
         session_id = uuid4()
         state_id = uuid4()
         svc = _execution_service()
@@ -559,6 +560,8 @@ class TestValidateEndpoint:
         app.state.session_service.get_state = AsyncMock(
             spec=SessionServiceProtocol.get_state, return_value=_composition_state_record(session_id=session_id, state_id=state_id)
         )
+        head = _composition_state_record(session_id=session_id, state_id=state_id if newest else uuid4())
+        app.state.session_service.get_current_state.return_value = head
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
                 f"/api/sessions/{session_id}/validate",
@@ -567,12 +570,15 @@ class TestValidateEndpoint:
             assert resp.status_code == 200
 
         surfacer = app.state.interpretation_surfacing.surface_pending_interpretation_reviews
+        svc.validate_state.assert_awaited_once()
+        if not newest:
+            surfacer.assert_not_awaited()
+            return
         surfacer.assert_awaited_once()
         kwargs = surfacer.await_args.kwargs
         assert kwargs["session_id"] == str(session_id)
         assert kwargs["current_state_id"] == str(state_id)
         assert kwargs["only_missing_evidence"] is True
-        svc.validate_state.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_validate_state_id_delegates_to_validate_state(self) -> None:

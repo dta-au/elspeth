@@ -12,6 +12,7 @@ from a route module.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from itertools import chain
 from typing import TypedDict
@@ -27,12 +28,15 @@ from elspeth.contracts.composer_state import (
     CompositionNodePayload,
     CompositionOutputPayload,
     CompositionSourcePayload,
+    StoredCompositionMetadataPayload,
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
-from elspeth.web.composer.state import CompositionRestoreError, CompositionState
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, PipelineMetadata, serialize_stored_metadata
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
 from elspeth.web.interpretation_state import (
+    metadata_after_decision,
+    owed_decisions_after_choice,
     parse_interpretation_requirements,
     refuse_unregistered_stored_decision_pipeline,
     refuse_unregistered_stored_decision_reviews,
@@ -238,3 +242,25 @@ def pipeline_dict_from_record(record: CompositionStateRecord) -> LoweredPipeline
     YAML text.
     """
     return generate_pipeline_dict(state_from_committed_record(record))
+
+
+def stored_metadata_after_decision(record: CompositionStateRecord, *, node_id: str, user_term: str) -> StoredCompositionMetadataPayload:
+    """The metadata of the draft an accepted decision writes (see ``metadata_after_decision``)."""
+    return serialize_stored_metadata(metadata_after_decision(state_from_committed_record(record), node_id=node_id, user_term=user_term))
+
+
+def with_owed_decisions_of(left: PipelineMetadata, chosen: CompositionStateData) -> CompositionStateData:
+    """The draft the user picks, with the note of the draft it replaces (see ``owed_decisions_after_choice``)."""
+    if not left.owed_decisions:
+        return chosen
+    state = CompositionState.from_dict(
+        composition_payload_from_columns(
+            version=1,
+            sources=chosen.sources,
+            nodes=chosen.nodes,
+            edges=chosen.edges,
+            outputs=chosen.outputs,
+            metadata=chosen.metadata_,
+        )
+    )
+    return replace(chosen, metadata_=serialize_stored_metadata(owed_decisions_after_choice(left, state).metadata))

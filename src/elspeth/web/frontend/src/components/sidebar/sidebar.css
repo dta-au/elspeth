@@ -362,6 +362,25 @@
   white-space: nowrap;
 }
 
+.import-yaml-prompt-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.import-yaml-prompt-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  align-items: center;
+  gap: var(--space-sm);
+  font-size: var(--font-size-sm);
+}
+
+.import-yaml-prompt-row > span {
+  overflow-wrap: anywhere;
+}
+
 .import-yaml-actions {
   display: flex;
   justify-content: flex-end;

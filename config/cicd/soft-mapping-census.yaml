@@ -860,7 +860,7 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 5
   src/elspeth/web/composer/state.py:
-    Mapping[str, Any]: 17
+    Mapping[str, Any]: 20
     dict[str, Any]: 1
     dict[str, object]: 1
   src/elspeth/web/composer/tool_batch.py:
@@ -983,8 +983,8 @@ files:
     Mapping[str, Any]: 5
     dict[str, Any]: 5
   src/elspeth/web/interpretation_state.py:
-    Mapping[str, Any]: 19
-    boundary: 9
+    Mapping[str, Any]: 20
+    boundary: 10
     dict[str, Any]: 6
   src/elspeth/web/plugin_policy/coverage.py:
     Mapping[str, object]: 3
@@ -1031,9 +1031,9 @@ files:
   src/elspeth/web/sessions/pipeline_review_evidence.py:
     Mapping[str, Any]: 1
   src/elspeth/web/sessions/prompt_file_approval.py:
-    Mapping[str, Any]: 3
-  src/elspeth/web/sessions/prompt_file_review.py:
     Mapping[str, Any]: 4
+  src/elspeth/web/sessions/prompt_file_review.py:
+    Mapping[str, Any]: 5
     MutableMapping[str, Any]: 1
     dict[str, object]: 3
   src/elspeth/web/sessions/proposal_authority.py:
@@ -1068,10 +1068,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 736
+  Mapping[str, Any]: 742
   Mapping[str, object]: 330
   MutableMapping[str, Any]: 9
-  boundary: 67
+  boundary: 68
   dict[str, Any]: 882
   dict[str, object]: 395
-  soft: 2352
+  soft: 2358

@@ -58,6 +58,7 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { actionableProposals } from "./actionableProposals";
 import { MessageLengthNotice } from "./MessageLengthNotice";
 import { proposalEffectLabel } from "./proposalEffectLabel";
+import { ProposalSummaryText, proposalSentence } from "./ProposalSummaryText";
 import type { BlockedVerb, DecisionRow } from "./decisionPanelRows";
 
 export interface DecisionPanelProps {
@@ -349,13 +350,13 @@ function ProposalItem({ proposal, isBusy, isStale, acceptDisabled, onAccept, onR
   return (
     <>
       <div className="decision-panel-item-text">
-        <p>{proposal.summary}</p>
+        <ProposalSummaryText summary={proposal.summary} />
         {isStale && <p>Ask the composer to rebase or revise this proposal before accepting it. You can still reject it.</p>}
         {proposal.affects.length > 0 && <p>Affects: {proposal.affects.map(proposalEffectLabel).join(", ")}</p>}
       </div>
       <div className="decision-panel-proposal-actions">
-        <Button variant="primary" disabled={isBusy || isStale || acceptDisabled} aria-label={`Accept proposal: ${proposal.summary}`} onClick={() => onAccept(proposal.id)}>Accept</Button>
-        <Button variant="danger" disabled={isBusy} aria-label={`Reject proposal: ${proposal.summary}`} onClick={() => onReject(proposal.id)}>Reject</Button>
+        <Button variant="primary" disabled={isBusy || isStale || acceptDisabled} aria-label={`Accept proposal: ${proposalSentence(proposal.summary)}`} onClick={() => onAccept(proposal.id)}>Accept</Button>
+        <Button variant="danger" disabled={isBusy} aria-label={`Reject proposal: ${proposalSentence(proposal.summary)}`} onClick={() => onReject(proposal.id)}>Reject</Button>
       </div>
     </>
   );

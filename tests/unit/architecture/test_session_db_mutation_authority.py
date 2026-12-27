@@ -3674,7 +3674,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryInterpretationMutations._create_pending",
         table="composition_states",
         operation="insert",
-        fingerprint="41c9e2e9e0ed6283",
+        fingerprint="82438e8d33460440",
         ordinal=1,
         authority="SessionInterpretationAuthority",
         connection_escape=False,
@@ -4740,7 +4740,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="ffc3d9f7c34f3839",
+        fingerprint="59afbf11a67167be",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4750,7 +4750,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="ffc3d9f7c34f3839",
+        fingerprint="59afbf11a67167be",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -5053,7 +5053,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.prepare_graph_recovery._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "c337ab531b20144e",
+        "0161b46d00652075",
         1,
         None,
     ),
@@ -6001,12 +6001,15 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     # event, its stored prompt_review_snapshots row and two composition_states
     # node rows with select() only; 16e9add9d added the prompt-text liveness
     # comparison (computed in Python). The connection stays in the closure.
+    # That comparison also covers what is sent beside the prompt. No statement
+    # was added, it follows the last read on the same connection, and every
+    # refusal is unchanged.
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
         symbol="SessionServiceImpl.get_prompt_review_snapshot._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1fcac72cea1872de",
+        fingerprint="95f97086d6514613",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -13536,7 +13539,7 @@ def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> No
             "src/elspeth/web/sessions/service.py",
             "publish_import_on",
             "SessionServiceImpl.save_composition_state_with_interpretations._sync",
-            "6b02beeba512f390",
+            "35c7e7225b9f7703",
             "90eff3d378f51fa8",
             "_verify_seed_on",
         ),

@@ -1277,7 +1277,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         composerPreferences: composerPreferences ?? null,
       });
       useBlobStore.getState().loadBlobs(id);
-      void useInterpretationEventsStore.getState().refreshAll(id);
+      useInterpretationEventsStore.getState().refreshInBackground(id);
       await get().resumeComposerOperation(id);
     } catch (err) {
       if ((err as ApiError).status === 404 && sessionPublicationIsCurrent(id, selectionGeneration)) {
@@ -1959,7 +1959,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         return;
       }
       useBlobStore.getState().loadBlobs(result.session_id);
-      void useInterpretationEventsStore.getState().refreshAll(result.session_id);
+      useInterpretationEventsStore.getState().refreshInBackground(result.session_id);
     } catch (err) {
       const earlierReleaseConversation = earlierReleaseConversationMessage(err);
       if (childPublished && get().activeSessionId !== activeSessionId) {

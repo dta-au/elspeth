@@ -164,20 +164,22 @@ def _acquire(store: tuple[Any, ...]) -> Any:
 
 
 async def _create(service: SessionServiceImpl, sid: UUID, state_id: UUID, draft: str, context: Any) -> Any:
-    return await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state_id,
-        affected_node_id="classify",
-        tool_call_id="anchor-projection-test",
-        user_term=USER_TERM,
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=draft,
-        model_identifier="test-model",
-        model_version="1",
-        provider="test-provider",
-        composer_skill_hash="a" * 64,
-        session_operation_context=context,
-    )
+    return (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state_id,
+            affected_node_id="classify",
+            tool_call_id="anchor-projection-test",
+            user_term=USER_TERM,
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=draft,
+            model_identifier="test-model",
+            model_version="1",
+            provider="test-provider",
+            composer_skill_hash="a" * 64,
+            session_operation_context=context,
+        )
+    ).event
 
 
 def _state_rows(engine: Any) -> list[dict[str, Any]]:

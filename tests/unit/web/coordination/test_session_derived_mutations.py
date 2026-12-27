@@ -29,7 +29,7 @@ from elspeth.web.sessions.models import (
     run_events_table,
     runs_table,
 )
-from elspeth.web.sessions.protocol import CompositionStateData, SessionCompositionStateCreation
+from elspeth.web.sessions.protocol import CompositionStateData, ExpectedStateHead, SessionCompositionStateCreation, StaleComposeStateError
 
 
 @pytest.fixture(autouse=True)
@@ -176,6 +176,35 @@ def test_composition_state_facet_allocates_versions_and_preserves_owned_lineage(
     assert [row.version for row in rows] == [1, 2]
     assert rows[0].sources == {"_version": 1, "data": {"orders": {"plugin": "csv", "options": {"path": "orders.csv"}}}}
     assert rows[1].derived_from_state_id == str(first.id)
+
+
+def test_state_saved_on_an_expected_head_refuses_every_other_head(engine: Engine) -> None:
+    authority = SQLiteLocalSessionOperationAuthority(engine)
+    session = _create(authority, title="expected head")
+    context = authority.acquire(
+        session_id=session.id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="sqlite-owner", lease_seconds=30
+    )
+
+    def append(head: UUID | None):
+        creation = replace(_state_creation(), expected_head=ExpectedStateHead(head))
+        return authority.mutate(context, lambda transaction: transaction.composition_states.append_state(creation))
+
+    with pytest.raises(StaleComposeStateError):
+        append(uuid4())
+    first = append(None)
+    with pytest.raises(StaleComposeStateError):
+        append(None)
+    second = append(first.id)
+    with pytest.raises(StaleComposeStateError):
+        append(first.id)
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            select(composition_states_table.c.id)
+            .where(composition_states_table.c.session_id == str(session.id))
+            .order_by(composition_states_table.c.version)
+        ).scalars()
+        assert list(rows) == [str(first.id), str(second.id)]
 
 
 def test_state_advance_audits_approval_supersession_and_rolls_back_on_audit_failure(engine: Engine) -> None:

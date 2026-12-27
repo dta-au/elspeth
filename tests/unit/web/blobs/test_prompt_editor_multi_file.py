@@ -146,7 +146,7 @@ def _two_file_node(
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
         asyncio.run(
             service.resolve_interpretation_event(
                 session_id=UUID(session_id),
@@ -306,7 +306,7 @@ def test_save_refuses_when_a_sibling_file_was_never_approved(tmp_path: Path) -> 
     refused = _save(client, session_id, file_a["id"], "file A after", file_a["content_hash"])
 
     assert refused.status_code == 409, refused.text
-    # The resolved review still names the one-file prompt: no edit to the step reopens it.
+    # The approval is about the one-file prompt: the card opens on the next page load, and a save never approves it.
     assert refused.json()["detail"] == {"error_code": "prompt_file_stale", "message": prompt_text_routes._STALE_REVIEW_DRIFTED}
     assert _content(client, session_id, file_a) == b"first before"
     assert _save_side_effects(service, blob_service, session_id, file_a["id"]) == before
@@ -849,7 +849,7 @@ def test_pending_card_over_another_file_and_inline_text_reports_the_other_file(t
     assert _content(client, session_id, file_a) == _A_BEFORE
 
 
-# --- The "needs an administrator" message is for real drift only ---
+# --- The "approve the card" message is for an approval of another prompt only ---
 
 
 def _scenario_sibling_added_without_review(tmp_path: Path) -> Any:
@@ -892,14 +892,15 @@ def _scenario_never_approved(tmp_path: Path) -> Any:
         (_scenario_never_approved, False),
     ],
 )
-def test_the_administrator_message_is_given_only_for_a_review_that_really_drifted(
+def test_the_approve_the_card_message_is_given_only_for_an_approval_of_another_prompt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: Any, really_drifted: bool
 ) -> None:
     """Reverting to an earlier version is an ordinary user action and has a user recovery.
 
     Every verdict the save route asks for on whether the step's resolved
-    review still matches its prompt is recorded. The administrator message
-    appears when, and only when, one of those verdicts says it does not.
+    review still matches its prompt is recorded. The message that sends the
+    user to the card appears when, and only when, one of those verdicts says
+    it does not.
     """
     verdicts: list[bool] = []
     real = prompt_text_routes.resolved_prompt_review_matches_anchor

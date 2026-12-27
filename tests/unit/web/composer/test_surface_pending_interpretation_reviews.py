@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from uuid import UUID
 
 import pytest
@@ -7,6 +8,7 @@ import structlog
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import (
@@ -15,20 +17,27 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
+from elspeth.web.composer.tools.sessions import _assert_affected_component
 from elspeth.web.config import WebSettings
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    PROMPT_SHIELD_USER_TERM,
     PROMPT_TEMPLATE_PARTS_KEY,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    InterpretationReviewPending,
+    materialize_state_for_execution,
+    prompt_review_draft_from_options,
 )
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord, InterpretationResolveError
+from elspeth.web.sessions.routes._helpers import _open_decision_matters
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.unit.web.composer.test_decision_rows_stay_owed import _decided, _node, _state
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -269,6 +278,32 @@ async def test_surfacer_surfaces_model_choice(tmp_path, sessions_service) -> Non
     kinds = {e.kind for e in events}
     assert InterpretationKind.LLM_MODEL_CHOICE in kinds
     assert InterpretationKind.LLM_PROMPT_TEMPLATE in kinds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_each_blocking_review_of_a_multi_query_step_has_a_card(tmp_path, sessions_service, shared: bool) -> None:
+    node = _model_choice_node()
+    options = deep_thaw(node.options)
+    if not shared:
+        del options["prompt_template"]
+    options["queries"] = [
+        {"name": "first", "template": "Rate {{ row.text }}", "input_fields": {"text": "text"}},
+        {"name": "second", "template": "Describe {{ row.text }}", "input_fields": {"text": "text"}},
+    ]
+    options[INTERPRETATION_REQUIREMENTS_KEY][0]["draft"] = prompt_review_draft_from_options(options)
+    state = CompositionState(
+        source=None, nodes=(replace(node, options=options),), edges=(), outputs=(), metadata=PipelineMetadata(), version=1
+    )
+    held = materialize_state_for_execution(state)
+    assert isinstance(held, InterpretationReviewPending)
+    session_id, state_id = await _persist(sessions_service, state)
+    await _surface(_composer(tmp_path, sessions_service), sessions_service, state, session_id=session_id, state_id=state_id)
+    cards = await sessions_service.list_interpretation_events(session_id, status="pending")
+    assert len(cards) == len(held.sites) == 2
+    assert {card.kind for card in cards} == {InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE}
+    for card in cards:
+        assert _assert_affected_component(state, node.id, card.kind, card.user_term, card.llm_draft) == card.llm_draft
 
 
 @pytest.mark.asyncio
@@ -612,6 +647,45 @@ async def test_surfacer_surfaces_pipeline_decision(tmp_path, sessions_service) -
     events = await sessions_service.list_interpretation_events(session_id, status="pending")
     kinds = {e.kind for e in events}
     assert InterpretationKind.PIPELINE_DECISION in kinds
+    [event] = events
+    matter = (await _open_decision_matters(sessions_service, session_id, events))[event.id]
+    assert matter.shown_by_value and matter.llm_gave_text
+    assert [(fact.name, fact.label, fact.value) for fact in matter.facts] == [
+        ("select_only", None, "Yes"),
+        ("mapping", "rating", "rating"),
+        ("mapping", "url", "url"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_open_shield_cards_use_the_graph_of_each_draft(tmp_path, sessions_service: SessionServiceImpl) -> None:
+    composer = _composer(tmp_path, sessions_service)
+
+    def draft(source: str, step: str, model: str) -> CompositionState:
+        state = _state(
+            _node(step, "passthrough", {"schema": {"mode": "observed"}}, input_name=f"{source}_rows", output=f"{step}_out"),
+            _node(model, "llm", {"prompt_template": "Summarise.", "schema": {"mode": "observed"}}, input_name=f"{step}_out"),
+        )
+        state = replace(state, sources={source: replace(state.sources["source"], on_success=f"{source}_rows")})
+        return _decided(state, model, PROMPT_SHIELD_USER_TERM, accepted=False)
+
+    first = draft("tickets", "prepare", "summarise")
+    session_id, first_id = await _persist(sessions_service, first)
+    await _surface(composer, sessions_service, first, session_id=session_id, state_id=first_id)
+    added = draft("reviews", "clean", "classify")
+    second = replace(first, nodes=first.nodes + added.nodes, sources={**first.sources, **added.sources}, version=first.version + 1)
+    second_id = (await _save_state_for_session(sessions_service, session_id, second)).id
+    await _surface(composer, sessions_service, second, session_id=session_id, state_id=second_id)
+
+    events = await sessions_service.list_interpretation_events(session_id, status="pending")
+    by_draft = {event.composition_state_id: event for event in events if event.user_term == PROMPT_SHIELD_USER_TERM}
+    assert set(by_draft) == {first_id, second_id}
+    cards = [by_draft[first_id], by_draft[second_id]]
+    matters = await _open_decision_matters(sessions_service, session_id, cards)
+    assert [[(fact.name, fact.value, fact.label) for fact in matters[card.id].facts] for card in cards] == [
+        [("llm_step", "summarise", None), ("step_before", "prepare", "passthrough"), ("source_before", "tickets", "prepare")],
+        [("llm_step", "classify", None), ("step_before", "clean", "passthrough"), ("source_before", "reviews", "clean")],
+    ]
 
 
 @pytest.mark.asyncio
