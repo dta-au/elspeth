@@ -48,7 +48,7 @@
     "source": {"plugin": "csv", "on_success": "rows"},
     "nodes": [
       {"id": "coerce_numeric", "node_type": "transform", "plugin": "type_coerce", "input": "rows", "on_success": "numeric_rows"},
-      {"id": "threshold_gate", "node_type": "gate", "input": "numeric_rows", "condition": "row['price'] >= 100.0", "routes": {"true": "high", "false": "low"}}
+      {"id": "threshold_gate", "node_type": "gate", "input": "numeric_rows", "condition": "row['price'] >= 100.0", "routes": {"true": "high", "false": "low"}, "on_error": "discard"}
     ],
     "edges": [],
     "outputs": [{"sink_name": "high", "plugin": "json"}, {"sink_name": "low", "plugin": "json"}],
