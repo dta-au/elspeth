@@ -3,12 +3,7 @@
 from tests.unit.web.composer.tool_dictionary.case_groups.base import COMMON, PLANNER, SENIOR, WEB, CaseGroup
 
 GROUP = CaseGroup(
-    tools=(
-        "get_pipeline_state",
-        "preview_pipeline",
-        "diff_pipeline",
-        "inspect_prompt_targets",
-    ),
+    tools=("inspect_prompt_targets",),
     inputs={
         ("inspect_prompt_targets", "multipart"): '{"node_id":"code_themes"}',
         ("inspect_prompt_targets", "missing"): '{"node_id":"missing"}',

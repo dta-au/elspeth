@@ -14,12 +14,11 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.pipeline_planner import _aid_supplied_information
 from elspeth.web.composer.planner_authoring_aids import planner_expression_grammar
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, TerminalObservation, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import PlannerExecution, assert_planner_meaning, run_planner_case
+from tests.unit.web.composer.tool_dictionary.session_store import call_writes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import Carrier, RegistrarSnapshot, ToolId
 
 _GRAMMAR = ToolId("get_expression_grammar")
 # The planner on each wire, and then the senior model on each wire.
@@ -52,6 +51,10 @@ async def test_planner_discovery_and_receiving_request(tmp_path: Path, live: Reg
     for run in runs:
         assert_planner_meaning(run)
     variants = tuple(run.observation() for run in runs)
+    for variant in variants:
+        for step in variant.steps:
+            assert call_writes(step.resources) == {}
+            assert step.state.before_json == step.state.after_json
     assert_observed(case_bytes(_GRAMMAR, case, REVISION, variants), _GRAMMAR, case, REVISION, variants)
 
 

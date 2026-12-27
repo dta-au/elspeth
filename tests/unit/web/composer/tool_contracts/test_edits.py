@@ -27,6 +27,14 @@ from tests.unit.web.composer.tool_dictionary import reference_sentences as langu
 from tests.unit.web.composer.tool_dictionary import session_store as store
 from tests.unit.web.composer.tool_dictionary import web_cases as web
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    Carrier,
+    EntryPath,
+    ObservationRef,
+    ToolId,
+    _unique_json_object,
+    eligibility_for,
+)
 from tests.unit.web.sessions import test_routes as routes
 
 from elspeth.composer_mcp import server
@@ -41,10 +49,6 @@ from elspeth.web.composer import tool_batch
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, eligibility_for
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_dictionary.yaml_contracts import _unique_json_object
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools import _dispatch, blobs
 from elspeth.web.composer.tools._common import ToolContext

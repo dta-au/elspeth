@@ -1,4 +1,4 @@
-"""The sole import-based producer of G4's live registrar snapshot."""
+"""Check live tool definitions against dispatch and provider offers."""
 
 from __future__ import annotations
 
@@ -17,12 +17,9 @@ from elspeth.web.composer.pipeline_planner import (
 )
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES, recovery_tool_definitions
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef
 from elspeth.web.composer.tools._dispatch import _lookup_tool_declaration, get_tool_definitions
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, ASYNC_TOOL_EFFECTS
 from elspeth.web.composer.tools.discovery import is_discovery_tool, is_proposal_eligible_tool
-from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.sessions import (
     _SESSION_AWARE_TOOL_HANDLERS,
     RequestAdvisorHintArgumentsModel,
@@ -30,6 +27,7 @@ from elspeth.web.composer.tools.sessions import (
 )
 from elspeth.web.composer.tools.strict_profile import StrictViolationKind, check_openai_strict
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, wire_tool_definitions
+from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot
 
 
 def _check_census(definitions: list[dict[str, Any]], score: dict[str, Any]) -> None:
@@ -101,11 +99,6 @@ def _not_strict(semantic: list[Any]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     return tuple(found)
 
 
-def _data_on_failure() -> tuple[str, ...]:
-    contracts = {tool.name: tool.response_contract for tool in _REGISTERED_TOOLS}
-    return tuple(name for name, contract in contracts.items() if isinstance(contract, MutationResponseContract) and contract.failure)
-
-
 def snapshot_live_registrars() -> RegistrarSnapshot:
     """Derive names from definition builders; validate constants separately."""
     declared_kinds = tuple((declaration.name, declaration.kind) for declaration in _REGISTERED_TOOLS)
@@ -156,12 +149,7 @@ def snapshot_live_registrars() -> RegistrarSnapshot:
             terminal,
         ]:
             raise ValueError(f"provider definitions disagree: {dialect}")
-    refs = (
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._registry", "_REGISTERED_TOOLS")),
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions")),
-        PythonOwnerRef(SymbolRef("elspeth.composer_mcp.server", "_build_tool_defs")),
-        PythonOwnerRef(SymbolRef("elspeth.web.composer.pipeline_planner", "planner_terminal_tool_definition")),
-    )
+    _not_strict([*definitions, planner_terminal_tool_definition(dialect=ToolContractDialect.OPENAI_STRICT)["function"]])
     return RegistrarSnapshot(
         declared,
         async_names,
@@ -173,12 +161,9 @@ def snapshot_live_registrars() -> RegistrarSnapshot:
         web[ToolContractDialect.OPENAI_STRICT],
         planner[ToolContractDialect.NONE],
         planner[ToolContractDialect.OPENAI_STRICT],
-        refs,
         flat,
         dispatch,
         management,
         PLANNER_DISCOVERY_TOOL_NAMES,
         tuple(name for name in flat if is_proposal_eligible_tool(name)),
-        _not_strict([*definitions, planner_terminal_tool_definition(dialect=ToolContractDialect.OPENAI_STRICT)["function"]]),
-        _data_on_failure(),
     )

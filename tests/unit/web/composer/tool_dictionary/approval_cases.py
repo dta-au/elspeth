@@ -30,10 +30,6 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, serialize_stored_metadata
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, Lifecycle, SurfaceKey, eligibility_for
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.coordination import repository
@@ -53,7 +49,6 @@ from tests.unit.web.composer.test_private_evidence_persistence import _private_r
 from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.drafts import complete, draft_of
 from tests.unit.web.composer.tool_dictionary.evidence import same
-from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
@@ -74,6 +69,15 @@ from tests.unit.web.composer.tool_dictionary.session_store import (
     held,
     record_retired_approvals,
     stored_draft,
+)
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    Carrier,
+    Lifecycle,
+    ObservationRef,
+    RegistrarSnapshot,
+    SurfaceKey,
+    ToolId,
+    executable_surfaces,
 )
 from tests.unit.web.composer.tool_dictionary.web_cases import (
     WebStep,
@@ -400,13 +404,10 @@ async def _decide(
 
 def _staging_surface(snapshot: RegistrarSnapshot, dialect: ToolContractDialect) -> SurfaceKey:
     name = _TOOL.value
-    record = InventoryRecord(
-        _TOOL, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
-    )
     (surface,) = (
-        fact.surface
-        for fact in surface_facts(snapshot, record)
-        if fact.surface.carrier is Carrier.WEB_TURN and fact.surface.lifecycle is Lifecycle.STAGE and fact.surface.member.dialect is dialect
+        surface
+        for surface in executable_surfaces(snapshot, name)
+        if surface.carrier is Carrier.WEB_TURN and surface.lifecycle is Lifecycle.STAGE and surface.member.dialect is dialect
     )
     return surface
 

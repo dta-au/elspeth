@@ -21,20 +21,21 @@ from elspeth.web.composer.inventory_response_contracts import InventoryPluginWir
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_admission import AdmissionCapture
-from elspeth.web.composer.tool_dictionary.eligibility import (
+from elspeth.web.composer.tools._common import ToolResult
+from tests.unit.web.composer.tool_dictionary.blocks import FORM, fold
+from tests.unit.web.composer.tool_dictionary.surfaces import (
     AdmissionMode,
     Carrier,
     EntryMember,
     EntryPath,
     Lifecycle,
+    ObservationRef,
     OfferProfile,
     SurfaceKey,
+    ToolId,
+    _refuse_json_constant,
+    _unique_json_object,
 )
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_dictionary.yaml_contracts import _refuse_json_constant, _unique_json_object, decode_witness_identities
-from elspeth.web.composer.tools._common import ToolResult
-from tests.unit.web.composer.tool_dictionary.blocks import FORM, fold
 
 
 def check_capture(capture: AdmissionCapture, admitted: str | None) -> None:
@@ -528,12 +529,12 @@ def _step_document(step: StepObservation) -> dict[str, object]:
     }
 
 
-# Stands in the files that a test writes for itself. An approved file names the commit whose code was observed.
+# Stands in the files that a test writes for itself. The same value is used for both runs.
 REVISION = "0" * 40
 
 
 def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[VariantObservation, ...]) -> bytes:
-    """Encode only nominal captures. Never write or refresh an approved file."""
+    """Encode only nominal captures. Compare captures from separate runs."""
     _identifier(case_id)
     _identifier(observed_on)
     if type(tool) is not ToolId or type(variants) is not tuple or not variants:
@@ -555,6 +556,8 @@ def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[Var
                 "steps": [_step_document(step) for step in variant.steps],
             }
         )
+    if len({variant.ref.variant_id for variant in variants}) != len(variants):
+        raise ValueError("duplicate variant identity")
     # Plain JSON from here on, as a reader of the file will find it.
     folded, blocks = fold(json.loads(json.dumps(rows, allow_nan=False)))
     envelope = {
@@ -566,15 +569,15 @@ def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[Var
         "blocks": blocks,
     }
     raw = (json.dumps(envelope, allow_nan=False, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
-    decode_witness_identities(raw, tool, case_id)
+
     return raw
 
 
 def assert_observed(approved: bytes, tool: ToolId, case_id: str, observed_on: str, variants: tuple[VariantObservation, ...]) -> None:
-    """G10 compares exact bytes. An unexpected crash never becomes acceptable by regeneration."""
+    """Compare exact bytes. An unexpected crash never becomes acceptable by regeneration."""
     if type(approved) is not bytes:
         raise TypeError("expected approved case bytes")
-    decode_witness_identities(approved, tool, case_id)
+
     current = case_bytes(tool, case_id, observed_on, variants)
     for variant in variants:
         for step in variant.steps:

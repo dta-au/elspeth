@@ -38,6 +38,15 @@ from tests.unit.web.composer.tool_dictionary import session_store as store
 from tests.unit.web.composer.tool_dictionary import web_cases as web
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
 from tests.unit.web.composer.tool_dictionary.drafts import complete
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    Carrier,
+    EntryPath,
+    ObservationRef,
+    SurfaceCapability,
+    ToolId,
+    _unique_json_object,
+    eligibility_for,
+)
 from tests.unit.web.conftest import _make_session
 from tests.unit.web.plugin_policy import test_availability as policy
 
@@ -59,10 +68,6 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, SurfaceCapability, eligibility_for
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_dictionary.yaml_contracts import _unique_json_object
 from elspeth.web.composer.tools import _dispatch
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME

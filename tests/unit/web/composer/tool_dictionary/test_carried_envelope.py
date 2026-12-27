@@ -10,17 +10,16 @@ from typing import Any
 
 import pytest
 
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools import _dispatch
 from elspeth.web.composer.tools._common import ToolResult
 from tests.unit.web.composer.tool_dictionary import mcp_cases
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_paths, filled_result, shown_envelope
-from tests.unit.web.composer.tool_dictionary.evidence import decode_runs
+from tests.unit.web.composer.tool_dictionary.evidence import answer as wire_answer
 from tests.unit.web.composer.tool_dictionary.mcp_cases import run_mcp_case
-from tests.unit.web.composer.tool_dictionary.observations import REVISION, VariantObservation, case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import VariantObservation
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot, ToolId
 from tests.unit.web.composer.tool_dictionary.web_cases import run_web_case
 
 _TOOL = ToolId("get_expression_grammar")
@@ -43,7 +42,7 @@ def _fill(monkeypatch: pytest.MonkeyPatch, *, draft: bool) -> None:
 
 
 def _answers(variants: tuple[VariantObservation, ...]) -> list[Mapping[str, Any]]:
-    return [run.steps[0].answer() for run in decode_runs(case_bytes(_TOOL, "read", REVISION, variants), _TOOL, "read")]
+    return [wire_answer(run.steps[0]) for run in variants]
 
 
 def _assert_carried(answer: Mapping[str, Any], expected: Mapping[str, Any]) -> None:

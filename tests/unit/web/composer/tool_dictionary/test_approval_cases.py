@@ -16,13 +16,13 @@ import pytest
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.sessions.routes.composer import proposals
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.tool_dictionary.approval_cases import ApprovalRun, assert_approval_meaning, run_approval_case
 from tests.unit.web.composer.tool_dictionary.observations import Missing
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot
 from tests.unit.web.composer.tool_dictionary.web_cases import WebStep
 from tests.unit.web.sessions.routes.composer.test_proposal_accept_terminal_refusal import _proposal
 from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app

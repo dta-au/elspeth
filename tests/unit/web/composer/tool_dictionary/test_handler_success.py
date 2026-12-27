@@ -17,7 +17,6 @@ from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ReviewedSourceAuthority, ToolContext
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.declarations import ToolDeclaration
@@ -26,6 +25,7 @@ from elspeth.web.sessions.protocol import SessionOperationAuthority
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.drafts import complete, unfinished
+from tests.unit.web.composer.tool_dictionary.surfaces import ToolId
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,8 +123,3 @@ def test_each_optional_value_is_left_out_alone(tmp_path: Path) -> None:
             without = replace(full, **{field.name: field.default})
             if without != full:
                 assert contexts[f"{path} without {field.name}"] == without
-
-
-def handler_node(entry: Handler) -> str:
-    test = test_handler_succeeds
-    return f"{test.__module__.replace('.', '/')}.py::{test.__name__}[{entry.tool.value}]"

@@ -40,10 +40,6 @@ from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_admission import AdmissionCapture
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Reach, SurfaceCapability, SurfaceKey, eligibility_for
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.dependencies import create_catalog_service
@@ -68,6 +64,16 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     made,
 )
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    EntryPath,
+    ObservationRef,
+    Reach,
+    RegistrarSnapshot,
+    SurfaceCapability,
+    SurfaceKey,
+    ToolId,
+    eligibility_for,
+)
 from tests.unit.web.composer.tool_dictionary.web_cases import _sequence
 
 _SESSION = "012345abcdef"

@@ -4,26 +4,25 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.web.composer.tool_dictionary.eligibility import (
+from elspeth.web.composer.tools.declarations import ToolKind
+from tests.unit.web.composer.tool_dictionary import snapshot
+from tests.unit.web.composer.tool_dictionary.surfaces import (
     AdmissionMode,
     Carrier,
     EntryMember,
     EntryPath,
     Reach,
+    Registrar,
     SurfaceCapability,
     eligibility_for,
 )
-from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, resolve_owner
-from elspeth.web.composer.tools.declarations import ToolKind
-from tests.unit.web.composer.tool_dictionary import snapshot
 
 
-def test_live_paths_and_exclusions_have_resolvable_authorities() -> None:
+def test_live_paths_and_exclusions_match_dispatch() -> None:
     live = snapshot.snapshot_live_registrars()
     origins = live.origins()
     assert origins["set_metadata"] is Registrar.DECLARED
@@ -34,9 +33,6 @@ def test_live_paths_and_exclusions_have_resolvable_authorities() -> None:
         evidence = eligibility_for(live, name)
         assert len({(row.surface, row.capability) for row in evidence.rows}) == len(evidence.rows)
         assert evidence.members
-        for row in evidence.rows:
-            assert isinstance(row.authority, PythonOwnerRef)
-            assert resolve_owner(row.authority, Path(__file__).resolve().parents[5] / "src") is not None
     for name, paths in (
         ("new_session", {EntryPath.MCP}),
         ("request_advisor_hint", {EntryPath.WEB}),

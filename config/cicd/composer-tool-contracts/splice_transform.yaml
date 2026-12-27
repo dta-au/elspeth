@@ -1,8 +1,0 @@
-schema_version: 1
-namespace: splice_transform
-not_strict_because_open:
-  - /properties/node/properties/options
-claims:
-  - id: qualification.complete
-    kind: inventory
-    ruling: Initial reviewed inventory obligation.

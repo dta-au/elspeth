@@ -7,12 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier, EntryPath
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from tests.unit.web.composer.tool_dictionary.discovery_cases import assert_discovery_meaning, discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import AdmissionMode, Carrier, EntryPath, RegistrarSnapshot, ToolId
 
 
 @pytest.fixture(scope="module")

@@ -1,13 +1,10 @@
-"""Run the reviewed reference matrix without reading or changing any approved observations."""
+"""Run the reference cases on each specified entry path and check the results."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from tests.unit.web.composer.tool_dictionary.approval_cases import (
     assert_approval_meaning,
     run_approval_case,
@@ -27,6 +24,7 @@ from tests.unit.web.composer.tool_dictionary.mcp_cases import (
 from tests.unit.web.composer.tool_dictionary.observations import VariantObservation
 from tests.unit.web.composer.tool_dictionary.planner_cases import assert_planner_meaning, run_planner_case
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, direct_observations, run_direct_case
+from tests.unit.web.composer.tool_dictionary.surfaces import ObservationRef, RegistrarSnapshot, ToolId
 from tests.unit.web.composer.tool_dictionary.web_cases import assert_web_meaning, run_web_case
 
 _DIALECTS = (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT)

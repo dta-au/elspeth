@@ -1,8 +1,0 @@
-schema_version: 1
-namespace: patch_output_options
-not_strict_because_open:
-  - /properties/patch
-claims:
-  - id: qualification.complete
-    kind: inventory
-    ruling: Initial reviewed inventory obligation.

@@ -9,8 +9,6 @@ from pathlib import Path
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from tests.unit.web.composer.tool_dictionary.mcp_cases import (
     McpDifference,
     _recorded_tools,
@@ -23,6 +21,7 @@ from tests.unit.web.composer.tool_dictionary.mcp_cases import (
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot, ToolId
 
 
 @pytest.fixture(scope="module")

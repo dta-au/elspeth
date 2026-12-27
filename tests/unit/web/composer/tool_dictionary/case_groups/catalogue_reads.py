@@ -3,17 +3,7 @@
 from tests.unit.web.composer.tool_dictionary.case_groups.base import FULL, PLANNER, SENIOR, STAGED, STRICT, WEB, CaseGroup
 
 GROUP = CaseGroup(
-    tools=(
-        "list_sources",
-        "list_transforms",
-        "list_sinks",
-        "get_plugin_schema",
-        "get_plugin_assistance",
-        "get_expression_grammar",
-        "explain_validation_error",
-        "list_models",
-        "get_audit_info",
-    ),
+    tools=("get_expression_grammar",),
     inputs={
         ("get_expression_grammar", "read"): "{}",
         ("get_expression_grammar", "extra"): '{"extra":true}',

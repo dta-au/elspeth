@@ -21,8 +21,6 @@ from elspeth.web.composer.audit import BufferingRecorder, PrivateCandidateStatus
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ToolContext
 from tests.unit.web.composer.test_pipeline_planner import (
     _Choice,
@@ -44,6 +42,7 @@ from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _M
 from tests.unit.web.composer.test_planner_strict_dialect import _PLANNER_MODEL
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import Carrier, ToolId
 from tests.unit.web.composer.tool_dictionary.web_cases import _feedback, _instruction
 
 _GRAMMAR = "get_expression_grammar"

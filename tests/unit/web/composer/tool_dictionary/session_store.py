@@ -37,7 +37,7 @@ from elspeth.web.sessions.models import (
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.composer.tool_dictionary.drafts import REVIEWED_TERM, STEP
-from tests.unit.web.composer.tool_dictionary.observations import ResourceObservation
+from tests.unit.web.composer.tool_dictionary.observations import Missing, ResourceObservation
 
 # The files of a session lie beside its tables. They are compared like one more table.
 STORED_FILES = "stored_files"
@@ -46,6 +46,18 @@ _MADE = datetime(2026, 1, 1, tzinfo=UTC)
 SAVED_DRAFT = UUID(int=10, version=4)
 _FILE = b"order,total\n1,9.50\n"
 _APPROVER = "test-approver"
+
+
+def call_writes(resources: ResourceObservation, *, staged: bool = False) -> dict[str, int]:
+    """Keep changes of row content even when the number of rows stays the same."""
+    assert not isinstance(resources.held, Missing)
+    assert not isinstance(resources.changed, Missing)
+    populated = {"composition_states", "approvals", "sessions", "blobs", "interpretation_events", STORED_FILES}
+    if not staged:
+        populated.add("composition_proposals")
+    assert populated <= set(resources.held)
+    routine = {"chat_messages.added", "sessions.updated_at", "token_usage_ledger.added", "quota_provider_attempts.reserved_or_settled"}
+    return {name: after - before for name, before, after in resources.changed if name not in routine}
 
 
 @dataclass(frozen=True, slots=True)
