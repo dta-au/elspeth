@@ -927,7 +927,7 @@ async def test_preview_audit_follows_initial_checkout_across_preflight(tmp_path:
             await _call_handler(handlers, "list_sessions", {})
         else:
             if transition == "unsaved":
-                # An unsaved preview belongs to the first resolution, even if a second load wins the race.
+                # Neither checkout owns a preview started without a session.
                 await load(first)
             await load(second)
     finally:
@@ -935,16 +935,19 @@ async def test_preview_audit_follows_initial_checkout_across_preflight(tmp_path:
         response = await preview
 
     if transition == "delete":
-        # Only the post-delete list call should still be waiting for resolution.
         await load(second)
     if transition != "mutate":
         other = events_sidecar_path(tmp_path, second)
         other_tools = [json.loads(line)["tool_name"] for line in other.read_text(encoding="utf-8").splitlines()]
         assert "preview_pipeline" not in other_tools
         if transition == "delete":
-            assert other_tools == ["list_sessions", "load_session"]
+            assert other_tools == ["load_session"]
+            assert json.loads((tmp_path / "sessionless.events.jsonl").read_text())["tool_name"] == "list_sessions"
         verify_events_sidecar_integrity(other)
     sidecar = events_sidecar_path(tmp_path, first)
+    if transition == "unsaved":
+        assert json.loads(sidecar.read_text())["tool_name"] == "load_session"
+        sidecar = tmp_path / "sessionless.events.jsonl"
     evidence = sidecar.read_text(encoding="utf-8")
     rows = [json.loads(line) for line in evidence.splitlines()]
     (row,) = [item for item in rows if item["tool_name"] == "preview_pipeline"]
@@ -1116,8 +1119,10 @@ async def test_sidecar_retains_only_the_offered_schema_hints(tmp_path: Path) -> 
     assert 0 < len(expected) < len(hints)
     assert json.loads(schema.root.content[0].text)["data"]["composer_hints"] == expected
 
-    (sidecar,) = tmp_path.glob("*.events.jsonl")
-    rows = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+    sidecar = events_sidecar_path(tmp_path, json.loads(created.root.content[0].text)["data"]["session_id"])
+    unsaved = tmp_path / "sessionless.events.jsonl"
+    verify_events_sidecar_integrity(unsaved)
+    rows = [json.loads(unsaved.read_text()), *(json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines())]
     assert [row["tool_name"] for row in rows] == ["list_sources", "new_session", "get_plugin_schema"]
     for row, reply in zip(rows, (inventory, created, schema), strict=True):
         assert row["status"] == "success"
@@ -1201,7 +1206,8 @@ async def test_failed_sidecar_prevents_subsequent_session_mutations(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_delete_session_persists_deletion_audit_record() -> None:
+@pytest.mark.parametrize("active", ["same", "other", "none"])
+async def test_delete_session_persists_deletion_audit_record(active: str) -> None:
     """Successful delete_session must leave a durable audit tombstone."""
     catalog = create_catalog_service()
     with tempfile.TemporaryDirectory() as td:
@@ -1216,7 +1222,16 @@ async def test_delete_session_persists_deletion_audit_record() -> None:
         sidecar = events_sidecar_path(scratch, sid)
         await _call_handler(server.request_handlers, "save_session", {"session_id": sid})
         assert sidecar.exists()
+        if active == "none":
+            server = create_server(catalog, scratch, runtime_preflight=None, runtime_preflight_settings_hash=None)
+        if active == "other":
+            opened = await _call_handler(server.request_handlers, "new_session", {})
+            other = events_sidecar_path(scratch, json.loads(opened.root.content[0].text)["data"]["session_id"])
+            before = other.read_bytes()
         deleted = await _call_handler(server.request_handlers, "delete_session", {"session_id": sid})
+        assert not deleted.root.isError
+        if active == "other":
+            assert other.read_bytes() == before
         assert not (scratch / f"{sid}.json").exists()
         assert sidecar.exists()
         lines = sidecar.read_text(encoding="utf-8").splitlines()
@@ -1236,22 +1251,67 @@ async def test_delete_session_persists_deletion_audit_record() -> None:
 
         await _call_handler(server.request_handlers, "list_sessions", {})
         assert sidecar.read_text(encoding="utf-8").splitlines() == lines
+        assert json.loads((scratch / "sessionless.events.jsonl").read_text())["tool_name"] == "list_sessions"
 
 
 @pytest.mark.asyncio
-async def test_new_session_makes_earlier_audit_records_durable_before_responding(tmp_path: Path) -> None:
-    """Records buffered before any session exists reach the new session's sidecar as soon as it resolves.
+@pytest.mark.parametrize("name", ["delete_session", "load_session"])
+async def test_missing_session_owns_its_failed_call(tmp_path: Path, name: str) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    opened = await _call_handler(server.request_handlers, "new_session", {})
+    active = events_sidecar_path(tmp_path, json.loads(opened.root.content[0].text)["data"]["session_id"])
+    before = active.read_bytes()
+    reply = await _call_handler(server.request_handlers, name, {"session_id": "aaaaaaaaaaaa"})
+    assert reply.root.isError and active.read_bytes() == before
+    path = tmp_path / "aaaaaaaaaaaa.events.jsonl"
+    row = json.loads(path.read_text())
+    assert (row["tool_name"], row["status"]) == (name, "failed")
+    _assert_completed_sidecar_result(row, reply.root)
+    verify_events_sidecar_integrity(path)
 
-    The resolving call itself is audited later, in its ``finally``. The earlier
-    records must not wait for that: if the call failed before its own record
-    landed, or the process ended, they would be lost.
-    """
+
+@pytest.mark.asyncio
+async def test_recovered_deletion_leaves_the_other_checkout_writable(tmp_path: Path) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    opened = await _call_handler(server.request_handlers, "new_session", {})
+    active = json.loads(opened.root.content[0].text)["data"]["session_id"]
+    sid = "aaaaaaaaaaaa"
+    SessionManager(tmp_path).save(sid, CompositionState.from_dict(_empty_state_dict()))
+    (tmp_path / f"{sid}.events.jsonl").mkdir()
+    deleted = await _call_handler(server.request_handlers, "delete_session", {"session_id": sid})
+    assert not deleted.root.isError
+    recovered = tmp_path / f"{sid}.events.recovered.jsonl"
+    verify_events_sidecar_integrity(recovered)
+    _assert_completed_sidecar_result(json.loads(recovered.read_text()), deleted.root)
+    saved = await _call_handler(server.request_handlers, "save_session", {"session_id": active})
+    assert not saved.root.isError
+    lines = events_sidecar_path(tmp_path, active).read_bytes().splitlines()
+    assert [json.loads(line)["tool_name"] for line in lines] == ["new_session", "save_session"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["delete_session", "list_sessions"])
+async def test_no_success_when_both_event_files_refuse_the_call(tmp_path: Path, name: str) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    sid = "aaaaaaaaaaaa"
+    SessionManager(tmp_path).save(sid, CompositionState.from_dict(_empty_state_dict()))
+    target = sid if name == "delete_session" else "sessionless"
+    (tmp_path / f"{target}.events.jsonl").mkdir()
+    (tmp_path / f"{target}.events.recovered.jsonl").mkdir()
+    result = await _call_handler(server.request_handlers, name, {"session_id": sid} if name == "delete_session" else {})
+    assert result.root.isError and "Audit integrity failure" in result.root.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_sessionless_records_are_durable_before_the_next_call(tmp_path: Path) -> None:
     from elspeth.composer_mcp import server as server_module
 
     catalog = create_catalog_service()
     server = create_server(catalog, tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
     await _call_handler(server.request_handlers, "list_sessions", {})
-    assert list(tmp_path.glob("*.events.jsonl")) == []
+    unsaved = tmp_path / "sessionless.events.jsonl"
+    before = unsaved.read_bytes()
+    assert json.loads(before)["tool_name"] == "list_sessions"
 
     on_disk_while_responding: list[list[str]] = []
     redact = server_module.redact_source_storage_path
@@ -1269,7 +1329,8 @@ async def test_new_session_makes_earlier_audit_records_durable_before_responding
     assert [json.loads(line)["tool_name"] for line in on_disk_while_responding[-1]] == ["list_sessions"]
     session_id = json.loads(response.root.content[0].text)["data"]["session_id"]
     lines = events_sidecar_path(tmp_path, session_id).read_text(encoding="utf-8").splitlines()
-    assert [json.loads(line)["tool_name"] for line in lines] == ["list_sessions", "new_session"]
+    assert [json.loads(line)["tool_name"] for line in lines] == ["new_session"]
+    assert unsaved.read_bytes() == before
 
 
 @pytest.mark.asyncio

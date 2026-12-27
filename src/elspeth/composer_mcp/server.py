@@ -40,8 +40,8 @@ from elspeth.composer_mcp.session import (
     _validate_session_id,
 )
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS as _SESSION_TOOL_DEFS
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_MODELS, NewSessionArguments, SessionSelectorArguments
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES as _SESSION_TOOL_NAMES
-from elspeth.composer_mcp.session_tools import NewSessionArguments, SessionSelectorArguments
 from elspeth.contracts.composer_audit import (
     CanonicalArguments,
     ComposerArgErrorPayload,
@@ -503,21 +503,18 @@ class _WorkingSnapshot:
     revision: str
 
 
-@dataclass(slots=True)
-class _AuditSession:
-    """A preview keeps this binding across preflight on the server loop.
-
-    Calls started before resolution share the buffer's first destination.
-    Subsequent checkouts get fresh bindings so they cannot redirect those calls.
-    """
-
-    session_id: str | None = None
-
-    def checkout(self, session_id: str) -> _AuditSession:
-        if self.session_id is None:
-            self.session_id = session_id
-            return self
-        return _AuditSession(session_id)
+def _audit_target(name: str, arguments: Mapping[str, JsonValue], snapshot_session_id: str | None) -> str | None:
+    """Bind the call independently of checkout changes, including refusals before dispatch."""
+    if name in SESSION_TOOL_MODELS and SESSION_TOOL_MODELS[name] is SessionSelectorArguments:
+        candidate = arguments.get("session_id")
+        if type(candidate) is not str:
+            return None
+        try:
+            _validate_session_id(candidate)
+        except InvalidSessionIdError:
+            return None
+        return candidate
+    return None if name in _TOOLS_WITHOUT_WORKING_SESSION else snapshot_session_id
 
 
 def create_server(
@@ -578,11 +575,16 @@ def create_server(
     server = Server("elspeth-composer")
     session_manager = SessionManager(scratch_dir)
     coordinator = runtime_preflight_coordinator or RuntimePreflightCoordinator()
-    audit_session = _AuditSession()
+    session_checkout_ref: list[SessionCheckout | None] = [None]
+
+    def current_session_id() -> str | None:
+        checkout = session_checkout_ref[0]
+        return checkout.session_id if checkout is not None else None
+
     sidecar: JsonlEventRecorder | None = None
     audit_recorder: ComposerToolRecorder
     if recorder is None:
-        sidecar = JsonlEventRecorder(scratch_dir, lambda: audit_session.session_id)
+        sidecar = JsonlEventRecorder(scratch_dir, current_session_id)
         audit_recorder = sidecar
     else:
         audit_recorder = recorder
@@ -590,7 +592,7 @@ def create_server(
     def current_session_scope() -> str:
         if session_scope_provider is not None:
             return session_scope_provider()
-        session_id = audit_session.session_id if audit_session.session_id is not None else "unsaved"
+        session_id = current_session_id() or "unsaved"
         return f"composer-mcp:{scratch_dir.resolve()}:{session_id}"
 
     initial_state = CompositionState(
@@ -610,8 +612,6 @@ def create_server(
     state_ref = _WorkingSnapshot(initial_state, next_working_revision())
     # B5: Baseline for diff_pipeline — captured at session create/load.
     baseline_ref: list[CompositionState] = [initial_state]
-    # Exact durable evidence for the state snapshot from the active session.
-    session_checkout_ref: list[SessionCheckout | None] = [None]
 
     tool_defs = _build_tool_defs()
 
@@ -650,14 +650,13 @@ def create_server(
             raise
 
     async def audited_call(name: str, arguments: dict[str, JsonValue]) -> CallToolResult | list[TextContent]:
-        nonlocal state_ref, audit_session, integrity_failed, damaged_unsaved_revision
+        nonlocal state_ref, integrity_failed, damaged_unsaved_revision
         if sidecar is not None:
             sidecar.require_dispatch_ready()
         snapshot = state_ref
-        dispatch_session = audit_session
-        # Resolution can bind a later session to dispatch_session while a
-        # preview waits. This id names the session that owns the snapshot.
-        snapshot_session_id = dispatch_session.session_id
+        # A preview may yield to another checkout before it records its result.
+        snapshot_session_id = current_session_id()
+        audit_target = _audit_target(name, arguments, snapshot_session_id)
         damage_found = False
         runtime_preflight_callback: RuntimePreflight | None = None
         # Audit envelope around the entire dispatch. The try/finally
@@ -858,10 +857,6 @@ def create_server(
                     new_state = CompositionState.from_dict(result_dict["state"])
                     if not success and new_state.version != version_before:
                         raise ValueError("Refused MCP tool operation changed the revision")
-                    # Keep the deleted session id active until the finally
-                    # block records this destructive success. Then clear it
-                    # so subsequent calls use the unsaved scope unless a
-                    # new/load_session resolves a fresh id.
                     if name == "delete_session" and result_dict["success"]:
                         deleted_sid: str = result_dict["data"]["session_id"]
                         active_checkout = session_checkout_ref[0]
@@ -878,7 +873,7 @@ def create_server(
                     if success and name in ("new_session", "load_session"):
                         baseline_ref[0] = new_state
                         resolved_sid: str = result_dict["data"]["session_id"]
-                        audit_session = audit_session.checkout(resolved_sid)
+                        audit_target = resolved_sid
                         audit_recorder.resolve_session(resolved_sid)
                     # B4: Redact storage paths from the response sent to the agent.
                     if name == "generate_yaml":
@@ -1013,15 +1008,14 @@ def create_server(
                 error_category=error_category,
             )
             try:
-                if name == "preview_pipeline" and sidecar is not None and dispatch_session.session_id is not None:
-                    sidecar.record_for_session(invocation, dispatch_session.session_id)
+                # The provider reads the checkout synchronously on this loop.
+                # Override it whenever the call belongs elsewhere.
+                if sidecar is not None and audit_target != current_session_id():
+                    sidecar.record_for_session(invocation, audit_target)
                 else:
                     audit_recorder.record(invocation)
-                # This call is on record, in a second file if need be. A
-                # session whose event file refuses records takes no more.
-                for recorded_session_id in (dispatch_session.session_id, audit_session.session_id):
-                    if sidecar is not None and recorded_session_id is not None and sidecar.events_unwritable(recorded_session_id):
-                        session_manager.mark_events_unwritable(recorded_session_id)
+                if sidecar is not None and audit_target is not None and sidecar.events_unwritable(audit_target):
+                    session_manager.mark_events_unwritable(audit_target)
             except Exception:
                 # The server's own recorder now refuses every call, and its
                 # error names a local path. Damage without its record cannot
@@ -1031,7 +1025,6 @@ def create_server(
                 raise
             finally:
                 if clear_session_after_audit:
-                    audit_session = _AuditSession()
                     session_checkout_ref[0] = None
             if result_canonicalization_failure is not None:
                 # The client must not receive an unaudited success; the

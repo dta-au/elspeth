@@ -347,15 +347,14 @@ async def test_damage_left_as_unsaved_work_blocks_only_that_work(tmp_path: Path,
 
     entered = await _ok(server, way_on, **({"session_id": _HEALTHY} if way_on == "load_session" else {}))
     session_id = entered["data"]["session_id"]
-    # The refused calls are kept with the next session, like every call on unsaved work.
-    assert [(row["tool_name"], row["status"]) for row in _rows(tmp_path, session_id)] == [
+    assert [(row["tool_name"], row["status"]) for row in _rows(tmp_path, "sessionless")] == [
         ("patch_node_options", "failed"),
         ("get_pipeline_state", "failed"),
-        ("save_session", "failed"),
         ("preview_pipeline", "failed"),
         ("list_sessions", "success"),
-        (way_on, "success"),
     ]
+    assert [(row["tool_name"], row["status"]) for row in _rows(tmp_path, "cccccccccccc")] == [("save_session", "failed")]
+    assert [(row["tool_name"], row["status"]) for row in _rows(tmp_path, session_id)] == [(way_on, "success")]
     await _ok(server, "set_metadata", patch={"name": "sound"})
     await _ok(server, "save_session", session_id=session_id)
     # Sound unsaved work is not refused for the damage of the work before it.

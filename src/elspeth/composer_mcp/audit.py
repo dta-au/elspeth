@@ -1,17 +1,9 @@
 """JSONL events sidecar recorder for the standalone composer MCP server.
 
-Every dispatch through ``_dispatch_tool`` records one
-:class:`ComposerToolInvocation` line to
-``{scratch_dir}/{session_id}.events.jsonl``. The sidecar is append-only;
-each line contains a flat invocation with its public result attribution.
-
-Pre-resolution buffering
-------------------------
-Standalone MCP sessions resolve their ID lazily on successful
-``new_session`` or ``load_session``. Until then, ``record()`` buffers
-lines in memory. The server calls :meth:`resolve_session` after binding
-the active audit session so its pending lines reach the correct sidecar
-even if the LLM emits no further tool calls.
+Each call appends one :class:`ComposerToolInvocation` with its public
+result attribution to ``{scratch_dir}/{session_id}.events.jsonl``.
+Calls without a session go straight to ``sessionless.events.jsonl``.
+No records are buffered or reassigned when a session opens.
 
 Locking discipline
 ------------------
@@ -23,9 +15,9 @@ serialize every tool dispatch behind any in-progress whole-session
 save. Cross-process safety is out of scope: the standalone MCP server
 is single-tenant per scratch dir.
 
-Resolved writes are durable on return after write, flush, fsync and close.
-An append failure stops this recorder. A failed write may have reached
-disk, so inspect the sidecar before starting a new recorder.
+Writes are durable on return after write, flush, fsync and close. If
+both the sidecar and its recovery file refuse a write, recording stops.
+A failed write may have reached disk, so inspect both files before restart.
 
 Layer: L3 (application). Imports L0 (contracts), Pydantic JSON types and stdlib.
 """
@@ -53,6 +45,7 @@ from elspeth.contracts.json_parser import parse_json_strict
 
 __all__ = ["JsonlEventRecorder", "events_sidecar_path", "verify_events_sidecar_integrity"]
 
+_SESSIONLESS = "sessionless"  # Outside the 12-hex-digit session ID space.
 
 # Per-session lock registry. Mirrors the pattern in ``composer_mcp/session.py``
 # but is a SEPARATE registry — these locks guard appends to the events sidecar,
@@ -151,13 +144,11 @@ class JsonlEventRecorder(ComposerToolRecorder):
 
     Args:
         scratch_dir: The MCP scratch dir (same as ``SessionManager``).
-        session_id_provider: Callable returning the current session_id
-            (``None`` until ``new_session``/``load_session`` resolves it).
-            The recorder reads this on every ``record()`` under the
-            same lock used by :meth:`resolve_session`.
+        session_id_provider: Callable returning the current session_id or
+            None for a sessionless call.
 
-    The recorder lock orders session lookup, buffering, and writes with
-    resolution. Per-session locks serialize appends across recorders.
+    The recorder lock orders session lookup and writes. Per-session
+    locks serialize appends across recorders.
     """
 
     def __init__(
@@ -167,14 +158,13 @@ class JsonlEventRecorder(ComposerToolRecorder):
     ) -> None:
         self._dir = scratch_dir
         self._provider = session_id_provider
-        self._buffer: list[str] = []
-        self._buffer_lock = threading.Lock()
+        self._lock = threading.Lock()
         self._append_failed = False
         self._unwritable_sessions: set[str] = set()
 
     def events_unwritable(self, session_id: str) -> bool:
         """Report whether this session's events sidecar refused a record."""
-        with self._buffer_lock:
+        with self._lock:
             return session_id in self._unwritable_sessions
 
     def _require_writable(self) -> None:
@@ -183,81 +173,32 @@ class JsonlEventRecorder(ComposerToolRecorder):
 
     def require_dispatch_ready(self) -> None:
         """Refuse new work once a previous append has an uncertain outcome."""
-        with self._buffer_lock:
+        with self._lock:
             self._require_writable()
 
     def record(self, invocation: ComposerToolInvocation) -> None:
-        """Persist one invocation. Buffers if no session_id is resolved yet.
-
-        **Pre-resolution data loss** (documented deliberately): records
-        pushed before the first session_id resolution live in process
-        memory. If the process exits before resolution (e.g. the very
-        first ``new_session`` call raises and the MCP server dies), the
-        buffered records are lost. This is acceptable for the standalone
-        MCP — the records describe an attempt that itself failed before
-        any session existed; there is no canonical session id to attach
-        them to. The same dispatch's failure is observable from the LLM
-        side (the ``CallToolResult`` carried ``isError=True``) and from
-        upstream LiteLLM tracing. If durable pre-resolution audit becomes
-        required, ``_pending_{pid}_{started_ns}.events.jsonl`` with an
-        atomic rename on resolve is the canonical fix — flagged but not
-        implemented.
-        """
-        # Resolution must not drain the buffer between observing an
-        # unresolved session and adding its line. Bind the destination
-        # before serialization so a session change during encoding cannot
-        # redirect this call or the buffered calls it resolves.
-        with self._buffer_lock:
+        """Bind the destination before serialization and persist immediately."""
+        with self._lock:
             self._require_writable()
             sid = self._provider()
-            line = _sidecar_line(invocation)
-            if sid is None:
-                self._buffer.append(line)
-                return
-            self._drain_buffer_to(sid)
-            self._append(line, sid)
+            self._append(_sidecar_line(invocation), sid)
 
-    def record_for_session(self, invocation: ComposerToolInvocation, session_id: str) -> None:
-        """Record a call bound to its session before an await.
-
-        The current buffer may belong to a later unsaved checkout. Only
-        resolution of that checkout may claim those lines.
-        """
-        with self._buffer_lock:
+    def record_for_session(self, invocation: ComposerToolInvocation, session_id: str | None) -> None:
+        """Persist to the call's own destination, independent of the current checkout."""
+        with self._lock:
             self._require_writable()
             self._append(_sidecar_line(invocation), session_id)
 
     def resolve_session(self, session_id: str) -> None:
-        """Drain the pre-resolution buffer to ``session_id``'s sidecar.
+        """Check recorder health. There are no pending records to flush."""
+        self.require_dispatch_ready()
 
-        Called by the MCP server immediately after binding the active
-        audit session so the buffer flushes even if no further
-        tool calls follow. Idempotent — repeated calls with the same
-        ``session_id`` are no-ops once the buffer is drained.
-        """
-        with self._buffer_lock:
-            self._require_writable()
-            self._drain_buffer_to(session_id)
-
-    def _drain_buffer_to(self, session_id: str) -> None:
-        """Drain while the caller holds the recorder lock across the write."""
-        if not self._buffer:
-            return
-        self._append("".join(self._buffer), session_id)
-        self._buffer.clear()
-
-    def _append(self, payload: str, session_id: str) -> None:
-        """Append one or more JSONL lines to the session's sidecar.
-
-        fsync after each batch — audit primacy: the dispatch must not
-        report success to the LLM without the audit record durable on
-        disk. See the logging-telemetry-policy skill §The Primacy Test:
-        audit always fires first, synchronously.
-        """
-        # All callers hold the recorder lock. Only a successful close can
-        # confirm the batch. When neither file of the session takes it, the
-        # directory is at fault: propagate the first failure unchanged and
-        # refuse every subsequent attempt, even if the provider changes.
+    def _append(self, payload: str, session_id: str | None) -> None:
+        """Persist one line before the dispatch reports success."""
+        # All callers hold the recorder lock. If both writes fail, propagate
+        # the first error and refuse further calls even if the provider changes.
+        if session_id is None:
+            session_id = _SESSIONLESS
         self._append_failed = True
         recovery_path = recovery_sidecar_path(self._dir, session_id)
         if session_id in self._unwritable_sessions:
@@ -266,9 +207,8 @@ class JsonlEventRecorder(ComposerToolRecorder):
             try:
                 self._write(payload, events_sidecar_path(self._dir, session_id), session_id)
             except OSError as exc:
-                # The next file in the same directory tells one bad file from
-                # a bad store, and keeps the batch with its own session. The
-                # sidecar may hold part of the batch or all of it.
+                # Keep recovery with the same owner. The first file may
+                # already contain part or all of this line.
                 try:
                     self._write(payload, recovery_path, session_id)
                 except OSError:
@@ -279,7 +219,7 @@ class JsonlEventRecorder(ComposerToolRecorder):
     def _write(self, payload: str, path: Path, session_id: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Open / write / fsync / close pattern — one durability barrier
-        # per batch. ``"a"`` mode positions the file pointer at EOF on
+        # per call. ``"a"`` mode positions the file pointer at EOF on
         # every open, so concurrent processes cannot interleave bytes
         # within a single ``write()`` of POSIX-atomic size; lines >
         # PIPE_BUF (4 KiB) are still safe under our process-local lock.
@@ -321,7 +261,7 @@ def _verify_sidecar_line(line: bytes) -> None:
 def verify_events_sidecar_integrity(path: Path) -> None:
     """Verify stored byte digests and public result attribution on every line.
 
-    Untagged older evidence is refused. The verifier checks the exact UTF-8
+    Untagged evidence is refused. The verifier checks the exact UTF-8
     strings on disk without re-canonicalizing them. It cannot detect a
     consistent rewrite of both a payload and its digest.
 
