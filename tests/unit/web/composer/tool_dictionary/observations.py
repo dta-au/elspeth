@@ -16,6 +16,8 @@ from pydantic import BaseModel
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, SchemaViolation, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.catalog.schemas import PluginSummary
+from elspeth.web.composer.inventory_response_contracts import InventoryPluginWire, _plugin, _plugin_wire
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tool_admission import AdmissionCapture
@@ -51,15 +53,17 @@ def _identifier(value: str) -> None:
         raise ValueError("expected nonempty identity")
 
 
-def _set_members(value: object) -> list[str]:
-    """A semantic requirement holds sets of names. Sort them, so that two captures of one run agree."""
+def _wire_value(value: object) -> list[str] | InventoryPluginWire:
+    """Use the inventory writer for catalog rows and stable ordering for sets of names."""
+    if type(value) is PluginSummary:
+        return _plugin_wire(_plugin(value))
     if type(value) is not frozenset or any(not isinstance(item, str) for item in value):
         raise TypeError(f"not recordable: {type(value).__name__}")
     return sorted(value)
 
 
 def _json(value: object) -> str:
-    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_set_members)
+    return json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_wire_value)
 
 
 def _document(text: str) -> None:

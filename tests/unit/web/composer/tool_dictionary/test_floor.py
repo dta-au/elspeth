@@ -276,8 +276,9 @@ def test_a_stored_call_owes_what_no_model_sends_nowhere_but_where_it_is_sent() -
 def test_a_stored_change_of_a_file_owes_what_happens_when_the_file_moved_on() -> None:
     cells = compile_floor(_TWO, _BOTH, (_SENDS, replace(_RUNS_STORED, stored=StoredCall(draft_bound=False))))
     changes = {cell.subject for cell in cells if cell.scenario is Scenario.STORED_REFUSAL}
-    assert changes == {("refused arguments",), ("another file",), ("no file",)}
-    assert ("another draft",) in {cell.subject for cell in cells if cell.scenario is Scenario.STORED_CALL}
+    assert changes == {("refused arguments",), ("another draft",), ("another file",), ("no file",)}
+    effects = {cell.subject for cell in cells if cell.scenario is Scenario.STORED_CALL}
+    assert ("first draft",) in effects and ("another draft",) not in effects
 
 
 @pytest.mark.parametrize(

@@ -13,6 +13,7 @@ import pytest
 from rfc8785 import IntegerDomainError
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.audit import begin_dispatch_or_arg_error, finish_arg_error
 from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -22,7 +23,7 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.yaml_contracts import EntryDocument, parse_entry
 from elspeth.web.composer.tool_error_payloads import argument_refusal_body
 from tests.unit.web.composer.tool_dictionary import binder
-from tests.unit.web.composer.tool_dictionary.claim_samples import altered, sample_record
+from tests.unit.web.composer.tool_dictionary.claim_samples import altered, rewritten, sample_claim, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs
 from tests.unit.web.composer.tool_dictionary.observations import Receipt, ToolArgumentErrorObservation
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -87,6 +88,26 @@ def _rows(change: _Change, *names: str) -> _Change:
 def test_the_class_of_the_product_has_the_keys_that_are_written_out_here() -> None:
     assert tuple(sorted(binder._ALWAYS_KEPT)) == _KEYS
     assert set(binder._KEYS) - binder._ALWAYS_KEPT == binder._AUTHORITY | {binder._PROPOSAL}
+
+
+def test_schema_defaults_match_their_canonical_record(runs: tuple[Run, ...], tool: binder._Tool) -> None:
+    name = ToolId("get_plugin_schema")
+    schema = binder._live_tool(tool.snapshot, sample_record(tool.snapshot, EntryDocument(name, ())))
+    base = deepcopy(_one(runs, "read", "direct.audited"))
+    run = replace(base, ref=replace(base.ref, tool=name))
+    step = run.steps[0]
+    data = {"knob_schema": {"fields": [{"default": 1.0}]}}
+    evidence = dict(step.evidence)
+    record = json.loads(evidence["settled"]["canonical"])
+    rewritten(evidence, "settled", canonical_json({**record, "data": data}))
+    _rows(lambda row: row.update(tool_name=name.value))({"evidence": evidence})
+    for rule in ("recorded", "carried_unchanged"):
+        claim = sample_claim(name, rule, (), ())
+        step.actual["members"]["data"] = data
+        assert binder._answers(schema, claim, binder.RULES[rule], (run,))
+        step.actual["members"]["data"] = {"knob_schema": {"fields": [{"default": True}]}}
+        with pytest.raises(ValueError, match="contradicts"):
+            binder._answers(schema, claim, binder.RULES[rule], (run,))
 
 
 @pytest.mark.parametrize("variant", _RECORDED)

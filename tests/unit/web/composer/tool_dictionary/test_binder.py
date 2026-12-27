@@ -187,8 +187,8 @@ def test_a_tool_with_a_stored_call_needs_the_shared_claim_that_says_why(live: Re
         assert item.duty not in result.missing and item.retained in result.missing
         assert item.retained.surface.member.path in {EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP}
         assert replace(item.duty, surface=item.retained.surface, capability=item.retained.capability) == item.retained
-        assert item.replacements and set(item.replacements) <= set(result.missing)
-        assert {cell.surface for cell in item.replacements} == {item.duty.surface}
+    for scenario in (Scenario.STORED_CALL, Scenario.STORED_REFUSAL, Scenario.STORED_DAMAGE):
+        assert {c.surface for c in result.missing if c.scenario is scenario} == {item.duty.surface for item in result.unsent}
     with pytest.raises(ValueError, match="no shared claim says why a stored call owes less: set_metadata"):
         binder.assess_tool(live, sample_record(live, entry), entry, unsaid, ())
 

@@ -316,4 +316,4 @@ def test_g13_an_assessment_has_no_verdict_field_to_set() -> None:
         "shared_framing",
         "unsent",
     }
-    assert {field.name for field in fields(Exemption)} == {"duty", "retained", "replacements"}
+    assert {field.name for field in fields(Exemption)} == {"duty", "retained"}

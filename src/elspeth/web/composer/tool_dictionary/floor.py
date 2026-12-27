@@ -110,7 +110,7 @@ class CarriedEnvelope:
 class StoredCall:
     """The surface runs a call that was stored when a model sent it. Its caller cannot give it any arguments.
 
-    ``draft_bound`` says that the call runs only on the draft that it was made for. The other calls change a stored file.
+    A saved base must still be current. Without one, only file edits may run after the first draft is saved.
     """
 
     draft_bound: bool
@@ -235,11 +235,11 @@ def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple
         yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("accepted again",)
         if not facts.stored.draft_bound:
             yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("already applied",)
-            yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("another draft",)
-        moved: tuple[str, ...] = ("another draft", "first draft") if facts.stored.draft_bound else ("another file", "no file")
+            yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("first draft",)
+        moved: tuple[str, ...] = ("first draft",) if facts.stored.draft_bound else ("another file", "no file")
         if record.tool.value == "wire_secret_ref":
             moved += ("changed reference", "changed policy")
-        for change in ("refused arguments", *moved):
+        for change in ("refused arguments", "another draft", *moved):
             yield RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, (change,)
         for part in ("proposal", "creation event"):
             yield RequirementKind.REFUSAL, Scenario.STORED_DAMAGE, (part,)
@@ -255,52 +255,6 @@ type Partition = tuple[tuple[ProofCell, ...], tuple[Exemption, ...]]
 
 def partition_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> Partition:
     """The obligations of a tool, and those that do not apply where nobody sends the call."""
-    cells = _every_cell(record, eligibility, facts)
-    stored = {fact.surface for fact in facts if fact.stored is not None}
-    if not stored:
-        return cells, ()
-    if any(surface.member.path is not EntryPath.APPROVAL_REPLAY for surface in stored):
-        raise ValueError(f"only approval replay can run a stored call: {record.tool.value}")
-    unsent = tuple(cell for cell in cells if cell.surface in stored and cell.scenario in _SENT)
-    by_surface = {fact.surface: fact for fact in facts}
-
-    def rule(cell: ProofCell) -> tuple[RequirementKind, Scenario, Address, str]:
-        value = ""
-        if cell.scenario is Scenario.CONSTRAINT:
-            fact = by_surface[cell.surface]
-            layer = cell.subject[0]
-            document = {"semantic": fact.arguments, "model": fact.model_schema, "wire": fact.wire_schema}[layer]
-            assert document is not None
-            value = _constraints(document, layer)[cell.subject]
-        return cell.kind, cell.scenario, cell.subject, value
-
-    sent = {rule(cell): cell for cell in cells if cell.surface.member.path in _MODEL_PATHS and cell.scenario in _SENT}
-    nowhere = sorted({"/".join((cell.scenario, *cell.subject)) for cell in unsent if rule(cell) not in sent})
-    if nowhere:
-        raise ValueError(f"obligations that no surface owes: {record.tool.value}: {len(nowhere)}: {nowhere[:3]}")
-    replacements = {
-        surface: tuple(
-            c
-            for c in cells
-            if c.surface == surface and c.scenario in (Scenario.STORED_CALL, Scenario.STORED_REFUSAL, Scenario.STORED_DAMAGE)
-        )
-        for surface in stored
-    }
-    if not all(replacements.values()):
-        raise ValueError(f"no replacement for a stored call: {record.tool.value}")
-    exemptions = tuple(Exemption(c, sent[rule(c)], replacements[c.surface]) for c in unsent)
-    for item in exemptions:
-        cell = item.retained
-        if cell.scenario is Scenario.CONSTRAINT:
-            fact = by_surface[cell.surface]
-            document = fact.arguments if cell.subject[0] == "semantic" else fact.model_schema
-            if document is None or cell.subject[1:] not in possible_refusals(document):
-                raise ValueError(f"no isolated refusal for {record.tool.value}: {'/'.join(cell.subject)}")
-    left_out = frozenset(unsent)
-    return tuple(cell for cell in cells if cell not in left_out), exemptions
-
-
-def _every_cell(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> tuple[ProofCell, ...]:
     key = (record.registrar, record.kind)
     if key not in MANDATORY_FLOOR:
         raise ValueError("unsupported registrar and tool kind")
@@ -326,7 +280,40 @@ def _every_cell(record: InventoryRecord, eligibility: ToolEligibility, facts: tu
             cells.append(ProofCell(record.tool, row.surface, row.capability, RequirementKind.REACH, Scenario.PARTICIPATION))
     if len(cells) != len(set(cells)) or any(not all(cell.subject) for cell in cells):
         raise ValueError("duplicate or empty obligation subject")
-    return tuple(cells)
+
+    stored = {fact.surface for fact in facts if fact.stored is not None}
+    if not stored:
+        return tuple(cells), ()
+    if any(surface.member.path is not EntryPath.APPROVAL_REPLAY for surface in stored):
+        raise ValueError(f"only approval replay can run a stored call: {record.tool.value}")
+    unsent = tuple(cell for cell in cells if cell.surface in stored and cell.scenario in _SENT)
+
+    def rule(cell: ProofCell) -> tuple[RequirementKind, Scenario, Address, str]:
+        value = ""
+        if cell.scenario is Scenario.CONSTRAINT:
+            fact = by_surface[cell.surface]
+            layer = cell.subject[0]
+            document = {"semantic": fact.arguments, "model": fact.model_schema, "wire": fact.wire_schema}[layer]
+            assert document is not None
+            value = _constraints(document, layer)[cell.subject]
+        return cell.kind, cell.scenario, cell.subject, value
+
+    sent = {rule(cell): cell for cell in cells if cell.surface.member.path in _MODEL_PATHS and cell.scenario in _SENT}
+    nowhere = sorted({"/".join((cell.scenario, *cell.subject)) for cell in unsent if rule(cell) not in sent})
+    if nowhere:
+        raise ValueError(f"obligations that no surface owes: {record.tool.value}: {len(nowhere)}: {nowhere[:3]}")
+    if stored - {c.surface for c in cells if c.scenario is Scenario.STORED_CALL}:
+        raise ValueError(f"no replacement for a stored call: {record.tool.value}")
+    exemptions = tuple(Exemption(c, sent[rule(c)]) for c in unsent)
+    for item in exemptions:
+        cell = item.retained
+        if cell.scenario is Scenario.CONSTRAINT:
+            fact = by_surface[cell.surface]
+            document = fact.arguments if cell.subject[0] == "semantic" else fact.model_schema
+            if document is None or cell.subject[1:] not in possible_refusals(document):
+                raise ValueError(f"no isolated refusal for {record.tool.value}: {'/'.join(cell.subject)}")
+    left_out = frozenset(unsent)
+    return tuple(cell for cell in cells if cell not in left_out), exemptions
 
 
 def _validate_binding(record: InventoryRecord, binding: Binding, claims: set[ClaimRef]) -> None:

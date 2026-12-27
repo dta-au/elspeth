@@ -181,6 +181,7 @@ claims:
       tests/unit/web/composer/tool_dictionary/test_approval_cases.py::test_seeded_invalid_metadata_terminalizes_once.
       Acceptance checks that the tool is still eligible:
       tests/unit/web/sessions/routes/composer/test_proposal_accept_tool_eligibility.py::test_accept_rejects_ineligible_stored_tool_without_dispatch.
+      A file edit requires the same saved draft, but an edit proposed before any draft can run after the first draft is saved.
       A graph edit requires the same base, including when there was no draft:
       tests/unit/web/sessions/routes/composer/test_proposal_stale_base.py::test_stale_base_has_named_refusal_and_remains_rejectable and
       tests/unit/web/sessions/routes/composer/test_proposal_accept_terminal_refusal.py::test_graph_change_staged_before_any_state_is_refused_as_stale_before_it_runs.

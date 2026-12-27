@@ -219,11 +219,10 @@ class ProofCell:
 
 @dataclass(frozen=True, slots=True)
 class Exemption:
-    """A duty retained on a model path and the evidence required instead at acceptance."""
+    """A duty retained on a model path instead of at acceptance."""
 
     duty: ProofCell
     retained: ProofCell
-    replacements: tuple[ProofCell, ...]
 
 
 @dataclass(frozen=True, slots=True)

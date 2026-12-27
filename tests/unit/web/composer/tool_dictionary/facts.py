@@ -6,6 +6,7 @@ import json
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import fields, is_dataclass
+from functools import lru_cache
 from types import NoneType, UnionType
 from typing import (
     Annotated,
@@ -58,7 +59,6 @@ from elspeth.web.composer.tools._common import ToolResultPayload
 from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES
 from elspeth.web.composer.tools._generation_schema_response import (
     PLUGIN_SCHEMA_RESPONSE_CONTRACT,
-    PluginSchemaWire,
     SchemaSecretRequirementWire,
 )
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME, should_augment_with_plugin_schemas
@@ -72,7 +72,7 @@ from elspeth.web.sessions.schemas import AcceptProposalRequest, CompositionPropo
 
 type _Path = tuple[str, ...]
 _MCP_TRANSPORT = (("isError",), ("content", "*", "type"), ("content", "*", "text"))
-PLANNER_SCHEMA_FORMS = (PluginSchemaWire.__required_keys__, frozenset(field.name for field in fields(PlannerPluginContract)))
+PLANNER_SCHEMA_KEYS = frozenset(field.name for field in fields(PlannerPluginContract))
 
 # The planner names the information of a call by its arguments. Only the reads of one file need an argument for that, and
 # the others do not look at it.
@@ -194,16 +194,14 @@ def _can_be_null(kind: Any) -> bool:
 
 
 def _shape(
-    kind: Any, active: AbstractSet[Any] = frozenset(), *, plain: set[_Path] | None = None, path: _Path = ()
+    kind: Any, active: AbstractSet[Any] = frozenset(), *, scalars: set[_Path] | None = None, path: _Path = ()
 ) -> dict[_Path, Presence]:
     """The positions below a value of one owned type. Nobody promises what plain JSON contains, so it has none."""
 
     def child(hint: Any, *way: str) -> dict[_Path, Presence]:
-        return _shape(hint, active, plain=plain, path=(*path, *way))
+        return _shape(hint, active, scalars=scalars, path=(*path, *way))
 
     if kind in (JsonValue, Any, object):
-        if plain is not None:
-            plain.add(path)
         return {}
     if isinstance(kind, TypeAliasType):
         return child(kind.__value__)
@@ -212,13 +210,12 @@ def _shape(
         return child(inner[0])
     if _is_union(kind):
         return _either([child(branch) for branch in inner if branch is not NoneType])
-    if origin is Literal:
+    if origin is Literal or (isinstance(kind, type) and issubclass(kind, (str, int, float, NoneType))):
+        if scalars is not None:
+            scalars.add(path)
         return {}
     if origin in (list, dict, frozenset, Mapping, Sequence, FrozenItems):
-        members = child(inner[-1], "*")
-        if plain is not None and origin in (dict, Mapping) and not members:
-            plain.add((*path, "*"))
-        return _below(members, "*")
+        return _below(child(inner[-1], "*"), "*")
     if origin is tuple:
         return _below(_either([child(member, "*") for member in inner if member is not Ellipsis]), "*")
     if not isinstance(kind, type) or kind in active:
@@ -226,7 +223,7 @@ def _shape(
     found: dict[_Path, Presence] = {}
     for key, hint, always in _members(kind):
         found[(key,)] = Presence.ALWAYS if always and not _can_be_null(hint) else Presence.OPTIONAL
-        found.update(_below(_shape(hint, {*active, kind}, plain=plain, path=(*path, key)), key))
+        found.update(_below(_shape(hint, {*active, kind}, scalars=scalars, path=(*path, key)), key))
     return found
 
 
@@ -262,21 +259,28 @@ def _answer_type(contract: ResponseContract) -> Any:
     return written
 
 
-def plain_json_count(name: str) -> int | None:
-    """Distinct open positions in the tool's own answers, including state for session tools."""
+@lru_cache(maxsize=256)
+def scalar_paths(name: str, projection: str, staged: bool) -> frozenset[_Path]:
+    """Positions whose owner promises a scalar, including items of typed lists and maps."""
+    scalars: set[_Path] = set()
     if name in SESSION_TOOL_RESPONSES:
-        answers = SESSION_TOOL_RESPONSES[name]
-    elif name in _DECLARATIONS_BY_NAME:
-        contract = _DECLARATIONS_BY_NAME[name].response_contract
-        if contract is None:
-            return None
-        answers = (*contract.success, *contract.failure) if isinstance(contract, MutationResponseContract) else (_answer_type(contract),)
+        for response in SESSION_TOOL_RESPONSES[name]:
+            _shape(response, scalars=scalars)
     else:
-        return None
-    plain: set[_Path] = set()
-    for answer in answers:
-        _shape(answer, plain=plain)
-    return len(plain)
+        contract = _DECLARATIONS_BY_NAME[name].response_contract
+        assert contract is not None
+        if isinstance(contract, MutationResponseContract):
+            for model in contract.success:
+                _shape(model, scalars=scalars, path=("data",))
+        elif projection == "planner" and contract is PLUGIN_SCHEMA_RESPONSE_CONTRACT:
+            _shape(PlannerPluginContract, scalars=scalars, path=("data",))
+        else:
+            _shape(_answer_type(contract), scalars=scalars, path=("data",))
+        if staged:
+            _shape(_ProposalPayload, scalars=scalars, path=("data",))
+    if projection == "mcp":
+        _shape(CompositionStatePayload, scalars=scalars, path=("state",))
+    return frozenset(scalars)
 
 
 def _data_leaves(tool: ToolDeclaration) -> dict[_Path, Presence]:
@@ -352,8 +356,7 @@ def _result_leaves(
     if path in (EntryPath.WEB, EntryPath.PLANNER):
         envelope = AdmittedDiscoveryPayload if tool.kind is ToolKind.DISCOVERY else ToolResultPayload
         if path is EntryPath.PLANNER and tool.response_contract is PLUGIN_SCHEMA_RESPONSE_CONTRACT:
-            compact = {("data",): Presence.ALWAYS, **_below(_shape(PlannerPluginContract), "data")}
-            data = _either([data, compact])
+            data = {("data",): Presence.ALWAYS, **_below(_shape(PlannerPluginContract), "data")}
         projections[path.value] = {**_envelope_leaves(tool, envelope, surface.lifecycle, wire=True), **data}
         carried.append(CarriedEnvelope(path.value, _nested_on_wire(envelope)))
     elif path is EntryPath.MCP:
@@ -407,7 +410,11 @@ def _session_facts(record: InventoryRecord, surface: SurfaceKey) -> SurfaceFacts
 
 
 def accept_request_fields() -> tuple[tuple[str, str], ...]:
-    """Public inputs of the route and its dependencies, preserving duplicates."""
+    """Declared inputs of the accept route and its dependencies, preserving duplicates.
+
+    This cannot see direct Request reads or another route. Every acceptance recorder must compare
+    the stored arguments with those delivered to the tool.
+    """
     (route,) = (
         route
         for route in proposals.router.routes

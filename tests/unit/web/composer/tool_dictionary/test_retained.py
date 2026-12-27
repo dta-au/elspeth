@@ -1,6 +1,7 @@
 """A check moved to a model call still needs a refusal that identifies the rule."""
 
 import json
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from elspeth.web.sessions.schemas import AcceptProposalRequest
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.tool_dictionary import binder, claim_rules, facts
 from tests.unit.web.composer.tool_dictionary.claim_rules import Facet
-from tests.unit.web.composer.tool_dictionary.claim_samples import sample_claim, sample_record
+from tests.unit.web.composer.tool_dictionary.claim_samples import rewritten, sample_claim, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs
 from tests.unit.web.composer.tool_dictionary.observations import ReturnedObservation
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -215,6 +216,8 @@ def test_acceptance_outcomes_have_separate_duties(live: RegistrarSnapshot) -> No
         changes = {c.subject[0] for c in tool.floor if c.scenario is Scenario.STORED_CALL}
         refusals = {c.subject[0] for c in tool.floor if c.scenario is Scenario.STORED_REFUSAL}
         assert "accepted again" in changes
+        assert "another draft" in refusals and "another draft" not in changes
+        assert ("first draft" in changes) is (name in {"delete_blob", "update_blob"})
         assert ("already applied" in changes) is (name in {"delete_blob", "update_blob"})
         assert ("first draft" in refusals) is (name in {"set_metadata", "wire_secret_ref"})
         assert refusals & {"changed reference", "changed policy"} == (
@@ -222,16 +225,52 @@ def test_acceptance_outcomes_have_separate_duties(live: RegistrarSnapshot) -> No
         )
 
 
+@pytest.mark.parametrize(
+    ("name", "bad"),
+    [("set_metadata", {"patch": {"name": 2}}), ("delete_blob", {"blob_id": 2}), ("remove_node", {"id": 2, "extra": 1})],
+)
+def test_replay_constraints_object_without_credit(live: RegistrarSnapshot, grammar: tuple[Run, ...], name: str, bad: dict) -> None:
+    tool = _tool(live, name)
+    base = next(r for r in grammar if (r.ref.case_id, r.ref.variant_id) == ("read", "direct.audited"))
+    surface = next(f.surface for f in tool.facts if f.stored)
+    claim = sample_claim(tool.record.tool, "constraint", (), ())
+    step = replace(base.steps[0], received=bad, admitted=bad)
+    run = replace(base, surface=surface, ref=replace(base.ref, tool=tool.record.tool), steps=(step,))
+    with pytest.raises(ValueError, match="admitted a call that breaks"):
+        binder._answers(tool, claim, binder.RULES["constraint"], (run,))
+    if name == "set_metadata":
+        valid = {"patch": {"name": "New"}}
+        good = replace(run, steps=(replace(step, received=valid, admitted=valid),))
+        assert not binder._answers(tool, claim, binder.RULES["constraint"], (good,))
+
+
+def test_pending_proposal_never_shows_admission(live: RegistrarSnapshot, grammar: tuple[Run, ...]) -> None:
+    tool = _tool(live, "set_metadata")
+    base = next(r for r in grammar if (r.ref.case_id, r.ref.variant_id) == ("read", "web.none"))
+    surface = next(f.surface for f in tool.facts if f.surface.member == base.surface.member and f.surface.lifecycle.value == "stage")
+    step = replace(deepcopy(base.steps[0]), received={"patch": {"name": "New"}}, admitted=None)
+    members = step.actual["members"]
+    members["success"] = False
+    del members["data"]
+    members["validation"]["errors"] = [
+        {"component": "rejected_mutation", "message": "wait", "severity": "high", "error_code": "approval_proposal_pending"}
+    ]
+    run = replace(base, surface=surface, ref=replace(base.ref, tool=tool.record.tool), steps=(step,))
+    assert step.refusal == "approval_proposal_pending"
+    claim = sample_claim(tool.record.tool, "constraint", (), ())
+    assert not binder._answers(tool, claim, binder.RULES["constraint"], (run,))
+
+
 def test_map_positions_follow_values() -> None:
     for sources in ({"sales": {"plugin": "csv"}}, [{"plugin": "csv"}]):
         assert claim_rules._position({"sources": sources}, ("sources", "*", "plugin")) == ["csv"]
 
 
-def test_planner_schema_accepts_both_writer_forms(live: RegistrarSnapshot, grammar: tuple[Run, ...]) -> None:
+def test_planner_schema_matches_the_projection_of_the_full_record(live: RegistrarSnapshot, grammar: tuple[Run, ...]) -> None:
     tool = _tool(live, "get_plugin_schema")
     run = next(r for r in grammar if (r.ref.case_id, r.ref.variant_id) == ("read", "planner.none"))
     (step,) = run.steps
-    state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+    state = CompositionState.from_dict(deepcopy(dict(step.before)))
     result = ToolResult(
         success=True,
         updated_state=state,
@@ -241,31 +280,81 @@ def test_planner_schema_accepts_both_writer_forms(live: RegistrarSnapshot, gramm
     )
     call = pipeline_planner._ParsedToolCall("schema", tool.name, "{}", ReceivedToolArguments({}))
     compact = json.loads(pipeline_planner._serialize_provider_discovery_result(call=call, result=result))
-    full = json.loads(pipeline_planner.serialize_admitted_discovery_result(pipeline_planner.admit_discovery_result(tool.name, result)))
+    admitted = pipeline_planner.admit_discovery_result(tool.name, result)
+    full = json.loads(pipeline_planner.serialize_admitted_discovery_result(admitted))
     assert "plugin_id" in compact["data"] and "plugin_id" not in full["data"]
+    evidence = deepcopy(dict(step.evidence))
+    rewritten(evidence, "settled", json.dumps(pipeline_planner._AuditedDiscoveryResult(result, admitted).to_dict()))
+    claim = sample_claim(tool.record.tool, "carried_unchanged", (), ())
 
     def check(answer: dict) -> None:
         block = {"role": "tool", "call_id": step.call_id, "text": json.dumps(answer)}
         changed = replace(
             step,
+            evidence=evidence,
             actual={"kind": "returned", "members": {**step.actual["members"], "data": full["data"]}},
             wire={**step.wire, "blocks": [block]},
         )
-        binder._check_positions(tool, replace(run, ref=replace(run.ref, tool=tool.record.tool), steps=(changed,)))
+        observed = replace(run, ref=replace(run.ref, tool=tool.record.tool), steps=(changed,))
+        binder._check_positions(tool, observed)
+        answers = binder._answers(tool, claim, binder.RULES["carried_unchanged"], (observed,))
+        assert {cell.subject for _, cell in answers} == {("result",), ("planner",)}
 
-    check(full)
     check(compact)
+    with pytest.raises(ValueError, match="record differs at data"):
+        check({**compact, "data": {**compact["data"], "plugin_id": "other"}})
+    with pytest.raises(ValueError, match="planner schema"):
+        check(full)
     with pytest.raises(ValueError, match="planner schema"):
         check({**full, "data": {**full["data"], **compact["data"]}})
+    for fact in tool.facts:
+        if fact.surface.member.path is EntryPath.PLANNER:
+            assert {
+                leaf.path[1]
+                for leaf in fact.result_leaves
+                if leaf.projection == "planner" and leaf.path[:1] == ("data",) and len(leaf.path) == 2
+            } == compact["data"].keys()
     assert {
         leaf.path for f in tool.facts for leaf in f.result_leaves if leaf.path == ("data", "schema_hash") and leaf.projection != "planner"
     } == set()
 
 
-def test_plain_json_counts_exclude_maps_with_typed_children() -> None:
-    assert facts.plain_json_count("get_plugin_schema") == 2
-    assert facts.plain_json_count("preview_pipeline") == 0
-    assert facts.plain_json_count("set_source") == 0
-    assert facts.plain_json_count("list_models") == 1
-    assert facts.plain_json_count("new_session") > 0
-    assert facts.plain_json_count("request_advisor_hint") is None
+@pytest.mark.parametrize(
+    ("name", "data", "path"),
+    [
+        ("get_audit_info", {"summary": {"more": 1}}, "data/summary"),
+        ("get_audit_info", {"summary": [{"more": 1}]}, "data/summary"),
+        ("list_composer_blobs", {"blobs": [{"blob_id": {"path": "a"}}]}, "data/blobs/\\*/blob_id"),
+    ],
+)
+def test_a_scalar_has_no_children(live: RegistrarSnapshot, grammar: tuple[Run, ...], name: str, data: dict, path: str) -> None:
+    tool = _tool(live, name)
+    run = deepcopy(next(r for r in grammar if (r.ref.case_id, r.ref.variant_id) == ("read", "direct.default")))
+    run.steps[0].actual["members"]["data"] = data
+    with pytest.raises(ValueError, match=path):
+        binder._check_positions(tool, replace(run, ref=replace(run.ref, tool=tool.record.tool)))
+
+
+def test_unnamed_fields_in_results_state_and_record(live: RegistrarSnapshot, grammar: tuple[Run, ...]) -> None:
+    tool = _tool(live, "get_expression_grammar")
+    run = deepcopy(next(r for r in grammar if (r.ref.case_id, r.ref.variant_id) == ("read", "mcp")))
+    step = run.steps[0]
+    step.actual["members"]["more"] = 1
+    with pytest.raises(ValueError, match="more"):
+        binder._check_positions(tool, run)
+    del step.actual["members"]["more"]
+    block = next(b for b in step.wire["blocks"] if b["call_id"] == step.call_id)
+    body = step.answer()
+    body["state"]["more"] = 1
+    block["text"] = json.dumps(body)
+    with pytest.raises(ValueError, match="state/more"):
+        binder._check_positions(tool, run)
+
+    run = deepcopy(next(r for r in grammar if (r.ref.case_id, r.ref.variant_id) == ("read", "direct.audited")))
+    evidence = dict(run.steps[0].evidence)
+    record = json.loads(evidence["settled"]["canonical"])
+    record["validation"]["more"] = 1
+    rewritten(evidence, "settled", json.dumps(record))
+    claim = sample_claim(tool.record.tool, "carried_unchanged", (), ())
+    with pytest.raises(ValueError, match="validation"):
+        binder._answers(tool, claim, binder.RULES["carried_unchanged"], (run,))

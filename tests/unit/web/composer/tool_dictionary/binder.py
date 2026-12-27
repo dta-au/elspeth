@@ -13,7 +13,7 @@ import ast
 import json
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from itertools import chain, zip_longest
 from pathlib import Path
 from types import MappingProxyType
@@ -68,6 +68,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     SharedDocument,
     StatedError,
 )
+from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from tests.unit.web.composer.tool_dictionary.claim_rules import (
     FAILED,
@@ -82,7 +83,7 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
     failed_as_stated,
 )
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, decode_runs, same, wrong_form
-from tests.unit.web.composer.tool_dictionary.facts import PLANNER_SCHEMA_FORMS, surface_facts
+from tests.unit.web.composer.tool_dictionary.facts import PLANNER_SCHEMA_KEYS, scalar_paths, surface_facts
 from tests.unit.web.composer.tool_dictionary.grammar_rules import GRAMMAR_RULES
 from tests.unit.web.composer.tool_dictionary.metadata_rules import METADATA_RULES
 from tests.unit.web.composer.tool_dictionary.observations import Missing
@@ -197,6 +198,7 @@ def _check_receipts(run: Run) -> None:
 
 # A call that returned, one that the tool refused, and one that was no call at all. A crash is none of them.
 _OUTCOMES = frozenset({"returned", "raised", "refused-frame"})
+_RESULT_FIELDS = frozenset(field.name for field in fields(ToolResult))
 # Only these parts of a recorded call may be empty. ``_missing_parts`` says of each where it is.
 _MAY_BE_EMPTY = frozenset(
     {
@@ -685,6 +687,13 @@ type _Answers = dict[tuple[ObservationRef, ProofCell], frozenset[str]]
 
 def _answers(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, runs: tuple[Run, ...]) -> _Answers:
     """Every approved run is asked, so that a run which contradicts the claim cannot be left out of it."""
+    if rule.check is constraint:
+        # A stored call can contradict its schema but cannot earn credit for sending arguments.
+        for cell in tool.unsent:
+            if cell.scenario is Scenario.CONSTRAINT:
+                for run in runs:
+                    if _speaks_for(run, cell):
+                        _shows(tool, claim, rule, run, cell)
     cells = _claimed(tool, claim, rule)
     asked = {(run.ref, cell): _shows(tool, claim, rule, run, cell) for cell in cells for run in runs if _speaks_for(run, cell)}
     return {key: shown for key, shown in asked.items() if shown}
@@ -728,18 +737,22 @@ def _check_silence(tool: _Tool, claim: ReviewedClaim, answers: _Answers) -> None
                 raise ValueError(f"a run {fault}: {tool.name}/{claim.id}: {case.id}/{run.variant_id}")
 
 
-def _unnamed(value: Any, named: frozenset[tuple[str, ...]], way: tuple[str, ...]) -> set[tuple[str, ...]]:
-    """The places of a value that no fact names. A place with nothing named below it holds plain JSON of any form."""
+def _unnamed(
+    value: Any, named: frozenset[tuple[str, ...]], way: tuple[str, ...], scalars: frozenset[tuple[str, ...]] = frozenset()
+) -> set[tuple[str, ...]]:
+    """Only a typed collection or open JSON can hold children beyond the named keys."""
     below = {path[len(way)] for path in named if len(path) > len(way) and path[: len(way)] == way}
     if not below:
+        return {way} if way in scalars and isinstance(value, (dict, list)) else set()
+    if value is None:
         return set()
-    if type(value) is list or (type(value) is dict and below == {"*"}):
+    if below == {"*"} and isinstance(value, (list, dict)):
         members = value if isinstance(value, list) else value.values()
-        return {place for member in members for place in _unnamed(member, named, (*way, "*"))}
+        return {place for member in members for place in _unnamed(member, named, (*way, "*"), scalars)}
     if type(value) is not dict:
-        return set()
+        return {way}
     lost = {(*way, key) for key in value.keys() - below}
-    return lost.union(*(_unnamed(value[key], named, (*way, key)) for key in value.keys() & below))
+    return lost.union(*(_unnamed(value[key], named, (*way, key), scalars) for key in value.keys() & below))
 
 
 def _check_positions(tool: _Tool, run: Run) -> None:
@@ -748,14 +761,19 @@ def _check_positions(tool: _Tool, run: Run) -> None:
         if fact.surface != run.surface:
             continue
         for projection in {leaf.projection for leaf in fact.result_leaves} - {"approval"}:
-            named = frozenset(leaf.path for leaf in fact.result_leaves if leaf.projection == projection and leaf.path[0] == "data")
+            scalars = scalar_paths(tool.name, projection, fact.surface.lifecycle is Lifecycle.STAGE)
+            named = frozenset(leaf.path for leaf in fact.result_leaves if leaf.projection == projection)
+            named |= {p for envelope in fact.carried if envelope.projection == projection for p in envelope.paths}
+            named |= {p for p in scalars if p[-1:] == ("*",)}
             for number, step in enumerate(run.steps, 1):
                 product = step.product(projection) if step.succeeded else {}
                 if step.succeeded and projection == "planner" and tool.name == "get_plugin_schema":
                     data = product.get("data")
-                    if not isinstance(data, dict) or data.keys() not in PLANNER_SCHEMA_FORMS:
+                    if not isinstance(data, dict) or data.keys() != PLANNER_SCHEMA_KEYS:
                         raise ValueError(f"unknown planner schema answer: {run.ref}: call {number}")
-                lost = _unnamed(product["data"], named, ("data",)) if "data" in product else set()
+                lost = {p for key in ("data", "state") if key in product for p in _unnamed(product[key], named, (key,), scalars)}
+                if projection == "result" and step.succeeded:
+                    lost.update((key,) for key in step.actual["members"].keys() - _RESULT_FIELDS)
                 if lost:
                     place = f"{run.ref.tool.value}/{run.ref.case_id}/{run.ref.variant_id}: call {number}"
                     raise ValueError(f"the answer has what no fact names: {place}: {sorted('/'.join(path) for path in lost)}")
