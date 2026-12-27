@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, TypedDict
 
@@ -763,6 +763,33 @@ PUBLIC_EXPORT_NODE_REBIND_GUIDANCE = (
 # which would also strip unrelated plugin keys named ``blobs`` at any depth.
 _PUBLIC_SOURCE_BLOB_ENTRY_KEYS = frozenset({"blobs"})
 _PUBLIC_SOURCE_LINKAGE_KEYS = frozenset({"blob_ref", "blob_id"}) | _PUBLIC_SOURCE_BLOB_ENTRY_KEYS
+
+type _OptionValue = None | bool | int | float | str | Mapping[str, _OptionValue] | tuple[_OptionValue, ...] | list[_OptionValue]
+
+
+def uploaded_file_options(state: CompositionState) -> dict[tuple[str, str], list[str]]:
+    """Find file markers before library publication, including beneath keys omitted from export."""
+
+    def paths(value: _OptionValue, path: str) -> Iterator[str]:
+        if isinstance(value, Mapping):
+            if path and "blob_ref" in value:
+                yield path
+                return
+            for key, child in value.items():
+                # Authoring records belong to the server only at the option root.
+                if not path and key in AUTHORING_METADATA_OPTION_KEYS:
+                    continue
+                yield from paths(child, f"{path}.{key}" if path else key)
+        elif isinstance(value, (tuple, list)):
+            for index, item in enumerate(value):
+                yield from paths(item, f"{path}[{index}]")
+
+    components = (
+        *(("source", name, source.options) for name, source in state.sources.items()),
+        *(("step", node.id, node.options) for node in state.nodes),
+        *(("output", output.name, output.options) for output in state.outputs),
+    )
+    return {(kind, name): found for kind, name, options in components if (found := sorted(paths(options, "")))}
 
 
 def public_export_redaction(state: CompositionState) -> PublicExportRedaction:

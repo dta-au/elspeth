@@ -182,7 +182,7 @@ def _build_integration_seam_prompt(file_path: Path, template: str, context: str)
         "    - Fix: State machine pattern or builder pattern\n"
         "\n"
         "Analysis Strategy:\n"
-        "- [ ] Read CLAUDE.md to understand subsystem boundaries\n"
+        "- [ ] Read docs/architecture/adr/006-layer-dependency-remediation.md to understand layer boundaries\n"
         "- [ ] Identify what subsystem the target file belongs to\n"
         "- [ ] Map imports to understand integration points\n"
         "- [ ] Search for similar type names across boundaries (Levenshtein distance < 3)\n"

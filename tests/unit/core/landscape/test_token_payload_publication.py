@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import Connection, Insert, event, select
+from sqlalchemy import Connection, Insert, event, insert, select
 from sqlalchemy.engine import ExecutionContext
 
 from elspeth.contracts import Determinism, NodeType, RoutingMode, Row, Token
@@ -19,6 +20,7 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.payload_dependencies import PayloadDependencyError
 from elspeth.contracts.payload_identity import PayloadUnregisteredError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -34,17 +36,21 @@ from elspeth.core.landscape.schema import (
     payload_associations_table,
     payload_attempts_table,
     payload_audit_events_table,
+    payload_claims_table,
     payload_declarations_table,
     payload_publications_table,
     rows_table,
+    run_attributions_table,
     run_coordination_events_table,
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from tests.fixtures.landscape import make_factory
 from tests.unit.core.landscape.test_quarantine_ingest import _Harness, _ingest
+from tests.unit.core.payload_ledger.test_inspection import _admit
 from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 
 _SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -62,7 +68,12 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 def _factory(
-    db: LandscapeDB, tmp_path: Path, *, determinism: Determinism = Determinism.IO_READ, expand_plugin: str = "split"
+    db: LandscapeDB,
+    tmp_path: Path,
+    *,
+    determinism: Determinism = Determinism.IO_READ,
+    expand_plugin: str = "split",
+    policy: RunPayloadPolicy | None = None,
 ) -> tuple[RecorderFactory, RunPayloadStore, CoordinationToken]:
     graph = ExecutionGraph()
     graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="csv")
@@ -79,7 +90,9 @@ def _factory(
     graph.add_edge("collect", "read", label="continue")
     graph.add_edge("coalesce", "read", label="continue")
     graph.add_edge("source", "sink_bad", label="__quarantine__", mode=RoutingMode.DIVERT)
-    context = staged(db, tmp_path)
+    context = (
+        staged(db, tmp_path) if policy is None else RunPayloadContext.stage(db, root=tmp_path / "payload", run_id="a-run", policy=policy)
+    )
     leader = promoted(context)
     active = context.activate(token=leader, dependencies=PayloadDependencyPlan.from_graph(graph))
     factory = make_factory(db, payload_store=active)
@@ -103,6 +116,22 @@ def _factory(
             coordination_token=leader,
         )
     return factory, active, leader
+
+
+def _attribute(db: LandscapeDB, run_id: str, user_id: str) -> None:
+    with db.write_connection() as conn:
+        conn.execute(
+            insert(run_attributions_table).values(
+                run_id=run_id,
+                recorded_at=datetime.now(UTC),
+                initiated_by_user_id=user_id,
+                auth_provider_type="local",
+            )
+        )
+
+
+def _web_policy(user_id: str) -> RunPayloadPolicy:
+    return replace(RunPayloadPolicy.for_storage(shared=False), read_user_id=user_id, read_auth_provider_type="local")
 
 
 def _claim(factory: RecorderFactory, leader: CoordinationToken, ref: str) -> tuple[Row, Token, TokenWorkItem]:
@@ -269,6 +298,88 @@ class SourcePublicationCases:
         assert (evidence["run_id"], evidence["row_id"], evidence["owner_table"]) == (leader.run_id, "row", "rows")
         assert evidence["failure"] == failure
         assert evidence["references"] == [{"kind": "scalar", "node_id": "read", "field": "blob_ref", "index": None, "limit": None}]
+
+    def test_web_user_row_reference_scope_matches_an_unknown_reference(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        foreign = _admit(ledger_db, tmp_path / "payload", "owner-run", _BLOB)
+        _attribute(ledger_db, "owner-run", "owner")
+        factory, active, leader = _factory(ledger_db, tmp_path, policy=_web_policy("reader"))
+        _attribute(ledger_db, leader.run_id, "reader")
+        own = active.store(b"current run content")
+        journal_content = b"current run journal content"
+        journal = sha256(journal_content).hexdigest()
+        active.journal_hold(refs=(), supplied=(journal_content,))
+        unknown = sha256(b"not registered").hexdigest()
+
+        def publish(row_id: str, index: int, ref: str) -> None:
+            factory.data_flow.create_row_with_token(
+                "source",
+                index,
+                {"blob_ref": ref},
+                row_id=row_id,
+                token_id=f"token-{index}",
+                source_row_index=index,
+                ingest_sequence=index,
+                coordination_token=leader,
+            )
+
+        with patch.object(files, "verify_member", wraps=files.verify_member) as verifications:
+            publish("foreign-row", 0, foreign)
+            publish("unknown-row", 1, unknown)
+            publish("own-row", 2, own)
+            publish("journal-row", 3, journal)
+        assert foreign not in [call.args[2].sha256 for call in verifications.call_args_list]
+
+        with ledger_db.read_only_connection() as conn:
+            reader_claim = conn.scalar(
+                select(payload_claims_table.c.attempt_id).where(
+                    payload_claims_table.c.namespace == active.binding.namespace,
+                    payload_claims_table.c.sha256 == foreign,
+                    payload_claims_table.c.holder_id == active.run_id,
+                )
+            )
+            refusals = {row.sha256: row for row in conn.execute(_REFUSALS)}
+        assert reader_claim is None
+        assert set(refusals) == {foreign, unknown}
+        evidence = []
+        for digest in (foreign, unknown):
+            item = json.loads(refusals[digest].evidence_json)
+            for field in ("row_id", "owner_key", "envelope_sha256"):
+                item[field] = "<row>"
+            evidence.append(item)
+        assert evidence[0] == evidence[1]
+        assert evidence[0]["failure"] == "unregistered_payload"
+        assert ("own-row", '["scalar","read","blob_ref",null]', own, True, 0) in _roles(ledger_db)
+        assert ("journal-row", '["scalar","read","blob_ref",null]', journal, True, 0) in _roles(ledger_db)
+
+    def test_web_user_row_reference_scope_queries_a_digest_once(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        permitted = _admit(ledger_db, tmp_path / "payload", "owner-run", _BLOB)
+        _attribute(ledger_db, "owner-run", "reader")
+        factory, _active, leader = _factory(ledger_db, tmp_path, policy=_web_policy("reader"))
+        statements: list[str] = []
+
+        def record_statement(_conn, _cursor, statement, _parameters, _context, _many) -> None:
+            if "payload_claims" in statement and "run_attributions" in statement:
+                statements.append(statement)
+
+        event.listen(ledger_db.engine, "before_cursor_execute", record_statement)
+        try:
+            for index in range(5):
+                factory.data_flow.create_row_with_token(
+                    "source",
+                    index,
+                    {"blob_ref": permitted},
+                    row_id=f"row-{index}",
+                    token_id=f"token-{index}",
+                    source_row_index=index,
+                    ingest_sequence=index,
+                    coordination_token=leader,
+                )
+        finally:
+            event.remove(ledger_db.engine, "before_cursor_execute", record_statement)
+
+        assert len(statements) == 1
+        assert " IN (" in statements[0]
+        assert len([role for role in _roles(ledger_db) if role[1] == '["scalar","read","blob_ref",null]']) == 5
 
     def test_refusal_is_fixed_for_the_row_but_not_for_another(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)

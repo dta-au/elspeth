@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import select
 from tests.fixtures.landscape import make_factory, register_test_node
 from tests.testcontainer.core import test_payload_arbitration_postgres as postgres
+from tests.unit.core.payload_ledger.test_plugin_access import _assert_web_user_scope
 from tests.unit.core.payload_ledger.test_runtime import RuntimeCases, promoted, staged
 
 from elspeth.contracts.enums import NodeType
@@ -24,6 +25,9 @@ postgres_url = postgres.postgres_url
 
 
 class TestPostgresRuntime(RuntimeCases):
+    def test_plugin_port_applies_web_user_scope(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        _assert_web_user_scope(ledger_db, tmp_path / "payloads")
+
     def test_operation_lock_precedes_attempt_admission(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         context = staged(ledger_db, tmp_path)
         token = promoted(context)

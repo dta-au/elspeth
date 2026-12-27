@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -41,6 +41,7 @@ from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import CompositionStateRecord
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.unit.web.execution.test_service import _worker_args
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -402,6 +403,7 @@ def _run_admission(
     raised: BaseException | None = None
     with (
         ExitStack() as resume_patches,
+        patch.object(type(session_service), "list_user_blob_content_hashes", AsyncMock(return_value=frozenset()), create=True),
         patch("elspeth.web.execution.service.Orchestrator") as mock_orchestrator,
         patch("elspeth.web.execution.service.load_settings_from_config_dict") as mock_load,
         patch("elspeth.web.execution.service.open_landscape_db") as mock_open_landscape,
@@ -440,7 +442,7 @@ def _run_admission(
                     str(run_id or uuid4()),
                     pipeline_yaml,
                     threading.Event(),
-                    session_operation_lease=lease,
+                    **_worker_args(lease),
                     resume_existing=resume_existing,
                 )
             except Exception as exc:

@@ -9,7 +9,7 @@ ADR-023 documents why ELSPETH-specific invariants like this remain custom
 Python analyzer rules instead of CodeQL/Semgrep/ast-grep queries:
 docs/architecture/adr/023-custom-python-ci-analyzer.md
 
-Enforces ELSPETH's data manifesto (see CLAUDE.md):
+Enforces ELSPETH's data manifesto (see docs/guides/data-trust-and-error-handling.md):
 - Tier 1 (Audit Database): Full trust - crash on any anomaly
 - Tier 2 (Pipeline Data): Elevated trust - expect types, wrap operations on values
 - Tier 3 (External Data): Zero trust - validate at boundary, coerce where possible
@@ -331,7 +331,7 @@ RULES: dict[str, dict[str, Any]] = {
     "L1": {
         "name": "upward-import",
         "description": "Import from a higher layer violates the dependency hierarchy (contracts→core→engine→plugins)",
-        "remediation": "Move code down, extract primitives, or restructure caller (see CLAUDE.md Layer Dependency Rules)",
+        "remediation": "Move code down, extract primitives, or restructure caller (see docs/architecture/adr/006-layer-dependency-remediation.md)",
     },
     # =========================================================================
     # @trust_boundary decorator hygiene

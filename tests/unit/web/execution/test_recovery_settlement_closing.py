@@ -68,6 +68,7 @@ from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_run_accounting_schemas import _fanout_accounting
+from tests.unit.web.execution.test_service import _worker_args
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -2124,7 +2125,7 @@ async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, re
                 str(world.run_id),
                 _TEST_PIPELINE_YAML,
                 threading.Event(),
-                session_operation_lease=world.lease,
+                **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
                 restored_envelope=SimpleNamespace(settings=None),
@@ -2221,7 +2222,7 @@ async def test_resume_worker_losing_membership_leaves_the_owner_to_settle(
                 str(world.run_id),
                 pipeline_yaml,
                 threading.Event(),
-                session_operation_lease=world.lease,
+                **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
                 restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
@@ -2291,7 +2292,7 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
                 run_id,
                 _minimal_csv_pipeline_yaml(tmp_path),
                 threading.Event(),
-                session_operation_lease=world.lease,
+                **_worker_args(world.lease),
                 durable_admission=True,
                 restored_envelope=SimpleNamespace(
                     settings=None,
@@ -2348,7 +2349,7 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
                 run_id,
                 pipeline_yaml,
                 threading.Event(),
-                session_operation_lease=world.lease,
+                **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
                 restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
@@ -2386,7 +2387,7 @@ async def test_a_run_whose_saved_progress_is_gone_ends_with_its_message(
             run_id,
             pipeline_yaml,
             threading.Event(),
-            session_operation_lease=world.lease,
+            **_worker_args(world.lease),
             durable_admission=True,
             resume_existing=True,
             restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),

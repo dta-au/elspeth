@@ -45,6 +45,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from elspeth.config_loading import load_settings_from_config_dict, load_settings_from_yaml_string
 from elspeth.contracts import hashing
 from elspeth.contracts.audit import SecretResolutionInput
+from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
@@ -5469,6 +5470,17 @@ class ExecutionServiceImpl:
             session_operation_lease.guard_external_effect()
             root = self._settings.get_payload_store_path()
             payload_policy = _web_payload_policy(self._settings)
+            if user_id is None or auth_provider_type is None:
+                raise AuditIntegrityError("Web payload identity requires its user and authentication provider")
+            content_hashes = self._call_async(
+                self._session_service.list_user_blob_content_hashes(user_id, cast(AuthProviderType, auth_provider_type))
+            )
+            payload_policy = replace(
+                payload_policy,
+                read_user_id=user_id,
+                read_auth_provider_type=auth_provider_type,
+                read_content_hashes=content_hashes,
+            )
             payload_store: PayloadStore
             blob_roles = tuple(PayloadAssociation(f"web_blob:{blob_id}", digest, True) for blob_id, digest in admitted_blob_rows)
             if resume_existing:

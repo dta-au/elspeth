@@ -12007,7 +12007,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
             # writer is asked for its file before a publication; the owner's transaction asks the ledger.
             # The checks that write nothing go through one repeated transaction.
-            "feca231338ec101f8fc6fd83ae6529c2b6f9b97b3109f7682aabb54829b2fb64",
+            "5a749623d3e5689bcd8655bfeae17afc6558d07763fda3974badc799a75f4279",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -19944,7 +19944,7 @@ _PAYLOAD_CONTRACTS = {
     # 7f0cd485… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
     # work can move, and own_work. The budget of a step that reads a whole manifest grows with its
     # pages. No field that names an authority, a holder or a storage class changed.
-    "src/elspeth/contracts/payload_policy.py": "99a306cfd987b3eceb020fd927ff7ef9154f974b22570f4289c0781745da1a22",
+    "src/elspeth/contracts/payload_policy.py": "d5e93d3f09b28ba25085328ae1d0211c075c95fec08f8925203da8d0d91fb463",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
