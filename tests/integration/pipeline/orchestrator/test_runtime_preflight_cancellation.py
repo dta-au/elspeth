@@ -3,10 +3,14 @@
 import json
 import threading
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import httpx
 import pytest
+import respx
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy.sql.dml import Insert, Update
@@ -19,12 +23,14 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings, ElspethSettings, RetrySettings, SinkSettings, SourceSettings
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.schema import operations_table, rows_table, run_sources_table, runs_table, token_outcomes_table
 from elspeth.core.operations import track_operation
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, RunResult
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
+from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
 from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
 from elspeth.engine.retry import RetryManager
 from elspeth.plugins.infrastructure.clients.llm import RateLimitError
@@ -35,6 +41,8 @@ from tests.fixtures.landscape import RecorderSetup, register_test_node
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
 from tests.fixtures.provider_runs import make_provider_run
+from tests.integration.pipeline.test_replay_failed_rows import _Pipeline
+from tests.integration.pipeline.test_replay_resumed_rows import _LLM, _NAMES, _ROWS, _answer, _checks, _completed, _is_check, _resume
 
 
 class _Readiness(PassTransform):
@@ -141,21 +149,24 @@ def test_public_readiness_shutdown_policy(
     run_id = "local-readiness-shutdown"
     interrupted = mode in {"preset", "success_cancel"} or (mode == "retry_cancel" and with_retry)
     failed = mode in {"plugin_interrupt", "failure"} or (mode == "retry_cancel" and not with_retry)
-    kwargs = {"graph": graph, "payload_store": payloads, "shutdown_event": event, "run_id": run_id, "settings": settings}
+
+    def run() -> RunResult:
+        return orchestrator.run(config, graph=graph, payload_store=payloads, shutdown_event=event, run_id=run_id, settings=settings)
+
     if interrupted:
         with pytest.raises((GracefulShutdownError, InterruptedError)) as error:
-            orchestrator.run(config, **kwargs)
+            run()
         assert isinstance(error.value, GracefulShutdownError), "readiness cancellation must be graceful"
         assert error.value.run_id == run_id
         assert error.value.rows_processed == 0
     elif failed:
         expected = {"plugin_interrupt": InterruptedError, "failure": ValueError, "retry_cancel": RuntimePreflightFailedError}[mode]
-        with pytest.raises(expected) as error:
-            orchestrator.run(config, **kwargs)
+        with pytest.raises(expected) as failure:
+            run()
         if mode == "plugin_interrupt":
-            assert error.value is first.plugin_error
+            assert failure.value is first.plugin_error
     else:
-        result = orchestrator.run(config, **kwargs)
+        result = run()
         assert result.status is RunStatus.COMPLETED
         assert result.rows_processed == 1
 
@@ -576,3 +587,106 @@ def test_cancelled_resume_readiness_preserves_snapshot_suffix_and_old_outcomes(
     assert all(outcome.completed for outcome in final_outcomes)
     assert len({outcome.token_id for outcome in final_outcomes}) == 4
     assert set(old_outcomes).issubset(final_outcomes)
+
+
+class _RoundClock(threading.Event):
+    def __init__(self, *, cancel: bool) -> None:
+        super().__init__()
+        self.cancel = cancel
+        self.pauses: list[float] = []
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None
+        if timeout >= 5:
+            self.pauses.append(timeout)
+            if self.cancel:
+                self.set()
+        return self.is_set()
+
+
+@pytest.mark.parametrize("case", ["returns", "fresh", "refused", "cancel", "exhausted", "audit"])
+def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Only the last complete check is needed to replay or verify the resumed rows."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    pipeline = _Pipeline(tmp_path, "llm", {**_LLM}, _ROWS)
+    # The simulated hour must not hit a real minute-long request window.
+    pipeline.settings["rate_limit"] = {"enabled": False}
+    pipeline.settings["sources"]["primary"]["options"]["snapshot_for_resume"] = True
+    for sink in pipeline.settings["sinks"].values():
+        sink["options"]["format"] = "jsonl"
+    clock = _RoundClock(cancel=case == "cancel")
+    starting = case != "fresh"
+    failures = 0
+
+    def stop_after_row(*args: Any, **kwargs: Any) -> None:
+        accumulate_row_outcomes(*args, **kwargs)
+        clock.set()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal failures
+        if not starting and _is_check(request) and failures < (120 if case == "exhausted" else 4):
+            failures += 1
+            return httpx.Response(401 if case == "refused" else 503)
+        return _answer(request)
+
+    with (
+        respx.mock(assert_all_mocked=True, assert_all_called=False) as router,
+        patch("elspeth.engine.orchestrator.shutdown.shutdown_handler_context", autospec=True, return_value=nullcontext((clock, None))),
+    ):
+        router.route().mock(side_effect=answer)
+        with patch("elspeth.engine.orchestrator.source_iteration.accumulate_row_outcomes", autospec=True, side_effect=stop_after_row):
+            initial = pipeline.invoke()
+        run_id = pipeline.last_run()
+        if case == "fresh":
+            assert initial.exit_code != 0, initial.output
+            assert failures == 2 and clock.pauses == []
+            assert _checks(pipeline, run_id) == ["failed"]
+            return
+        assert initial.exit_code == 3, initial.output
+        assert _checks(pipeline, run_id) == ["completed"]
+        assert pipeline.attempts(run_id) == [(0, 0, "completed", 2)]
+        starting = False
+        clock.clear()
+        with monkeypatch.context() as fault:
+            if case == "audit":
+
+                def fail_close(*args: Any, **kwargs: Any) -> None:
+                    raise RuntimeError("controlled audit write failure")
+
+                fault.setattr(ExecutionRepository, "complete_operation", fail_close)
+            resumed = _resume(tmp_path, run_id)
+        checks = _checks(pipeline, run_id)[1:]
+        if case == "returns":
+            _completed(resumed)
+            assert checks == ["failed", "failed", "completed"]
+            assert failures == 4 and len(clock.pauses) == 2
+            with pipeline.database() as db, db.connection() as conn:
+                refs = (
+                    conn.execute(
+                        select(operations_table.c.output_data_ref)
+                        .where(operations_table.c.operation_type == "runtime_preflight")
+                        .order_by(operations_table.c.occurrence_index)
+                    )
+                    .scalars()
+                    .all()
+                )
+            payloads = FilesystemPayloadStore(tmp_path / "payloads")
+            assert [json.loads(payloads.retrieve(ref))["attempt_count"] for ref in refs] == [1, 2, 2, 1]
+        else:
+            assert resumed.exit_code != 0, resumed.output
+            assert failures == {"refused": 1, "cancel": 2, "audit": 2, "exhausted": 120}[case]
+            assert checks == ["open" if case == "audit" else "failed"] * (60 if case == "exhausted" else 1)
+            assert len(clock.pauses) == {"refused": 0, "cancel": 1, "audit": 0, "exhausted": 59}[case]
+            with pipeline.database() as db, db.connection() as conn:
+                status = conn.execute(select(runs_table.c.status)).scalar_one()
+            assert status == (RunStatus.INTERRUPTED if case == "cancel" else RunStatus.FAILED).value
+            if case != "exhausted":
+                return
+            assert 5 <= clock.pauses[0] <= 6 and clock.pauses[-1] == 60
+            _completed(_resume(tmp_path, run_id))
+        assert pipeline.attempts(run_id) == [(row, 0, "completed", 2) for row in range(3)]
+        assert [json.loads(line)["n"] for line in pipeline.artifacts[0].read_text().splitlines()] == [0, 1, 2]
+        pipeline.settings["replay_from"] = run_id
+        for repeat in (pipeline.replay, lambda: pipeline.verify({**_NAMES})):
+            _completed(repeat())
+            assert _checks(pipeline, pipeline.last_run()) == ["completed"]

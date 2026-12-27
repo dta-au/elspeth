@@ -98,7 +98,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
-from elspeth.engine.admission import record_work_prevented, user_stop_requested, work_was_prevented
+from elspeth.engine.admission import caller_latch, record_work_prevented, user_stop_requested, work_was_prevented
 from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
@@ -131,7 +131,7 @@ from elspeth.engine.orchestrator.run_status import (
     cli_completion_for,
     derive_resume_terminal_status_from_audit,
 )
-from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
+from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights, runtime_preflight_round_is_retryable
 from elspeth.engine.orchestrator.shutdown import stop_signal_context
 from elspeth.engine.orchestrator.source_snapshot import load_committed_source_snapshot
 from elspeth.engine.orchestrator.types import (
@@ -141,7 +141,7 @@ from elspeth.engine.orchestrator.unanswered_ending import leaves_run_for_success
 from elspeth.engine.orchestrator.validation import (
     validate_pipeline_route_targets,
 )
-from elspeth.engine.retry import RetryManager
+from elspeth.engine.retry import RetryManager, RetryShutdownRequestedError
 
 if TYPE_CHECKING:
     from elspeth.contracts import SinkProtocol
@@ -163,6 +163,9 @@ if TYPE_CHECKING:
     from elspeth.engine.spans import SpanFactory
 
 logger = logging.getLogger(__name__)
+
+# Allow about an hour for service recovery while keeping each audited check within its original replay budget.
+_RESUME_PREFLIGHT_ROUNDS = RuntimeRetryConfig(max_attempts=60, base_delay=5.0, max_delay=60.0, exponential_base=2.0, jitter=1.0)
 
 
 def check_original_header_output_for_resume(
@@ -1569,24 +1572,38 @@ class ResumeCoordinator:
                 # every token must now be decided or covered before anything is
                 # re-driven or written to a sink.
                 refuse_unaccounted_resume(factory, coordination_token)
-                try:
+                latch = caller_latch(check_coordination_latch)
+
+                def check_services() -> None:
                     run_transform_runtime_preflights(
                         factory,
                         run_id,
                         run_ctx.transforms,
                         run_ctx.ctx,
                         retry_manager=preflight_retry_manager,
+                        require_closed_failure=True,
                         shutdown_event=shutdown_event,
-                        check_coordination_latch=check_coordination_latch,
+                        check_coordination_latch=latch,
+                    )
+
+                try:
+                    rounds = RetryManager(_RESUME_PREFLIGHT_ROUNDS)
+                    rounds.execute_with_retry(
+                        check_services,
+                        is_retryable=runtime_preflight_round_is_retryable,
+                        shutdown_event=shutdown_event,
+                        check_coordination_latch=latch,
                     )
                     loop_ctx.peer_drain.wait_for_rows_of_open_writes()
-                except GracefulShutdownError:
+                except (GracefulShutdownError, RetryShutdownRequestedError) as stop:
                     # Restore may have remapped batches and rebuilt barrier
                     # scalars. Retain that state without dispatching work or
                     # entering the sink path merely to reach its checkpoint.
                     if check_coordination_latch is not None:
                         check_coordination_latch()
                     self._checkpoints.checkpoint_interrupted_progress(loop_ctx, coordination_token=coordination_token)
+                    if isinstance(stop, RetryShutdownRequestedError):
+                        raise interrupted_run(run_id) from stop
                     raise
             except BaseException as pending_exc:
                 cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc, started_transforms=run_ctx.transforms)
