@@ -115,7 +115,7 @@ class TestAuthoritativeProofDiagnostics:
             "configuration_after_cap",
         ],
     )
-    async def test_unavailable_source_cannot_improve_independent_authoring_readiness(
+    async def test_unavailable_source_blocks_and_keeps_the_gate_finding_of_another_source(
         self,
         service: ExecutionServiceImpl,
         tmp_path: Path,
@@ -160,7 +160,8 @@ class TestAuthoritativeProofDiagnostics:
         assert result.is_valid is False
         assert result.readiness.execution_ready is False
         assert result.readiness.completion_ready is False
-        assert result.readiness.authoring_valid is (mode == "availability_only")
+        # A gate that no row of one source passes stops the run only where that is the one source.
+        assert result.readiness.authoring_valid is (mode != "configuration_only")
         assert result.checks[23].name == "proof_diagnostics"
         assert result.checks[23].passed is False
         if mode == "configuration_after_cap":
@@ -170,7 +171,10 @@ class TestAuthoritativeProofDiagnostics:
         else:
             codes = {error.error_code for error in result.errors}
             assert ("source_blob_unavailable" in codes) is (mode != "configuration_only")
-            assert ("gate_expression_type_mismatch_against_source_schema" in codes) is (mode != "availability_only")
+            assert ("gate_expression_type_mismatch_against_source_schema" in codes) is (mode == "configuration_only")
+        warned = [(warning.component_id, warning.warning_code) for warning in result.warnings]
+        finding = ("amount_gate", "gate_expression_type_mismatch_against_source_schema")
+        assert warned == ([] if mode in ("availability_only", "configuration_only") else [finding])
         assert blob_service.get_blob.await_count == unavailable_count + int(mode != "availability_only")
         assert blob_service.read_blob_content_prefix_verified.await_count == int(mode != "availability_only")
 
@@ -442,7 +446,7 @@ class TestAuthoritativeProofDiagnostics:
         assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
 
     @pytest.mark.asyncio
-    async def test_second_observed_csv_source_feeding_numeric_gate_is_rejected(
+    async def test_second_observed_csv_source_feeding_numeric_gate_is_warned_about(
         self,
         service: ExecutionServiceImpl,
         tmp_path: Path,
@@ -490,8 +494,13 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert result.is_valid is False
-        assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
+        # The rows of the other source still arrive, so the run is not refused.
+        assert result.is_valid is True
+        assert result.errors == []
+        (warning,) = result.warnings
+        assert warning.component_id == "amount_gate"
+        assert warning.warning_code == "gate_expression_type_mismatch_against_source_schema"
+        assert warning.message.startswith("Source 'risky':")
         assert blob_service.read_blob_content_prefix_verified.await_count == 2
 
     @pytest.mark.asyncio
@@ -534,8 +543,10 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert result.is_valid is False
-        assert [error.component_id for error in result.errors] == ["order_gate", "refund_gate"]
+        # Each finding covers one source, so each is a warning.
+        assert result.is_valid is True
+        assert result.errors == []
+        assert [warning.component_id for warning in result.warnings] == ["order_gate", "refund_gate"]
         blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(
             blob_id,
             prefix_bytes=8 * 1024,
