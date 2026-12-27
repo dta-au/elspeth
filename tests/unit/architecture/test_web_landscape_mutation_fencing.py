@@ -11252,7 +11252,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # later claim made again. No sink effect use changed.
     "ExecutionRepository": "4b7df44c11ee9f6b4c3f5fb905616a003f84a05553cc2779810aeae0583183f8",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
-    "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
+    # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
+    "SinkEffectRepository": "bc30c281486e42197713bd09ca77ca28a536f92649aa7e832ff295c5d4b31052",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "9221fcba6e9a6f2e904f463e57abcb04a38584c377b40a4a4e6100638c7bec65",
@@ -11263,7 +11264,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
     # already recorded can also name the cause "not sent". The wait for a held write logs one line when it starts.
     # It takes the descriptor of an earlier effect from published_before.
-    "SinkEffectCoordinator": "8a02f3284e590a5171ec65f892ca995cc9f749a7dfc5532592bf2855e5a6a530",
+    # Reviewed: renewal and file lock waits check for stops and the lock wait warns. Repository and sink uses are unchanged.
+    "SinkEffectCoordinator": "9d2ebbc11509e6f29758eac0549a8c12be396b66366c3b06891d2ab585c01378",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (

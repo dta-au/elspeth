@@ -37,18 +37,19 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileResult,
     SinkEffectTargetUnavailableError,
+    check_publication_wait,
 )
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, parse_diversion_attribution
 
-DEFAULT_MAX_BYTES: Final = 1024 * 1024 * 1024
+DEFAULT_MAX_BYTES: Final[int | None] = None
 DEFAULT_MAX_ROWS: Final = 10_000_000
-DEFAULT_LOCK_TIMEOUT_SECONDS: Final = 5.0
+DEFAULT_LOCK_TIMEOUT_SECONDS: Final = float("inf")
 _COPY_CHUNK_BYTES: Final = 64 * 1024
 _EVIDENCE_SCHEMA: Final = "local-file-effect-plan-v1"
 
 # Web admission is bound to session-owned directories rather than thread-local
 # state: sink preparation may run in engine worker threads. CLI callers have no
-# registered authority and retain their configured local-effect byte bounds.
+# registered authority. Explicit staging bounds still apply to every caller.
 _storage_admission_lock = threading.RLock()
 _storage_admissions: dict[Path, Callable[[Path, int], None]] = {}
 
@@ -482,7 +483,7 @@ def prepare_local_effect(
     format_name: str,
     stream_sequence: int,
     diversion_attribution: Sequence[DiversionAttribution] | Callable[[], Sequence[DiversionAttribution]] = (),
-    max_bytes: int = DEFAULT_MAX_BYTES,
+    max_bytes: int | None = DEFAULT_MAX_BYTES,
     max_rows: int = DEFAULT_MAX_ROWS,
 ) -> SinkEffectPlan:
     """Stream an exact candidate into a same-directory effect-addressed file."""
@@ -490,7 +491,7 @@ def prepare_local_effect(
         raise ValueError("local-file effect_id must be a lowercase SHA-256 digest")
     if type(row_count) is not int or row_count < 0:
         raise TypeError("row_count must be a non-negative exact int")
-    if type(max_bytes) is not int or max_bytes < 1 or type(max_rows) is not int or max_rows < 1:
+    if (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1)) or type(max_rows) is not int or max_rows < 1:
         raise ValueError("local effect bounds must be positive exact integers")
     if type(stream_sequence) is not int or stream_sequence < 0:
         raise ValueError("stream_sequence must be a non-negative exact int")
@@ -519,22 +520,16 @@ def prepare_local_effect(
         total = 0
         stream: IO[bytes] = os.fdopen(descriptor_fd, "wb")
         descriptor_fd = None
-        # Chunks are held back until _COPY_CHUNK_BYTES accumulate, then admitted
-        # and written together: one storage reservation per byte threshold
-        # instead of one per (often row-sized) chunk, and still never a byte
-        # written ahead of its admission.
-        pending: list[bytes] = []
-        written = 0
+        # Bound the staging buffer independently of total file size. Even a
+        # single large input chunk is admitted and written one part at a time.
+        pending = bytearray()
 
         def admit_and_write_pending() -> None:
-            nonlocal written
             # Include the full predecessor and staging body. Buffered writes
             # may not yet appear in stat(), so use the cumulative count.
             _admit_local_file_storage(target, size_bytes=existing_storage_bytes + total)
-            for held in pending:
-                stream.write(held)
+            stream.write(pending)
             pending.clear()
-            written = total
 
         with stream:
             for chunk in chunks:
@@ -542,13 +537,17 @@ def prepare_local_effect(
                     raise TypeError("local effect chunks must be exact bytes")
                 if not chunk:
                     continue
-                total += len(chunk)
-                if total > max_bytes:
-                    raise LocalFileEffectLimitError(f"byte limit exceeded: {total} > {max_bytes}")
-                pending.append(chunk)
+                if max_bytes is not None and total + len(chunk) > max_bytes:
+                    raise LocalFileEffectLimitError(f"byte limit exceeded: {total + len(chunk)} > {max_bytes}")
                 digest.update(chunk)
-                if total - written >= _COPY_CHUNK_BYTES:
-                    admit_and_write_pending()
+                view = memoryview(chunk)
+                while view:
+                    part = view[: _COPY_CHUNK_BYTES - len(pending)]
+                    pending.extend(part)
+                    total += len(part)
+                    view = view[len(part) :]
+                    if len(pending) == _COPY_CHUNK_BYTES:
+                        admit_and_write_pending()
             if pending:
                 admit_and_write_pending()
             stream.flush()
@@ -716,15 +715,20 @@ def _bounded_lock(path: Path, timeout_seconds: float) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
         deadline = time.monotonic() + timeout_seconds
+        waited = False
         while True:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                waited = True
+                check_publication_wait(acquired=False)
                 if time.monotonic() >= deadline:
                     raise LocalFileLockTimeout(f"timed out acquiring local effect lock {path}") from None
                 time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
         try:
+            if waited:
+                check_publication_wait(acquired=True)
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

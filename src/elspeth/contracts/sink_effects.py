@@ -6,6 +6,8 @@ import json
 import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import InitVar, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -31,6 +33,26 @@ if TYPE_CHECKING:
     from elspeth.contracts.sink import SinkWriteTarget
 
 SINK_EFFECT_PROTOCOL_VERSION: Final = "sink-effect-v1"
+
+_publication_wait: ContextVar[Callable[[bool], None] | None] = ContextVar("publication_wait", default=None)
+
+
+@contextmanager
+def guard_publication_wait(check: Callable[[bool], None]) -> Iterator[None]:
+    """Scope cancellation and post-wait lease checks to this commit call."""
+    token = _publication_wait.set(check)
+    try:
+        yield
+    finally:
+        _publication_wait.reset(token)
+
+
+def check_publication_wait(*, acquired: bool) -> None:
+    check = _publication_wait.get()
+    if check is not None:
+        check(acquired)
+
+
 _SINK_EFFECT_EVIDENCE_MAX_BYTES: Final = 64 * 1024
 _SINK_EFFECT_EVIDENCE_CREDENTIAL_POLICY: Final = CredentialTraversalPolicy(
     max_nodes=_SINK_EFFECT_EVIDENCE_MAX_BYTES,

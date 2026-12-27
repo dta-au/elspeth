@@ -7,17 +7,23 @@ delivered with its data unchanged.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
 from click.testing import Result
+from sqlalchemy import Connection
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import LifecycleContext
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadUnregisteredError
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.core import replay_payload_store
+from elspeth.core.payload_ledger import rejections
+from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
@@ -371,6 +377,116 @@ def exercise_replayed_row_decisions(pipeline: PayloadPipeline, monkeypatch: pyte
     assert pipeline.run_id() != original, (result.output, result.exception)
     _finished_with_row_errors(pipeline, result)
     assert (pipeline.outcomes(), pipeline.errors()) == recorded
+
+
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+def test_batch_refusal_preserves_an_earlier_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    exercise_batch_refusal(PayloadPipeline.create(tmp_path, sinks=("out", "failed")), monkeypatch, mode)
+
+
+def _record_batch_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch) -> str:
+    shared, good = pipeline.register(_LATE), pipeline.register(b"ok\n")
+    pipeline.source_rows(
+        {"name": "a", "early_ref": shared, "blob_ref": shared},
+        {"name": "b", "early_ref": good, "blob_ref": shared},
+        {"name": "c", "early_ref": good, "blob_ref": good},
+    )
+    pipeline.config["concurrency"] = {"max_workers": 1}
+    pipeline.transform(
+        "first",
+        "blob_text_expand",
+        source="rows",
+        on_success="lines",
+        on_error="failed",
+        include_index=False,
+        blob_ref_field="early_ref",
+        output_field="early_line",
+    )
+    pipeline.config["aggregations"] = [
+        {
+            "name": "gather",
+            "plugin": "batch_replicate",
+            "input": "lines",
+            "on_success": "blobs",
+            "on_error": "discard",
+            "trigger": {"count": 3},
+            "output_mode": "transform",
+            "options": {**OBSERVED, "include_copy_index": False},
+        }
+    ]
+    _expand(pipeline, "blobs", on_error="failed")
+    prepare = RunPayloadStore.prepare
+    seen = 0
+
+    def refuse_second(store: RunPayloadStore, associations: tuple[PayloadAssociation, ...], **kwargs: Any) -> RunPayloadPublication:
+        nonlocal seen
+        if kwargs["owner_table"] == "rows" and any(role.sha256 == shared for role in associations):
+            seen += 1
+            if seen == 2:
+                raise PayloadUnregisteredError((shared,))
+        return prepare(store, associations, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RunPayloadStore, "prepare", refuse_second)
+        _finished_with_row_errors(pipeline, pipeline.run())
+    assert sorted(item["owner_table"] for item in pipeline.refusals()) == ["aggregation_result_outputs", "rows"]
+    assert sorted((row["name"], row["early_line"]) for row in pipeline.rows("failed")) == [("a", "registered later"), ("b", "ok")]
+    assert [row["name"] for row in pipeline.rows()] == ["c"]
+    return shared
+
+
+def exercise_batch_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    _record_batch_refusal(pipeline, monkeypatch)
+    original, recorded = pipeline.run_id(), (pipeline.outcomes(), pipeline.errors())
+    pipeline.config.update(run_mode=mode, replay_from=original)
+    _finished_with_row_errors(pipeline, pipeline.run())
+    assert pipeline.run_id() != original
+    assert (pipeline.outcomes(), pipeline.errors()) == recorded
+
+
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+@pytest.mark.parametrize("control", ["no_acceptance", "ordinary_row", "named_step"])
+def test_earlier_reader_still_gets_an_applicable_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, control: str) -> None:
+    """Vary one fact at source lookup. The recorded output still requires the early read to succeed."""
+    pipeline = PayloadPipeline.create(tmp_path, sinks=("out", "failed"))
+    shared = _record_batch_refusal(pipeline, monkeypatch)
+    original = pipeline.run_id()
+    pipeline.config.update(run_mode=mode, replay_from=original)
+    read_fields = replay_payload_store._source_fields
+    read_decisions = rejections.refused_references_on
+
+    def without_earlier_acceptance(*args: Any, **kwargs: Any) -> dict[str, frozenset[tuple[str, str]]]:
+        fields = read_fields(*args, **kwargs)
+        if kwargs.get("connection") is None:
+            return fields
+        # Keep the same digest's acceptance for the other reader, including on this row.
+        return {
+            owner: frozenset((role, ref) for role, ref in roles if ref != shared or '"early_ref"' not in role)
+            for owner, roles in fields.items()
+        }
+
+    def applicable_decision(conn: Connection, **kwargs: Any) -> dict[tuple[str, ...], rejections.RefusedReference]:
+        decisions = read_decisions(conn, **kwargs)
+        for key, decision in decisions.items():
+            if decision.batch_output and len(key) == 2:
+                if control == "ordinary_row":
+                    decisions[key] = replace(decision, batch_output=False)
+                else:
+                    steps = tuple(ref[2] for ref in kwargs["references"] if len(ref) == 3 and ref[:2] == key)
+                    decisions[key] = replace(decision, steps=decision.steps + steps)
+        return decisions
+
+    if control == "no_acceptance":
+        monkeypatch.setattr(replay_payload_store, "_source_fields", without_earlier_acceptance)
+    else:
+        monkeypatch.setattr(rejections, "refused_references_on", applicable_decision)
+    result = pipeline.run()
+    assert result.exit_code == (4 if mode == "replay" else 2), (result.output, result.exception)
+    assert "sink output differs from the source run" in result.output
+    assert pipeline.run_id() != original
+    assert any(
+        error["field"] == "early_ref" and error["reason"] == "blob_not_found" and error["blob_ref"] == shared for error in pipeline.errors()
+    )
 
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])

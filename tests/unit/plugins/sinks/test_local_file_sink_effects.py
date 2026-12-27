@@ -25,6 +25,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPipelineMembersInput,
     SinkEffectPrepareRequest,
     SinkEffectReconcileKind,
+    guard_publication_wait,
 )
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator.preflight import validate_sink_effect_capability
@@ -706,6 +707,21 @@ def test_json_and_text_effect_adapters_publish_cumulative_snapshots(tmp_path: Pa
     assert text_target.read_bytes() == b"one\ntwo\n"
 
 
+def test_large_local_output_is_admitted_in_parts_and_reconciles_as_one_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "parts.txt"
+    sink = TextSink({"path": str(target), "field": "message", "schema": _SCHEMA})
+    monkeypatch.setattr(local_effects, "_COPY_CHUNK_BYTES", 4)
+    sizes: list[int] = []
+    with local_effects.local_file_storage_admission([tmp_path], lambda _path, size: sizes.append(size)):
+        plan = _prepare(sink, effect_id="3" * 64, rows=[{"message": "abcdefghij"}])
+        assert sizes[:4] == [0, 4, 8, 11]
+        result = sink.commit_effect(plan, _CTX)
+    assert target.read_bytes() == b"abcdefghij\n"
+    assert sink.reconcile_effect(plan, _CTX).descriptor == result.descriptor
+    target.write_bytes(b"abcdeXghij\n")
+    assert sink.reconcile_effect(plan, _CTX).kind is SinkEffectReconcileKind.UNKNOWN
+
+
 def test_staging_enforces_streamed_byte_and_row_limits(tmp_path: Path) -> None:
     inspection = local_effects.inspect_local_effect(
         target_path=tmp_path / "bounded.txt",
@@ -743,6 +759,45 @@ def test_staging_enforces_streamed_byte_and_row_limits(tmp_path: Path) -> None:
             stream_sequence=0,
             max_bytes=4,
         )
+
+
+@pytest.mark.parametrize("end", ["released", "cancelled", "changed", "lease_lost"])
+def test_commit_waits_for_the_lock_and_checks_the_target_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str) -> None:
+    target = tmp_path / "locked.txt"
+    sink = TextSink({"path": str(target), "field": "message", "schema": _SCHEMA})
+    plan = _prepare(sink, effect_id="5" * 64, rows=[{"message": "hello"}])
+    lock_path = Path(str(plan.safe_evidence["lock_path"]))
+    now = 0.0
+    with lock_path.open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+        def wait(_seconds: float) -> None:
+            nonlocal now
+            now += 6
+            if end == "changed":
+                target.write_bytes(b"other")
+            if now >= 12:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+        def check(acquired: bool) -> None:
+            if end == "cancelled" or (end == "lease_lost" and acquired):
+                raise InterruptedError
+
+        monkeypatch.setattr(time, "monotonic", lambda: now)
+        monkeypatch.setattr(time, "sleep", wait)
+        with guard_publication_wait(check):
+            if end in {"cancelled", "lease_lost"}:
+                with pytest.raises(InterruptedError):
+                    sink.commit_effect(plan, _CTX)
+                assert now == (0 if end == "cancelled" else 12)
+                assert not target.exists()
+            elif end == "changed":
+                with pytest.raises(local_effects.LocalFilePreconditionError):
+                    sink.commit_effect(plan, _CTX)
+                assert target.read_bytes() == b"other"
+            else:
+                sink.commit_effect(plan, _CTX)
+                assert target.read_bytes() == b"hello\n"
 
 
 def test_commit_times_out_on_busy_advisory_lock(tmp_path: Path) -> None:

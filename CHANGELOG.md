@@ -940,6 +940,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Local outputs wait for a busy file lock and warn after five seconds, then once a minute until the lock is free or the run stops.
+- A missed output lease renewal can be retried while the store still considers the lease valid.
+- Local outputs can grow beyond 1 GiB while staging and checking the file in bounded parts.
+- Automatic recovery restarts the count of leadership changes without progress after a gap of at least 24 hours.
+- Replay and verify preserve an earlier payload read when a later batch passes on another row's refusal.
 - A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
   source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
   holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or
