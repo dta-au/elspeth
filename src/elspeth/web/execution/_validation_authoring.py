@@ -622,27 +622,38 @@ def validate_web_resource_policy(
                             error_code="web_fetch_resource_limit_exceeded",
                         )
                     )
-            if "max_body_bytes" in http_options:
-                raw_max_body_bytes = http_options["max_body_bytes"]
-                parsed_max_body_bytes = _parse_resource_limit(
-                    raw_max_body_bytes,
+            response_limits = []
+            if node.plugin == "web_scrape":
+                from elspeth.plugins.transforms.web_scrape import WebScrapeHTTPConfig
+
+                # An omitted or null decoded limit inherits max_body_bytes, checked once below.
+                # The client bounds accumulation before checking the decompression ratio.
+                for option in ("max_body_bytes", "max_decoded_body_bytes", "max_encoded_body_bytes"):
+                    raw = http_options[option] if option in http_options else WebScrapeHTTPConfig.model_fields[option].default
+                    if option != "max_decoded_body_bytes" or raw is not None:
+                        response_limits.append((option, raw))
+            elif "max_body_bytes" in http_options:
+                response_limits.append(("max_body_bytes", http_options["max_body_bytes"]))
+            for option, raw in response_limits:
+                parsed = _parse_resource_limit(
+                    raw,
                     component_id=node.id,
                     plugin_name=node.plugin,
-                    option_name="max_body_bytes",
+                    option_name=option,
                     maximum=_WEB_HTTP_FETCH_MAX_BODY_BYTES,
                 )
-                if parsed_max_body_bytes.error is not None:
-                    errors.append(parsed_max_body_bytes.error)
-                elif parsed_max_body_bytes.value is not None and parsed_max_body_bytes.value > _WEB_HTTP_FETCH_MAX_BODY_BYTES:
+                if parsed.error is not None:
+                    errors.append(parsed.error)
+                elif parsed.value is not None and parsed.value > _WEB_HTTP_FETCH_MAX_BODY_BYTES:
                     errors.append(
                         ValidationError(
                             component_id=node.id,
                             component_type="transform",
                             message=(
-                                f"{node.plugin}.http.max_body_bytes={parsed_max_body_bytes.value} exceeds the web execution limit of "
+                                f"{node.plugin}.http.{option}={parsed.value} exceeds the web execution limit of "
                                 f"{_WEB_HTTP_FETCH_MAX_BODY_BYTES} bytes."
                             ),
-                            suggestion=f"Set {node.plugin}.http.max_body_bytes to {_WEB_HTTP_FETCH_MAX_BODY_BYTES} or less.",
+                            suggestion=f"Set {node.plugin}.http.{option} to {_WEB_HTTP_FETCH_MAX_BODY_BYTES} or less.",
                             error_code="web_fetch_resource_limit_exceeded",
                         )
                     )

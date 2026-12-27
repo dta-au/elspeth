@@ -61,7 +61,7 @@ def _audit_request(request_id: str = "req-audit-integrity-1") -> Request:
 
     ``RequestIdMiddleware`` guarantees ``request.state.request_id`` on
     every request that reaches an app-level exception handler; the
-    handler additionally reads ``request.url.path`` and
+    handler additionally reads the path and
     ``request.method`` for the structured log event.
     """
     request = Request(
@@ -112,7 +112,7 @@ async def test_audit_integrity_error_handler_returns_static_500(tmp_path: Path) 
     events = [log for log in logs if log["event"] == "http_audit_integrity_error"]
     assert len(events) == 1
     event = events[0]
-    assert event["path"] == "/api/sessions/abc/messages"
+    assert event["path"] == "/api/sessions/[unmatched]"
     assert event["method"] == "POST"
     assert event["request_id"] == "req-ft-1"
     assert event["exc_class"] == "AuditIntegrityError"

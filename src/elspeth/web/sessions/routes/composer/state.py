@@ -1002,11 +1002,43 @@ def _parse_import_blob_id(raw: str, *, where: str) -> UUID:
         raise HTTPException(status_code=400, detail=f"{where} must be a UUID") from exc
 
 
+def _import_blob_service(request: Request) -> BlobServiceProtocol:
+    service: BlobServiceProtocol | None = request.app.state.blob_service
+    if service is None:
+        raise HTTPException(status_code=409, detail="Blob service unavailable for YAML import")
+    return service
+
+
+def _import_blob_batch(
+    service: BlobServiceProtocol, ids: tuple[UUID, ...], context: SessionOperationContext
+) -> dict[UUID, BlobRecord | None]:
+    """Read one batch or identify the prefix before the first missing id."""
+    try:
+        return {blob.id: blob for blob in service.get_blobs_sync(ids, context)}
+    except BlobNotFoundError:
+        # The reader fails the entire batch in UUID order. Bisect only on
+        # failure so earlier entries still receive their ordinary checks.
+        records: dict[UUID, BlobRecord | None] = {}
+        start, missing = 0, len(ids) - 1
+        while start < missing:
+            middle = (start + missing) // 2
+            try:
+                batch = service.get_blobs_sync(ids[start : middle + 1], context)
+            except BlobNotFoundError:
+                missing = middle
+            else:
+                records.update((blob.id, blob) for blob in batch)
+                start = middle + 1
+        records[ids[missing]] = None
+        return records
+
+
 async def _ready_import_blob(
     blob_id: UUID,
     *,
     request: Request,
     session_id: UUID,
+    batch: Mapping[UUID, BlobRecord | None] | None = None,
     session_operation_context: SessionOperationContext,
 ) -> BlobRecord:
     """Return this session's ready blob; the one fetch-and-check every import re-bind uses.
@@ -1016,13 +1048,17 @@ async def _ready_import_blob(
     bind (409): the export side of this round trip and the blob
     download/preview routes already refuse a non-ready blob.
     """
-    blob_service = request.app.state.blob_service
-    if blob_service is None:
-        raise HTTPException(status_code=409, detail="Blob service unavailable for YAML import")
-    try:
-        blob: BlobRecord = await blob_service.get_blob(blob_id, session_operation_context=session_operation_context)
-    except BlobNotFoundError:
-        raise HTTPException(status_code=404, detail="Blob not found") from None
+    if batch is None:
+        blob_service = _import_blob_service(request)
+        try:
+            blob = await blob_service.get_blob(blob_id, session_operation_context=session_operation_context)
+        except BlobNotFoundError:
+            raise HTTPException(status_code=404, detail="Blob not found") from None
+    else:
+        record = batch[blob_id]
+        if record is None:
+            raise HTTPException(status_code=404, detail="Blob not found")
+        blob = record
     if blob.session_id != session_id:
         raise HTTPException(status_code=404, detail="Blob not found")
     if blob.status != "ready":
@@ -1226,6 +1262,8 @@ async def _state_with_imported_source_blob_rows(
             raise HTTPException(status_code=400, detail=f"source_blob_rows.{source_name} lists the same blob more than once")
         requested.append((source_name, blob_ids))
 
+    ids = tuple(dict.fromkeys(blob_id for _, group in requested for blob_id in group))
+    batch = await run_sync_in_worker(_import_blob_batch, _import_blob_service(request), ids, session_operation_context)
     sources = dict(state.sources)
     for source_name, blob_ids in requested:
         entries: list[_SourceBlobRowsEntry] = []
@@ -1235,6 +1273,7 @@ async def _state_with_imported_source_blob_rows(
                 blob_id,
                 request=request,
                 session_id=session_id,
+                batch=batch,
                 session_operation_context=session_operation_context,
             )
             content_hash = _ready_blob_content_hash(blob)

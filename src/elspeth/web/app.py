@@ -74,7 +74,7 @@ from elspeth.web.async_workers import (
 from elspeth.web.audit_readiness.routes import create_audit_readiness_router
 from elspeth.web.audit_readiness.service import ReadinessService, build_boot_plugin_policy_readiness
 from elspeth.web.auth.admin_routes import create_dev_admin_router
-from elspeth.web.auth.audit import AuthAuditRecorder
+from elspeth.web.auth.audit import AuthAuditRecorder, audit_request_path
 from elspeth.web.auth.identity_admin_routes import create_identity_admin_router
 from elspeth.web.auth.local import LocalAuthProvider
 from elspeth.web.auth.models import IdentityClaims
@@ -2016,7 +2016,7 @@ def _create_app(
         )
         _handler_slog.error(
             "http_audit_integrity_error",
-            path=request.url.path,
+            path=audit_request_path(request),
             method=request.method,
             request_id=request_id,
             exc_class=type(exc).__name__,
@@ -2818,7 +2818,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_fingerprint_key_missing",
-            path=request.url.path,
+            path=audit_request_path(request),
             method=request.method,
             request_id=request_id,
             exc_class=type(exc).__name__,
@@ -2843,7 +2843,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_secret_decryption_failed",
-            path=request.url.path,
+            path=audit_request_path(request),
             method=request.method,
             request_id=request_id,
             exc_class=type(exc).__name__,
@@ -2862,7 +2862,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_required_generation_unavailable",
-            path=request.url.path,
+            path=audit_request_path(request),
             method=request.method,
             request_id=request_id,
             exc_class=type(exc).__name__,
@@ -2891,7 +2891,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_worker_admission_timeout",
-            path=request.url.path,
+            path=audit_request_path(request),
             method=request.method,
             request_id=request_id,
             exc_class=type(exc).__name__,
@@ -2915,7 +2915,7 @@ def _create_app(
         driver_error_class = type(exc.orig).__name__
         _handler_slog.error(
             "http_database_unavailable",
-            path=request.url.path,
+            path=audit_request_path(request),
             method=request.method,
             request_id=request_id,
             exc_class=type(exc).__name__,
@@ -2952,7 +2952,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_storage_unavailable",
-            path=request.url.path,
+            path=audit_request_path(request),
             method=request.method,
             request_id=request_id,
             exc_class=type(exc).__name__,
