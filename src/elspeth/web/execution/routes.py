@@ -18,10 +18,12 @@ import asyncio
 import hashlib
 import sys
 import tempfile
-from collections.abc import Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any, cast
 from urllib.parse import quote
 from uuid import UUID, uuid4, uuid5
@@ -36,7 +38,7 @@ from starlette.types import Receive, Scope, Send
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.trust_boundary import trust_boundary
-from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.web.async_workers import run_stream_read_in_worker, run_sync_in_worker
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.auth.models import AuthenticationError, UserIdentity
 from elspeth.web.auth.session_token import SessionBinding
@@ -153,6 +155,9 @@ from elspeth.web.sessions.routes._helpers import (
 
 slog = structlog.get_logger()
 _ARTIFACT_SNAPSHOT_CHUNK_SIZE = 1024 * 1024
+_MAX_DOWNLOADS_PER_USER = 4
+_download_lock = Lock()
+_downloads: dict[str, list[asyncio.Future[None]]] = {}
 _ARTIFACT_BYTES_CONTENT = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
 _ARTIFACT_DOWNLOAD_HEADERS = {
     "Content-Disposition": {"schema": {"type": "string"}},
@@ -162,6 +167,11 @@ _ARTIFACT_DOWNLOAD_HEADERS = {
 
 
 # ── Dependency providers (using app.state, matching existing pattern) ──
+
+
+async def _download_lifetime() -> AsyncIterator[ExitStack]:
+    with ExitStack() as cleanup:
+        yield cleanup
 
 
 async def _get_execution_service(request: Request) -> ExecutionService:
@@ -427,13 +437,14 @@ class _TempSnapshotStreamingResponse(StreamingResponse):
             _unlink_path(self._snapshot_path)
 
 
-def _copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path) -> _ArtifactFileSnapshot:
+def _copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path, cleanup: ExitStack) -> _ArtifactFileSnapshot:
     digest = hashlib.sha256()
     size_bytes = 0
     temp_path: Path | None = None
     snapshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with (
+            path.open("rb") as source,
             tempfile.NamedTemporaryFile(
                 "wb",
                 prefix="elspeth-run-output-",
@@ -441,9 +452,9 @@ def _copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path) -> _Artifact
                 delete=False,
                 dir=snapshot_dir,
             ) as temp_file,
-            path.open("rb") as source,
         ):
             temp_path = Path(temp_file.name)
+            cleanup.callback(_unlink_path, temp_path)
             while chunk := source.read(_ARTIFACT_SNAPSHOT_CHUNK_SIZE):
                 size_bytes += len(chunk)
                 digest.update(chunk)
@@ -466,9 +477,10 @@ async def _verified_artifact_file_snapshot(
     artifact: RunOutputArtifact,
     *,
     snapshot_dir: Path,
+    cleanup: ExitStack,
 ) -> _ArtifactFileSnapshot:
     try:
-        snapshot = await run_sync_in_worker(_copy_artifact_to_temp_snapshot, resolved, snapshot_dir)
+        snapshot = await run_stream_read_in_worker(_copy_artifact_to_temp_snapshot, resolved, snapshot_dir, cleanup)
     except FileNotFoundError:
         raise _artifact_purged_or_moved_http(artifact) from None
 
@@ -529,6 +541,7 @@ async def _verified_artifact_file_snapshot_from_candidates(
     data_dir: str | Path,
     session_id: str | None,
     snapshot_dir: Path,
+    cleanup: ExitStack,
 ) -> tuple[Path, _ArtifactFileSnapshot]:
     candidates = _resolved_allowed_artifact_paths(
         artifact,
@@ -544,6 +557,7 @@ async def _verified_artifact_file_snapshot_from_candidates(
                 resolved,
                 artifact,
                 snapshot_dir=snapshot_dir,
+                cleanup=cleanup,
             )
         except _ArtifactPurgedOrMovedError as exc:
             purged_error = exc
@@ -1883,6 +1897,7 @@ def create_execution_router() -> APIRouter:
         artifact_id: str,
         request: Request,
         user: Annotated[UserIdentity, Depends(require_pipeline_user)],
+        cleanup: Annotated[ExitStack, Depends(_download_lifetime, scope="request")],
         service: ExecutionService = Depends(_get_execution_service),  # noqa: B008
     ) -> Any:
         """Stream the bytes of one artefact written by a run.
@@ -1939,6 +1954,26 @@ def create_execution_router() -> APIRouter:
 
         data_dir = request.app.state.settings.data_dir
 
+        place: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        with _download_lock:
+            queue = _downloads.setdefault(user.user_id, [])
+            queue.append(place)
+            waiting = len(queue) > _MAX_DOWNLOADS_PER_USER
+
+        @cleanup.callback
+        def release_place() -> None:
+            with _download_lock:
+                index = queue.index(place)
+                queue.pop(index)
+                if not queue:
+                    del _downloads[user.user_id]
+                elif index < _MAX_DOWNLOADS_PER_USER <= len(queue):
+                    ready = queue[_MAX_DOWNLOADS_PER_USER - 1]
+                    ready.get_loop().call_soon_threadsafe(ready.set_result, None)
+
+        if waiting:
+            await asyncio.shield(place)
+
         # Audit-evidence integrity: the artifact row and the on-disk file are
         # read-mutable in principle, so an in-allowlist file can be overwritten
         # after the run. Verify the current bytes match the audit-recorded size
@@ -1953,6 +1988,7 @@ def create_execution_router() -> APIRouter:
             data_dir=data_dir,
             session_id=str(run.session_id),
             snapshot_dir=Path(request.app.state.settings.data_dir) / ".run-output-snapshots",
+            cleanup=cleanup,
         )
         try:
             byte_range = _requested_byte_range(request, size_bytes=snapshot.size_bytes)
