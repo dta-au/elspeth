@@ -551,9 +551,21 @@ class TestAnswerInFrontOfTheGateway:
     def test_a_declared_stop_in_a_broken_answer_decides_first(
         self, provider: GatewayLLMProvider, status: int, declared: dict[str, Any]
     ) -> None:
-        """The content type is wrong, so the document is not accepted. Its stop still holds."""
+        """A readable stop still holds when the body is labelled as HTML."""
         response = httpx.Response(status, content=json.dumps(declared).encode(), headers={"content-type": "text/html"})
         assert _failure_of(provider, response).retryable is False
+
+    @respx.mock
+    def test_declared_stop_survives_invalid_json_number_on_503(self, provider: GatewayLLMProvider) -> None:
+        """An invalid number elsewhere in the reply cannot turn a refusal into a retry."""
+        response = httpx.Response(
+            503,
+            content=b'{"error":{"code":"content_policy_rejected"},"usage":{"total_tokens":NaN}}',
+            headers={"content-type": "application/json", _CONTRACT_HEADER: "1"},
+        )
+        error = _failure_of(provider, response)
+        assert isinstance(error, ContentPolicyError)
+        assert (error.retryable, error.service_away) == _FINAL
 
 
 class TestErrorCodeMapping:

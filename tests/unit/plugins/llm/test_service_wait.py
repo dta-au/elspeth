@@ -12,9 +12,10 @@ from unittest.mock import Mock
 import pytest
 
 from elspeth.contracts import TokenInfo, TransformResult
+from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import SchedulerLeaseLostError
 from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
-from elspeth.contracts.limiter_wait import renew_claim_during_limiter_waits
+from elspeth.contracts.limiter_wait import cancel_limiter_waits_on, renew_claim_during_limiter_waits
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.engine.admission import admit_work
 from elspeth.engine.executors import TransformExecutor
@@ -23,6 +24,7 @@ from elspeth.plugins.transforms.llm.provider import LLMQueryResult
 from tests.fixtures.executors import _make_factory, _make_span_factory
 from tests.fixtures.factories import make_context
 from tests.unit.engine.conftest import make_test_step_resolver
+from tests.unit.plugins.infrastructure.test_row_time_limit import _session
 from tests.unit.plugins.llm.test_transform import _make_config, _make_ctx, _make_row, _make_transform_with_mock_provider
 
 _QUERY = {"input_fields": {"text": "text"}}
@@ -86,6 +88,61 @@ def test_a_row_waits_until_the_service_is_back(clock: _Clock, way: str) -> None:
     result, calls = _row(chain((_away() for _ in range(40)), ["ready"]), **_WAYS[way])
     assert (result.status, calls) == ("success", 41)
     assert clock.pauses == [1, 2, 4, 8, 16, *[30] * 35]
+
+
+@pytest.mark.parametrize("way", _WAYS)
+def test_run_stop_interrupts_the_pause_before_the_engine_leaves(clock: _Clock, way: str) -> None:
+    """The worker can see shutdown while the engine still waits for this row."""
+
+    class Signal(Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout is not None
+            # Shutdown at 10 ms wakes only its own waiter. The engine stays attached.
+            deadline = clock.now + timeout
+            clock.now = min(deadline, 0.01) if self is shutdown else deadline
+            if clock.now >= 0.01:
+                shutdown.set()
+            return self.is_set()
+
+    shutdown, wait_ended = Signal(), Signal()
+    ctx = _make_ctx()
+    ctx.shutdown_event = shutdown
+    transform, provider = _make_transform_with_mock_provider(_make_config(**_WAYS[way]))
+    _answers(provider, iter([_away(), "too late"]))
+    try:
+        with cancel_limiter_waits_on(wait_ended):
+            result = transform._process_row(_make_row(), ctx)
+    finally:
+        transform.close()
+    assert shutdown.is_set() and not wait_ended.is_set()
+    assert clock.now <= 0.1
+    assert result.status == "error" and not result.retryable and result.reason is not None
+    assert result.reason["reason"] == "shutdown_requested"
+    assert provider.execute_query.call_count == 1
+
+
+def test_replay_ends_at_the_last_recorded_call_without_waiting(clock: _Clock) -> None:
+    recorded = {
+        "reason": "retry_timeout",
+        "error": "busy",
+        "error_type": "RateLimitError",
+        "attempts": 2,
+        "elapsed_seconds": 7,
+        "max_seconds": 7,
+    }
+    session = _session(RunMode.REPLAY, recorded)
+    ctx = _make_ctx()
+    ctx.run_mode, ctx.replay_from, ctx.call_mode_session = RunMode.REPLAY, "source", session
+    transform, provider = _make_transform_with_mock_provider(_make_config(max_capacity_retry_seconds=7))
+    _answers(provider, iter([_away(), _away(), "too late"]))
+    session.source_call_repeated.side_effect = lambda call_id: call_id == "first" or provider.execute_query.call_count == 2
+    try:
+        result = transform._process_row(_make_row(), ctx)
+    finally:
+        transform.close()
+    assert result.status == "error" and not result.retryable and result.reason == recorded
+    assert provider.execute_query.call_count == 2
+    assert clock.pauses == []
 
 
 @pytest.mark.parametrize("way", _WAYS)
