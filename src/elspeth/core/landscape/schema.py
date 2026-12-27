@@ -4756,7 +4756,7 @@ validation_errors_table = Table(
     Column("row_hash", String(64), nullable=False),
     Column("row_data_json", Text),  # Store the row for debugging
     Column("error", Text, nullable=False),
-    Column("schema_mode", String(16), nullable=False),  # "fixed", "flexible", "observed", "parse"
+    Column("schema_mode", String(32), nullable=False),  # ValidationErrorSchemaMode covers schema modes and source processing stages.
     Column("destination", String(255), nullable=False),  # Sink name or "discard"
     Column("created_at", DateTime(timezone=True), nullable=False),
     # Schema contract violation details (Phase 5: Unified Schema Contracts)

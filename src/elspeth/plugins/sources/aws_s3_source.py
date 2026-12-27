@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validator, model_validator
 
 from elspeth.contracts import CallStatus, CallType, Determinism, PluginSchema, RunMode, SourceRow
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.aws_s3 import (
     S3_PRIVATE_BINDING_OPTION_NAMES,
     S3_PROFILED_AUDIT_SAFE_OPTION_NAMES,
@@ -1572,7 +1573,7 @@ class AWSS3Source(BaseSource):
         ctx: SourceContext,
         row: Any,
         error: str,
-        schema_mode: str = "parse",
+        schema_mode: ValidationErrorSchemaMode = "parse",
         *,
         source_row_index: int,
         rest: str | None,

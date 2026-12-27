@@ -22,6 +22,7 @@ import structlog
 from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validator, model_validator
 
 from elspeth.contracts import CallStatus, CallType, Determinism, PluginSchema, SourceRow
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import RunMode
@@ -1142,7 +1143,7 @@ class AzureBlobSource(BaseSource):
         ctx: SourceContext,
         row: Any,
         error: str,
-        schema_mode: str = "parse",
+        schema_mode: ValidationErrorSchemaMode = "parse",
         *,
         source_row_index: int,
         rest: str | None,

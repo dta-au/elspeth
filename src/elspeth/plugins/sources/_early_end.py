@@ -12,6 +12,7 @@ from collections.abc import Generator, Mapping, Sequence
 from typing import Any
 
 from elspeth.contracts import SourceRow
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.schema_contract import SchemaContract
@@ -34,7 +35,7 @@ def end_early(
     reason: str,
     destination: str,
     source_row_index: int,
-    schema_mode: str = "parse",
+    schema_mode: ValidationErrorSchemaMode = "parse",
     header_contract: SchemaContract | None = None,
 ) -> SourceNotReadToEndError:
     """Record why the rest cannot be read, as the last refusal of the source.
@@ -59,7 +60,7 @@ def refuse_record(
     destination: str,
     source_row_index: int,
     rest: str | None,
-    schema_mode: str = "parse",
+    schema_mode: ValidationErrorSchemaMode = "parse",
     header_contract: SchemaContract | None = None,
 ) -> LoadedRows:
     """Refuse one record, and end the source with it if it may hold the rest of the input.

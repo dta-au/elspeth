@@ -16,6 +16,7 @@ from typing import Any, Literal
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.json_parser import check_json_depth
@@ -596,7 +597,7 @@ class JSONSource(BaseSource):
         ctx: SourceContext,
         row: Any,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         *,
         source_row_index: int,
         rest: str | None,

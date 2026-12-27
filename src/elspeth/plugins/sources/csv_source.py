@@ -20,6 +20,7 @@ from elspeth.contracts import (
     PluginSchema,
     SourceRow,
 )
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
@@ -266,7 +267,7 @@ class CSVSource(BaseSource):
         *,
         source_row_index: int,
         rest: str | None,
-        schema_mode: str = "parse",
+        schema_mode: ValidationErrorSchemaMode = "parse",
         header_contract: SchemaContract | None = None,
     ) -> LoadedRows:
         return refuse_record(
