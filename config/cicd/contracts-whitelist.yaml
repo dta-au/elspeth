@@ -74,6 +74,8 @@ allowed_external_types:
   - "core/security/secret_loader:SecretRef"
   # Composition state types - shared between web composer and composer MCP server
   - "web/composer/state:CompositionState"
+  - "web/composer/state:EdgeContract"
+  - "web/composer/state:ValidationSummary"
   - "web/composer/state:PipelineMetadata"
   # The wire dict ValidationEntry.to_dict() emits. The composer MCP server
   # serializes the same objects and used to hand-copy this shape (a 3-key

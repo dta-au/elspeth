@@ -51,7 +51,7 @@ open_types:
     reason: A wrong trigger is kept as written, so that validation can report it. TriggerConfig is the type after parsing.
   - file: src/elspeth/web/composer/pipeline_planner.py
     type: UnparsedObject
-    count: 1
+    count: 2
     data: A candidate pipeline as the model sent it, before the schema check.
     reason: The model wrote it, and its shape is hashed also when it is wrong.
   - file: src/elspeth/contracts/composer_provider_request.py
@@ -119,11 +119,6 @@ owed:
       - {file: src/elspeth/web/composer/interpretation_surfacing.py, context: '_has_pending_prompt_template_requirement', position: 'cast', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: 'project_planner_context_interpretation_requirement', position: 'param:requirement', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: 'project_planner_context_interpretation_requirement', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: Columns of the preferences table.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/preferences/service.py, context: 'PreferencesService.update_composer_preferences._sync', position: 'annassign:update_clause', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/preferences/service.py, context: 'PreferencesService.update_composer_preferences._sync', position: 'annassign:values', form: 'dict[str, object]', boundary: false, count: 1}
   - data: The audit envelopes of a turn's tool calls.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -136,10 +131,6 @@ owed:
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_validate_tool_call_id_set_equality', position: 'param:redacted_assistant_tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'ChatMessageRecord', position: 'annassign:tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkChildMessageCreation', position: 'annassign:tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.add_message', position: 'param:tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.add_message_with_transcript', position: 'param:tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.add_run_diagnostics_audit_message', position: 'param:tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.persist_compose_turn_async', position: 'param:redacted_assistant_tool_calls', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_message_response', position: 'annassign:stamped', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'ChatMessageResponse', position: 'annassign:tool_calls', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._insert_chat_message', position: 'param:tool_calls', form: 'erasure:Any', boundary: false, count: 1}
@@ -250,10 +241,6 @@ owed:
     closes_with: The typing of the model request.
     sites:
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_Completion.__call__', position: 'param:**kwargs', form: 'erasure:Any', boundary: false, count: 1}
-  - data: 'The shape record of a refused value: kind, size and children.'
-    closes_with: The typing of the model request.
-    sites:
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_value_free_shape', position: 'return', form: 'erasure:object', boundary: false, count: 1}
   - data: Interpretation review rows that ELSPETH wrote.
     closes_with: The typing of source, output and node edits.
     sites:
@@ -308,12 +295,6 @@ owed:
     closes_with: The typing of file reads and file changes.
     sites:
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_is_vague_term_requirement', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The validation result ELSPETH returns over MCP.
-    closes_with: The typing of the MCP and advisor tools.
-    sites:
-      - {file: src/elspeth/composer_mcp/server.py, context: '_edge_contract_to_payload', position: 'param:contract', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/composer_mcp/server.py, context: '_semantic_edge_contract_to_payload', position: 'param:contract', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/composer_mcp/server.py, context: '_validation_to_dict', position: 'param:validation', form: 'erasure:Any', boundary: false, count: 1}
   - data: The arguments of a composer tool call, passed on after they were received.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
@@ -329,7 +310,6 @@ owed:
       - {file: src/elspeth/web/composer/pipeline_custody.py, context: 'inline_custody_manifest_redaction_input', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_custody.py, context: 'inline_custody_manifest_redaction_input', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_custody.py, context: 'prompt_call_arguments_hash', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_parse_response_tool_calls', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/planning_application.py, context: 'PlanningApplication._stage_pipeline_plan', position: 'cast', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'normalize_set_pipeline_redacted_arguments', position: 'param:value', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'normalize_set_pipeline_redacted_arguments', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
@@ -528,10 +508,6 @@ owed:
     sites:
       - {file: src/elspeth/web/sessions/protocol.py, context: 'ProposalEventRecord', position: 'annassign:payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'ProposalEventResponse', position: 'annassign:payload', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: An insert statement of the database library.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/sessions/skill_markdown_history.py, context: 'RepositorySkillMarkdownHistoryAuthority.upsert_exact', position: 'annassign:stmt', form: 'erasure:Any', boundary: false, count: 1}
   - data: An audit record of a composer turn.
     closes_with: The typing of the audit records.
     sites:
@@ -583,7 +559,6 @@ owed:
   - data: The plugin contracts and examples ELSPETH writes for the planner.
     closes_with: The typing of the planner texts.
     sites:
-      - {file: src/elspeth/web/composer/advisor_transcript.py, context: 'AdvisorTranscriptOwner.record_provider_reply', position: 'param:message', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_CandidateFeedback', position: 'annassign:plugin_contract_resolver', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_PlannerFeedbackError', position: 'annassign:plugin_contracts', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_allowlisted_candidate_feedback', position: 'param:plugin_contract_resolver', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -630,7 +605,6 @@ owed:
     closes_with: The typing of the MCP and advisor tools.
     sites:
       - {file: src/elspeth/web/composer/advisor_checkpoint.py, context: 'AdvisorCheckpointOwner._call_advisor_with_audit_legacy', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_context.py, context: '_render_schema_for_advisor', position: 'annassign:projection', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: The arguments or the result of a composer tool.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
@@ -666,8 +640,8 @@ owed:
       - {file: src/elspeth/web/composer/pipeline_custody.py, context: 'prepare_pipeline_custody', position: 'read', form: 'key read', boundary: false, count: 3}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_plan_pipeline_inner', position: 'read', form: 'key read', boundary: false, count: 5}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_plan_pipeline_inner.call_model_body.begin_response_attempt', position: 'read', form: 'key read', boundary: false, count: 4}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_plan_pipeline_inner.execute_one_discovery', position: 'read', form: 'key read', boundary: false, count: 2}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_tool_information_keys', position: 'read', form: 'key read', boundary: false, count: 31}
+      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_tool_information_keys', position: 'read', form: 'key read', boundary: false, count: 29}
+      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_requests_since_start', position: 'read', form: 'key read', boundary: false, count: 2}
       - {file: src/elspeth/web/composer/proposals.py, context: 'build_tool_proposal_summary', position: 'read', form: 'key read', boundary: false, count: 3}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: 'canonicalize_authored_node_review_requirements', position: 'read', form: 'key read', boundary: false, count: 2}
   - data: The arguments of a tool call, on their way to the step that redacts them or takes inline content out.
@@ -703,7 +677,6 @@ owed:
   - data: An object of a known library class.
     closes_with: The typing of the audit records.
     sites:
-      - {file: src/elspeth/composer_mcp/portable_supervisor.py, context: '_Supervisor._stop', position: 'param:frame', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/composer_mcp/session.py, context: '<module>', position: 'annassign:fcntl_module', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'walk_model_schema', position: 'param:model', form: 'erasure:Any', boundary: false, count: 1}
   - data: Interpretation review rows that ELSPETH wrote, in an older field set.
@@ -1562,7 +1535,7 @@ reasons:
   - reason: What the model or the provider sent, before the check in this step admits or refuses it.
     sites:
       - {file: src/elspeth/web/composer/advisor_checkpoint.py, context: 'AdvisorCheckpointOwner._validate_advisor_arguments', position: 'param:arguments', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_parse_json_object', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_parse_json_object', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_provider_fields', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_validate_terminal_payload', position: 'param:payload', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_dispatch.py, context: '_validate_tool_arguments', position: 'param:arguments', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -1986,7 +1959,6 @@ reasons:
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_exclusive_required_detail', position: 'param:alternatives', form: 'erasure:object', boundary: false, count: 1}
   - reason: The argument text of the model being decoded; only the root is checked to be an object.
     sites:
-      - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_parse_json_object', position: 'cast', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_parse_json_object', position: 'param:raw', form: 'erasure:object', boundary: false, count: 1}
   - reason: The provider's raw reply; it is taken apart and checked here.
     sites:
