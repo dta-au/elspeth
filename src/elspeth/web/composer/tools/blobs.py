@@ -2931,6 +2931,7 @@ def _execute_get_blob_content(
         data_dir=context.data_dir,
         session_operation_context=context.session_operation_context,
         session_operation_authority=context.session_operation_authority,
+        prefix_bytes=ATTACHMENT_CONTENT_MAX_BYTES + 1,
     )
     if blob is None:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
@@ -3107,6 +3108,7 @@ def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: Com
         data_dir=context.data_dir,
         session_operation_context=context.session_operation_context,
         session_operation_authority=context.session_operation_authority,
+        prefix_bytes=READ_ATTACHMENT_MAX_UTF8_BYTES + 1,
     )
     if blob is None:
         return _failure_result(state, f"Blob '{blob_id}' not found.")

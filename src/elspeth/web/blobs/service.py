@@ -342,6 +342,11 @@ def content_hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_size_probe(path: Path, expected_size: int) -> bytes:
+    with path.open("rb") as source:
+        return source.read(expected_size + 1)
+
+
 def sanitize_filename(filename: str) -> str:
     """Extract a safe basename from a potentially malicious filename.
 
@@ -1573,7 +1578,7 @@ def _write_or_validate_reserved_blob(
     write_guard: Callable[[], None] | None = None,
 ) -> bool:
     if storage.exists():
-        existing_content = storage.read_bytes()
+        existing_content = _read_size_probe(storage, len(content))
         actual_hash = content_hash(existing_content)
         if not hmac.compare_digest(existing_content, content) or not hmac.compare_digest(actual_hash, expected_hash):
             raise BlobIntegrityError(blob_id, expected=expected_hash, actual=actual_hash)
@@ -2870,7 +2875,7 @@ class BlobServiceImpl:
                     try:
                         self._fenced_blob_record(blob_id, session_operation_context)
                     except BlobNotFoundError:
-                        actual_hash = content_hash(storage.read_bytes())
+                        actual_hash = content_hash(_read_size_probe(storage, reservation.size_bytes))
                         raise BlobIntegrityError(
                             str(blob_id),
                             expected=reservation.content_hash or "<missing>",
@@ -2892,7 +2897,7 @@ class BlobServiceImpl:
                     if reserved.status == "ready" and not storage.exists():
                         raise BlobContentMissingError(str(blob_id), storage_path=str(storage))
                     if storage.exists():
-                        existing = storage.read_bytes()
+                        existing = _read_size_probe(storage, len(content))
                         actual_hash = content_hash(existing)
                         if len(existing) != len(content) or not hmac.compare_digest(actual_hash, reservation.content_hash or ""):
                             raise BlobIntegrityError(str(blob_id), expected=reservation.content_hash or "<missing>", actual=actual_hash)
@@ -2917,7 +2922,7 @@ class BlobServiceImpl:
                     if reconciled is not None and reconciled.status == "ready":
                         if not storage.exists():
                             raise AuditIntegrityError("committed ready blob is missing canonical bytes during reconciliation") from None
-                        actual_hash = content_hash(storage.read_bytes())
+                        actual_hash = content_hash(_read_size_probe(storage, reconciled.size_bytes))
                         if not hmac.compare_digest(actual_hash, reconciled.content_hash or ""):
                             raise BlobIntegrityError(
                                 str(blob_id),
@@ -2931,7 +2936,7 @@ class BlobServiceImpl:
                         try:
                             self._session_operation_authority.compare_and_swap(session_operation_context)
                             if storage.exists():
-                                actual_hash = content_hash(storage.read_bytes())
+                                actual_hash = content_hash(_read_size_probe(storage, reservation.size_bytes))
                                 if not hmac.compare_digest(actual_hash, reservation.content_hash or ""):
                                     raise BlobIntegrityError(
                                         str(blob_id),
@@ -3084,14 +3089,14 @@ class BlobServiceImpl:
         return storage, tombstone, temp
 
     @staticmethod
-    def _read_deletion_content(path: Path, *, directory_fd: int) -> bytes | None:
+    def _read_deletion_content(path: Path, *, directory_fd: int, max_bytes: int) -> bytes | None:
         if not _regular_custody_file_exists(path, directory_fd=directory_fd):
             return None
         descriptor = os.open(path.name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         with os.fdopen(descriptor, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise AuditIntegrityError("blob deletion artifact changed to a nonregular file")
-            return source.read()
+            return source.read(max_bytes + 1)
 
     def _observe_blob_deletion_content(self, record: BlobRecord) -> tuple[bool, int | None, str | None]:
         """Observe the direct driver's deliberate absent-file evidence safely."""
@@ -3099,7 +3104,11 @@ class BlobServiceImpl:
         if storage != self._storage_path(str(record.session_id), str(record.id), record.filename):
             raise AuditIntegrityError("blob deletion storage escaped exact custody")
         with _inline_custody_directory_fds(storage, session_id=str(record.session_id), create=False) as descriptors:
-            data = None if descriptors is None else self._read_deletion_content(storage, directory_fd=descriptors[1])
+            data = (
+                None
+                if descriptors is None
+                else self._read_deletion_content(storage, directory_fd=descriptors[1], max_bytes=record.size_bytes)
+            )
             if descriptors is not None:
                 self._require_stable_deletion_directory(storage, descriptors)
         if data is None:
@@ -3148,7 +3157,9 @@ class BlobServiceImpl:
             if descriptors is not None:
                 for path, present in ((storage, canonical_present), (tombstone, tombstone_present)):
                     if path is not None and present:
-                        data = self._read_deletion_content(path, directory_fd=descriptors[1])
+                        if plan.expected_file_size is None:
+                            raise AuditIntegrityError("blob deletion found bytes without recorded size")
+                        data = self._read_deletion_content(path, directory_fd=descriptors[1], max_bytes=plan.expected_file_size)
                         if data is None:
                             raise AuditIntegrityError(f"blob deletion expected exact bytes at {path}")
                         self._require_deletion_content_evidence(data, plan)
@@ -3191,7 +3202,9 @@ class BlobServiceImpl:
     def _require_exact_deletion_bytes(path: Path, plan: BlobDeletionPlan) -> None:
         if not _regular_custody_file_exists(path):
             raise AuditIntegrityError(f"blob deletion expected exact bytes at {path}")
-        data = path.read_bytes()
+        if plan.expected_file_size is None:
+            raise AuditIntegrityError("blob deletion found bytes without recorded size")
+        data = _read_size_probe(path, plan.expected_file_size)
         BlobServiceImpl._require_deletion_content_evidence(data, plan)
 
     def _read_blob_deletion_plan(
@@ -3940,7 +3953,7 @@ class BlobServiceImpl:
         elif record.status == "error":
             tombstone.unlink()
         elif record.status == "ready":
-            data = tombstone.read_bytes()
+            data = _read_size_probe(tombstone, record.size_bytes)
             actual_hash = content_hash(data)
             if record.size_bytes != len(data) or record.content_hash is None or not hmac.compare_digest(actual_hash, record.content_hash):
                 raise BlobIntegrityError(
@@ -3992,7 +4005,7 @@ class BlobServiceImpl:
             if success:
                 if storage.exists():
                     self._session_operation_authority.compare_and_swap(session_operation_context)
-                    file_bytes = storage.read_bytes()
+                    file_bytes = _read_size_probe(storage, self._max_storage_per_session)
                     self._session_operation_authority.compare_and_swap(session_operation_context)
                     try:
                         record = self._mark_run_output_ready(
@@ -4187,11 +4200,12 @@ class BlobServiceImpl:
                 elif observed_status == "ready":
                     if storage.exists() or not tombstone.exists():
                         raise AuditIntegrityError("ready output cleanup could not restore exact staged bytes") from None
-                    data = tombstone.read_bytes()
+                    if observed is None:
+                        raise AuditIntegrityError("ready output cleanup lost its recorded blob") from None
+                    data = _read_size_probe(tombstone, observed.size_bytes)
                     actual_hash = content_hash(data)
                     if (
-                        observed is None
-                        or observed.size_bytes != len(data)
+                        observed.size_bytes != len(data)
                         or observed.content_hash is None
                         or not hmac.compare_digest(actual_hash, observed.content_hash)
                     ):
@@ -4312,7 +4326,7 @@ class BlobServiceImpl:
                 with open_blob_custody_content(
                     Path(source_blob.storage_path), session_id=str(source_blob.session_id), blob_id=str(source_blob.id)
                 ) as handle:
-                    return handle.read()
+                    return handle.read(source_blob.size_bytes + 1)
 
             content = await _await_fork_copy_io_with_checkpoints(
                 self._run_sync(_read_frozen_source),

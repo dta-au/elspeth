@@ -594,7 +594,7 @@ def _compare_finalized_custody(
         raise AuditIntegrityError("Inline custody finalization returned mismatched created_at")
     try:
         with open_blob_custody_content(storage_path, session_id=fields["session_id"], blob_id=str(preparation.blob_id)) as handle:
-            stored_bytes = handle.read()
+            stored_bytes = handle.read(len(request.content) + 1)
     except BlobContentMissingError as exc:
         raise AuditIntegrityError("Inline custody finalization returned a missing storage file") from exc
     if not hmac.compare_digest(stored_bytes, request.content):
