@@ -18,10 +18,10 @@ def _supply_native_value(monkeypatch, value):
     # row boundary so the source still performs validation and records evidence.
     validate = JSONSource._validate_and_yield
 
-    def validate_native(self, row, ctx, *, source_row_index):
+    def validate_native(self, row, ctx, *, source_row_index, rest=None):
         if row["id"] == "invalid":
             row["n"] = value
-        yield from validate(self, row, ctx, source_row_index=source_row_index)
+        return (yield from validate(self, row, ctx, source_row_index=source_row_index, rest=rest))
 
     monkeypatch.setattr(JSONSource, "_validate_and_yield", validate_native)
 
