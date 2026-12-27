@@ -1,35 +1,9 @@
-"""The readiness preflight must not false-positive on a
-committed operator-profiled multi-query LLM node.
-
-Background
-----------
-``set_pipeline`` persists a profiled ``llm`` node in AUTHORED-MINIMAL form: the
-``profile`` alias and ``queries`` survive, but the sequential-multi-query retry
-budget (``pool_size`` / ``max_capacity_retry_seconds``) is injected only at
-operator-profile LOWERING (``profiles.OperatorProfileRegistry.lower_options`` →
-``max_capacity_retry_seconds = WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS``).
-
-The execution-service readiness preflight (``_execute_locked``) used to run
-``web_llm_retry_budget_policy_error`` on the UN-LOWERED ``composition_state``,
-so a committed profiled multi-query node — whose raw options legitimately omit
-the retry budget — false-positived and the run was rejected before creation,
-even though the profile-lowered executable config is web-safe. The authoritative
-``validate_pipeline`` check runs on ``policy_result.executable_state`` (the
-lowered state) and PASSES; the fix makes the preflight gate iterate that same
-lowered state.
-
-This probe commits the ``structured_llm`` fixture through the REAL parity
-``set_pipeline`` path, then drives the committed state through the REAL
-``ExecutionServiceImpl`` preflight and asserts the retry-budget gate does not
-reject it. ``validate_pipeline`` is stubbed VALID to isolate the execution
-service's own gate (and to avoid instantiating the profile's bedrock provider),
-exactly as the sibling unit harness does — the retry-budget gate under test is
-driven by the REAL operator-profile lowering (``validate_plugin_policy``).
-"""
+"""A profiled multi-query step reaches run submission with the transform default."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -70,8 +44,7 @@ def _resolve_prompt_template_review(node: dict[str, Any]) -> dict[str, Any]:
     A real execution resolves every interpretation review before running; the
     committed fixture leaves the ``llm_prompt_template`` review pending. Without
     resolving it, ``materialize_state_for_execution`` short-circuits with an
-    interpretation-review error before the retry-budget gate is ever reached,
-    which would mask the blocker under test.
+    interpretation-review error before profile lowering.
     """
     options = dict(node["options"])
     prompt_template = options["prompt_template"]
@@ -152,10 +125,7 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
         source["options"]["path"] = str(admitted_path)
     committed = CompositionState.from_dict(committed_data)
 
-    # The real set_pipeline path persists the profiled multi-query node in
-    # AUTHORED-MINIMAL form: profile alias + queries survive, retry budget does
-    # not (it is an operator-profile lowering concern). This is the precondition
-    # that made the un-lowered preflight gate false-positive.
+    # The authored node retains the profile alias and omits private pacing options.
     assess = next(node for node in committed.to_dict()["nodes"] if node["id"] == "assess_blue")
     assert assess["plugin"] == "llm"
     assert assess["options"].get("profile") == "task-role"
@@ -199,20 +169,13 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
         )
     )
 
-    # Stub validate_pipeline VALID to isolate the execution-service preflight
-    # gate (and avoid instantiating the profile's bedrock provider). The
-    # retry-budget gate under test is driven by the REAL operator-profile
-    # lowering in validate_plugin_policy.
+    # Isolate submission and capture the real execution input without calling Bedrock.
     try:
         with (
             patch("elspeth.web.execution.validation.validate_pipeline", return_value=_valid_validation_result()),
             patch.object(service, "_run_pipeline", return_value=None),
         ):
-            # The profiled multi-query node must clear the retry-budget readiness
-            # gate. Were the gate still evaluated on the un-lowered options it would
-            # raise ``PipelineValidationError`` (``llm_retry_budget_policy``) here.
-            # Instead the only remaining pre-submission control is the separate,
-            # expected LLM fanout-ack confirmation — capture its token.
+            # Obtain the independent fanout acknowledgement first.
             fanout_lease = await SessionOperationLease.acquire(
                 parity_env.sessions.session_operation_authority,
                 session_id=session_id,
@@ -265,6 +228,12 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
         assert isinstance(run_id, UUID)
         admitted_run = await session_service.get_run(run_id)
         assert admitted_run.state_id == record.id
-        assert await session_service.get_run_execution_input(run_id) is not None
+        execution_input = await session_service.get_run_execution_input(run_id)
+        assert execution_input is not None
+        executable = json.loads(execution_input.envelope_json)["executable_config"]
+        step = next(t for t in executable["transforms"] if t["name"] == "assess_blue")
+        assert step["options"]["provider"] == "bedrock"
+        assert step["options"]["queries"]
+        assert "max_capacity_retry_seconds" not in step["options"]
     finally:
         await execution_fixture.shutdown_service(service)

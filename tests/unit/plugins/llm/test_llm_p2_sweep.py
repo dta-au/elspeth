@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+import pytest
+
 from elspeth.contracts import CallStatus
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.enums import RunMode
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient, FilteredCompletionError
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.unit.plugins.clients.test_audited_llm_client import (
@@ -166,10 +169,14 @@ class TestFinding44BatchWaitCoversRetryBudget:
 
         assert wait >= 3600.0
 
-    def test_a_larger_retry_budget_still_extends_the_wait(self) -> None:
-        wait = _connected_wait_timeout(_openrouter(max_capacity_retry_seconds=7200))
+    def test_maximum_retry_budget_still_extends_the_wait(self) -> None:
+        wait = _connected_wait_timeout(_openrouter(max_capacity_retry_seconds=3600))
 
-        assert wait > 7200 + _OPENROUTER_TIMEOUT_SECONDS
+        assert wait > 3600 + _OPENROUTER_TIMEOUT_SECONDS
+
+    def test_longer_retry_budget_names_the_option_and_limit(self) -> None:
+        with pytest.raises(PluginConfigError, match=r"max_capacity_retry_seconds: .*less than or equal to 3600"):
+            LLMTransform(_openrouter(max_capacity_retry_seconds=3601))
 
     def test_azure_wait_covers_the_sdk_request_timeout(self) -> None:
         import openai

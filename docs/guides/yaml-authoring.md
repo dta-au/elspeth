@@ -664,9 +664,9 @@ retry:
 ```
 
 Retries apply to retryable failures, not arbitrary bad rows or plugin bugs.
-LLM plugins also have capacity retry controls such as
-`max_capacity_retry_seconds`; choose them alongside model timeouts and service
-rate limits. External calls can be repeated during retry or recovery. See
+On an LLM transform with an explicit provider, set `max_capacity_retry_seconds`
+to 1 through 3600 seconds (default 3600). Choose the wait alongside model
+timeouts and service rate limits. External calls can be repeated during retry or recovery. See
 [Retry Settings](../reference/configuration.md#retry-settings) and
 [Data Trust and Error Handling](data-trust-and-error-handling.md).
 

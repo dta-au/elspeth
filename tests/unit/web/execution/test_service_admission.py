@@ -161,8 +161,8 @@ class TestAuthoritativeProofDiagnostics:
         assert result.readiness.execution_ready is False
         assert result.readiness.completion_ready is False
         assert result.readiness.authoring_valid is (mode == "availability_only")
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         if mode == "configuration_after_cap":
             assert len(result.errors) == 16
             assert all(error.error_code == "source_blob_unavailable" for error in result.errors)
@@ -206,8 +206,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
         assert result.readiness.authoring_valid is True
         blob_service.get_blob.assert_awaited_once_with(blob_id, session_operation_context=context)
@@ -239,8 +239,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
         blob_service.get_blob.assert_awaited_once_with(blob_id, session_operation_context=context)
         blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(
@@ -289,8 +289,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
         assert result.readiness.authoring_valid is True
         blob_service.get_blob.assert_awaited_once_with(blob_id, session_operation_context=context)
@@ -567,9 +567,9 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert [check.name for check in result.checks[:23]] == [check.name for check in _successful_core_validation_result().checks]
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert [check.name for check in result.checks[:22]] == [check.name for check in _successful_core_validation_result().checks]
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
         assert result.is_valid is False
         assert result.readiness.authoring_valid is False
@@ -697,8 +697,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is True
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is True
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is True
         assert result.errors == []
 
     @pytest.mark.asyncio
@@ -731,8 +731,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is True
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is True
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is True
 
     @pytest.mark.asyncio
     async def test_uninspectable_claimed_blob_source_fails_closed(
@@ -757,8 +757,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
         assert result.readiness.authoring_valid is True
 
@@ -803,8 +803,8 @@ class TestAuthoritativeProofDiagnostics:
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
         assert result.is_valid is False
-        assert result.checks[23].name == "proof_diagnostics"
-        assert result.checks[23].passed is False
+        assert result.checks[22].name == "proof_diagnostics"
+        assert result.checks[22].passed is False
         assert [error.error_code for error in result.errors] == ["source_blob_unavailable"]
         assert result.readiness.authoring_valid is True
         blob_service.read_blob_content_prefix_verified.assert_not_awaited()

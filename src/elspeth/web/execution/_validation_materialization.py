@@ -64,7 +64,6 @@ from elspeth.web.execution.schemas import (
     CHECK_AWS_S3_SOURCE_POLICY,
     CHECK_BLOB_INLINE_REFS,
     CHECK_LLM_BASE_URL_POLICY,
-    CHECK_LLM_RETRY_BUDGET_POLICY,
     CHECK_LLM_TRACING_POLICY,
     ValidationCheck,
     ValidationError,
@@ -75,7 +74,6 @@ from elspeth.web.provider_config_policy import (
     web_aws_s3_endpoint_url_policy_error,
     web_aws_s3_source_policy_error,
     web_llm_base_url_policy_error,
-    web_llm_retry_budget_policy_error,
     web_llm_tracing_policy_error,
 )
 
@@ -1098,61 +1096,6 @@ def materialize_validation_yaml(
     )
 
 
-def validate_llm_retry_budget_policy(materialized: MaterializedYaml) -> PhaseReport[MaterializedYaml] | PhaseFailure:
-    """Reject unsafe sequential multi-query LLM retry budgets.
-
-    Subject set is every LLM-capable plugin-bearing node, regardless of node
-    kind (elspeth-df8082552d, elspeth-c7626ae109). Note this gate carries its
-    OWN node walk — it is not fed by
-    ``_llm_policy_components`` despite gating the same plugin, so widening
-    that helper alone would have left this site behind.
-    """
-    for node in materialized.authored.policy.state.nodes:
-        if not node_has_capability(node, PluginCapability.LLM):
-            continue
-        policy_error = web_llm_retry_budget_policy_error(node.options)
-        if policy_error is None:
-            continue
-        return PhaseFailure(
-            passed_checks=(),
-            failed_check=ValidationCheck(
-                name=CHECK_LLM_RETRY_BUDGET_POLICY,
-                passed=False,
-                detail=f"{node.node_type.capitalize()} '{node.id}' uses disallowed sequential multi-query LLM retry budget",
-                affected_nodes=(node.id,),
-                outcome_code=None,
-            ),
-            errors=(
-                ValidationError(
-                    component_id=node.id,
-                    component_type="transform",
-                    message=policy_error,
-                    suggestion="Set max_capacity_retry_seconds to a small positive value or configure pool_size > 1 for pooled retry handling.",
-                    error_code=None,
-                ),
-            ),
-            readiness=_blocked_readiness(
-                code=CHECK_LLM_RETRY_BUDGET_POLICY,
-                detail=f"{node.node_type} {node.id} uses an unsafe sequential multi-query LLM retry budget",
-                component_id=node.id,
-                component_type="transform",
-            ),
-            semantic_contracts=materialized.authored.semantic_contracts,
-        )
-    return PhaseReport(
-        artifact=_snapshot_materialized_evidence(materialized),
-        checks=(
-            ValidationCheck(
-                name=CHECK_LLM_RETRY_BUDGET_POLICY,
-                passed=True,
-                detail="No unsafe web-authored sequential multi-query LLM retry budget",
-                affected_nodes=(),
-                outcome_code=None,
-            ),
-        ),
-    )
-
-
 def validate_llm_base_url_policy(materialized: MaterializedYaml) -> PhaseReport[MaterializedYaml] | PhaseFailure:
     """Reject web-authored OpenRouter base URL overrides."""
     # Profile lowering can inject a validated operator endpoint. This author
@@ -1413,6 +1356,5 @@ __all__ = [
     "validate_aws_s3_endpoint_url_policy",
     "validate_aws_s3_source_policy",
     "validate_llm_base_url_policy",
-    "validate_llm_retry_budget_policy",
     "validate_llm_tracing_policy",
 ]

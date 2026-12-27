@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Iterator
 from dataclasses import FrozenInstanceError
 from typing import Any, cast
 
@@ -40,7 +42,6 @@ from elspeth.web.plugin_policy.profiles import (
     ProfileUnavailableReason,
     RuntimeWebPluginConfig,
 )
-from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 
 
 def _settings(**overrides: object) -> WebSettings:
@@ -2019,7 +2020,42 @@ def test_profile_lowering_splits_executable_and_audit_safe_options() -> None:
     assert "OPENROUTER_API_KEY" not in repr(lowered)
 
 
-def test_profile_pool_size_avoids_sequential_retry_budget_only_for_pooled_nodes() -> None:
+def test_profiled_queries_finish_when_the_service_returns_after_thirty_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.unit.plugins.llm.test_service_wait import Outcome, _answers, _away, _Clock
+    from tests.unit.plugins.llm.test_transform import _make_ctx, _make_row, _make_transform_with_mock_provider
+
+    lowered = _profile_registry().lower_options(
+        PluginId("transform", "llm"),
+        alias="bedrock-task-role",
+        safe_options={
+            "queries": [{"name": name, "input_fields": {"text": "text"}} for name in ("first", "second")],
+            "prompt_template": "Summarise {{ row.text }}.",
+            "schema": {"mode": "observed"},
+            "required_input_fields": ["text"],
+        },
+    )
+    clock = _Clock()
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    transform, provider = _make_transform_with_mock_provider(cast(dict[str, Any], deep_thaw(lowered.executable_options)))
+
+    def service() -> Iterator[Outcome]:
+        while clock.now < 31:
+            yield _away()
+        yield "ready"
+        yield "done"
+
+    _answers(provider, service())
+    try:
+        result = transform._process_row(_make_row(), _make_ctx())
+        assert result.status == "success", result.reason
+        assert clock.now == 31
+        assert transform.provider_config.max_capacity_retry_seconds == 3600
+    finally:
+        transform.close()
+
+
+def test_pooled_and_ordered_profile_queries_keep_the_transform_retry_default() -> None:
     runtime = RuntimeWebPluginConfig.from_settings(
         _settings(
             llm_profiles={
@@ -2041,14 +2077,12 @@ def test_profile_pool_size_avoids_sequential_retry_budget_only_for_pooled_nodes(
     pooled = registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options=safe_options)
     assert pooled.executable_options["pool_size"] == 3
     assert "max_capacity_retry_seconds" not in pooled.executable_options
-    assert web_llm_retry_budget_policy_error(pooled.executable_options) is None
 
     ordered = registry.lower_options(
         PluginId("transform", "llm"), alias="tutorial", safe_options={**safe_options, "query_input_mode": "ordered"}
     )
     assert "pool_size" not in ordered.executable_options
-    assert ordered.executable_options["max_capacity_retry_seconds"] == 30
-    assert web_llm_retry_budget_policy_error(ordered.executable_options) is None
+    assert "max_capacity_retry_seconds" not in ordered.executable_options
 
     with pytest.raises(ValueError, match="private_profile_option"):
         registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options={"pool_size": 2})
@@ -2153,7 +2187,7 @@ def test_env_pooled_profile_source_constructs(monkeypatch: pytest.MonkeyPatch, p
     assert LLMSource(cast(dict[str, Any], deep_thaw(detached_options))).provider_config.provider == "bedrock"
 
 
-def test_explicit_sequential_profile_pool_size_gets_web_retry_budget() -> None:
+def test_explicit_sequential_profile_pool_size_keeps_the_transform_retry_default() -> None:
     runtime = RuntimeWebPluginConfig.from_settings(
         _settings(
             llm_profiles={
@@ -2173,8 +2207,9 @@ def test_explicit_sequential_profile_pool_size_gets_web_retry_budget() -> None:
     lowered = registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options={"queries": []})
 
     assert lowered.executable_options["pool_size"] == 1
-    assert lowered.executable_options["max_capacity_retry_seconds"] == 30
-    assert web_llm_retry_budget_policy_error(lowered.executable_options) is None
+    assert "max_capacity_retry_seconds" not in lowered.executable_options
+    with pytest.raises(ValueError, match="private_profile_option"):
+        registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options={"max_capacity_retry_seconds": 30})
 
 
 def test_llm_source_uses_internal_profile_resolver_without_public_discovery() -> None:

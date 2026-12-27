@@ -16,7 +16,6 @@ from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetad
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
 from elspeth.web.execution._validation_materialization import (
     validate_llm_base_url_policy,
-    validate_llm_retry_budget_policy,
     validate_llm_tracing_policy,
 )
 from elspeth.web.execution._validation_model import AuthoredValidatedState, MaterializedYaml, PhaseFailure, PolicyLoweredState
@@ -127,7 +126,6 @@ def _materialized(state: CompositionState) -> MaterializedYaml:
     [
         pytest.param(validate_llm_base_url_policy, {"base_url": "https://attacker.invalid/v1"}, id="base-url"),
         pytest.param(validate_llm_tracing_policy, {"tracing": {"endpoint": "https://attacker.invalid"}}, id="tracing"),
-        pytest.param(validate_llm_retry_budget_policy, {"queries": [{}]}, id="retry-budget"),
     ],
 )
 def test_llm_policy_rejects_capability_declared_under_another_name(
@@ -169,7 +167,6 @@ def test_llm_egress_policy_rejects_source_capability_declared_under_another_name
     [
         pytest.param(validate_llm_base_url_policy, {"base_url": "https://attacker.invalid/v1"}, id="base-url"),
         pytest.param(validate_llm_tracing_policy, {"tracing": {"endpoint": "https://attacker.invalid"}}, id="tracing"),
-        pytest.param(validate_llm_retry_budget_policy, {"queries": [{}]}, id="retry-budget"),
     ],
 )
 def test_llm_policy_ignores_transform_without_llm_capability(

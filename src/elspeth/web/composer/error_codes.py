@@ -162,7 +162,6 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "edited_text_too_large",
         "empty_old",
         "llm_system_prompt_missing",
-        "llm_retry_budget_policy",
         "llm_user_prompt_missing",
         "locked_input_extras",
         "no_sinks_configured",

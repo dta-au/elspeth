@@ -4214,7 +4214,7 @@ class TestTransformProviderConfigPathSecurity:
 
 
 class TestTransformLlmRetryBudgetPolicy:
-    """Composer must not persist unsafe sequential multi-query LLM retry budgets."""
+    """Composer uses the transform configuration for all query modes."""
 
     @staticmethod
     def _catalog_with_llm() -> MagicMock:
@@ -4248,45 +4248,11 @@ class TestTransformLlmRetryBudgetPolicy:
         options.update(overrides)
         return options
 
-    def test_helper_rejects_default_sequential_multi_query_retry_budget(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(),
-            plugin="llm",
-        )
-        assert error is not None
-        assert "sequential multi-query llm" in error.lower()
-
-    def test_helper_allows_small_sequential_multi_query_retry_budget(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(max_capacity_retry_seconds=30.0),
-            plugin="llm",
-        )
-        assert error is None
-
-    def test_helper_allows_pooled_multi_query_default_retry_budget(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(pool_size="2.0"),
-            plugin="llm",
-        )
-        assert error is None
-
-    def test_helper_rejects_fractional_multi_query_pool_size(self) -> None:
-        from elspeth.web.composer.tools._common import _validate_transform_provider_config_policy
-
-        error = _validate_transform_provider_config_policy(
-            self._llm_multi_query_options(pool_size="2.5"),
-            plugin="llm",
-        )
-        assert error is not None
-        assert "sequential multi-query llm" in error.lower()
-
-    def test_upsert_node_rejects_default_sequential_multi_query_retry_budget(self) -> None:
+    @pytest.mark.parametrize(
+        "options",
+        [{}, {"max_capacity_retry_seconds": 30.0}, {"pool_size": "2.0"}, {"max_capacity_retry_seconds": 3600}],
+    )
+    def test_upsert_node_accepts_valid_multi_query_retry_budgets(self, options: dict[str, object]) -> None:
         result = execute_tool(
             "upsert_node",
             {
@@ -4296,16 +4262,19 @@ class TestTransformLlmRetryBudgetPolicy:
                 "input": "rows",
                 "on_success": "reviewed",
                 "on_error": "discard",
-                "options": self._llm_multi_query_options(),
+                "options": self._llm_multi_query_options(**options),
             },
             _empty_state(),
             self._catalog_with_llm(),
             data_dir="/data",
         )
-        assert result.success is False
-        assert "sequential multi-query llm" in result.validation.errors[0].message.lower()
+        assert result.success, result.validation.errors
 
-    def test_patch_node_options_rejects_oversized_sequential_multi_query_retry_budget(self) -> None:
+    @pytest.mark.parametrize(
+        ("invalid_patch", "detail"),
+        [({"max_capacity_retry_seconds": 3601}, "less than or equal to 3600"), ({"pool_size": "2.5"}, "pool_size")],
+    )
+    def test_patch_node_options_rejects_invalid_multi_query_options(self, invalid_patch: dict[str, object], detail: str) -> None:
         catalog = self._catalog_with_llm()
         created = execute_tool(
             "upsert_node",
@@ -4328,22 +4297,22 @@ class TestTransformLlmRetryBudgetPolicy:
             "patch_node_options",
             {
                 "node_id": "llm_review",
-                "patch": {"max_capacity_retry_seconds": 31},
+                "patch": invalid_patch,
             },
             created.updated_state,
             catalog,
             data_dir="/data",
         )
         assert result.success is False
-        assert "sequential multi-query llm" in result.validation.errors[0].message.lower()
+        assert detail in result.validation.errors[0].message
 
-    def test_set_pipeline_rejects_default_sequential_multi_query_retry_budget(self) -> None:
+    def test_set_pipeline_accepts_default_sequential_multi_query_retry_budget(self) -> None:
         args = {
             "source": {
                 "plugin": "csv",
                 "on_success": "source_out",
                 "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "quarantine",
+                "on_validation_failure": "discard",
             },
             "nodes": [
                 {
@@ -4353,7 +4322,7 @@ class TestTransformLlmRetryBudgetPolicy:
                     "input": "source_out",
                     "on_success": "main",
                     "on_error": "discard",
-                    "options": self._llm_multi_query_options(),
+                    "options": self._llm_multi_query_options(system_prompt="Classify each text."),
                 }
             ],
             "edges": [{"id": "e1", "from_node": "source", "to_node": "llm_review", "edge_type": "on_success", "label": None}],
@@ -4364,6 +4333,7 @@ class TestTransformLlmRetryBudgetPolicy:
                     "options": {
                         "path": "/data/outputs/test-session/out.csv",
                         "schema": {"mode": "observed"},
+                        "mode": "write",
                         "collision_policy": "auto_increment",
                     },
                     "on_write_failure": "discard",
@@ -4371,8 +4341,8 @@ class TestTransformLlmRetryBudgetPolicy:
             ],
         }
         result = execute_tool("set_pipeline", args, _empty_state(), self._catalog_with_llm(), data_dir="/data")
-        assert result.success is False
-        assert "sequential multi-query llm" in result.validation.errors[0].message.lower()
+        assert result.success, result.validation.errors
+        assert not result.validation.errors
 
 
 class TestCredentialRejectionAdvertisesInlineForm:

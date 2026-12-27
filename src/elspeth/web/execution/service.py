@@ -68,7 +68,6 @@ from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
-from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.plugin_semantics import SemanticOutcome, UnknownSemanticPolicy
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
@@ -252,11 +251,9 @@ from elspeth.web.interpretation_state import (
     refuse_unregistered_stored_decision_reviews,
 )
 from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status
-from elspeth.web.plugin_policy.coverage import node_has_capability
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
-from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.sessions.converters import state_from_committed_record
@@ -2311,7 +2308,7 @@ class ExecutionServiceImpl:
         session_operation_context: SessionOperationContext,
         blob_reads: BlobReadLog | None = None,
     ) -> ValidationResult:
-        """Run the canonical 23 checks and bounded source proof in one worker.
+        """Run the canonical core checks and bounded source proof in one worker.
 
         ``blob_reads`` is supplied only by the advisory validate_state memo.
         """
@@ -3322,18 +3319,6 @@ class ExecutionServiceImpl:
                                 f"{node.node_type.capitalize()} '{node.id}' {key}='{value}' resolves outside allowed output directories"
                             )
 
-        # The sequential-multi-query retry-budget policy gate
-        # was previously evaluated HERE, on the un-lowered ``composition_state``.
-        # That false-positived operator-profiled multi-query LLM nodes: an
-        # operator profile supplies the web-safe ``max_capacity_retry_seconds``
-        # only at LOWERING, so the persisted
-        # authored-minimal options legitimately omit the retry budget and would
-        # trip ``web_llm_retry_budget_policy_error`` before the profile resolved.
-        # The gate now runs below on ``policy_result.executable_state`` (the
-        # profile-lowered state), mirroring the authoritative ``validate_pipeline``
-        # check (validation.py, after its ``state = policy_result.executable_state``
-        # rebind).
-
         # Fail-closed pre-run validation gate (notes/composer-advisor-surface-map-2026-06-08.md).
         # Previously execute() created a run and let an invalid pipeline fail OPAQUELY
         # at run-init (status=failed, rows_processed=0, error="Pipeline execution failed
@@ -3371,57 +3356,6 @@ class ExecutionServiceImpl:
         )
         if policy_result.findings:
             raise RuntimeError("Plugin policy validation diverged between execution preflight and runtime preparation.")
-
-        # Defence-in-depth sequential-multi-query retry-budget gate, evaluated on
-        # the PROFILE-LOWERED executable state so an operator profile's injected
-        # retry budget is honoured (raw authored options omit it). Azure AI Search
-        # needs no mirror here: the ``validate_plugin_policy`` call above refuses any
-        # node without a clean operator-profile binding. ``validate_pipeline`` above
-        # already runs the identical check on this same lowered state; this mirror keeps the
-        # execution service fail-closed even if that gate were bypassed (the
-        # tutorial path calls ``execute`` directly). Running it on the un-lowered
-        # ``composition_state`` false-positived operator-profiled multi-query nodes.
-        # Every PLUGIN-BEARING node (elspeth-df8082552d) — same widening as
-        # the validate_pipeline gates this mirrors. This loop's own comment
-        # above calls it the fail-closed backstop "even if that gate were
-        # bypassed"; before this change it shared the blind spot with the
-        # gate, so it could not have caught that bypass.
-        for node in policy_result.executable_state.nodes:
-            if node.plugin is None:
-                continue
-            llm_retry_policy_error = (
-                web_llm_retry_budget_policy_error(node.options) if node_has_capability(node, PluginCapability.LLM) else None
-            )
-            if llm_retry_policy_error is not None:
-                raise PipelineValidationError(
-                    errors=(
-                        ValidationError(
-                            component_id=node.id,
-                            component_type="transform",
-                            message=llm_retry_policy_error,
-                            suggestion=(
-                                "Set max_capacity_retry_seconds to a small positive value "
-                                "or configure pool_size > 1 for pooled retry handling."
-                            ),
-                            error_code=None,
-                        ),
-                    ),
-                    readiness=ValidationReadiness(
-                        authoring_valid=False,
-                        execution_ready=False,
-                        completion_ready=False,
-                        blockers=[
-                            ValidationReadinessBlocker(
-                                code="llm_retry_budget_policy",
-                                suggestion=None,
-                                note=None,
-                                component_id=node.id,
-                                component_type="transform",
-                                detail=f"transform {node.id} uses an unsafe sequential multi-query LLM retry budget",
-                            )
-                        ],
-                    ),
-                )
 
         pipeline_yaml = self._yaml_generator.generate_yaml(composition_state)
         executable_pipeline_yaml = self._yaml_generator.generate_yaml(policy_result.executable_state)

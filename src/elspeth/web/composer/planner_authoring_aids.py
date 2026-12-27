@@ -92,7 +92,6 @@ from elspeth.web.interpretation_state import (
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
     EarlierReleasePlannerContractError,
 )
-from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
 
 # The prompt never models a fabricated identifier — provenance is the lesson.
 PLACEHOLDER_BLOB_ID: Final[str] = "<blob_id copied verbatim from a list_blobs or create_blob result>"
@@ -657,21 +656,10 @@ def _model_custody_rules(profile_alias: str | None) -> list[str]:
     return rules
 
 
-# run-2 G9: web policy rejects sequential (pool_size 1) multi_query llm nodes
-# with unbounded capacity retries; the ceiling is imported so the taught
-# number can never drift from provider_config_policy.
-# run-3 P2 correction: the previous unconditional form of this rule steered
-# PROFILE-bound authors into an operator-private option (pool_size /
-# max_capacity_retry_seconds) and a profile_unavailable rejection — the
-# operator layer auto-injects the web-safe retry bound on profile-bound
-# multi_query nodes (profiles.lower_options). The rule is form-conditional.
 _WEB_MULTI_QUERY_RETRY_RULE: Final[str] = (
     "On a PROFILE-bound llm node (options.profile), never author pacing or "
     "retry options — pool_size and max_capacity_retry_seconds are "
-    "operator-private and the profile layer injects the web-safe retry bound "
-    "for queries automatically. Only a provider-form llm node must bound "
-    f"sequential multi_query retries itself: max_capacity_retry_seconds <= {WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS} "
-    "or pool_size > 1."
+    "operator-private."
 )
 
 # The on_error advice is control-mode conditional. Taught unconditionally, it

@@ -145,6 +145,13 @@ def test_replay_ends_at_the_last_recorded_call_without_waiting(clock: _Clock) ->
     assert clock.pauses == []
 
 
+def test_explicit_thirty_second_wait_ends_only_the_row(clock: _Clock) -> None:
+    result, _calls = _row(repeat(_away()), queries={"target": _QUERY}, max_capacity_retry_seconds=30)
+    assert clock.now == 30
+    assert result.status == "error" and not result.retryable and result.reason is not None
+    assert (result.reason["reason"], result.reason["elapsed_seconds"], result.reason["max_seconds"]) == ("retry_timeout", 30, 30)
+
+
 @pytest.mark.parametrize("way", _WAYS)
 def test_the_limit_of_the_step_ends_the_wait_and_only_the_row(clock: _Clock, way: str) -> None:
     result, calls = _row((_away() for _ in repeat(None)), **_WAYS[way])

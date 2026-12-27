@@ -1918,13 +1918,6 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "miss downstream. An entry name must start with a letter or '_' and contain only letters, digits, '_' and '-'.",
     ),
     DirectValidationGuidance(
-        "llm_retry_budget_policy",
-        "A sequential multi-query LLM transform must use a bounded local capacity-retry budget allowed by Web policy.",
-        "Keep the intended queries and set max_capacity_retry_seconds to a positive value no greater than 30 seconds, "
-        "or use pool_size > 1 for pooled retry handling. Operator-profiled nodes use the profile's supplied retry configuration. Do not change "
-        "planner repair budgets or invent additional attempts to bypass this policy.",
-    ),
-    DirectValidationGuidance(
         "source_binding_context_unavailable",
         "The source binding requires session or storage context that this operation did not receive. No candidate was saved.",
         "Retain the intended candidate and source artifact. Report the missing session/storage context and retry only "

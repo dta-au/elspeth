@@ -45,7 +45,6 @@ from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire
-from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
@@ -141,9 +140,7 @@ from elspeth.web.paths import (
     resolve_data_path,
     resolve_sink_data_path,
 )
-from elspeth.web.plugin_policy.coverage import transform_plugin_has_capability
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
-from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.secrets.ref_policy import (
     allowed_secret_ref_fields,
     allowed_secret_ref_fields_text,
@@ -2579,13 +2576,6 @@ def _validate_transform_provider_config_path(
                 f"Transform provider paths must be under this session's "
                 f"{data_dir}/outputs/<session>/ or {data_dir}/blobs/<session>/ subtree."
             )
-    return None
-
-
-def _validate_transform_provider_config_policy(options: Mapping[str, Any], *, plugin: str | None = None) -> str | None:
-    """Validate non-path web transform configuration policy constraints."""
-    if transform_plugin_has_capability(plugin, PluginCapability.LLM):
-        return web_llm_retry_budget_policy_error(options)
     return None
 
 

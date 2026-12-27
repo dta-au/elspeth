@@ -2560,7 +2560,7 @@ class TestModelCustody:
         rules = " ".join(build_planner_authoring_aids(view)["llm_output_contract"]["rules"])
         assert "response_field" in rules
         assert "llm_response" in rules
-        assert "multi_query" in rules
+        assert "queries mechanism with per-query output_fields" in rules
         assert "does NOT create row fields" in rules
 
     def test_known_business_columns_are_declared_at_the_sink_not_left_to_row_one(self) -> None:
@@ -2802,10 +2802,7 @@ class TestRun2PackEdits:
         assert "input_fields" in rendered  # G2: REQUIRED per-query mapping
         assert "'template'" in rendered or '"template"' in rendered  # G2: per-query key is template
         assert "prompt_template" in rendered  # G2: top-level still required
-        assert "max_capacity_retry_seconds" in rendered  # G9: web retry cap
-        from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
-
-        assert str(WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS) in rendered
+        assert "pool_size and max_capacity_retry_seconds are operator-private" in rendered
 
     def test_custody_rules_name_the_discovered_path_binding_slot(self) -> None:
         view, _snapshot = _trained_view()
@@ -2850,14 +2847,12 @@ class TestRun3PackEdits:
     """Pack pressure-suite run-3 closures (P2-rule, E1/E2/E3/E4/E6), pinned."""
 
     def test_retry_rule_is_profile_form_conditional(self) -> None:
-        # run-3 P2: the unconditional retry rule steered profile-bound
-        # authors into operator-private options; profile lowering injects
-        # the bound itself.
         view, _snapshot = _trained_view()
         rendered = "\n".join(build_planner_authoring_aids(view)["llm_output_contract"]["rules"])
         assert "PROFILE-bound llm node" in rendered
         assert "operator-private" in rendered
-        assert "Only a provider-form llm node" in rendered
+        assert "never author pacing or retry options" in rendered
+        assert "max_capacity_retry_seconds <=" not in rendered
 
     def test_shape_selection_rule_replaces_the_fork_preference(self) -> None:
         view, _snapshot = _trained_view()

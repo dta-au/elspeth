@@ -545,7 +545,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",
@@ -1153,7 +1153,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",
@@ -1749,7 +1749,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",
@@ -2374,7 +2374,7 @@
       },
       {
         "default": 3600,
-        "description": "Max seconds to retry capacity errors",
+        "description": "Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         "kind": "number-int",
         "label": "Max Capacity Retry Seconds",
         "name": "max_capacity_retry_seconds",

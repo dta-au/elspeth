@@ -47,7 +47,7 @@ uv run elspeth run -s examples/openrouter_sentiment/settings_pooled.yaml --execu
 ```yaml
 pool_size: 3                      # Number of concurrent workers
 max_dispatch_delay_ms: 5000       # Maximum backoff delay (optional)
-max_capacity_retry_seconds: 60    # Timeout for rate limit retries (optional)
+max_capacity_retry_seconds: 60    # Wait 1 to 3600 seconds for service capacity (default 3600)
 ```
 
 ## Output

@@ -87,7 +87,6 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_rejection_result,
     _validate_aggregation_trigger,
     _validate_transform_provider_config_path,
-    _validate_transform_provider_config_policy,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
     supplied_failure_route,
@@ -1009,19 +1008,6 @@ def _execute_upsert_node(
                 rejected_component=node_ref,
                 plugin_identity=("transform", plugin),
             )
-
-        # Operator-profiled nodes carry their private provider config (retry
-        # budget / provider binding) in the profile, injected only at lowering;
-        # ``_prevalidate_transform_for_context`` above already validated the
-        # LOWERED executable. Running the raw provider-config policy on the
-        # authored options would false-positive on the absent private retry
-        # budget (see the fuller rationale at set_pipeline in sessions.py).
-        if "profile" not in review_options:
-            provider_policy_error = _validate_transform_provider_config_policy(review_options, plugin=plugin)
-            if provider_policy_error is not None:
-                return _saved_graph_rejection_result(
-                    state, f"Node '{node_id}': {provider_policy_error}", error_code="llm_retry_budget_policy", rejected_component=node_ref
-                )
 
         provider_path_error = _validate_transform_provider_config_path(
             review_options,
@@ -2498,18 +2484,6 @@ def _apply_guarded_node_option_patch(
                 plugin_identity=("transform", current.plugin),
             )
 
-        # Operator-profiled nodes carry their private provider config (retry
-        # budget / provider binding) in the profile, injected only at lowering;
-        # the prevalidation above already validated the LOWERED executable. The
-        # raw provider-config policy would false-positive on the absent private
-        # retry budget (see set_pipeline in sessions.py for the full rationale).
-        if "profile" not in reconciled_options:
-            provider_policy_error = _validate_transform_provider_config_policy(reconciled_options, plugin=current.plugin)
-            if provider_policy_error is not None:
-                return _saved_graph_rejection_result(
-                    state, f"Node '{node_id}': {provider_policy_error}", error_code="llm_retry_budget_policy", rejected_component=node_ref
-                )
-
         # S2: confine nested provider_config persist_directory (RAG retrieval).
         # A merge-patch can introduce an escaping path just as upsert_node can.
         provider_path_error = _validate_transform_provider_config_path(
@@ -3051,17 +3025,6 @@ def _prepare_transform_candidate(
             rejected_component=node_ref,
             plugin_identity=("transform", plugin),
         )
-    # Operator-profiled nodes carry their private provider config (retry budget /
-    # provider binding) in the profile, injected only at lowering; the
-    # prevalidation above already validated the LOWERED executable. The raw
-    # provider-config policy would false-positive on the absent private retry
-    # budget (see set_pipeline in sessions.py for the full rationale).
-    if "profile" not in review_options:
-        provider_policy_error = _validate_transform_provider_config_policy(review_options, plugin=plugin)
-        if provider_policy_error is not None:
-            return _saved_graph_rejection_result(
-                state, f"Node '{node_id}': {provider_policy_error}", error_code="llm_retry_budget_policy", rejected_component=node_ref
-            )
     provider_path_error = _validate_transform_provider_config_path(
         review_options,
         context.data_dir,

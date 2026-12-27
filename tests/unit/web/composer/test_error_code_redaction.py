@@ -1763,7 +1763,6 @@ def _persisted_first_error(tool_name: str, error_code: str) -> dict[str, object]
         ("set_pipeline", "source_path_policy_invalid"),
         ("set_pipeline", "sink_path_policy_invalid"),
         ("set_pipeline", "provider_config_path_policy_invalid"),
-        ("set_pipeline", "llm_retry_budget_policy"),
         ("set_pipeline", "source_binding_ambiguous"),
         ("set_pipeline", "source_binding_context_unavailable"),
         ("set_pipeline", "inline_source_content_conflict"),
