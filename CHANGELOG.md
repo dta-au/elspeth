@@ -10,1837 +10,993 @@ The full history is in the repository's releases and commit history.
 
 ## 0.8.21 - 2026-12-17
 
-The Web Composer no longer adds a required prompt-shield or content-safety
-control for you: an edit that would leave an LLM step without a control the
-deployment requires is refused and changes nothing. In an admitted Sessions
-store, Composer conversations with tool calls recorded by an earlier release
-cannot show their transcript or continue in this release; the pipeline, its
-YAML export and its runs stay readable. Composer reads saved graphs only in the
-current snapshot format, and this release does not migrate stored graphs.
-Payload purge requires explicit enrollment. The session epoch moves to 85
-and the Landscape epoch moves to 56. Preserve both old stores with the
-application that recorded them and provision new stores. Earlier releases
-refuse stores created by 0.8.21. Resuming a run
-across a release is not supported; finish or abandon interrupted runs before
-upgrading. The dated entry does not establish qualification, a published tag
-or an image.
+Upgrading from 0.8.20 requires new databases and a new payload directory.
+Every gate needs an error route. Runs report when a source stopped short,
+even if it discards invalid rows. Web servers can continue interrupted runs.
+Payload removal is available on local installations enrolled before first use.
 
 ### Upgrade notes
 
-- **Expect exit code 1 or 2 from a file that cannot be read to its end.** Scripts that took exit code 0 for such a run
-  now see the failure, and a pipeline that names the run in `depends_on` does not start any more. A daily file that always
-  had one bad quote fails like this for the first time after the upgrade. Correct the file at the place that the closing
-  line names and start a new run. A custom source that cannot read the rest of its input raises `SourceNotReadToEndError`; see the
-  [plugin protocol](docs/contracts/plugin-protocol.md).
-- Make a one-time check of CSV files you appended to. Without a final line ending, the first appended row could have joined the last record.
-- **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
-  before anything runs. Search for `^gates:` across settings files, then run
-  `elspeth validate --settings <file>` to name each gate missing the field.
-  Name a sink to keep the row's original values, or choose `discard` to
-  send it to no output. The audit trail keeps the outcome and reason.
+1. Finish work and preserve stores for [0.8.20](#before-stopping-0820) or [earlier 0.8.21 builds](#earlier-0821-builds) before step 2.
+2. [Install the matching release on every host](#installation).
+3. [Choose fresh storage paths and check database settings](#databases-and-storage).
+4. [Check settings files and the launch environment](#settings-and-launch).
+5. [Update gates, sources, collectors and outputs](#pipeline-validation).
+6. [Check connections, service rates and request budgets](#services-and-retries).
+7. [Update extensions and audit readers](#extensions-and-audit-readers).
+8. [Validate CLI settings and enrol if needed before first use](#payload-retention-and-restore).
+9. [Update Web clients and rebuild saved work](#web-and-composer).
+10. [Update stop and recovery procedures](#stopping-and-recovering-runs).
+11. [Prepare for replay and verification](#replay-and-verification).
+12. [Check the first run and its report](#first-run-and-reporting).
 
-  ```yaml
-  gates:
-    - name: amount_threshold
-      input: gate_in
-      condition: "row['amount'] > 1000"
-      routes: {"true": high_values, "false": output}
-      on_error: gate_errors  # Added here. Define gate_errors under sinks.
-  ```
+#### Before stopping 0.8.20
 
-  Web import refuses a YAML file with a missing gate choice. The message
-  names `gates.item.on_error` and gives both choices.
-- **Names that differ only in capitals are refused.** Two sources `Orders` and `orders`, two outputs, two queues or two
-  settings that a run reads as one name stop the file or pipeline before it starts, and so do two such names in
-  `ELSPETH_*` variables. The message names both; rename or remove one. Earlier releases kept only the later of the two
-  without a message, and a file with two such queues ran. Check earlier runs of such a pipeline: rows of one source may
-  be missing, or rows may be in the other output's file.
-- **The YAML import refuses a pipeline that could not be opened afterwards.** Source, output and queue names, also those
-  from an older export, must be in lower case, in the form the message shows. The present draft stays. Correct the file
-  and import it again. Shared pipelines and library entries follow the same rule.
-- **Only the settings file you name is read.** A `<name>.local.yaml` and a `dynaconf_hooks.py` beside it were used without
-  a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
-  place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
-  library itself, such as `@jinja {{ this.current_env }}`, is no longer filled in.
-- **On PostgreSQL, the audit database sessions of a run have a name of their own.** It is
-  `elspeth:<run id>:<process>`, for example `elspeth:4f0c…:9ab31c07`, and replaces an
-  `application_name` in the database URL while the run uses the session. Change a filter or
-  an alert that looks for your own name. See
-  [Database URLs](docs/reference/configuration.md#database-urls).
-- **A command no longer fails because a telemetry exporter failed with an error
-  of its own.** `elspeth run` could end with that error after a complete run. It
-  now ends with the run's own result. If you noticed broken telemetry by the exit
-  code, watch the log instead: "A telemetry exporter failed with an error of its
-  own", and at the end `events_dropped` with the number of lost events. Failed
-  connections are not affected: `fail_on_total_exporter_failure` keeps its
-  meaning. See [Telemetry](docs/guides/telemetry.md#an-exporter-failed-with-an-error-of-its-own).
-- **A run started from the Web may give other values than before, namely the
-  ones its pipeline declares.** A Web run now follows the declared order of
-  branches and sources, as the command line does. Before, they were sorted by
-  name, as a program sorts text (`b10` before `b2`, capitals first). Nothing
-  changes if your names are declared in that order. Look at earlier runs of
-  these pipelines, and start them again if you need the declared result:
-  - a coalesce with `merge: union` where several branches write the same field
-    and `union_collision_policy` is `last_wins` (the default) or `first_wins`.
-    The last (or first) branch by name won, and now the declared one wins. In
-    the audit database of the run, `node_states.context_after_json` holds the
-    order that a merge used in `union_field_collisions`, and the branch that won
-    in `union_field_origins`. Compare the order with the pipeline. A field is
-    listed also when all branches wrote the same value;
-  - several sources, if the order of their rows matters. The sources were read
-    in that sorted order. `nodes.sequence_in_pipeline` holds the order that a
-    run used.
+If coming from 0.8.19 or earlier, follow the intervening upgrade notes first.
+Stop schedules and old purge jobs. Drain Web runs. With the original release
+and settings, preview any interrupted work.
 
-  This release does not open the audit database of an earlier one. Read it with
-  the release that wrote it, or with SQL.
-- **Share a pipeline again if its branches or sources are not declared in
-  sorted order.** A shared review and a copy imported from it now keep the
-  declared order. A copy that was imported before has them sorted by name.
-  Import it again from a new link, or put its branches and sources in order.
-- **If a Composer MCP session file of an earlier release loads, check its
-  order.** It has its sources, branches and routes sorted by name and is read in
-  the order it has. Put them in order after loading it. The same can hold for a
-  long pipeline that the model read in parts and then submitted again.
-- **Start `elspeth` from the folder that holds your `.env`, or name the file
-  with `--env-file`.** The command line loads the `.env` of the folder it is
-  started in and searches no other folder. If your `.env` is in a folder
-  further up, start from there, or run
-  `elspeth --env-file /path/to/.env run ...`. A script or service that starts
-  in a subfolder needs the option too. A line on stderr gives the path of the
-  file that was loaded, and `--no-dotenv` loads none. LiteLLM's own `.env`
-  search is off, unless you export `LITELLM_MODE=DEV`. The MCP servers, and a
-  web server that you start with `uvicorn`, therefore load no `.env`: export
-  the variables they need.
-- **Keep chat messages within 10,000 characters.** Longer ones are refused.
-- **Finish or cancel running runs before you change the allowed plugins, their
-  credentials or the rate limits.** A run that is interrupted across such a
-  change ends, also when it does not use the changed plugin or credential. Run
-  it again. A credential that is only missing ends no run: the run waits and
-  continues once the credential is back, or until its user cancels it.
-- **Where the prompt shield is required, send every source that feeds a queue before an LLM step through it,** or put
-  one shield behind the queue. The run is refused otherwise. The message names up to three pairs of queue and source.
-- **Names of sources, queues and outputs, and the labels and destinations of gate routes, may not end with a line
-  break.** Such a settings file is refused.
-- **Where content safety is required, every output that the answers of an LLM step reach needs it.** The run is
-  refused otherwise.
-- **`keyword_filter` with `fields: all` also scans inside objects and lists, including the keys inside them.** The names
-  of the fields themselves are not searched. Name the fields if you want to scan only some.
-- **ELSPETH refuses every text over 10,000 characters in `azure_content_safety` and `azure_prompt_shield` before any
-  call.** This includes plain texts and fields you name, and the row goes to its error route.
-- **With `fields: all`, these two also send the text inside objects and lists to Azure, including the keys.** Each such
-  field is one text and one call per row. A finding there, or more than 10,000 characters, fails the row.
-- **Give each output its own path.** Settings in which two outputs write to one
-  file or object are refused before the run starts. Local outputs may share a
-  path if each uses `append_or_create` or `auto_increment`; appending needs one
-  format. The audit export always needs its own path. The message names the
-  outputs, the path and the choices.
-- **End a running web run before you take it over from the command line.** A
-  web server now continues a run that a web server started, for as long as the
-  run is recorded as `running`. `elspeth resume <run_id> --execute` refuses it
-  with the reason `run_owned_by_admitting_service` and writes nothing. To take
-  the run over, first end it with `elspeth abandon <run_id> --execute`. A web
-  run that has failed or is interrupted can be resumed from the command line
-  as before. Change scripts that resume a web run after its server was killed.
-- **A stored pipeline draft may hold one more metadata key.** `owed_decisions`
-  is there only when a step with a decision was removed. Tools that read the
-  Sessions store directly must allow it; the API and the YAML export leave it out.
-- **Check the settings of the Landscape PostgreSQL server.** A run now
-  starts only if the server stores each commit durably. PostgreSQL needs
-  `fsync` and `full_page_writes` on, any `synchronous_commit` level except
-  `off`, and a connection to the primary. Aurora PostgreSQL needs
-  `synchronous_commit=on` and a connection to the writer. A refusal names the
-  setting and its value. The web deployment doctor reports the same check as
-  `landscape_commit_route`; update automation that expects an exact list of
-  checks. A commit is durable on the primary only: after a failover to a
-  standby, synchronous or not, recent commits can be missing. On PostgreSQL,
-  payload purge and `reconcile-payloads --delete` are refused while
-  `synchronous_standby_names` is set. Finish a pending purge before you set
-  the names: a run that writes content which it reserved waits for the purge,
-  and ends as failed when nothing finishes it. See
-  [Commit requirements](docs/runbooks/database-maintenance.md#commit-requirements).
-- **Send the times of `PATCH /api/composer-preferences` with a zone.**
-  `freeform_intro_dismissed_at` and `tutorial_completed_at` need `Z` or an
-  offset. A time without one receives HTTP 422.
-- **Expect the Composer MCP server to keep running past a damaged session.**
-  The server used to refuse every call after one session's stored data
-  proved damaged. It now refuses that session alone, with the code
-  `session_damaged` and a message that names it. Other sessions keep
-  working. Unsaved work that proves damaged is refused in the same way, with
-  a null `session_id`. So is a session whose event file refuses a record. The
-  server then keeps that session's records in
-  `<session_id>.events.recovered.jsonl`. Alert on the code if you relied on
-  the server stopping. Damage that the server cannot tie to one session, or
-  cannot record, still stops it. See the [lifecycle guide](docs/guides/composer-mcp-lifecycle.md#tool-call-records).
-- **Send the sign-in cookies with `POST /api/auth/sso/complete`.** A single
-  sign-on sign-in completes in the browser that started it, and an API
-  client completes it from that browser session,
-  [with its cookies](docs/reference/remote-desktop-api/0.8.21.md#complete-single-sign-on-in-the-browser-that-started-it).
-- **Sign in after verifying an email address.** With
-  `registration_mode: email_verified`, `POST /api/auth/verify-email` answers
-  [a status](docs/reference/remote-desktop-api/0.8.21.md#sign-in-after-an-email-address-is-verified),
-  and the person signs in with their password.
-- **Supply deployment values for connection options.** Saved pipelines with
-  unfilled example values fail validation, including the marked table name
-  in the database sink example. Replace them before starting a run. Finish
-  interrupted runs with their original plugin versions.
-- **Register external payloads that a pipeline reads.** A digest alone
-  cannot establish that the configured store holds the bytes. When a row
-  names a payload with no current registration, or a value that is not a
-  digest, the run records the refusal and continues. A step that reads the
-  reference returns a row error through its `on_error` route. A row that no
-  such step reads is delivered with its value unchanged. The decision stays
-  fixed for that row, including after a resume. To process the row, stage
-  the original bytes in that store and start a new run. Damaged or missing
-  bytes for a registered payload still stop the run.
-- **Finish interrupted runs with the release that started them.** Resume
-  now checks the ELSPETH version recorded in the run manifest. A different
-  release, an older manifest without that field or an uninstalled development
-  build with an unknown version requires a fresh run. Check the audit trail
-  for existing sink writes before restarting. A release mismatch alone leaves
-  pending tokens and open sink effects unchanged when you abandon a run.
-  The JSON preview reports the number of new abandonment records in
-  `forecast_abandoned_tokens`. A null value means no sweep would run.
-  After execution, `abandoned_tokens` counts the entire run.
-- **Keep the passwords and `ELSPETH_FINGERPRINT_KEY` of a fingerprinted run until it has ended.** The ids of steps and the
-  configuration hashes of a run are made from the options, with a fingerprint in the place of each credential. A resume
-  with another password for which a fingerprint was recorded is refused. A resume with another key is refused too if a
-  step, source or output has an option under a
-  credential-like name, such as `api_key` or `customer_key`, a database URL with a password, or a web address with a
-  credential in its query. Setting a key for a run that started without one counts as another key. The refusal names the
-  steps and options, and with the old values `elspeth resume` finishes the run. A Web run that the server would continue
-  with another password for which a fingerprint was recorded, or another key, ends and has to be run again. Before you
-  change the key, let interrupted runs finish. In developer mode without a fingerprint key, a changed password in a
-  database URL is not noticed during resume.
-- **Set `ELSPETH_FINGERPRINT_KEY` for a fixed address with a credential in its query.** The run settings and the step
-  configuration record the `url` of `web_scrape` and `blob_fetch`, the `endpoint` of an Azure `llm` step and the
-  `environment_url` of Dataverse as the steps record their requests: the host and the path stay readable, and a
-  fingerprint stands in the place of a value such as `api_key`, `sig`, `jwt` or the `code` of an Azure function. Without
-  the key, such a run is refused before it starts. An address without a credential needs no key and is recorded without its `#` part.
-- **Move a function key or `jwt` from the `query` options of `web_scrape` into its fixed `url`.** The options `query` and
-  `query_fields` refuse them, like every other credential name. An ordinary `code`, such as `code: US`, is accepted.
-- **Check provider text blocks used by the Composer planner.** Each text
-  block must contain `type: text` and a string `text`. The optional
-  `cache_control` may be null or use `type: ephemeral` with an optional
-  `ttl` of `5m` or `1h`. Configure the provider or adapter to omit other
-  fields. The planner rejects the entire response if a block contains
-  unsupported fields, even when it includes a valid final proposal. The
-  existing retry limits apply. A retry can incur another provider charge.
-- **Recover an unavailable Composer draft before editing.** If the current
-  saved graph cannot be opened, the turn stops before calling the planner.
-  Copy any unsent text from this tab before reloading. Choose **Recover
-  draft** to confirm the offered earlier version, or start an empty draft
-  when no editable version exists. Session history is retained. Unavailable
-  versions cannot be selected for restoration. Check the restored graph
-  before sending your message again.
+- For a run use `elspeth resume <run_id> --settings settings.yaml --format json`.
+  Add `--execute` only if `can_resume` is true.
+- For a pending export use
+  `elspeth export-resume <run_id> --settings settings.yaml --format json`.
+  Add `--execute` only if `eligible` is true. Confirm that `export_status`
+  is `completed`.
 
-  API clients reading the current state can receive HTTP 409 with
-  `composition_state_unavailable`. Use its `revert_target` and send the
-  unavailable version's `state_id` as `expected_current_state_id` on revert.
-  Reload and confirm again if the current version has changed. A turn that
-  encounters this condition reports `stored_graph_unavailable` in its
-  integrity error.
-- **Recheck Textract runs used for replay.** After bucket verification,
-  `aws_textract_document_analysis` records connection failures and timeouts
-  during submission and polling with the attempt they belong to. Earlier
-  readers may refuse these records. If an archive lacks the association,
-  keep it for inspection and run the source pipeline again to produce
-  replayable evidence. Do not infer an association from call order.
-  When the worker finishes successfully but the engine times out waiting
-  for delivery, the failed attempt records `BatchDeliveryTimeout`. Replay
-  checks the recorded calls, then repeats the timeout and any retry.
-  If the worker had yet to confirm completion when the wait expired, that
-  timeout remains unavailable for replay. Verify still uses live outcomes,
-  which can differ from the original run.
-  The `aws_textract_document_analysis` plugin hash changed. This version
-  cannot resume, replay or verify a run that used the previous plugin hash.
-  Complete those operations before upgrading, or run the pipeline again
-  with this version to create a new source for replay and verification.
-- **Review CSV inputs and finish interrupted source runs before upgrading.**
-  Local and Azure CSV now accept up to 1,000,000 decoded characters per
-  field and 10,000,000 per record. Very wide records can exceed the new
-  limit. Split them upstream. S3 keeps its configured record limit.
-  A complete oversized data row follows `on_validation_failure` and
-  reading continues when the next record boundary is known. The S3 record
-  limit remains a hard stop. Dataverse now retains nested values in
-  quarantined rows. The CSV source also gives shorter instructions for
-  reviewing a staged source in Composer. The `csv`, `azure_blob`, `aws_s3`
-  and `dataverse` source plugin hashes changed. Runs admitted before the
-  plugin hash change refuse to resume.
-- **Review consumers of plugin diagnostics.** For Azure AI Search, a
-  skipped result without an identifier records `key_count` in place of
-  key names. Other skips can carry `id_status` in place of an invalid,
-  redacted or oversized identifier. The identifier limit is 256 bytes
-  including JSON encoding. For `batch_replicate`, the first 512 invalid
-  rows have individual diagnostics. A larger batch reports the number of
-  additional entries in `row_errors_omitted` or `quarantined_omitted`.
-  Every invalid member still receives its disposition.
-- **Check image provider responses and projected JSON fields.** A response
-  to an image request that cannot be inspected for recording is refused.
-  Check the provider's response format before retrying. In
-  `blob_json_expand`, integers over the decoder's digit limit and projected
-  text or numbers outside the canonical JSON range follow the transform's
-  error route. Correct those values in the source document.
-  The `blob_json_expand` and `batch_replicate` plugin hashes changed.
-  Runs admitted before the plugin hash change refuse to resume.
-- **Check call and error evidence before replay.** When Dataverse explicitly
-  marks a page as final and its paging cookie cannot be encoded, the run
-  can use the rows. The audit record preserves the request and marks the
-  response as never stored. Verification cannot reproduce that response.
-  An unusable continuation or a page too deeply nested to load stops the
-  read and records the failed fetch. Correct the upstream response or
-  simplify the query and start a new run if you need a complete archive.
-  Textract service error codes containing invalid Unicode are recorded as
-  `unknown` and treated as nonretryable.
-  A plugin declaration violation with unencodable details still fails the
-  run. Its audit record carries a null `payload` and
-  `payload_unavailable: unencodable_text`. Fix the plugin and rerun.
-- **Finish cloud sink runs before upgrading.** The `aws_s3` and
-  `azure_blob` sink plugin hashes changed. Both reject object sizes outside
-  the exact integer range of the audit record. Readable CSV disposition
-  evidence now compares typed gate rows using the pipeline's row hash.
-- **Finish runs that use source snapshots with the build that started
-  them.** Snapshot version 2 records substitutions for values that cannot
-  be stored as JSON in rejected rows. This build refuses version 1
-  snapshots and checkpoints with numbers outside the finite range.
-  Keep the original evidence and start a new run from the source.
-- **Check nested collectors.** A successful collector inside another scope
-  or a branch ending at a coalesce or row union must return exactly one row
-  per enclosing member. Use a single summary such as `batch_stats` without
-  `group_by` and move replication after the merge. Configurations that
-  declare multiple outputs are rejected during validation. The runtime
-  checks the actual row count before releasing the result. Top-level
-  collectors can still return multiple rows.
-  Custom transforms that do not inherit from `BaseTransform` must declare
-  `flush_may_emit_multiple_rows` on the configured plugin. Set it to
-  `True` if a batch flush can produce more than one row and `False` otherwise.
-- **Finish interrupted collector runs before upgrading.** A successful flush
-  now records a hash of the ordered child IDs and payload references along
-  with the member and output counts. Earlier count-only records cannot prove
-  the original output order. Use the build that recorded the run to finish
-  it. This build refuses to resume a pending release or replay a flush from
-  those records.
-- **Recheck `web_scrape` selectors and Markdown output.** Extraction and
-  pagination now parse HTML with lxml. Omitted end tags can change which
-  sibling a selector matches, and a fragment can now match `body > p`.
-  Review saved pages before comparing output hashes or resuming collection.
-  The new Markdown converter changes whitespace, lists, tables and link
-  formatting. It keeps destinations even for links inside code.
-  Pages exceeding the tree or conversion limits produce a row error. Request
-  a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 85 and Landscape epoch 56.** Sessions epoch 85 records the
-  version of the credential check as 3 and stores advisor checkpoint records
-  without `email_redactions`. Epoch 84 records
-  the operation that every completed web Composer tool call was admitted as.
-  Private tool records use `composer.private-tool-evidence.v2` and describe
-  that operation in `admission`. Stored tool records, pipeline dispatch
-  records and `composer_tool_effect_receipts` name it with the new
-  `admission_reference`. Every successful call has a reference. It is null
-  for a call that was refused before its arguments were read, or that never
-  completed. A stored call that only staged a proposal carries
-  `staged_proposal_id`.
-  A pending proposal keeps the admission of the call that made it
-  (`tool_proposal_created.v2`) or its reference
-  (`pipeline_proposal_created.v4`). Accepting an ordinary proposal runs only
-  that same change, and its accepted or automatically rejected record keeps
-  the operation the acceptance ran. The proposal events API omits this
-  evidence. Keep earlier private evidence with the application that recorded
-  it for reinspection.
-  Do not reconstruct admission from old arguments. Epoch 83 records
-  the tools required by each post-call hint and omits hints from stored
-  source and sink inventories. Epoch 82 records shared pipeline imports,
-  their files and publication attempts in `shared_imports`,
-  `shared_import_files` and `shared_import_attempts`. The current schema
-  retains the Composer tool effect receipt table
-  (`composer_tool_effect_receipts`) introduced in epoch 80 and the two
-  indexed keys for replaying private Composer evidence introduced in epoch 81.
-  ELSPETH refuses Sessions stores from earlier releases on open. It also
-  refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from
-  earlier 0.8.21 builds.
-  Preserve the old store with the application that recorded it and provision
-  a new epoch-85 Sessions store. There is no migration. Start new conversations
-  in the new store.
-- **Text is no longer hidden for the words around it.** The credential check
-  looks for known credential formats, best effort: provider and cloud key
-  formats, private keys, credentials in URLs (database addresses also with a
-  driver, such as `postgresql+psycopg://`, and `mariadb`, `mssql`, `redis` and
-  `amqp` addresses, encrypted ones included), and fields whose name is a credential name. Text beside a word such as "password" or "token", e-mail
-  addresses, phone numbers and other shapes of personal data are no longer
-  hidden in stored records, in advisor requests or in advisor notes. A file,
-  table or column name of that kind can be written by an output. A password in
-  a connection string of `key=value` form is no longer recognised in text; use
-  a secret reference. The advisor checkpoint record and its log event no longer
-  carry `email_redactions`.
-- **Update Composer clients and custom plugins.** The `list_sources` and
-  `list_sinks` tools omit `composer_hints`. Request hints for the chosen
-  plugin with `get_plugin_schema` or `get_plugin_assistance`. Custom plugins
-  must supply `ComposerHint` objects for static and post-call hints and
-  declare the tools each hint requires. Model and MCP clients continue to
-  receive applicable hints as text.
-- **Update in-process Composer callers.** Pass `UserMessage`,
-  `AssistantMessage` or `SystemMessage` records from
-  `elspeth.contracts.composer_messages` for conversation history. The
-  Python service no longer accepts history dictionaries. Preserve the
-  original user message ID and mark human text with `user_authored=True`.
-  The Web API still exchanges JSON.
-- **Start new standalone Composer MCP sessions in a fresh scratch directory.**
-  Keep earlier `*.events.jsonl` files with the release that recorded them.
-  The integrity check refuses an earlier file that has a successful
-  `set_pipeline` call, because its record has no ordered arguments.
-  The [sidecar verifier](docs/guides/composer-mcp-lifecycle.md#tool-call-records)
-  requires the result form on each record. It refuses an earlier or mixed
-  history. The Web Sessions database is separate from these files.
-- **Use the matching release to read saved evaluation data.** The SQLite
-  decoder checks stored tool invocations. For an evaluation of the
-  messages API, capture a fresh response with tool rows included. A listed
-  result may contain rendered hints. Its stored hash identifies the original
-  result in Sessions.
-- **Preserve the old Landscape store and provision a new epoch-56 Landscape store.**
-  Epoch 56 records a source that was not read to its end as `cut_short` in
-  `run_sources.lifecycle_state`, and the validation error that says why in
-  `run_sources.cut_short_error_id`. The state `loaded`, which no run recorded, is
-  gone. The stored copy of a source's rows (`snapshot_for_resume`) also records
-  whether the source was read to its end.
+Leave unfinished work in the old store. Check for writes already made before
+starting a replacement run. Finish any replay or verification you need.
+Export pipeline YAML and keep the input, prompt and lookup files it needs.
 
-  Epoch 55 has these changes:
-  - A run that is being prepared keeps its hold on stored payloads for as long as it makes progress.
-  - Each attempt of a row at a node records the attempt at which that piece of work began. The audit export carries it
-    as `claim_first_attempt` in each `node_state` record. A retry keeps the number; when the row is taken up again at
-    the node, it is the number of the new attempt.
+Stop all clients. Keep a consistent backup of the old databases, payloads,
+change journals and Web data with the application that wrote them. Keep that
+application for reading old conversations, runs and export bundles. Old share
+links and library entries do not carry over. There is no automatic migration.
+Do not restamp a store or open the new stores with an earlier release.
 
-  Epoch 54 links pending sink work to the decision that routed the row.
-  Recovery checks the original decision and the recorded error before
-  releasing the row. Epoch 53 added the payload ledger. Preserve that
-  ledger and its payload directory with the database that owns them.
-  ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52, epoch-53, epoch-54 and epoch-55 stores from earlier 0.8.21 builds. Adding
-  indexes cannot supply the run policy, call timing, payload records,
-  journal offsets or original routing evidence.
-  Preserve and replace earlier development stores missing either the group
-  release index (`ix_group_records_closed`) or the retry index
-  (`ix_scheduler_events_requeue`), even if the epoch number matches.
-  This authorizes no migration, reset, restamping or downgrade.
-- **Review transform failure records with the release that wrote them.**
-  Batch members and the failed transform now share the recorded error
-  details. When the audit limits omit a subtree, its marker identifies
-  the limit and gives the path when available. Check for
-  `__evidence_redacted__` before relying on nested fields. A
-  `__non_canonical__` record carries the serialization diagnostic.
-  This release refuses earlier error records containing a Python
-  representation. Finish interrupted runs before upgrading.
-- **Update failure comparisons.** For a transform failure discarded or routed
-  to an error sink, and a batch failure sent to a named sink, `error_hash`
-  uses the first 16 hex digits of the SHA-256 digest of the recorded UTF-8
-  reason text. Compare the stored text when checking a new outcome. Older
-  hashes can differ and remain unchanged. An `expand_width_exceeded`
-  refusal still hashes the Python rendering of the reason. It has no
-  transform error row to compare.
-- **Review the size of transform diagnostics.** One error reason, one
-  success reason and one completion context may each hold 1 MiB of ordinary
-  detail. In an error reason above that, `budget` markers replace the largest
-  top-level values until the rest fits. A single text above 256 KiB is also
-  replaced by a marker. A success reason or context above the limit now fails
-  that row, batch or group through its error route, and the run continues. The
-  context of an error is replaced by a note instead, so the error keeps its
-  cause. An aggregation stores its own context, so it does not check the one
-  its transform returns. These lists do not count
-  toward the limit and are stored in full: the missing fields of a JSON
-  expansion, the colliding fields of a JSON or CSV expansion, field changes
-  that name fields of the row, unscanned field warnings, quarantined batch
-  positions, rejected LLM attempts and pagination pages.
-- **Read omission counts in batch diagnostics.** The shipped batch transforms
-  store at most 512 `row_errors` and report the rest in `row_errors_omitted`.
-  Other sampled lists use the same `_omitted` suffix. A configured baseline
-  label above 200 characters is cut in the error, with a note of its length.
-- **Check custom transform error details.** Return a dictionary with string
-  keys and a valid `reason`. Use dictionaries for nested mappings and
-  materialize set views such as `dict.keys()` as lists. The root fields
-  `repr`, `representation`, `serialization_error` and `__non_canonical__`
-  belong to the recorder. The key `__evidence_redacted__` is reserved at
-  every level. Unsupported shapes and reserved fields stop the run.
-- **Provision a matching payload store.** Stop all users of the old store.
-  Preserve it alongside its original databases and application. Move it
-  aside before provisioning a new store, including when you use the default
-  `.elspeth/payloads` path. A nonempty directory without a matching store
-  identity cannot be used. A payload directory belongs to one Landscape
-  database. If several pipelines with separate databases run from one folder,
-  give each its own `payload_store.base_path`: with the default they would
-  share one directory, and every pipeline after the first is refused. If you
-  delete a database, delete its payload directory with it. Restore matching
-  components together from a verified backup. Old share links stop working at
-  upgrade and library entries do not carry over.
-- **Plan space for payloads on shared network storage.** On Amazon EFS and
-  Azure Files neither `elspeth --managed purge` nor
-  `elspeth --managed reconcile-payloads` removes a payload file in 0.8.21.
-  Each stops with exit code 1 and the message `A managed store needs local
-  ext4, XFS or Btrfs storage`, and changes nothing. The payload folder there
-  keeps growing: plan space for it and watch its use. Removal on shared
-  network storage is planned for 0.8.22. Local ext4, XFS and Btrfs stores
-  are not affected.
-- **Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade
-  notes first.**
-- **Finish or abandon interrupted runs before upgrading.** Resuming a run across
-  a release is not supported. Before upgrading, use the earlier application to
-  finish interrupted runs and export what you need, including pipeline YAML.
-  Drain in-flight web runs. Keep the earlier application available to read the
-  original conversations.
-- **Finish pending audit exports with the earlier application.** Keep that
-  application to verify existing bundles. This release refuses
-  `audit-export-v3` settings, bundles and pending exports. Remove an explicit
-  `landscape.export.serialization_version` or set it to `audit-export-v4`.
-  Update readers to use `audit_records.v4.jsonl` for CSV deliveries and to
-  read the run's `rate_limit_policy` and each call's `limiter_wait_ms`.
-  Record hashes change. Do not rename or relabel old exports.
-- **Check database URLs.** Only `sqlite`, `sqlite+pysqlite`, `postgresql`,
-  `postgresql+psycopg2` and `postgresql+psycopg` are accepted. For SQLCipher,
-  keep the SQLite URL and supply the passphrase separately. On Azure Container
-  Apps, specify connection options directly and remove `dsn` and `conninfo`.
-  Blank query values are ignored.
-- **Check SQLite file paths.** For writable unencrypted Landscape files and
-  Web session files, use plain paths without query options or symlink targets.
-  A CLI `database` sink still accepts `timeout` on a plain path. With `uri=true`,
-  use a `file:` URI for options such as `cache`. ELSPETH refuses sink URLs
-  that would append those options to the literal filename.
-- **Review database audit records.** [Recorded URLs](docs/reference/configuration.md#database-urls)
-  use the driver's public connection arguments, which can change configuration
-  hashes. SQLCipher records the `file:` URI when it opens one. Update artifact
-  readers to accept `db+quoted://` for percent-encoded table names and
-  `db://` for plain names. ELSPETH refuses earlier noncanonical artifact
-  locations. Inspect those records with the application that wrote them.
-- **Check both [Composer routes](docs/reference/environment-variables.md#composer-models).**
-  Startup stops if LiteLLM resolves a different provider from the one the
-  model specifies. Use `openai/<model>` for a custom OpenAI-compatible
-  endpoint. Correct or unset the variable named in a header error, including
-  shared `OPENAI_*` and `LITELLM_*` settings.
-- **Resolve conflicting LLM credentials.** Unset `AZURE_OPENAI_AD_TOKEN` if
-  an Azure OpenAI Composer role uses an explicit endpoint key or an Azure
-  `llm` source or transform supplies `api_key`. For a Bedrock source or
-  transform with an explicit AWS access key pair, unset a nonempty
-  `AWS_BEARER_TOKEN_BEDROCK`. These combinations now fail validation.
-- **Check configured request headers.** Use printable ASCII with no leading
-  or trailing spaces, including for API keys sent as headers. For
-  [OTLP exporter headers](docs/guides/telemetry.md#otlp-exporter), use gRPC
-  text metadata names. Remove `-bin` entries and resolve duplicates that
-  differ only in case.
-- **Expect addresses as given.** The record of a request and the recorded
-  `Location` and `Content-Location` headers keep an address as given, without
-  its fragment. The query is no longer written anew: `?q=a%20b` does not become
-  `?q=a+b`, and an unescaped `:`, `,` or `;`, a name without `=`, an empty `?`
-  and `&&` stay. An upper-case scheme stays too. `fetch_url_final` has the query
-  as given.
-- **Check URLs in input rows.** `web_scrape` and `blob_fetch` now reject
-  malformed `url_field` values before DNS and route the row through
-  `on_error` with cause `malformed_url`. Use `/` between path segments,
-  encode spaces as `%20` and keep valid escapes unchanged. See the
-  [correction examples](docs/reference/web-scrape-transform.md#url-origin-policy-and-query-parameters).
-- **Review service rates and waiting times.** An entry without a rate now
-  inherits `default_requests_per_minute`. Set `requests_per_minute: 60` on
-  that service to retain its previous rate if your default differs. CLI
-  pipelines use `rate_limit`. Web runs use the operator's `execution_rate_limit`.
-  There is no default cap on waiting for capacity. This removes Textract's
-  30-second default and its use of poll and request timeouts as wait caps.
-  Set `default_limiter_wait_seconds` or a service's `limiter_wait_seconds`
-  to a finite positive number of seconds to bound each wait. Provider
-  timeouts exclude these waits, so elapsed wall time can increase.
-- **Handle a wait refusal separately from a provider timeout.** A call that
-  reaches its cap records `request_sent=false` and no provider latency.
-  A transform routes `limiter_wait_exceeded` through `on_error` without a
-  retry. Preflight and source refusals fail the run. Sinks follow their
-  existing failure handling with evidence that this request was never sent.
-  Power Automate adds the `limiter_wait_exceeded` failure code. Textract
-  records zero attempts for a refusal before the first send.
+#### Earlier 0.8.21 builds
 
-- **Check LLM request budgets.** An unusable generation can now consume another
-  provider request. The `retry.max_attempts` limit includes the first attempt
-  and defaults to three, including for programmatic runs that omit settings.
-  Set it to one to disable generation retries. Check call counts and charges
-  before scaling up. A multi-query transform repeats only the affected query.
-- **Use sequential queries for runs you plan to replay or verify.** Select
-  `pool_size: 1` for multi-query LLM transforms and `concurrency.max_workers: 1`
-  for the run. Replay and Verify refuse concurrent query pools before provider
-  contact. Keep the original application for inspecting earlier captures.
-- **Update call and page audit readers.** HTTP and LLM calls can have different
-  outcomes for one request. A response can arrive successfully and its
-  completion can still fail the declared output contract. Read each call's
-  error category, reason and retry decision. When a pipeline client refuses
-  a header before the first send, its call record has `request_sent=false` with
-  error type `invalid_http_header_value` for HTTP or `InvalidHTTPHeaderValue`
-  for LLM. A sink's `HeaderRetryNotSent` has `request_sent=true` because
-  earlier attempts returned HTTP 429 or 503, listed in `prior_statuses`.
-  Only the final retry was refused (`retry.request_sent=false`).
-  Web scrape page records include `stop` and `link_evidence`, with
-  specific `not_retained.*` reasons.
-  On a failed walk, read the last attempt's delivered pages from
-  `reason.response.pagination_pages`.
-  A retained response header with non-ASCII bytes uses the marker
-  `<not-retained-non-ascii-header-value>`. A call that loses exact header
-  evidence cannot supply an exact replay. Existing records are unchanged.
-  Recapture the run with the current application when the required evidence
-  is missing.
-- **Update HTTP client integrations.** Catch `HTTPResponseBodyRefused` for
-  body limits and decoding failures in place of `HTTPResponseBodyTooLargeError`
-  and `HTTPResponseEncodingLimitError`. Its reason distinguishes a malformed
-  response from a local limit or policy refusal.
+Drain work with the build that started it. Export the pipelines and keep
+their input, prompt and lookup files. Before stopping Web, check the library.
 
-- ELSPETH checks individual session records only after the Sessions store passes the startup checks.
-- Composer reads saved graphs using the current snapshot format. Sources are stored in the plural `sources` object. The reserved `source` column must decode to null. The single-source authoring form still writes a named entry in `sources`.
-- Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
-- Inspect saved drafts and proposal snapshots with the earlier application before upgrading. For records that use the retired singular storage form or malformed fields, rebuild the graphs from their original authoring inputs in the new store. This release does not migrate stored graphs or refresh their hashes.
-- A shared import with a non-text pipeline name returns HTTP 422 before creating the recipient's session.
-- Web settings that authorise secret wiring (`secret_wiring_allowlist`) to an option a plugin declares as written to output, or to a key inside one, are refused when the settings load. Remove or retarget such a rule before upgrading.
-- Textract replay refuses archives whose Textract calls were recorded before this release, because they carry no record of which in-flight call each follower joined. Re-run the original pipeline to produce a replayable archive.
-- Execution refuses an existing unreadable saved graph with HTTP 500 (`audit_integrity_error`) before starting a run. A missing state still returns HTTP 404, and policy refusals for readable graphs keep their existing status.
-- In an admitted Sessions store, a conversation with tool calls in an earlier format cannot be displayed or continued. Listing messages, sending a message or forking the conversation returns HTTP 409 (`session_conversation_earlier_release`). The banner offers to start a new session or open the pipeline's YAML view. Export still requires a readable pipeline that passes the export checks.
-- A stored Composer tool call whose recorded hashes no longer match its stored content is reported as an audit integrity error (HTTP 500 `audit_integrity_error`) by the message listing and by fork, where the listing showed it as a normal result before.
-- With `include_tool_rows=true`, the message listing's tool envelopes name their digests `stored_payload_hash`, `stored_display_arguments_hash` and `stored_display_result_hash` (on a fallback receipt, `stored_arguments_hash`, `stored_result_hash` and `stored_authority_arguments_hash`). API clients reading the earlier names must change.
-- This release changes the plugin policy hash for deployments that authorise an affected plugin. For a web run in an admitted Sessions store, resume is refused with `POLICY_CHANGED` if the recorded plugin policy hash differs from the current one.
-- Flat and stored semantic proposals with an explicit null metadata description are refused. Reconstruct a pending proposal that carries one before accepting it.
-- MCP clients must inspect prompt targets again after a change, checkout or server restart before an exact substring edit.
-- `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
-- Accepting a pending proposal whose tool is never staged for approval returns HTTP 422 (`proposal_tool_not_eligible`) and rejects the proposal; a repeat accept returns 409.
-- Replay and verify refuse a run in which any quarantined source row needed a value replaced before it could be stored.
-- Replay refuses a run if the `Link` header of a response names a next address with a cursor or credential name. This
-  holds also for a row that succeeded and does not follow pages. Verify is not affected.
-- Replay may refuse an older run whose stored validation diagnostic contains a raw NUL character.
-- A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
-- Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
-- The Composer no longer adds a required prompt-shield or content-safety control for you. An edit that would leave an LLM step without a control this deployment requires is refused and changes nothing, both when it is proposed and when the proposal is accepted, unless that step already lacked the control before the edit and the edit does not widen that gap. The refusal lists each control the edit leaves missing, its role and plugin, and how many LLM steps are uncovered where the edit opens or widens a gap. Accepting such a proposal returns HTTP 422 (`proposal_required_controls_changed`), rejects it and applies nothing; ask the Composer to propose the change again with the control. A step that already lacked the control does not block other edits, and neither does a required control that has no plugin available in this deployment; in both cases the run is refused before it starts. Earlier releases inserted the missing control steps into the edit. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
-- **Accepted prompt reviews can open again after the upgrade.** The review of an LLM step now also covers what the step
-  sends beside its prompt text. An earlier acceptance no longer counts for a step with `queries`, lookup data, image
-  columns, answer fields or a prompt that reads the whole row, nor for a prompt held in a file when the step declares
-  `required_input_fields`. The run waits until the user has answered the new card.
-- **Accepted prompt-shield decisions open again after the upgrade.** The warning and decision follow every way into an
-  LLM step. The card names the upstream steps, prompt shields and fields they check, direct sources, and merged branch
-  order. The decision covers these steps and links, not their options. Answer each open card before starting the run.
-- If a pipeline in an admitted Sessions store contains a review of a control that an earlier Composer version added automatically, operations on that pipeline return HTTP 409 (`session_conversation_earlier_release`). This affects messages, review decisions, proposal acceptance, validation, execution, approval requests, prompt file saves, YAML export, library publication, marking the session ready for review and the audit-readiness view. Forking, reverting and attesting a review return HTTP 409 when the selected version holds such a review. Sending a message and reverting are also refused while such a review awaits a decision. Start a new session to continue. This release does not migrate those reviews.
-- SQLite databases ELSPETH writes now use full synchronous commits, so SQLite writes may be slower on slow disks. A sessions database that cannot be set to full sync refuses to start, naming the setting. The Azure Container Apps acceptance checks accept PostgreSQL database URLs only. Full sync changes no stored data.
-- This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
-- **Replace directory-based purge jobs.** Disable old jobs before upgrading.
-  [Enroll a fresh deployment](docs/runbooks/database-maintenance.md#payload-retention)
-  before its first run if you need purge. Shared storage is excluded. Use
-  `elspeth --managed purge --settings settings.yaml --dry-run` to preview.
-  Both retention settings require positive days. Only the pipeline's
-  `payload_store.retention_days` sets the default cutoff. Use a positive YAML
-  integer such as `90`. Replace quoted numbers, floats and booleans before
-  running with these settings. Cleanup is manual.
-  Library callers must use the deployment-bound API in `elspeth.core.retention.purge`.
-- **Check configured JSONL journal paths before recovery.** Confirmed purge
-  and `resume`, `export-resume` and `abandon` with `--execute` now recover
-  and write the configured journal. If a `--database` override would direct
-  two different databases to the same journal, use settings for the intended
-  database and its own journal. Keep [matching journals with each backup](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
-- **Finish exports before retiring payloads.** Once purge marks an expired
-  run, ELSPETH refuses resume, copying payloads for replay or verification,
-  and restarting the audit export. Another holder can keep the same bytes.
-  An interrupted export may require a new run from the original source.
-  Check partial progress before retrying. Pending work keeps its original cutoff.
-- A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
-- A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
-- CI no longer runs on pushes to `release/**`. A release pull request into main runs CI when it is marked ready for review or labelled `ci:run-release`. The required `CI Success` check fails unless every gating job succeeded, and required checks test the exact head commit they report on. Runtime behaviour does not change.
-- `scripts/check_contracts.py` (and the `check-contracts` console script) exits 2 unless given a census base (`--census-base REF`, for example `"$(git merge-base HEAD refs/remotes/origin/main)"` as CI and the full-suite gate use) or `--no-census-base` to skip the increase-reason ratchet. The full-suite gate's contracts stage fails when `refs/remotes/origin/main` cannot be resolved.
-- Resume, export, run diagnostics and the lineage analyzer refuse stored lineage that this release would not write,
-  with an audit integrity error that names the run and token. Run diagnostics for a run with one such frame now fail
-  as a whole instead of showing the frame as stored. `can_resume` raises that error instead of returning a result.
-  Minting a token from a parent whose stored lineage has a gap stops with the same error.
-- Resume refuses a stored group loss filed under a different coalesce or collector than the one that owns the group,
-  and a stored member key that is empty or not text. No release writes either.
-- A run interrupted after a nested group failed, which earlier releases refused to resume, now resumes and settles the
-  enclosing member.
-- ELSPETH now requires Python 3.14: `requires-python` is `>=3.14,<3.15`, so an installer refuses Python 3.15 or later
-  instead of failing partway through on a missing wheel. A `.python-version` of 3.14 makes `uv` choose 3.14 for the
-  project on a host whose newest interpreter is newer.
-- `elspeth-lints check` no longer accepts `--rule-set`. The option was parsed but had no effect; remove it from any
-  command line that passes it (passing it is now a usage error, exit 2). Rule selection is unchanged: `--rules`.
-- A stored planner contract card written by a 0.8.21 release candidate is refused; start a new session.
-- In an admitted Sessions store, a session with a source data-contract card from 0.8.19 or 0.8.20 stays readable but
-  cannot be used further; start a new session.
-- **A row that does not fit the schema of its output no longer ends the run.** Such a run ended with exit code 4 and
-  wrote nothing. Now the row goes to the `on_write_failure` output, or is dropped if that says `discard`, and the other
-  rows are written. Read the closing line and the exit code. If at least one row was written where it was meant to go, a
-  run with dropped rows is `completed_with_failures` with exit code 1, and one whose refused rows all went to the
-  `on_write_failure` output is `completed` with exit code 0 if nothing else failed. If every row was refused by its output, the run is
-  `failed` with exit code 2, also if the `on_write_failure` output took them all. If each row must be kept, set
-  `on_write_failure` to an output with `schema: {mode: observed}`, or `require_all_rows: true` on a CSV output, which
-  still ends the run at the first refused row.
-- **A run can now end with exit code 1 where it ended with 0.** This concerns a row that failed at a step, that the
-  `on_error` output refused, and that the `on_write_failure` output of that one took. It counts as failed, and no longer
-  as sent to a fallback output, so the run is `completed_with_failures`.
-- A source file without a column named in `guaranteed_fields` no longer ends `elspeth run` with exit code 4. Its rows go
-  where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
-  output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
-  output that takes the rejected rows.
-- A row without a field that a step's own `guaranteed_fields` promises no longer ends `elspeth run` with exit code 4. The
-  row goes where the step's `on_error` says, and the run ends with exit code 1. If no row got through and `on_error` names an
-  output, it ends with exit code 2. Set `on_error` to an output if such rows must be kept. A collector that released such a
-  group, with exit code 0, now fails the group: exit code 1, or 2 if no other row got through.
-- A value that an expression makes may be at most 4,194,304 characters or items longer than the longest value it is made from,
-  and a product of whole numbers may have at most 4,300 digits. Otherwise the row goes where `on_error` says. This includes
-  joining two texts that are both longer than that. Keep such parts in separate fields.
-- A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
-  refused by `elspeth validate` and before a run. Remove the field from the schema.
-- The plugin hash of every source except `null` changed. Runs admitted before the change refuse to resume.
+**Sessions epoch 85.** If a step, source or output option of a published
+pipeline took its text from an uploaded file, the library entry does not
+contain that text. Compare such entries with the original drafts. Ask a
+curator other than the publisher to recall them. Put the text into the
+pipeline itself and publish again on the new build. Use profile-bound
+sources for uploaded inputs.
 
-#### Composer tool and planner codes
+Stop clients and preserve the installation with its databases and files.
+Replace Sessions epochs 80–84 and Landscape epochs 52–55. Replace
+incompatible development stores even if the epoch matches. If the new
+build refuses a current Landscape store solely for missing additive
+indexes, back it up, apply the statements it prints and reopen the store.
+This cannot change the epoch.
 
-Tool arguments are checked against the declared schema before dispatch.
-Read `error_code` and the ordered `validation_errors` entries on a rejection.
-Each entry identifies a location, a short message and a failure type. An
-empty location refers to the entire arguments object. A `repair_instruction`
-is optional. Do not depend on the previous message text or on receiving
-advice for every error. Change only the reported fields and resubmit.
+When reopening work, recreate old proposals. Start a new session if the
+server refuses an earlier tool history, automatic control review or contract
+card. On 409 `session_conversation_earlier_release` export YAML if the draft
+is readable and passes export checks. Answer any reopened review cards.
 
-A blank `set_metadata` name now reports `invalid_metadata_name` at
-`patch.name`. The proposal API still rejects the proposal with HTTP 422
-and now names the nonblank field requirement. For MCP, check `isError`
-before using a result. An argument refusal does not advance the graph.
+#### Installation
 
-Use the exact wire values below when reading new tool refusals and planner
-attempts. The Python enum member names stay the same. Update comparisons,
-dashboards and saved filters before upgrading. Four tool codes now share
-the existing spelling for the same refusal. Schema shape and bound errors
-still have distinct audit categories.
+Install 0.8.21 in a fresh Python 3.14 environment with your plugin extras.
+Include `postgres` for PostgreSQL, `security` for SQLCipher and `webui` for
+Web. Install the same release and plugins for leaders, `elspeth join`
+followers and Web workers. On every host check that `elspeth --version`
+prints `elspeth version 0.8.21`. Resume requires a matching engine version
+in the run manifest. Plugin hashes have also changed.
 
-Current typed readers reject the previous spellings. Archived chat evidence
-and evaluation captures keep the strings as written. Group reports by
-release when comparing them. Current planner triage groups unfamiliar
-historical codes under `other`. HTTP status and progress reasons are unchanged.
+Match application files, installed packages and versions, Python build,
+machine type and C library version across Web workers.
 
-| Scope | Previous value | 0.8.21 value |
-|---|---|---|
-| Tool | `SCHEMA_VALIDATION` | `schema_validation` |
-| Tool | `DISCOVERY_ONLY` | `discovery_only` |
-| Tool | `DUPLICATE_RESOLVED_INTERPRETATION` | `duplicate_resolved_interpretation` |
-| Tool | `RATE_CAP_PER_TERM` | `rate_cap_per_term` |
-| Tool | `RATE_CAP_PER_SESSION_DAY` | `rate_cap_per_session_day` |
-| Tool | `BLOB_QUOTA_EXCEEDED` | `blob_quota_exceeded` |
-| Tool and planner | `DISCOVERY_NO_GAIN` | `discovery_no_gain` |
-| Tool | `TERMINAL_CALL_NOT_ALONE` | `terminal_call_not_alone` |
-| Planner | `CANDIDATE_CONSTRUCTION_ERROR` | `candidate_construction_error` |
-| Planner | `COMPLETION_TOKENS_EXCEEDED` | `completion_tokens_exceeded` |
-| Planner | `COMPOSITION_EXHAUSTED` | `composition_exhausted` |
-| Planner | `CONTEXT_BUDGET_EXHAUSTED` | `context_budget_exhausted` |
-| Planner | `COST_CAP_EXCEEDED` | `cost_cap_exceeded` |
-| Planner | `COST_UNAVAILABLE` | `cost_unavailable` |
-| Planner | `DECLINED` | `declined` |
-| Planner | `DISCOVERY_CYCLE` | `discovery_cycle` |
-| Planner | `DISCOVERY_EXHAUSTED` | `discovery_exhausted` |
-| Planner | `MALFORMED_RESPONSE` | `malformed_response` |
-| Planner | `PROSE_REPLY` | `prose_reply` |
-| Planner | `PROVIDER_CALLS_EXHAUSTED` | `provider_calls_exhausted` |
-| Planner | `PROVIDER_ERROR` | `provider_error` |
-| Planner | `REPAIR_BLIND_REPEAT` | `repair_blind_repeat` |
-| Planner | `REPAIR_EXHAUSTED` | `repair_exhausted` |
-| Planner | `REQUEST_BYTES_EXHAUSTED` | `request_bytes_exhausted` |
-| Planner | `RESPONSE_TRUNCATED` | `response_truncated` |
-| Planner | `TIMEOUT` | `timeout` |
-| Planner | `TOOL_CALLS_EXHAUSTED` | `tool_calls_exhausted` |
-| Planner | `VALIDATION_FAILED` | `validation_failed` |
+For Composer MCP install `mcp` and `webui`. Keep old sessions with their
+`*.events.jsonl` files. Include `sessionless.events.jsonl` and inspect
+`*.events.recovered.jsonl` if the server cannot open an event file.
+The verifier expects the current result format and ordered `set_pipeline`
+arguments. Read saved evaluations with their original release and capture
+fresh message responses with tool rows for new evaluations.
+
+#### Databases and storage
+
+From 0.8.20 replace **Sessions epoch 79 with 85** and **Landscape epoch 51 with 56**.
+Choose empty stores and a separate empty or absent payload directory for
+each Landscape database. The CLI defaults to `sqlite:///./data/audit.db`
+and `.elspeth/payloads`. Set `landscape.url` and `payload_store.base_path`
+to new locations. Web defaults to `sessions.db`, `runs/audit.db` and
+`payloads` under `data_dir`. Choose a new `ELSPETH_WEB__DATA_DIR` and
+check any `ELSPETH_WEB__PAYLOAD_STORE_PATH` override.
+
+**For managed SQLite leave the paths unused.** Even an empty database
+file prevents enrolment. Leave the database files and their `-wal`, `-shm`
+and `-journal` files absent. Enrol before checking writes, starting Web
+or creating accounts.
+
+- **SQLite.** Use a URL such as `sqlite:///data/audit.db`. For writable
+  unencrypted Landscape and Sessions stores use plain paths without query
+  options or symlink targets. SQLite writes now use full synchronous
+  commits. Allow for slower writes.
+- **SQLCipher.** Use a SQLite URL. Set `landscape.backend` to `sqlcipher`
+  and export the passphrase in the variable named by
+  `landscape.encryption_key_env` (default `ELSPETH_AUDIT_KEY`).
+  Web uses `ELSPETH_WEB__LANDSCAPE_PASSPHRASE`.
+- **PostgreSQL.** Set `landscape.backend` to `postgresql` and connect to
+  the primary. On ordinary PostgreSQL run `SHOW fsync` and
+  `SHOW full_page_writes`. Both must return `on`. Run `SHOW synchronous_commit`
+  and require `on`, `local`, `remote_write` or `remote_apply`. On Aurora
+  PostgreSQL use the writer and `synchronous_commit=on`.
+  `SELECT pg_is_in_recovery()` must return false. After failover check
+  recent commits on the new primary before resuming work.
+  During a run Landscape replaces the URL's `application_name`. Update
+  monitoring filters for `elspeth:<run id>:<process>`. Long or unusual
+  IDs are shortened or replaced in part.
+  Landscape and Sessions use TCP keepalives. Explicit URL values take priority.
+- **URLs.** Use `sqlite`, `sqlite+pysqlite`, `postgresql`,
+  `postgresql+psycopg2` or `postgresql+psycopg`. Web database outputs and
+  Azure Container Apps acceptance checks require PostgreSQL.
+  A CLI SQLite output can use `timeout` on a plain path. For
+  SQLite URI options such as `cache` use a `file:` URI with `uri=true`.
+
+For external PostgreSQL Web deployments set
+`ELSPETH_WEB__DEPLOYMENT_STATE_MODE=external-postgresql`. Give
+`ELSPETH_WEB__SESSION_DB_URL` and `ELSPETH_WEB__LANDSCAPE_URL` distinct
+targets. Set `ELSPETH_WEB__DATA_DIR` and `ELSPETH_WEB__PAYLOAD_STORE_PATH`
+explicitly. On Azure Container Apps include `sslmode=verify-full` and
+`sslrootcert` once each in both URLs. Set `sslrootcert` to `system` or
+an absolute CA path.
+Remove `dsn`, `conninfo` and `requiressl`. Omit `gssencmode` or set it
+to `disable`.
+
+To keep a change journal set `landscape.dump_to_jsonl` to `true` (default
+`false`). Give each database its own `landscape.dump_to_jsonl_path` and
+check it before using `--database`. Confirmed purge
+and `resume`, `export-resume` and `abandon` with `--execute` recover and
+write the journal. Keep [journals with their backups](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
+
+#### Settings and launch
+
+Use UTF-8 YAML. Relative `--settings` paths start in the working directory.
+Move values from sibling `<name>.local.yaml` files, Dynaconf hooks, includes and
+`DYNACONF_*` or `*_FOR_DYNACONF` variables into the named settings file or
+`ELSPETH_*` overrides. For a run you may replay or verify, apply the
+[YAML restrictions](#replay-and-verification) before validation.
+Replace markers that refer to Dynaconf's own settings,
+such as `@jinja {{ this.current_env }}`, with the intended value. The loader
+no longer fills them in from Dynaconf's environment.
+
+For ordinary CLI commands put `.env` in the working directory or name it with
+`elspeth --env-file /path/to/.env run ...`. The CLI reports the loaded path
+on stderr. `--no-dotenv` skips loading. Export variables for MCP and Web
+servers started directly. LiteLLM defaults to production mode. Check any
+explicit `LITELLM_MODE=DEV`. `scripts/skill_rgr/run.py` loads a file only
+with `--env-file`.
+
+Remove duplicate YAML keys and names that differ only in case where settings
+are normalised. Check source, queue and output names and nested `ELSPETH_*`
+overrides. Keep just one environment variable per setting. A variable can
+still override a file value. Remove trailing line breaks from component
+names, route labels and destinations. Review earlier
+outputs if names collided. Check every `depends_on` path, including paths
+through a shared dependency. The top-level file counts towards the limit of
+three files in a chain.
+
+#### Pipeline validation
+
+**Add `on_error` to every gate**, including gates in Web imports. Use a
+named sink to keep the original row, `discard` for no output, or the eligible
+closer of the enclosing region inside a branch. An expression error, null
+result or unknown route now affects that row. For example, a gate with
+`on_error: gate_errors` needs a `gate_errors` sink.
+
+- Split expressions that grow a value by more than 4,194,304 characters or
+  items beyond their longest input. Keep integer products within 4,300
+  digits. A refusal takes the error route.
+- Check `guaranteed_fields` and required fields. A `text` or `blob_rows`
+  source that cannot produce them fails validation. A missing guarantee on
+  an input row follows `on_validation_failure`. A missing field promised by
+  the step's configured schema follows `on_error`. A batch or collector can
+  fail as a whole. A plugin breaking its own output contract can stop the run.
+- Keep one result per enclosing member for a collector nested in another
+  scope or on a branch ending at a coalesce or row union. Use a single
+  summary, such as `batch_stats` without `group_by`, and replicate after the
+  merge. Validation checks the declaration and execution checks the count.
+- Use separate output paths and a separate audit export path. For numbered
+  local files use `mode: write` with `collision_policy: auto_increment`.
+  To collect rows in one file use `mode: append` with
+  `collision_policy: append_or_create`. If any writer appends, all must
+  use the same format. Check old CSV append boundaries for joined records
+  and repair unfinished quoted cells. Allow space to stage the whole file.
+  Storage quotas and the 10,000,000-row limit per write still apply.
+- For local and Azure CSV allow at most 1,000,000 decoded characters per
+  field and 10,000,000 per record. S3 uses `max_record_chars` for records.
+  A complete oversized CSV or S3 JSON Lines data record can follow
+  `on_validation_failure` when the next boundary is known. An oversized
+  item in an S3 JSON document stops the read.
+- For Web uploads use a non-empty filename other than `.` or `..`, without
+  NUL. Keep it within 200 UTF-8 bytes to avoid shortening. Use CSV headers
+  that remain distinct after normalisation. For headerless data set `columns`.
+  Composer rejects `field_mapping` keys absent from a complete CSV header.
+- Use valid UTF-8 text in decoded fields and column names. An unencodable
+  CSV header stops the source. A bad JSON key can reject one row. With
+  `hz`, `iso2022_*` or `utf-7`, an undecodable record can end the read
+  because line boundaries are uncertain. For accurate rejected record bytes
+  from a UTF-16 or UTF-32 pipe, send the whole byte-order mark together.
+- Check the size reported for existing S3 and Azure Blob outputs. It must
+  be a whole number from 0 to 9,007,199,254,740,991 bytes.
+- The CLI has no file staging command. For HTTP input use `blob_fetch`
+  and pass its `blob_ref` to the reader. For `blob_rows` supply an existing
+  registered digest as `payload_ref` in each file entry.
+  A step reading an invalid or unregistered reference gets a row error.
+  The decision stays with that row across resume. Correct the reference
+  and start a new run. For Web runs supply the file under the account and
+  sign-in provider that will run the pipeline. A file still missing after
+  shared storage retries can fail one row. A missing file for `blob_rows`
+  stops the run before the first row. Restore access and start again.
+  Missing local files or damaged registered content can stop the run.
+
+#### Services and retries
+
+Replace sample connection values with deployment values. Check database
+tables, S3 buckets, Dataverse environments, Power Automate triggers, Azure
+storage accounts, endpoints and search indexes. Validation rejects marked
+example values with `unfilled_placeholder_option`.
+
+Check `composer_model` and `composer_advisor_model`. Set each custom
+endpoint's base URL and API key together. Startup rejects a mismatch when
+ELSPETH recognises the provider and LiteLLM resolves another one.
+Prefix a custom OpenAI-compatible model with
+`openai/`. Check shared `OPENAI_*` and `LITELLM_*` variables too. Use
+nonblank endpoint keys and printable ASCII header values without leading or
+trailing spaces. For OTLP use gRPC text metadata names. Remove `-bin` entries
+and duplicate names, including case variants.
+
+Unset `AZURE_OPENAI_AD_TOKEN` when an Azure Composer role has an explicit
+endpoint key or an Azure `llm` source or transform supplies `api_key`. For
+Bedrock with an explicit AWS key pair, unset a nonempty
+`AWS_BEARER_TOKEN_BEDROCK`.
+
+Set `ELSPETH_FINGERPRINT_KEY` before running with credentials in fixed URL
+queries. Check `web_scrape`, `blob_fetch`, Azure LLM endpoints and Dataverse
+URLs. Include row values, document URLs and redirects that need fingerprints.
+In `web_scrape` a function key or `jwt` belongs in the fixed `url`,
+outside `query` and `query_fields`. Keep the same key and credentials until
+the run finishes. Changes can alter step IDs and prevent resume.
+
+Review what your deployment may store or send to the advisor. Remove
+unnecessary personal data. Use `{secret_ref: NAME}` for authorised Web
+credential options. Check each `secret_wiring_allowlist` path against the
+plugin's permitted destinations, including nested options.
+
+For CLI pipelines set overrides under `rate_limit.services.<service>`.
+For Web set `ELSPETH_WEB__EXECUTION_RATE_LIMIT` to JSON such as
+`{"services":{"openrouter":{"requests_per_minute":60,"limiter_wait_seconds":30}}}`.
+LLM profiles using the same provider share its limit.
+A service without `requests_per_minute` inherits `default_requests_per_minute`
+(default 60). Set the service to 60 explicitly to keep its former rate if
+your default differs. Waiting for capacity has no default time limit, including
+for Textract. Set `default_limiter_wait_seconds` or a service's
+`limiter_wait_seconds` to a finite positive number to cap each wait. Provider
+timeouts exclude this wait.
+
+A wait refusal before the first send records `request_sent=false` and no
+provider latency. For `LimiterRetryNotSent` the sink sent earlier requests.
+Read `request_sent=true` for the operation and `retry.request_sent=false`
+for the refused retry. A transform sends `limiter_wait_exceeded` to
+`on_error` without retry.
+Preflight and source refusals fail the run. Check sink failure handling,
+including the new Power Automate failure code of the same name.
+
+Allow for extra model calls. `retry.max_attempts` includes the first attempt
+and defaults to three. Set it to one to disable generation retries. The
+`llm` source retries transient provider errors. Transforms can retry empty,
+malformed or invalid structured answers. A length stop is retryable for
+structured output. A provider refusal or content filter ends the query.
+Only the affected query is repeated in a multi-query step. Budget separately
+for capacity retries. In a sequential multi-query step these can continue
+up to `max_capacity_retry_seconds` before the first rejected generation.
+In Composer allow up to two further provider calls after a retryable
+malformed reply, including during ordinary editing.
+
+Review `fields: all` on `keyword_filter`, `azure_content_safety` and
+`azure_prompt_shield`. It includes text and keys inside objects and lists.
+The Azure plugins treat each such field as one text. Each text must fit
+10,000 characters. A longer text fails the row before any call for that row.
+Use named text fields to select what to send.
+
+Recheck `web_scrape` selectors and pagination against saved pages. The HTML
+parser is now lxml. The switch from html2text to markdownify can change
+spacing, lists, tables and links. Reduce the page size for parsing limits or
+use text output for Markdown limits. Correct invalid `url_field` values in
+`web_scrape` and `blob_fetch`. Use forward slashes and encode spaces as
+`%20`. A malformed address takes `on_error` with cause `malformed_url`.
+
+#### Extensions and audit readers
+
+Rebuild custom plugins against the [current interfaces](#plugin-and-audit-contracts).
+Update audit consumers for export v4 and source snapshot v3. Remove
+`landscape.export.serialization_version` or set it to `audit-export-v4`.
+For Composer MCP use `elspeth-composer --scratch-dir <new-directory>`.
+Check [Composer integrations](#composer-integrations) against fresh data.
+Read `order_changed` when present in `diff_pipeline`. Accept `sources_order`
+and a merge's `branches_order` in `get_pipeline_state` changes.
+
+#### Payload retention and restore
+
+For CLI reads on shared storage set `payload_store.shared: true` to retry
+files that take time to appear. It defaults to `false`. Plan space for
+expired and unrecorded files on shared storage such as EFS and Azure Files.
+Managed removal requires local storage.
+
+For ordinary CLI pipelines run `elspeth validate --settings settings.yaml`.
+Expect `Pipeline configuration valid!` and exit 0.
+
+**If you need purge, enrol before first use.** Existing stores cannot be
+adopted. Use one Linux host with local ext4, XFS or Btrfs storage. Mount a
+local volume in containers. Follow the [Web systemd procedure](deploy/linux-systemd/README.md)
+for Web. Set `deployment_target: linux-systemd` and
+`deployment_state_mode: sqlite-single`. Use one process (`WEB_CONCURRENCY=1`).
+Leave database URLs unset for the systemd installation. With Web stopped
+run `sudo systemctl start elspeth-enroll.service`. After success transfer
+the data tree and complete the linked ownership checks. Keep Web stopped
+during account setup. For closed local registration follow the
+[service account commands](deploy/linux-systemd/README.md#first-administrator-with-closed-local-registration).
+Run `add alice` then `bootstrap-admin local alice --note 'Initial installation'`
+under `elspeth --managed composer users`. Substitute your administrator's
+username in both commands. Omit storage overrides and use a visible
+username of at most 256 characters.
+
+For managed CLI only, use an unused file-backed SQLite path or an empty
+PostgreSQL database. Set `landscape.url` explicitly. Use
+`payload_store.backend: filesystem` and `payload_store.shared: false`.
+Export the pipeline settings and credentials first. Before setting the
+activation variables run `elspeth --no-dotenv validate --settings settings.yaml`.
+Expect `Pipeline configuration valid!` and exit 0. After activation the CLI
+requires `--managed`, which excludes `validate`.
+
+For [CLI enrolment](docs/runbooks/database-maintenance.md#enroll-before-first-use),
+create a private permanent control directory on local storage outside the
+data and backup trees. Export all three activation variables.
+Set `ELSPETH_ACTIVATION_RECORD` to an absolute path for a new record there.
+Set `ELSPETH_ACTIVATION_DEPLOYMENT` to a unique ID of 1–64 ASCII letters,
+digits, hyphens or underscores and `ELSPETH_ACTIVATION_GENERATION` to `1`.
+Run `python -m elspeth.enroll --settings settings.yaml` once offline.
+Continue only on exit 0. Otherwise preserve the installation offline for inspection.
+Keep those three variables and the same working directory afterwards. Put
+`--managed` before the command. Supply
+`--settings` explicitly for managed `run`, `join`, `explain`, `resume`,
+`abandon` and `export-resume`. Managed commands skip dotenv files and
+refuse `--env-file`.
+
+**Replace directory-based jobs.** Remove `--payload-dir` and `--database`
+from purge commands. Set `payload_store.retention_days` to a positive YAML
+integer, default `90`. The Web setting `payload_store_retention_days` also
+defaults to 90 and must be positive. It does not set the cutoff. Neither
+setting schedules cleanup. For a one-off cutoff use the same positive
+`--retention-days` on preview and execution.
+
+Replace old jobs with the [managed maintenance commands](#managed-maintenance).
+For Web use a complete maintenance settings file that matches the service's
+Landscape and payload paths. Follow the [service account procedure](deploy/linux-systemd/README.md#payload-maintenance).
+
+#### Web and Composer
+
+Configure Web profiles on the deployment before starting the server.
+For external PostgreSQL Web deployments run
+`elspeth doctor deployment --init-schema` against the fresh targets.
+Then run `elspeth doctor deployment`. Require exit 0 and
+`OK landscape_commit_route`.
+
+After provisioning, check that Sessions accepts writes. If the store
+refuses the initial recovery pass, the server does not start. A server
+already running retries the pass. Start Web. For managed Web use
+`sudo systemctl start elspeth-web.service`. Require HTTP 200 and
+`ready: true` from `GET /api/ready`. Before opening access, update
+clients from `/openapi.json` and check the [Web API changes](#web-api-changes).
+
+Keep a separate Web import copy of the YAML. Remove `checkpoint`,
+`collection_probes`, `commencement_gates`, `concurrency`, `depends_on`,
+`max_bound_region_depth`, `max_expand_group_width`, `rate_limit`, `retry`,
+`run_mode`, `replay_from`, `telemetry`, `metadata`, `llm_profiles` and
+`default_llm_profile`.
+Use named `sources` and lower case for source, queue and output names.
+Quote IDs outside ±9,007,199,254,740,991. Import refuses keys that would
+merge when saved. Correct invalid Unicode, dates, tags and nesting beyond
+64 levels. Remove reviews from sinks and use registered decision terms.
+Web ignores a `payload_store` with only `base_path`, `backend: filesystem`
+or both. Remove other payload settings. The deployment supplies the store.
+
+Start new sessions and import the edited copies. Rebuild unreadable graphs
+from the original inputs. **Import YAML** lists missing inputs, prompts
+and output paths. Supply the files listed for source, step and output
+options. Check lookup data and re-enter other options marked `Not exported`.
+Keep file comments in step with renamed or removed components. If a query
+can use the step's common prompt, supply its file or choose that prompt
+explicitly. Otherwise fill in any missing prompts before running.
+
+Check the order of sources, branches and routes before sharing again. Web
+runs, shared copies, paged reads and MCP files now keep declaration order.
+Old copies can still be sorted by name. Compare old results where source order
+matters or `merge: union` has competing values. For `union_collision_policy`,
+both `last_wins` (the default) and `first_wins` follow branch order. In the
+old audit store inspect
+`nodes.sequence_in_pipeline` and the `union_field_collisions` and
+`union_field_origins` in `node_states.context_after_json`. Correct the order
+before rerunning affected pipelines.
+
+Ask the planner to include every required prompt shield and content safety
+step. Check each queue input and every output that receives model answers.
+Complete open reviews before execution or library publication. Check the
+fields, queries, lookup data, images and answer format on prompt cards.
+Changes to these, term definitions or upstream paths can reopen decisions.
+After **Stop reviewing**, answer any outstanding cards, including those
+for prompt files, request identity and prompt shields. For library publication
+put file-backed option content in the pipeline and use profile-bound sources.
+Remove `file_inject` steps that use uploads. On 409 `library_reserved_option`
+rename the field or correct the file reference before publishing again.
+
+Edit structured prompts in `prompt_template_parts`. Give each new definition
+an `interpretation_ref` and a fresh review. Keep template expressions in the
+prompt. For plain text omit definitions and send the new `prompt_template`
+with `prompt_template_parts: null`. Validate after saving a prompt file.
+
+Keep messages and edits within **10,000 characters**, including whitespace
+and the text Composer adds to file requests. For an unavailable graph,
+copy unsent text, then choose **Recover draft**. Confirm the offered
+version or start empty if no version is editable. Check the restored graph
+before resending. Review every rebuilt gate's condition and routes before
+running. The session retains its history.
+
+#### Stopping and recovering runs
+
+Keep `checkpoint.enabled` true. A run needs a compatible checkpoint and
+the end of each input recorded or a complete snapshot. For a single `csv`
+or `json` source, including JSON Lines, set `snapshot_for_resume: true`
+before starting to keep unread rows. The default is `false`. The encoded
+snapshot must fit 64 MiB. It covers unread rows only after capture finishes.
+If input stopped without a complete copy, start a new run.
+
+CLI resume refuses JSON array, document, S3 and Azure Blob outputs and
+`web_scrape` with `method: POST`. Check dependent pipelines separately.
+The startup warning covers the directly launched pipeline. Check remote
+results before starting again and existing files before resuming.
+A resumed `mode: write` output can replace a file changed since the stop.
+An unreachable output during reconciliation can give exit 1. Restore access
+and retry. For a Dataverse write marked `UNKNOWN`,
+[check the destination before starting a new run](docs/runbooks/sink-effect-recovery.md#finish-the-work-after-unknown).
+
+**Stopping.** CLI Ctrl-C or a termination signal normally pauses work with
+exit 3. Completed work keeps its result. To write finished rows, allow up
+to 80 more seconds for the SQLite Landscape write lock or five seconds for
+a local output file lock. A second Ctrl-C can end the wait. Web allows
+30 seconds for process recovery. If the final write fails, check again
+after the leader's lease expires. Expiry alone leaves the status unchanged.
+
+**Web recovery.** Keep the runtime, allowed plugins, profiles, credentials,
+fingerprint key, rate limits and settings stable. Changing even an unused
+plugin can end recovery. Web checks eligible runs at startup and every
+`orphan_run_check_interval_seconds` (default 300). Recovery ends after
+20 consecutive leaderships without progress. A gap of at least 24 hours
+between leaderships resets that count. Three counted handovers at one
+leader epoch in one process also end recovery. Check the server log.
+
+- For `run_recovery_deferred` read `cause` and `operator_action`. Restore
+  any missing store or credential. Web retries automatically.
+- For `run_not_continued_for_its_owner` check for an inactive account or
+  archived session. Once active, the owner can stop the run and start again.
+- For `run_pipeline_recovery_required` check `runs.saga_state` and
+  `runs.recovery_required_reason` in Sessions. A run in `recovery_required`
+  needs intervention. Check external writes and the owner before cancelling.
+- On `run_recovery_continuations_used_up` check outputs before starting again.
+  On `run_recovery_record_damaged` arrange repair or start a new session.
+  Damage to the run record itself can prevent abandonment.
+
+**CLI takeover.** Stop Web recovery first. Use matching settings and stores.
+On enrolled installations put `--managed` immediately after `elspeth`. Undecided
+rows can repeat steps and provider calls.
+
+1. Check Landscape. For `interrupted` or `failed` go straight to step 3.
+   For a Web run still `running`, CLI resume reports
+   `run_owned_by_admitting_service`. Wait for the leader to leave or expire.
+2. Preview `elspeth abandon <run_id> --settings settings.yaml --format json`.
+   Abandonment can permanently settle outstanding work. Proceed only if
+   `admissible` is true, `forecast_abandoned_tokens` is null and
+   `resume_reason` identifies Web ownership as the only obstacle.
+   Only then repeat the command with `--execute` and confirm that
+   `run_status` is `interrupted`.
+3. Run `elspeth resume <run_id> --settings settings.yaml --format json`.
+   This also checks the graph. Add `--execute` only if `can_resume` is true.
+   For an interrupted audit export use `export-resume` instead.
+
+After Ctrl-C during CLI resume, the next Web recovery pass can continue
+the run when Web restarts if the session's run is still open. Use **Cancel**
+on the run page to end it. Cancellation may wait for a lock or recovery.
+It cannot undo a completed result.
+
+#### Replay and verification
+
+Plan the original capture without Key Vault. Use supported built-in plugins.
+Put `run_mode`, `landscape.url`, `payload_store`, concurrency and plugin
+settings in YAML. Remove environment overrides for these and for dependencies,
+probes, commencement gates and telemetry. Set `telemetry.enabled` and
+`landscape.export.enabled` to `false`. Leave out `depends_on`,
+`collection_probes` and `commencement_gates`.
+
+Use `concurrency.max_workers: 1` and sequential
+multi-query LLM steps. Set `pool_size: 1` on the step or its profile.
+Profile queries with `query_input_mode: ordered` already run in sequence.
+Omit LLM tracing or set `tracing: {provider: none}`.
+
+Use a capture with a completion time and status `completed`,
+`completed_with_failures` or `empty`. Set `replay_from` to its literal run ID and
+`run_mode` to `replay` or `verify`. All other effective settings must match
+the original. Do not join or resume a replay or verification run.
+
+Capture again if the source needed substitutions in quarantined rows or
+the required call evidence is missing. Textract needs the recorded attempt
+and the bucket check each call joined. Replay can repeat a recorded
+`BatchDeliveryTimeout` after confirmed worker success. An unconfirmed
+completion cannot supply that replay. Verify uses live responses.
+
+#### First run and reporting
+
+Use a small known-good input and separate test outputs. Validate Web
+pipelines in Composer before running. If enrolled, put `--managed` before
+`run` in the following CLI command.
+`elspeth run --settings settings.yaml --execute --format json`.
+For a clean one-to-one pipeline expect exit 0 and `completed` in
+`run_completed`. Check that `total_rows`
+and `succeeded` match the input count, `discarded_by_source` and
+`sent_to_fallback` are zero and `sources_cut_short` is empty. Check outputs,
+error routes and [run results](#run-results) before restarting schedules.
+
+### Managed maintenance
+
+Finish exports first. Once a run is marked for purge it cannot be resumed,
+copied for replay or verification, or exported again. On ordinary PostgreSQL
+leave `synchronous_standby_names` empty during purge and
+`reconcile-payloads --delete`. Finish pending removals before configuring
+synchronous standbys. On SQLite stop all managed clients cleanly before
+a preview or report.
+
+If a replay or verification copy stalls, purge can release the source hold
+after five minutes and the new reservation after ten. Check `expired source pins`
+in the preview. If removal stops partway, repeat the command named in the error.
+Never use `reconcile-payloads --delete` on a restored or copied database
+while a newer copy may still be used.
+
+- `elspeth --managed purge --settings settings.yaml --dry-run` previews one
+  page. Execution can remove further pages. Omit `--dry-run` and answer
+  yes at the prompt. The default is no. Use `--yes` for an approved
+  unattended job. Check partial progress on exit 1.
+  Pending work keeps its original cutoff. Other runs can still hold the bytes.
+  For an unconfirmed removal keep the work blocked and follow the
+  [recovery instructions](docs/runbooks/database-maintenance.md#interpret-progress-and-retry).
+- `elspeth --managed reconcile-payloads --settings settings.yaml` reports
+  files the ledger cannot account for. Review the [removal rules](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for)
+  before adding `--delete`. The minimum age is 24 hours by default
+  (`--min-age-hours`, 1–87,600). Files outside recorded run periods are
+  left alone.
+  If files are newer than every recorded run, check the database generation
+  before considering `--database-is-current`. Without that assurance the
+  deletion stops with exit 1. `--yes` only confirms removal.
+
+For a programmatic purge use the deployment-bound `PurgeManager` in
+`elspeth.core.retention.purge`. Drain clients and check that all purge
+operations have closed before restore. Back up the database and payloads
+at the same instant. Restore both from the same backup. Keep the activation
+record in place.
+Follow the [enrolled SQLite restore procedure](docs/runbooks/backup-and-recovery.md#restore-an-enrolled-sqlite-deployment)
+and set the returned generation before restarting. Never re-enrol restored
+stores. Keep an enrolled PostgreSQL deployment offline if it needs restore.
+The SQLite procedure does not cover it.
+
+### Web API changes
+
+For the request and response formats see the
+[desktop API changes](docs/reference/remote-desktop-api/0.8.21.md).
+
+- Complete `POST /api/auth/sso/complete` with the cookies of the browser
+  that began sign-in. `POST /api/auth/verify-email` returns
+  `{"status":"verified"}`. Sign in with the password afterwards.
+- When setting `freeform_intro_dismissed_at` or `tutorial_completed_at`
+  with `PATCH /api/composer-preferences`, include `Z` or an offset. A time
+  without a zone returns 422. Include `tutorial_completed_via` with a
+  completion time. SQLite-backed Web responses now give UTC offsets.
+- Send only `yaml` to `POST /api/sessions/{id}/state/yaml/missing-files`.
+  Then send `yaml` to `POST /api/sessions/{id}/state/yaml` with the applicable
+  `source_blob_ids` or `source_blob_rows`, `inline_blob_bindings`,
+  `common_prompt_queries` and `sink_path_bindings`. An unanswered choice
+  between a missing prompt file and a common prompt returns 400
+  `import_prompt_files_missing`. HTTP 400 also names a sink with
+  `interpretation_requirements` or a component with an unregistered decision
+  term. Correct the YAML and import again.
+- A shared view or import returns 422 `shared_pipeline_name_not_text` or
+  `shared_pipeline_unreadable` for a bad name or snapshot. Correct the
+  original and share again. For execution errors
+  `literal_credential_not_durable` or `environment_reference_not_durable`
+  (422), replace the value with a supported Web reference before retrying.
+- On 409 `composition_state_unavailable` confirm the offered target, then
+  send `POST /api/sessions/{id}/state/revert` with a fresh canonical UUID
+  in `operation_id`. Set `state_id` to `revert_target.state_id` or `"empty"`
+  when offered. Set `expected_current_state_id` to the unavailable version's
+  ID. Reload and confirm again after a conflict.
+- A turn can report `stored_graph_unavailable`. Execution returns 404 for
+  an absent state. Execution, message listing and forking can return
+  500 `audit_integrity_error`. Stop retrying and report the affected session.
+- A stale proposal can return 409 `proposal_base_state_changed` and stay
+  pending. A tool ineligible for approval returns 422
+  `proposal_tool_not_eligible` and the proposal is rejected. Another
+  acceptance returns 409. A change with no effect returns 422
+  `proposal_no_change`. Failed validation on acceptance returns 422
+  `proposal_validation_failed`. Refresh the draft and request a new proposal.
+- With `include_tool_rows=true` use `stored_payload_hash`,
+  `stored_display_arguments_hash` and `stored_display_result_hash`.
+  On fallback receipts use `stored_arguments_hash`, `stored_result_hash`
+  and, when present, `stored_authority_arguments_hash`. These identify the
+  stored data. Rendered hints can change the displayed text.
+- Handle `waiting` as a separate WebSocket frame with `run_id`, `event_type`
+  and `since`. A null `since` clears the wait. There is no sequence number,
+  timestamp or `data` envelope. Read `sources_cut_short` from run accounting
+  and `transform_details_error` from the discard summary.
+
+### Plugin and audit contracts
+
+- For [custom sources](docs/contracts/plugin-protocol.md) that cannot finish,
+  record the refusal with `ctx.record_validation_error`. Use the returned
+  token to raise `SourceNotReadToEndError(reason, error_id=token.error_id, last_row=row)`
+  for a quarantined final row. Do not yield it separately. Omit `last_row`
+  for discard. `verified_sources` maps names to `SourceReading` records
+  containing rows and an optional stop.
+- Outside `BaseTransform` implement `author_promised_output_fields()`.
+  Return a `frozenset` of fields promised only by configuration. Set
+  `flush_may_emit_multiple_rows` to `True` if a configured flush can emit
+  several rows and `False` otherwise.
+  Collector plugins now receive start, preflight where required, completion
+  and close calls on runs and resumes.
+- Check custom sinks against `SinkProtocol`, including `write_target()`,
+  `declared_display_headers()`, `bind_original_header_contract()` and
+  `_log_diversions()`. Implement `reconcile_fresh_member_effect` if declaring
+  `FreshMemberReconcileCapability`. HTTP clients should catch
+  `HTTPResponseBodyRefused` in place of `HTTPResponseBodyTooLargeError` and
+  `HTTPResponseEncodingLimitError`.
+- Return transform errors as dictionaries with string keys and a recognised
+  `reason`. Convert set views to lists. Reserve `repr`, `representation`,
+  `serialization_error` and `__non_canonical__` at the root and
+  `__evidence_redacted__` at every level. Invalid shapes can stop the run.
+- Keep ordinary detail within 1 MiB each for error reasons, success reasons
+  and completion context. Large error values can become markers, including
+  individual texts above 256 KiB. Excessive success detail can fail the row,
+  batch or group. An oversized error context becomes a note. Complete
+  pagination and rejected-attempt lists can take a record above 1 MiB.
+  Check for `__evidence_redacted__` before reading nested fields. On
+  `__non_canonical__` records read `serialization_error`.
+- Read `row_errors_omitted` and other `_omitted` counts
+  alongside sampled lists. The shipped batch transforms retain up to 512
+  row errors. For `batch_replicate` also read `quarantined_omitted`.
+  Each member's disposition is still recorded. For `baseline_variant_missing`
+  read `expected` as an excerpt. Labels over 200 characters can be shortened.
+  Compare with `baseline_variant` in the settings.
+- Use `audit_records.v4.jsonl` for CSV deliveries. Read
+  `rate_limit_policy` on runs, `limiter_wait_ms` on calls and
+  `claim_first_attempt` on node states. Record hashes change. Keep v3 bundles
+  with their original reader. Do not relabel them.
+- Check `run_sources.lifecycle_state` for `cut_short` and read
+  `run_sources.cut_short_error_id`. Retire `loaded`. The quarantine sink
+  also receives null for substituted values. Check the substitution record
+  before reusing that output. Successful collector flushes record ordered
+  child and payload evidence as well as counts.
+- Invalid lineage can stop resume, export, run diagnostics and lineage
+  analysis. Callers of `can_resume` must handle `AuditIntegrityError` as
+  well as a refusal. Count `StartedWorkHandedBack` as a failed attempt.
+  The row remains undecided. Use its later outcome when counting failures.
+- For transform failures routed to a sink or discarded and batch failures
+  routed to a named sink, compare `error_hash` with the first 16 hex digits
+  of SHA-256 over the recorded UTF-8 reason. `expand_width_exceeded` has no
+  corresponding transform error row. Accept `db+quoted://` for encoded
+  table names alongside `db://`. Recorded driver arguments can change
+  configuration hashes. A declaration error with unencodable details
+  can have a null `payload` and `payload_unavailable: unencodable_text`.
+
+### Composer integrations
+
+- Use `ComposerHint` objects for static and post-call hints. Declare the
+  tools they require. `list_sources` and `list_sinks` omit `composer_hints`.
+  Use `get_plugin_schema` or `get_plugin_assistance`. Catalogue and CLI
+  hints remain text. Model and MCP results include applicable hints.
+- Pass typed history from `elspeth.contracts.composer_messages` to the
+  Python service using `UserMessage`, `AssistantMessage` and `SystemMessage`.
+  Preserve the original user message ID and mark human
+  text with `user_authored=True`. Planner text blocks require `type: text`
+  and string `text`. The only optional field is `cache_control`, null or
+  `type: ephemeral` with optional `ttl` of `5m` or `1h`. Unsupported fields
+  can cause a retry and another charge.
+- Read tool `error_code` and ordered `validation_errors`. An empty location
+  refers to the whole argument object. `repair_instruction` is optional.
+  In `set_metadata` omit the description to retain it or send an empty
+  string to clear it. Explicit null is refused. A blank name gives
+  `invalid_metadata_name`.
+  MCP callers should check `isError`. Inspect inline prompt targets again
+  after a change, checkout or restart. `change_substring` refuses file targets.
+- Update filters to lower case for planner refusal codes and the tool codes
+  `schema_validation`, `discovery_only`, `duplicate_resolved_interpretation`,
+  `rate_cap_per_term`, `rate_cap_per_session_day`, `blob_quota_exceeded`,
+  `discovery_no_gain` and `terminal_call_not_alone`. The planner code
+  `DISCOVERY_ONLY` is gone. An unoffered tool gives `arg_error` with
+  `tool_not_offered`. Compare historical captures by release.
+- Direct Sessions readers should expect plural `sources`, a null reserved
+  `source` and optional `metadata.owed_decisions`. The latter is absent from
+  the API and YAML. Tool records use `admission_reference` and can include
+  `staged_proposal_id`. Read `composer.private-tool-evidence.v2`,
+  `tool_proposal_created.v2` and `pipeline_proposal_created.v4` with this
+  release. Treat `email_redactions` as optional when reading archived
+  advisor checkpoints.
+
+### Run results
+
+| What happened | Result for an otherwise clean run |
+|---|---|
+| No rows were taken, including a source discarding all rejected records | `empty`, exit 0 |
+| Some rows succeeded and the only other rows went from an output to its fallback | `completed`, exit 0 |
+| A step failed or an output discarded a row, and some rows succeeded | `completed_with_failures`, exit 1 |
+| A source quarantined rows, even if the output diverted or discarded them | `completed_with_failures`, exit 1 |
+| Work was taken but nothing succeeded or counted as quarantined | `failed`, exit 2 |
+| A source stopped short | Exit 1 with a success, otherwise 2 |
+
+An output schema mismatch follows `on_write_failure`. If the fallback also
+refuses the row, it is discarded. A step failure still counts as failed when
+its error sink diverts the row again. To retain varied rows use a fallback
+with `schema: {mode: observed}`. A diverted row's `__diversion_timestamp`
+is the start of the run in UTC. On CSV outputs `require_all_rows: true`
+stops preparation at a refusal. Earlier writes remain.
+
+For a short read, check `sources_cut_short` for the source and reason.
+Correct the input and start a new run. Rows before the fault can already
+be in the outputs. A dependent pipeline requires `completed`. A failed run
+does not start its audit export.
+
+Keep stdout and stderr separate. With `--format json` the CLI sends the
+requested output to stdout. Read stderr by line. JSON log records have
+`level`. Error events such as `export_resume_refused` have `event` and no
+`level`. Reports using `--json` keep text logs unless you select `--json-logs`.
+
+- `run_completed` adds `discarded_by_source`, `sent_to_fallback`,
+  `rows_split_or_combined` and `sources_cut_short`. Quarantined rows are
+  part of the failed count. A pipeline that splits or combines rows reports
+  results. Treat null counts as unavailable.
+- Progress and resume use `rows_sent_to_fallback`. Resume also reports
+  `rows_discarded_by_source` and `rows_quarantined`. For failures read
+  `rows_not_completed_total`, `rows_not_completed_by_reason` and up to
+  five examples in `rows_not_completed`. If the failure report itself
+  cannot be read, expect exit 4. An interrupted command keeps exit 3.
+- Monitor telemetry logs and `events_dropped`. An internal exporter failure
+  ends export for that process and leaves the command's own result intact.
+  `fail_on_total_exporter_failure` still applies to connection failures.
 
 ### Added
 
-- `elspeth --managed reconcile-payloads --settings settings.yaml` reports
-  payload files and temporary files in an enrolled local payload folder that
-  no ledger record accounts for. Such files can remain when a run stops
-  unexpectedly, and purge does not find them. The command changes nothing
-  unless `--delete` is given; removal asks for confirmation unless `--yes`
-  is added. It leaves any file changed within `--min-age-hours` (default 24),
-  any file that a run still live in the store may have written, any file a
-  run has recorded and any name it does not recognise. It never removes a
-  file whose time falls outside every period in which a run recorded in the
-  database was executing; it counts and explains such files. When any
-  unrecorded file is newer than every run recorded in the database, which is
-  how a folder looks to an older copy of its database, `--delete` removes
-  nothing and exits 1 unless `--database-is-current` is also given, and
-  `--yes` does not imply it. Known limit: on a restored or copied database,
-  payloads recorded by the newer copy in about the first 380 seconds after
-  the copy was made cannot be told from leftovers, so do not use `--delete`
-  there until the newer copy is given up. The
-  database and the payload folder must come from the same backup moment:
-  after a point-in-time recovery of the database alone, files recorded since
-  that point look unrecorded. Known limit: on shared network storage (Amazon
-  EFS, Azure Files) neither the managed purge nor this command removes
-  payload files yet, so expired and unrecorded files stay there. This is
-  planned for the next release. A run that stores the bytes of a file under
-  removal waits for as long as the command works on it, and then stores them
-  again. If the command was killed before it finished the removal, the run
-  stops after about 30 seconds with an error that names the command to run
-  again. Then resume the run if it had finished
-  reading its source (as with `snapshot_for_resume: true`); otherwise start
-  it again. The
-  command finishes the one file it has begun before it returns, also after
-  contention or a commit it could not confirm, and otherwise names the file.
-  `purge` and `reconcile-payloads` treat a lost terminal (SIGHUP) as a
-  request to stop at a safe boundary. Removals
-  are recorded in the audit as purge removals are. See
-  [Remove files that no record accounts for](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for).
-- `elspeth --managed purge` and `elspeth --managed reconcile-payloads --delete`
-  also work in a container, whose image has no `/etc/machine-id`. The payload
-  folder must be on a mounted local ext4, XFS or Btrfs volume. If the kernel
-  does not show the process its own identity, the command stops before it
-  retires or reserves anything, so no run has to wait for it.
+- To recover a lost launch response, send a fresh UUID as `execution_key`
+  in the body of `POST /api/sessions/{id}/execute?state_id={revision}`
+  on the first request. Retry with the same identity, session, revision
+  and key after a lost response or 409 `execution_admission_busy`.
+  Expect 202 with the original run ID. A different revision returns 409
+  and omitting `state_id` returns 422.
+- The Web run page shows final counts, discards by stage, recent errors
+  and waits for the audit database. Reconnecting opens at the current state.
+  Browser clients can read download, preview and diagnostic headers from
+  origins allowed by the deployment.
 
-### Changed
+### Changed and fixed
 
-- **Breaking change.** Every gate requires `on_error`. Without it, one row
-  that a gate could not judge used to end the whole run. A condition that
-  fails on a row or returns an unknown route or null now sends only that
-  row to `on_error`. That includes a blank cell in the column that the
-  condition reads, and a value that no route names. Other rows continue. If
-  some succeed, the run ends `completed_with_failures` (exit code 1).
+#### Sources and outputs
 
-- An output write makes at most one checkpoint, however many rows it holds.
-  Before, `checkpoint.frequency: every_row` made one after every row and
-  `every_n` one at every multiple of N, each with a commit of its own that
-  waits for the disk. The checkpoint is made at the first row of the write
-  that is due. A resume after a crash finishes the same rows as before,
-  because finished rows are recorded with the write and not in the
-  checkpoint. The settings and the stored form of a checkpoint do not
-  change. A run now stores fewer checkpoints, and their numbers, which go on
-  counting rows, have gaps.
-- An output write reads the origin of its rows, acquires their payloads and
-  locks their records in pages, not one row at a time. The order of the
-  locks and the checks of each row do not change.
-  It syncs every payload file, and each payload directory once for the whole
-  write, before the ledger records any of the payloads.
-- Recording a source row verifies and renews the leader's seat once at the
-  start of its transaction and once at its end, not before each step.
-- A transform that changes the fields of its rows records each output
-  contract once for each worker, not with every row.
-- A running pipeline registers each payload in the same transaction as the
-  row or record that refers to it. On the pinned linear workload a row costs
-  124 statements and 12 commits on SQLite and 95 and 12 on PostgreSQL; on
-  the fork workload it costs 524 and 50 on SQLite and 391 and 50 on
-  PostgreSQL. A row late in a long run costs what an early one does. A
-  payload that the ledger holds for other runs only, as in a second run over
-  the same data, takes one short transaction of its own when the run stores
-  it, so that a purge leaves it in place until its row is recorded. The
-  attempt of a payload is recorded once, already sealed, in the commit that
-  records its row, and a new digest is recorded as active with one decision
-  event. A write whose transaction does not commit leaves no ledger record.
-  If the process stops after it has written a payload file and before that
-  commit, the file can stay in the payload directory with no ledger record;
-  no record refers to it, and `elspeth --managed reconcile-payloads` lists
-  and removes such files. Writers that store the same new payload at the
-  same time share one digest record, also on a payload directory that
-  several hosts mount. Preflight staging, operation-scoped writes and the
-  adoption of a payload that another process registered keep the two-step
-  registration.
-- Ctrl-C and a termination signal pause a run on the command line and fail no
-  row. `elspeth run` and `elspeth resume` end in order with exit code 3 and
-  the status `interrupted`, as before. The row that was in work used to fail
-  as cancelled; it is now kept undecided, and `elspeth resume` runs it through
-  its steps again, so a step that had already finished for that row is called
-  once more. When the run can be resumed, the report counts these rows as
-  `Rows in work, waiting for resume` and prints the resume command. That is
-  the case when every source had been read to its end, or holds a snapshot
-  (`snapshot_for_resume: true`); a run that stopped in the middle of a source
-  without one cannot be resumed, and the report then says how many rows were
-  in work and why a fresh run is needed. A second signal still ends the
-  process at once, except while another program holds the database. A second
-  Ctrl-C then ends the wait, on SQLite and on PostgreSQL, and the command
-  usually ends within five seconds. The run is recorded as `interrupted` if the
-  lock is free by then. Otherwise its record stays `running`, as after a lost
-  process, and a resume is accepted once the ended process no longer counts as
-  working on the run, at most 80 seconds later. The command says so.
-  It is not recorded as `failed`. A third Ctrl-C ends the process. The same
-  holds until the run has recorded its end: a stop that finds the finished run
-  waiting for its last writes leaves them their time, and the run then ends as
-  complete. This holds for a cancel in the Web interface too. The export of
-  the audit record comes after that: one Ctrl-C ends it, and
-  `elspeth export-resume` finishes it. A follower
-  started with `elspeth join` leaves its row to the run, as before, and one
-  Ctrl-C ends it also while it waits for the database. A cancel in the Web
-  interface stays final.
-- LLM transforms record rejected attempts by call ID and reason on recovery
-  and failure. Empty or malformed replies and invalid structured output can
-  be retried. A length stop is retryable only for declared structured output.
-  A provider refusal or content filter ends the query. See the
-  [retry and audit examples](docs/guides/data-trust-and-error-handling.md#real-example-from-llmtransform-multi-query-strategy).
-- HTTP clients check the complete encoded body, including each gzip member.
-  A response without content by HTTP definition skips body decoding.
-  Blob fetch requires a content-bearing success status, even for an empty blob.
+- CSV and S3 CSV can reject a record with undecodable bytes and carry on
+  at the next known boundary. Local JSON Lines and text sources read pipes
+  and standard input. Azure Blob CSV recognises a lone carriage return
+  outside quotes even in files with mixed line endings.
+- With explicit UTF-16 or UTF-32 byte order, CSV, JSON, JSON Lines and text
+  readers, blob expansion and Composer previews consume one matching
+  leading mark. CSV keeps it when adding columns.
+- CSV and JSON Lines append preserve byte order and leading marks, including
+  UTF-8. JSON Lines accepts a mark alone. CSV skips blank lines before the
+  header, supplies a missing final newline and names the output for
+  incompatible headers or records.
+  File lookup errors now stop a write. Direct and diverted rows for one
+  output share its file. CSV adds columns for diverted rows on the right.
+- Database outputs insert rows with different sets of fields and leave
+  omitted columns to their defaults. Unexpected fields can reject one row.
+  PostgreSQL writes with psycopg2 can exceed 1,000 rows in one operation.
+- Dataverse reads require a response body. A query stops and names the
+  page if its response omits the `value` array. Stopping a source during
+  a throttle or rate limiter wait interrupts the run.
+- Dataverse sends the first valid row for an alternate key in one write.
+  Later duplicates in that write, invalid keys, missing mappings and bad
+  lookups take `on_write_failure`. Later writes can update the record.
+  Resume checks existing values before sending outstanding updates.
+- `blob_json_expand` routes unrepresentable projections through `on_error`.
+  A fixed `blob_csv_expand` schema can reject a document with undeclared
+  columns. In `file_inject` write `on_miss: "null"` for a null result.
+  Bare YAML null leaves the policy unset.
 
-- CI: release branches run CI on demand (ready for review, or the `ci:run-release` label on a pull request into main); `CI Success` requires every gating job to succeed; required checks run on the exact commit they report on.
-- CI: an update to a draft release pull request into main (a push, an edit, or a label other than `ci:run-release`) starts no CI, CodeQL or judge-gates job, and its checks show as skipped. Ready for review or the `ci:run-release` label still runs release CI. A push to a draft release pull request still cancels a release CI run in progress for an earlier head; its other updates do not.
-- CI: when a full CI run passes, `CI Success` posts the commit status `release-qualified` on the commit it tested.
-- CI: release CI checks that the lean PostgreSQL install profile installs from the locked, hashed dependency set in an isolated environment, and that the installed package, web application and CLI start without development packages.
-- CI: the Integration job runs without provider credentials and excludes the long engine sweeps, which run in the test shards; an empty Integration selection now fails.
-- Tests: the composer test helper gives each service its own file-backed session database.
-- Scripts: `scripts/worktree-cleanup.sh` takes a repeatable `--branch NAME` filter that limits every action to the named branches. A relative `--path`, or a `--path` or `--branch` that matches nothing, is refused with exit 2, so repeating a filtered run after it has acted also exits 2. A worktree on `main`, `master`, `release/*` or `integration/*` is always kept (the new `PROTECTED` class). An empty `.env` no longer holds a tree. A run with no chosen base prints a warning.
-- Scripts: `scripts/worktree-cleanup.sh` takes `--link-node-modules`, a repair-only mode beside `--link-venv` that symlinks the main checkout's frontend `node_modules` into worktrees that lack it. The run is refused with exit 2, and nothing is linked, when a worktree's `package-lock.json` is not byte-identical to the main checkout's; an existing `node_modules` directory is never touched. A symlinked frontend `node_modules` no longer holds a landed worktree, and `.gitignore` now ignores a symlinked `node_modules`.
-- Scripts: `scripts/worktree-cleanup.sh --execute --delete-branches` now refuses to run (exit 2) unless `--branch` or `--path` names what to delete; an unfiltered dry run still previews worktree removals and notes that branch deletion needs a filter. An IGNORED worktree shows `-` under AHEAD and its item count on the holds line, and an ignored directory that contains only directories no longer holds a tree.
-- Scripts: `scripts/worktree-cleanup.sh` now counts a branch as landed only when its tip is reachable from the base and off the base's first-parent chain. A branch cut from the line with no commits of its own (or landed by fast-forward) now classifies FRESH and is kept; a fast-forward landing is removed only with a `--superseded` verdict. Merged local branches with no worktree are listed as LANDED-REF and are deleted only when named with `--branch` together with `--delete-branches --execute`.
-- Scripts: the contracts check refuses to run unless given a census base (`--census-base REF`) or told to skip the increase-reason ratchet (`--no-census-base`). The full-suite gate's contracts stage passes the merge base with `refs/remotes/origin/main`, as CI does, and fails if it cannot resolve it. The pre-commit hook skips the ratchet explicitly.
-- The 55 Composer tools are listed in `config/cicd/composer-tool-contracts/`, one file per tool, and CI refuses a tool
-  that is not in the list. No tool has a tested contract yet: all 55 are open in
-  `config/cicd/composer-tool-contract-backlog.yaml`.
-- A Composer tool call runs only when its tool was in the list sent with that provider request. A call to any other name, including a name that does not exist, is answered with `error_code: "tool_not_offered"` and the tools offered in that request; it is recorded as an argument error in the new `tool_not_offered` category, changes nothing, and the turn or the planning continues within its existing limits; for the planner, identical refused calls in one answer count once towards them. Its arguments are stored as the marker `tool_not_offered`. The planner code `DISCOVERY_ONLY` is removed. Update saved filters that look for such calls under the status `failed` or that planner code: the record is `arg_error` with that category on both paths.
-- Composer plugin hints now carry the tools they depend on. Model and MCP tool results include only the hints whose tools the request offers, as plain text; the catalog API and the `elspeth plugins` commands return every hint as text.
-- Knob schemas report defaults in their field's type (a float default authored as `90` is reported as `90.0`).
-- **One `.env`, from the start folder.** A command loads only the `.env` of the
-  folder it is started in, or the file named with `--env-file`, and prints
-  `Environment loaded from <path>` to stderr. The message for a missing
-  variable says where to put it. `scripts/skill_rgr/run.py` takes
-  `--env-file` and loads no file without it.
-- **Read CLI diagnostics from stderr in JSON mode.** Standard output carries
-  only the requested JSON document or event stream. Verbose messages,
-  `.env` warnings and console telemetry go to stderr, even when the console
-  exporter selects stdout. Keep the two streams separate when parsing events.
-  With `--format json`, log records on stderr are JSON objects too, one per
-  line, as with `--json-logs`. Read stderr by line: an error event has `event`
-  and no `level`, and a log record always has `level`. The
-  `export_resume_refused` event is now one line, as every other error event.
-  Logs of a `--json` report stay text.
-- The Composer advisor's hint and checkpoint requests are built as one typed, immutable record with a fixed set of triggers, in place of an untyped argument mapping; ownership of transcripts, reviews and summary parts is checked when the record is built. The provider request is unchanged.
-- A Composer tool effect receipt is settled only by the validated settlement path, which writes a settled marker in the same transaction. Readiness reports a receipt as settled only from that marker, and full export verifies it.
-- Composer private diagnostic evidence is written only through the typed evidence path and is located by its tool call. A diagnostic-evidence envelope from any other writer is refused with an audit integrity error.
-- Readiness refuses a private Composer transcript row that has no call locator.
-- Two indexes on lineage frames replace one. Existing stores need the upgrade step in the upgrade notes; a store missing
-  only registered indexes is refused with the statements to create them.
-- Web UI: message actions, header menus, disclosure toggles and status marks are now drawn as the app's own icons
-  instead of text characters, so they look the same on every machine instead of depending on its installed fonts.
-- Scripts: the full-suite release gate refuses to run (exit 2) when the venv it tests with was built by a different
-  `uv` than the version CI installs. It names both versions and the fix. It also refuses (exit 2) a checkout, log or
-  run directory whose path contains `$` or a newline, and a `--root` that does not exist. `--root` is resolved to its
-  physical path, with symbolic links resolved, as `realpath` does.
-- CI installs `uv` 0.13.8, the version that builds the local test environment, and pins the `uv` binary's SHA-256
-  checksum on every `setup-uv` step.
-- CI checks that the root `uv.lock` matches `pyproject.toml` before the dependency audit. Only the gateway's lock was
-  checked before.
-- `elspeth-lints` allowlist governance findings (stale, unused, expired and over-budget entries, including the
-  tier-model rule's own) report the allowlist file's path relative to the repository, as every other finding does,
-  instead of its absolute path.
-- Every SQLite database ELSPETH writes (the audit database, sessions, local accounts, rate limits and database sinks)
-  now commits with full synchronous durability, and the sessions database refuses to start if that setting does not
-  hold.
-- The Azure Container Apps acceptance checks accept only PostgreSQL database URLs, and report an invalid URL by its
-  variable name.
-- Composer: a targeted plugin-schema read always returns the compact planner contract, and repair feedback no longer
-  resends a contract already delivered in the same request.
-- A database output refuses only the row that has a field its table has no column for. The recorded reason names the
-  fields, and the row follows the output's `on_write_failure`.
-- A Dataverse output refuses only the row that cannot be sent, with a recorded reason, and the row follows the output's
-  `on_write_failure`: a row whose alternate key is missing, empty or not text, a row without a mapped field, a row with
-  an invalid lookup value, and each later row of one write with the same alternate key. The first row with a key is sent.
-- **A web run continues after its server was stopped.** The next server of the same build continues it, and until then the run's page
-  says that it is running. Finished rows are written to the output before the server ends, unless many are waiting: then the next server
-  writes them. A run that was still reading an input that was not kept is ended; its page says why and asks its user to run it again.
-  When the server is updated, a run that was in progress cannot continue. If many of its finished rows were still waiting, they are not
-  in its output, and a new run does all of its work again. Let long runs end before you update the server.
-- A web run that its server stopped and that cannot continue says what its output holds: rows that were already written stay there and a
-  new run writes them again, or no rows were written.
-- The YAML import accepts a `payload_store` section that holds only `base_path` and `backend: filesystem` and leaves it out,
-  because the deployment supplies its own payload folder. A section with any other key or backend is still refused, and the
-  refusal names the key.
-- Each shipped example names its own payload folder under its `runs/` folder, so the examples run one after another from one
-  checkout. `examples/reset.sh` and the launchers delete a database together with its payload folder and its change journal.
+#### Execution and recovery
 
-### Removed
-
-- Composer: the never-emitted plugin-schema projection-failure and closed provider-discovery responses.
-
-### Fixed
-
-- Starting a source or sink operation in SQLite no longer scans earlier operations to find the next number.
-- SQLite looks up tokens by row instead of scanning the run, regardless of which index was created first.
-- Audit export and Web blob checks now close the file or folder and report the original error if the first identity check fails.
-- MCP failure reports now count only the last attempt at each step for a token, so a successful retry clears the earlier failure.
-- Web recovery reports damaged run statuses even for runs already marked as needing recovery.
-- If a folder cannot be listed, the log names it and explains why the storage total is incomplete or cleanup was skipped.
-- When `ELSPETH_FINGERPRINT_KEY` is missing, a row address or redirect that needs a fingerprint fails only that row in `web_scrape` and `blob_fetch`.
-- Stopping a Dataverse source during a throttle or rate limiter wait now interrupts the run.
-- Local outputs wait for a busy file lock and warn after five seconds, then once a minute until the lock is free or the run stops.
-- A missed output lease renewal can be retried while the store still considers the lease valid.
-- Local outputs can grow beyond 1 GiB while staging and checking the file in bounded parts.
-- After a gap of at least 24 hours, automatic recovery starts counting attempts without progress from zero again.
-- Replay and verify can read a file that a step used successfully even if a later batch rejected the same file for another row.
-- Narrative results identify partial and unavailable previews and keep the summaries they can show.
-- Prompt cards use neutral wording when an instruction combines file and inline text.
-- Review cards and their headings name the author only when the review establishes who wrote the text.
-- YAML import names the step when a prompt needs text or a file.
-- YAML import uses the checked draft for review and refuses keys that would merge when saved.
-- The import notice lists steps with unnamed missing files even when they also need prompts.
-- Saving a prompt file keeps the previous validation result and marks the edit as awaiting a fresh check.
-- A new term definition needs a place in the replacement prompt and a fresh review. For plain text, omit the definition.
-- To change a structured prompt, edit its parts or replace the whole prompt. Composer refuses a text edit that unchanged parts would overwrite.
-- When you attach a file to an unknown query, Composer lists the available queries and leaves the step unchanged.
-- Composer checks a term definition before showing its review card. Keep template expressions in the prompt.
-- The Composer’s optional prompt-shield recommendation names unchecked prompt fields or the step that changes them.
-- The Composer MCP server records calls in the named session’s history before reporting success and keeps that history
-  after deletion. Calls without a session use a separate file. If the deletion record cannot be confirmed, the answer
-  says the session was deleted.
-- Composer sends pasted text as it is, with its indentation and trailing blank lines, in messages, edits and requests about
-  a file. The length limit counts what is sent.
-- A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
-  source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
-  holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or
-  `utf-7`, CSV, JSON Lines and text sources stop at the first undecodable record because line ends may be lost.
-- A run whose source could not be read to its end no longer ends `completed` with exit code 0. With
-  `on_validation_failure: discard`, a quote that was never closed, or a header or JSON document that could not be read,
-  ended the source without a message. A CSV file read with an encoding that does not fit it could count as an empty file.
-  The rows before that place are still written. The run ends `PARTIAL` with exit code 1, or
-  `FAILED` with exit code 2 if no row succeeded. The closing line, the JSON events (`sources_cut_short`), the run page and
-  the stored error name the source, the reason and the place, and say that the rest was not read. This holds for the
-  `csv`, `json`, `text`, `aws_s3` and `azure_blob` sources. After an output write fails, `resume` can finish the rows
-  from other sources even if one CSV file was empty or had an unreadable header. See
-  [When a source is not read to its end](docs/reference/configuration.md#when-a-source-is-not-read-to-its-end).
-- After an output write fails, `resume` can finish rows from other sources even if the `llm` source refused its only answer.
-- The `json` source with JSON Lines and the `text` source read a pipe or `/dev/stdin` completely. They lost its rows and the run
-  ended without an error.
-- A failed run with the audit export enabled exits with code 2, as other failed runs do. It exited with code 4 and named the
-  export as the fault. A failed run is not exported, because it can still be resumed.
-- With PostgreSQL, a source row whose field names cannot be normalized goes to quarantine or discard and the run continues.
-- The CLI now names the output that refused a row and explains why. The failure report counts every failed result once and distinguishes rows omitted by a batch or collector from source validation failures. Outputs record a reason code so changing the message cannot change the report.
-- Appending to a CSV file keeps its byte order and works with files that have a UTF-8 mark.
-- Appending JSON Lines preserves the file's byte order and accepts a file containing only a byte-order mark.
-- CSV, JSON, JSON Lines and text sources, blob expansion and Composer previews consume one matching leading mark when the UTF-16 or UTF-32 byte order is specified.
-- In Azure Blob CSV input, a lone carriage return outside quotes ends a record even among other line endings, as it does in local and S3 input.
-- CSV output preserves a matching leading mark when appending rows or adding columns with an explicit UTF-16 or UTF-32 byte order.
-- CSV append errors for incompatible headers and records now name the output.
-- Dataverse queries stop and identify the page if its response omits the `value` array.
-- CSV output starts the first appended row on a new line even if the file lacks a final line ending.
-  If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
-- A Dataverse read without a response body now fails instead of silently dropping rows or treating a record as missing.
-- A file stored as JSON Lines is read by line, also under a name such as `orders.json`. If the file shows that the
-  `format` in use loses its rows, the call is refused and says what to do. Before, such a run could end without rows.
-- The Composer MCP server's record of a `set_pipeline` call keeps the order of the sources and of the branches of a merge,
-  as the Web record does. Before, two calls that differ only in that order had the same record.
-- "Edit the list" tells the model when its message holds only the beginning of the file, how to read the rest, and to
-  save the changed list as a new file. Before, the message did not tell the model that the rest was missing.
-- `elspeth resume` makes its first check of a run in the database that the resume itself uses, also when
-  `ELSPETH_LANDSCAPE__URL` names it or the settings file writes `LANDSCAPE` in capitals. It read another database then, so
-  a run whose payloads were purged was refused later, or a run that can be resumed was refused.
-- Composer changes the contents of text files only. For a PDF or an image, it tells the model to create a new
-  text file and leaves the upload unchanged.
-- The Web run page shows the final status and counts, lists discards by stage and labels recent errors separately.
-- Publishing to the shared library stops and names each option in a step, source or output that uses an uploaded file.
-  Before, the entry was published without that content.
-- The YAML export lists each source, step and output option whose file you need to supply on import.
-- A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
-  names the open reviews.
-- The card for a term closes when an edit takes the term out of the prompt.
-- A proposal lists every setting that it changes, with the old and the new value, beside Accept and in the chat. Of
-  options it says only that they change. The proposal of one node shows its routes and trigger as a whole pipeline does.
-- The prompt review of an LLM step with several queries shows which row field stands behind each variable of a query. It
-  comes up again when that or `query_input_mode` changes.
-- When a step no longer holds what was approved, its review card opens with the present content. Other steps can still be
-  edited; the run waits for the answer.
-- An LLM step whose model was accepted can take an operator profile in one edit. The model review goes with it.
-- The prompt review of every LLM step also names the lookup data, image columns, answer fields and format, and the row
-  fields a whole-row prompt can read. It comes up again when one of them changes.
-- With reviews on, Composer asks you to approve a changed term definition before the pipeline runs.
-- Composer resets keep decisions owed, and Composer restores a parked draft only when its questions and answers match the current draft.
-- In a session where you chose "stop asking", a Composer message goes on from
-  the reviews the server decides during that message. The message ends with its
-  reply, and a proposal it makes can be accepted. A change from another tab is
-  refused while the message runs; one saved between sending and starting stays,
-  and the message ends in HTTP 409 (`stale_compose_state`).
-- After "stop asking", the identity of web requests and an LLM step without a
-  prompt shield still wait for your decision, as a prompt read from a file does.
-- After you stop reviews, you can still answer open cards. If Composer can't
-  load your open decisions, you can try again without starting another run.
-- After you stop reviews, a prompt file's card shows which definitions were used
-  without your review, and you can approve the prompt.
-- The advisor's objection to a pipeline stays with every draft that a message, an
-  accepted proposal or an answered review saves after it, also when a message ends
-  early.
-- When the Composer removes a gate, a web request or an LLM step that has a
-  decision for you, the next step of that kind waits for your decision, also in
-  a later message and under another name. The same holds when it removes a
-  prompt shield that had settled the decision.
-- CSV preview reads IDNA files and skips the header check when the sample is too short to decode the column names.
-- CSV preview reports when a gate condition returns a result that matches no configured route.
-- CSV preview checks the selected arm of a constant conditional even when the other arm reads a field of unknown type.
-- Source inspection no longer calls a file binary because the sample ends partway through a character.
-- JSON preview lets a later record use a mapped field name from a rejected record.
-- A CSV file with a batch step that needs numbers is refused only when no row can get through the pipeline. Before, one
-  path to the step was enough, also when no row took it.
-- The same holds for a step or output that declares a number for a column that arrives as text.
-- A text source over a `.csv` or `.json` file is no longer refused for the columns or records of that file, for example a
-  repeated header, and gets no notices about them.
-- A `field_mapping` that names no column of the CSV header that the check read is refused before the run. Before, the
-  run started and failed.
-- A pipeline over a CSV file is no longer refused because its steps and outputs declare more than 256 field types.
-- The check of a CSV file reads a quoted first column name after a byte order mark as the run does, and no longer takes
-  a column name that it saw only in part for a repeated one.
-- A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
-  relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
-- A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
-  server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
-  could be read in another order, without a message. The command line was not affected. See the upgrade notes.
-- **Import YAML** lists what a pipeline lacks before it imports it: input files, prompt files and the names of output
-  files. It takes many prompt files at once and matches them by name. A query of a step with a common prompt needs an
-  answer, its file or the common prompt. An API client gets the same list from
-  `POST /api/sessions/{id}/state/yaml/missing-files` and sends `inline_blob_bindings` or the new
-  `common_prompt_queries`. Without them the import answers 400 `import_prompt_files_missing`. The export's comment line
-  now names the options that held a file. A line without that list names only the step.
-  Both the check and the import refuse a line that names a missing step.
-- A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
-  that order. Both had the order of the names, so the copy could compute other values than the original.
-- A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
-  routes. Both had the order of the names, so the loaded or resubmitted pipeline could compute other values.
-- The check of a gate over a CSV file reads the file as its source does, for example with another delimiter.
-  It refuses a condition that cannot be evaluated for any row at the gate, even if another branch delivers rows.
-  Other evaluation failures on sampled rows produce a warning.
-- A text file that contains a link runs without a step that fetches the page. The check of the source refused such a pipeline.
-- The closing line of a run that took no row now says `Run EMPTY` as the audit record does, and why: the source discarded
-  all it read, or it gave none. The exit code stays 0. In the JSON events only the count `discarded_by_source` is new.
-- A row that does not fit what its output declares no longer ends the run. A null, a wrong type, an extra field or a missing
-  field costs that row: it goes the `on_write_failure` way of the output, the audit record names the field and the error
-  type, and the other rows are written. A message about a row that does not fit a step no longer calls it a schema bug.
-- A row that failed at a transform, a gate or a batch counts as failed wherever it ends. If its `on_error` output refused it
-  and a fallback took it, the run could end `completed` with exit code 0. The closing line, the JSON events, the web page
-  and the MCP reports now count it as failed. The lists of failed rows by step also hold a row that failed at a transform or
-  a batch and that its `on_error` output refused. They still leave out a row that failed at a gate.
-- A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
-  `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
-- A row that reaches a step without a field that the step's own `schema` promises (`guaranteed_fields`) no longer ends the
-  run. It fails at that step with reason `missing_field` and goes where `on_error` says. If the step declares all the fields
-  it can add and cannot supply the missing field, it makes no service call for that row. The same routing applies to a document whose
-  header names a column that the `mode: fixed` schema of `blob_csv_expand` does not name (reason `contract_violation`). In an
-  aggregation the whole batch goes to `on_error`, as for a value of a wrong type. A collector used to release such a group;
-  now the group fails. A step that loses a field it received, or does not write its own, still ends the run; so does an
-  aggregation.
-- With PostgreSQL and the `psycopg2` driver (an audit database URL that begins with `postgresql://` or `postgresql+psycopg2://`),
-  a run no longer fails when one output takes more than 1,000 rows in one write. It ended with exit code 4 before that write
-  reached the output, and so did its resume. The `psycopg` driver was not affected.
-- An output whose options hold a list or mapping of more than 512 entries, such as a schema that declares every column of a
-  wide table, takes its rows. The run ended with exit code 4 at the first write, after every earlier step had run.
-- An output whose own options hold a credential, such as a database URL with a password or an Azure connection string, takes
-  its rows. So does an output with a column title for a name like `customer_key`. The run ended with exit code 4 at the first write.
-- A Web run writes to a database output whose `url` names a secret. It failed at its start, before a row was read.
-- A failed query of the disk is no longer taken for "there is no file". An appending text, CSV or JSONL output could replace
-  its file without the earlier rows, and `collision_policy` could take a used name for a free one. A JSON source called its
-  file missing. The run now ends with the error of the disk.
-- A run whose source has an option under a credential-like name, such as a renamed column `customer_key`, can be replayed and
-  verified with the same `ELSPETH_FINGERPRINT_KEY`. The replay said that the configuration differs.
-- The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
-- A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
-  A pipeline built on that report lost records.
-- A text file over 8 KB is no longer refused on upload with "Detected content type 'application/octet-stream'" when the
-  first 8,192 bytes end inside a character, such as an accented letter.
-- The model looks up a validation error by its code. By the text of the message it could get the explanation of another error.
-- The comparisons that the model reads also report another order of sources or branches, and a change between `1` and `true`.
-- A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
-  The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
-- A forked session asks for its own reviews of prompts read from files and the terms in those prompts.
-- On shared network storage, a file named in row data that shows late fails only
-  the row that reads it. Once the file shows, it can be read and stored normally.
-  If one row was split into several that read the same file, and only some of
-  them found it late, the run is right, but its replay ends with exit code 4
-  and reports the difference.
-- `elspeth run --execute` names at its start the outputs that keep `elspeth resume` from continuing the run.
-- When the prompt guard blocks a request, the message says how to carry on. The blocked message
-  keeps its edit button.
-- With a prompt guard, a quote or line break in a chat message now counts as one character
-  in later turns too. It counted as more there, which could stop every later message.
-- A run interrupted by the loss of its server continues when the next server
-  has the same installation on another host. The kernel release and the name of
-  the host no longer count as a change of the runtime. Another Python version,
-  machine type or C library still does.
-- An interrupted run no longer stays "running" and blocks its session when the
-  next server allows other plugins, has other credentials or rate limits, finds
-  a changed secret, or cannot use the saved progress. The run ends with a
-  message that says what changed, and what it has written is kept. Run it again.
-  The same now holds for a run that was interrupted before its first step, also
-  when the telemetry settings that are recorded with a run have changed.
-  When such a run fails while it starts again, its audit record ends too, and a
-  run that was ended only in its audit record is shown with a message.
-- An interrupted run continues by itself when a credential or the fingerprint
-  key was missing on the next server and is back. Until then the run waits, the
-  server log says so once, and its user can cancel it.
-- Resuming a run needs fewer database statements for each row that waits for its
-  output: it looks for expired leases by time, no longer before every row.
-- A pipeline with a step behind an inner join runs also when the inner branches
-  have no step of their own. It passed validation, but its run did not start.
-- A run that stopped after an aggregation's result was saved and before its rows
-  went on can be resumed when the aggregation is behind a coalesce. The resume
-  failed because the rows still named the coalesce that they had left.
-- An LLM call that waits for the rate limiter is no longer sent after its
-  worker stopped waiting for the row, for example because another worker took
-  the row over. The run also ends without waiting for the limiter then.
-- A gate after a coalesce can send merged rows on to a step. Such a pipeline
-  passed validation, but its run failed at the first merged row; only routes to
-  an output worked.
-- When the Composer corrected a refused aggregation trigger, it could drop the early flush that you had asked for. The
-  correction text now says to keep what you asked for and names the two values that a trigger condition can use.
-- The Composer can open and repair an imported pipeline whose aggregation trigger does not fit or whose gate has an empty
-  `on_error`. Before, its reply was lost as soon as it read the pipeline.
-- An exported pipeline whose queries had their prompts in files can be imported without them. It is saved as a draft that
-  names each query without a prompt and cannot run until every one has its prompt. Its review card appears then.
-- A step that names its own `model` and has a prompt in every query, without a common `prompt_template`, can be imported,
-  and its model gets a review card. The import refused it before.
-- **Import YAML** offers a file for a source whose path an export left out.
-- The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
-  before, the pipeline was saved but could not be opened. Put a long ID in quotes.
-- When a store gives a Web run's worker no answer and the run goes on later, the log says `run_worker_ended_early` (a warning,
-  without the text of the database statement). It says `run_pipeline_failed` only for a run that has failed.
-- While the server reads and scans a large YAML import or a pipeline copied from the library, it answers other requests.
-  Before, they waited.
-- The YAML import refuses a date or time that does not exist, a number with thousands of digits and nesting beyond the
-  64 levels that a run reads, and says so. Before, it ended in a server error.
-- Loading an open chat again jumps to its newest message. Before, "Jump to latest" showed for about a second meanwhile.
-- With workflow governance, the log says `run_not_continued_for_its_owner` when a run waits because its owner's account is
-  not active or its session was archived. Before, nothing said why the run stood still.
-- A web run with thousands of LLM calls could finish its work and stay
-  `running`; the server then stopped and could not start again (measured at
-  6,000 calls, one millisecond from the database). Such a run now ends, and can
-  be resumed or recovered. Charging a call no longer gets slower as the run
-  gets longer.
-- An error while the server recovers one run no longer ends the server or stops
-  its start. The run stays as it is and each recovery pass tries it again, the
-  other runs are recovered, and the log names the run and the error once
-  (`run_recovery_candidate_failed`). A run whose payload folder is away waits
-  for the folder, and a cancel that its user asked for takes effect then.
-- A web run is continued when the audit database gives no answer for a while, and
-  no longer ends as failed. It stays running, also on its page, until the server
-  continues it; at most the rows in work are processed again. This holds once its
-  whole input is recorded. A run that still reads its input ends as failed, as
-  before. A cancel that its user asked for meanwhile takes effect. After a second
-  outage within the same recovery interval (300 s by default) the run waits for
-  the next periodic pass. A run whose engine seat was taken 20 times without any
-  row getting further is still ended, also when each of them ended in an outage.
-- A web server goes on when it loses the session lease of a run that it is
-  recovering, and recovers that run in a later pass. Before, the server could
-  stop. If its recovery task ever ends by itself, the server now logs
-  `recovery_task_cancelled` and stops; before, it went on without recovery.
-- A file store that does not answer no longer stops recovery or the server
-  while it runs. A run whose kept input or output cannot be read at the moment
-  waits and continues when the store answers. Other runs go on, and the log
-  shows once when a wait begins and once when it ends. With its whole data
-  folder away, a server still does not start.
-- A web server waits for a session database whose file cannot be read or opened
-  for a moment, as it waits for a busy one. A row of one run that cannot be read
-  sets only that run aside. A run row without a valid id is counted in the log
-  (`run_recovery_rows_without_an_id`) and holds up no other run.
-- A web server no longer stops because the session database or the shared folder
-  gives no answer for several recovery passes. It logs each failed pass with the
-  count, from the fifth on as `periodic_orphan_cleanup_escalating`, and goes on
-  when the store is back. A session database that refuses writes, as with a full
-  disk, does not stop a running server either: runs that wait for recovery stay
-  as they are until it takes writes again, and the log says so once
-  (`run_recovery_list_refused`). A server that starts while such runs wait still
-  needs a database that takes writes.
-- A web server on PostgreSQL no longer stops when the connection to the session
-  database ends while it looks for Composer work. It waits and looks again.
-- Files that a deleted session left behind hold up nothing else. When one such
-  leftover is damaged or cannot be removed, the server starts and runs, cleans up
-  after the other sessions and logs that one (`session_archive_leftover_kept`).
-  Before, it stopped, and did not start again. Other sessions can be deleted too.
-  An entry of that folder that this release does not know is left alone.
-- Files of an interrupted upload that do not fit their stored record are left as
-  they are, and logged with their session (`session_upload_leftover_kept`). The
-  server starts and serves every other session. Before, it did not start.
-- An interrupted run whose recorded release or latest checkpoint fails its
-  checks is now reported once as a damaged run (`run_recovery_record_damaged`).
-  Only its own session waits, and the run continues by itself when the record is
-  repaired. Before, every recovery pass tried it again and failed.
-- `elspeth abandon` ends a run whose recorded release or latest checkpoint is
-  damaged, so that its session can start a new run. When the run's own row is
-  damaged, it refuses and names the reason.
-- When a session's lease record in the store is damaged while its run works, only that run ends; the server goes on.
-- A session that waits for a damaged run says so when a new run or its deletion
-  is refused, and points to a new session. A request to stop such a run is
-  answered in the same words; it is kept, and takes effect after the repair.
-- An interrupted run that could not be resumed because its payload folder was
-  away is resumed also when the folder is back before the failure is recorded.
-  Before, such a run could end as failed.
-- `elspeth run --format json` without `--execute`, or with `--dry-run`, says on stderr that nothing was run and why.
-- The `llm` source retries a passing provider error (429, 5xx or a lost
-  connection) under the run's `retry` settings, and the audit trail records
-  every attempt.
-- The LLM gateway guide's derived image installs an adapter with a pinned `uv`
-  that the finished image does not keep.
-- The JSON source's Composer hint names `snapshot_for_resume` as what lets a
-  failed run resume unread rows, for JSON and JSONL alike.
-- Two outputs of one run with the same path no longer replace each other's rows. Such settings are refused before the
-  run starts, in the CLI and in the Web Composer.
-- `elspeth resume` writes each CSV, text and JSON Lines output in its configured
-  mode and with its configured collision policy, so the files are those of an
-  uninterrupted run.
-- `elspeth resume` right after a run or a resume ended, by an error, a stop or a kill, takes back every row that the
-  ended process held. It could end with "Cannot complete run" while those rows were still reserved for up to five
-  minutes.
-- When a worker that joined with `elspeth join` stops on an error in a row, the run goes on. Once that worker has left,
-  the first worker processes the row again. The run ends with the error only if the row fails there too. Before, the
-  run failed and had to be resumed.
-- A follower whose run was taken over by `elspeth resume` says so in one sentence.
-- A run that waits for an output write which another worker began now says so once, with the longest time it can take.
-- Resuming a run with thousands of rows that wait for an output, and retrying a large output write, no longer takes
-  time that grows with the square of the rows.
-- An output that receives rows directly and as the `on_write_failure` output of
-  another now holds all of them in one file, in every mode. A CSV output adds
-  the columns of the diverted rows at the right.
-- A resumed run finishes the output writes that were left open before it writes
-  new rows to the same output. It no longer waits for its own open write and
-  then fails.
-- A row that neither an output nor its `on_write_failure` output can write, or
-  that lacks a field the latter requires, is discarded and counted as failed.
-  A row rejected by its source that does not fit the schema of its output goes
-  to the `on_write_failure` output of that output, or is discarded. Such rows no
-  longer end the run.
-- A row rejected by its source counts as failed and quarantined also when its
-  output refuses it, and the `on_write_failure` output takes it or it is
-  discarded. A run with rows of the first kind ends `completed_with_failures`
-  with exit code 1; it used to end `completed` with exit code 0. A run in which
-  the source rejected every row and the output refused them all ends the same
-  way, whether the `on_write_failure` output takes them or they are discarded;
-  it used to end `failed` with exit code 2. A discarded row stays in the count
-  of discarded rows as well. The web run status and the MCP diagnosis count
-  these rows alike.
-- A run can be replayed and verified when an output refused a row that the
-  source had rejected.
-- A run that was cut while it recorded discarded rows can be resumed.
-- A CSV output with `include_disposition_reason` is written also when the process
-  died between a gate's decision and the hand-over of the row, also when the
-  resumed run takes the row another way. Every resume of such a run used to
-  refuse.
-- The reason why an output refused a row is recorded before the row is written to
-  the `on_write_failure` output. A run that is cut after that write no longer
-  completes without the reason.
-- `__diversion_timestamp` in a diverted row is the start of the run in UTC. With
-  a SQLite audit database it was off by the machine's own offset from UTC.
-- A resumed run replaces the earlier file of a `mode: write` output also when
-  that file was changed, removed or put back after the run was cut. It no longer
-  refuses, and it no longer reports rows as written when an earlier file with
-  the same content was removed. This also holds when the output had refused
-  rows that the source rejected before that write.
-- An output that could not be reached no longer blocks a run for good. A
-  database, Dataverse, local file or audit bundle output that gives no answer
-  when ELSPETH checks what it already holds ends the command with exit code 1
-  and a message that names the output plugin. Restore access and resume the run.
-  This also holds for a first Dataverse lookup that is answered with a redirect,
-  400 or a page that is not JSON; the message names the status.
-  Before, one failed Dataverse lookup in a running pipeline, or an outage during
-  a resume, was recorded as a contradiction and the run could not be finished.
-- `elspeth resume` now finishes a run that writes to Dataverse. Before, it
-  refused every such run. Rows that Dataverse already holds are not sent again.
-  An update of an existing record that Dataverse refused, for example with 401
-  or 429, is sent again, and so is one that never left because there was no
-  access token, no address or no connection. An update that had no answer or a
-  server error stays `UNKNOWN` if the record differs from the row; the message and the
-  [runbook](docs/runbooks/sink-effect-recovery.md#finish-the-work-after-unknown)
-  say how to finish the work.
-- A payload that a run stored and never recorded, as a retried call leaves
-  one, is registered when the run ends, so retention removes it with the
-  run's other payloads.
-- Replay and verify take over the stored payloads of a source run of any size. No time limit ends that step as a whole.
-  When it stands still, `purge` may release its hold on the source run after 5 minutes and that of the new run after 10
-  minutes. A step that goes on after such a release ends, and the message gives the reason and the command to repeat.
-- `purge` also releases the hold on a source run that a replay or verify left behind when its process was ended.
-  `purge --dry-run` names how many such holds are due.
-- Replay and verify accept a run in which a row was taken up again after an interruption, for example a run that was
-  killed and resumed. They repeat the attempts that decided the row, and leave out those that the interruption cut
-  off. Each start of a run asks its model services for a short reply before the first row; the reply to the last start
-  is the one that is repeated. Earlier releases ended with exit code 4 on such a run and said that the row had no request.
-  Known limit: replay and verify can still end with exit code 4 if an interrupted row took another route when the run was
-  resumed and went there from one batch, collector or join directly to the next.
-- When a repeated row needs an attempt that the recorded run does not have, the error of replay and verify names that
-  attempt and the recorded ones. It said that the state of the row was missing or ambiguous.
-- Before a replay or verify starts, its stored payloads are checked in pages of 100 and no longer one by one.
-- The start of a run checks its payloads and prepares their records before it takes the write lock of the audit database,
-  so other writers wait for less time.
-- On PostgreSQL, other runs go on writing payloads while a replay or verify records the payloads that it takes over.
-  They wait only for the final check of that record.
-- When a payload write meets another writer, the one-second limit on checking
-  the payload file again starts at the first repeat, so the time of the first
-  check does not count against it.
-- A run that stores content which `purge` or `reconcile-payloads` is removing
-  logs one warning and waits for as long as that command works, then stores
-  the content again. It stops only when nothing works on the removal any
-  more, and the error names the command to run again and says that
-  `elspeth resume` then continues the run.
-  The same holds when the command takes a file that no record names while a run is about to use it: the run records
-  such a file before it relies on it, and the command leaves a recorded file.
-- `purge` leaves content that a start gave up before its run began, or that a closed share held, while a run or
-  other holder is live that started before that, because it may have stored the same content and not recorded it
-  yet. The first purge after that run has ended removes it.
-- The Composer MCP server has about a second less to do when it exits, so a slow or busy machine no longer reaches the
-  2 second exit limit in normal use. The limit itself stays, and a server that passes it is still ended.
-- The Composer MCP server now has 30 seconds to start instead of 2. One that does not complete its start in that time is
-  ended, with one line on stderr that says so.
-- One unreadable Composer MCP session file no longer breaks `list_sessions`.
-  `load_session` refuses the file and gives the reason.
-- A damaged stored Composer operation no longer counts toward
-  `composer_async_max_queued_operations`, so it blocks only its own session.
-  This holds after a restart and across processes. The worker passes over
-  such rows to reach the sound ones, logs each one once per process and reads
-  it again every minute in case it was repaired. Each scan still reads past
-  them, so remove or repair damaged rows if there are thousands.
-- A shared pipeline can be imported while another user's unfinished import is
-  damaged. The damaged import stays hidden, is kept as it is and is logged.
-- YAML export accepts an imported pipeline whose credential option is exactly
-  `${NAME}`, where `NAME` is one of your secrets and may be used there. The
-  exported file keeps `${NAME}`.
-- A blob preview, a source inspection and the start of a run return or use a stored
-  file only after its whole content matches the recorded hash, as a download does.
-- One stored Composer operation whose text is not valid UTF-8 no longer stops
-  the worker and admission for every other session on SQLite. A lost or
-  locked database is still reported as before.
-- A session whose stored Composer operation is damaged now says so. Sending,
-  reading, stopping and streaming return HTTP 409 with the error type
-  `composer_operation_damaged`. Before, sending claimed that a request was in
-  progress, and reading or stopping returned a server error. The web page
-  stops waiting and offers no retry. You can archive the session.
-- When a full replacement gives one name to two components, or repeats a node,
-  output or edge ID, the refusal now names the component and the kinds that
-  share the name. It reports every clash and unknown edge endpoint at once.
-- Verification matches repeated LLM requests to the recorded attempts in
-  order. The original request must still match before transport starts.
-- Web scrape validates the record source before address resolution or replay
-  lookup and preserves the page that caused pagination to stop.
-- A payload write no longer ends the run after a short database stall. A
-  payload ledger transaction that meets a lock wait, a time limit or a lost
-  connection before its commit is repeated in a new transaction (on
-  PostgreSQL, a new session) until the operation's 30-second budget (was 10)
-  ends. A PostgreSQL server that refuses the new session while it restarts,
-  a host that does not answer the connect in time and a host name that does
-  not resolve count as such a wait; a refusal that follows the password
-  exchange does not. A connect that may not fit in what is left of the budget is not
-  started. A failure at the commit itself is decided by
-  a confirmation read, as before, and is never repeated. Once a claim has
-  committed, its seal or abort has 5 seconds of its own, so a claim that
-  succeeded late is still settled. If the web service is stopped while the
-  database has been stuck for more than about 30 seconds, the service is
-  ended hard and the run continues by takeover or resume. The ledger now waits 5
-  seconds for a lock, as other Landscape writes do (was 1), allows a
-  statement 6 seconds (was 2) and an idle transaction 10 seconds (was 3).
-  These values are provisional. The first wait of a step is logged once as a
-  warning, and the error that ends a step whose budget ran out says how long
-  and how often it waited, on which database, what is known about the step
-  (it saved nothing; it saved nothing but the claim before it is saved; or
-  it is not known whether it was saved), and what to check before
-  `elspeth resume`. The counters `payload_ledger_phase_waits_total`,
+- Local outputs stage and check files over 1 GiB in chunks. Writers wait
+  for busy file locks, warning after five seconds and every minute after
+  that. They can retry unanswered lease renewals while the lease is valid.
+- If a directory cannot be listed, the log names it and explains why the
+  storage total is incomplete or temporary upload cleanup was skipped.
+  Audit export and Web blob checks close files and directories on an
+  initial identity check failure and report the original error.
+- SQLite uses indexes to number source and output operations and to find
+  a row's tokens in MCP `list_tokens`, regardless of index creation order.
+- Output writes checkpoint at most once, at the first row due. Sequence
+  numbers still count rows and can have gaps. Writes reserve rows and
+  register payloads in pages. Regular payload registration shares the
+  transaction that records the referring work.
+- Resume finishes open writes before new work on the same output. It
+  restores pending source rejections, nested group losses, consecutive
+  aggregations and rows released by a row union. A split already recorded
+  by a transform can be queued without repeating the transform. A fork
+  can repeat its gate and earlier work in the same attempt.
+- Gates after a coalesce can route to another step. Inner branches can
+  reach their join without an intervening transform. Row unions observe
+  their configured deadline. A failed nested group settles the enclosing
+  member. Resume checks recorded lineage, group ownership and membership.
+- When a joined worker leaves after a row error the leader can retry the
+  row. Followers apply `max_expand_group_width` and the run's recorded
+  payload decisions. `elspeth explain` and failure reports use the deciding
+  attempt. MCP `get_failure_context` lists only final failures per token and step.
+- The `abandon` result reports `abandoned_tokens` for the whole run.
+- For payload store delays check `payload_ledger_phase_waits_total`,
   `payload_ledger_phase_retries_total` and
-  `payload_ledger_phase_budget_exhausted_total` report waits by phase and
-  reason where a metrics exporter is installed. A purge batch keeps its
-  10-second budget.
-- A SQLite run no longer ends with `database is locked` after a short stall
-  of the Landscape database. Outside a run at work, a write that finds the
-  file's write lock held asks for it again for up to the run liveness window (80 seconds), where
-  it used to fail after one 5-second wait. Nothing of the write has run
-  while it waits, and a writer whose authority ended during the wait is
-  still refused by its fence. The first refusal is logged once as a warning
-  (a separate JSON log record on stderr with `--format json`),
-  and the error at the end of the window says how long the write waited and
-  what to check before a resume. The heartbeat of a run, best-effort
-  coordination events and the web sign-in audit keep the single 5-second
-  wait. These writes are unchanged on PostgreSQL.
-- A run that is at work waits for a lock in the Landscape database for as long
-  as another writer holds it. This applies to every write on SQLite and to
-  payload ledger steps on both databases. The wait is logged as a warning at
-  its start and every minute. The time that a payload step itself needs for its
-  files and its transactions is not limited either, so large payloads, slow
-  storage and a slow database do not end a run. Every other cause of a delay
-  keeps its limit, and so do web requests and purge.
-- Ctrl-C, a termination signal or a stop of the web server that finds a run in
-  such a wait leaves the lock up to 80 seconds more, so that the finished rows
-  are written if it is released by then. After that the writes that end the run
-  ask once each, for half a second or a little more. A write that waits inside
-  a PostgreSQL server follows the same rule. A stop can thus take about a minute
-  and a half while another program holds the database. A run whose end could
-  not be written stays `running` in its record until it is resumed.
-- After an interrupt, the summary shows how many rows the run took.
-- A cancel in the Web interface does not end that wait. The run stays at
-  "cancelling" until the lock is released; then it decides the row in work,
-  writes its finished rows and ends as cancelled. If the web server dies before
-  that, if the lock is still held 80 seconds after the server was stopped, or if
-  the run loses its session, the next recovery pass records the cancel. As
-  before, the finished rows are then not written, and the run's record keeps
-  showing the rows it had begun as pending.
-- The start of a run, a resume and a join wait in the same way, before the run
-  has its record or this process has its place in it. A stop or Ctrl-C ends
-  that wait without waiting for the lock. The command says how far the start
-  came and exits with code 3. A cancelled web run is recorded as cancelled by
-  the next recovery pass. What a stopped start had reserved does not affect
-  the next one; the first purge after 10 minutes removes it.
-- The page of a run says when the run waits for the audit database because
-  another program or run is using it, and since when. While a cancel is
-  pending, it says that the cancel takes effect when the database is free. The
-  notice appears after five seconds and goes away by itself. On PostgreSQL the
-  command line now gives its warning also for a wait inside the server.
-- A page that shows a run no longer holds a stop of the web server. With a
-  SQLite sessions database the server waited for the run's next event, also
-  when the page had been closed, and so for as long as a row was in work.
-- The page of a run shows its present state at once, however long the run has
-  been going. It was sent every earlier step first, on each connection.
-- A run in the Web interface that failed keeps its own error when the session
-  database gives no answer at the run's end. The error of that wait used to
-  take its place, also in the server log.
-- A Composer turn whose session has a damaged lease record no longer makes the
-  web server stop itself. That one turn stays as it is stored and is reported
-  in the server log; the other sessions go on.
-- A web server that is stopped just after the session database gave no answer
-  asks once more for the release of a run's lease, and then stops in order. It
-  used to end with an error, and the session stayed held for up to 30 seconds.
-- A telemetry exporter that fails with an error of its own, not with a failed
-  connection, no longer holds the end of a run. A finished run could wait for
-  ever if more events were queued. The export now ends for that process, the log
-  names the type of the error once and at the end the number of lost events. The
-  run keeps its own result.
-- A stop that ends a lock wait inside a row gives the row back to the queue,
-  and a resume begins it again at once. The attempt that was cut off is
-  recorded like that of any row a stop hands back: status `failed` with the
-  type `StartedWorkHandedBack`, which is no failure of the row. If the lock is
-  still held then, or the process dies, the attempt keeps the status `open`.
-  The result of the row comes from its later attempt.
-- Both ends of a PostgreSQL connection to the Landscape database notice after
-  about a minute that the machine at the other end is gone. Keepalive values in
-  the database URL win.
-- PostgreSQL connections to the session database use the same keepalives as Landscape.
-- A follower no longer leaves its run while a transaction holds the leader's
-  seat, and a leader no longer evicts a follower for beats that could not be
-  answered while the leader's own were not answered either. A follower that is
-  dead is then evicted one 80-second grace period later at the latest.
-- A run no longer ends because one heartbeat got no answer from the Landscape
-  database. A held lock on an encrypted SQLite database, and on PostgreSQL the
-  heartbeat's own 5-second statement limit, a lost connection, a server that
-  refuses new sessions, a connect that times out or a host name that does not
-  resolve, now count as a busy heartbeat, as other lock waits did. A connect
-  times out after the `connect_timeout` of the database URL; without one,
-  `psycopg` waits 130 seconds and `psycopg2` as long as the operating system
-  does. The run's seat still lapses 80 seconds after its last saved heartbeat,
-  and a replaced worker is still refused every write. A broken store still
-  ends the run. A refusal that follows the password exchange still ends the
-  run.
-- Three smaller changes to the heartbeat: a serialization failure, or a session
-  that PostgreSQL ended for being idle in a transaction, now counts as busy; a
-  statement cancelled by a user ends the run only in the first 5 seconds of the
-  heartbeat's transaction, and later counts as the statement limit; and
-  SQLite's `database table is locked` during a statement, a conflict inside
-  one connection, now ends the run.
+  `payload_ledger_phase_budget_exhausted_total`. The ordinary retry budget
+  is 30 seconds. It excludes work and time spent waiting for a held lock.
+- `run_recovery_list_refused` means Sessions could not list waiting runs.
+  Web reports unknown statuses even on closed or `recovery_required` runs.
+  One damaged run or Composer operation no longer holds up other sessions.
+  For 409 `composer_operation_damaged` archive the affected session or
+  arrange repair. A stopped recovery task logs `recovery_task_cancelled`
+  and the server stops.
+- Web leaves files it cannot reconcile after an interrupted upload or
+  session deletion. Inspect the session named in `session_upload_leftover_kept`
+  or `session_archive_leftover_kept`.
 
-- Resolving an interpretation for a plugin with composer hints no longer fails with a server error.
-- In an admitted Sessions store, the YAML export action on a refused conversation's banner now opens the YAML view and uses the session name for the file.
-- If audit or settlement encounters an unsupported earlier record format in an admitted Sessions store, the turn now returns the earlier-release refusal. The session shows the banner even when the refusal arrives through a running Composer operation.
-- Inline file custody now confirms, after it re-reads a settled file, that the composer still holds the session. When another server instance took the session over during that check, custody could report a file the new owner had legitimately changed or removed as an audit integrity failure, or report a file as settled for a request that no longer held the session. It now reports that the session was lost, and the request ends with the ordinary "reload and resubmit" message.
-- A quarantined source row holding a value the audit trail cannot store (invalid UTF-8 text, sets, non-text keys, unsupported objects, out-of-range numbers) no longer ends the run. The stored and sink copy holds null in place of that value, and the source quarantine record lists each replaced value's location, type and a bounded description.
-- Composer tool calls that complete with a refusal are recorded as failed operations, with their result kept and no revision change; MCP returns them with `isError`. Conversation history shows them as rejected, with guidance.
-- Accepting a proposal whose final pipeline write is refused rejects it as `validation_failed` (HTTP 422) instead of failing with a server error.
-- MCP prompt-target inspection returns a working revision, so exact substring edits can succeed after inspection.
-- `set_metadata` refuses an explicit null description on every path; omit it to keep the description, or pass an empty string to clear it.
-- `explain_validation_error` explains every validation code the Composer can emit, looked up by its exact name.
-- A `set_pipeline` call with an unknown node type is refused with the node and the accepted node types named.
-- A stored Composer operation that cannot be read no longer stops the Composer worker for other sessions. The record is
-  left as stored and reported in the log. Its own session accepts no new turn until the record is repaired.
-- The Composer no longer advertises a file target for `change_substring` that it could never edit; such calls are refused at admission.
-- Accepting a stored proposal for a tool that is never staged for approval is refused and the proposal is rejected, instead of replaying the call.
-- The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.
-- The refusal for a query-template file that would strand pending term reviews stays the same size however many reviews are pending.
-- When a row's first Dataverse write finds one existing record with the same alternate key and different values, the sink now updates that record instead of stopping the write as UNKNOWN. Rows sharing an alternate key in different batches of one run are written in order, and the last row's values remain. Rows sharing a key within one batch are still refused before any write.
-- YAML export and the Composer MCP server's preview no longer reject a pipeline whose database URL or Power Automate trigger URL is wired as a secret reference. Checks that need the secret's value run on the resolved value before the run starts.
-- The Composer can check a Power Automate source whose SAS trigger URL is wired as a secret reference.
-- Secret references nested inside a step's options are recognised when the Composer checks those options.
-- Runtime validation reports a step placed where its plugin cannot run as `runtime_plugin_placement_invalid`, naming the step, and reports construction failures caused by a step's configuration, a stored secret value or a deployment setting as `runtime_plugin_instantiation_failed`, instead of failing with a server error.
-- The validation summary counts skipped checks as skipped rather than passed.
-- The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
-- A row whose inner coalesce lost every branch inside a require_all coalesce now fails only that row, and its enclosing group records the lost branch. When that row was released at the end of input, the run ended in an internal invariant error; it now completes with failures.
-- In an admitted Sessions store, accepting a proposal reports a broken internal invariant or unreadable stored data as a server error. Acceptance still returns HTTP 409 if the session moved on, a review card or its prompt file no longer matches, or a record triggers the earlier-release refusal.
-- A session's run list no longer fails when one of its saved pipeline versions can no longer be opened; the list reads only each run's version number.
-- Forking from, reverting to or attesting a saved pipeline version that cannot be read is refused as an integrity error before anything is recorded, and a repeat of the same request gets the same answer, instead of recording a failed operation.
-- A run stopped or interrupted after a nested group failed, before the enclosing member's loss was recorded, can now be
-  resumed. Resume rebuilds the failed group from its recorded losses and settles the enclosing member as an
-  uninterrupted run would. Collector verdicts are checked against the declared roster on resume.
-- Resume and group settlement accept a recorded group loss only when the member's stored lineage matches it, and check
-  every member's lineage against the group opener's recorded path. Stored lineage frames are read through one strict
-  loader, and the query that skips already-delivered group failures applies the same checks.
-- Routes that close a session operation now answer with one error when closing fails in more than one way: the client
-  refusal, the original integrity failure, or a server error, instead of a generic server error.
-- A fork whose new session was created is reported as created, never as failed, and is no longer undone when a later
-  step fails; when the outcome cannot be read, the original error is returned and nothing is undone.
-- Run diagnostics keep their recorded model calls when admission is refused; tutorial cleanup counts a rename that was
-  written even if the session lease is lost; a failed archive of a half-built import is counted.
-- A cancelled fork or import no longer hides the cancellation behind an earlier error; any integrity failure that
-  occurs with it is still logged.
-- Resuming a run whose pipeline forks into many groups now reads the audit trail in time proportional to the number of
-  groups. Restore previously probed every lineage frame in the run for each completed node state, so resume time grew
-  with the square of the group count.
-- A run whose process ended after a row's final outcome was recorded, but before the row's work item closed, can now be
-  resumed. A member's loss is recorded together with its outcome, and resume closes the item with the recorded outcome
-  instead of running the row again. Resume previously refused such a run, or failed on a second outcome for the row.
-  This adds one database statement per lost collector member and two per lost fork branch, which read the time and mark
-  the loss as applied. Rows that complete need no extra statement.
-- A run that ended because a transform broke its declared contract on a grouped row can now be resumed; resume
-  previously refused it.
-- A run that ended on an error while a failed branch was failing its enclosing groups can now be resumed; resume could
-  refuse it with "already marked lost". Only losses that were committed before the error are kept, as after a process
-  that died at that point. 0.8.20 could not resume some runs stopped at this point either.
-- A run that stopped, on an error or a process death, after a row routed to a sink had failed its nested group but
-  before that row's work was closed can now be resumed; resume previously ended with "bound-group members that never
-  settled", as in 0.8.20.
-- A run that ended on an error after a row was split into several rows, but before the new rows were queued, can now be
-  resumed; 0.8.20 also refused it. Resume queues the recorded rows once. A transform that returned several rows is
-  not called again. For a fork, the gate and any transform before it in the same claim can run again, as after a process
-  that died at that point.
-- When a run or resume ends with failures or is interrupted, the command line counts the rows whose transform failed
-  by step and reason, and lists at most five of them with source position, step and reason in plain words. JSON output
-  has the counts in `rows_not_completed_by_reason`, the list in `rows_not_completed` and the total in
-  `rows_not_completed_total`. The web run results show the same for discarded
-  rows, including a row that a stop ended after an earlier step had run. If a failure record cannot be read, the
-  output says so and the command exits 4; an interrupted command keeps exit code 3.
-- Resume with many surviving failed groups no longer reads the run's settled groups again for every 64 failures, and
-  reads the surviving groups in pages.
-- Checking a group's stored lineage reads its descendants in pages instead of loading them all at once.
-- Opening a session no longer leaves a stale "Jump to latest" control showing.
-- Loading the page or signing in while the server is briefly away no longer signs you out. The page says that the server
-  could not be reached and offers "Try again" and "Sign out". Only a sign-in that the server rejects is removed.
-- When you sign out and the server cannot confirm it, the sign-in page now says so until you next sign in.
-- A page acts with the account it shows. A page takes the browser's latest sign-in when it loads and keeps it, also when
-  you sign in to another account in a second tab. Signing out ends the sign-in of that page, and of the other tabs that
-  opened with it. A tab whose sign-in has ended returns to the sign-in page at its next request. If the browser still
-  holds another account's sign-in after you sign out, the sign-in page names that account and offers to sign it out too.
-- When the audit database, sessions database, rate-limit store or local account store fails to start, ELSPETH now closes the database connections and files it had opened before reporting the original error.
-- Switching chat sessions opens the new transcript at the right place: an empty one at the top and a loaded one at its latest message, reached without an animated scroll. The jump-to-latest button no longer stays visible or flashes after a switch or when the transcript is cleared.
-- Composer: validation repair guidance now describes each fix as an edit to the pipeline proposal, names only tools the planner can use, and states the conditions a repair must meet, so following it no longer leads to a further refusal in the covered cases. A connection named like a pipeline output is now repaired by renaming both its producer and its readers, and a pipeline cycle has its own repair naming the routes that can close it. A step's suggested destinations no longer include its own input. The shared fork-branch message names two barriers and counts the rest.
-- Composer: following a validation repair as written now clears its error in more cases. The guidance tells a planner to
-  trace a missing field to the step that creates it, to update readers of a nested merge when branches move, to compare
-  a numeric gate condition with a value, to use a query's own variable names, and to resend a rejected new component
-  instead of patching it. Guidance that a pipeline proposal can receive names a tool outside the planner's palette only
-  where it says so, and the LLM step's own option refusals no longer show an edit-tool call.
-- `file_inject`: the option help, refusals and documentation now write the null miss policy as `on_miss: "null"`. A bare
-  YAML or JSON `null` means unset, which fails the row. The policy itself is unchanged.
-- Composer: rebinding a source to another file keeps its configured options when the call omits them and the source
-  plugin is unchanged, and the result names the kept options. Options sent with the call replace all of them. When the
-  new file differs, `set_source_from_blob` checks the kept options against its header and refuses, naming the settings
-  that do not fit (`source_options_file_mismatch`). When the start of the file does not show whether they fit, the
-  options stay and the result says they were not checked. A change that waits for approval says so on its card.
-- Composer: the repairs for an invalid source, node, output, scope, connection or branch name state the exact length
-  limit, characters and reserved names. The repair for two producers of one connection now also names a queue. A coalesce with fewer than two different branches now gets a repair.
-- Composer: a pipeline proposal with an unknown node type, a reserved or invalid name, or a name shared between
-  components now receives its specific error code and repair.
-- Composer: adding, patching or inserting a step whose term review is not wired into the prompt now reports
-  `vague_term_unwired`, as a whole-pipeline proposal already did.
-- Composer: the planner instructions and tool descriptions now match the tools on review status in edit results, named
-  sources, oversized state reads, proposals made before the pipeline changed, model-choice reviews, gate-route
-  reviews and files the assistant wrote.
-- Scripts: during a merge, the trust-tier ratchet pre-commit hook compares the merged tree against every parent, so a merge is no longer refused for findings a merged branch already carries. A malformed merge record stops the hook without a verdict.
-- Scripts: the full-suite release gate quotes the interpreter, checkout and run-directory paths in its stage commands,
-  so a checkout whose path holds spaces or shell pattern characters runs every stage with its own interpreter instead
-  of failing or matching another checkout's.
-- The LLM-audit messages view now shows stored END advisor review passes that made three provider attempts (a
-  size resend after two ordinary attempts). The view's accepted values now come from the same definitions the
-  pass record and response schema use.
-- Composer: the Composer asks the model again, up to twice, when its reply is malformed (a duplicate or already used
-  call ID, invalid arguments or an unusable control call), instead of ending the turn at once. This now covers
-  ordinary editing turns as well as the planner.
-- Composer: a pipeline proposed for approval can be accepted after the turn that proposed it was interrupted.
-  Accepting it used to fail with a server error each time.
-- Composer: a file named by a pending change is kept until the change is accepted or rejected, whichever tool
-  proposed the change.
-- Composer: on an escape-hatch turn, a refused admission (a credential in the model's reply, an invalid thinking
-  state, or a refused chargeable admission) is reported as that refusal instead of as an exhausted repair budget.
-- Composer: persisted tool responses keep the error codes `connection_label_invalid` and `contract_probe_failed` in
-  their audit records; both codes are now registered with planner guidance.
-- Composer: the plugin-schema tool's description names the keys of both result shapes the planner receives; one
-  field kept for server-side bookkeeping is declared untaught.
-- The release images now ship the Apache-2.0 licence text of the bundled `tokenizers` 0.22.2 dependency, whose
-  installed package carries none, at `/usr/share/doc/elspeth/third-party/tokenizers-0.22.2/LICENSE` (root-owned,
-  read-only). A test binds the shipped text to its recorded version and digest, and the release workflow checks the
-  text, its owner and mode in the application images.
-- A collector's plugin now gets the full lifecycle. A run and a resume call its `on_start`, `runtime_preflight` (when
-  the plugin requires it), `on_complete` and `close`, as for any other transform. Previously only `process` was called.
-- A process started with `elspeth join` reads payload references as the run's leader does. When the run had refused a
-  row's reference and the payload was registered later, the joined process ended with an error. The row now gets its
-  recorded row error.
-- A run that other workers joined with `elspeth join` no longer fails when one of them takes a row on its way to a
-  coalesce or collector that writes straight to a sink.
-- Workers that join a run with `elspeth join` now apply `max_expand_group_width` as the first worker does.
-- The application and gateway images include a native dependency index and
-  bundled notices under `/usr/share/doc/elspeth/compiled`. The index lists
-  the installed files, references visible in the binaries and additional
-  candidates from the build dependencies. The release workflow checks the
-  generated files against the installed wheels in each selected image.
-- A run with an `output_mode: passthrough` aggregation no longer fails when its sink discards a row. With
-  `on_write_failure: discard`, a row the sink rejected (an encoding or schema refusal, for example) ended the whole run
-  with "recovered sink discard outcome is divergent" if a passthrough aggregation had held that row earlier. The row
-  is now discarded and counted as failed, the other rows are written, and the run ends `completed_with_failures`. A
-  failure sink (`on_write_failure: <sink>`) was not affected. 0.8.20 has the defect.
-- A stopped or failed run can be resumed when a row that one aggregation released is held by a later one. Two
-  aggregations in a row, the first with `output_mode: passthrough`, left each held row with two acceptance records, and
-  resume refused the run with "found duplicate live BUFFERED acceptances" (0.8.20 as well). No row was lost or counted
-  twice, but the run could not be resumed. Resume now accepts one acceptance per aggregation, of which at most one is
-  without its batch's result receipt. It still refuses two acceptances in one aggregation and two open holds.
-- Resume no longer takes the completed batch of an earlier passthrough aggregation for an unreleased result of the
-  aggregation that holds the row now ("has divergent completion identity").
-- A run stopped while an aggregation holds rows that a row union released can be resumed. Resume refused it with
-  "lineage journal/table divergence", because the row union removes the fork frame from the rows it releases.
-- A database output stores every field of every row, also when the rows of one write have different fields. A field that
-  a row does not have takes the column's default.
-- The MCP outcome analysis counts a token as non-terminal only while it has no completed outcome.
-  `non_terminal_tokens` counted one for every hold of an aggregation, also for rows that had finished.
-- Replay goes on past an address in any valid spelling, for example `?q=a%20b`, `?t=10:30`, `?last`, an upper-case host or
-  letters outside ASCII. It asks whether two addresses lead to the same request. The record keeps the address as given;
-  it used to write the query anew.
-- `web_scrape` follows a next page from a `Link` header with an address such as `?q=a%20b` or `?ids=1,2`. It used to fail
-  the row. It also ignores a further parameter such as `title="…"` and a relation that it does not know, as RFC 8288 asks.
-- A redirect that names more than one target fails its row. So does an answer of Document Intelligence or Content
-  Understanding whose `Operation-Location` names more than one address. A fragment in that address is not used.
-- When Content Safety or Prompt Shield answers with a redirect, the reason of the row is now the status and "redirects
-  are not followed". For another error answer of these two, and for a network error of an Azure or Dataverse request, an
-  address in the error text has the same form as in the record of the call.
-- The record of a Dataverse call has a fixed marker in place of a response header value that is not ASCII, like the
-  record of each other HTTP call. The addresses in `Operation-Location` and `Azure-AsyncOperation` headers have the same
-  form in the record as those in `Location`, except that a control character in them stays as received.
-- The record has a fixed marker in place of an address if a control character makes it unclear where a part of the
-  address begins or ends. This holds for the address of a request, for each address that a redirect leads to and for
-  address headers. An address header that names more than one address gets the same marker.
-- A replay ends with exit code 4 when a recorded answer cannot be reproduced exactly, although the recorded run
-  succeeded. Examples are an address header that names two addresses, or one with a space that is not encoded or a
-  fragment that is not ASCII. A redirect that was refused for such a header is repeated.
-- A redirect to something that is not a web address, such as `mailto:`, fails only its row. So does an address that
-  cannot be requested, for example because it is too long. A redirect to an invalid port or IPv6 address is not tried
-  again.
-- A database output needs INSERT and not SELECT on its target table, also when it inserts a single row.
-- Rows that an output receives from `on_validation_failure` or from a transform's `on_error` are written together,
-  whatever their error messages are. Each row keeps its own error reference in the audit trail, and within one route the
-  rows are in source order. Rows that reach one output by different routes are written route by route.
-- The number of rows in one write of an output is not limited by the size of the write's audit record. Each accepted and
-  each refused row is recorded.
-- A write of many rows to one output reserves its rows in pages of 100, with a fixed number of database statements per page.
-- A run can be resumed after one or more of its resumes were cut while they held rows rejected at the source, once the
-  item leases of the cut resume have expired. Each waiting row is written once and keeps its own error reference. The
-  first resume of a run with such rows also finishes when its source sets `snapshot_for_resume` and the run was cut
-  while it still read that source. Resume accepts the failed source state of a row only when the row's own record says
-  that the source rejected it and the error, its hash and the routing decision agree. Any other disagreement stops the
-  resume.
-- On SQLite stores, the Web API now gives the times of run outputs, run diagnostics, the audit story and Composer
-  preferences with their zone (UTC). They came without one, so a browser outside UTC showed the time of an output, or
-  the start of a run in the audit story, wrong by its own offset.
-- When a run starts again before its first step, the start event carries the stored start time in UTC. On SQLite stores
-  the Datadog exporter placed that event wrong by the machine's offset from UTC.
-- `PATCH /api/composer-preferences` stores a time that a client sends with an offset as the right instant on SQLite too.
-  A time without a zone is refused.
-- Replay and verify go on past a row that failed before it sent a request, for example because its host name did not
-  resolve. This holds for `web_scrape` (also for a later page of a paginated row), `blob_fetch` and `azure_ai_search`,
-  and for Azure rows without a managed identity token. Replay gives the row its recorded failure without a lookup.
-  Verify looks the name up as it does for any other row, and reports a mismatch at the end of the run, after all rows,
-  if the row could now send its request or fails for another reason. A row with neither a request nor such a failure
-  on record still stops the run, and so does a row whose recorded pages do not agree with its recorded calls. For
-  these Azure failures the recorded reason has `error_type: RetrievalNotSentError` and a fixed code in `cause`, such
-  as `blocked_range` or `token_unavailable`; the text stays in `error`.
-- Replay repeats the failure of a `web_scrape` or `blob_fetch` row that failed while it followed a redirect: the target
-  was refused or did not resolve, the connection failed, or there were too many redirects. The recorded call error has
-  the kind of refusal in `url_refusal`, and the recorded call keeps every redirect. Verify follows the redirect again; it
-  stops the run if the refused target is allowed now or a target does not resolve now.
-- Replay and verify stop a `web_scrape` row that reached `pagination.max_elapsed_seconds` at the page where the source
-  run stopped it, and never by their own clock. The recorded reason of a pagination limit names it in `cause`:
-  `elapsed_time`, `body_size` or `output_size`.
-- Replay goes on past a row whose response body was refused while it was read, for example because it was larger than
-  `max_body_bytes`, and gives the row the same failure. The recorded call error has the number of bytes in
-  `refused_body_size` and an exceeded size limit in `body_limit`; replay needs both. If a redirect led to the refused
-  body, the call records the first redirect and each hop instead of the refused response.
-- Replay and verify of a run with a row that ended with `retry_timeout` or `poll_timeout` could stop, or record another
-  reason. They now end the row where the source run ended it, from the recorded calls and the recorded reason, and
-  never by their own clock. This holds for the Azure safety, Document Intelligence and Content Understanding
-  transforms, the Bedrock guardrails, `llm` with several queries and `aws_textract_document_analysis`. If the calls
-  and the reason do not agree, the run stops.
-- Replay and verify stopped with exit code 4 at an `llm` row with several queries whose retry time ran out after a
-  rejected answer. They now end that row with the recorded reason.
-- Replay and verify stopped with exit code 4 at a row whose search pattern (`azure_ai_search`) or prompt template (also
-  `llm`) took too long, or whose template worker was lost, in the source run. They now repeat the recorded failure, and
-  no longer apply the time limit of the search pattern to a row that met it.
-- Replay and verify stop if the source run published the payloads of a call that it no longer records.
-- A continued run finishes a row that takes another route than it took before the interruption and reaches, behind a
-  batch, a step it had already begun. Such a run ended with a database integrity error, and in the Web it stayed
-  failed. From then on each later claim of a row whose work was interrupted numbers its transform and gate attempts
-  above every attempt recorded for the row, so the highest attempt at such a step is the one that stands. A row that
-  was never interrupted keeps its numbers and costs no further read.
-- A CSV sink with `include_error_reason` or `include_disposition_reason` writes a row whose error text the credential
-  check withholds, with `<redacted-secret>` in place of the text, and the run continues.
-- Three displays read a row correctly that was processed more than once at a step, after a retry or when an interrupted
-  run was continued. The tree of `elspeth explain` shows the row and its outcome; it was missing there, and it now
-  stands under the steps of the attempt that counts, also when that attempt took another way or ended earlier. The Web's
-  discard summary counts a row that a gate error discarded once, at that gate; it could count the row at two gates. A
-  failed run's message and event no longer name a step whose failed attempt the same row later replaced.
-- The report of an interrupted run, and `elspeth resume` without `--execute`, say that a run with an output that
-  `elspeth resume` refuses (a JSON array, a document, S3 or Azure Blob Storage) cannot be resumed. They offered the
-  resume, and `elspeth resume --execute` then refused it.
-- The dry runs of `elspeth resume` and `elspeth abandon`, and the hint that a follower prints when its leader is gone,
-  say for a running run that a web server started what `elspeth resume --execute` does: it refuses the run, because a
-  web server continues it by itself. They name the way to take it over: `elspeth abandon --execute`, then `elspeth
-  resume --execute`. They recommended the resume alone.
-- The numbers in the closing line of a run add up. Rows that an output refused and that went to its fallback output were
-  in none of them; they are now named as `sent to a fallback output`. The line says that the quarantined rows are a part
-  of the failed ones, and when a pipeline split or combined rows it says that the counts are results. `elspeth resume`
-  names the quarantined rows and those sent to a fallback at its end. JSON output has the new fields `sent_to_fallback`
-  and `rows_split_or_combined` (`run_completed`), and `rows_sent_to_fallback` (`progress`, and with `rows_quarantined`
-  the result of `resume`); the other fields are unchanged.
-- A stop signal is taken at every moment of a run. A signal that arrived in the instant in which the run itself was
-  waiting on its stop signal, or a second signal in the instant of the first, could leave the process unable to answer
-  any signal: the run stayed `running` until the process was killed. No row was lost by it.
-- An import refuses, with status 400 and the name of the component, a pipeline decision review whose term is not
-  registered, and a review block on a sink. Such a pipeline was saved, and the session then refused to load or to
-  change it.
-- A gate, web request identity or prompt shield decision stays on its own kind of step: a Composer change that makes
-  another kind of step out of that one is taken only without the decision's `interpretation_requirements` entry.
-- An upload whose file name holds a NUL character is refused with the answer for an invalid file name. It ended as a
-  server error.
-- `elspeth-composer` names the extras it needs, `mcp` and `webui`, when one of them is not installed. The guide named
-  `mcp` alone, and the command then ended with an import error.
-- `examples/reset.sh` also clears the run folders of examples that have one folder for each variant (`runs_<variant>`).
-- The Key Vault example loads and runs from the repository root. Its settings named no schema and no rule for invalid
-  rows.
-- A CSV sink in append mode finds the header of an existing file below blank lines, as the CSV source does. It took the
-  blank line for the header. A file that holds only blank lines gets a header.
-- The speed of a long run no longer depends on the order in which its audit store happened to create its indexes.
-  That order differed from store to store. In some stores, and in others with SQLite 3.40, sealing a page of payloads,
-  releasing a group, writing a page to a sink or recovering an expired lease read the whole run, so the time grew with
-  the square of the rows. A store now creates its indexes in one fixed order, and these reads and writes find their
-  rows by the narrow index in any order.
-- `elspeth resume` says which appending output cannot be read, and why, when the existing file has another encoding,
-  has no readable CSV header or cannot be opened, or when its database gives no answer. It ended with a Python traceback.
-- When a database was reached but answered the check of an interrupted output with an error, or has no such table, the
-  message says so. It said that the database could not be reached.
-- `elspeth --managed purge` names a payload file that is a link, a folder or has a second link, and says what to repair.
-  It ended with a Python traceback.
-- The Azure OpenAI example and the pooled settings of both Azure sentiment examples load. They named no field that the
-  prompt reads, and the pooled ones no place for a row whose call failed.
+#### Calls and replay
+
+- When a row URL or redirect needs a fingerprint, a missing key fails only
+  that row in `web_scrape` or `blob_fetch`. The same applies to document URLs
+  in `azure_document_intelligence` and `azure_content_understanding`.
+- HTTP and LLM outcomes can differ for the same request. A reply can
+  arrive and fail output validation. Check rejected attempts by call ID.
+  A first-send header refusal records `request_sent=false` with
+  `invalid_http_header_value` for HTTP or `InvalidHTTPHeaderValue` for LLM.
+  For `HeaderRetryNotSent` earlier requests were sent. Check
+  `prior_statuses` and `retry.request_sent`.
+- An image response that cannot be checked for recording is refused.
+  Check the provider's response format before retrying. Textract reports
+  an unencodable service code as `unknown` and does not retry it.
+- HTTP clients check all gzip members. Blob fetch requires a status that
+  permits a body. Ambiguous redirects and multiple operation locations
+  fail the row. Request records preserve query spelling. Web scrape
+  records `stop`, `link_evidence` and, on failure, delivered pages in
+  `reason.response.pagination_pages`.
+- Azure AI Search reports `key_count` for a skipped result without an ID.
+  It can report `id_status` in place of the ID. The encoded ID limit is
+  256 bytes. Dataverse can use a final page with an unencodable paging
+  cookie, but its response is unavailable for verification.
+- Replay and verification follow the attempts that decided a row, including
+  repeated LLM requests, recorded retry and polling limits, pagination
+  deadlines and template timeouts. Replay can repeat recorded failures
+  before sending, during a redirect or while reading a response body.
+
+#### Composer
+
+- A proposal shows changed settings, routes and triggers. Removing a term
+  from a prompt closes its card. An outstanding decision can follow a
+  replacement step of the same kind.
+- Composer saves edits that only reorder sources or merge branches.
+  Draft comparisons show these changes and distinguish `1` from `true`.
+- Messages, edits and file requests keep indentation and trailing blank lines.
+- Narrative results flag partial or unavailable previews and keep readable summaries.
+- Review cards and headings name authors only when known, leaving mixed file
+  and inline prompts unattributed. Forks reopen term reviews on file prompts.
+  Optional prompt shield advice names fields to check or the step changing them.
+- Composer checks definitions before review and refuses text edits that
+  unchanged prompt parts would overwrite. Saving a prompt file keeps the
+  previous validation result and marks the edit for a fresh check.
+- YAML export lists file options by source, step and output. Import restores
+  list positions, shows unnamed missing files alongside prompts, names steps
+  needing prompt text or a file and presents the checked draft for review.
+- Composer keeps files named by pending changes. It edits text files only.
+  Rebinding a source to the same plugin keeps omitted options. Supplying
+  options replaces the set. A mismatch with the new file can return
+  `source_options_file_mismatch`. Specify `format: jsonl` for JSON Lines
+  when the filename suggests a JSON document. If you attach a file to an
+  unknown query, Composer lists the choices and leaves the step unchanged.
+- Preview reads `text` sources line by line even for CSV or JSON files.
+  Links in text need no fetch step. A partial character at the sample boundary
+  no longer implies binary data. JSON can reuse a rejected record's mapped name.
+- CSV preview reads IDNA, recognises a quoted first header after a byte
+  order mark and skips duplicate checks on partial headers. It reports
+  when the sample is too short to decode the header.
+- With an observed CSV schema, preview checks the selected arm of a
+  constant conditional and reports gate results without a matching route.
+  Gate errors and type mismatches at batch steps, transforms or outputs
+  block execution only when no row can get through. Exceeding 256 field
+  declarations alone never blocks a run. Preview reports incomplete checks
+  and counts omitted type findings.
+- Composer reports duplicate names and unknown endpoints together.
+  A change from another tab can return 409 `stale_compose_state`.
+  Reload before resubmitting.
+- For `runtime_plugin_placement_invalid` check the step kind, trigger and
+  output mode. For `runtime_plugin_instantiation_failed` check the step
+  options, stored values and deployment settings.
+- A temporary server outage offers a sign-in retry. Switching chats opens
+  the latest message.
+- Composer MCP allows 30 seconds for startup and two seconds for normal
+  exit. Alert on `session_damaged` even when the server stays up. A null
+  `session_id` identifies unsaved work. Before reporting success MCP records
+  calls in the named session's history or the sessionless file. If it cannot
+  confirm the deletion record after deleting a session, the error says so.
 
 ### Known limits
 
-- If a run is cut after an output has planned a write and before the rows it
-  refused are recorded, the resumed run records the hash of each reason instead
-  of its text. This also holds when the output had not written anything yet.
-- A Web run that waits shows as "running", and its page does not say why. It
-  waits when the audit database or the file store gives no answer, when a
-  credential, a key or its stored files are missing, when its user's account is
-  inactive, or when a write to another system may or may not have happened. The
-  server log names the run. `run_recovery_deferred` gives the `cause` of a run
-  that the server tries again by itself.
-  `run_pipeline_recovery_required` names a run that stays until its user cancels
-  it; the reason is in the column `recovery_required_reason` of the table `runs`
-  in the session database. An inactive account can leave no log line, so check
-  the account as well.
-- A model call that is open when its run is stopped can be missing from the audit
-  record. The provider may still have processed and charged it.
-- If shared storage fails briefly while a run reads its input file, the run ends
-  as failed and must be started again. `snapshot_for_resume: true` does not
-  change this. With it, a CSV or JSON source, if it is the only source of the
-  run, reads and keeps its whole input (up to 64 MiB) before the first row is
-  processed. If a command line run fails or is interrupted after that,
-  `elspeth resume` can also process the rows that were still to come.
-- `elspeth resume` refuses a run that writes to a JSON array, a document, S3 or
-  Azure Blob Storage. `elspeth run` says so at its start, but not for a run that
-  it starts through `depends_on`. Web runs are not affected.
-- With a prompt guard, a pipeline that holds one text of about 10,000 characters
-  or more blocks the chat of its session. Keep long prompts in files.
+- A recovered output refusal can show `effect-diversion:<hash>` instead
+  of the original reason. Check the output and the row's audit record.
+- A Web run can show **running** while it waits for a store, credential,
+  active account or decision about an external write. Check the
+  [recovery log messages](#stopping-and-recovering-runs) before cancelling.
+- A provider may charge for calls still open at interruption. Check
+  provider usage before repeating the work.
+- If an interrupted row changed route between adjacent batches, collectors
+  or joins, replay and verification can stop with exit 4. Check for
+  unmatched source calls.
+- A replay can stop when an exact response header cannot be reproduced,
+  including a next-page link with an opaque cursor. Keep the original
+  evidence and capture a new run if needed.
+- If a shared file was late for only some rows split from one input,
+  replay can repeat the error for all of them at the same step and exit 4.
+  Start a new run once the file is visible.
+- Replay or verification can stop if a step creates a file reference
+  that a later step reads and the original run lacks evidence for it.
+  Use `field_mapper` to copy an existing reference and run again.
+- A guarded chat can stay blocked while its history includes a message
+  over 10,000 characters or its pipeline contains a large text. Start a
+  new chat with shorter messages and keep long prompts in files.
+- The model cannot restore a parked draft when its step or source
+  settings or open questions differ. Open **Composition history** and
+  choose **Revert** yourself.
+- A CSV upload can fail readiness if the default separator hides required
+  columns and the source discards invalid rows. Set `delimiter` on the
+  source and validate again.
+- If readiness finds that a source with `on_validation_failure: discard`
+  would lose every row, it can block the whole pipeline. Correct the
+  header or schema, or send rejected rows to a named output for inspection.
 
-### Dependencies
+### Dependencies and tools
 
-- `web_scrape` replaces html2text with markdownify and adds lxml. The
-  release image builds lxml against Debian's shared XML libraries.
-  CI checks the installed application and gateway dependencies against
-  `config/cicd/dependency_licences.yaml` and still produces both reports.
-- filelock moves to 4.3.3 in the application and gateway locks, for published advisories. A `filelock>=4.3.0` floor in the application's dependency constraints keeps earlier releases out of its lock.
-- The gateway image requires sqlite-libs 3.54.1-r0 or later, for published advisories in the version its pinned base image ships.
-- The release image's runtime base moves to the current distroless Debian 13 image, which carries the fixed C library (libc6 2.41-12+deb13u6) for a published advisory.
-- The frontend's vite development dependency moves to 6.4.6, for a published advisory. The release image is unaffected: it carries only the built frontend, not the development server.
+- The application pins `h11==0.16.0`. The release build links lxml against
+  Debian's XML libraries. The application and gateway locks use filelock
+  4.3.3. The frontend uses Vite 6.4.6 for development.
+- For Composer evaluations use the [planner checks](evals/composer-battery/README.md)
+  and the [live acceptance runner](scripts/composer_acceptance/README.md).
+  Replace old live battery and parity commands.
+- Use `elspeth-lints check --rules` with an explicit selection. Remove
+  `--rule-set`. Give `check-contracts` either `--census-base REF` or
+  `--no-census-base`. The full-suite gate needs `origin/main` for the
+  contracts stage and a virtual environment built by CI's uv version
+  (0.13.8).
+- `scripts/worktree-cleanup.sh` requires an explicit `--branch` or `--path`
+  filter for branch deletion. It keeps protected branches and supports
+  `--link-node-modules` when lock files match.
+- Release branch pushes no longer start CI directly. Mark the release pull
+  request into main ready for review or apply `ci:run-release`. A successful
+  full run records `release-qualified` on the tested commit.
 
 ### Publication and acceptance
 
-Automatic image publication from main remains held. The 0.8.21 tag and
-container publication follow successful required checks and the protected
-merge. Operator signing, live-provider acceptance and deployment remain
-separate steps.
+Automatic image publication from main remains on hold. The date above does
+not establish qualification, a tag or an image. Tagging and publication
+follow required checks and the protected merge. Operator signing, live
+provider acceptance and deployment remain separate.
 
 ## 0.8.20 - 2026-12-01
 

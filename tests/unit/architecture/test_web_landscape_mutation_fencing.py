@@ -1191,7 +1191,10 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # One function refuses a record: 265 -> 244. Arrived 1: refuse_record ->
 # ctx.record_validation_error. Departed 22: the copies of that write in the CSV,
 # JSON, S3 and Azure sources, which now call it. Same measurement.
-_EXPECTED_CALL_COUNT = 244
+# One method renews a sink effect's lease: 244 -> 243. Arrived 1:
+# _SinkEffectLeaseHeartbeat._renew -> heartbeat_lease. Departed 2: refresh_and_check
+# and _run, which now call it with the same coordination token. Same scan.
+_EXPECTED_CALL_COUNT = 243
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1249,7 +1252,8 @@ _EXPECTED_CALL_COUNT = 244
 # record_run_source moves within SourceLifecycleRecorder from record_run_source_lifecycle to _record,
 # which the new record_source_end shares, with the same coordination token. 244 with the rows above.
 # The count of skipped blank lines moves within TextSource from load to _record_skipped_blank_lines. Still 244.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "6fa2d3ec5a9c9ba11859c7685c10e94533d2d48defdd1bb980bc23357cb606f8"
+# 6fa2d3ec... -> the value below, the arrival and the two departures at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de69c5e9b8885ec70ed65e20"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
