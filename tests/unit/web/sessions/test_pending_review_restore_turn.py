@@ -35,26 +35,30 @@ async def test_provider_restore_checks_preexisting_pending_review(tmp_path, monk
     app, service = _make_app(tmp_path)
     engine = app.state.session_engine
     session = await service.create_session("alice", "Restore", "local")
-    target = await service.save_composition_state(session.id, checkpoint_data(_EMPTY_STATE), provenance="session_seed")
+    target = await service.save_composition_state(
+        session.id, CompositionStateData(nodes=[_llm_node()], metadata_={"name": "Parked", "description": ""}), provenance="session_seed"
+    )
     park_id = _park(engine, session.id, target.id)
     current = await service.save_composition_state(
         session.id, CompositionStateData(nodes=[_llm_node()], metadata_={"name": "Review", "description": ""}), provenance="session_seed"
     )
     with fenced_operation_context(engine, session.id) as context:
-        pending = await service.create_pending_interpretation_event(
-            session_id=session.id,
-            composition_state_id=current.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="review-1",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="concise",
-            model_identifier="synthetic/model",
-            model_version="synthetic-v1",
-            provider="synthetic",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        pending = (
+            await service.create_pending_interpretation_event(
+                session_id=session.id,
+                composition_state_id=current.id,
+                affected_node_id="llm_transform_1",
+                tool_call_id="review-1",
+                user_term="cool",
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft="concise",
+                model_identifier="synthetic/model",
+                model_version="synthetic-v1",
+                provider="synthetic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     assert pending.choice is InterpretationChoice.PENDING
     if corrupt:
         with engine.begin() as conn:
@@ -105,5 +109,7 @@ async def test_provider_restore_checks_preexisting_pending_review(tmp_path, monk
     assert len(requests) == 1
     restored = await service.get_current_state(session.id)
     assert restored.derived_from_state_id == target.id and restored.version == current.version + 1
+    assert await service.list_interpretation_events(session.id) == [pending]
+    await service.save_composition_state(session.id, checkpoint_data(_EMPTY_STATE), provenance="session_seed")
     (retired,) = await service.list_interpretation_events(session.id)
     assert retired.id == pending.id and retired.choice is InterpretationChoice.SUPERSEDED

@@ -110,6 +110,8 @@ def create_console_formatters(prefix: str = "Run") -> dict[type, Callable[..., N
             f"{fallback_summary}{discarded_summary}{routed_summary}{collector_group_summary}{unit_summary} | "
             f"{event.duration_seconds:.2f}s total"
         )
+        for cut in event.sources_cut_short:
+            typer.echo(f"  {cut.sentence}")
 
     def _format_progress(event: ProgressEvent) -> None:
         rate = event.rows_processed / event.elapsed_seconds if event.elapsed_seconds > 0 else 0
@@ -203,6 +205,9 @@ def create_json_formatters() -> dict[type, Callable[..., None]]:
                     "routed_success": event.routed_success if known else None,
                     "routed_failure": event.routed_failure if known else None,
                     "routed_destinations": dict(event.routed_destinations) if known else None,
+                    "sources_cut_short": [{"source_name": cut.source_name, "reason": cut.reason} for cut in event.sources_cut_short]
+                    if known
+                    else None,
                     "duration_seconds": event.duration_seconds,
                     "exit_code": event.exit_code,
                 }

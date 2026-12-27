@@ -72,14 +72,14 @@ class StatementFault:
 
     def __init__(self, engine: Engine, error: sqlite3.Error) -> None:
         self._error = error
-        self._remaining = 0
+        self._remaining: int | None = 0
         self.raised = 0
         event.listen(engine, "do_execute", self._on_execute)
         event.listen(engine, "do_execute_no_params", self._on_execute)
         event.listen(engine, "do_executemany", self._on_execute)
 
-    def arm(self, statements: int = 1) -> None:
-        """Fail the next ``statements`` data statements. One is a blip: everything after it is answered."""
+    def arm(self, statements: int | None = 1) -> None:
+        """Fail the next ``statements`` data statements, or keep failing until disarmed for ``None``."""
         self._remaining = statements
 
     def disarm(self) -> None:
@@ -87,8 +87,9 @@ class StatementFault:
 
     def _on_execute(self, cursor: object, statement: str, *rest: object) -> bool:
         del cursor, rest
-        if self._remaining > 0 and not statement.lstrip().upper().startswith(_CONTROL):
-            self._remaining -= 1
+        if (self._remaining is None or self._remaining > 0) and not statement.lstrip().upper().startswith(_CONTROL):
+            if self._remaining is not None:
+                self._remaining -= 1
             self.raised += 1
             # A driver makes a new error for each statement. One object raised
             # twice would lose what was being handled when it was first raised.

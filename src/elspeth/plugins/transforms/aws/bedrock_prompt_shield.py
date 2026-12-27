@@ -19,6 +19,7 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
     """Block prompt attacks identified by an operator-owned Guardrail."""
 
     name = "aws_bedrock_prompt_shield"
+    declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset(
@@ -31,7 +32,7 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
         }
     )
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:90f0aaa8cfa51eb7"
+    source_file_hash: str | None = "sha256:05254fda6743aa2e"
     config_model = AWSBedrockPromptShieldConfig
     _required_filters = PROMPT_ATTACK_FILTERS
     _detected_reason = "prompt_injection_detected"

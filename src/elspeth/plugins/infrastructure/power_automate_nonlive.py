@@ -23,6 +23,7 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.security import secret_fingerprint
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.factory import LandscapeReadRepositories
+from elspeth.core.landscape.schema import SOURCE_DELIVERS_NO_MORE_STATES
 from elspeth.plugins.infrastructure.power_automate import (
     SAMPLE_CONNECTION_VALUES,
     PowerAutomateManagedIdentityAuth,
@@ -291,7 +292,7 @@ def admit_power_automate_archive(factory: LandscapeReadRepositories, source_run_
             if kind == "source" and (
                 expected_id not in lifecycle
                 or lifecycle[expected_id].source_name != name
-                or lifecycle[expected_id].lifecycle_state not in ("loaded", "exhausted")
+                or lifecycle[expected_id].lifecycle_state not in SOURCE_DELIVERS_NO_MORE_STATES
                 or expected_id not in source_hashes
                 or source_hashes[expected_id] != stable_hash(options)
             ):

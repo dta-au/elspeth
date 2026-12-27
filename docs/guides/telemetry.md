@@ -445,6 +445,22 @@ telemetry:
 The async export queue is a fixed internal buffer and has no settings surface;
 granularity and `backpressure_mode` are the only tunable levers.
 
+### An Exporter Failed With an Error of Its Own
+
+**Symptoms:**
+- Log message: "A telemetry exporter failed with an error of its own", with the type of the error
+- No more telemetry arrives from this process
+- Log message at the end of the process or of the web run: "Telemetry events were lost in this process", with the
+  number in `events_dropped`
+
+This is a fault in the exporter or in its library, not a failed connection.
+ELSPETH stops the export for this process, counts the events from then on as
+dropped, and the run goes on and ends as it would without telemetry. A command
+no longer fails for it, so watch for these messages if you rely on telemetry.
+Audit records are not affected. A web server starts the export again with its
+next run. `fail_on_total_exporter_failure` is about failed connections and keeps
+its meaning.
+
 ### All Exporters Failing
 
 **Symptoms:**
@@ -485,7 +501,9 @@ The TelemetryManager exposes health metrics:
 | `exporter_failures` | Per-exporter failure counts | Trend increasing |
 | `consecutive_total_failures` | Current streak of all-exporter failures | > 5 |
 
-These metrics are logged at pipeline shutdown and can be monitored via structured logging.
+They are values inside the process. The log names `events_dropped` when events are lost, as described under
+[An Exporter Failed With an Error of Its Own](#an-exporter-failed-with-an-error-of-its-own) and
+[All Exporters Failing](#all-exporters-failing).
 
 ## Performance Tuning
 

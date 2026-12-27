@@ -40,7 +40,8 @@
         "node_type": "gate",
         "input": "assessed",
         "condition": "row['blue_amount'] >= 50",
-        "routes": {"true": "strong_blue", "false": "weak_blue"}
+        "routes": {"true": "strong_blue", "false": "weak_blue"},
+        "on_error": "discard"
       }
     ],
     "edges": [],
@@ -64,7 +65,7 @@
     "source": {"plugin": "csv", "on_success": "rows"},
     "nodes": [
       {"id": "assess_blue", "node_type": "transform", "plugin": "llm", "input": "rows", "on_success": "assessed", "typed_output_fields": ["blue_amount", "blue_confidence", "blue_reason"]},
-      {"id": "route_by_blue", "node_type": "gate", "input": "assessed", "condition": "row['blue_amount'] >= 50", "routes": {"true": "strong_blue", "false": "weak_blue"}}
+      {"id": "route_by_blue", "node_type": "gate", "input": "assessed", "condition": "row['blue_amount'] >= 50", "routes": {"true": "strong_blue", "false": "weak_blue"}, "on_error": "discard"}
     ],
     "edges": [],
     "outputs": [{"sink_name": "strong_blue", "plugin": "json"}, {"sink_name": "weak_blue", "plugin": "json"}],

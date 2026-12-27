@@ -16,6 +16,7 @@ from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.data_flow.serialization import read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
+from elspeth.core.landscape.query_repository import standing_node_failure
 from elspeth.core.landscape.rejected_rows import refused_failed_rows
 from elspeth.mcp.types import (
     DiagnosticReport,
@@ -270,8 +271,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
                 nodes_table,
                 (node_states_table.c.node_id == nodes_table.c.node_id) & (node_states_table.c.run_id == nodes_table.c.run_id),
             )
-            .where(node_states_table.c.run_id == run_id)
-            .where(node_states_table.c.status == "failed")
+            .where(standing_node_failure(run_id))
             .order_by(node_states_table.c.started_at.desc())
             .limit(limit)
         ).fetchall()

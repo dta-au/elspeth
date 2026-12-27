@@ -37,7 +37,7 @@ from elspeth.contracts import (
     TransformErrorRecord,
     ValidationErrorRecord,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.engine import CoalesceParentCompletion, CommittedCollect
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
@@ -639,7 +639,7 @@ class DataFlowRepository:
         node_id: str | None,
         row_data: Any,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
         coordination_token: CoordinationToken,

@@ -6,9 +6,14 @@ Finding #1 (state half): an ``inline_content`` blob marker in an LLM node's
 fields at wire time (``wire_blob_inline_ref``) and at run admission
 (``InlineBlobPromptSurfaceAdmissionError``). A user-uploaded marker is
 therefore user-verbatim content (ADR-034) with no review to stage, so it
-enumerates no site. A marker sitting under a RESOLVED review is drift: that
-review attested text the marker is not, so the strict materializer refuses it
-with the typed integrity error instead of minting a site no card can clear.
+enumerates no site. A prompt marker under an approval of a text is a review of
+other content: it is open, and its card shows the file. A model marker names
+no model a card could show, so the strict materializer refuses it with the
+typed integrity error instead of minting a site no card can clear.
+
+An approval whose hash is not a hash, or whose present content cannot be named,
+stays refused as well. One that is merely about other content is an open review
+(``with_unfit_reviews_open``).
 
 Finding #18: the strict materializer's drift guards raised bare ``ValueError``,
 which /execute mapped to 404 and /validate let escape as a 500. They now raise
@@ -18,6 +23,7 @@ component and review kind.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -33,15 +39,19 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+    DecisionValuesMissingError,
     InterpretationReviewIntegrityError,
+    InterpretationReviewPending,
     interpretation_sites,
     materialize_state_for_execution,
     model_choice_artifact_hash,
     pending_execution_interpretation_sites,
     pipeline_decision_artifact_hash,
+    pipeline_decision_facts,
     reconcile_authoritative_reviews,
     source_component_id,
 )
+from tests.helpers.composer_graphs import state_of
 from tests.unit.web.composer.test_authoring_reconciliation import _node as _reconciliation_node
 from tests.unit.web.composer.test_authoring_reconciliation import _requirement as _reconciliation_requirement
 from tests.unit.web.composer.test_authoring_reconciliation import _state as _reconciliation_state
@@ -52,6 +62,7 @@ from tests.unit.web.test_interpretation_state import (
     _pipeline_decision_options,
     _state_with_cleanup_node,
     _state_with_llm,
+    _state_with_web_scrape_cleanup_node,
 )
 from tests.unit.web.test_interpretation_state_source_data_contract import _resolved_contract_options
 from tests.unit.web.test_interpretation_state_source_data_contract import _state as _contract_state
@@ -109,6 +120,13 @@ def _assert_no_site_and_materializes(state: CompositionState) -> None:
     assert isinstance(materialize_state_for_execution(state), CompositionState)
 
 
+def _assert_open(state: CompositionState, kind: InterpretationKind, *, node_id: str = _NODE_ID) -> None:
+    # The run waits for this review, and the surfacer can make its card.
+    assert _site_keys(state) == [(node_id, "transform", kind)]
+    assert unsurfaceable_pending_interpretation_review_sites(state) == ()
+    assert type(materialize_state_for_execution(state)) is InterpretationReviewPending
+
+
 def _assert_drift_refused(state: CompositionState, kind: InterpretationKind) -> None:
     # No site (nothing a card could clear), so the gate is the materializer.
     assert _site_keys(state) == []
@@ -135,7 +153,7 @@ def test_marker_prompt_template_without_prompt_review_is_not_review_debt() -> No
     _assert_no_site_and_materializes(state)
 
 
-def test_marker_prompt_template_over_resolved_prompt_review_is_refused_as_drift() -> None:
+def test_marker_prompt_template_over_resolved_prompt_review_is_an_open_review() -> None:
     """A resolved review attested a text prompt; a marker is not that text."""
     state = _state_with_llm(
         {
@@ -148,7 +166,7 @@ def test_marker_prompt_template_over_resolved_prompt_review_is_refused_as_drift(
         }
     )
 
-    _assert_drift_refused(state, InterpretationKind.LLM_PROMPT_TEMPLATE)
+    _assert_open(state, InterpretationKind.LLM_PROMPT_TEMPLATE)
 
 
 def test_marker_model_without_model_review_is_not_review_debt() -> None:
@@ -209,10 +227,10 @@ def test_null_model_is_still_an_absent_model() -> None:
     assert isinstance(materialize_state_for_execution(state), CompositionState)
 
 
-# --- Finding #18: drift guards raise the owned integrity error ----------------
+# --- An approval of other content is an open review ---------------------------
 
 
-def test_prompt_template_drift_raises_typed_integrity_error() -> None:
+def test_prompt_template_approved_for_other_text_is_an_open_review() -> None:
     state = _state_with_llm(
         {
             "prompt_template": _PROMPT,
@@ -220,54 +238,41 @@ def test_prompt_template_drift_raises_typed_integrity_error() -> None:
         }
     )
 
-    with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        materialize_state_for_execution(state)
-
-    assert isinstance(caught.value, ValueError)
-    _assert_integrity_error(
-        caught.value,
-        component_id=_NODE_ID,
-        component_type="transform",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-    )
+    _assert_open(state, InterpretationKind.LLM_PROMPT_TEMPLATE)
 
 
-def test_model_choice_drift_raises_typed_integrity_error() -> None:
+@pytest.mark.parametrize("kind", [InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE])
+def test_an_approval_without_a_hash_stays_refused(kind: InterpretationKind) -> None:
+    """A damaged record says nothing about the content, so it is no open review."""
+    rows = {
+        InterpretationKind.LLM_PROMPT_TEMPLATE: _resolved_prompt_review(stable_hash(_PROMPT)),
+        InterpretationKind.LLM_MODEL_CHOICE: _resolved_model_review(model_choice_artifact_hash(_MODEL)),
+    }
+    rows[kind]["resolved_prompt_template_hash"] = "no hash"
+    state = _state_with_llm({"prompt_template": _PROMPT, "model": _MODEL, INTERPRETATION_REQUIREMENTS_KEY: list(rows.values())})
+
+    _assert_drift_refused(state, kind)
+
+
+def test_model_choice_approved_for_another_model_is_an_open_review() -> None:
     state = _state_with_llm(
         {
             "prompt_template": _PROMPT,
             "model": _MODEL,
             INTERPRETATION_REQUIREMENTS_KEY: [
                 _resolved_prompt_review(stable_hash(_PROMPT)),
-                _resolved_model_review(model_choice_artifact_hash("some-other-model")),
+                {**_resolved_model_review(model_choice_artifact_hash("some-other-model")), "accepted_value": "some-other-model"},
             ],
         }
     )
 
-    with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        materialize_state_for_execution(state)
-
-    _assert_integrity_error(
-        caught.value,
-        component_id=_NODE_ID,
-        component_type="transform",
-        kind=InterpretationKind.LLM_MODEL_CHOICE,
-    )
+    _assert_open(state, InterpretationKind.LLM_MODEL_CHOICE)
 
 
-def test_pipeline_decision_drift_raises_typed_integrity_error() -> None:
+def test_pipeline_decision_approved_for_another_step_shape_is_an_open_review() -> None:
     state = _state_with_cleanup_node(_pipeline_decision_options(status="resolved", artifact_hash=stable_hash("old node shape")))
-    node_id = state.nodes[0].id
 
-    with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        materialize_state_for_execution(state)
-
-    _assert_integrity_error(
-        caught.value,
-        component_id=node_id,
-        component_type="transform",
-        kind=InterpretationKind.PIPELINE_DECISION,
-    )
+    _assert_open(state, InterpretationKind.PIPELINE_DECISION, node_id=state.nodes[0].id)
 
 
 # --- Finding #18 (red-team): every resolved-review drift raise is typed --------
@@ -309,7 +314,7 @@ def _resolved_pipeline_decision(user_term: str, *, accepted_artifact_hash: str) 
 
 def test_pipeline_decision_semantics_drift_raises_typed_integrity_error() -> None:
     reviewed = _state_with_cleanup_node(_pipeline_decision_options(status="resolved")).nodes[0]
-    accepted_hash = pipeline_decision_artifact_hash(reviewed, (reviewed,), user_term=RAW_HTML_CLEANUP_USER_TERM)
+    accepted_hash = pipeline_decision_artifact_hash(reviewed, state_of(reviewed), user_term=RAW_HTML_CLEANUP_USER_TERM)
     options = _pipeline_decision_options(status="resolved", artifact_hash=accepted_hash)
     options["select_only"] = False
     state = _state_with_cleanup_node(options)
@@ -345,11 +350,11 @@ def test_pipeline_decision_artifact_that_cannot_be_derived_raises_typed_integrit
     )
 
 
-def test_reconcile_node_review_hash_drift_raises_typed_integrity_error() -> None:
+def test_reconcile_node_review_without_a_hash_raises_typed_integrity_error() -> None:
     options: dict[str, object] = {
         "prompt_template": _PROMPT,
         "model": _MODEL,
-        INTERPRETATION_REQUIREMENTS_KEY: [_resolved_model_review(model_choice_artifact_hash("some-other-model"))],
+        INTERPRETATION_REQUIREMENTS_KEY: [_resolved_model_review("no hash")],
     }
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
@@ -361,6 +366,41 @@ def test_reconcile_node_review_hash_drift_raises_typed_integrity_error() -> None
         component_type="transform",
         kind=InterpretationKind.LLM_MODEL_CHOICE,
     )
+
+
+def test_reconcile_incoherent_review_evidence_names_the_step_and_kind() -> None:
+    shell = {"id": "model-choice-review", "kind": "llm_model_choice", "user_term": "model", "status": "pending"}
+    proposed = _state_with_llm({"model": "another-model", INTERPRETATION_REQUIREMENTS_KEY: [shell]})
+    for damage in (
+        {"resolved_prompt_template_hash": None},
+        {"accepted_artifact_hash": "a" * 64},
+        {"event_id": ""},
+    ):
+        review = _resolved_model_review(model_choice_artifact_hash(_MODEL))
+        review.update(damage)
+        previous = _state_with_llm({"model": _MODEL, INTERPRETATION_REQUIREMENTS_KEY: [review]})
+        with pytest.raises(InterpretationReviewIntegrityError) as caught:
+            reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+        _assert_integrity_error(caught.value, component_id=_NODE_ID, component_type="transform", kind=InterpretationKind.LLM_MODEL_CHOICE)
+        assert "model-choice-review" in str(caught.value)
+        assert "does not match the accepted model" not in str(caught.value)
+
+
+def test_cleanup_refusal_quotes_and_bounds_the_raw_fields_only() -> None:
+    names = [f'{index:02d}"\n' + "x" * 100 for index in range(20)]
+    mapping = {**dict.fromkeys(names, "output"), "ordinary": "output"}
+    state = _state_with_web_scrape_cleanup_node({"select_only": True, "mapping": mapping})
+    scrape, cleanup = state.nodes
+    producers = tuple(replace(scrape, id=f"fetch_{index}", options={"content_field": name}) for index, name in enumerate(names))
+    with pytest.raises(DecisionValuesMissingError) as caught:
+        pipeline_decision_facts(cleanup, replace(state, nodes=(*producers, cleanup)), user_term=RAW_HTML_CLEANUP_USER_TERM)
+    refusal = caught.value.refusal
+    assert refusal is not None
+    assert 'Remove "00\\"\\n' + "x" * 76 + '…"' in refusal
+    assert len(refusal) <= 1000
+    assert "more not listed" in refusal
+    assert "ordinary" not in refusal
+    assert "attests" not in refusal
 
 
 def test_reconcile_resolved_decision_the_previous_node_no_longer_implements_raises_typed_integrity_error() -> None:
@@ -381,7 +421,7 @@ def test_reconcile_resolved_decision_the_previous_node_no_longer_implements_rais
 def test_reconcile_proposed_node_that_no_longer_implements_a_decision_stays_a_plain_edit_refusal() -> None:
     """Control: only the PREVIOUS node's derivation is drift of the resolved row."""
     reviewed = _gate()
-    accepted_hash = pipeline_decision_artifact_hash(reviewed, (reviewed,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    accepted_hash = pipeline_decision_artifact_hash(reviewed, state_of(reviewed), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
     requirement = _resolved_pipeline_decision(GATE_CONDITION_AUTHORED_USER_TERM, accepted_artifact_hash=accepted_hash)
     previous = _gate(options={INTERPRETATION_REQUIREMENTS_KEY: [requirement]})
     proposed = _gate(condition="   ", options={INTERPRETATION_REQUIREMENTS_KEY: [dict(requirement)]})

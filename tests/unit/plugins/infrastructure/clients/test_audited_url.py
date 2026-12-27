@@ -1,8 +1,8 @@
 """What the audit record may hold of a URL.
 
-``audited_url_cases.jsonl`` holds the answers from before the function kept a
-URL byte for byte. A hidden case has to give the same text for ever. A fragment
-is always left out, and that alone hides nothing.
+``audited_url_cases.jsonl`` holds the answer for each kind of URL. A hidden
+case has to give the same text for ever. A fragment is always left out, and
+that alone hides nothing.
 """
 
 from __future__ import annotations
@@ -17,25 +17,48 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import tests.fixtures
-from elspeth.contracts.errors import FrameworkBugError
-from elspeth.core.security import secret_fingerprint
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
+from elspeth.contracts.audited_url import (
     MAX_AUDIT_QUERY_CHARS,
     MAX_AUDIT_QUERY_FIELDS,
     MAX_AUDIT_QUERY_FINGERPRINTS,
     SENSITIVE_HEADERS_EXACT,
     SENSITIVE_QUERY_PARAM_WORDS,
     AuditedURL,
-    assess_links,
     audited_url,
+    clean_url,
     fingerprint_url,
     is_sensitive_query_param,
 )
+from elspeth.contracts.errors import FrameworkBugError
+from elspeth.core.security import secret_fingerprint
+from elspeth.plugins.infrastructure.clients.fingerprinting import assess_links, fingerprint_params
 
 _KEY = "test-key-for-fingerprinting"
 _CASES = [json.loads(line) for line in Path(tests.fixtures.__path__[0], "audited_url_cases.jsonl").read_text().splitlines()]
 _NAMES = sorted(SENSITIVE_QUERY_PARAM_WORDS | SENSITIVE_HEADERS_EXACT)
 _VALUE = "raw-value-7"
+
+
+def _function_key(*, separator: str = "-") -> str:
+    value = (f"aB3{separator}" * 13) + "xy"
+    assert len(value) == 54
+    return value + "=="
+
+
+def _cleaned_forms(url: str) -> tuple[AuditedURL, AuditedURL]:
+    return audited_url(url), clean_url(url, lambda _name, _value: "<withheld>", bounded=True)
+
+
+def _assert_hidden(url: str) -> None:
+    recorded, cleaned = _cleaned_forms(url)
+    assert recorded.withheld and cleaned.withheld
+    assert recorded.value.rpartition("=")[2].startswith("%3Cfingerprint%3A")
+    assert cleaned.value.endswith("=%3Cwithheld%3E")
+
+
+def _assert_readable(url: str) -> None:
+    for found in _cleaned_forms(url):
+        assert found == AuditedURL(url, withheld=False, rewritten=False)
 
 
 @pytest.fixture(autouse=True)
@@ -86,6 +109,140 @@ def test_an_address_that_only_reads_as_one_without_a_character_is_not_kept() -> 
     assert audited_url(url) == AuditedURL("<redacted-http-url>", withheld=True, rewritten=False)
 
 
+def test_an_unreadable_host_is_not_a_function_host() -> None:
+    url = "https://[invalid/run?code=x"
+    with pytest.raises(ValueError):
+        audited_url(url)
+    assert fingerprint_params({"code": "x"}, request_url=url) == {"code": "x"}
+
+
+@pytest.mark.parametrize(
+    ("authority", "name"),
+    [
+        ("azurewebsites.net", "code"),
+        ("app.azurewebsites.net", "code"),
+        ("APP.AZUREWEBSITES.NET", "code"),
+        ("app.azurewebsites.net:8443", "code"),
+        ("app.azurewebsites.net.", "code"),
+        ("deep.app.azurewebsites.net", "code"),
+        ("app.azurewebsites.net", "%63ode"),
+        ("app.azurewebsites.net", "CODE"),
+        ("azurewebsites.us", "code"),
+        ("app.azurewebsites.us", "code"),
+        ("chinacloudsites.cn", "code"),
+        ("app.chinacloudsites.cn", "code"),
+    ],
+)
+def test_code_is_hidden_on_a_function_host(authority: str, name: str) -> None:
+    _assert_hidden(f"https://{authority}/api/f?{name}=x")
+
+
+@pytest.mark.parametrize(
+    "authority",
+    [
+        "notazurewebsites.net",
+        "azurewebsites.net.example.org",
+        "notazurewebsites.us",
+        "azurewebsites.us.example.org",
+        "notchinacloudsites.cn",
+        "chinacloudsites.cn.example.org",
+    ],
+)
+def test_code_is_readable_on_another_host(authority: str) -> None:
+    _assert_readable(f"https://{authority}/api/f?code=x")
+
+
+def test_an_ordinary_code_is_readable_on_another_host() -> None:
+    _assert_readable("https://api.example.org/countries?code=US")
+
+
+def test_function_key_forms_are_hidden_on_another_host() -> None:
+    key = _function_key()
+    plus_key = _function_key(separator="+")
+    encoded = "".join(f"%{ord(char):02X}" for char in key)
+    values = [
+        key,
+        encoded,
+        plus_key,
+        plus_key.replace("+", "%2B"),
+        f"{key[:-2]}%3D%3D",
+    ]
+    for value in values:
+        _assert_hidden(f"https://api.example.org/run?code={value}")
+
+
+def test_other_code_forms_are_readable_on_another_host() -> None:
+    core = _function_key()[:-2]
+    values = [
+        "US",
+        "O" * 60,
+        "L" * 64,
+        f"{core[:-1]}==",
+        f"{core}z==",
+        f"{core}=",
+    ]
+    for value in values:
+        _assert_readable(f"https://api.example.org/run?code={value}")
+
+
+@pytest.mark.parametrize("query", ["code={key};x=1", "x=1;code={key}"])
+def test_a_function_key_code_next_to_a_semicolon_is_hidden(query: str) -> None:
+    key = _function_key()
+    _assert_hidden(f"https://api.example.org/run?{query.format(key=key)}")
+
+
+def test_too_many_codes_on_a_function_host_hide_the_whole_query() -> None:
+    query = "&".join(f"code={index}" for index in range(MAX_AUDIT_QUERY_FINGERPRINTS + 1))
+    expected = "https://app.azurewebsites.net/run?__elspeth_query_redacted=too_many_fields"
+    for found in _cleaned_forms(f"https://app.azurewebsites.net/run?{query}"):
+        assert found == AuditedURL(expected, withheld=True, rewritten=False)
+
+
+@pytest.mark.parametrize("name", ["jwt", "JWT", "%6Awt"])
+def test_jwt_is_hidden(name: str) -> None:
+    _assert_hidden(f"https://api.example.org/run?{name}=value")
+
+
+@pytest.mark.parametrize("name", ["jwt_id", "my-jwt", "jwts"])
+def test_only_the_exact_jwt_name_is_sensitive(name: str) -> None:
+    assert not is_sensitive_query_param(name)
+    _assert_readable(f"https://api.example.org/run?{name}=value")
+
+
+def test_separate_request_parameters_use_the_address_and_value_rule() -> None:
+    key = _function_key()
+    cases = [
+        ("https://app.azurewebsites.net/run", "code", "x", True),
+        ("https://api.example.org/run", "code", key, True),
+        ("https://api.example.org/run", "jwt", "value", True),
+        ("https://notazurewebsites.net/run", "code", "x", False),
+        ("https://api.example.org/run", "code", "US", False),
+        ("https://api.example.org/run", "jwt_id", "value", False),
+    ]
+    for request_url, name, value, sensitive in cases:
+        found = fingerprint_params({name: value}, request_url=request_url)
+        assert found is not None
+        if sensitive:
+            recorded = found[name]
+            assert isinstance(recorded, str)
+            assert recorded.startswith("<fingerprint:")
+            assert value not in recorded
+        else:
+            assert found == {name: value}
+
+
+def test_link_retention_uses_the_address_and_raw_value_rule() -> None:
+    key = _function_key()
+    cases = [
+        ("https://app.azurewebsites.net/run?code=x", False),
+        (f"/run?code={key}", False),
+        ("/countries?code=US", True),
+        ("/countries?a=1;sig", False),
+    ]
+    for target, retained in cases:
+        assert assess_links(f"<{target}>; rel=next").exact is retained
+
+
 def test_each_sensitive_name_has_its_cases() -> None:
     hidden = {case["name"] for case in _CASES if case["kind"] == "hidden"}
     for form in (
@@ -102,8 +259,8 @@ def test_each_sensitive_name_has_its_cases() -> None:
         assert {f"{form}-{name}" for name in _NAMES} <= hidden
 
 
-def _former_answer(url: str, *, hide: bool = True) -> str:
-    """The former function; without ``hide`` it only writes the query anew."""
+def _plain_answer(url: str, *, hide: bool = True) -> str:
+    """The rule for a query with ``&`` alone and without unprintable characters; without ``hide`` it only writes the query anew."""
     parsed = urlsplit(url)._replace(fragment="")
     if hide:
         parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1])
@@ -148,25 +305,25 @@ def _urls(draw: st.DrawFn) -> str:
 
 @given(url=_urls())
 @settings(max_examples=1500, deadline=None)
-def test_what_was_hidden_stays_hidden(url: str) -> None:
-    former = _former_answer(url)
+def test_nothing_less_is_hidden_than_by_the_plain_rule(url: str) -> None:
+    plain_answer = _plain_answer(url)
     found = audited_url(url)
     assert fingerprint_url(url) == found.value
     if found.value == "<redacted-http-url>":
-        # A name is sensitive only with, or only without, an unprintable character. The whole address is hidden now.
+        # A name is sensitive only with, or only without, an unprintable character. The whole address is hidden.
         assert not url.isprintable()
         plain = url.partition("#")[0]
         assert any(audited_url(form).withheld for form in ("".join(filter(str.isprintable, plain)), plain.replace("\n", "\x1f")))
         return
-    if ";" in url and found.hidden and found.value != former:
-        # A sensitive name after ";" is hidden now too, and nothing less.
-        assert found.value.count("%3Cfingerprint") > former.count("%3Cfingerprint")
-        assert unquote_plus(found.value).count(_VALUE) <= unquote_plus(former).count(_VALUE)
+    if ";" in url and found.hidden and found.value != plain_answer:
+        # A sensitive name after ";" is hidden too, and nothing less.
+        assert found.value.count("%3Cfingerprint") > plain_answer.count("%3Cfingerprint")
+        assert unquote_plus(found.value).count(_VALUE) <= unquote_plus(plain_answer).count(_VALUE)
         return
-    if former != _former_answer(url, hide=False):
+    if plain_answer != _plain_answer(url, hide=False):
         assert found.hidden
     if found.hidden:
-        assert found.value == former
+        assert found.value == plain_answer
     else:
         assert found.value == url.partition("#")[0]
 

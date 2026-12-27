@@ -1,5 +1,5 @@
 // ============================================================================
-// AcknowledgementCard.tsx — one LLM-authored decision, reframed as an
+// AcknowledgementCard.tsx — one decision, reframed as an
 // acknowledgement (not an approval gate).
 //
 // Extracted from the retired InterpretationReviewTurn / InterpretationReview-
@@ -30,11 +30,13 @@ import { Button } from "@/components/ui";
 import { promptQueryCopyName, promptQueryEntries } from "@/lib/blobBindings";
 import { PromptCopyButton } from "@/components/inspector/PromptCopyButton";
 import { CodeBlock } from "./CodeBlock";
-import { DecisionMatterBody } from "./DecisionMatterBody";
+import { DecisionMatterBody, MissingDecisionReason } from "./DecisionMatterBody";
 import {
   PENDING_INTERPRETATION_DISPLAY_TEXT,
+  PROMPT_REQUEST_HEADING,
+  USED_WITHOUT_REVIEW,
   promptReviewDisplay,
-  promptReviewIsUserSuppliedFiles,
+  reviewAuthor,
   promptSlotDefinitionLabel,
   promptSlotLabel,
   promptSlotNotShownLabel,
@@ -85,23 +87,25 @@ function placeholderDisplay(message: string): PromptDisplayResult {
 const SLOT_STATUS_WORDS: Record<PromptSlotStatus, string> = {
   pending: "pending",
   accepted: "accepted",
+  opted_out: USED_WITHOUT_REVIEW,
   unknown: "status not shown here",
 };
 
 const LEGEND_TEXT: Record<PromptSlotStatus, string> = {
   accepted: "Accepted — its own review is approved",
+  opted_out: "Used without your review because you stopped reviews",
   pending: "Pending — awaiting its own review",
   unknown: "Status not shown here — see its own card",
 };
 
 /**
- * A legend entry. A slot whose approved definition cannot be shown has its
+ * A legend entry. A slot whose definition cannot be shown has its
  * own entry: it has no card of its own, and the gate note gives the reason.
  * It shares the "unknown" swatch.
  */
 type LegendKey = PromptSlotStatus | "not_shown";
 
-const LEGEND_KEYS: readonly LegendKey[] = ["accepted", "pending", "unknown", "not_shown"];
+const LEGEND_KEYS: readonly LegendKey[] = ["accepted", "opted_out", "pending", "unknown", "not_shown"];
 
 const LEGEND_KEY_TEXT: Record<LegendKey, string> = {
   ...LEGEND_TEXT,
@@ -112,9 +116,14 @@ function slotViewLegendKey(view: PromptSlotView): LegendKey {
   return view.kind === "not_shown" ? "not_shown" : slotViewStatus(view);
 }
 
-/** The status a slot view is tinted, keyed and announced with. */
+/** Use the neutral swatch unless the review is pending or the user answered. */
+function slotTint(key: LegendKey): string {
+  return key === "accepted" || key === "pending" ? key : "unknown";
+}
+
+/** The status a slot view is keyed and announced with. */
 function slotViewStatus(view: PromptSlotView): PromptSlotStatus {
-  if (view.kind === "definition") return "accepted";
+  if (view.kind === "definition") return view.choice === "opted_out" ? "opted_out" : "accepted";
   if (view.kind === "own_card") return view.status;
   return "unknown";
 }
@@ -122,6 +131,9 @@ function slotViewStatus(view: PromptSlotView): PromptSlotStatus {
 /** The visible text of a slot mark, in brackets as the delimiter. */
 function slotViewLabel(view: PromptSlotView): string {
   if (view.kind === "definition") return `[${promptSlotDefinitionLabel(view.userTerm, view.choice, view.value)}]`;
+  if (view.kind === "own_card" && view.status === "opted_out") {
+    return view.userTerm === null ? `[${USED_WITHOUT_REVIEW}]` : `[“${view.userTerm}”, ${USED_WITHOUT_REVIEW}]`;
+  }
   if (view.kind === "own_card") return `[${promptSlotLabel(view.userTerm)}: ${SLOT_STATUS_WORDS[view.status]}]`;
   return `[${promptSlotNotShownLabel(view.userTerm)}]`;
 }
@@ -264,24 +276,20 @@ export function parseDataContractDraft(draft: string): DataContractDraft | null 
   };
 }
 
+const PROMPT_WORDING = {
+  llm: { line: "The LLM wrote the instruction for this step.", shows: "the LLM's instruction;" },
+  "user-file": { line: "The instruction for this step comes from a file supplied by a user.", shows: "the file's text;" },
+  "user-files": { line: "The instruction for this step comes from files supplied by a user.", shows: "the text of the files." },
+  neutral: { line: "This step's instruction is waiting for your approval.", shows: "the instruction;" },
+};
+
 interface CardPresentation {
   /** Title row: humanised step label · kind (e.g. "Summarise step · model"). */
   title: string;
-  /** One punchy, LLM-attributed line. */
+  /** One line describing the decision. */
   line: ReactNode;
   /** Accessible label for the Acknowledge button (names the decision). */
   acceptAriaLabel: string;
-}
-
-/**
- * Strip a trailing `[user_term: ...]` annotation from a pipeline_decision
- * draft body. The annotation is registry plumbing that older backend draft
- * constants embedded verbatim (removed at the source by elspeth-9665dcca32,
- * but events persisted before that fix still carry it), and the card is a
- * user surface — internal registry keys never render.
- */
-function stripUserTermAnnotation(draft: string): string {
-  return draft.replace(/\s*\[user_term:[^\]]*\]\s*$/, "");
 }
 
 /**
@@ -304,14 +312,16 @@ function getCardPresentation(
   event: InterpretationEvent,
   stepLabel: string,
   stepTitle: string,
+  author = reviewAuthor(event),
 ): CardPresentation {
+  const byLlm = author === "llm";
   const userTerm = event.user_term ?? "this term";
   const llmDraft = event.llm_draft ?? "";
   switch (event.kind) {
     case "llm_prompt_template":
       return {
         title: `${stepTitle} · prompt`,
-        line: "The LLM wrote the instruction for this step.",
+        line: PROMPT_WORDING[author ?? "neutral"].line,
         // Prompt cards use the two-stage View→Approve button, so the accept
         // action is named "Approve" (visible label and accessible name must
         // agree — WCAG 2.5.3 label-in-name).
@@ -322,7 +332,7 @@ function getCardPresentation(
         title: `${stepTitle} · decision`,
         line: (
           <span className="ack-card-decision">
-            {stripUserTermAnnotation(llmDraft) || "(no decision recorded)"}
+            {event.decision?.llm_gave_text === false ? <MissingDecisionReason /> : llmDraft || "(no decision recorded)"}
           </span>
         ),
         acceptAriaLabel: "Acknowledge the pipeline decision",
@@ -332,7 +342,7 @@ function getCardPresentation(
         title: `${stepTitle} · model`,
         line: (
           <>
-            The LLM picked{" "}
+            {byLlm ? "The LLM picked" : "This step uses"}{" "}
             <code className="ack-card-model">{llmDraft || "(unspecified)"}</code>
             .
           </>
@@ -342,8 +352,8 @@ function getCardPresentation(
     case "invented_source":
       return {
         title: "Source data",
-        line: "The LLM invented this source data — review before fetching.",
-        acceptAriaLabel: "Acknowledge the invented source data",
+        line: byLlm ? "The LLM invented this source data — review before fetching." : "Review this source data before fetching.",
+        acceptAriaLabel: byLlm ? "Acknowledge the invented source data" : "Acknowledge the source data",
       };
     case "source_data_contract":
       return {
@@ -364,13 +374,13 @@ function getCardPresentation(
         title: "Interpretation",
         line: (
           <>
-            You said{" "}
-            <em className="ack-card-user-term">{userTerm}</em>; the LLM read it
-            as{" "}
+            {byLlm && "You said "}
+            <em className="ack-card-user-term">{userTerm}</em>
+            {byLlm ? "; the LLM read it as " : " means "}
             <em className="ack-card-llm-draft">{llmDraft}</em>.
           </>
         ),
-        acceptAriaLabel: `Acknowledge the LLM's interpretation of ${userTerm}`,
+        acceptAriaLabel: `Acknowledge the ${byLlm ? "LLM's " : ""}interpretation of ${userTerm}`,
       };
     default:
       return assertNever(event.kind);
@@ -521,14 +531,6 @@ export function AcknowledgementCard({
   const llmDraft = event.llm_draft ?? "";
   const userTerm = event.user_term ?? "this term";
 
-  // Wording only. Who wrote the instruction is said only once the stored
-  // snapshot says it: files a user supplied, or (every other loaded case)
-  // the LLM. While the snapshot is loading, or when it cannot be loaded,
-  // the card names no author, so a card for a user's file never shows
-  // "The LLM wrote the instruction", even for a moment. The view gate and
-  // what Approve sends do not read any of this.
-  const promptIsUserSuppliedFiles = promptReview.status === "ready" && promptReviewIsUserSuppliedFiles(promptReview.snapshot);
-
   const promptDisplay: PromptDisplayResult | null = !requiresPromptView
     ? null
     : promptReview.status === "ready"
@@ -537,7 +539,7 @@ export function AcknowledgementCard({
           promptReview.status === "loading" ? "Loading the reviewed prompt…" : "The reviewed prompt is unavailable.",
         );
   // Each slot from the snapshot's frozen skeleton: a slot naming an event
-  // shows that event's approved definition (checked against the snapshot's
+  // shows that event's definition (checked against the snapshot's
   // rendered prompt); a slot with no event shows its own review's live
   // status and no definition. A slot that cannot be shown leaves the card
   // with no Approve (`slotViews.failure` says why).
@@ -550,8 +552,9 @@ export function AcknowledgementCard({
   const legendKeys = new Set(slotViews.slots.map(slotViewLegendKey));
   const promptHasSlot = slotViews.slots.length > 0;
   const promptHasDefinition = slotViews.slots.some((view) => view.kind === "definition");
-  const promptHasOwnCardSlot = slotViews.slots.some((view) => view.kind === "own_card");
-  const promptSlotsAllOwnCard = promptHasSlot && slotViews.slots.every((view) => view.kind === "own_card");
+  const hasOwnCard = (view: PromptSlotView) => view.kind === "own_card" && view.status !== "opted_out";
+  const promptHasOwnCardSlot = slotViews.slots.some(hasOwnCard);
+  const promptSlotsAllOwnCard = promptHasSlot && slotViews.slots.every(hasOwnCard);
   const promptReviewAvailable = promptDisplay?.reviewAvailable === true && slotViews.failure === null;
   const valueIsLong =
     llmDraft.length > 140 || llmDraft.split("\n").length > 4;
@@ -568,7 +571,7 @@ export function AcknowledgementCard({
   // acknowledgement.
   const decision = event.kind === "pipeline_decision" ? (event.decision ?? null) : null;
   const decisionMatter = decision !== null && decision.shown_by_value && decision.facts.length > 0 ? decision : null;
-  const decisionGated = event.kind === "pipeline_decision" && decisionMatter === null && decision?.shown_by_value !== false;
+  const decisionGated = event.kind === "pipeline_decision" && decisionMatter === null;
   // An open disclosure shows the complete prompt as soon as loading finishes.
   // A closed preview never counts as viewing the subsequently loaded content.
   const approveGated = requiresPromptView && (!promptReviewAvailable || (!promptViewed && !expanded));
@@ -590,20 +593,16 @@ export function AcknowledgementCard({
     }
   }, [mode]);
 
+  const author = reviewAuthor(event, promptReview.status === "ready" ? { snapshot: promptReview.snapshot, slotViews } : undefined);
   const presentation = getCardPresentation(
     event,
     stepLabel,
     stepTitle ?? defaultStepTitle(stepLabel),
+    author,
   );
   const cardLine = decisionMatter !== null
     ? "This is how the step stands in the pipeline now."
-    : !requiresPromptView
-    ? presentation.line
-    : promptReview.status !== "ready"
-      ? "This step's instruction is waiting for your approval."
-      : promptIsUserSuppliedFiles
-        ? "The instruction for this step comes from a file supplied by a user."
-        : presentation.line;
+    : presentation.line;
   const chooseMode = mode === "choose" || !showAmend;
 
   // Data-contract body: the demanded columns with per-field sample warnings,
@@ -676,9 +675,15 @@ export function AcknowledgementCard({
   // The event's bounded llm_draft stays reachable behind a secondary "View
   // original template" disclosure, shown only when it differs from the
   // snapshot render.
-  const reviewedDisplayText = promptDisplay?.systemPrompt !== undefined && promptDisplay.systemPrompt !== null
+  const besideText = promptDisplay?.beside !== undefined
+    ? `\n\n${PROMPT_REQUEST_HEADING}\n${promptDisplay.beside.join("\n")}`
+    : "";
+  const reviewedPromptText = promptDisplay?.systemPrompt !== undefined && promptDisplay.systemPrompt !== null
     ? `System prompt:\n${promptDisplay.systemPrompt}\n\nPrompt template:\n${promptDisplay.text}`
-    : (promptDisplay?.text ?? "");
+    : promptDisplay?.systemPrompt === null && besideText !== ""
+      ? `Prompt template:\n${promptDisplay.text}`
+      : (promptDisplay?.text ?? "");
+  const reviewedDisplayText = reviewedPromptText + besideText;
   const showOriginalTemplate =
     promptReview.status === "ready" && promptDisplay !== null && llmDraft !== "" && reviewedDisplayText !== llmDraft;
   const promptGateReason =
@@ -753,7 +758,7 @@ export function AcknowledgementCard({
                 {LEGEND_KEYS.filter((key) => legendKeys.has(key)).map((key) => (
                   <li key={key}>
                     <span
-                      className={`ack-card-prompt-legend-swatch ack-card-prompt-slot--${key === "not_shown" ? "unknown" : key}`}
+                      className={`ack-card-prompt-legend-swatch ack-card-prompt-slot--${slotTint(key)}`}
                       aria-hidden="true"
                     />
                     {LEGEND_KEY_TEXT[key]}
@@ -788,7 +793,7 @@ export function AcknowledgementCard({
                   const view = slotViews.slots[slotIndex++];
                   const status = slotViewStatus(view);
                   return (
-                    <mark key={index} className={`ack-card-prompt-slot ack-card-prompt-slot--${status}`}>
+                    <mark key={index} className={`ack-card-prompt-slot ack-card-prompt-slot--${slotTint(status)}`}>
                       {/* The tint is CSS-only, so the status is also in the
                           span's text (forced colors strip the tint) and in
                           an sr-only prefix (WCAG 1.3.1). Same words as the
@@ -801,6 +806,13 @@ export function AcknowledgementCard({
                 });
               })()}
             </pre>
+            {/* The approval covers these too, so they stand with the prompt. */}
+            {promptDisplay.beside !== undefined && (
+              <>
+                <p className="ack-card-prompt-role">{PROMPT_REQUEST_HEADING}</p>
+                <pre className="ack-card-prompt-pre">{promptDisplay.beside.join("\n")}</pre>
+              </>
+            )}
             {promptReview.status === "ready" && (() => {
               const surface = promptReview.snapshot.authored_surface;
               const queries = promptQueryEntries(surface.queries).filter((query) => typeof query.entry.template === "string");
@@ -821,8 +833,7 @@ export function AcknowledgementCard({
             })()}
             {promptHasDefinition && (
               <p className="ack-card-prompt-pending-note">
-                Terms shown with a definition keep their approved definitions,
-                shown in place; this card approves the wording around them.
+                Check the definitions where they appear. Approve this card to confirm the wording around them.
               </p>
             )}
             {promptHasOwnCardSlot && (
@@ -882,10 +893,10 @@ export function AcknowledgementCard({
         )}
         {dataContractBody}
         {decisionMatter !== null && (
-          <DecisionMatterBody matter={decisionMatter} llmText={stripUserTermAnnotation(llmDraft)} />
+          <DecisionMatterBody matter={decisionMatter} llmText={llmDraft} byLlm={author === "llm"} />
         )}
         {decisionGated && (
-          <p id={decisionGateId} className="ack-card-gate-note">{DECISION_VALUES_MISSING}</p>
+          <p id={decisionGateId} className="ack-card-gate-note">{decision?.refusal ?? DECISION_VALUES_MISSING}</p>
         )}
         {/* Gate note: says WHY Approve is disabled and names the unlock
             condition, so the gated primary is never an unexplained dead
@@ -898,9 +909,8 @@ export function AcknowledgementCard({
               promptGateReason
             ) : (
               <>
-            <strong>{ACKNOWLEDGEMENT_VIEW_PROMPT_LABEL}</strong> shows the{" "}
-            {promptIsUserSuppliedFiles ? "file's text" : "LLM's instruction"};{" "}
-            {ACKNOWLEDGEMENT_APPROVE_LABEL} unlocks once you have viewed it.
+                <strong>{ACKNOWLEDGEMENT_VIEW_PROMPT_LABEL}</strong> shows {PROMPT_WORDING[author ?? "neutral"].shows}{" "}
+                {ACKNOWLEDGEMENT_APPROVE_LABEL} unlocks once you have viewed it.
               </>
             )}
           </p>

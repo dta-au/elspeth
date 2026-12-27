@@ -72,6 +72,7 @@ from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory
 from elspeth.web.composer.audit import ComposerToolCancellation, ComposerToolFailure
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
+from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import compose_graph_recovery_refusal_message
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding, persisted_dispatch_binding
@@ -139,8 +140,10 @@ from elspeth.web.sessions.protocol import (
     ChatMessageRecord,
     CompositionProposalRecord,
     CompositionStateRecord,
+    ExpectedStateHead,
     MessageIngressFresh,
     SessionNotFoundError,
+    StaleComposeStateError,
 )
 from elspeth.web.sessions.routes._helpers import (
     _COMPOSER_PERSIST_FAILED_DURING_UNWIND_COUNTER,
@@ -993,6 +996,26 @@ async def _run_composer_turn(
             raise AuditIntegrityError("Recompose saved proposal appeared under its exact COMPOSE lease")
         message_text = latest_user.content
         turn_user_message_id = latest_user.id
+
+    # What the user no longer wants to be asked about is decided before the
+    # turn takes its starting point, so the turn, its answer and every proposal
+    # it makes stand on the decided draft.
+    if compose_base_state_id is not None:
+        held = await services.interpretation_surfacing.settle_automatic_decisions(
+            HeldDraft(state, str(compose_base_state_id)), session_id=str(session.id), session_operation_context=lease.context
+        )
+        if held.written is not None:
+            state_record = held.written
+            compose_base_state_id = held.written.id
+            state = replace(held.state, version=held.written.version)
+            prior_completion_gates_facts = parse_completion_gates(held.written.composer_meta)
+            recovery_context = replace(
+                recovery_context,
+                turn_start_state_id=held.state_id,
+                turn_start_version=held.written.version,
+                current_state_id=held.state_id,
+                current_version=held.written.version,
+            )
     chat_ingress = compartment_ingress_record(message_text, own_compartment_id=settings.compartment_id)
     chat_ingress_inputs = _chat_ingress_inputs(records, own_compartment_id=settings.compartment_id)
     # E20: the progress request id is the persisted user-message id.
@@ -1247,6 +1270,9 @@ async def _run_composer_turn(
                         provenance="post_compose",
                         session_operation_context=lease.context,
                         required_work=checkpoint_sql,
+                        expected_head=ExpectedStateHead(
+                            result.final_persisted_state_id if result.final_persisted_state_id is not None else compose_base_state_id
+                        ),
                     )
                 except BaseException:
                     checkpoint_projection.complete_owned()
@@ -1515,6 +1541,7 @@ async def _run_composer_turn(
                 SessionOperationFenceLost,
                 AsyncWorkerAdmissionTimeoutError,
                 ComposerTurnDeadlineExpired,
+                StaleComposeStateError,
                 asyncio.CancelledError,
             ) as exc:
                 post_provider_error = exc

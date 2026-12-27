@@ -7,6 +7,7 @@ operator, audit and retry obligations use actual production consumers.
 
 import asyncio
 import json
+import os
 from collections.abc import Mapping
 from contextlib import redirect_stderr
 from functools import partial
@@ -126,7 +127,8 @@ def _exercise_join_not_ready_inherited() -> None:
 def _exercise_join_departure_failure() -> None:
     from tests.unit.cli.test_refusal_causes import test_join_refusal_reports_departure_failure
 
-    with TemporaryDirectory() as temp_dir:
+    # The command starts in the checkout root; a ``.env`` there would be named on stderr.
+    with TemporaryDirectory() as temp_dir, patch.dict(os.environ, {"PYTHON_DOTENV_DISABLED": "1"}):
         test_join_refusal_reports_departure_failure(Path(temp_dir), "json", "SQLAlchemyError: departure unavailable")
         test_join_refusal_reports_departure_failure(Path(temp_dir), "console", "SQLAlchemyError: departure unavailable")
 
@@ -814,6 +816,31 @@ DIAGNOSTIC_CASES = (
             "buffered_token_count": (1, 5),
             "emitted_row_count": (0, 2),
         },
+    ),
+    # The routed half of ADR-014: the reason is its message plus the promised names.
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
+        "component",
+        (("Transform 'alpha_component'", "Transform 'alpha_component'"), ("Collector transform 'omega'", "Collector transform 'omega'")),
+    ),
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
+        "absent_fields",
+        ((("alpha_field",), "['alpha_field']"), (("omega_one", "omega_two"), "['omega_one', 'omega_two']")),
+    ),
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
+        "unnamed_field_count",
+        ((3, "3 field(s)"), (14, "14 field(s)")),
+    ),
+    _message_case(
+        errors.SchemaPromiseUnmetByRowViolation,
+        {"component": "Transform 'fixed'", "absent_fields": ("fixed_field",), "unnamed_field_count": 1, "several_inputs": False},
+        "several_inputs",
+        ((False, "the data brought none"), (True, "not every input row brought them")),
     ),
     *_structured_cases(
         errors.DeclaredOutputTypeViolation,

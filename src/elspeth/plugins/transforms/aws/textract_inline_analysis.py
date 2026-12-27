@@ -274,9 +274,10 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
     # field for ..." per their own config descriptions.
     output_naming_config_keys = frozenset({"text_field", "page_count_field", "metadata_field", "result_field"})
     name = "aws_textract_inline_analysis"
+    declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:36e5edd84d27d82d"
+    source_file_hash: str | None = "sha256:d82421c77026270b"
     config_model = AWSTextractInlineAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED

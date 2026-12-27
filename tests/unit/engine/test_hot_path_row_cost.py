@@ -99,19 +99,21 @@ def _bucket_pins(raw: str) -> dict[str, tuple[int, int]]:
     return pairs
 
 
+# The fixed part holds one read of run_sources at the end of a run: which sources
+# were not read to their end.
 _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (919, 124),
-                "commits": (98, 12),
+                "statements": (923, 124),
+                "commits": (99, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (135, 87),
                 "contracts.hashing.stable_hash": (48, 46),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 110 12
+BEGIN <expression> 111 12
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -150,7 +152,7 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 106 10
+PRAGMA query_only 108 10
 PRAGMA synchronous 15 4
 RELEASE <expression> 5 5
 SAVEPOINT <expression> 5 5
@@ -178,7 +180,7 @@ SELECT rows 1 1
 SELECT run_attributions 1 0
 SELECT run_coordination 2 0
 SELECT run_prompt_inputs 1 0
-SELECT run_sources 3 0
+SELECT run_sources 4 0
 SELECT run_start_admissions 9 2
 SELECT run_web_plugin_policy 1 0
 SELECT run_workers 5 0
@@ -212,15 +214,15 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (980, 524),
-                "commits": (107, 50),
+                "statements": (984, 524),
+                "commits": (108, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (143, 180),
                 "contracts.hashing.stable_hash": (52, 98),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 125 58
+BEGIN <expression> 126 58
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
@@ -264,7 +266,7 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 5 0
 PRAGMA journal_mode 5 0
-PRAGMA query_only 118 60
+PRAGMA query_only 120 60
 PRAGMA synchronous 15 13
 RELEASE <expression> 5 18
 SAVEPOINT <expression> 5 18
@@ -295,7 +297,7 @@ SELECT rows 1 7
 SELECT run_attributions 1 0
 SELECT run_coordination 2 0
 SELECT run_prompt_inputs 1 0
-SELECT run_sources 3 0
+SELECT run_sources 4 0
 SELECT run_start_admissions 9 6
 SELECT run_web_plugin_policy 1 0
 SELECT run_workers 5 2
@@ -332,8 +334,8 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (782, 95),
-                "commits": (98, 12),
+                "statements": (784, 95),
+                "commits": (99, 12),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (17, 15),
                 "contracts.hashing.canonical_json": (135, 87),
@@ -403,7 +405,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_attributions": (1, 0),
                 "SELECT run_coordination": (2, 0),
                 "SELECT run_prompt_inputs": (1, 0),
-                "SELECT run_sources": (3, 0),
+                "SELECT run_sources": (4, 0),
                 "SELECT run_start_admissions": (9, 2),
                 "SELECT run_web_plugin_policy": (1, 0),
                 "SELECT run_workers": (5, 0),
@@ -419,7 +421,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_work_items": (5, 8),
                 "SELECT tokens": (6, 1),
                 "SELECT validation_errors": (1, 0),
-                "SET <expression>": (71, 5),
+                "SET <expression>": (72, 5),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -438,8 +440,8 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (822, 391),
-                "commits": (107, 50),
+                "statements": (824, 391),
+                "commits": (108, 50),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (21, 27),
                 "contracts.hashing.canonical_json": (143, 180),
@@ -517,7 +519,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_attributions": (1, 0),
                 "SELECT run_coordination": (2, 0),
                 "SELECT run_prompt_inputs": (1, 0),
-                "SELECT run_sources": (3, 0),
+                "SELECT run_sources": (4, 0),
                 "SELECT run_start_admissions": (9, 6),
                 "SELECT run_web_plugin_policy": (1, 0),
                 "SELECT run_workers": (5, 2),
@@ -533,7 +535,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_work_items": (8, 33),
                 "SELECT tokens": (8, 14),
                 "SELECT validation_errors": (1, 0),
-                "SET <expression>": (77, 30),
+                "SET <expression>": (78, 30),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),

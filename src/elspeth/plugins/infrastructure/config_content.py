@@ -78,7 +78,7 @@ def reject_nonfinite_constant(value: str) -> None:
     Raises:
         ValueError: Always - these constants are not allowed
     """
-    raise ValueError(f"Non-standard JSON constant '{value}' not allowed. Use null for missing values, not NaN/Infinity.")
+    raise ValueError("Non-standard JSON constant not allowed. Use null for missing values, not NaN/Infinity.")
 
 
 def bounded_canonical_size(value: object, *, limit: int) -> int:

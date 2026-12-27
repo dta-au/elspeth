@@ -1462,6 +1462,7 @@ _WITHOUT_REPAIR_REASONS: Mapping[str, frozenset[str]] = {
             "empty_old",
             "hash_mismatch_inline_blob_content",
             "import_prompt_file_unverified",
+            "import_prompt_files_missing",
             "inline_blob_field_path_invalid",
             "inline_blob_id_invalid",
             "inline_blob_missing",

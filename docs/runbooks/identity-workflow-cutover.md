@@ -7,7 +7,7 @@ databases, and an administrator admits the people again there.
 
 The order is:
 
-1. Stop the service.
+1. [Finish work and export pipelines](../../CHANGELOG.md#before-stopping-0820), then stop all clients.
 2. Export the people, their roles and their approvers from the stopped old store.
 3. Leave the old stores as they are and set up new targets.
 4. Admit the people again in the new store.
@@ -39,12 +39,12 @@ put secrets or raw identity provider claims in this record.
 
 ## Export the people from the stopped old store
 
-Stop all writers first, and keep them stopped. Back up both databases with their
-payload folder as usual. The export only reads the old store. It writes three
+Stop all clients. Back up both databases, Web data, change journals and
+payloads together. The export only reads the old store. It writes three
 CSV files: the people, their unrevoked roles, and their unrevoked approver
 relationships. Keep the files with the same access controls as the databases.
 
-The files hold the administrator-entered `username` and `organisation_id`, so
+The files hold the stored `username` and `organisation_id`, so
 that you can restore them. Do not add raw claims, e-mail addresses or display
 names. A role that has expired but was not revoked is exported, so that its
 outcome can be recorded. Revoked roles and relationships are not exported; the
@@ -135,13 +135,15 @@ they are. Do not delete, change or restamp them. They keep the conversations,
 runs, approvals and audit records, and only the release that wrote them reads
 them. Keep that release available for as long as you need those records.
 
-Give the new release its own databases and an empty payload folder:
+Give the new release its own databases, Web data directory and empty payload
+folder. For managed SQLite follow the [managed installation](../../deploy/linux-systemd/README.md)
+instead of the ordinary VM steps. Enrol and set up accounts before starting Web.
 
 | Deployment | Old stores | New targets |
 | --- | --- | --- |
 | VM, SQLite | Stay in the old data and payload folders. | Create new folders and point the environment file at them, as described in [Upgrade validation: SQLite](ansible-ubuntu-deployment.md#upgrade-validation-sqlite). The first start creates the databases. |
-| VM, external PostgreSQL | Both databases and the data and payload folders stay. | The database owner creates two new databases. Create new data and payload folders as in steps 1 to 4 for SQLite, point the environment file at the new databases and folders, then follow [Initialize external schemas once](ansible-ubuntu-deployment.md#initialize-external-schemas-once). |
-| ECS/Fargate, PostgreSQL | Both databases and their payload directory stay. | Only a fresh deployment is supported. Its new databases are initialized in the [schema compatibility gate](aws-ecs-deployment.md#3-apply-the-schema-compatibility-gate). |
+| VM, external PostgreSQL | Both databases and the data and payload folders stay. | The database owner creates two new databases. Follow [Upgrade validation: external PostgreSQL](ansible-ubuntu-deployment.md#upgrade-validation-external-postgresql) to configure the new paths, initialize the schemas and start Web. |
+| ECS/Fargate, PostgreSQL | Both databases and their payload directory stay. | Only a fresh deployment is supported. Initialize the new databases in [step 8 of the cold install](aws-ecs-cold-install.md#8-initialize-schemas-then-prove-runtime-credentials). |
 | Azure Container Apps, PostgreSQL | Both databases and their payload share stay. | Only a fresh deployment is supported. Follow the [cold-install runbook](azure-container-apps-cold-install.md). |
 
 Kubernetes has no cutover procedure yet. Do not infer one from this table.
@@ -152,17 +154,22 @@ the end of the next section. The previous release must not open the new stores.
 
 ## Admit people again in the new store
 
-A new Sessions store has no people in it. Old browser sessions are refused, so
+A new Sessions store inherits no admissions. Old browser sessions are refused, so
 everyone signs in again. Saved Composer secrets, conversations, workflow
 requests, library entries and run history are not in the new stores.
 
 Use the commands and the administration API below. Do not insert people, roles,
 relationships or quotas with SQL.
 
+Verify subjects with the new provider. For ordinary local sign-in, create missing accounts with
+`elspeth composer users add USERNAME --data-dir NEW_DATA_DIR` as the service account.
+
 1. **Create the first administrator.** Choose a person from the export who was
    active, whose `kind` is `human`, and who had an `admin` role without a scope
-   that has not expired. Without such a person, the deployment owner names one;
-   record that as a new appointment. Run the command as the service account:
+   or expiry. Without such a person, the deployment owner names one and records
+   a new appointment. If setup already appointed that administrator, record the
+   identity and go to step 2. Otherwise run as the service account with the
+   new environment and the options described below.
 
    ```bash
    elspeth composer users bootstrap-admin PROVIDER SUBJECT \
@@ -181,13 +188,13 @@ relationships or quotas with SQL.
    exported person with `kind` `human` and `access_state` `active`, call
    `POST /api/auth/admin/identities` with `provider`, `subject`, `username`,
    `organisation_id` when it is not empty, `role: "none"` and a note. Record the
-   new `identity_id` next to the old one. Do not admit pending, disabled or
+   new `identity.identity_id` next to the old ID. Do not admit pending, disabled or
    service identities this way. A local account in a copied `auth.db` also needs
    this step: its password alone does not admit it.
 
-   If the call answers `identity_already_exists`, the person tried to sign in
-   before you admitted them. Find them with
-   `GET /api/auth/admin/identities?access_state=pending` and call
+   If the call answers `identity_already_exists`, verify the provider and subject.
+   Record an existing active identity. Only for a match in
+   `GET /api/auth/admin/identities?access_state=pending` call
    `POST /api/auth/admin/identities/{identity_id}/activate` with `role: "none"`
    and a note. This does not set an `organisation_id`; record the difference. To
    avoid it, admit everyone before you restore traffic.
@@ -195,20 +202,23 @@ relationships or quotas with SQL.
    `POST /api/auth/admin/roles` with the new `identity_id`, the `role`, a note,
    and `scope` and `expires_at` when they are not empty. Never extend an expiry.
    If it has passed, skip the role and record it as `lapsed`. The first
-   administrator already has `admin`. One person cannot hold `admin` together
+   administrator already has `admin`. Skip that grant. One account cannot hold `admin` together
    with `user`, `approver`, `reviewer` or `curator`, so an administrator who
-   builds pipelines needs a second account with the role `user`.
+   builds pipelines needs a second account with the deployment-wide role `user`.
+   Restore approved quota overrides with `POST /api/workflow/quota/identities/{identity_id}`
+   for each `dimension` (`tokens` or `storage`) and its decimal string `value`.
 4. **Restore the approvers.** For each exported relationship whose two people
    you admitted, call `POST /api/auth/admin/relationships` with the new
    `from_identity_id` and `to_identity_id`, the `relationship_type`, a note, and
    `effective_from` and `effective_until` when they are not empty. The `from`
-   person must hold an active `approver` role, and a person has one default
+   person must hold an active `approver` role, and a person has at most one default
    approver. The relationship suggests an approver. It does not limit who may
-   decide: any active person with the role `approver`, other than the author, may
+   decide. Any active person with deployment-wide `approver`, other than the author, may
    decide an open request.
 5. **Compare and record.** List people, roles and relationships with
    `GET /api/auth/admin/identities?access_state=active`,
-   `GET /api/auth/admin/roles` and `GET /api/auth/admin/relationships`. Compare
+   `GET /api/auth/admin/roles` and `GET /api/auth/admin/relationships`. Page through
+   each list by increasing `offset` by `limit` (default 50) until a short page. Compare
    `username`, `organisation_id`, scope, expiry and time window with the export.
    Save three completed files beside the export:
    `identity-mapping.<window>.csv` with the new ID, or empty for a person left

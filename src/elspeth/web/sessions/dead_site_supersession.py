@@ -88,7 +88,7 @@ def supersede_dead_site_pending_interpretation_events(
     head advance in the same transaction.
     """
     from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_review
-    from elspeth.web.sessions.pending_interpretation import _reviewed_content_identity
+    from elspeth.web.sessions.pending_interpretation import StoredDraft, _reviewed_content_identity
 
     pending_rows = connection.execute(
         select(interpretation_events_table)
@@ -101,12 +101,13 @@ def supersede_dead_site_pending_interpretation_events(
     state_record = build_state_record()
     if type(state_record) is not CompositionStateRecord:
         raise TypeError("dead-site supersession requires an exact CompositionStateRecord head")
+    head = StoredDraft(state_record)
 
     def _extinguished_site_error(kind: InterpretationKind, affected_node_id: str, user_term: str) -> str | None:
         """Return the derivation error when the new head extinguished the site, else None."""
         try:
             _reviewed_content_identity(
-                state_record,
+                head,
                 kind=kind,
                 affected_node_id=affected_node_id,
                 user_term=user_term,

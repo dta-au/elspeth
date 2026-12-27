@@ -9,7 +9,7 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 55)
+## Current Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 56)
 
 Sessions epoch 85 records the version of the credential check as 3 and stores
 advisor checkpoint records without `email_redactions`. Epoch 84 records the
@@ -22,8 +22,8 @@ ELSPETH refuses Sessions stores from earlier releases and epoch-80,
 epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds. Preserve
 each old store with its compatible application. Provision a new epoch-85
 Sessions store.
-There is no migration. Preserve epoch-51, epoch-52, epoch-53 and epoch-54 Landscape stores and
-finish pending exports with the earlier application. Use a separate epoch-55
+There is no migration. Preserve epoch-51, epoch-52, epoch-53, epoch-54 and epoch-55 Landscape stores and
+finish pending exports with the earlier application. Use a separate epoch-56
 Landscape target and an empty payload directory for staging. Keep each
 previous payload store with its original database. Drain and isolate old
 and new deployments.
@@ -69,10 +69,14 @@ store automatically.
 1. Identify the configured session and Landscape targets without printing
    credentials. Preserve existing stores and their sidecars; do not run any
    historical reset procedure below.
-2. If either target is unsupported, stop admission and leave it unchanged.
-   Keep the compatible prior application available for existing users, or
-   configure a separately allocated new target for the candidate. Do not
-   restamp, repair missing schema objects, or run migrations on the old store.
+2. From 0.8.20, [finish work and export pipelines](../../CHANGELOG.md#before-stopping-0820)
+   before shutdown. Stop all clients and back up both databases, payloads,
+   change journals and Web data together. Keep them with the old application.
+   Move from Sessions 79 to 85 and Landscape 51 to 56 on fresh targets.
+   Choose a new Web data directory and a separate empty or absent payload
+   directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
+   enrol with database files and sidecars absent before writes, account setup or startup.
+   For external PostgreSQL [initialize the schemas and run the runtime doctor](../../CHANGELOG.md#web-and-composer).
 3. After separately authorized initialization of new targets or successful
    admission of existing compatible stores, verify their schema identities.
    For existing SQLite files, use read-only probes so an incorrect path cannot
@@ -80,19 +84,18 @@ store automatically.
 
 ```bash
 sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 85 (== SESSION_SCHEMA_EPOCH)
-sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 55 (== SQLITE_SCHEMA_EPOCH)
+sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 56 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-85/Landscape-epoch-55 result for the candidate. On a
+Record the session-epoch-85/Landscape-epoch-56 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.
 Do not reset an existing user's tutorial or data to perform this verification.
 
-All remaining cutovers and procedures below are historical reference. Their
-reset, deletion, and recreation instructions are not applicable to this
-candidate or to existing/user stores under the current preservation policy.
+The procedures of earlier releases below are kept as a record and must not be
+run for this upgrade — their reset, deletion, and recreation instructions are not applicable.
 
 ## Prior Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)
 

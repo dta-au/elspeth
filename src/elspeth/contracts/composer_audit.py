@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, final
+from typing import Any, Final, Literal, NamedTuple, NotRequired, Protocol, TypedDict, final
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -334,6 +334,20 @@ class PrivateToolAuthoring:
             raise TypeError("private authoring canonical payloads must be exact strings or absent")
 
 
+class CanonicalArguments(NamedTuple):
+    """The arguments of one call as its record keeps them, replaced only as a whole.
+
+    ``arguments`` sorts its keys. The authority pair keeps the declared order
+    of sources and merge branches, which is part of a pipeline; only
+    ``set_pipeline`` has it.
+    """
+
+    arguments_canonical: str
+    arguments_hash: str
+    authority_arguments_canonical: str | None = None
+    authority_arguments_hash: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class ComposerToolInvocation:
     """One composer tool dispatch as recorded for audit.
@@ -532,9 +546,8 @@ class ComposerToolRecorder(Protocol):
     Implementations:
 
     - Standalone MCP: writes one JSONL line per invocation to a per-session
-      events sidecar (``{scratch}/{session_id}.events.jsonl``). When the
-      session_id is unresolved (the very first ``new_session`` call), the
-      recorder buffers in memory and flushes on first resolution.
+      events sidecar (``{scratch}/{session_id}.events.jsonl``) or directly to
+      ``{scratch}/sessionless.events.jsonl`` for calls without a session.
     - Web composer: in-memory buffer consumed by compose-loop processing,
       route drains. P4 commits redacted
       response/state/rejection evidence inside the loop; already persisted

@@ -15,16 +15,21 @@ from elspeth.core import templates
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP
 from elspeth.core.config import MAX_IN_MEMORY_PIPELINE_YAML_BYTES
 
+_MODULE_CACHES = (
+    templates._validate_bounded_jinja_source,
+    templates._cached_jinja2_field_usage,
+    templates._cached_jinja2_context_fields,
+    templates._cached_template_uses_whole_row,
+)
+
 
 @pytest.fixture(autouse=True)
 def clear_analysis_caches():
-    templates._validate_bounded_jinja_source.cache_clear()
-    templates._cached_jinja2_field_usage.cache_clear()
-    templates._cached_jinja2_context_fields.cache_clear()
+    for cache in _MODULE_CACHES:
+        cache.cache_clear()
     yield
-    templates._validate_bounded_jinja_source.cache_clear()
-    templates._cached_jinja2_field_usage.cache_clear()
-    templates._cached_jinja2_context_fields.cache_clear()
+    for cache in _MODULE_CACHES:
+        cache.cache_clear()
 
 
 def test_repeated_analysis_reuses_immutable_results_without_reparsing(monkeypatch):
@@ -79,7 +84,19 @@ def test_context_analysis_cache_keys_on_namespace_and_row_attribute():
     assert templates._cached_jinja2_context_fields.cache_info().hits == 1
 
 
-@pytest.mark.parametrize("wrapper", ["field", "context"])
+def test_the_whole_row_answer_is_reused_per_text_and_row_attribute(monkeypatch):
+    factory = Mock(wraps=templates._create_field_extraction_environment)
+    monkeypatch.setattr(templates, "_create_field_extraction_environment", factory)
+    text = "{{ row.name }} {{ row.source_row | tojson }}"
+    for _ in range(2):
+        assert not templates.template_uses_whole_row(text)
+        assert templates.template_uses_whole_row(text, row_attribute="source_row")
+        assert templates.template_uses_whole_row("{{ row | tojson }}")
+    assert factory.call_count == 3
+    assert templates._cached_template_uses_whole_row.cache_info().hits == 3
+
+
+@pytest.mark.parametrize("wrapper", ["field", "context", "whole-row"])
 @pytest.mark.parametrize(
     ("text", "limit"),
     [
@@ -93,6 +110,11 @@ def test_source_admission_runs_before_any_analysis_cache_lookup(monkeypatch, wra
 
         def analyse() -> object:
             return templates.extract_jinja2_field_usage(text)
+    elif wrapper == "whole-row":
+        cache = templates._cached_template_uses_whole_row
+
+        def analyse() -> object:
+            return templates.template_uses_whole_row(text)
     else:
         cache = templates._cached_jinja2_context_fields
 
@@ -109,9 +131,9 @@ def test_source_admission_runs_before_any_analysis_cache_lookup(monkeypatch, wra
     assert cache.cache_info() == warm
 
 
-def test_all_three_caches_share_the_sized_entry_bound():
+def test_all_four_caches_share_the_sized_entry_bound():
     assert templates._TEMPLATE_ANALYSIS_CACHE_ENTRIES == 8192
-    for cache in (templates._validate_bounded_jinja_source, templates._cached_jinja2_field_usage, templates._cached_jinja2_context_fields):
+    for cache in _MODULE_CACHES:
         assert cache.cache_info().maxsize == templates._TEMPLATE_ANALYSIS_CACHE_ENTRIES
 
 
@@ -217,15 +239,12 @@ def _isolated(budget_bytes: int, *, max_entries: int = templates._TEMPLATE_ANALY
     return budget, validate, field, context
 
 
-_MODULE_CACHES = (templates._validate_bounded_jinja_source, templates._cached_jinja2_field_usage, templates._cached_jinja2_context_fields)
-
-
-def test_all_three_caches_report_one_shared_byte_budget():
+def test_all_four_caches_report_one_shared_byte_budget():
     assert {cache.cache_info().maxbytes for cache in _MODULE_CACHES} == {templates._TEMPLATE_ANALYSIS_BUDGET_BYTES}
     templates.extract_jinja2_field_usage("{{ row.name }}")
     shared = _ledger_total(templates._TEMPLATE_ANALYSIS_BUDGET)
     assert shared > 0
-    assert [cache.cache_info().currbytes for cache in _MODULE_CACHES] == [shared, shared, shared]
+    assert [cache.cache_info().currbytes for cache in _MODULE_CACHES] == [shared] * 4
 
 
 def test_a_walk_of_400_templates_of_8_kib_hits_on_every_second_pass_call():
@@ -263,12 +282,12 @@ def test_the_shared_budget_holds_two_worst_case_walks_of_the_largest_pipeline():
     """Sizing evidence for the constant, read from the live caps so it follows them when they move.
 
     A pipeline's template text is at most its file text plus its inline YAML, stored at up to 4 bytes per
-    character and counted once; each of the three caches may hold its full entry bound of ordinary entries
+    character and counted once; each of the four caches may hold its full entry bound of ordinary entries
     (bookkeeping plus a field set of a few names, ~0.75 KiB measured).
     """
     worst_text = 4 * (BLOB_INLINE_AGGREGATE_BYTE_CAP + MAX_IN_MEMORY_PIPELINE_YAML_BYTES)
     ordinary_entry = templates._TEMPLATE_ANALYSIS_ENTRY_OVERHEAD_BYTES + 256
-    worst_walk = worst_text + 3 * templates._TEMPLATE_ANALYSIS_CACHE_ENTRIES * ordinary_entry
+    worst_walk = worst_text + 4 * templates._TEMPLATE_ANALYSIS_CACHE_ENTRIES * ordinary_entry
     assert 2 * worst_walk <= templates._TEMPLATE_ANALYSIS_BUDGET_BYTES
     assert templates._TEMPLATE_ANALYSIS_BUDGET.max_bytes == templates._TEMPLATE_ANALYSIS_BUDGET_BYTES
 

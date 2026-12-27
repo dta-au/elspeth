@@ -8,7 +8,7 @@ from dataclasses import replace
 from hashlib import sha256
 from typing import Annotated, Any, Final, Literal, TypedDict, cast
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictFloat, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
@@ -95,10 +95,9 @@ from elspeth.web.composer.tools._common import (
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
 from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
 from elspeth.web.composer.tools.blobs import (
-    PROMPT_UNCHANGED_NODE_IDS_KEY,
-    PROMPT_UNCHANGED_NOTE_KEY,
     _file_inject_node_option_error,
     _llm_authored_inline_prompt_surface_error,
+    _prompt_and_reviews_unchanged,
     _PromptReplacement,
     _structured_prompt_template_refusal,
     _whole_prompt_text_replacement,
@@ -212,6 +211,13 @@ class _SetMetadataArgumentsModel(BaseModel):
     patch: _SetMetadataPatchModel
 
     model_config = ConfigDict(extra="forbid")
+
+
+class _NodeNotesPayload(TypedDict, total=False):
+    server_owned_metadata_note: str
+    superseded_review_ids: list[str]
+    prompt_unchanged_node_ids: list[str]
+    prompt_unchanged_note: str
 
 
 class _TransformPolicyCapabilityPayload(TypedDict):
@@ -734,6 +740,8 @@ _SET_METADATA_DECLARATION = ToolDeclaration(
 def _execute_upsert_queue_node(
     validated: _UpsertNodeArgumentsModel,
     state: CompositionState,
+    *,
+    turn_start: CompositionState | None,
 ) -> ToolResult:
     """Insert/update a canonical structural queue node.
 
@@ -783,7 +791,10 @@ def _execute_upsert_queue_node(
             state, contract_error, error_code="queue_config_invalid", rejected_component=f"node:{validated.id}"
         )
 
-    new_state = state.with_node(node)
+    # A queue can stand where a step with a decision stood; the draft then notes that decision.
+    new_state = _reconcile_graph_mutation_reviews(state, state.with_node(node), turn_start=turn_start)
+    if isinstance(new_state, ToolResult):
+        return new_state
     affected = {validated.id}
     for edge in new_state.edges:
         if edge.from_node == validated.id or edge.to_node == validated.id:
@@ -881,13 +892,13 @@ def _execute_upsert_node(
     # stored prompt (see _whole_prompt_text_replacement). Every refusal below
     # still returns the untouched ``state``, and reviews reconcile against it.
     replacement: _PromptReplacement | None = None
-    prompt_unchanged_node_ids: tuple[str, ...] = ()
+    resent_prompt: NodeSpec | None = None
     if plugin == "llm" and existing_node is not None and existing_node.plugin == "llm":
         # The stored prompt's own text replaces nothing, whatever the parts key says.
         kept_options = _written_options_keeping_an_unchanged_prompt(existing_node.options, node_options, merge_patch=False)
         if kept_options is not None:
             node_options = kept_options
-            prompt_unchanged_node_ids = (node_id,)
+            resent_prompt = existing_node
         replacement = _whole_prompt_text_replacement(existing_node.options, node_options)
     if replacement is not None:
         # A stored row that is already non-canonical is refused first, so the
@@ -897,7 +908,12 @@ def _execute_upsert_node(
             return _saved_graph_rejection_result(
                 state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref
             )
-        node_options = _written_options_for_prompt_replacement(node_options, replacement)
+        assert existing_node is not None
+        node_options, conflict = _written_options_for_prompt_replacement(node_options, existing_node.options)
+        if conflict is not None:
+            return _saved_graph_rejection_result(
+                state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
+            )
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,
@@ -931,6 +947,7 @@ def _execute_upsert_node(
         return _execute_upsert_queue_node(
             validated.model_copy(update={"options": dict(review_options)}),
             state,
+            turn_start=context.turn_start_state,
         )
     credential_error = _saved_graph_credential_wiring_contract_failure(
         state,
@@ -1109,18 +1126,17 @@ def _execute_upsert_node(
     affected = _node_affected_ids(new_state, node_id)
 
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo)
-    data: dict[str, JsonValue] = {}
+    data: _NodeNotesPayload = {}
     if echo_note is not None:
         data["server_owned_metadata_note"] = echo_note
     if replacement is not None and replacement.superseded_review_ids:
         # The replaced prompt's vague-term reviews, named so the model can tell
         # the user which definitions no longer apply.
         data["superseded_review_ids"] = list(replacement.superseded_review_ids)
-    if prompt_unchanged_node_ids:
-        # The write carried the stored prompt's own text without its parts, so
-        # the stored prompt structure and reviews were kept.
-        data[PROMPT_UNCHANGED_NODE_IDS_KEY] = list(prompt_unchanged_node_ids)
-        data[PROMPT_UNCHANGED_NOTE_KEY] = PROMPT_UNCHANGED_NOTE
+    if resent_prompt is not None:
+        reconciled_node = next(candidate for candidate in new_state.nodes if candidate.id == node_id)
+        if _prompt_and_reviews_unchanged(resent_prompt, reconciled_node):
+            data.update(_NodeNotesPayload(prompt_unchanged_node_ids=[node_id], prompt_unchanged_note=PROMPT_UNCHANGED_NOTE))
     return _mutation_result(new_state, affected, data=data or None)
 
 
@@ -2335,10 +2351,8 @@ def _apply_guarded_node_option_patch(
     # reconcile against it.
     # The stored prompt's own text replaces nothing, whatever the parts key says.
     kept_patch = _written_options_keeping_an_unchanged_prompt(current.options, patch, merge_patch=True) if current.plugin == "llm" else None
-    prompt_unchanged_node_ids: tuple[str, ...] = ()
     if kept_patch is not None:
         patch = kept_patch
-        prompt_unchanged_node_ids = (node_id,)
     replacement = _whole_prompt_text_replacement(current.options, patch) if current.plugin == "llm" else None
     if replacement is not None:
         # A stored row that is already non-canonical is refused first, so the
@@ -2348,6 +2362,11 @@ def _apply_guarded_node_option_patch(
             return _saved_graph_rejection_result(
                 state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref
             )
+    patch = _canonicalize_authored_interpretation_requirements(
+        patch,
+        component_id=node_id,
+        existing_options=current.options,
+    )
     base_options = replacement.base_options if replacement is not None else current.options
     structured_error = _structured_prompt_template_refusal(node_id, base_options, patch) if current.plugin == "llm" else None
     if structured_error is not None:
@@ -2357,11 +2376,6 @@ def _apply_guarded_node_option_patch(
             error_code="prompt_template_parts_required",
             rejected_component=node_ref,
         )
-    patch = _canonicalize_authored_interpretation_requirements(
-        patch,
-        component_id=node_id,
-        existing_options=current.options,
-    )
     omitted_queries = (
         _queries_omitted_by_patch(current.options["queries"], patch["queries"])
         if "queries" in patch and "queries" in current.options
@@ -2375,7 +2389,11 @@ def _apply_guarded_node_option_patch(
             rejected_component=node_ref,
         )
     if replacement is not None:
-        patch = _written_options_for_prompt_replacement(patch, replacement)
+        patch, conflict = _written_options_for_prompt_replacement(patch, current.options)
+        if conflict is not None:
+            return _saved_graph_rejection_result(
+                state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
+            )
     new_options: Mapping[str, Any] = _apply_merge_patch(base_options, dict(patch))
     new_options = _options_with_default_llm_reviews(
         node_id=node_id,
@@ -2539,18 +2557,15 @@ def _apply_guarded_node_option_patch(
             rejected_component=None,
         )
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo)
-    data: dict[str, JsonValue] = {}
+    data: _NodeNotesPayload = {}
     if echo_note is not None:
         data["server_owned_metadata_note"] = echo_note
     if replacement is not None and replacement.superseded_review_ids:
         # The replaced prompt's vague-term reviews, named so the model can tell
         # the user which definitions no longer apply.
         data["superseded_review_ids"] = list(replacement.superseded_review_ids)
-    if prompt_unchanged_node_ids:
-        # The patch carried the stored prompt's own text with a null parts key,
-        # so the stored prompt structure and reviews were kept.
-        data[PROMPT_UNCHANGED_NODE_IDS_KEY] = list(prompt_unchanged_node_ids)
-        data[PROMPT_UNCHANGED_NOTE_KEY] = PROMPT_UNCHANGED_NOTE
+    if kept_patch is not None and _prompt_and_reviews_unchanged(current, reconciled_node):
+        data.update(_NodeNotesPayload(prompt_unchanged_node_ids=[node_id], prompt_unchanged_note=PROMPT_UNCHANGED_NOTE))
     return _mutation_result(new_state, (node_id,), data=data or None)
 
 

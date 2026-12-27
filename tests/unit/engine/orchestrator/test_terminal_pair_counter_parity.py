@@ -27,6 +27,7 @@ from elspeth.contracts.audit import TokenOutcome
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.results import FailureInfo
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape.rejected_rows import RefusedFailedRows
 from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.counter_classification import (
@@ -44,11 +45,12 @@ _SINK = "output"
 
 # Counter fields the table governs. rows_processed and structural failure counts
 # are query-derived in the audit path (distinct source rows / FAILED coalesce
-# node_states), never per-record increments, so they are outside the table.
+# node_states), never per-record increments, so they are outside the table. A
+# source that was cut short is a fact of its lifecycle, not of any token.
 _TABLE_GOVERNED_FIELDS = tuple(
     f.name
     for f in fields(ExecutionCounters)
-    if f.name not in ("rows_processed", "rows_coalesce_failed", "collector_groups_failed", "routed_destinations")
+    if f.name not in ("rows_processed", "rows_coalesce_failed", "collector_groups_failed", "routed_destinations", "sources_cut_short")
 )
 
 
@@ -121,6 +123,9 @@ class _FakeRunStatusProjection:
 
     def count_refused_failed_rows(self, run_id: str) -> RefusedFailedRows:
         return RefusedFailedRows(on_fallback=0, rejected_by_source=0)
+
+    def sources_cut_short(self, run_id: str) -> tuple[SourceCutShort, ...]:
+        return ()
 
 
 @dataclass(frozen=True, slots=True)

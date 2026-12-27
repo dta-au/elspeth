@@ -21,6 +21,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.blobs.service import _inline_custody_directory_fds
+from elspeth.web.interpretation_state import multi_query_prompt_surface_from_options, prompt_request_items_from_options
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -34,6 +35,7 @@ from elspeth.web.sessions.prompt_file_review import (
     PromptFileReviewHttpCode,
     PromptFileReviewStale,
     PromptReviewSnapshot,
+    _replace_surface_slot,
     _surface_slots,
     prompt_file_binding_paths,
     resolve_prompt_review_snapshot,
@@ -298,11 +300,7 @@ def record_prompt_file_approval(
             .limit(1)
         ).scalar_one_or_none()
         if pending_card is not None:
-            requirements = options["interpretation_requirements"] if "interpretation_requirements" in options else ()
-            if any(requirement["status"] == "pending" and requirement["kind"] == "vague_term" for requirement in requirements) or any(
-                path != request.field_path and value is not None for path, value in _surface_slots(options)
-            ):
-                raise PromptFileApprovalStale()
+            _require_file_only_review(options, request.field_path, selected.text)
     approval_id = uuid4()
     conn.execute(
         insert(prompt_file_approvals_table).values(
@@ -593,7 +591,27 @@ class PromptFileReviewCardPending(PromptFileApprovalStale):
         self.only_inline_text = only_inline_text
 
 
-def editor_save_settles_pending_card(conn: Connection, *, state: CompositionStateRecord, node_id: str, field_path: str) -> bool:
+def _require_file_only_review(options: Mapping[str, Any], field_path: str, text: str) -> None:
+    """The file editor can settle only the request it shows in full."""
+    unseen = [value for path, value in _surface_slots(options) if path != field_path and value is not None]
+    if unseen:
+        raise PromptFileReviewCardPending(only_inline_text=all(type(value) is str for value in unseen))
+    requirements = options["interpretation_requirements"] if "interpretation_requirements" in options else ()
+    if any(row["status"] == "pending" and row["kind"] == "vague_term" for row in requirements):
+        raise PromptFileReviewCardPending(only_inline_text=True)
+    surface = multi_query_prompt_surface_from_options(options)
+    if surface is not None and (surface.ordered or len(surface.queries) != 1 or surface.query_settings[0].input_fields != ()):
+        raise PromptFileReviewCardPending(only_inline_text=True)
+    # A file marker alone cannot tell whether the text reads the whole row.
+    # With no named fields, judge the actual text the editor is saving.
+    reviewed = deep_thaw(dict(options))
+    if "required_input_fields" in reviewed and reviewed["required_input_fields"] == []:
+        _replace_surface_slot(reviewed, field_path, text)
+    if prompt_request_items_from_options(reviewed):
+        raise PromptFileReviewCardPending(only_inline_text=True)
+
+
+def editor_save_settles_pending_card(conn: Connection, *, state: CompositionStateRecord, node_id: str, field_path: str, text: str) -> bool:
     """Whether a prompt card is pending on the node and this save may settle it.
 
     The editor shows one file. With a card pending, the save stands in for the
@@ -616,9 +634,7 @@ def editor_save_settles_pending_card(conn: Connection, *, state: CompositionStat
     if pending_card is None:
         return False
     options = next(node["options"] for node in state.nodes or () if node["id"] == node_id)
-    unseen = [value for path, value in _surface_slots(options) if path != field_path and value is not None]
-    if unseen:
-        raise PromptFileReviewCardPending(only_inline_text=all(type(value) is str for value in unseen))
+    _require_file_only_review(options, field_path, text)
     return True
 
 

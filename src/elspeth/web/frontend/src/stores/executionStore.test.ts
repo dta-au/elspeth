@@ -785,6 +785,63 @@ describe("executionStore.execute", () => {
     expect(state.error).toBe(driftDetail);
   });
 
+  it("returns the run refusal while the open decisions are still loading", async () => {
+    const { executePipeline, listInterpretationEvents } = await import("@/api/client");
+    const pending = deferred<InterpretationEvent[]>();
+    vi.mocked(listInterpretationEvents).mockReturnValueOnce(pending.promise);
+    vi.mocked(executePipeline).mockRejectedValueOnce({
+      status: 422, detail: "Review the open cards.", error_type: "interpretation_placeholder_unresolved",
+    });
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(listInterpretationEvents).toHaveBeenCalledWith("session-1", "all");
+    expect(useExecutionStore.getState().isExecuting).toBe(false);
+    expect(useExecutionStore.getState().error).toBe("Review the open cards.");
+    pending.resolve([]);
+    await vi.waitFor(() => expect(useInterpretationEventsStore.getState().pendingBySession["session-1"]).toEqual({}));
+  });
+
+  it("keeps the refusal and known cards when the background request fails", async () => {
+    const { executePipeline, listInterpretationEvents } = await import("@/api/client");
+    const launch = deferred<Awaited<ReturnType<typeof executePipeline>>>();
+    vi.mocked(executePipeline).mockReturnValueOnce(launch.promise);
+    vi.mocked(listInterpretationEvents).mockRejectedValueOnce(new Error("Offline"));
+    const attempt = useExecutionStore.getState().execute("session-1");
+    const card = makeInterpretationEvent({ session_id: "session-1" });
+    useInterpretationEventsStore.getState().addPendingEvent("session-1", card);
+    launch.reject({ status: 422, detail: "Review the open cards.", error_type: "interpretation_placeholder_unresolved" });
+    expect(await attempt).toBeNull();
+    await vi.waitFor(() => expect(useInterpretationEventsStore.getState().refreshFailedBySession["session-1"]).toBe(true));
+    expect(useExecutionStore.getState().error).toBe("Review the open cards.");
+    expect(useInterpretationEventsStore.getState().pendingBySession["session-1"]).toEqual({ [card.id]: card });
+  });
+
+  it("fetches the open cards when the server refuses a run because of an open decision", async () => {
+    const { executePipeline, listInterpretationEvents } = await import("@/api/client");
+    const refusal = "Unresolved interpretation review(s). Decide on the open cards, then run the pipeline again.";
+    vi.mocked(executePipeline).mockRejectedValueOnce({
+      status: 422,
+      detail: refusal,
+      error_type: "interpretation_placeholder_unresolved",
+    });
+    const card = makeInterpretationEvent({
+      session_id: "session-1",
+      kind: "pipeline_decision",
+      user_term: "prompt_injection_shield_recommendation",
+    });
+    vi.mocked(listInterpretationEvents).mockResolvedValueOnce([card]);
+    useInterpretationEventsStore.setState({ optedOutBySession: { "session-1": true } });
+
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(useExecutionStore.getState().error).toBe(refusal);
+    await vi.waitFor(() => {
+      expect(useInterpretationEventsStore.getState().pendingBySession["session-1"]).toEqual({ [card.id]: card });
+    });
+
+    // The card now stops the next attempt on the page, before any request.
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(executePipeline).toHaveBeenCalledTimes(1);
+  });
+
   it.each([undefined, "future_conflict"])("preserves a non-run conflict detail (%s)", async (errorType) => {
     const { executePipeline } = await import("@/api/client");
     vi.mocked(executePipeline).mockRejectedValue({
@@ -1639,13 +1696,20 @@ describe("executionStore WebSocket lifecycle", () => {
     useExecutionStore.getState().connectWebSocket("run-1");
     const handlers = (connectToRun as ReturnType<typeof vi.fn>).mock.calls[0][2];
 
+    const since = "2026-04-26T05:31:00.000Z";
+    handlers.onWaiting(since);
+    expect(useExecutionStore.getState().auditWaitSince).toBe(since);
+
     handlers.onDisconnected();
     expect(useExecutionStore.getState().wsDisconnected).toBe(true);
+    // Nobody knows while the connection is lost. The new one says it again.
+    expect(useExecutionStore.getState().auditWaitSince).toBeNull();
 
     handlers.onConnected();
     expect(useExecutionStore.getState().wsDisconnected).toBe(false);
 
     handlers.onDisconnected();
+    handlers.onWaiting(since);
     const progressEvent: RunEvent = {
       run_id: "run-1",
       timestamp: "2026-04-26T05:32:00.000Z",
@@ -1661,6 +1725,15 @@ describe("executionStore WebSocket lifecycle", () => {
     };
     handlers.onProgress(progressEvent, progressEvent.data);
     expect(useExecutionStore.getState().wsDisconnected).toBe(false);
+    // The server says when the wait ends. An event does not.
+    expect(useExecutionStore.getState().auditWaitSince).toBe(since);
+    handlers.onWaiting(null);
+    expect(useExecutionStore.getState().auditWaitSince).toBeNull();
+
+    // The run is still live, but this connection was replaced.
+    useExecutionStore.getState().connectWebSocket("run-1");
+    handlers.onWaiting(since);
+    expect(useExecutionStore.getState().auditWaitSince).toBeNull();
   });
 
   it("surfaces run-unavailable websocket closes without leaving reconnect state active", () => {
@@ -2517,7 +2590,7 @@ describe("executionStore loadRuns degraded-path reconciliation", () => {
     useSessionStore.setState({ activeSessionId: "session-1" } as never);
   });
 
-  function inFlightProgress(): RunProgress {
+  function inFlightProgress() {
     return {
       source_rows_processed: 2,
       tokens_succeeded: 1,
@@ -2529,8 +2602,84 @@ describe("executionStore loadRuns degraded-path reconciliation", () => {
       accounting: null,
       recent_errors: [],
       status: "running",
-    };
+    } satisfies RunProgress;
   }
+
+  it.each(["failed", "cancelled"] as const)(
+    "clears all live figures on %s, then uses the final accounting even after a duplicate event",
+    async (status) => {
+      const { fetchRuns } = await import("@/api/client");
+      const pending = deferred<Run[]>();
+      vi.mocked(fetchRuns).mockReturnValueOnce(pending.promise);
+      vi.mocked(connectToRun).mockReturnValue({ close: vi.fn() });
+      const snapshot = makeAccounting();
+      useExecutionStore.setState({
+        runs: [makeRun({ accounting: snapshot })],
+        activeRunId: "run-1", activeRunSessionId: "session-1",
+        progress: {
+          ...inFlightProgress(), accounting: snapshot, tokens_failed: 1,
+          tokens_quarantined: 1, tokens_routed_success: 1, tokens_routed_failure: 1,
+        },
+      });
+      useExecutionStore.getState().connectWebSocket("run-1");
+      const handlers = vi.mocked(connectToRun).mock.calls[0][2];
+      const send = () => {
+        const envelope = { run_id: "run-1", timestamp: "2026-04-26T05:32:08.000Z" };
+        if (status === "failed") {
+          const data = { status, detail: "Processing stopped.", node_id: null };
+          handlers.onFailed({ ...envelope, event_type: status, data }, data);
+        } else {
+          const data = {
+            status, source_rows_processed: 3, tokens_succeeded: 1, tokens_failed: 1,
+            tokens_quarantined: 0, tokens_routed_success: 1, tokens_routed_failure: 0,
+          };
+          handlers.onCancelled({ ...envelope, event_type: status, data }, data);
+        }
+      };
+      send();
+      expect(useExecutionStore.getState().progress).toMatchObject({
+        status, accounting: null, source_rows_processed: null, tokens_succeeded: null, tokens_failed: null,
+        tokens_quarantined: null, tokens_routed_success: null, tokens_routed_failure: null,
+      });
+      expect(useExecutionStore.getState().runs[0].accounting).toBeNull();
+      const accounting = makeAccounting({
+        tokens: { ...snapshot.tokens, succeeded: 9320, failed: 3 },
+        routing: { routed_success: 4, routed_failure: 2, quarantined: 1, discarded: 0 },
+      });
+      const final = makeRun({ status, accounting, error: status === "failed" ? "Processing stopped." : null });
+      pending.resolve([final]);
+      await pending.promise;
+      const expected = {
+        status, accounting, source_rows_processed: 1, tokens_succeeded: 9320, tokens_failed: 3,
+        tokens_quarantined: 1, tokens_routed_success: 4, tokens_routed_failure: 2,
+      };
+      expect(useExecutionStore.getState().progress).toMatchObject(expected);
+      vi.mocked(fetchRuns).mockResolvedValueOnce([final]);
+      send();
+      expect(useExecutionStore.getState().progress).toMatchObject(expected);
+    },
+  );
+
+  it("removes live figures on a terminal cancel response without accounting", async () => {
+    const { cancelRun, fetchRuns } = await import("@/api/client");
+    const pending = deferred<Run[]>();
+    vi.mocked(fetchRuns).mockReturnValueOnce(pending.promise);
+    vi.mocked(cancelRun).mockResolvedValueOnce({ status: "cancelled", cancel_requested: false });
+    useExecutionStore.setState({
+      runs: [makeRun({ accounting: makeAccounting() })], activeRunId: "run-1", activeRunSessionId: "session-1",
+      progress: { ...inFlightProgress(), accounting: makeAccounting() },
+    });
+    await useExecutionStore.getState().cancel("run-1");
+    expect(useExecutionStore.getState().progress).toMatchObject({
+      status: "cancelled", source_rows_processed: null, accounting: null,
+    });
+    expect(useExecutionStore.getState().runs[0].accounting).toBeNull();
+    pending.resolve([makeRun({ status: "cancelled", accounting: makeAccounting() })]);
+    await pending.promise;
+    expect(useExecutionStore.getState().progress).toMatchObject({
+      status: "cancelled", source_rows_processed: 1, tokens_succeeded: 9323,
+    });
+  });
 
   it("moves queued progress forward when the active run row is running", async () => {
     const { fetchRuns } = await import("@/api/client");
@@ -2644,6 +2793,7 @@ describe("executionStore loadRuns degraded-path reconciliation", () => {
     expect(state.progress?.status).toBe("completed_with_failures");
     expect(state.progress?.cancel_requested).toBe(false);
     expect(state.progress?.accounting).toEqual(terminalRow.accounting);
+    expect(state.progress).toMatchObject({ source_rows_processed: 1, tokens_succeeded: 9323 });
   });
 
   it("stamps the launch session on the degraded outcome, not the currently active session", async () => {
@@ -2827,6 +2977,7 @@ describe("executionStore run publication ordering", () => {
     expect(useExecutionStore.getState().runs[0].accounting).toBeNull();
     expect(useExecutionStore.getState().runs[0].accounting_corruption?.violations).toEqual(["closure"]);
     expect(useExecutionStore.getState().progress?.accounting).toBeNull();
+    expect(useExecutionStore.getState().progress?.source_rows_processed).toBeNull();
   });
 
   it("keeps a terminal run when an older cancellation acknowledgement arrives", async () => {
@@ -3570,6 +3721,7 @@ describe("executionStore progress events advance live accounting", () => {
     handlers.onError(errorEvent, errorEvent.data);
 
     const state = useExecutionStore.getState();
+    expect(state.progress?.source_rows_processed).toBeNull();
     expect(state.runs[0]).toMatchObject({
       accounting: makeAccounting(),
     });

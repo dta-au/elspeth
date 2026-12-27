@@ -18,7 +18,7 @@ Tier-1 writers themselves: ``RecorderFactory.data_flow.create_row_with_token`` /
 ``TokenSchedulerRepository.enqueue_ready`` + ``claim_ready`` for its LEASED
 journal row — the exact rows the engine writes before a hard kill. Two
 columns are flipped to the engine's own crash-classification values
-(``run_sources.lifecycle_state='loaded'`` — the completed-iteration value —
+(``run_sources.lifecycle_state='exhausted'`` — the completed-iteration value —
 and ``runs.status=FAILED``). The resume side is then driven exclusively
 through the public production path with an injected deterministic MockClock
 (no sleeps, no monkeypatching of code under test).
@@ -754,15 +754,15 @@ def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock, *, db: Land
     # The engine recorded 'interrupted' for the source because the shutdown
     # was requested before the iterator reported StopIteration. At the simulated
     # kill instant the source HAD fully completed iteration, so flip the one
-    # column to the engine's own completed-iteration value ('loaded' — the
+    # column to the engine's own completed-iteration value ('exhausted' — the
     # same value finalize_source_iteration records, and the value resume.py's
-    # SOURCE_COMPLETE_LIFECYCLE_STATES accepts). FAILED is what the failure
+    # SOURCE_DELIVERS_NO_MORE_STATES accepts). FAILED is what the failure
     # ceremony records when the process dies abnormally.
     with db.engine.begin() as conn:
         conn.execute(
             run_sources_table.update()
             .where(run_sources_table.c.run_id == run_id, run_sources_table.c.source_name == "primary")
-            .values(lifecycle_state="loaded")
+            .values(lifecycle_state="exhausted")
         )
         conn.execute(runs_table.update().where(runs_table.c.run_id == run_id).values(status=RunStatus.FAILED))
 

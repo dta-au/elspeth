@@ -2206,6 +2206,36 @@ def test_query_field_invalid_value_is_row_error_before_dns(mock_ctx: PluginConte
     assert result.status == "error"
 
 
+@pytest.mark.parametrize(
+    ("url", "query", "query_fields", "accepted"),
+    [
+        ("https://api.example.org/countries", {"code": "US"}, {}, True),
+        ("https://api.example.org/countries", {}, {"code": "country"}, True),
+        ("https://api.example.org/run", {"code": "aB3-" * 13 + "xy" + "=="}, {}, False),
+        ("https://app.azurewebsites.net/api/run", {"code": "US"}, {}, False),
+        ("https://app.azurewebsites.net/api/run", {}, {"code": "country"}, False),
+        ("https://api.example.org/run", {"jwt": "value"}, {}, False),
+        (None, {"code": "US"}, {}, True),
+        (None, {"code": "aB3-" * 13 + "xy" + "=="}, {}, False),
+    ],
+    ids=["code", "row_code", "function_key", "function_host", "row_code_function_host", "jwt", "row_url", "function_key_row_url"],
+)
+def test_the_query_options_take_a_code_but_no_key(
+    url: str | None, query: dict[str, str], query_fields: dict[str, str], accepted: bool
+) -> None:
+    options = _make_basic_transform_options() | {"query": query, "query_fields": query_fields}
+    if url is not None:
+        del options["url_field"]
+        options["url"] = url
+    if accepted:
+        WebScrapeTransform(options)
+        return
+    with pytest.raises(PluginConfigError) as refused:
+        WebScrapeTransform(options)
+    assert "must not carry credentials; a fixed key belongs in url" in str(refused.value)
+    assert "aB3-" not in "".join(traceback.format_exception(refused.value))
+
+
 def test_query_options_reject_sensitive_names_and_duplicate_bindings() -> None:
     options = _make_basic_transform_options()
     options["query_fields"] = {"token": "company_query"}

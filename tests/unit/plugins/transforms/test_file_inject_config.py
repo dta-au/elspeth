@@ -344,7 +344,7 @@ def test_parse_error_names_the_content_source() -> None:
     ("content", "fragment"),
     [
         ('{"a": NaN}', "NaN"),
-        ('{"a": -Infinity}', "-Infinity"),
+        ('{"a": -Infinity}', "not NaN/Infinity"),
         ('{"a": 1e999}', "finite"),
         ('{"a": 1, "a": 2}', "duplicate JSON object member 'a'"),
     ],

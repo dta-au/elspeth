@@ -471,9 +471,10 @@ class BlobJSONExpand(BaseTransform, TimeBoundedCall):
     # only because that name is not in the classifier's vocabulary.
     output_naming_config_keys = frozenset({"record_index_field", "fields"})
     name = "blob_json_expand"
+    declares_all_new_fields = True
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:e87baf0e0191ae14"
+    source_file_hash: str | None = "sha256:ba3a9bef45fb969e"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
@@ -864,7 +865,7 @@ class BlobJSONExpand(BaseTransform, TimeBoundedCall):
             )
 
         try:
-            text = body.decode(decoding_codec(self._encoding))
+            text = body.decode(decoding_codec(self._encoding, body))
         except UnicodeDecodeError as exc:
             raise _BlobJSONParseError(
                 TransformErrorReason(

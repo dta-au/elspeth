@@ -1936,7 +1936,8 @@ _EXPECTED_STATE_HASHES = {
     # which changes the node options and the staged review draft with them.
     # Control: the same fixture without the system_prompt, on the tree without
     # the rule, reproduces the previous pin 55dd9ee6… exactly.
-    "structured_llm": "41792a2289fccefe64c8e91a8709d3504ea67ba6acce4d0690ae1c056d6ff145",
+    # The pending card shows the query input binding, typed answer fields and provider enforcement.
+    "structured_llm": "4c861637f584b9b3a78c6cafc71acd245f8fb11c7e3845cfe7a9d6099d713c0e",
     "multi_output": "a8e0698429a06efa22423ebc37033b585f1b6cdc225eb2501b4d69ee6b67ad8a",
 }
 

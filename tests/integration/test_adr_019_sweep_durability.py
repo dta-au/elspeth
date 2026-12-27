@@ -382,7 +382,7 @@ def _setup_adr019_failed_resume_run(
                 source_node_id=source_nid,
                 source_name="primary",
                 plugin_name=source.name,
-                lifecycle_state="loaded",
+                lifecycle_state="exhausted",
                 config_hash=fake_sha256("test"),
                 schema_json=json.dumps({"properties": {"value": {"type": "integer"}}, "required": ["value"]}),
                 schema_contract_json=audit_record.to_json(),

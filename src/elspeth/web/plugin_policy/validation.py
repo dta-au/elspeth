@@ -28,6 +28,7 @@ from elspeth.web.plugin_policy.coverage import (
     _source_component_id,
     _stable_source_items,
     control_coverage_findings,
+    direct_queue_sources_text,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig
@@ -381,9 +382,10 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
     on_error edge writes rows to a sink without passing the control, so it is
     an independent output path.
 
-    There is exactly ONE authoring repair. A transform's ``on_error`` may only
-    name a sink or the literal ``discard`` (``core/dag/builder.py:1108``,
-    mirrored at ``web/composer/state.py:1060``), and ``on_error`` is mandatory
+    The repair to name is ``discard``. A transform's ``on_error`` may name a
+    sink, the literal ``discard`` or, on a branch, the ``coalesce`` or
+    ``row_union`` that closes it, where the row ends as with ``discard``
+    (rule 9 in ``core/dag/builder.py``). ``on_error`` is mandatory
     (``transform_missing_on_error``) — so no control transform can sit on an
     error branch. Do NOT offer interposing the control on the error branch: the
     graph rejects that edge (``transform_on_error_unknown_sink`` at the composer
@@ -421,7 +423,7 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             "content hash. Failed rows cannot be kept in a quarantine sink while this control "
             f"is required; {REQUIRED_CONTROL_MODE_FACT}"
         )
-    elif coverage.reason == "input_fields_unprovable":
+    elif coverage.reason == "input_fields_unprovable" and not coverage.open_way:
         if coverage.scanned_fields:
             message = (
                 f"Node '{coverage.component_id}' has a required '{coverage.capability.value}' "
@@ -452,7 +454,9 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
                 f" It reads row fields {_field_set(coverage.protected_fields)}, while the nearest "
                 f"upstream control scans {_field_set(coverage.scanned_fields)}."
             )
-    suggestion = _CONTROL_COVERAGE_SUGGESTIONS[coverage.reason]
+    message += direct_queue_sources_text(coverage.direct_queue_sources)
+    # A way past the control is a matter of wiring, whatever the fields say.
+    suggestion = _CONTROL_COVERAGE_SUGGESTIONS["input_not_dominated" if coverage.open_way else coverage.reason]
     if coverage.reason == "input_not_dominated" and coverage.protected_fields and coverage.scanned_fields:
         # Both field sets are populated only when a control provably dominates
         # the input (coverage.py decides that with the credit walk itself), so

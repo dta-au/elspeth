@@ -12,11 +12,23 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from elspeth.contracts.errors import PluginContractViolation
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.results import ArtifactDescriptor
+
+
+class OutputRefusalKind(StrEnum):
+    """Value-free reasons an output can refuse one row."""
+
+    WRONG_TYPE = "output_type_mismatch"
+    MISSING_FIELD = "output_missing_field"
+    SCHEMA = "output_schema_mismatch"
+    ENCODING = "output_encoding_failed"
+    CONSTRAINT = "output_constraint_failed"
+    REJECTED = "output_rejected"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,9 +47,17 @@ class RowDiversion:
     row_index: int
     reason: str
     row_data: Mapping[str, Any]
+    kind: OutputRefusalKind = OutputRefusalKind.REJECTED
+    type_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         require_int(self.row_index, "row_index", min_value=0)
+        if not isinstance(self.kind, OutputRefusalKind):
+            raise PluginContractViolation("A row diversion requires an OutputRefusalKind")
+        if type(self.type_fields) is not tuple or any(type(name) is not str for name in self.type_fields):
+            raise PluginContractViolation("A row diversion requires a tuple of field names")
+        if self.type_fields and self.kind is not OutputRefusalKind.WRONG_TYPE:
+            raise PluginContractViolation("Only wrong-type refusals can name mistyped fields")
         freeze_fields(self, "row_data")
 
 

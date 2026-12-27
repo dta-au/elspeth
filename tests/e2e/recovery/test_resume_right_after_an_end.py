@@ -35,7 +35,7 @@ from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.errors import GracefulShutdownError, RunMembershipLostError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.rate_limit import RateLimitPolicy
-from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
+from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, check_publication_wait
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_workers_table, runs_table, scheduler_events_table, token_work_items_table
@@ -49,7 +49,6 @@ from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrai
 from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sinks import _local_file_effects
-from elspeth.plugins.sinks._local_file_effects import LocalFileLockTimeout
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.e2e.recovery.test_follower_eof_convergence import join_as_follower
 from tests.fixtures.landscape import expire_leader_seat
@@ -77,13 +76,12 @@ def _pipeline(root: Path, purpose: SinkEffectExecutionPurpose = SinkEffectExecut
 
 def _shorten_the_waits(patch: pytest.MonkeyPatch) -> None:
     """Shorten what a resume waits for, but not the item leases, which keep their 300 seconds."""
-    init, lock = SinkEffectCoordinator.__init__, _local_file_effects._bounded_lock
+    init = SinkEffectCoordinator.__init__
 
     def short_effect_lease(self: SinkEffectCoordinator, *args: Any, **kwargs: Any) -> None:
         init(self, *args, **{"lease_ttl": timedelta(seconds=1), "poll_interval": 0.02, **kwargs})
 
     patch.setattr(SinkEffectCoordinator, "__init__", short_effect_lease)
-    patch.setattr(_local_file_effects, "_bounded_lock", lambda path, seconds: lock(path, min(seconds, 0.2)))
     patch.setattr(leader_follower_drain, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.5)
 
 
@@ -92,11 +90,22 @@ def short_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     _shorten_the_waits(monkeypatch)
 
 
+class _WriteFailed(RuntimeError):
+    """An injected error while waiting to write the output."""
+
+
 @contextmanager
 def _output_locked(root: Path) -> Iterator[None]:
-    """Hold the lock of the output, as another process that writes it does."""
+    """Fail the write once it has reached the busy lock, leaving the rows for a resume."""
+
+    def fail_wait(*, acquired: bool) -> None:
+        check_publication_wait(acquired=acquired)
+        if not acquired:
+            raise _WriteFailed
+
     root.mkdir(parents=True, exist_ok=True)
-    with (root / ".out.jsonl.elspeth.lock").open("a+b") as handle:
+    with (root / ".out.jsonl.elspeth.lock").open("a+b") as handle, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(_local_file_effects, "check_publication_wait", fail_wait)
         os.fchmod(handle.fileno(), 0o600)
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
@@ -133,7 +142,7 @@ def _finish(root: Path) -> None:
 def _end_a_run_with_its_rows_waiting(root: Path) -> None:
     env = _pipeline(root)
     try:
-        with _output_locked(root), pytest.raises(LocalFileLockTimeout):
+        with _output_locked(root), pytest.raises(_WriteFailed):
             _run(env, Event())
         assert _status(env) == "failed"
     finally:
@@ -146,7 +155,7 @@ def test_two_retries_right_after_an_error_each_take_every_row(tmp_path: Path) ->
     with _output_locked(tmp_path):
         for _ in range(2):
             with _resumed(tmp_path) as env:
-                with pytest.raises(LocalFileLockTimeout):
+                with pytest.raises(_WriteFailed):
                     _resume(env)
                 # The resume that ended had taken all rows, and their leases have time left.
                 assert len(_leased(env)) == len(_DOCS)
@@ -619,7 +628,7 @@ def test_a_resume_right_after_a_resume_that_was_stopped_in_its_wait_takes_every_
 def test_the_row_of_a_living_joined_worker_neither_extends_nor_starts_the_wait(tmp_path: Path) -> None:
     """A joined worker has a row of the open write itself, at a step before the output, with 300 seconds on its lease."""
     _end_a_run_with_its_rows_waiting(tmp_path)
-    with _output_locked(tmp_path), _resumed(tmp_path) as env, pytest.raises(LocalFileLockTimeout):
+    with _output_locked(tmp_path), _resumed(tmp_path) as env, pytest.raises(_WriteFailed):
         _resume(env)
     with _resumed(tmp_path) as env, _resumed(tmp_path) as peer:
         db, run_id = env["db"], _run_id(env)

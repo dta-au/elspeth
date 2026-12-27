@@ -30,6 +30,9 @@ from typer.testing import CliRunner
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.cli import _close_orchestrator_resources, app, bootstrap_and_run
+from elspeth.contracts import RunStatus
+from elspeth.contracts.run_result import RunResult
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from tests.unit.cli.test_signed_export_fresh_preflight import _export_settings
 
@@ -87,6 +90,18 @@ class _FakeContextManager:
 
     def __exit__(self, *_exc_info: object) -> bool:
         return False
+
+
+def _run_result() -> RunResult:
+    return RunResult(
+        run_id="run-1",
+        status=RunStatus.COMPLETED,
+        rows_processed=1,
+        rows_succeeded=1,
+        rows_failed=0,
+        rows_routed_success=0,
+        rows_routed_failure=0,
+    )
 
 
 def _interactive_config() -> SimpleNamespace:
@@ -180,7 +195,7 @@ def test_interactive_pipeline_failure_is_not_masked_by_db_close_failure():
     with _patched_interactive_execution(db, ValueError("pipeline failed")), pytest.raises(ValueError, match="pipeline failed"):
         _execute_pipeline_with_instances(
             _interactive_config(),
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -190,11 +205,11 @@ def test_interactive_success_propagates_db_close_failure():
     from elspeth.cli import _execute_pipeline_with_instances
 
     db = _CloseRaises(RuntimeError("close failed"))
-    run_result = SimpleNamespace(run_id="run-1", status="completed", rows_processed=1)
+    run_result = _run_result()
     with _patched_interactive_execution(db, run_result), pytest.raises(RuntimeError, match="close failed"):
         _execute_pipeline_with_instances(
             _interactive_config(),
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -203,7 +218,7 @@ def test_cli_runtime_threads_audit_export_store_resources_to_orchestrator() -> N
     from elspeth.cli import _execute_pipeline_with_instances
 
     db = _CloseOk()
-    run_result = SimpleNamespace(run_id="run-1", status="completed", rows_processed=1)
+    run_result = _run_result()
     config = _interactive_config()
     config.landscape.export = SimpleNamespace(enabled=True)
     content_store = object()
@@ -217,7 +232,7 @@ def test_cli_runtime_threads_audit_export_store_resources_to_orchestrator() -> N
     ):
         _execute_pipeline_with_instances(
             config,
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -229,14 +244,14 @@ def test_cli_runtime_requires_the_landscape_export_contract() -> None:
     from elspeth.cli import _execute_pipeline_with_instances
 
     db = _CloseOk()
-    run_result = SimpleNamespace(run_id="run-1", status="completed", rows_processed=1)
+    run_result = _run_result()
     config = _interactive_config()
     del config.landscape.export
 
     with _patched_interactive_execution(db, run_result), pytest.raises(AttributeError, match="export"):
         _execute_pipeline_with_instances(
             config,
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 

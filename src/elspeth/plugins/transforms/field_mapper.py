@@ -326,10 +326,11 @@ class FieldMapper(BaseTransform):
     """
 
     name = "field_mapper"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     preserves_input_values = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f5cdf485b6e06808"
+    source_file_hash: str | None = "sha256:5f5c90c53a3bbb06"
     config_model = FieldMapperConfig
     usage_when_to_use: str = (
         "Use to rename, select, or drop known row fields into a stable downstream shape, including "

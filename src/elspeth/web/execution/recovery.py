@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from itertools import batched
+from itertools import batched, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -115,8 +115,7 @@ class RecoveryObservation:
     admission_prepared: bool = False
     # The epoch of the run's newest leadership; None when none is recorded.
     leader_epoch: int | None = None
-    # Whether the run advanced during its last ``RESUME_LEADER_EPOCH_CEILING``
-    # leaderships. Asked only of a run that can go on and has had that many.
+    # False only after 20 leaderships without progress. A gap of at least a day resets the count.
     advances: bool = True
     # Whether the run wrote rows to an output. Asked only of an interrupted run,
     # whose user is told that a new run writes those rows again.
@@ -129,10 +128,10 @@ class RecoveryObservation:
 # restart) and every later leadership of any kind adds one, a continuation
 # that is then refused included. An ordinary run sees a handful at most: one
 # for each server restart, crash or lost session lease while it is in flight.
-# A run that had 20 leaderships in a row without advancing only repeats the
-# work that was in flight; it is settled so its user can run it again. A long
-# run that is interrupted often still gets further each time, and goes on.
+# Twenty consecutive leaderships without progress end the run. A gap of at
+# least a day resets the count, even if earlier retries spanned several days.
 RESUME_LEADER_EPOCH_CEILING = 20
+_RESUME_LEADERSHIP_GAP = timedelta(days=1)
 
 # The states a work item reaches once and that repeating its in-flight work
 # does not reach again: held for a batch or join, waiting for its sink, done.
@@ -276,7 +275,7 @@ def _rows_reached_an_output(conn: Connection, run_id: str) -> bool:
 
 
 def _advanced_in_the_last_leaderships(conn: Connection, run_id: str, leaderships: int) -> bool:
-    """Whether the run advanced since the ``leaderships``-th newest time its engine seat was taken.
+    """Whether progress or a gap between leaderships rules out a recovery loop.
 
     A run advances when a token gets its final outcome, or arrives for the
     first time at a node's batch or join, at its sink, or at its end. Each
@@ -288,15 +287,15 @@ def _advanced_in_the_last_leaderships(conn: Connection, run_id: str, leaderships
     be strictly later. A run with fewer leaderships on record has all of its
     history within them.
     """
-    taken = conn.execute(
+    acquisitions = conn.scalars(
         select(run_coordination_events_table.c.recorded_at)
         .where(run_coordination_events_table.c.run_id == run_id, run_coordination_events_table.c.event_type == "leader_acquire")
         .order_by(run_coordination_events_table.c.seq.desc())
-        .offset(leaderships - 1)
-        .limit(1)
-    ).scalar_one_or_none()
-    if taken is None:
+        .limit(leaderships)
+    ).all()
+    if len(acquisitions) < leaderships or any(newer - older >= _RESUME_LEADERSHIP_GAP for newer, older in pairwise(acquisitions)):
         return True
+    taken = acquisitions[-1]
     ended = select(token_outcomes_table.c.outcome_id).where(
         token_outcomes_table.c.run_id == run_id,
         token_outcomes_table.c.completed == 1,
@@ -482,7 +481,13 @@ def project_terminal(
     if stored_failure_detail and run.status == "failed":
         error = run.error
     else:
-        error = "Recovered authoritative failed Landscape run" if status == "failed" else None
+        # What was not read is in no count, so the run says it, as an uninterrupted one does.
+        cut_short = " ".join(accounting.sources_cut_short)
+        recovered = "Recovered authoritative failed Landscape run"
+        if status == "failed":
+            error = f"{recovered}: {cut_short}" if cut_short else recovered
+        else:
+            error = cut_short or None
     counters = {
         "rows_processed": accounting.source.rows_processed,
         "rows_succeeded": accounting.tokens.succeeded,

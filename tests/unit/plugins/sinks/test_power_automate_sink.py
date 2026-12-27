@@ -209,6 +209,7 @@ def test_sticky_rejection_after_response_loss_diverts_exact_member() -> None:
     assert result.diverted_ordinals == (1,)
     assert result.evidence["diversion_attribution"][0]["ordinal"] == 1
     assert sink._get_diversions()[0].row_index == 1
+    assert sink._get_diversions()[0].kind.value == "output_schema_mismatch"
 
 
 def test_missing_attempt_authority_refuses() -> None:

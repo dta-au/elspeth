@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from elspeth.contracts.sink import SinkWriteTarget
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.config_base import APPEND_OUTPUT_COLLISION_POLICIES, OutputCollisionPolicy
 
 
@@ -65,7 +66,7 @@ def resolve_output_collision_path(
         return path
 
     if collision_policy == "fail_if_exists":
-        if path.exists():
+        if stat_if_present(path) is not None:
             raise FileExistsError(f"Output path already exists: {path}. Choose a different path or use collision_policy='auto_increment'.")
         return path
 
@@ -77,7 +78,7 @@ def resolve_output_collision_path(
 
 def next_available_output_path(path: Path) -> Path:
     """Return ``path`` if free, otherwise ``stem-N`` in the same directory."""
-    if not path.exists():
+    if stat_if_present(path) is None:
         return path
 
     suffix = "".join(path.suffixes)
@@ -88,7 +89,7 @@ def next_available_output_path(path: Path) -> Path:
 
     for index in range(1, 10_000):
         candidate = path.with_name(f"{stem}-{index}{suffix}")
-        if not candidate.exists():
+        if stat_if_present(candidate) is None:
             return candidate
 
     raise FileExistsError(f"No free output path found near {path}.")

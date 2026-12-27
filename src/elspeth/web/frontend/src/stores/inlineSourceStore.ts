@@ -17,12 +17,15 @@ import type {
   InlineSourceProvenance,
   InlineSourceSummary,
 } from "@/types/api";
+import { leadingCharacters, messageCharacters } from "@/lib/messageLength";
 import { parseCsvRows } from "@/utils/contentStructure";
 
 const INLINE_SOURCE_PREVIEW_CHARS = 1024;
 const CONTENT_TYPE_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
-const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true });
+// Keeps a leading byte order mark: the server counts it as a character.
+const TEXT_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const BYTE_ORDER_MARK = "\uFEFF";
 
 interface InlineSourceProjectionInput {
   metadata: BlobMetadata;
@@ -79,6 +82,10 @@ async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
     .join("");
 }
 
+function withoutByteOrderMark(text: string): string {
+  return text.startsWith(BYTE_ORDER_MARK) ? text.slice(1) : text;
+}
+
 export function deriveInlineSourceRowCount(
   mimeType: string,
   text: string,
@@ -125,13 +132,17 @@ export async function projectInlineSourceSummary({
     );
   }
 
-  const contentText = TEXT_DECODER.decode(contentBytes);
+  const storedText = TEXT_DECODER.decode(contentBytes);
+  const shownText = leadingCharacters(storedText, INLINE_SOURCE_PREVIEW_CHARS);
   return {
     blobId: metadata.id,
     filename: metadata.filename,
     mimeType: metadata.mime_type,
-    contentPreview: contentText.slice(0, INLINE_SOURCE_PREVIEW_CHARS),
-    rowCount: deriveInlineSourceRowCount(metadata.mime_type, contentText),
+    contentPreview: withoutByteOrderMark(shownText),
+    previewCut: shownText === storedText
+      ? null
+      : { shownChars: INLINE_SOURCE_PREVIEW_CHARS, totalChars: messageCharacters(storedText) },
+    rowCount: deriveInlineSourceRowCount(metadata.mime_type, withoutByteOrderMark(storedText)),
     contentHash: metadata.content_hash,
     provenance: toProvenance(metadata.creation_modality),
   };

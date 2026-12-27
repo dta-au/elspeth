@@ -4,9 +4,8 @@
 // Phase 5b Task 3 of 18b-phase-5b-frontend.md.  Holds the local projection
 // of interpretation-event state for the LLM-interpretation review surface.
 // Wraps the API client (api/client.ts Phase 5b.18b.2 methods) and updates
-// store state atomically on success.  Errors from the API surface as
-// rejected promises and DO NOT mutate the store (the wire write didn't
-// happen, so the local projection must not pretend it did).
+// store state atomically on success. Failed loads report their status
+// separately and leave the current cards and counts in place.
 //
 // Three slices of state per session:
 //
@@ -29,11 +28,10 @@
 //     remains canonical for the readiness gauge.
 //
 //  3. optedOutBySession[sid] — boolean
-//     Mirror of sessions.interpretation_review_disabled.  When true,
-//     pending events for that session are cleared (the UX is
-//     "interpretations silenced from now on for this session"); the
-//     backend may still hold pending DB rows but they're no longer
-//     surfaced.
+//     Mirror of sessions.interpretation_review_disabled.  Opting out
+//     clears the cards on the page. The server settles most reviews of
+//     such a session itself; a card it still lists as pending waits for
+//     the user and blocks the run, so a later refresh shows it.
 //
 // Wire validation belongs at the API boundary; TypeScript annotations
 // alone do not validate responses. This store consumes the declared event
@@ -44,7 +42,7 @@
 // would be redundant duplication of audit truth.
 // ============================================================================
 
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
 import * as api from "@/api/client";
 import type { CompositionState } from "@/types/api";
 import type {
@@ -100,8 +98,10 @@ export function selectApprovedInterpretations(
 }
 
 interface InterpretationEventsState {
-  /** Shared request ownership for both snapshot endpoints; reset clears it. */
+  /** Both snapshot endpoints share a session lifetime and request order. */
   refreshRequestBySession: Record<string, symbol>;
+  refreshOrderBySession: Record<string, { started: number; applied: number }>;
+  refreshFailedBySession: Record<string, boolean>;
   /** Every terminal choice suppresses cards, including uncounted retirements. */
   terminalIdsBySession: Record<string, ReadonlySet<string>>;
   /**
@@ -162,6 +162,7 @@ interface InterpretationEventsState {
    * Used on session load to bootstrap the per-session view in one round-trip.
    */
   refreshAll: (sessionId: string) => Promise<void>;
+  refreshInBackground: (sessionId: string) => void;
 
   /**
    * Resolve an interpretation event.
@@ -301,6 +302,61 @@ export function interpretationMutationInFlight(
   return false;
 }
 
+// A pending card received inline during a read survives that read. Cards
+// delivered by another read are covered by the newer successful snapshot.
+const inlineCards = new WeakSet<InterpretationEvent>();
+
+async function loadSnapshot(
+  set: StoreApi<InterpretationEventsState>["setState"],
+  get: StoreApi<InterpretationEventsState>["getState"],
+  sessionId: string,
+  status: "all" | "pending",
+) {
+  const start = get();
+  const pendingAtStart = start.pendingBySession[sessionId] ?? {};
+  const lifetime = start.refreshRequestBySession[sessionId] ?? Symbol();
+  const prior = start.refreshOrderBySession[sessionId];
+  const request = (prior?.started ?? 0) + 1;
+  set({
+    refreshRequestBySession: { ...start.refreshRequestBySession, [sessionId]: lifetime },
+    refreshOrderBySession: {
+      ...start.refreshOrderBySession,
+      [sessionId]: { started: request, applied: prior?.applied ?? 0 },
+    },
+  });
+  let events: InterpretationEvent[];
+  try {
+    events = await api.listInterpretationEvents(sessionId, status);
+  } catch (error) {
+    const state = get();
+    if (
+      status === "all" &&
+      state.refreshRequestBySession[sessionId] === lifetime &&
+      state.refreshOrderBySession[sessionId].started === request
+    ) {
+      set({ refreshFailedBySession: { ...state.refreshFailedBySession, [sessionId]: true } });
+    }
+    throw error;
+  }
+
+  // Only a successful response retires earlier reads. A store reset
+  // invalidates all outstanding requests, even for the same session.
+  function accept(state: InterpretationEventsState) {
+    if (state.refreshRequestBySession[sessionId] !== lifetime) return null;
+    const order = state.refreshOrderBySession[sessionId];
+    if (order.applied >= request) return null;
+    return {
+      refreshOrderBySession: { ...state.refreshOrderBySession, [sessionId]: { ...order, applied: request } },
+      // An earlier list may lack the card the failed newest request was for,
+      // so only the newest request takes the notice away.
+      refreshFailedBySession: order.started === request
+        ? { ...state.refreshFailedBySession, [sessionId]: false }
+        : state.refreshFailedBySession,
+    };
+  }
+  return { events, accept, pendingAtStart };
+}
+
 // ── Store ────────────────────────────────────────────────────────────────────
 
 export const useInterpretationEventsStore = create<InterpretationEventsState>(
@@ -310,53 +366,46 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
     resolvedBySession: {},
     optedOutBySession: {},
     refreshRequestBySession: {},
+    refreshOrderBySession: {},
+    refreshFailedBySession: {},
     terminalIdsBySession: {},
     mutationRequests: new Map(),
 
     async refreshPending(sessionId: string) {
-      const request = Symbol();
-      const pendingAtStart = get().pendingBySession[sessionId] ?? {};
-      set((state) => ({
-        refreshRequestBySession: {
-          ...state.refreshRequestBySession,
-          [sessionId]: request,
-        },
-      }));
       // The API client returns InterpretationEvent[] (envelope already
       // unwrapped).  Project into the {eventId: event} map.
-      const events = await api.listInterpretationEvents(sessionId, "pending");
+      const { events, accept, pendingAtStart } = await loadSnapshot(set, get, sessionId, "pending");
       const map: Record<string, InterpretationEvent> = {};
       for (const event of events) {
         map[event.id] = event;
       }
       set((state) => {
-        if (state.refreshRequestBySession[sessionId] !== request) return state;
+        const refresh = accept(state);
+        if (!refresh) return state;
         for (const [id, event] of Object.entries(state.pendingBySession[sessionId] ?? {})) {
-          if (pendingAtStart[id] !== event) map[id] = event;
+          if (pendingAtStart[id] !== event && inlineCards.has(event)) map[id] = event;
         }
         const terminalIds = state.terminalIdsBySession[sessionId];
         for (const id of Object.keys(map)) {
           if (terminalIds?.has(id)) delete map[id];
         }
         return {
+          ...refresh,
           pendingBySession: {
             ...state.pendingBySession,
-            [sessionId]: state.optedOutBySession[sessionId] ? {} : map,
+            [sessionId]: map,
           },
         };
       });
     },
 
+    refreshInBackground(sessionId) {
+      // loadSnapshot reports the failure on the page. Awaited calls still reject.
+      void get().refreshAll(sessionId).catch(() => undefined);
+    },
+
     async refreshAll(sessionId: string) {
-      const request = Symbol();
-      const pendingAtStart = get().pendingBySession[sessionId] ?? {};
-      set((state) => ({
-        refreshRequestBySession: {
-          ...state.refreshRequestBySession,
-          [sessionId]: request,
-        },
-      }));
-      const events = await api.listInterpretationEvents(sessionId, "all");
+      const { events, accept, pendingAtStart } = await loadSnapshot(set, get, sessionId, "all");
       const pendingMap: Record<string, InterpretationEvent> = {};
       // Resolved-event list for the Phase 6B NarrativeResults overlay.
       // Preserves API order (chronological); the consumer (NarrativeResults)
@@ -383,7 +432,8 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         // if needed.
       }
       set((state) => {
-        if (state.refreshRequestBySession[sessionId] !== request) return state;
+        const refresh = accept(state);
+        if (!refresh) return state;
         const terminalIds = new Set(state.terminalIdsBySession[sessionId]);
         for (const event of events) {
           if (event.choice !== "pending") terminalIds.add(event.id);
@@ -421,7 +471,7 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         // Inline compose receipts received after the GET began are absent
         // from its snapshot. Preserve them, unless a terminal row retires them.
         for (const [id, event] of Object.entries(state.pendingBySession[sessionId] ?? {})) {
-          if (pendingAtStart[id] !== event) pendingMap[id] = event;
+          if (pendingAtStart[id] !== event && inlineCards.has(event)) pendingMap[id] = event;
         }
         for (const [id, event] of Object.entries(pendingMap)) {
           if (!terminalIds.has(id)) {
@@ -432,13 +482,14 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         const optedOut =
           optedOutFromHistory || state.optedOutBySession[sessionId] === true;
         return {
+          ...refresh,
           terminalIdsBySession: {
             ...state.terminalIdsBySession,
             [sessionId]: terminalIds,
           },
           pendingBySession: {
             ...state.pendingBySession,
-            [sessionId]: optedOut ? {} : nextPending,
+            [sessionId]: nextPending,
           },
           resolvedCountBySession: {
             ...state.resolvedCountBySession,
@@ -541,6 +592,7 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
     },
 
     async optOut(sessionId: string) {
+      if (get().optedOutBySession[sessionId]) return;
       // Register request custody; API errors leave event projections untouched.
       const request = Symbol();
       set((state) => ({
@@ -557,12 +609,14 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
 
       set((state) => {
         if (!state.mutationRequests.has(request)) return state;
+        const mutationRequests = withoutMutationRequest(state.mutationRequests, request);
+        if (state.optedOutBySession[sessionId]) return { mutationRequests };
         return {
-          mutationRequests: withoutMutationRequest(state.mutationRequests, request),
+          mutationRequests,
           optedOutBySession: { ...state.optedOutBySession, [sessionId]: true },
-          // Clear pending events for the session — the UX is "interpretations
-          // silenced from now on". The backend may still hold pending rows
-          // in the DB; the panel owns the lazy opt-out summary fetch.
+          // Clear the cards of the session: the next message settles most of
+          // them. What the server still lists after that is shown again; the
+          // panel owns the lazy opt-out summary fetch.
           pendingBySession: { ...state.pendingBySession, [sessionId]: {} },
           // Count the opt-out event itself.
           resolvedCountBySession: incrementResolvedCount(
@@ -577,15 +631,13 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
     addPendingEvent(sessionId: string, event: InterpretationEvent) {
       // Defensive note: this entry point exists for inline-add from the
       // compose-loop response path.  The caller is responsible for only
-      // dispatching pending events here; counts/opt-out are not touched.
+      // dispatching pending events here; counts are not touched.
       set((state) => {
-        if (
-          state.optedOutBySession[sessionId] ||
-          state.terminalIdsBySession[sessionId]?.has(event.id)
-        ) {
+        if (state.terminalIdsBySession[sessionId]?.has(event.id)) {
           return state;
         }
         const sessionPending = state.pendingBySession[sessionId] ?? {};
+        inlineCards.add(event);
         return {
           pendingBySession: {
             ...state.pendingBySession,

@@ -11,10 +11,12 @@ import errno
 import threading
 from dataclasses import replace
 from datetime import timedelta
+from types import MethodType
 from uuid import uuid4
 
 import pytest
 from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -27,7 +29,16 @@ from elspeth.web.sessions import composer_async_worker as worker_module
 from elspeth.web.sessions.composer_operation_errors import request_cancelled_error
 from elspeth.web.sessions.composer_operations import COMPOSER_SHUTDOWN, ComposerOperationError, ComposerOperationFenceLost
 from elspeth.web.sessions.service import ComposerTerminalSQLCompletionUnknown
-from tests.unit.web.sessions.test_composer_async_worker import _admit, _file_app, _worker
+from tests.unit.web.sessions.test_composer_async_worker import (
+    _DAMAGED_LEASE_UNDER_A_STARTED_TURN,
+    _admit,
+    _damage_the_lease_row,
+    _each_set_aside_once,
+    _file_app,
+    _set_aside,
+    _stored_under,
+    _worker,
+)
 
 
 def _leaves(error: BaseException) -> tuple[BaseException, ...]:
@@ -1146,6 +1157,49 @@ async def test_real_newer_peer_fence_refuses_fresh_writer_and_keeps_projection(t
         release.set()
         for context in peer_contexts:
             service.session_operation_authority.release(context)
+        await _finish(task, release, engine)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", ["before the adoption fails", "before the recovery reads"])
+@pytest.mark.parametrize("damage", sorted(_DAMAGED_LEASE_UNDER_A_STARTED_TURN))
+async def test_a_failed_adoption_over_a_damaged_lease_record_leaves_its_turn_and_the_server_goes_on(
+    tmp_path, monkeypatch, damage: str, damaged: str
+) -> None:
+    app, service, engine, composer, authority, worker, record, task, release = await _begin_failed_adoption(
+        tmp_path, monkeypatch, sql_error=OSError("ordinary failed adoption")
+    )
+    read = authority.get_with_database_now
+    leases = service.session_operation_authority
+    adopt = MethodType(type(leases).compare_and_swap, leases)
+    reads = 0
+
+    def damage_before_the_recovery_reads(**operation):
+        nonlocal reads
+        reads += 1
+        if reads == 2 and damaged == "before the recovery reads":
+            _damage_the_lease_row(engine, record, damage)
+        return read(**operation)
+
+    monkeypatch.setattr(authority, "get_with_database_now", damage_before_the_recovery_reads)
+    if damaged == "before the adoption fails":
+        _damage_the_lease_row(engine, record, damage)
+    try:
+        with capture_logs() as logs:
+            release.set()
+            await asyncio.wait_for(task, timeout=10)
+            monkeypatch.setattr(leases, "compare_and_swap", adopt)
+            other = await _admit(app, service, authority, operation_id=str(uuid4()))
+            await asyncio.wait_for(worker.run_until_idle(), timeout=10)
+        assert _stored_under(engine, record)[0] == "running"
+        assert authority.get(session_id=other.session_id, operation_id=other.operation_id).status == "completed"
+        assert composer.calls == 1
+        watchdog = worker._process_recovery.watchdog
+        assert watchdog.reasons == [] and watchdog.signals == []
+        assert _set_aside(logs) == _each_set_aside_once([record], "SessionOperationRecordDamagedError")
+        await worker.stop()
+        worker.assert_shutdown_complete()
+    finally:
         await _finish(task, release, engine)
 
 

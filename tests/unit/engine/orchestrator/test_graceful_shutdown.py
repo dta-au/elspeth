@@ -9,8 +9,11 @@ These tests don't need database access — they verify:
 
 from __future__ import annotations
 
+import hashlib
+import os
 import signal
 import threading
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from operator import attrgetter
@@ -198,17 +201,54 @@ class TestShutdownHandlerContext:
             handler(signal.SIGINT, None)
             assert event.is_set()
 
-    def test_second_signal_restores_default_handler(self) -> None:
-        """After first signal, SIGINT handler is restored to default (force-kill)."""
+    @pytest.mark.parametrize("ends_a_wait", [False, True])
+    def test_a_second_interrupt_ends_a_wait_or_the_process_and_a_third_one_the_process(self, ends_a_wait: bool) -> None:
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context():
-            handler = signal.getsignal(signal.SIGINT)
-            assert callable(handler)
-            handler(signal.SIGINT, None)
+        asked: list[bool] = []
 
-            # After first signal, SIGINT should now be default_int_handler
-            assert signal.getsignal(signal.SIGINT) == signal.default_int_handler
+        def ends_waits() -> bool:
+            asked.append(event.is_set())
+            return ends_a_wait
+
+        def interrupts() -> bool:
+            try:
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(0.5)  # An interrupt that is still on its way arrives here.
+            except KeyboardInterrupt:
+                return True
+            return False
+
+        with shutdown_handler_context(ends_waits=ends_waits) as (event, _cause):
+            assert [interrupts(), interrupts(), interrupts()] == [False, not ends_a_wait, True]
+        assert asked == [True]
+
+    def test_two_signals_inside_one_call_are_two_signals(self) -> None:
+        """No handler runs before the call returns. The second signal ends what the call waits for."""
+        from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
+
+        held = threading.Lock()
+        held.acquire()
+        handler_ran: list[bool] = []
+
+        def ends_waits() -> bool:
+            handler_ran.append(signal.getsignal(signal.SIGINT) is not first)
+            return True
+
+        def send() -> None:
+            for _ in range(2):
+                time.sleep(0.2)
+                os.kill(os.getpid(), signal.SIGINT)
+
+        sender = threading.Thread(target=send)
+        with shutdown_handler_context(ends_waits=ends_waits) as (event, _cause):
+            first = signal.getsignal(signal.SIGINT)
+            sender.start()
+            # A call into C that no signal cuts short.
+            hashlib.pbkdf2_hmac("sha512", b"", b"", 4_000_000)
+            sender.join()
+            assert event.wait(5)
+        assert handler_ran == [False]
 
     def test_sigterm_signal_restores_default_sigterm_handler(self) -> None:
         """After first SIGTERM, a second SIGTERM must not re-enter graceful handling."""

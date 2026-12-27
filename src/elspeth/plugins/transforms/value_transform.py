@@ -361,9 +361,10 @@ class ValueTransform(BaseTransform):
     """
 
     name = "value_transform"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d3ed8b5bf0175f5d"
+    source_file_hash: str | None = "sha256:7d24c237f046ab6d"
     config_model = ValueTransformConfig
     passes_through_input = True
     usage_when_to_use: str = (

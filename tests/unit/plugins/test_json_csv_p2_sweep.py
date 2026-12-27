@@ -5,8 +5,8 @@ Landscape that they yield, so the quarantined emission links to its
 validation error (and snapshot_for_resume does not crash).
 
 #80: CSVSource decode errors must name the physical line that holds the bad
-byte, and every valid row before it must be emitted, not the first line of the
-~8 KB TextIOWrapper decode chunk that contains it.
+byte, not the first line of the ~8 KB TextIOWrapper decode chunk that contains
+it, and every valid row before and after it must be emitted.
 
 #103: JSONSink JSONL append must refuse a baseline that does not end at an LF
 record boundary (or holds a non-object line) instead of gluing the first new
@@ -25,6 +25,7 @@ from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.factories import make_source_context
 from tests.fixtures.landscape import make_recorder_with_run
+from tests.helpers.source_rows import rows_until_cut_short
 from tests.unit.plugins.sinks.test_local_file_sink_effects import _CTX as _SINK_CTX
 from tests.unit.plugins.sinks.test_local_file_sink_effects import _prepare
 
@@ -62,7 +63,7 @@ def test_json_structural_quarantine_links_to_recorded_validation_error(tmp_path:
         config["data_key"] = data_key
     ctx = _landscape_ctx()
 
-    rows = list(JSONSource(config).load(ctx))
+    rows = rows_until_cut_short(JSONSource(config).load(ctx))
 
     assert len(rows) == 1
     quarantined = rows[0]
@@ -95,9 +96,8 @@ def test_csv_decode_error_points_at_the_line_holding_the_bad_byte(tmp_path: Path
 
     valid = [row for row in rows if not row.is_quarantined]
     quarantined = [row for row in rows if row.is_quarantined]
-    # Physical line 1 is the header, so lines 2..bad_line-1 are the valid rows before the bad one.
-    assert len(valid) == bad_line - 2
-    assert [row.row["id"] for row in valid[-1:]] == [str(bad_line - 2)]
+    # Physical line 1 is the header, so line n holds id n-1. Every row but the bad one is read.
+    assert [row.row["id"] for row in valid] == [str(i) for i in range(1, data_rows + 1) if i != bad_line - 1]
     assert len(quarantined) == 1
     bad = quarantined[0]
     assert bad.row["__line_number__"] == bad_line
@@ -119,17 +119,18 @@ def test_csv_decode_error_line_is_exact_for_utf16(tmp_path: Path) -> None:
 
     valid = [row for row in rows if not row.is_quarantined]
     quarantined = [row for row in rows if row.is_quarantined]
-    assert len(valid) == 1999
+    assert [row.row["id"] for row in valid] == [str(i) for i in range(1, 3001) if i != 2000]
     assert len(quarantined) == 1
     assert quarantined[0].row["__line_number__"] == 2001
     assert quarantined[0].source_row_index == 1999
 
 
-def _jsonl_append_sink(target: Path) -> JSONSink:
+def _jsonl_append_sink(target: Path, encoding: str = "utf-8") -> JSONSink:
     return JSONSink(
         {
             "path": str(target),
             "format": "jsonl",
+            "encoding": encoding,
             "schema": {"mode": "observed"},
             "mode": "append",
             "collision_policy": "append_or_create",
@@ -182,3 +183,20 @@ def test_jsonl_append_onto_terminated_baseline_still_appends(tmp_path: Path) -> 
     sink.commit_effect(_prepare(sink, effect_id="ee" * 32, rows=[{"id": 1}]), _SINK_CTX)
 
     assert target.read_text() == '{"id": 0}\n{"id": 1}\n'
+
+
+@pytest.mark.parametrize("encoding,order", [("utf-16", "utf-16-be"), ("utf-32", "utf-32-be"), ("utf-8", "utf-8"), ("utf-8-sig", "utf-8")])
+@pytest.mark.parametrize("prefix", ['\ufeff{"id": 0}\n', "\ufeff", "", '{"id": 0}\n'])
+def test_jsonl_append_keeps_mark_and_order(tmp_path: Path, encoding: str, order: str, prefix: str) -> None:
+    target = tmp_path / "out.jsonl"
+    before = prefix.encode(order)
+    target.write_bytes(before)
+    sink = _jsonl_append_sink(target, encoding)
+    if prefix.startswith("{") and encoding in ("utf-16", "utf-32"):
+        with pytest.raises(ValueError, match="not valid"):
+            _prepare(sink, effect_id="ee" * 32, rows=[{"id": 1}])
+        assert target.read_bytes() == before
+        return
+
+    sink.commit_effect(_prepare(sink, effect_id="ee" * 32, rows=[{"id": 1}]), _SINK_CTX)
+    assert target.read_bytes() == before + '{"id": 1}\n'.encode(order if before else encoding)

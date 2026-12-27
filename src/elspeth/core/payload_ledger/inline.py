@@ -1267,13 +1267,13 @@ def _decide_page(store: LedgerStore, page: Sequence[Staged], *, deadline: float)
         # The claims of a RUN are the same for each of its writers and claimed items.
         owner = replace(store, authority=entries[0].sealed.authority, open_operation_id=None, prepared_permit=None)
         keys = sorted({member.sha256 for entry in entries for member in entry.members})
-        waits = PhaseWaits(store.db, deadline, "settle")
-        while True:
-            try:
-                view = _outside(owner, keys, [entry.sealed.attempt_id for entry in entries])
-                break
-            except DBAPIError as exc:
-                waits.absorb(exc)
+        with PhaseWaits(store.db, deadline, "settle") as waits:
+            while True:
+                try:
+                    view = _outside(owner, keys, [entry.sealed.attempt_id for entry in entries])
+                    break
+                except DBAPIError as exc:
+                    waits.absorb(exc)
         for entry in entries:
             # An attempt is inserted whole, so one claim shows that all of it was committed.
             if entry.undecided and view.claims(entry):

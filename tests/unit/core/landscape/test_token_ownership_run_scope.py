@@ -46,8 +46,8 @@ def test_current_epoch_preserves_token_row_run_ownership_for_sqlite_and_postgres
     # retains the tokens/rows composite FK.
     # Epoch 51 adds run prompt input evidence and retains this FK.
     # Epoch 52 separates call timing. Epoch 53 adds the payload ledger.
-    # Epoch 55 changes payload ends only and retains this FK.
-    assert SQLITE_SCHEMA_EPOCH == 55
+    # Epochs 55 (payload ends) and 56 (source lifecycle states) retain this FK.
+    assert SQLITE_SCHEMA_EPOCH == 56
     assert (
         "tokens",
         ("row_id", "run_id"),

@@ -17,6 +17,7 @@ class TestExecutionResult:
             "run_id": "run-123",
             "status": RunStatus.COMPLETED,
             "rows_processed": 100,
+            "sources_cut_short": [],
         }
         # Assert all required fields
         assert result["run_id"] == "run-123"
@@ -29,6 +30,7 @@ class TestExecutionResult:
             "run_id": "run-456",
             "status": RunStatus.COMPLETED,
             "rows_processed": 1000,
+            "sources_cut_short": [],
             "rows_succeeded": 990,
             "rows_failed": 10,
             "duration_seconds": 45.5,
@@ -47,7 +49,7 @@ class TestExecutionResultContract:
 
     def test_required_keys_are_locked(self) -> None:
         """ExecutionResult must have exactly these required keys."""
-        expected_required = {"run_id", "status", "rows_processed"}
+        expected_required = {"run_id", "status", "rows_processed", "sources_cut_short"}
         actual_required = ExecutionResult.__required_keys__
         assert actual_required == expected_required, f"Required keys changed! Expected {expected_required}, got {actual_required}"
 
@@ -64,6 +66,7 @@ class TestExecutionResultContract:
         assert hints["run_id"] is str
         assert hints["status"] is RunStatus
         assert hints["rows_processed"] is int
+        assert hints["sources_cut_short"] == list[dict[str, str]]
         # Optional fields
         assert hints["rows_succeeded"] is int
         assert hints["rows_failed"] is int
@@ -76,6 +79,7 @@ class TestExecutionResultContract:
             "run_id",
             "status",
             "rows_processed",
+            "sources_cut_short",
             "rows_succeeded",
             "rows_failed",
             "duration_seconds",
@@ -92,6 +96,7 @@ class TestExecutionResultEdgeCases:
             "run_id": "minimal-run",
             "status": RunStatus.COMPLETED,
             "rows_processed": 0,
+            "sources_cut_short": [],
         }
         assert result["run_id"] == "minimal-run"
         assert result["rows_processed"] == 0
@@ -102,6 +107,7 @@ class TestExecutionResultEdgeCases:
             "run_id": "failed-run",
             "status": RunStatus.FAILED,
             "rows_processed": 50,
+            "sources_cut_short": [],
             "rows_succeeded": 45,
             "rows_failed": 5,
         }

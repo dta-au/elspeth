@@ -26,6 +26,7 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.plugins.sources.field_normalization import FieldMappingCollisionError
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
@@ -197,15 +198,76 @@ class TestSourceKindDetection:
             "(format json) or one JSON object per line (format jsonl); read on with get_blob_content or, if it refuses the file, ask the user",
         )
 
-    @pytest.mark.parametrize(("file_format", "content"), [("jsonl", b'{"id":1}\n{"id":2}\n'), ("json", b'[{"id":1},{"id":2}]')])
-    def test_a_configured_source_reads_past_a_byte_order_mark(self, file_format: str, content: bytes) -> None:
-        options = {"path": "x.json", "format": file_format, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    @pytest.mark.parametrize(
+        ("file_format", "content", "leading_records"),
+        [("jsonl", '{"id":1}\n{"id":2}\n', False), ("json", '[{"id":1},{"id":2}]', False), ("json", '[{"id":1},{"id":2}]', True)],
+    )
+    def test_a_configured_source_reads_past_a_byte_order_mark(
+        self, file_format: str, content: str, encoding: str, leading_records: bool
+    ) -> None:
+        options = {
+            "path": "x.json",
+            "format": file_format,
+            "schema": {"mode": "observed"},
+            "on_validation_failure": "discard",
+            "encoding": encoding,
+        }
         config = JSONSourceConfig.from_dict(options, plugin_name="json")
-        marked = b"\xef\xbb\xbf" + content
+        marked = ("\ufeff" + content).encode(encoding)
         inspection = inspect_json_source_content(
-            content=marked, filename="x.json", mime_type="application/json", config=config, total_size_bytes=len(marked)
+            content=marked,
+            filename="x.json",
+            mime_type="application/json",
+            config=config,
+            total_size_bytes=len(marked),
+            leading_records=leading_records,
         )
         assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), True, ())
+
+    @pytest.mark.parametrize("destination", ["discard", "rejected"])
+    def test_json_type_drift_does_not_publish_new_names(self, destination: str) -> None:
+        config = JSONSourceConfig.from_dict(
+            {
+                "path": "items.jsonl",
+                "schema": {"mode": "observed"},
+                "on_validation_failure": destination,
+                "field_mapping": {"code": "id"},
+            }
+        )
+        content = b'{"n":1}\n{"n":"wrong","code":2,"extra":3}\n{"n":2,"id":4}\n'
+        inspection = inspect_json_source_content(
+            content=content, filename="items.jsonl", mime_type="application/jsonl", config=config, total_size_bytes=len(content)
+        )
+        assert inspection.facts.observed_headers == ("n", "id")
+        assert inspection.facts.sample_row_count == 2
+        assert inspection.row_fields == (("n",), ("n", "id", "extra"), ("n", "id"))
+
+    @pytest.mark.parametrize(
+        ("filename", "encoding", "prefix", "cut"), [("x.json", "utf-8", '[{"x":"', 1), ("x.jsonl", "utf-16-le", '{"x":1}\n{"x":"', 2)]
+    )
+    def test_configured_json_defers_a_cut_character(self, filename: str, encoding: str, prefix: str, cut: int) -> None:
+        config = JSONSourceConfig.from_dict(
+            {"path": filename, "encoding": encoding, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+        )
+        content = prefix.encode(encoding) + "😀".encode(encoding)[:cut]
+        inspection = inspect_json_source_content(
+            content=content, filename=filename, mime_type="application/json", config=config, total_size_bytes=len(content) + 10
+        )
+        assert not inspection.all_rows_inspected
+        assert not any("configured_json_decode_failed" in warning for warning in inspection.facts.warnings)
+        if filename.endswith(".jsonl"):
+            assert inspection.row_fields == (("x",),)
+
+    def test_an_admitted_json_record_keeps_its_mapped_name(self) -> None:
+        config = JSONSourceConfig.from_dict(
+            {"path": "x.json", "schema": {"mode": "observed"}, "field_mapping": {"code": "id"}, "on_validation_failure": "discard"}
+        )
+        content = b'[{"code":1},{"id":2}]'
+        with pytest.raises(FieldMappingCollisionError):
+            inspect_json_source_content(
+                content=content, filename="x.json", mime_type="application/json", config=config, total_size_bytes=len(content)
+            )
 
     def test_text_by_mime(self) -> None:
         f = inspect_blob_content(content=b"line1\nline2\n", filename="x", mime_type="text/plain")
@@ -475,6 +537,13 @@ class TestCsvInspection:
         assert f.observed_headers == ("name", "age", "city"), f.observed_headers
         # An encoding warning names the detected BOM encoding.
         assert any("utf-16-le" in w and ("encoding" in w or "bom" in w.lower()) for w in f.warnings), f.warnings
+
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    def test_only_the_leading_mark_is_consumed(self, encoding: str) -> None:
+        """A second U+FEFF is data, for the inspection as for the source that reads the file."""
+        content = "\ufeff\ufeff\nx\n".encode(encoding)
+        f = inspect_blob_content(content=content, filename="notes.txt", mime_type="text/plain")
+        assert f.sample_row_count == 2
 
     def test_utf8_bom_csv_strips_bom_and_warns(self) -> None:
         """A UTF-8 BOM CSV must have its BOM stripped from the first header
@@ -831,6 +900,30 @@ class TestRedactedIdentity:
 
 
 class TestBoundedReads:
+    @pytest.mark.parametrize(
+        ("filename", "start", "encoding"),
+        [
+            ("x.csv", "id,name\n1,", "utf-8"),
+            ("x.csv", "id,name\n1,", "utf-16"),
+            ("x.csv", "id,name\n1,", "utf-32"),
+            ("x.json", '[{"id":"', "utf-8"),
+            ("x.jsonl", '{"id":1}\n{"id":"', "utf-8"),
+        ],
+    )
+    def test_a_partial_character_is_invalid_only_at_eof(self, filename: str, start: str, encoding: str) -> None:
+        prefix = (start + "🌱").encode(encoding)[:-1]
+
+        def binary_warning(content: bytes, remaining: int) -> bool:
+            facts = inspect_blob_content(
+                content=content, filename=filename, mime_type="application/octet-stream", total_size_bytes=len(content) + remaining
+            )
+            return any(w.startswith("binary_or_non_utf8_content:") for w in facts.warnings)
+
+        assert binary_warning(prefix, 0)
+        assert not binary_warning(prefix, 10)
+        if encoding == "utf-8":
+            assert binary_warning(start.encode() + b"\xff" + prefix, 10)
+
     def test_oversized_blob_truncated_to_8_kib(self) -> None:
         # 16 KiB of CSV — only the first 8 KiB should be inspected.
         big = b"a,b\n" + b"1,2\n" * 4096

@@ -297,7 +297,7 @@ class BlobCSVExpand(BaseTransform, TimeBoundedCall):
     name = "blob_csv_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:d3596c3023822ba6"
+    source_file_hash: str | None = "sha256:6775cd968774a855"
     config_model = BlobCSVExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a CSV blob and you need to "
@@ -544,11 +544,10 @@ class BlobCSVExpand(BaseTransform, TimeBoundedCall):
         # column is declared ``str`` on emission (ADR-050); a column declared
         # in ``columns`` or the operator's schema keeps that declaration. A
         # column absent from another blob's rows folds into the node record
-        # as optional, so it is declared optional and nullable here.
+        # as optional, so it is declared optional and nullable here. The row
+        # index is declared before the run and keeps that declaration.
         created_columns = tuple(
-            FieldDefinition(name=column, field_type="str", required=False, nullable=True)
-            for column in output_rows[0]
-            if column not in base and column != self._row_index_field
+            FieldDefinition(name=column, field_type="str", required=False, nullable=True) for column in output_rows[0] if column not in base
         )
         output_contract = narrow_contract_to_output(input_contract=row.contract, output_row=output_rows[0])
         output_contract = self._apply_declared_output_field_contracts(output_contract, dynamic_created_fields=created_columns)
@@ -658,7 +657,7 @@ class BlobCSVExpand(BaseTransform, TimeBoundedCall):
             )
 
         try:
-            text = body.decode(decoding_codec(self._encoding))
+            text = body.decode(decoding_codec(self._encoding, body))
         except UnicodeDecodeError as exc:
             raise _BlobCSVParseError(
                 _csv_error_reason(

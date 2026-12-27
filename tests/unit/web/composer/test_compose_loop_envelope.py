@@ -181,7 +181,15 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # row and not the run) and the authoring aids (+429 B, mostly the output for
 # unroutable rows in the gate example), less shorter tool descriptions (-81 B)
 # and a small rest. The turn count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 306_663
+# Rebaselined 2026-12-27 by the measured growth of the largest turn (+343 B,
+# 306,374 -> 306,717), keeping the 68 B headroom: the skill says that the next
+# step of a removed kind has a card, and it and one tool description say which
+# reviews still wait after an opt-out. The turn count is unchanged.
+# Rebaselined 2026-12-27 by the measured growth of the largest turn (+461 B,
+# 306,717 -> 307,178), keeping the 68 B headroom: the skill and the tool
+# descriptions say when a review opens again and what a card covers. The turn
+# count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 307_246
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

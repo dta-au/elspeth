@@ -326,6 +326,21 @@ describe("DecisionPanel", () => {
     expect(screen.queryByText(/is blocked|are blocked/)).toBeNull();
   });
 
+  it("lists every changed setting beside Accept and keeps the button names short", () => {
+    const route = 'Node "g", route "true": "main" becomes "discard".';
+    const condition = `Node "g", condition: "row['score'] >= 80" becomes "row['score'] >= 50".`;
+    renderPanel({
+      rows: [{ kind: "pending_proposal", id: "proposal:proposal-1", proposalId: "proposal-1" }],
+      blockedVerbs: [],
+      count: 1,
+      proposals: [{ ...proposal(), summary: ["Apply composer tool upsert_node.", route, condition].join("\n") }],
+    });
+    const changes = within(screen.getByRole("list", { name: "Changes if you accept" })).getAllByRole("listitem");
+    expect(changes.map((change) => change.textContent)).toEqual([route, condition]);
+    expect(screen.getByRole("button", { name: "Accept proposal: Apply composer tool upsert_node." })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reject proposal: Apply composer tool upsert_node." })).toBeEnabled();
+  });
+
   it("confirms rejection and preserves the row when cancelled", () => {
     const { handlers } = renderPanel({
       rows: [{ kind: "pending_proposal", id: "proposal:proposal-1", proposalId: "proposal-1" }],

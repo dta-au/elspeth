@@ -4,6 +4,7 @@ from typing import Any, get_args
 
 import pytest
 
+from elspeth.core.expression_growth import MAX_GROWTH
 from elspeth.core.expression_parser import ExpressionEvaluationKind
 from elspeth.web.composer.tools.generation import _gate_evaluation_failure_text
 
@@ -26,6 +27,7 @@ _DISTINGUISHING_PHRASE: dict[str, str] = {
     "arithmetic_overflow": "too large to represent",
     "invalid_value": "decimal_within",
     "non_finite_result": "NaN or infinity",
+    "result_too_large": f"{MAX_GROWTH:,} characters",
     "unexpected_error": "memory exhaustion",
 }
 
@@ -33,7 +35,7 @@ _DISTINGUISHING_PHRASE: dict[str, str] = {
 def test_kind_literal_is_the_expected_closed_set() -> None:
     # Positive control for the exhaustiveness tests below: a Literal that
     # silently became empty would make every parametrized test vacuous.
-    assert len(_ALL_KINDS) == 8
+    assert len(_ALL_KINDS) == 9
     assert "missing_key" in _ALL_KINDS and "unexpected_error" in _ALL_KINDS
 
 

@@ -18,6 +18,7 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
+from elspeth.contracts.source_end import SourceNotReadToEndError, SourceReading, SourceStop
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -55,7 +56,7 @@ def test_snapshot_round_trip_preserves_sparse_source_indexes_and_contracts() -> 
         SourceRow.valid({"query": "Beta"}, contract=contract, source_row_index=2),
     )
     encoded = encode_source_snapshot(rows, source_name="primary", max_bytes=4096)
-    restored = decode_source_snapshot(encoded, source_name="primary")
+    restored = decode_source_snapshot(encoded, source_name="primary").rows
     assert [row.source_row_index for row in restored] == [0, 2]
     assert [row.row for row in restored] == [row.row for row in rows]
     assert [row.contract.version_hash() for row in restored if row.contract is not None] == [contract.version_hash()] * 2
@@ -78,12 +79,12 @@ def test_quarantine_spelling_round_trip_refuses_a_stored_validation_contract() -
         {"value": "bad"}, "invalid", "quarantine", source_row_index=0, validation_error_id="e1", header_contract=contract
     )
     encoded = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
-    assert decode_source_snapshot(encoded, source_name="primary") == (row,)
-    header, row_line = encoded.decode().splitlines()
+    assert decode_source_snapshot(encoded, source_name="primary") == SourceReading((row,), None)
+    header, row_line, end = encoded.decode().splitlines()
     record = checkpoint_loads(row_line)
     record["contract"] = replace(contract, locked=True).to_checkpoint_format()
     with pytest.raises(AuditIntegrityError, match="snapshot row is invalid"):
-        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n".encode(), source_name="primary")
+        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n{end}\n".encode(), source_name="primary")
 
 
 def test_snapshot_preserves_distinct_error_identities_for_equal_payloads() -> None:
@@ -92,7 +93,7 @@ def test_snapshot_preserves_distinct_error_identities_for_equal_payloads() -> No
         for index, error_id in enumerate(("error-first", "error-second"))
     )
     encoded = encode_source_snapshot(rows, source_name="primary", max_bytes=4096)
-    restored = decode_source_snapshot(encoded, source_name="primary")
+    restored = decode_source_snapshot(encoded, source_name="primary").rows
     assert restored == rows
     assert [row.validation_error_id for row in restored] == ["error-first", "error-second"]
 
@@ -106,7 +107,7 @@ def test_substituted_snapshot_preserves_pointers_and_refuses_plugin_provenance()
         validation_error_id="e3",
     )
     encoded = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
-    (restored,) = decode_source_snapshot(encoded, source_name="primary")
+    (restored,) = decode_source_snapshot(encoded, source_name="primary").rows
     assert restored.row == {"a~/b": [None, None], "": None, "quarantine_substitutions": 7}
     assert restored.validation_error_id == "e3"
     assert restored.quarantine_substitutions == (
@@ -141,11 +142,11 @@ _SUBSTITUTION = {"path": "/n/0", "type": "builtins.float", "repr": "inf"}
 )
 def test_snapshot_refuses_invalid_substitution_evidence(records: object) -> None:
     row = SourceRow.quarantined({"n": [float("inf"), 3], "z": None}, "invalid", "bad", source_row_index=0, validation_error_id="e0")
-    header, line = encode_source_snapshot((row,), source_name="primary", max_bytes=4096).decode().splitlines()
+    header, line, end = encode_source_snapshot((row,), source_name="primary", max_bytes=4096).decode().splitlines()
     record = checkpoint_loads(line)
     record["quarantine_substitutions"] = records
     with pytest.raises(AuditIntegrityError, match="substitution"):
-        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n".encode(), source_name="primary")
+        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n{end}\n".encode(), source_name="primary")
 
 
 def test_snapshot_refuses_raw_numeric_overflow_in_retained_quarantine() -> None:
@@ -162,11 +163,11 @@ def test_valid_snapshot_row_cannot_carry_substitutions() -> None:
     row = SourceRow.valid({"n": [None]}, contract=contract, source_row_index=0)
     with pytest.raises(ValueError, match="quarantined row"):
         replace(row, quarantine_substitutions=(QuarantineSubstitution("/n/0", "builtins.float", "inf"),))
-    header, line = encode_source_snapshot((row,), source_name="primary", max_bytes=4096).decode().splitlines()
+    header, line, end = encode_source_snapshot((row,), source_name="primary", max_bytes=4096).decode().splitlines()
     record = checkpoint_loads(line)
     record["quarantine_substitutions"] = [_SUBSTITUTION]
     with pytest.raises(AuditIntegrityError, match="quarantine metadata"):
-        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n".encode(), source_name="primary")
+        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n{end}\n".encode(), source_name="primary")
 
 
 @pytest.mark.parametrize("invalid_id", [None, "", " ", 123, False])
@@ -175,10 +176,10 @@ def test_snapshot_rejects_invalid_retained_validation_error_identity(invalid_id:
         123, error="invalid object", destination="quarantine", source_row_index=0, validation_error_id="error-first"
     )
     encoded = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
-    header, row_line = encoded.decode().splitlines()
+    header, row_line, end = encoded.decode().splitlines()
     record = checkpoint_loads(row_line)
     record["validation_error_id"] = invalid_id
-    malformed = f"{header}\n{checkpoint_dumps(record)}\n".encode()
+    malformed = f"{header}\n{checkpoint_dumps(record)}\n{end}\n".encode()
     with pytest.raises(AuditIntegrityError, match="no validation error identity"):
         decode_source_snapshot(malformed, source_name="primary")
 
@@ -194,22 +195,84 @@ def test_snapshot_refuses_reusing_one_error_for_multiple_emissions() -> None:
         123, error="invalid object", destination="quarantine", source_row_index=0, validation_error_id="error-first"
     )
     encoded = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
-    header, row_line = encoded.decode().splitlines()
+    header, row_line, end = encoded.decode().splitlines()
     record = checkpoint_loads(row_line)
     record["source_row_index"] = 1
-    malformed = f"{header}\n{row_line}\n{checkpoint_dumps(record)}\n".encode()
+    malformed = f"{header}\n{row_line}\n{checkpoint_dumps(record)}\n{end}\n".encode()
     with pytest.raises(AuditIntegrityError, match="duplicate validation error identities"):
         decode_source_snapshot(malformed, source_name="primary")
 
 
-@pytest.mark.parametrize("version", [True, 1, 2.0, 2])
+@pytest.mark.parametrize("version", [True, 2, 3.0, 3])
 def test_snapshot_header_requires_exact_integer_version(version: object) -> None:
-    content = (json.dumps({"version": version, "source_name": "primary"}) + "\n").encode()
-    if type(version) is int and version == 2:
-        assert decode_source_snapshot(content, source_name="primary") == ()
+    content = (json.dumps({"version": version, "source_name": "primary"}) + '\n{"cut_short": null}\n').encode()
+    if type(version) is int and version == 3:
+        assert decode_source_snapshot(content, source_name="primary") == SourceReading((), None)
     else:
         with pytest.raises(AuditIntegrityError, match="identity or version"):
             decode_source_snapshot(content, source_name="primary")
+
+
+def _cut_short_after_one_row() -> Iterator[SourceRow]:
+    yield SourceRow.valid({"n": 1}, contract=SchemaContract("OBSERVED", (), locked=True), source_row_index=0)
+    raise SourceNotReadToEndError("the quoted field in the record that starts at line 3 is never closed", error_id="verr_1")
+
+
+def test_the_copy_keeps_the_end_of_a_source_that_was_cut_short() -> None:
+    encoded = encode_source_snapshot(_cut_short_after_one_row(), source_name="primary", max_bytes=4096)
+
+    snapshot = decode_source_snapshot(encoded, source_name="primary")
+
+    assert [row.row for row in snapshot.rows] == [{"n": 1}]
+    assert snapshot.stop == SourceStop(reason="the quoted field in the record that starts at line 3 is never closed", error_id="verr_1")
+
+
+def test_the_refusal_that_ended_the_source_may_also_be_a_rejected_row_of_the_copy() -> None:
+    """Two rows may not share a validation error, but the last line names the one of the last row."""
+    refused = SourceRow.quarantined({"line": 3}, "a quote is open", "quarantine", source_row_index=0, validation_error_id="verr_1")
+
+    def rows() -> Iterator[SourceRow]:
+        yield refused
+        raise SourceNotReadToEndError("a quote is open", error_id="verr_1")
+
+    copy = decode_source_snapshot(encode_source_snapshot(rows(), source_name="primary", max_bytes=4096), source_name="primary")
+
+    assert [row.validation_error_id for row in copy.rows] == ["verr_1"]
+    assert copy.stop == SourceStop(reason="a quote is open", error_id="verr_1")
+
+
+def test_the_line_that_says_how_the_source_ended_counts_against_the_byte_cap() -> None:
+    size = len(encode_source_snapshot(_cut_short_after_one_row(), source_name="primary", max_bytes=4096))
+    encode_source_snapshot(_cut_short_after_one_row(), source_name="primary", max_bytes=size)
+
+    with pytest.raises(ValueError, match="exceeds the configured byte cap"):
+        encode_source_snapshot(_cut_short_after_one_row(), source_name="primary", max_bytes=size - 1)
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        "",
+        '{"cut_short": "a reason"}\n',
+        '{"cut_short": {"reason": "a reason"}}\n',
+        '{"cut_short": {"reason": " ", "error_id": "verr_1"}}\n',
+        '{"cut_short": {"reason": "a reason", "error_id": ""}}\n',
+        '{"cut_short": {"reason": "a reason", "error_id": 1}}\n',
+        '{"cut_short": {"reason": "a reason", "error_id": "verr_1", "more": 1}}\n',
+        '{"cut_short": false}\n',
+        '{"cut_short": null, "more": 1}\n',
+        "null\n",
+        '{"cut_sh',
+    ],
+)
+def test_a_copy_without_a_valid_end_is_refused(end: str) -> None:
+    whole = encode_source_snapshot(_cut_short_after_one_row(), source_name="primary", max_bytes=4096).decode()
+    header, row_line, _end = whole.splitlines()
+
+    with pytest.raises(AuditIntegrityError, match=r"how the source ended|no valid stop"):
+        decode_source_snapshot(f"{header}\n{row_line}\n{end}".encode(), source_name="primary")
+    with pytest.raises(AuditIntegrityError, match=r"how the source ended|no valid stop"):
+        decode_source_snapshot(f"{header}\n{end}".encode(), source_name="primary")
 
 
 def test_snapshot_metadata_requires_decodable_json(snapshot_run: tuple[RecorderSetup, RunPayloadStore]) -> None:
@@ -220,7 +283,7 @@ def test_snapshot_metadata_requires_decodable_json(snapshot_run: tuple[RecorderS
         operation.operation_id,
         "completed",
         coordination_token=setup.coordination_token,
-        output_data={"source_snapshot_version": 2, "source_snapshot_ref": snapshot_ref},
+        output_data={"source_snapshot_version": 3, "source_snapshot_ref": snapshot_ref},
         duration_ms=0,
     )
     record = setup.factory.execution.get_operations_for_run(setup.run_id)[0]
@@ -232,7 +295,7 @@ def test_snapshot_metadata_requires_decodable_json(snapshot_run: tuple[RecorderS
         load_committed_source_snapshot(factory, store, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary")
 
 
-@pytest.mark.parametrize("version", [True, 1, 2.0, 2])
+@pytest.mark.parametrize("version", [True, 2, 3.0, 3])
 def test_snapshot_operation_requires_exact_integer_version(tmp_path: Path, version: object) -> None:
     store = FilesystemPayloadStore(tmp_path / "payloads")
     snapshot_ref = store.store(encode_source_snapshot((), source_name="primary", max_bytes=4096))
@@ -254,8 +317,10 @@ def test_snapshot_operation_requires_exact_integer_version(tmp_path: Path, versi
     factory = MagicMock(spec=RecorderFactory)
     factory.execution = MagicMock(spec=ExecutionRepository)
     factory.execution.get_operations_for_run.return_value = [operation]
-    if type(version) is int and version == 2:
-        assert load_committed_source_snapshot(factory, store, run_id="run-source", source_id="source", source_name="primary") == ()
+    if type(version) is int and version == 3:
+        assert load_committed_source_snapshot(
+            factory, store, run_id="run-source", source_id="source", source_name="primary"
+        ) == SourceReading((), None)
         factory.execution.get_operations_for_run.return_value = [replace(operation, output_data_hash="0" * 64)]
         with pytest.raises(AuditIntegrityError, match="metadata differs from the completed operation"):
             load_committed_source_snapshot(factory, store, run_id="run-source", source_id="source", source_name="primary")
@@ -278,18 +343,18 @@ def test_committed_snapshot_refuses_quarantine_facts_on_an_ordinary_row(
         locked=True,
     )
     row = SourceRow.valid({"query": "Alpha"}, contract=contract, source_row_index=0)
-    header, row_line = encode_source_snapshot((row,), source_name="primary", max_bytes=4096).decode().splitlines()
+    header, row_line, end = encode_source_snapshot((row,), source_name="primary", max_bytes=4096).decode().splitlines()
     record = checkpoint_loads(row_line)
     record["quarantine_error"] = error
     record["quarantine_destination"] = destination
-    content = f"{header}\n{checkpoint_dumps(record)}\n".encode()
+    content = f"{header}\n{checkpoint_dumps(record)}\n{end}\n".encode()
     operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
     snapshot_ref = store.for_operation(operation.operation_id).store(content)
     setup.factory.execution.complete_operation(
         operation.operation_id,
         "completed",
         coordination_token=setup.coordination_token,
-        output_data={"source_snapshot_ref": snapshot_ref, "source_snapshot_version": 2},
+        output_data={"source_snapshot_ref": snapshot_ref, "source_snapshot_version": 3},
         duration_ms=0,
     )
     before = setup.factory.execution.get_operations_for_run(setup.run_id)
@@ -323,14 +388,14 @@ def test_committed_snapshot_preserves_each_valid_source_decision(
         operation.operation_id,
         "completed",
         coordination_token=setup.coordination_token,
-        output_data={"source_snapshot_ref": snapshot_ref, "source_snapshot_version": 2},
+        output_data={"source_snapshot_ref": snapshot_ref, "source_snapshot_version": 3},
         duration_ms=0,
     )
     before = setup.factory.execution.get_operations_for_run(setup.run_id)
 
     assert load_committed_source_snapshot(
         setup.factory, store, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary"
-    ) == (row,)
+    ) == SourceReading((row,), None)
     assert setup.factory.execution.get_operations_for_run(setup.run_id) == before
     assert store.retrieve(snapshot_ref) == content
 
@@ -347,7 +412,7 @@ def test_committed_snapshot_preserves_each_valid_source_decision(
         factory = make_factory(setup.db, payload_store=resumed)
         assert load_committed_source_snapshot(
             factory, resumed, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary"
-        ) == (row,)
+        ) == SourceReading((row,), None)
         assert factory.execution.get_operations_for_run(setup.run_id) == before
         assert resumed.retrieve(snapshot_ref) == content
     finally:

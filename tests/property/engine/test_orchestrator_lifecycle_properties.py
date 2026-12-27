@@ -846,7 +846,7 @@ class TestRunResultFieldProperties:
         # counter field fails here until it is added to the table above.
         run_result_fields = {f.name for f in fields(result)}
         # Non-counter fields
-        meta_fields = {"run_id", "status", "routed_destinations"}
+        meta_fields = {"run_id", "status", "routed_destinations", "sources_cut_short"}
         counter_fields = run_result_fields - meta_fields
         covered = {name for name, _, _ in counter_pairs}
         assert covered == counter_fields, (

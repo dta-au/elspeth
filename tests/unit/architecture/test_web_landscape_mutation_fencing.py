@@ -1180,7 +1180,21 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # The collector guard delegates one atomic release in place of separate flush, hold and quarantine writes.
 # An attempt that a stop cut off in a lock wait is closed in a method of its own:
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state, with the guard's member token.
-_EXPECTED_CALL_COUNT = 274
+# A bad byte costs its row: 274 -> 276. Arrived 2, departed 0, moved 0:
+# CSVSource._load_from_file -> ctx.record_validation_error#11 and #12 (the header
+# record and the data record that hold undecodable bytes). Measured with
+# scripts/fencing_inventory.py's caller scan against a git archive of f64bcfb19,
+# which reproduces 274.
+# One function records why a source stopped: 276 -> 265. Arrived 1: end_early ->
+# ctx.record_validation_error. Departed 12: the copies of that write in the CSV,
+# S3 and Azure sources, which now call it. Same measurement.
+# One function refuses a record: 265 -> 244. Arrived 1: refuse_record ->
+# ctx.record_validation_error. Departed 22: the copies of that write in the CSV,
+# JSON, S3 and Azure sources, which now call it. Same measurement.
+# One method renews a sink effect's lease: 244 -> 243. Arrived 1:
+# _SinkEffectLeaseHeartbeat._renew -> heartbeat_lease. Departed 2: refresh_and_check
+# and _run, which now call it with the same coordination token. Same scan.
+_EXPECTED_CALL_COUNT = 243
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1235,7 +1249,11 @@ _EXPECTED_CALL_COUNT = 274
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
 # update_node_output_contract moves within SinkExecutor from _run_sink_boundary_checks to
 # _bind_original_headers with the same member token. Still 274.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "415796171c5fa1e569e9e9a2c007ead987635daea09b91430d5712eec028d3c4"
+# record_run_source moves within SourceLifecycleRecorder from record_run_source_lifecycle to _record,
+# which the new record_source_end shares, with the same coordination token. 244 with the rows above.
+# The count of skipped blank lines moves within TextSource from load to _record_skipped_blank_lines. Still 244.
+# 6fa2d3ec... -> the value below, the arrival and the two departures at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de69c5e9b8885ec70ed65e20"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -6432,8 +6450,9 @@ def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     # wait: a best-effort event never waits as long as an ordinary write. Same engine.
     # Its handler also takes SQLiteBeginBusy, a refused BEGIN on SQLCipher, as the declared
     # lost result. The transaction and the event it writes are unchanged.
+    # A wait for a held lock that the stop of the run ended is one more declared lost result.
     if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
-        "774b84eb59bca751896f4fc25720ff74d0aa99c64fca51de331322ee50be0b1d"
+        "7bf7e0b641ed084d57d261e97bf4b30fd635d2032b8230b157c72baf14b2b71d"
     ):
         return False
     resolver = _resolver_for_unit(owner)
@@ -6810,8 +6829,17 @@ _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operation
 _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
-    "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
-    "src/elspeth/web/sessions/composer_async_worker.py": "f9df82606e0046c73cff90bb4f43c5b09df2c6bc430239f693a3043556182db9",
+    # _run_composer_turn has one statement more (30: it settles open decisions
+    # before the provider call, under the same COMPOSE lease), so its try block
+    # is statement 37. In that block two steps differ from the last review: step 5
+    # names the head it saves on (expected_head), step 21 also handles
+    # StaleComposeStateError. Every history and cancellation step compared
+    # literally is equal. receiver_transfer_prefix does not judge the body of
+    # step 5: this digest holds it.
+    # If a damaged lease record prevents recovery after failed adoption, the
+    # worker completes the projection, clears pending recovery and re-raises.
+    "src/elspeth/web/sessions/composer_turn.py": "a9ed21417ff73e9f3bdc6b775df88d06aa865a487b17fdfcd01043cd5655b647",
+    "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
 
@@ -11228,7 +11256,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # later claim made again. No sink effect use changed.
     "ExecutionRepository": "4b7df44c11ee9f6b4c3f5fb905616a003f84a05553cc2779810aeae0583183f8",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
-    "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
+    # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
+    "SinkEffectRepository": "bc30c281486e42197713bd09ca77ca28a536f92649aa7e832ff295c5d4b31052",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "9221fcba6e9a6f2e904f463e57abcb04a38584c377b40a4a4e6100638c7bec65",
@@ -11239,7 +11268,11 @@ _reserve_SINK_OWNER_DIGESTS = {
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
     # already recorded can also name the cause "not sent". The wait for a held write logs one line when it starts.
     # It takes the descriptor of an earlier effect from published_before.
-    "SinkEffectCoordinator": "8a02f3284e590a5171ec65f892ca995cc9f749a7dfc5532592bf2855e5a6a530",
+    # Reviewed: the coordinator times lease retries from the claim and gives a busy file five seconds after a stop.
+    # After waiting for the lock it checks authority and makes another fenced lease renewal through the heartbeat
+    # before publication. The reservation receiver and call are unchanged.
+    # Reviewed: the shared shutdown reader starts the file lock grace period. Authority and fenced renewal calls are unchanged.
+    "SinkEffectCoordinator": "0c00e70da66223020fde01e73b00c17f065f543c87af71508e783fbbfd362d43",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11978,7 +12011,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
             # writer is asked for its file before a publication; the owner's transaction asks the ledger.
             # The checks that write nothing go through one repeated transaction.
-            "09cc35ab8e64af311efb4267d9fd85e07bdef510537841c675c1195398897ac1",
+            "5a749623d3e5689bcd8655bfeae17afc6558d07763fda3974badc799a75f4279",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -11999,7 +12032,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "src/elspeth/web/execution/service.py",
             # Reviewed: the wait policy around the staging above. It hands on no store and no callback but the lease's guard.
             "_waits_of_a_start",
-            "66dc72942cd5d9fe4d636cfda672f7e39c7ad59cedb06048d8dcfefeacac07cd",
+            # It names the run, so that its sessions can be told from others in the server.
+            "e1e3a30493cae948696c44fb5164b22cb4de700410d60d4c529cef4a3c0c544d",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
@@ -12588,7 +12622,7 @@ def _reserve_retained_failure_transfer_receipts(units):
     failure = _reserve_node_at(index[service_path], "SessionServiceImpl.fail_composer_async_operation")
     # Keep the independently checked history/cancellation structure even when a
     # caller grammar is deliberately rebound by an adversarial control.
-    prefix = turn.body[36].body[4:15] + turn.body[36].body[16:21]
+    prefix = turn.body[37].body[4:15] + turn.body[37].body[16:21]
     if not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["retained/private transfer history ownership or cancellation changed"], frozenset()
     expected = {
@@ -16422,7 +16456,10 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # A node state requires the column of the attempt its claim began with. No admission or stamp change.
     # A run at work asks for a busy write lock as long as it is held, and engines probe a silent
     # server. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "91c501cf684dcddda4d0e864f0a32dcd50127c47b044c7cc1109f50a07ef68ab",
+    # run_sources.cut_short_error_id joins the required entries with its foreign key and its check.
+    # Two more engine listeners, and a shorter lock request of a stopped run that writes its end.
+    # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "025714cbe665707551ba548ed7f1555e71adf08563b292f6f3ceab85e0ea89b4",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -17057,7 +17094,9 @@ def _durable_operation_fence(node, resolver):
     if resolver.unit.path != "src/elspeth/core/landscape/execution/operations.py":
         return None
     owners = {
-        "OperationRepository.begin_operation": "1f8b3d8d31bd89e6b27d317df6444d4af5c971ff6f67f61bab9d33274b2910fb",
+        # MAX now explicitly excludes NULL occurrences to use the partial index.
+        # The leader fence, transaction, insert, publication and readback are unchanged.
+        "OperationRepository.begin_operation": "8f0b6183f94cd6e20fb00819b27008fbcf4c937bae4864e920bb65f3847d8842",
         "OperationRepository.complete_operation": "1c1de0035b4ffa514ef936d10f7a6f90a038f3ffec1a668be1d4afb411618275",
     }
     if _symbol(node) not in owners or hashlib.sha256(_finalization_recipe_dump(node).encode()).hexdigest() != owners[_symbol(node)]:
@@ -18550,8 +18589,13 @@ _REVIEWED_REGISTRY_MODULES = {
     # Four indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows, held rows and
     # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
-    # node_states.claim_first_attempt joins _REQUIRED_COLUMNS. That one entry is the whole difference.
-    "src/elspeth/core/landscape/database.py": "5d543b069eae4ece90fe71c5d1f534cf3a4333133db01910b088350da46ca94f",
+    # node_states.claim_first_attempt joins _REQUIRED_COLUMNS.
+    # run_sources.cut_short_error_id joins the required entries with its foreign key and its check.
+    # A run names its database sessions, and a server wait that its stop ended is reported as that
+    # stop: both writable constructors install these two listeners after keep_connections_alive.
+    # begin_write notes how long a run holds the lock itself, and a stopped run that writes its end
+    # asks with a shorter limit. Guard installation and order, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "a09bf7e5a9120484be63c4b85bc385095718b02e4f4e79c014876d0fcc6041e4",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -18562,7 +18606,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # they were, and a failure at or after the commit is still never repeated.
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
-    _PAYLOAD_DURABILITY_PATH: "481997718d7442b3fd8a3780126371e651f733473bf96bf857c0cb36fe6f5a09",
+    _PAYLOAD_DURABILITY_PATH: "fa8272c93cfb162938b33f66b21d0d9ba00811277f3521a193a21c71e60f55c5",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
@@ -18590,7 +18634,12 @@ _REVIEWED_REGISTRY_MODULES = {
     # are unchanged.
     # 05e3bf75… -> the value below: repeat_while_held repeats a whole step of a run's start under the same
     # rules, and start_transaction is write_connection with a lock timeout. No other function changed.
-    _PAYLOAD_ARBITRATION_PATH: "ab7272f2165145209cb82d52afff7fc3ab4e11b8c144b0e59436cc4a96cac76e",
+    # ab7272f2… -> the value below: a statement that the stop of the run cancelled while it waited in
+    # the server counts as a held lock in transient_reason. The import and that branch are the whole
+    # difference; the openers and "never repeat after COMMIT was sent" are unchanged.
+    # In dd2f85fa24, PhaseWaits.absorb records exhaustion and re-raises the lock error
+    # without retrying when the stopped run asks for the lock only once (asks_once).
+    _PAYLOAD_ARBITRATION_PATH: "ff6a793a98f2b4eab0d73cfaa6d5c7555b9dfeb7d67eedc048a5d2b6658606d3",
     # The rule for a session that no server judged, which the arbitration digest held until it moved
     # here. Reviewed: a connect error with no statement counts only when the failed connection reports
     # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from
@@ -19899,7 +19948,7 @@ _PAYLOAD_CONTRACTS = {
     # 7f0cd485… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
     # work can move, and own_work. The budget of a step that reads a whole manifest grows with its
     # pages. No field that names an authority, a holder or a storage class changed.
-    "src/elspeth/contracts/payload_policy.py": "99a306cfd987b3eceb020fd927ff7ef9154f974b22570f4289c0781745da1a22",
+    "src/elspeth/contracts/payload_policy.py": "d5e93d3f09b28ba25085328ae1d0211c075c95fec08f8925203da8d0d91fb463",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 
@@ -23529,7 +23578,7 @@ _PREPARATION_TRANSACTIONS = {
     # require_inherited) share one repeated transaction.
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check"): (
         "_transaction",
-        "717be58718cf9de0cfe60e00737b20cf05225d875dd45e47668a257c5be2bc43",
+        "1da898a17fdb8b32d3d36dd5cf5273955fb189e9f90eef40c089b9919c78c84c",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",

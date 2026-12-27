@@ -135,6 +135,8 @@ def lost_keys(metadata: MetaData, statements: Iterable[Statement]) -> list[LostK
     with closing(engine.raw_connection()) as pooled:
         raw = pooled.driver_connection
         assert isinstance(raw, sqlite3.Connection)
+        # A plan needs the name of a function that the product defines for one read. It never calls it.
+        raw.create_function("elspeth_transform_reason", 1, str)
         forms = {
             statement: list(dict.fromkeys([(statement.sql, statement.parameters), *(_with_list_length(statement, n) for n in _LENGTHS)]))
             for statement in statements

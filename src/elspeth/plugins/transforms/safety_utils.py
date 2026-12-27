@@ -1,56 +1,77 @@
-"""Shared utilities for security transforms (keyword filter, Azure safety).
-
-Provides common functions for field selection and validation used across
-all security-oriented transforms.
-"""
+"""Shared text collection and configuration validation for safety transforms."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from itertools import chain
+from numbers import Number
 from types import MappingProxyType
+from typing import NamedTuple
 
 from elspeth.contracts.freeze import FrozenJsonArray
-from elspeth.contracts.schema_contract import PipelineRow
 
 
-def get_fields_to_scan(fields_config: str | list[str], row: PipelineRow) -> list[str]:
-    """Determine which fields to scan based on config.
+class ValueText(NamedTuple):
+    """All strings in one row value, and the first value that was not read.
 
-    Args:
-        fields_config: 'all' for all string fields, a single field name,
-            or a list of field names.
-        row: The pipeline row to inspect.
-
-    Returns:
-        List of field names to scan.
+    ``nested`` says that the value is an object or a list. ``unread_type`` is the
+    type of a value that is no text, or of the first value inside an object or
+    list that is neither text nor plain data.
     """
-    if fields_config == "all":
-        return [field_name for field_name in row if isinstance(row[field_name], str)]
-    elif isinstance(fields_config, str):
-        return [fields_config]
-    else:
-        return fields_config
+
+    texts: tuple[str, ...]
+    nested: bool = False
+    unread_type: str | None = None
 
 
-def unscanned_field_warnings(fields_config: str | list[str], row: PipelineRow) -> list[str]:
-    """Name every field that ``fields: all`` leaves unscanned, for the audit trail.
+def value_text(value: object, *, sort_keys: bool = False) -> ValueText:
+    """Collect every string in one value, including ordered object keys.
 
-    'all' mode scans only top-level string values, so a field holding a
-    dict, list or other non-string value — including text nested inside
-    a container — is never scanned. A security transform reporting success
-    must say so, or the audit record reads as though the whole row was
-    checked. Each warning carries the field name and value type only, never
-    the value. Explicitly named fields fail closed instead, so they produce
-    no warnings here.
+    Numbers, true, false and null hold no text. Anything else inside, such as
+    bytes, is reported by its type, so that the caller can say it was not read.
+    Empty strings are retained. Keyword filtering searches each collected string
+    separately; Azure safety joins the strings of one object or list with line
+    breaks and asks for ``sort_keys``: replay gets a stored row back with sorted
+    keys and must build the same text. The traversal is iterative, so record
+    depth does not consume the Python call stack.
     """
-    if fields_config != "all":
-        return []
-    scanned = frozenset(get_fields_to_scan(fields_config, row))
-    return [
-        f"field {field_name!r} not scanned: fields='all' scans only top-level string values "
-        f"(actual_type={_row_value_type_name(row[field_name])})"
-        for field_name in row
-        if field_name not in scanned
-    ]
+    match value:
+        case str():
+            return ValueText((value,))
+        case Mapping() | list() | tuple():
+            pending: list[Iterable[object]] = [iter((value,))]
+        case _:
+            return ValueText((), unread_type=row_value_type_name(value))
+    texts: list[str] = []
+    unread_type: str | None = None
+    while pending:
+        for item in pending[-1]:
+            match item:
+                case str():
+                    texts.append(item)
+                case Mapping():
+                    # A key need not be text, and keys of several types have no order of their own.
+                    pairs = sorted(item.items(), key=lambda pair: str(pair[0])) if sort_keys else item.items()
+                    pending.append(chain.from_iterable(pairs))
+                    break
+                case list() | tuple():
+                    pending.append(iter(item))
+                    break
+                case None | int() | float() | Number():
+                    pass
+                case _:
+                    unread_type = unread_type or row_value_type_name(item)
+        else:
+            pending.pop()
+    return ValueText(tuple(texts), nested=True, unread_type=unread_type)
+
+
+def unscanned_value_warning(field_name: str, collected: ValueText) -> str | None:
+    """Name unread content without retaining its value, or return no warning."""
+    if collected.unread_type is None:
+        return None
+    place = "a value inside it" if collected.nested else "its value"
+    return f"field {field_name!r} not scanned: {place} is no text (actual_type={collected.unread_type})"
 
 
 # deep_freeze (contracts/freeze.py) turns an authored dict into a
@@ -63,7 +84,7 @@ _AUTHORED_TYPE_NAMES: dict[type, str] = {
 }
 
 
-def _row_value_type_name(value: object) -> str:
+def row_value_type_name(value: object) -> str:
     """Name a row value's type as the row's author wrote it."""
     value_type = type(value)
     if value_type in _AUTHORED_TYPE_NAMES:

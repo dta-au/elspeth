@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.enums import RunStatus
+from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine._best_effort import best_effort
 
@@ -14,6 +18,8 @@ if TYPE_CHECKING:
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+
+logger = logging.getLogger(__name__)
 
 
 def settle_staged_payloads(factory: RecorderFactory, *, run_id: str) -> None:
@@ -28,9 +34,20 @@ def settle_staged_payloads(factory: RecorderFactory, *, run_id: str) -> None:
             store.settle_staged()
 
 
+@contextmanager
+def cleanup_after_the_end(run_id: str) -> Iterator[None]:
+    """A step after the run's end is recorded. A stop that ends its wait for a lock leaves it out and changes no outcome."""
+    try:
+        yield
+    except LockWaitStopped as stopped:
+        logger.warning("Run %s has ended. One step of its clean-up is left out, because the process was asked to stop: %s", run_id, stopped)
+
+
 class RunFinalization:
     def __init__(self) -> None:
         self.status: RunStatus | None = RunStatus.RUNNING
+        #: The stop that ended the wait of the run's last write. The record of the run stays open then.
+        self.left_open_by: LockWaitStopped | None = None
         self.release_attempted = False
         self._stop_attempted = False
         self._heartbeat_stopped = True
@@ -40,7 +57,7 @@ class RunFinalization:
         try:
             factory.run_lifecycle.finalize_run(status, coordination_token=coordination_token)
             self.status = status
-        except BaseException:
+        except BaseException as failure:
             # The transaction may already have committed when its readback is
             # interrupted. Only a confirmed RUNNING record permits a failure stamp.
             self.status = None
@@ -48,7 +65,18 @@ class RunFinalization:
                 record = factory.run_lifecycle.get_run(coordination_token.run_id)
                 if record is not None:
                     self.status = record.status
-            raise
+            if self.status is not status or not isinstance(failure, LockWaitStopped):
+                raise
+            # The stop came after the end was recorded, so it ended nothing.
+
+    @contextmanager
+    def may_be_left_open(self, run_id: str) -> Iterator[None]:
+        """The record of an interrupted run. If a stop ends its wait for a lock, the caller of the run learns of it."""
+        try:
+            yield
+        except LockWaitStopped as stopped:
+            self.left_open_by = stopped
+            logger.warning("Run %s was stopped, and its record stays open: %s", run_id, stopped)
 
     def stop_heartbeat(self, heartbeat: RunHeartbeatThread | None) -> None:
         if heartbeat is not None and not self._stop_attempted:
@@ -103,6 +131,9 @@ class RunFinalization:
             return
         if not (authority_lost or left_for_successor) and (self.status is None or self.status is RunStatus.RUNNING):
             return
-        with best_effort("Release run leader seat", run_id=coordination_token.run_id):
+        with (
+            cleanup_after_the_end(coordination_token.run_id),
+            best_effort("Release run leader seat", run_id=coordination_token.run_id),
+        ):
             self.release_attempted = True
             factory.run_coordination.release_seat(token=coordination_token)

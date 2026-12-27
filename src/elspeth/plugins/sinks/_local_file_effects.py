@@ -1,4 +1,4 @@
-"""Bounded, recoverable publication primitives for local-file sinks.
+"""Recoverable publication primitives for local-file sinks.
 
 The durable plan records both content identity and filesystem object identity.
 Content equality alone cannot prove that an atomic replacement was performed by
@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import glob
 import hashlib
+import logging
 import os
 import stat
 import tempfile
@@ -19,6 +20,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import IO, Final, cast
 from urllib.parse import unquote, urlsplit
@@ -37,18 +39,17 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileResult,
     SinkEffectTargetUnavailableError,
+    check_publication_wait,
 )
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, parse_diversion_attribution
 
-DEFAULT_MAX_BYTES: Final = 1024 * 1024 * 1024
 DEFAULT_MAX_ROWS: Final = 10_000_000
-DEFAULT_LOCK_TIMEOUT_SECONDS: Final = 5.0
 _COPY_CHUNK_BYTES: Final = 64 * 1024
 _EVIDENCE_SCHEMA: Final = "local-file-effect-plan-v1"
 
 # Web admission is bound to session-owned directories rather than thread-local
 # state: sink preparation may run in engine worker threads. CLI callers have no
-# registered authority and retain their configured local-effect byte bounds.
+# registered authority. The staging row limit applies to every caller.
 _storage_admission_lock = threading.RLock()
 _storage_admissions: dict[Path, Callable[[Path, int], None]] = {}
 
@@ -74,13 +75,21 @@ def local_file_storage_admission(roots: Sequence[Path], admit: Callable[[Path, i
 def local_file_storage_bytes(target: Path) -> int:
     """Measure retained target and recoverable file or flat bundle bodies."""
     name = glob.escape(target.name)
-    candidates = {
-        target,
-        *target.parent.glob(f".{name}.elspeth-*.stage"),
-        *target.parent.glob(f"..{name}.elspeth-*.stage.*.building"),
-        *target.parent.glob(f".{name}.elspeth-*.bundle-stage"),
-        *target.parent.glob(f".{name}.elspeth-*.building-*"),
-    }
+    patterns = (
+        f".{name}.elspeth-*.stage",
+        f"..{name}.elspeth-*.stage.*.building",
+        f".{name}.elspeth-*.bundle-stage",
+        f".{name}.elspeth-*.building-*",
+    )
+    candidates = {target}
+    try:
+        candidates.update(path for path in target.parent.iterdir() if any(fnmatchcase(path.name, pattern) for pattern in patterns))
+    except FileNotFoundError:
+        pass  # A folder that is not there yet holds nothing.
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Could not list %s (%s). The storage total is incomplete and may understate usage for the storage limit.", target.parent, exc
+        )
     total = 0
     for candidate in candidates:
         try:
@@ -115,10 +124,6 @@ class LocalFileEffectError(RuntimeError):
 
 class LocalFileEffectLimitError(LocalFileEffectError):
     """Raised before publication when configured staging bounds are exceeded."""
-
-
-class LocalFileLockTimeout(LocalFileEffectError):
-    """Raised when the bounded target lock cannot be acquired."""
 
 
 class LocalFileUnsupportedIdentity(LocalFileEffectError):
@@ -278,7 +283,7 @@ def _snapshot(path: Path) -> _FileSnapshot:
         before = path.stat()
     except FileNotFoundError:
         return _FileSnapshot(False, None, None, None)
-    if not path.is_file():
+    if not stat.S_ISREG(before.st_mode):
         raise LocalFilePreconditionError(f"local effect target is not a regular file: {path}")
     file_id = _stable_file_id(before)
     digest = hashlib.sha256()
@@ -337,6 +342,12 @@ def inspect_local_effect(*, target_path: Path, request: SinkEffectInspectionRequ
     )
 
 
+def target_was_present(inspection: SinkEffectInspection) -> bool:
+    """Whether the inspection found a file at the target. The disk is not asked again."""
+    observed = cast("Mapping[str, object]", inspection.evidence["observed"])
+    return _exact_bool(observed["exists"], "observed.exists")
+
+
 def predecessor_local_path(request: SinkEffectInspectionRequest) -> Path | None:
     """Recover the exact selected path from a prior local-file descriptor."""
     descriptor = request.predecessor_descriptor
@@ -358,7 +369,7 @@ def _inspection_snapshot(inspection: SinkEffectInspection, *, effect_id: str) ->
         raise LocalFilePreconditionError("inspection evidence is bound to a different effect")
     target = _normalize_path(Path(_exact_string(evidence["target_path"], "target_path")))
     observed = cast("Mapping[str, object]", evidence["observed"])
-    exists = _exact_bool(observed["exists"], "observed.exists")
+    exists = target_was_present(inspection)
     snapshot = _FileSnapshot(
         exists=exists,
         content_hash=_optional_string(observed["hash"], "observed.hash"),
@@ -476,7 +487,6 @@ def prepare_local_effect(
     format_name: str,
     stream_sequence: int,
     diversion_attribution: Sequence[DiversionAttribution] | Callable[[], Sequence[DiversionAttribution]] = (),
-    max_bytes: int = DEFAULT_MAX_BYTES,
     max_rows: int = DEFAULT_MAX_ROWS,
 ) -> SinkEffectPlan:
     """Stream an exact candidate into a same-directory effect-addressed file."""
@@ -484,8 +494,8 @@ def prepare_local_effect(
         raise ValueError("local-file effect_id must be a lowercase SHA-256 digest")
     if type(row_count) is not int or row_count < 0:
         raise TypeError("row_count must be a non-negative exact int")
-    if type(max_bytes) is not int or max_bytes < 1 or type(max_rows) is not int or max_rows < 1:
-        raise ValueError("local effect bounds must be positive exact integers")
+    if type(max_rows) is not int or max_rows < 1:
+        raise ValueError("max_rows must be a positive exact integer")
     if type(stream_sequence) is not int or stream_sequence < 0:
         raise ValueError("stream_sequence must be a non-negative exact int")
     if type(encoding) is not str or not encoding or type(format_name) is not str or not format_name:
@@ -513,22 +523,16 @@ def prepare_local_effect(
         total = 0
         stream: IO[bytes] = os.fdopen(descriptor_fd, "wb")
         descriptor_fd = None
-        # Chunks are held back until _COPY_CHUNK_BYTES accumulate, then admitted
-        # and written together: one storage reservation per byte threshold
-        # instead of one per (often row-sized) chunk, and still never a byte
-        # written ahead of its admission.
-        pending: list[bytes] = []
-        written = 0
+        # Bound the staging buffer independently of total file size. Even a
+        # single large input chunk is admitted and written one part at a time.
+        pending = bytearray()
 
         def admit_and_write_pending() -> None:
-            nonlocal written
             # Include the full predecessor and staging body. Buffered writes
             # may not yet appear in stat(), so use the cumulative count.
             _admit_local_file_storage(target, size_bytes=existing_storage_bytes + total)
-            for held in pending:
-                stream.write(held)
+            stream.write(pending)
             pending.clear()
-            written = total
 
         with stream:
             for chunk in chunks:
@@ -536,13 +540,15 @@ def prepare_local_effect(
                     raise TypeError("local effect chunks must be exact bytes")
                 if not chunk:
                     continue
-                total += len(chunk)
-                if total > max_bytes:
-                    raise LocalFileEffectLimitError(f"byte limit exceeded: {total} > {max_bytes}")
-                pending.append(chunk)
                 digest.update(chunk)
-                if total - written >= _COPY_CHUNK_BYTES:
-                    admit_and_write_pending()
+                view = memoryview(chunk)
+                while view:
+                    part = view[: _COPY_CHUNK_BYTES - len(pending)]
+                    pending.extend(part)
+                    total += len(part)
+                    view = view[len(part) :]
+                    if len(pending) == _COPY_CHUNK_BYTES:
+                        admit_and_write_pending()
             if pending:
                 admit_and_write_pending()
             stream.flush()
@@ -704,21 +710,22 @@ def _matches(snapshot: _FileSnapshot, *, exists: bool, content_hash: str | None,
 
 
 @contextmanager
-def _bounded_lock(path: Path, timeout_seconds: float) -> Iterator[None]:
-    if timeout_seconds < 0:
-        raise ValueError("lock timeout must be non-negative")
+def _bounded_lock(path: Path) -> Iterator[None]:
+    """The coordinator bounds the wait after a stop through check_publication_wait."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
-        deadline = time.monotonic() + timeout_seconds
+        waited = False
         while True:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise LocalFileLockTimeout(f"timed out acquiring local effect lock {path}") from None
-                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+                waited = True
+                check_publication_wait(acquired=False)
+                time.sleep(0.01)
         try:
+            if waited:
+                check_publication_wait(acquired=True)
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -736,16 +743,12 @@ def _after_replace(_target: Path) -> None:
     """Crash-test seam after the observable rename and before return."""
 
 
-def commit_local_effect(
-    plan: SinkEffectPlan,
-    *,
-    lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
-) -> SinkEffectCommitResult:
+def commit_local_effect(plan: SinkEffectPlan) -> SinkEffectCommitResult:
     """CAS the target from its inspected pre-image to the exact staged inode."""
     evidence, target, staging, lock, expected = _parse_plan(plan)
     if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION:
         raise LocalFilePreconditionError("no-publication local effects must be finalized without commit")
-    with _bounded_lock(lock, lock_timeout_seconds):
+    with _bounded_lock(lock):
         current = _snapshot(target)
         if not _matches(
             current,
@@ -913,13 +916,10 @@ def iter_path_chunks(path: Path) -> Iterator[bytes]:
 
 
 __all__ = [
-    "DEFAULT_LOCK_TIMEOUT_SECONDS",
-    "DEFAULT_MAX_BYTES",
     "DEFAULT_MAX_ROWS",
     "LocalFileEffectError",
     "LocalFileEffectLimitError",
     "LocalFileEffectPlanEvidence",
-    "LocalFileLockTimeout",
     "LocalFilePreconditionError",
     "LocalFileUnsupportedIdentity",
     "cleanup_stale_local_effect_building_files",

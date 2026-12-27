@@ -197,6 +197,7 @@ from elspeth.web.sessions.proposal_blob_refs import (
     MalformedProposalBlobReferenceError,
     ProposalResourceUnavailableError,
 )
+from elspeth.web.sessions.protocol import StaleComposeStateError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -2346,6 +2347,9 @@ async def run_tool_batch(
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
             approval_notes: tuple[str, ...] = ()
+            proposed_state: CompositionState | None = (
+                finalized_candidate_result.updated_state if tool_name == "set_pipeline" and redacted_arguments is not None else None
+            )
             preview_incremental = False
             if redacted_arguments is not None and tool_name != "set_pipeline":
                 try:
@@ -2426,6 +2430,7 @@ async def run_tool_batch(
                         )
                         proposal_redacted_arguments = None
                     approval_notes = preview_result.approval_notes
+                    proposed_state = preview_result.updated_state
                 except BaseException as exc:
                     preproposal_exception = exc
                     proposal_redacted_arguments = None
@@ -2443,6 +2448,8 @@ async def run_tool_batch(
                     arguments=arguments,
                     redacted_arguments=proposal_redacted_arguments,
                 ).with_notes(approval_notes)
+                if proposed_state is not None:
+                    proposal_summary = proposal_summary.with_changes(tool_name, state, proposed_state)
                 try:
                     if tool_name == "set_pipeline":
                         proposal_base = (
@@ -2475,7 +2482,7 @@ async def run_tool_batch(
                                     provider=ctx.provenance.provider or "unknown",
                                     admission=capture.operation,
                                 ),
-                                summary=proposal_summary.summary,
+                                summary=proposal_summary.shown_text,
                                 rationale=proposal_summary.rationale,
                                 affects=proposal_summary.affects,
                                 arguments_redacted_json=proposal_summary.arguments_redacted_json,
@@ -2499,7 +2506,7 @@ async def run_tool_batch(
                                 session_operation_context=ctx.session_operation_context,
                                 tool_call_id=tool_call.id,
                                 tool_name=tool_name,
-                                summary=proposal_summary.summary,
+                                summary=proposal_summary.shown_text,
                                 rationale=proposal_summary.rationale,
                                 affects=proposal_summary.affects,
                                 arguments_json=arguments,
@@ -2562,7 +2569,7 @@ async def run_tool_batch(
                         status="APPROVAL_REQUIRED",
                         proposal_id=str(proposal.id),
                         tool_name=tool_name,
-                        summary=proposal.summary,
+                        summary=proposal_summary.summary,
                         message=(
                             "The proposal is recorded and awaits human approval; it has not been applied. This result's "
                             "validation describes the unchanged current pipeline and does not validate the proposed change. "
@@ -3122,8 +3129,9 @@ async def run_tool_batch(
                 # handler below: interpreter/Tier-1 invariant states must
                 # unwind, never be laundered into a recoverable envelope.
                 raise
-            except (AuditIntegrityError, EarlierReleaseStoredDataError):
-                # Stored-data failures keep their own session-level response.
+            except (AuditIntegrityError, EarlierReleaseStoredDataError, StaleComposeStateError):
+                # Stored-data failures and a head another writer changed keep
+                # their own session-level response.
                 raise
             except Exception as tool_exc:
                 # elspeth-9c01c943a5: the session-aware dispatch converts
@@ -3161,6 +3169,8 @@ async def run_tool_batch(
                 error_message=session_aware_outcome.error_message,
                 post_version=session_aware_outcome.post_version,
             )
+            if session_aware_outcome.state_id is not None:
+                current_state_id = session_aware_outcome.state_id
             if session_aware_outcome.is_discovery:
                 turn_has_discovery = True
             else:
@@ -3345,6 +3355,7 @@ async def run_tool_batch(
             _effect_tool_call_id: str = tool_call.id,
             _arguments: dict[str, Any] = arguments,
             _state: CompositionState = state,
+            _current_state_id: str | None = current_state_id,
             _last_validation: ValidationSummary | None = last_validation,
             _runtime_preflight_callback: RuntimePreflight | None = runtime_preflight_callback,
             _structural_preflight_callback: RuntimePreflight | None = structural_preflight_callback,
@@ -3435,7 +3446,7 @@ async def run_tool_batch(
                 data_dir=ctx.custody.data_dir,
                 session_engine=ctx.custody.session_engine,
                 session_id=session_id,
-                current_state_id=current_state_id,
+                current_state_id=_current_state_id,
                 session_operation_context=ctx.session_operation_context,
                 session_operation_authority=ctx.session_operation_authority,
                 secret_service=ctx.custody.secret_service,
@@ -3906,6 +3917,7 @@ async def run_tool_batch(
         assistant_tool_calls=assistant_tool_calls,
         mutation_success_observed=mutation_success_observed,
         pre_state_id=pre_state_id,
+        current_state_id=current_state_id,
     )
     return dispatch, advisor_calls_used
 

@@ -242,7 +242,7 @@ def _check_replace_keeps_leading_refusal(found: _Found) -> bool:
 
 
 def _check_refusal_keeps_own_validation(found: _Found) -> bool:
-    """``validation=<other> if disposition == "no_change" else result.validation``: a refusal keeps its own."""
+    """Only a no-change admission or a successful session write can replace validation."""
     call = found.node
     assert isinstance(call, ast.Call)
     if _keyword(call, "success") is not None:
@@ -250,10 +250,11 @@ def _check_refusal_keeps_own_validation(found: _Found) -> bool:
     validation = _keyword(call, "validation")
     return (
         isinstance(validation, ast.IfExp)
-        and isinstance(validation.test, ast.Compare)
-        and any(isinstance(c, ast.Constant) and c.value == "no_change" for c in validation.test.comparators)
-        and isinstance(validation.orelse, ast.Attribute)
-        and validation.orelse.attr == "validation"
+        and ast.unparse(validation.test)
+        == ("result.success" if found.site.path == "web/composer/session_tool.py" else "disposition == 'no_change'")
+        and ast.unparse(validation.orelse) == "result.validation"
+        and len(call.args) == 1
+        and ast.unparse(call.args[0]) == "result"
     )
 
 
@@ -308,6 +309,7 @@ _EXPECTED: dict[_Site, str] = {
     _Site("web/composer/discovery_cache.py", "result_from_cached_discovery_payload", "construct"): "unreachable: only successes are cached",
     _Site("web/composer/discovery_response.py", "AdmittedDiscoveryResult.to_tool_result", "to_tool_result"): "replaces data only",
     _Site("web/composer/pipeline_planner.py", "_missing_source_rejection", "construct"): "leads with a coded refusal",
+    _Site("web/composer/session_tool.py", "SessionToolOwner._dispatch_session_aware_tool", "replace"): "a refusal keeps its own validation",
     _Site("web/composer/tool_batch.py", "_unapplied_admission", "replace"): "a refusal keeps its own validation",
     _Site("web/composer/tools/_common.py", "_build_rejection_result", "construct"): "rejection builder",
     _Site("web/composer/tools/_common.py", "_merged_component_rejection_result", "replace"): "keeps the leading refusal",

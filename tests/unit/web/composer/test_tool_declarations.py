@@ -88,9 +88,9 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Update the content of an existing blob (file). Keeps the filename and MIME type; content you write makes the file yours, "
-        "not the user's, so binding it as a source then needs the user's review. "
-        "Returns `blob_id`, `filename`, `mime_type`, and the new `content_hash` and `size_bytes`."
+        "Replace a text file's content; for a PDF or image, create a new text file. Keeps name and MIME type; content you write "
+        "makes the file yours, not the user's, so binding it as a source needs the user's review. "
+        "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
     ),
     "parameters": {
         "type": "object",
@@ -539,7 +539,7 @@ class TestStep3DiscoveryTierMigration:
             "Use field_path for exact values; pass the hash to continue. "
             "When full diagnostics would crowd out any other page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
             "preview_pipeline returns the full diagnostics. "
-            "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`. "
+            "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`; `sources_order` or a node's `branches_order` is there only if that order changed. "
             'For the web set_pipeline tool, put the flat `set_pipeline_arguments` document inside {"pipeline": <document>}; do not send its source/nodes/edges/outputs fields at the top level. '
             "Full diagnostic reads include `inspection`: `requested_component`, `resolved_component` and `accepted_full_state_aliases`.",
             "parameters": {
@@ -626,7 +626,8 @@ class TestStep3DiscoveryTierMigration:
             "`data`: `from_version` (baseline), `sources_changed`, "
             "`metadata_changed`, `total_changes`, `warnings_introduced`, "
             "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
-            "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. Without a "
+            "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
+            "`order_changed` names collections in another order. Without a "
             "baseline it fails with `error` and "
             "`error_code` only.",
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},

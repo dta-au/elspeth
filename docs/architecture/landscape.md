@@ -16,8 +16,10 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 55 and Sessions epoch 85. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 55 lets the
+requires Landscape epoch 56 and Sessions epoch 85. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 56 adds the state
+`cut_short` to `run_sources.lifecycle_state`: the source stopped before the end
+of its input, and `cut_short_error_id` names the validation error that says why. It replaces `loaded`, which no run recorded. Epoch 55 lets the
 end of a payload pin and of a run's reservation move later while its owner makes
 progress. It also adds `node_states.claim_first_attempt`: the attempt at which
 the claim that made this one began. Replay and verify repeat the attempts of the
@@ -209,7 +211,8 @@ contracts are the single source of truth.
 | `source_node_id` | `String(64)` NOT NULL | Composite PK with `run_id`; composite FK to `(nodes.node_id, nodes.run_id)`. |
 | `source_name` | `String(64)` NOT NULL | Operator-facing name; unique per run via `UniqueConstraint(run_id, source_name)`. |
 | `plugin_name` | `String(128)` NOT NULL | Source plugin identifier. |
-| `lifecycle_state` | `String(32)` NOT NULL | One of `ready`, `loading`, `exhausted`, `loaded`, `interrupted` (enforced by `ck_run_sources_lifecycle_state`). Mirrors `RunSourceLifecycleState`. |
+| `lifecycle_state` | `String(32)` NOT NULL | One of `ready`, `loading`, `exhausted`, `cut_short`, `interrupted` (enforced by `ck_run_sources_lifecycle_state`). Mirrors `RunSourceLifecycleState`. `exhausted`: read to its end. `cut_short`: stopped before its end. |
+| `cut_short_error_id` | `String(32)` | FK to `validation_errors.error_id`: the refusal that says why the source stopped. Set if and only if `lifecycle_state` is `cut_short` (`ck_run_sources_cut_short_error`). |
 | `config_hash` | `String(64)` NOT NULL | Hash of plugin config at registration. |
 | `schema_json` | `Text` | Declared schema (raw form). |
 | `schema_contract_json` | `Text` | Resolved per-source `SchemaContract` (authoritative for resume). |
@@ -233,6 +236,9 @@ the snapshot payload. Resume requires that unique completed operation and
 validates the metadata hash, exact snapshot version, source identity, contracts,
 and retained bytes. It restores quarantined emissions with their original
 validation-error identities rather than recording a new classification.
+The last line of the snapshot says whether the source was read to its end, or
+why not; the resume refuses a snapshot that disagrees with the recorded
+`lifecycle_state`.
 
 The source lifecycle must have completed before recovery; partial ingestion
 has no live-file fallback. Snapshot eligibility does not override checkpoint,

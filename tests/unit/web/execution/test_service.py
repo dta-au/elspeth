@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 from uuid import UUID, uuid4
 
@@ -735,6 +735,7 @@ def _install_ready_proof_blobs(
 @pytest.fixture
 def mock_session_service() -> MagicMock:
     svc = create_autospec(SessionServiceProtocol, instance=True)
+    svc.list_user_blob_content_hashes.return_value = frozenset()
     admission = ChargeableAdmissionDecision(
         evidence=AdmissionPolicyEvidence(quota_disposition=QuotaDisposition.NOT_CONFIGURED, secret_wiring_hash="d" * 64),
         refusal_reason=None,
@@ -851,6 +852,21 @@ def _execute_lease() -> SessionOperationLease:
     if _worker_lease is None:
         _worker_lease = adopt_execute_lease(_worker_lease_loop, uuid4())
     return _worker_lease
+
+
+class _WorkerArgs(TypedDict):
+    user_id: str
+    auth_provider_type: str
+    session_operation_lease: SessionOperationLease
+
+
+def _worker_args(lease: SessionOperationLease | None = None) -> _WorkerArgs:
+    """Supply the session owner for direct worker calls that skip execute()."""
+    return {
+        "user_id": "alice",
+        "auth_provider_type": "local",
+        "session_operation_lease": _execute_lease() if lease is None else lease,
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -1099,10 +1115,10 @@ def test_worker_settles_terminal_saga_only_after_output_finalization(
         expected_error = settlement_error or post_status_error
         if expected_error is not None:
             with pytest.raises(type(expected_error)) as raised:
-                service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+                service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
             assert raised.value is expected_error
         else:
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
     assert mock_session_service.update_run_status.call_args.kwargs["status"] == terminal_status.value
     if finalization in {"failure", "partial", "stale_owner", "settlement_error"} or post_status_error is not None:
         transaction.runs.mark_recovery_outputs_finalized.assert_not_called()
@@ -1129,7 +1145,7 @@ def test_cancelled_worker_settles_saga_after_terminal_status(
         blob_service = _blob_service_stub()
         blob_service.finalize_run_output_blobs.side_effect = OSError("output storage unavailable")
         service._blob_service = blob_service
-    service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown, session_operation_lease=_execute_lease())
+    service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown, **_worker_args())
     assert mock_session_service.update_run_status.call_args.kwargs["status"] == "cancelled"
     if finalization_succeeds:
         transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id), finalize_failure=None)
@@ -1345,6 +1361,7 @@ landscape:
                 pipeline_yaml,
                 threading.Event(),
                 user_id="alice",
+                auth_provider_type="local",
                 session_operation_lease=_execute_lease(),
                 resume_existing=resume_existing,
             )
@@ -1379,7 +1396,7 @@ sinks:
             patch("elspeth.web.execution.service._stage_web_payloads") as make_payload_store,
             pytest.raises(SinkEffectCapabilityError, match="effect protocol"),
         ):
-            service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), **_worker_args())
 
         mock_session_service.update_run_status.assert_not_called()
         open_database.assert_not_called()
@@ -1418,6 +1435,20 @@ sinks:
       schema:
         mode: observed
 """
+
+    @pytest.mark.parametrize(("user_id", "auth_provider_type"), [(None, "local"), ("alice", None)])
+    def test_run_pipeline_refuses_incomplete_identity(
+        self, service: ExecutionServiceImpl, file_pipeline: str, user_id: str | None, auth_provider_type: str | None
+    ) -> None:
+        with pytest.raises(AuditIntegrityError, match="Web payload identity"):
+            service._run_pipeline(
+                str(uuid4()),
+                file_pipeline,
+                threading.Event(),
+                user_id=user_id,
+                auth_provider_type=auth_provider_type,
+                session_operation_lease=_execute_lease(),
+            )
 
     def test_run_pipeline_records_web_user_attribution_in_landscape(
         self, service: ExecutionServiceImpl, mock_settings: _WebSettingsStub, file_pipeline: str, tmp_path: Path
@@ -1465,9 +1496,7 @@ sinks:
         run_id = str(uuid4())
 
         def worker(*, resume: bool) -> None:
-            service._run_pipeline(
-                run_id, file_pipeline, threading.Event(), session_operation_lease=_execute_lease(), resume_existing=resume
-            )
+            service._run_pipeline(run_id, file_pipeline, threading.Event(), **_worker_args(), resume_existing=resume)
 
         # Interrupt after the final checkpoint and source completion so a restart can take over.
         with (
@@ -1582,7 +1611,7 @@ telemetry:
             patch("elspeth.telemetry.create_telemetry_manager", return_value=telemetry_manager),
             patch("elspeth.web.operator_telemetry.record_operator_pipeline_queue_drops") as record_queue_drops,
         ):
-            service._run_pipeline(run_id, pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, pipeline_yaml, threading.Event(), **_worker_args())
 
         telemetry_manager.close.assert_called_once_with()
         record_queue_drops.assert_called_once_with(1)
@@ -1749,7 +1778,7 @@ sinks:
         mode: observed
 """
 
-        service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+        service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), **_worker_args())
 
         completed_calls = [
             call for call in mock_session_service.update_run_status.await_args_list if call.kwargs.get("status") == "completed"
@@ -1800,7 +1829,7 @@ class TestB3Construction:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         # B3: LandscapeDB opened through the deployment-gated factory.
         mock_open_landscape.assert_called_once_with(service._settings)
@@ -1852,7 +1881,7 @@ class TestB3Construction:
                 return_value=_run_accounting_for_status(RunStatus.COMPLETED),
             ),
         ):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         mock_from_settings.assert_called_once_with(operator_rate_limit, state_dir=Path("/tmp/custom-web-state"))
         assert mock_from_settings.call_args.args[0] is not mock_load.return_value.rate_limit
@@ -2003,7 +2032,7 @@ sinks:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         assert order.index("link") < order.index("read")
         assert order.index("metadata") < order.index("record") < order.index("load")
@@ -2106,7 +2135,7 @@ sinks:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         assert len(admitted) == 1
         (snapshot,) = admitted[0]
@@ -2185,7 +2214,7 @@ sinks:
 """
 
         with pytest.raises(AuditIntegrityError, match="audit write refused"):
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         mock_load.assert_not_called()
         mock_orch_cls.assert_not_called()
@@ -2249,7 +2278,7 @@ sinks:
 """
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         assert exc_info.value.oversized == (("node:classify.options.system_prompt", 256 * 1024 + 1, 256 * 1024),)
         blob_service.read_blob_content.assert_not_awaited()
@@ -2333,7 +2362,7 @@ sinks:
 """
 
         with pytest.raises(BlobContentResolutionError) as exc_info:
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         assert exc_info.value.oversized == (("(aggregate)", file_count * BLOB_INLINE_PER_REF_BYTE_CAP, BLOB_INLINE_AGGREGATE_BYTE_CAP),)
         assert exc_info.value.aggregate_binding_count == file_count
@@ -2405,7 +2434,7 @@ sinks:
 """
 
         with pytest.raises(PromptFileReviewStale):
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         # Metadata disagrees with the authored prompt marker before a custody
         # read; this is stale review evidence, not a stored-byte integrity hit.
@@ -2487,7 +2516,7 @@ sinks:
 """
 
         with pytest.raises(BlobIntegrityError):
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         # Zero-threshold alert: one increment, no attributes, so no run_id label.
         hash_counter.add.assert_called_once_with(1)
@@ -2553,7 +2582,7 @@ sinks:
       path: output.jsonl
 """
         with pytest.raises(Exception) as exc_info:
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         mock_session_service.record_blob_inline_resolutions.assert_not_called()
         return exc_info, hash_counter, blob_service, custody_error
@@ -2788,7 +2817,7 @@ sinks:
 """
 
         with pytest.raises(BlobNotFoundError):
-            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), pipeline_yaml, threading.Event(), **_worker_args())
 
         # No metadata of the cross-session blob is ever consumed: the run never
         # links or reads it, and never records an inline resolution.
@@ -2990,9 +3019,7 @@ class TestBlobRowsRuntimeAdmission:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(
-                str(run_id), _blob_rows_pipeline_yaml(entries), threading.Event(), session_operation_lease=_execute_lease()
-            )
+            service._run_pipeline(str(run_id), _blob_rows_pipeline_yaml(entries), threading.Event(), **_worker_args())
 
         # Both blobs linked as inputs, both staged, in authoring order.
         assert blob_service.link_blob_to_run.await_count == 2
@@ -3053,9 +3080,7 @@ class TestBlobRowsRuntimeAdmission:
         cast(Any, service)._blob_service = blob_service
 
         with pytest.raises(BlobNotFoundError):
-            service._run_pipeline(
-                str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), session_operation_lease=_execute_lease()
-            )
+            service._run_pipeline(str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), **_worker_args())
 
         blob_service.link_blob_to_run.assert_not_awaited()
         blob_service.read_blob_content.assert_not_awaited()
@@ -3107,9 +3132,7 @@ class TestBlobRowsRuntimeAdmission:
         cast(Any, service)._blob_service = blob_service
 
         with pytest.raises(expected_error, match=match):
-            service._run_pipeline(
-                str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), session_operation_lease=_execute_lease()
-            )
+            service._run_pipeline(str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), **_worker_args())
 
         blob_service.link_blob_to_run.assert_not_awaited()
         blob_service.read_blob_content.assert_not_awaited()
@@ -3141,9 +3164,7 @@ class TestBlobRowsRuntimeAdmission:
         cast(Any, service)._blob_service = blob_service
 
         with pytest.raises(BlobRowsSourceAdmissionError, match=r"blobs\[0\] failed validation"):
-            service._run_pipeline(
-                str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), session_operation_lease=_execute_lease()
-            )
+            service._run_pipeline(str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), **_worker_args())
 
         blob_service.get_blob.assert_not_awaited()
         blob_service.link_blob_to_run.assert_not_awaited()
@@ -3190,9 +3211,7 @@ class TestBlobRowsRuntimeAdmission:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(
-                str(run_id), _blob_rows_pipeline_yaml([entry], singular=True), threading.Event(), session_operation_lease=_execute_lease()
-            )
+            service._run_pipeline(str(run_id), _blob_rows_pipeline_yaml([entry], singular=True), threading.Event(), **_worker_args())
 
         blob_service.link_blob_to_run.assert_awaited_once_with(
             blob_id=blob_id, run_id=run_id, direction="input", session_operation_context=_execute_lease().context
@@ -3238,9 +3257,7 @@ class TestBlobRowsRuntimeAdmission:
         mock_orch_cls.return_value = orchestrator
 
         with pytest.raises(BlobIntegrityError):
-            service._run_pipeline(
-                str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), session_operation_lease=_execute_lease()
-            )
+            service._run_pipeline(str(uuid4()), _blob_rows_pipeline_yaml([entry]), threading.Event(), **_worker_args())
 
         orchestrator.run.assert_not_called()
 
@@ -3288,7 +3305,7 @@ sinks:
             patch("elspeth.web.execution.service.validate_sink_effect_eligibility_from_raw_config"),
             pytest.raises(ValueError, match="template_file"),
         ):
-            service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), **_worker_args())
 
         mock_runtime_graph.assert_not_called()
 
@@ -3320,7 +3337,7 @@ class TestB7ExceptionHandling:
         mock_landscape.side_effect = KeyboardInterrupt("ctrl-c")
 
         with _admitted_runtime_setup(), pytest.raises(KeyboardInterrupt):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         # R6: The 'running' update went through, but the 'failed' update was skipped
         calls = mock_session_service.update_run_status.call_args_list
@@ -3340,7 +3357,7 @@ class TestB7ExceptionHandling:
         mock_landscape.side_effect = SystemExit(1)
 
         with _admitted_runtime_setup(), pytest.raises(SystemExit):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         # R6: The 'running' update went through, but the 'failed' update was skipped
         calls = mock_session_service.update_run_status.call_args_list
@@ -3359,7 +3376,7 @@ class TestB7ExceptionHandling:
         with _admitted_runtime_setup(), patch("elspeth.web.execution.service.open_landscape_db") as mock_db:
             mock_db.side_effect = RuntimeError("boom")
             with pytest.raises(RuntimeError):
-                service._run_pipeline(run_id, _TEST_PIPELINE_YAML, event, session_operation_lease=_execute_lease())
+                service._run_pipeline(run_id, _TEST_PIPELINE_YAML, event, **_worker_args())
 
         # finally must have removed the event
         assert run_id not in service._shutdown_events
@@ -3496,7 +3513,7 @@ class TestB7ExceptionHandling:
             patch("elspeth.web.execution.service.slog") as mock_slog,
             pytest.raises(PydanticValidationError),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv\n", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv\n", threading.Event(), **_worker_args())
 
         schema_calls = [call for call in mock_slog.error.call_args_list if call.args[0] == "run_schema_contract_violation"]
         assert len(schema_calls) == 1
@@ -3748,7 +3765,7 @@ class TestOperatorFailureDiagnostic:
 
         run_id = run_id or str(uuid4())
         with patch("elspeth.web.execution.service.slog") as mock_slog, pytest.raises(type(exc)):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         failed_status_calls = [
             call for call in mock_session_service.update_run_status.call_args_list if call.kwargs.get("status") == "failed"
@@ -4108,7 +4125,7 @@ class TestOperatorFailureDiagnostic:
 
         run_id = str(uuid4())
         with patch("elspeth.web.execution.service.slog") as mock_slog, pytest.raises(ValueError, match="boom"):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         # Audit primacy holds: no failed status update, no failed SSE event.
         statuses = [call.kwargs.get("status") for call in mock_session_service.update_run_status.call_args_list]
@@ -4147,7 +4164,7 @@ class TestOperatorFailureDiagnostic:
             patch("elspeth.web.execution.service.slog") as mock_slog,
             pytest.raises(KeyboardInterrupt),
         ):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         assert [call for call in mock_slog.error.call_args_list if call.args and call.args[0] == "run_pipeline_failed"] == []
 
@@ -4228,7 +4245,7 @@ def test_durable_recovery_refusal_preserves_reason_without_terminalizing(
             str(run_id),
             _TEST_PIPELINE_YAML,
             threading.Event(),
-            session_operation_lease=_execute_lease(),
+            **_worker_args(),
             durable_admission=True,
         )
     transaction.runs.mark_recovery_required.assert_called_once_with(run_id=run_id, reason=reason)
@@ -4271,7 +4288,7 @@ def test_engine_refusal_hook_envelope_refusal_is_recorded(service: ExecutionServ
             str(run_id),
             _TEST_PIPELINE_YAML,
             threading.Event(),
-            session_operation_lease=_execute_lease(),
+            **_worker_args(),
             durable_admission=True,
             resume_existing=True,
         )
@@ -4330,7 +4347,7 @@ def test_durable_recovery_refusal_defers_only_to_a_live_leader_seat(
             str(run_id),
             _TEST_PIPELINE_YAML,
             threading.Event(),
-            session_operation_lease=_execute_lease(),
+            **_worker_args(),
             durable_admission=True,
             restored_envelope=cast(Any, SimpleNamespace(settings=None)),
         )
@@ -4406,7 +4423,7 @@ def test_worker_takeover_refused_for_a_revived_run_writes_nothing(
             str(run_id),
             _TEST_PIPELINE_YAML,
             threading.Event(),
-            session_operation_lease=_execute_lease(),
+            **_worker_args(),
             durable_admission=True,
             resume_existing=True,
             restored_envelope=cast(Any, SimpleNamespace(settings=None)),
@@ -6925,7 +6942,7 @@ class TestEdgeCompatibility:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         mock_graph.validate.assert_called_once()
         mock_graph.validate_edge_compatibility.assert_called_once()
@@ -6956,7 +6973,7 @@ class TestEdgeCompatibility:
         )
 
         with pytest.raises(GraphValidationError, match="Schema mismatch"):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
 
 # ── Blob Finalization Catch Widening ──────────────────────────────────
@@ -7640,7 +7657,7 @@ class TestFailureSampleClientEgress:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(result.status),
         ):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         status_calls = [
             call for call in mock_session_service.update_run_status.call_args_list if call.kwargs.get("status") == session_status
@@ -7898,7 +7915,7 @@ class TestInlineBlobPromptSurfaceModalityAdmission:
                 str(uuid4()),
                 _llm_inline_marker_pipeline_yaml(field_path, blob_id=blob_id, sha256=sha256),
                 threading.Event(),
-                session_operation_lease=_execute_lease(),
+                **_worker_args(),
             )
 
         assert f"node:classify.options.{field_path}" in str(caught.value)
@@ -7978,7 +7995,7 @@ class TestInlineBlobPromptSurfaceModalityAdmission:
                 str(uuid4()),
                 _llm_inline_marker_pipeline_yaml(field_path, blob_id=blob_id, sha256=sha256),
                 threading.Event(),
-                session_operation_lease=_execute_lease(),
+                **_worker_args(),
             )
 
         blob_service.link_blob_to_run.assert_awaited_once()

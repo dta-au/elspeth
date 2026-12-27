@@ -230,7 +230,8 @@ defined by [systemd.service](https://www.freedesktop.org/software/systemd/man/la
 Every upgrade has a deliberate availability interruption. Do not start the
 replacement until the old process is gone.
 
-1. **Drain the public origin.** If Azure Front Door is present, remove or
+1. [Finish work and export pipelines](../../CHANGELOG.md#before-stopping-0820).
+   **Drain the public origin.** If Azure Front Door is present, remove or
    disable the VM origin in its route, wait for existing requests to drain,
    and confirm the public endpoint no longer reaches this VM. For a direct VM,
    enable the reverse proxy's maintenance response and drain connections.
@@ -242,12 +243,17 @@ replacement until the old process is gone.
    ! pgrep -u elspeth -f '/opt/elspeth/.venv/bin/elspeth web'
    ```
 
-3. **Back up state.** Snapshot the two external databases or the stopped SQLite
-   files, then back up `/var/lib/elspeth/data` and
-   `/var/lib/elspeth/payloads`. Record one recovery-point identifier for both.
+3. **Back up state.** Stop all other clients. Back up both databases, change
+   journals and the configured data and payload directories together. Record
+   one recovery-point identifier. For local sign-in, take a self-contained
+   `auth.db` [backup](backup-and-recovery.md#sqlite-backup). If Sessions holds
+   admissions, [export them now](identity-workflow-cutover.md#export-the-people-from-the-stopped-old-store).
+   For managed SQLite continue with the [managed installation](../../deploy/linux-systemd/README.md)
+   on a fresh host instead of step 4.
 4. **Install the reviewed release.** Set the approved immutable ref, then
    check it out and rebuild both the Python environment and ignored frontend
-   output:
+   output. Preserve the old installation and use a fresh Python 3.14 environment
+   at `/opt/elspeth/.venv` for 0.8.21.
 
    ```bash
    : "${ELSPETH_RELEASE_REF:?set the approved full 40-character Git commit SHA}"
@@ -275,8 +281,11 @@ Choose exactly one validation branch from the configured state mode.
 
 ### Upgrade validation: external PostgreSQL
 
-Run the read-only external-state doctor. Do not initialize schemas during an
-ordinary upgrade.
+From 0.8.20, follow steps 1–4 of [SQLite validation](#upgrade-validation-sqlite)
+for the new directories and point both database URLs at distinct, empty
+PostgreSQL databases. Follow [Initialize external schemas once](#initialize-external-schemas-once)
+through the switch back to runtime URLs. Run the read-only doctor below and
+require exit 0 and `OK landscape_commit_route` before starting Web.
 
 ```bash
 sudo -u elspeth env -i PATH=/opt/elspeth/.venv/bin:/usr/bin:/bin \
@@ -316,43 +325,41 @@ give the new release new folders:
 3. Set `ELSPETH_WEB__DATA_DIR` and `ELSPETH_WEB__PAYLOAD_STORE_PATH` to the new
    folders. If the file also sets `ELSPETH_WEB__SESSION_DB_URL` or
    `ELSPETH_WEB__LANDSCAPE_URL`, point each at a new database.
-4. For local sign-in, copy the accounts and their passwords. The release refuses
-   an `auth.db` whose schema it does not support:
+4. For local sign-in, set `BACKUP_DIR` to the directory containing the
+   `auth.db` backup. The release refuses an unsupported credential schema.
 
    ```bash
    sudo install -o elspeth -g elspeth -m 0600 \
-     /var/lib/elspeth/data/auth.db /var/lib/elspeth/data-new/auth.db
+     "${BACKUP_DIR:?}/auth.db" /var/lib/elspeth/data-new/auth.db
    ```
 
 5. Use the new paths in the checks below. `sessions.db` and `runs/audit.db`
    exist only after the first start, so check these two after it.
-6. Admissions and roles are stored in `sessions.db`. Admit people again in the
-   new store before you restore public service, with the export and re-admission
-   steps of the
-   [identity workflow cutover](identity-workflow-cutover.md#admit-people-again-in-the-new-store).
-   Name the new data folder with `--data-dir` when you run
-   `elspeth composer users bootstrap-admin`. The old stores stay in place.
 
-The provider-neutral external-state doctor rejects SQLite, so skip it. Verify
-the stopped databases and payload path directly, then start the replacement
-and require readiness:
+The provider-neutral external-state doctor rejects SQLite, so skip it. Start
+the replacement and wait for readiness before checking the configured paths.
+The example uses the new folders from step 2.
 
 ```bash
-for path in \
-  /var/lib/elspeth/data/sessions.db \
-  /var/lib/elspeth/data/runs/audit.db \
-  /var/lib/elspeth/payloads; do
-  sudo -u elspeth test -r "$path"
-  sudo -u elspeth test -w "$path"
-  test "$(sudo stat -c '%U:%G' "$path")" = "elspeth:elspeth"
-done
 sudo systemctl start elspeth-web.service
 sudo systemctl is-active --quiet elspeth-web.service
 curl -fsS http://127.0.0.1:8451/api/health
 curl -fsS http://127.0.0.1:8451/api/ready
+for path in \
+  /var/lib/elspeth/data-new/sessions.db \
+  /var/lib/elspeth/data-new/runs/audit.db \
+  /var/lib/elspeth/payloads-new; do
+  sudo -u elspeth test -r "$path"
+  sudo -u elspeth test -w "$path"
+  test "$(sudo stat -c '%U:%G' "$path")" = "elspeth:elspeth"
+done
 ```
 
 ### Restore public service
+
+For either branch with new stores, [admit people again](identity-workflow-cutover.md#admit-people-again-in-the-new-store)
+after readiness and before restoring traffic. For SQLite name the new data
+folder with `--data-dir` when you run `elspeth composer users bootstrap-admin`.
 
 Only after the selected validation branch and `/api/ready` succeed, re-enable
 the reverse-proxy route or Front Door origin. Verify the public `/api/ready`

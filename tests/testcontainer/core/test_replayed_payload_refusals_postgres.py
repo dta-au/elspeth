@@ -8,7 +8,11 @@ import pytest
 from sqlalchemy import create_engine, make_url
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.pipeline.payload_reference_harness import PayloadPipeline
-from tests.integration.pipeline.test_payload_row_references import exercise_replayed_refusals, exercise_replayed_row_decisions
+from tests.integration.pipeline.test_payload_row_references import (
+    exercise_batch_refusal,
+    exercise_replayed_refusals,
+    exercise_replayed_row_decisions,
+)
 
 pytestmark = pytest.mark.testcontainer
 
@@ -36,6 +40,11 @@ def pipeline(postgres_url: str, tmp_path: Path) -> PayloadPipeline:
 @pytest.mark.parametrize("mode", ["replay", "verify"])
 def test_replay_gives_the_refused_row_its_recorded_error(pipeline: PayloadPipeline, mode: str, registered_later: bool) -> None:
     exercise_replayed_refusals(pipeline, mode, registered_later=registered_later)
+
+
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+def test_batch_refusal_preserves_an_earlier_read(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    exercise_batch_refusal(pipeline, monkeypatch, mode)
 
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])

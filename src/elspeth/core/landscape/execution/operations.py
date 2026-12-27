@@ -120,6 +120,8 @@ class OperationRepository:
                     operations_table.c.run_id == coordination_token.run_id,
                     operations_table.c.node_id == node_id,
                     operations_table.c.operation_type == operation_type,
+                    # MAX already ignores NULL. Spell out the partial index predicate.
+                    operations_table.c.occurrence_index.is_not(None),
                 )
             ).scalar_one()
             occurrence_index = 0 if previous_index is None else previous_index + 1

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { BlobMetadata, CompositionState } from "@/types/api";
 import { FileWiringPad } from "./FileWiringPad";
@@ -45,14 +45,53 @@ describe("FileWiringPad", () => {
     expect(request).toContain("Keep file references in the graph");
   });
 
+  it("offers a query that has no prompt of its own, and says when it uses the common one", async () => {
+    const lost = { nodes: [
+      { id: "lost", plugin: "llm", options: { queries: { q01: { input_fields: {} } } } },
+      { id: "shared", plugin: "llm", options: { prompt_template: "Common.", queries: { q02: { input_fields: {} } } } },
+      { id: "blank", plugin: "llm", options: { prompt_template: " \n", queries: { q03: { input_fields: {} } } } },
+    ] } as unknown as CompositionState;
+    const onConnect = vi.fn();
+    render(<FileWiringPad blob={blob} state={lost} blobs={[blob]} listComplete disabledReason={null} onConnect={onConnect} onClose={vi.fn()} />);
+    const user = userEvent.setup();
+    expect(within(step("lost")).getByRole("checkbox", { name: /query q01.*Not connected/ })).toBeEnabled();
+    expect(within(step("shared")).getByRole("checkbox", { name: /query q02.*Uses the step's common prompt/ })).toBeEnabled();
+    expect(within(step("blank")).getByRole("checkbox", { name: /query q03.*Not connected/ })).toBeEnabled();
+    await user.click(within(step("lost")).getByRole("checkbox", { name: /query q01/ }));
+    await user.click(screen.getByRole("button", { name: "Connect selected prompts" }));
+    expect(onConnect.mock.calls[0][0]).toContain('"node:lost.options.queries.q01.template"');
+  });
+
   it("lets the owner describe the connection for Composer to choose", async () => {
     const { onConnect, user } = setup();
     await user.click(screen.getByRole("radio", { name: "Ask Composer" }));
     expect(screen.getByRole("button", { name: "Ask Composer to connect" })).toBeDisabled();
-    await user.type(screen.getByRole("textbox", { name: "What should Composer connect?" }), "Use this file for the scoring prompt.");
+    const instructions = "  Use this file for the scoring prompt.\n\n";
+    const field = screen.getByRole("textbox", { name: "What should Composer connect?" });
+    await user.click(field);
+    await user.paste(instructions);
     await user.click(screen.getByRole("button", { name: "Ask Composer to connect" }));
-    expect(onConnect).toHaveBeenCalledWith(expect.stringContaining("Use this file for the scoring prompt."));
+    expect(onConnect).toHaveBeenCalledWith(expect.stringContaining(`as requested: ${instructions}\nKeep file references`));
     expect(onConnect).toHaveBeenCalledWith(expect.stringContaining('"blob_id":"new-file"'));
+  });
+
+  it("counts the full wiring request and never cuts a paste to fit", async () => {
+    const { onConnect, user } = setup();
+    await user.click(screen.getByRole("radio", { name: "Ask Composer" }));
+    const field = screen.getByRole("textbox", { name: "What should Composer connect?" });
+    const send = screen.getByRole("button", { name: "Ask Composer to connect" });
+    expect(field).not.toHaveAttribute("maxlength");
+    const text = `  ${"x".repeat(9_900)}\n\n`;
+    fireEvent.change(field, { target: { value: text } });
+    expect(send).toBeDisabled();
+    expect(field).toHaveValue(text);
+    expect(screen.getByRole("alert")).toHaveTextContent("too long");
+    const shorter = text.slice(1000);
+    fireEvent.change(field, { target: { value: shorter } });
+    await user.click(send);
+    const request = onConnect.mock.calls[0][0];
+    expect(request).toContain(shorter);
+    expect(screen.getByText(`${request.length.toLocaleString("en")} of 10,000 characters`)).toBeInTheDocument();
   });
 
   it("does not submit while the session, graph or file is unavailable", async () => {

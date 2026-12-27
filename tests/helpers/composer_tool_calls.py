@@ -8,6 +8,7 @@ from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.declarations import EffectDomain
 from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.source_proof import checked_preview
 
 
 def call_declared_tool(tool_name: str, raw_arguments: dict[str, object], state: CompositionState, context: ToolContext) -> ToolResult:
@@ -20,4 +21,4 @@ def call_declared_tool(tool_name: str, raw_arguments: dict[str, object], state: 
         binder = effect_binder(context.session_engine, context.session_operation_context, tool_name, context.user_message_id)
         if binder is not None:
             context = replace(context, effect_origin=binder())
-    return bound.run(state, context)
+    return checked_preview(tool_name, bound.run(state, context))

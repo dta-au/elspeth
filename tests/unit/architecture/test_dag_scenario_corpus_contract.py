@@ -1146,7 +1146,29 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # recorded gate settings. The gate node keys, the settings digest of the run and
 # the projection digests derived from them move; with those mapped back, every
 # case equals its previous run. Previous registry pin 696da74e...
-EXPECTED_CASE_REGISTRY_SHA256 = "083880a09c09adddc7dc16eac2aabb0058406e58b592ae66509c175132d86f04"
+# The CSV source loses one row to a bad byte, not the file: its digest moves in
+# fifteen node records and in the reopen-resume full history (7d9f0d6c... ->
+# 1aa8f764..., measured by the production harness). With the former digest put
+# back, the manifest differs in that history pin only. Previous registry pin
+# 083880a0...
+# The CSV and JSON sources say where they stopped reading: the CSV digest moves
+# in fifteen node records, the JSON digest in one, and both in the reopen-resume
+# full history (1aa8f764... -> f3067668..., measured by the production harness;
+# with both former digests put back the former history holds). Nothing else in
+# the registry changes. Previous registry pin fee1f86b...
+# An output records the kind of its refusal: "output_rejected" joins the three
+# failed states of the case whose one terminal fails. Four plugin digests move
+# (JSON output, passthrough, value_transform, json_explode), and with them the
+# reopen-resume full history (500cae10... -> 4d20c7a8..., measured by the
+# production harness; with the four former digests put back the former history
+# holds). Previous registry pin 7af53403...
+# The repairs of the CSV and JSON sources and outputs move plugin digests only.
+# With every plugin digest as before put back, the former reopen-resume history
+# holds (4d20c7a8... -> 796537cf..., measured by the production harness).
+# Previous registry pin 30e631c0...
+# The JSON source of both halves of round 2 is one file again: its digest moves in
+# one node record. Previous registry pins e0f57df2... and ead3205d...
+EXPECTED_CASE_REGISTRY_SHA256 = "557ee6b30c25a2edc1e36d2cb793db10b5835781d5786dbf7c576e70a331b20f"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

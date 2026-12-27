@@ -74,6 +74,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     SinkEffectRoutingContext,
     SinkEffectState,
+    guard_publication_wait,
 )
 from elspeth.core.clock import Clock
 from elspeth.core.landscape.errors import LandscapeRecordError, SinkEffectLeaseLiveError, SinkEffectPredecessorOpenError
@@ -88,8 +89,10 @@ from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeli
 from elspeth.core.landscape.execution.sink_effect_lifecycle import error_answers
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.unanswered import store_unanswered_reason
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
+from elspeth.engine.admission import shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK, SystemClock
 
 logger = logging.getLogger(__name__)
@@ -98,6 +101,9 @@ logger = logging.getLogger(__name__)
 # SQLite's CURRENT_TIMESTAMP is whole-second (ADR-047), so a reported
 # remaining validity of N seconds means the lease lapses inside [N, N + 1).
 _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
+
+# A stopped run can still publish finished rows if the file becomes free.
+_FILE_LOCK_GRACE_SECONDS = 5.0
 
 # The exception types that refuse a returned provider result's content, and
 # only those. That content carries the external system's answer to the
@@ -189,10 +195,20 @@ class _SinkEffectLeaseHeartbeat:
         claim: SinkEffectLease,
         ttl: timedelta,
         coordination_token: CoordinationToken,
+        claim_started: float | None = None,
+        shutdown_event: threading.Event | None = None,
+        check_wait_interruptions: Callable[[], None] | None = None,
     ) -> None:
         self._effects = effects
         self._claim = claim
+        self._shutdown_event = shutdown_event
+        self._check_wait_interruptions = check_wait_interruptions
         self._ttl = ttl
+        # Count from the start of the confirmed request so time spent waiting
+        # for its reply cannot extend the retry window. Both renewal paths
+        # share it, even if their replies arrive out of order.
+        self._deadline_lock = threading.Lock()
+        self._retry_until = (time.monotonic() if claim_started is None else claim_started) + ttl.total_seconds()
         self._interval_seconds = max(ttl.total_seconds() / 3, 0.001)
         self._stop_event = threading.Event()
         self._failed_event = threading.Event()
@@ -252,17 +268,13 @@ class _SinkEffectLeaseHeartbeat:
     def refresh_and_check(self, *, coordination_token: CoordinationToken) -> None:
         """Synchronously prove authority after an observable adapter call."""
         self.check_and_raise()
-        self._effects.heartbeat_lease(
-            self._claim.effect_id,
-            owner=self._claim.owner,
-            generation=self._claim.generation,
-            ttl=self._ttl,
-            coordination_token=coordination_token,
-        )
+        self._renew(coordination_token, background=False)
         self.check_and_raise()
 
-    def _run(self, coordination_token: CoordinationToken) -> None:
-        while not self._stop_event.wait(self._interval_seconds):
+    def _renew(self, coordination_token: CoordinationToken, *, background: bool) -> None:
+        retry = False
+        while True:
+            started = time.monotonic()
             try:
                 self._effects.heartbeat_lease(
                     self._claim.effect_id,
@@ -270,7 +282,56 @@ class _SinkEffectLeaseHeartbeat:
                     generation=self._claim.generation,
                     ttl=self._ttl,
                     coordination_token=coordination_token,
+                    retry=retry,
                 )
+                with self._deadline_lock:
+                    self._retry_until = max(self._retry_until, started + self._ttl.total_seconds())
+                return
+            except Exception as exc:
+                if store_unanswered_reason(exc) is None:
+                    raise
+                if self._check_wait_interruptions is not None:
+                    self._check_wait_interruptions()
+                remaining = self._retry_until - time.monotonic()
+                if remaining <= 0:
+                    raise
+                delay = min(0.05, self._interval_seconds, remaining)
+                retired = False
+                if background:
+                    # Finalization retires this thread before its own last
+                    # synchronous renewal. Retirement must not stop that one.
+                    retired = self._stop_event.wait(delay)
+                elif self._shutdown_event is not None:
+                    self._shutdown_event.wait(delay)
+                else:
+                    self._failed_event.wait(delay)
+                if self._check_wait_interruptions is not None:
+                    self._check_wait_interruptions()
+                if retired:
+                    return
+                self.check_and_raise()
+                if time.monotonic() >= self._retry_until:
+                    raise
+                # An unanswered read grants no time. The retry itself checks
+                # expiry, owner and generation under the store's row lock.
+                try:
+                    validity = self._effects.lease_validity_seconds(self._claim.effect_id)
+                except Exception as read_error:
+                    if store_unanswered_reason(read_error) is None:
+                        raise
+                else:
+                    if validity is None:
+                        raise
+                if self._check_wait_interruptions is not None:
+                    self._check_wait_interruptions()
+                if time.monotonic() >= self._retry_until:
+                    raise
+                retry = True
+
+    def _run(self, coordination_token: CoordinationToken) -> None:
+        while not self._stop_event.wait(self._interval_seconds):
+            try:
+                self._renew(coordination_token, background=True)
             except BaseException as exc:
                 self._error = exc
                 self._failed_event.set()
@@ -795,12 +856,16 @@ class SinkEffectCoordinator:
             self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
             return result
 
+        claim_started = time.monotonic()
         lease = self._lease(effect, coordination_token=coordination_token)
         heartbeat = _SinkEffectLeaseHeartbeat(
             effects=self._effects,
             claim=lease,
+            claim_started=claim_started,
             ttl=self._lease_ttl,
             coordination_token=coordination_token,
+            shutdown_event=self._shutdown_event,
+            check_wait_interruptions=self._check_wait_interruptions,
         )
         heartbeat.start()
         try:
@@ -933,7 +998,14 @@ class SinkEffectCoordinator:
             )
             heartbeat.refresh_and_check(coordination_token=coordination_token)
         commit, commit_attempt_id = self._commit(
-            plan, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
+            plan,
+            sink,
+            ctx,
+            lease,
+            heartbeat,
+            member_ordinals=member_ordinals,
+            coordination_token=coordination_token,
+            sink_name=request.finalization_members[0].sink_name if request.finalization_members else None,
         )
         self._fault(SinkEffectExecutionSeam.AFTER_RETURN_BEFORE_FINALIZE)
         heartbeat.refresh_and_check(coordination_token=coordination_token)
@@ -1654,6 +1726,7 @@ class SinkEffectCoordinator:
         # are closed while their generation still matches the row; the claim
         # then bumps the generation and fences the eventual plan bind.
         self._close_abandoned_attempts(effect.effect_id, actions=(SinkEffectAttemptAction.INSPECT,), coordination_token=coordination_token)
+        claim_started = time.monotonic()
         try:
             claim = self._effects.claim_preparation(
                 effect.effect_id,
@@ -1677,8 +1750,11 @@ class SinkEffectCoordinator:
         heartbeat = _SinkEffectLeaseHeartbeat(
             effects=self._effects,
             claim=claim,
+            claim_started=claim_started,
             ttl=self._lease_ttl,
             coordination_token=coordination_token,
+            shutdown_event=self._shutdown_event,
+            check_wait_interruptions=self._check_wait_interruptions,
         )
         heartbeat.start()
         try:
@@ -1918,6 +1994,7 @@ class SinkEffectCoordinator:
         *,
         member_ordinals: frozenset[int],
         coordination_token: CoordinationToken,
+        sink_name: str | None,
     ) -> tuple[SinkEffectCommitResult, str]:
         request_hash = self._commit_request_hash(plan)
         self._guard_external_effect()
@@ -1934,9 +2011,33 @@ class SinkEffectCoordinator:
         )
         self._fault(SinkEffectExecutionSeam.BEFORE_EFFECT)
         self._guard_external_effect()
+
+        next_warning: float | None = None
+        stop_deadline: float | None = None
+
+        def check_wait(acquired: bool) -> None:
+            nonlocal next_warning, stop_deadline
+            heartbeat.check_and_raise()
+            self._guard_external_effect()
+            if acquired:
+                heartbeat.refresh_and_check(coordination_token=coordination_token)
+                self._guard_external_effect()
+                return
+            now = self._clock.monotonic()
+            if stop_deadline is None:
+                stop_deadline = now + _FILE_LOCK_GRACE_SECONDS if shutdown_requested(self._shutdown_event) else None
+            elif now >= stop_deadline:
+                self._check_wait_interruptions()
+            if next_warning is None:
+                next_warning = now + 5
+            elif now >= next_warning:
+                logger.warning("Output '%s' is waiting for its local file lock.", sink_name or ctx.sink_node_id)
+                next_warning = now + 60
+
         started = time.monotonic()
         try:
-            result = sink.commit_effect(plan, ctx)
+            with guard_publication_wait(check_wait):
+                result = sink.commit_effect(plan, ctx)
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
         except BaseException:

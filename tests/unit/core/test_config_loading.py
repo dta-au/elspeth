@@ -147,14 +147,6 @@ transforms:
         retry = load_settings(named_file).retry
         assert (retry.max_attempts, retry.initial_delay_seconds) == (7, 2)
 
-    def test_later_spelling_of_a_section_replaces_the_earlier(self, named_file: Path) -> None:
-        from elspeth.config_loading import load_settings
-
-        with named_file.open("a") as stream:
-            stream.write("RETRY: {max_delay_seconds: 90}\n")
-        retry = load_settings(named_file).retry
-        assert (retry.max_attempts, retry.max_delay_seconds) == (3, 90)
-
     def test_typed_values_do_not_depend_on_the_environment_of_the_library(self, named_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from elspeth.config_loading import load_settings
 

@@ -54,6 +54,7 @@ _HANDLED_GATE_EVALUATION_ERRORS: Mapping[ExpressionEvaluationKind, str] = Mappin
         "arithmetic_overflow": "gate expression evaluation failed: arithmetic overflow",
         "invalid_value": "gate expression evaluation failed: invalid runtime value",
         "non_finite_result": "gate expression evaluation failed",
+        "result_too_large": "gate expression evaluation failed: a value it makes would be too long",
         "unexpected_error": "gate expression evaluation failed",
     }
 )

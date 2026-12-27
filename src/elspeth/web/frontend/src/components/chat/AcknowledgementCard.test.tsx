@@ -59,6 +59,7 @@ function makeEvent(
     resolved_at: null,
     actor: "user:owner:u-1",
     interpretation_source: "user_approved",
+    surface_origin: "composer_llm",
     model_identifier: "anthropic/claude-opus-4-7",
     model_version: "20260518",
     provider: "anthropic",
@@ -194,7 +195,11 @@ describe("AcknowledgementCard — per-kind copy", () => {
         kind: "pipeline_decision",
         user_term: "drop_raw_html_fields",
         llm_draft: "Drop the scraped raw HTML before saving the JSON output.",
-        decision: { shown_by_value: false, facts: [], llm_gave_text: true },
+        decision: {
+          shown_by_value: true,
+          facts: [{ name: "mapping", label: "url", value: "address" }],
+          llm_gave_text: true,
+        },
       }),
       { stepLabel: "Output", showAmend: false },
     );
@@ -206,6 +211,28 @@ describe("AcknowledgementCard — per-kind copy", () => {
   });
 
   describe("a decision shown by its values", () => {
+    it("shows which fields the cleanup keeps, renames and removes", () => {
+      renderCard(makeEvent({
+        kind: "pipeline_decision",
+        user_term: "drop_raw_html_fields",
+        llm_draft: "(no text from the LLM)",
+        decision: {
+          shown_by_value: true,
+          llm_gave_text: false,
+          facts: [
+            { name: "select_only", label: null, value: "Yes" },
+            { name: "mapping", label: "url", value: "address" },
+            { name: "removed_field", label: null, value: "content" },
+          ],
+        },
+      }), { showAmend: false });
+      expect(screen.getByText("Keep only the mapped fields").nextElementSibling).toHaveTextContent("Yes");
+      expect(screen.getByText("Save url as").nextElementSibling).toHaveTextContent("address");
+      expect(screen.getByText("Remove scraped field").nextElementSibling).toHaveTextContent("content");
+      expect(screen.queryByText(/no text from the LLM/i)).toBeNull();
+      expect(screen.getByRole("button", { name: /acknowledge the pipeline decision/i })).not.toHaveAttribute("aria-disabled");
+    });
+
     const GATE_MATTER = {
       shown_by_value: true,
       facts: [
@@ -243,14 +270,18 @@ describe("AcknowledgementCard — per-kind copy", () => {
       expect(screen.getByText("Rows it cannot route go to").nextElementSibling).toHaveTextContent(shown);
     });
 
-    it("says that the LLM gave no reason instead of showing the marker", () => {
+    it.each([true, false])("reports a missing reason without naming an author or showing the marker (has facts: %s)", (hasFacts) => {
       renderCard(
-        gateEvent({ llm_draft: "(no text from the LLM)", decision: { ...GATE_MATTER, llm_gave_text: false } }),
+        gateEvent({
+          llm_draft: "(no text from the LLM)",
+          decision: { ...GATE_MATTER, facts: hasFacts ? GATE_MATTER.facts : [], llm_gave_text: false },
+        }),
         { showAmend: false },
       );
-      expect(screen.getByText("The LLM gave no reason for this decision.")).toBeTruthy();
+      expect(screen.getByText("No reason was given for this decision.")).toBeTruthy();
       expect(screen.queryByText(/the llm wrote/i)).toBeNull();
       expect(screen.queryByText(/no text from the llm/i)).toBeNull();
+      if (!hasFacts) expect(screen.getByRole("button", { name: /acknowledge the pipeline decision/i })).toHaveAttribute("aria-disabled", "true");
     });
 
     it("goes by what the server says, not by the name of the decision", () => {
@@ -278,6 +309,17 @@ describe("AcknowledgementCard — per-kind copy", () => {
       expect(await screen.findByText(/step 'g' has no condition/i)).toBeTruthy();
     });
 
+    it("names the fields to remove while acknowledgement is disabled", async () => {
+      const refusal = 'Remove "page_body", "page_hash" from the cleanup mapping.';
+      const decision = { shown_by_value: true, facts: [], llm_gave_text: true, refusal };
+      renderCard(gateEvent({ user_term: "drop_raw_html_fields", decision }), { showAmend: false });
+      const accept = screen.getByRole("button", { name: /acknowledge the pipeline decision/i });
+      expect(accept).toHaveAttribute("aria-disabled", "true");
+      expect(accept).toHaveAccessibleDescription(refusal);
+      await userEvent.click(accept);
+      expect(api.resolveInterpretation).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["no values in the draft", { shown_by_value: true, facts: [], llm_gave_text: true }],
       ["no matter at all", null],
@@ -291,16 +333,12 @@ describe("AcknowledgementCard — per-kind copy", () => {
     });
   });
 
-  it("pipeline_decision: strips a trailing [user_term: ...] annotation from the draft", () => {
-    // Backward compatibility: events persisted before the register-leak fix
-    // (elspeth-9665dcca32) carry the raw registry-key trailer inside the
-    // draft body. The card is a user surface — the annotation never renders.
+  it("pipeline_decision: shows the actual draft without appending its registry key", () => {
     renderCard(
       makeEvent({
         kind: "pipeline_decision",
-        llm_draft:
-          "Recommend inserting a prompt-injection shield. Continuing without it is allowed. " +
-          "[user_term: prompt_injection_shield_recommendation]",
+        user_term: "prompt_injection_shield_recommendation",
+        llm_draft: "Recommend inserting a prompt-injection shield. Continuing without it is allowed.",
       }),
       { stepLabel: "Invest LLM", showAmend: false },
     );
@@ -1119,6 +1157,30 @@ describe("AcknowledgementCard — snapshot rendering", () => {
     renderCard(event, { showAmend: false });
     await user.click(screen.getByRole("button", { name: "View prompt" }));
     expect(await screen.findByText(MASKED_DRAFT)).toBeTruthy();
+    expect(screen.queryByText("View original template")).toBeNull();
+  });
+
+  it.each([
+    ["Rate {{ row.text }}.", { prompt_template: "Rate {{ row.text }}." }, "Prompt template:\nRate {{ row.text }}."],
+    [
+      "Rate {{ row.text }}.",
+      { system_prompt: "Be brief.", prompt_template: "Rate {{ row.text }}." },
+      "System prompt:\nBe brief.\n\nPrompt template:\nRate {{ row.text }}.",
+    ],
+  ])("shows what the model receives beside the prompt text, under its own heading", async (prompt, surface, draft) => {
+    const user = userEvent.setup();
+    const line = 'Images sent with the prompt: "photo" (png).';
+    renderCard(makeEvent({ kind: "llm_prompt_template", llm_draft: `${draft}\n\nBeside the prompt text:\n${line}` }), {
+      showAmend: false,
+      promptSurface: { ...surface, prompt_request: [{ name: "image_inputs", content_hash: "c".repeat(64), line }] },
+    });
+    await user.click(screen.getByRole("button", { name: "View prompt" }));
+
+    const region = await screen.findByRole("region", { name: /prompt template review/i });
+    const heading = await screen.findByText("Beside the prompt text:");
+    expect(heading.nextElementSibling?.textContent).toBe(line);
+    expect([...region.querySelectorAll("pre.ack-card-prompt-pre")].map((element) => element.textContent)).toContain(prompt);
+    // The card shows all of the draft, so there is no second copy of it.
     expect(screen.queryByText("View original template")).toBeNull();
   });
 

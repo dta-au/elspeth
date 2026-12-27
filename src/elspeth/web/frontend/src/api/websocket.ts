@@ -30,6 +30,7 @@ import type {
   RunEventCompleted,
   RunEventCancelled,
   RunEventFailed,
+  RunWaitingFrame,
 } from "@/types/index";
 
 /**
@@ -61,6 +62,8 @@ export const RUN_STREAM_CLOSE_CODE = {
  * - onComplete: Terminal. Pipeline finished successfully.
  * - onCancelled: Terminal. Pipeline was cancelled.
  * - onFailed: Terminal. Pipeline aborted due to unrecoverable error.
+ * - onWaiting: The run waits for the audit database since this time, or, with
+ *   null, no longer. Sent when that changes and for each new connection.
  * - onConnected: Socket opened, including after a reconnect.
  * - onDisconnected: An abnormal close (1006) or a transient backend failure
  *   (4503) entered the reconnect loop. The socket owns recovery; the caller
@@ -84,6 +87,7 @@ export interface WebSocketCallbacks {
   onComplete: (event: RunEvent, data: RunEventCompleted) => void;
   onCancelled: (event: RunEvent, data: RunEventCancelled) => void;
   onFailed: (event: RunEvent, data: RunEventFailed) => void;
+  onWaiting?: (since: string | null) => void;
   onConnected?: () => void;
   onDisconnected?: () => void;
   onStreamEnded?: () => void;
@@ -203,7 +207,11 @@ export function connectToRun(
 
     currentSocket.onmessage = (messageEvent: MessageEvent): void => {
       if (closed || socket !== currentSocket) return;
-      const event: RunEvent = JSON.parse(messageEvent.data as string);
+      const event: RunEvent | RunWaitingFrame = JSON.parse(messageEvent.data as string);
+      if (event.event_type === "waiting") {
+        callbacks.onWaiting?.(event.since);
+        return;
+      }
       if (event.event_sequence != null) {
         if (!Number.isSafeInteger(event.event_sequence) || event.event_sequence < 1) return;
         if (event.event_sequence <= lastSequence) return;

@@ -30,6 +30,19 @@ export function messageCharacters(text: string): number {
   return count;
 }
 
+/** The first `limit` whole characters of the text; `slice` could end inside an emoji. */
+export function leadingCharacters(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  let units = 0;
+  let count = 0;
+  for (const character of text) {
+    if (count === limit) return text.slice(0, units);
+    units += character.length;
+    count += 1;
+  }
+  return text;
+}
+
 export function isMessageTooLong(text: string): boolean {
   // `length` is never below the count, so ordinary messages are not walked.
   return text.length > MESSAGE_MAX_CHARACTERS && messageCharacters(text) > MESSAGE_MAX_CHARACTERS;

@@ -234,6 +234,7 @@ _ON_THE_RECORD = "raised on the record its caller read"
 _ENTRY_SKIP = "skips an optional sweep; the loop's later check records owed work"
 _CALLERS_ARE_SITES = "builds the signal for its callers; each call of it is a site of its own"
 _OUTSIDE_THE_ROWS = "a lock wait stopped outside the row loop, whose own handler records: no row is in hand and no processor is in reach"
+_LEAVES_THE_RUN = "a joined worker leaves: its row goes back to the run, which it neither ends nor records"
 _BEFORE_ANY_ROW = "whole-run refusal before any row is admitted (named exception: no processor exists yet)"
 
 _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
@@ -266,6 +267,11 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("orchestrator/sink_flush.py", "flush_and_write_sinks", "shutdown raise"): (1, _ON_THE_RECORD),
     ("orchestrator/resume.py", "run_resume_processing_loop", "stop check"): (1, _ENTRY_SKIP),
     ("orchestrator/run_state.py", "interrupted_run", "shutdown signal built"): (2, _CALLERS_ARE_SITES),
+    # A worker that leaves the run, or the export of a run that has ended: the wait that a Ctrl-C cut is that Ctrl-C.
+    ("orchestrator/shutdown.py", "interrupt_context", "refusal handler"): (1, _LEAVES_THE_RUN),
+    ("orchestrator/run_finalization.py", "cleanup_after_the_end", "refusal handler"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/run_finalization.py", "may_be_left_open", "refusal handler"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/follower.py", "_run_bound", "refusal handler"): (1, _LEAVES_THE_RUN),
     ("orchestrator/run_lifecycle.py", "run", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/resume.py", "resume", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/resume.py", "reconstruct_resume_state", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),

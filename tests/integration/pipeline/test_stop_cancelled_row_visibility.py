@@ -311,7 +311,7 @@ def test_stop_cancelled_row_is_visible_after_resume(tmp_path: Path, mode: str, c
                 result = json.loads("\n".join(lines[lines.index("{") :]))["result"]
                 assert result["status"] == "completed_with_failures" and result["rows_failed"] == 2
                 assert result["exit_code"] == 4
-                assert result["rows_not_completed_total"] == 1 and result["rows_not_completed"] == []
+                assert result["rows_not_completed_total"] == result["rows_failed"] == 2 and result["rows_not_completed"] == []
                 assert result["rows_not_completed_error"] == {"error_type": "AuditIntegrityError", "message": message}
             return
         summary = load_discard_summaries_from_db(db, [run_id])[run_id]
@@ -327,10 +327,12 @@ def test_stop_cancelled_row_is_visible_after_resume(tmp_path: Path, mode: str, c
         # Progress events are single lines before the indented completion object.
         lines = stdout.splitlines()
         result = json.loads("\n".join(lines[lines.index("{") :]))["result"]
-        assert result["rows_not_completed_total"] == 1
-        assert result["rows_not_completed"] == [
-            {"row_id": row_id, "source_row_index": position, "token_id": token_id, "node_id": node_id, "reason": _REASON}
-        ]
+        assert result["rows_not_completed_total"] == result["rows_failed"] == 2
+        # The cancelled token and its sibling at the failed outer coalesce share a source position.
+        rows = result["rows_not_completed"]
+        assert len(rows) == 2 and {row["reason"] for row in rows} == {_REASON, "unrouted"}
+        assert {"row_id": row_id, "source_row_index": position, "token_id": token_id, "node_id": node_id, "reason": _REASON} in rows
+        assert len({row["token_id"] for row in rows}) == 2
 
     assert summary.transform_errors == 1
     [stage] = summary.model_dump(mode="json")["stages"]

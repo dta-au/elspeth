@@ -15,7 +15,7 @@ from elspeth.web.composer.planner_authoring_aids import (
 )
 from elspeth.web.composer.state import CompositionState, MissingRequiredControl
 from elspeth.web.composer.tools._common import ToolResult, _candidate_rejection_result
-from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings
+from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings, direct_queue_sources_text
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
 # Severity of each coverage diagnosis, compared only within one site (one
@@ -166,5 +166,5 @@ def required_control_refusal(
         "Nothing was changed. This edit would leave LLM steps without controls this deployment requires; "
         "missing_controls lists each control, its role, its plugin and how many LLM steps are uncovered where this edit opens or widens a gap. "
         f"Add each control as {aids} describes, in this edit or before it, then try again."
-    )
+    ) + direct_queue_sources_text([pair for gap in gaps for pair in gap.finding.direct_queue_sources])
     return RequiredControlRefusal(message, tuple(missing))

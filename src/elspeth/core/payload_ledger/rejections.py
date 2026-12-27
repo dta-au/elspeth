@@ -8,7 +8,7 @@ resumed run all find the same one.
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic
@@ -137,6 +137,7 @@ class RefusedReference:
     failure: DependencyFailure
     fields: tuple[str, ...]
     steps: tuple[str, ...]
+    batch_output: bool = False
 
     def error(self) -> PayloadNotFoundError | PayloadNotYetVisibleError:
         """What the step that reads the reference reports, in this run and in its replay."""
@@ -151,7 +152,9 @@ def _refused_reference(sha256: str, evidence_json: str) -> RefusedReference:
         raise AuditIntegrityError("Payload reference refusal carries another decision")
     fields = tuple(sorted({reference["field"] for reference in evidence["references"]}))
     steps = tuple(sorted({reference["node_id"] for reference in evidence["references"]}))
-    return RefusedReference(sha256, DependencyFailure(evidence["failure"]), fields, steps)
+    return RefusedReference(
+        sha256, DependencyFailure(evidence["failure"]), fields, steps, evidence["owner_table"] == "aggregation_result_outputs"
+    )
 
 
 def _refused_digest_event(namespace: str, holder: HolderKey, reference: tuple[str, ...]) -> str:
@@ -179,7 +182,14 @@ def refused_references_on(
 
 
 def refusal_for_step_on(
-    conn: Connection, *, namespace: str, holder: HolderKey, row_ids: tuple[str, ...], sha256: str, step: str | None
+    conn: Connection,
+    *,
+    namespace: str,
+    holder: HolderKey,
+    row_ids: tuple[str, ...],
+    sha256: str,
+    step: str | None,
+    accepted_before_batch: Callable[[str, str], bool] | None = None,
 ) -> RefusedReference | None:
     """Return the refusal that one step gets when it reads a digest for these rows.
 
@@ -196,8 +206,15 @@ def refusal_for_step_on(
             return found[row_id, sha256, step]
         if (row_id, sha256) in found:
             decision = found[row_id, sha256]
-            if step is None or decision.failure is not DependencyFailure.NOT_YET_VISIBLE or step in decision.steps:
+            if step is None or step in decision.steps:
                 return decision
+            if decision.failure is DependencyFailure.NOT_YET_VISIBLE:
+                continue
+            # A batch may pass a sibling's refusal to a row whose own
+            # earlier reader had already accepted this digest.
+            if decision.batch_output and accepted_before_batch is not None and accepted_before_batch(row_id, step):
+                continue
+            return decision
     return None
 
 

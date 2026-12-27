@@ -105,6 +105,16 @@ def test_blob_csv_expand_parses_rows_and_preserves_url_order() -> None:
     assert transform.creates_tokens is True
 
 
+def test_mark_before_a_quoted_header_with_an_explicit_byte_order() -> None:
+    body = '\ufeff"first,id",name\n1,alice\n2,bob\n'.encode("utf-16-be")
+    blob_ref = _hash(body)
+    transform = _build_transform(encoding="utf-16-be")
+    transform._payload_store = _PayloadStoreFake({blob_ref: body})
+    result = transform.process(make_pipeline_row({"url": "https://example.test/a.csv", "blob_ref": blob_ref}), make_context())
+    assert result.rows is not None
+    assert [row.to_dict()["first_id"] for row in result.rows] == ["1", "2"]
+
+
 def test_blob_csv_expand_supports_headerless_columns() -> None:
     body = b"1,alice\n2,bob\n"
     blob_ref = _hash(body)
@@ -293,6 +303,16 @@ def test_blob_csv_expand_field_arm_parses_inline_csv_text() -> None:
         },
     ]
     assert result.reason is None
+
+
+def test_blob_csv_expand_declares_a_column_as_text_and_the_row_index_as_a_whole_number() -> None:
+    for with_index in (True, False):
+        transform = _build_field_transform(include_row_index=with_index)
+        text = "city\nHobart\n" if with_index else "csv_row_index\nx\n"
+        result = transform.process(make_pipeline_row({"url": "u", "content": text}), make_context())
+        assert result.status == "success" and result.rows is not None
+        types = {field.normalized_name: (field.python_type, field.source) for field in result.rows[0].contract.fields}
+        assert types["csv_row_index"] == (int if with_index else str, "declared")
 
 
 def test_blob_csv_expand_both_arms_emit_identical_rows_from_identical_csv() -> None:

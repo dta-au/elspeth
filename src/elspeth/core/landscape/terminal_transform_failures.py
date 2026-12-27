@@ -136,8 +136,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import islice
 
-from sqlalchemy import Select, and_, exists, func, or_, select
+from sqlalchemy import ColumnElement, Select, and_, exists, func, or_, select
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql.selectable import FromClause, ScalarSelect, Subquery
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.enums import CollectorGroupFailureReason, NodeType, TerminalOutcome, TerminalPath
@@ -165,28 +166,61 @@ def deciding_transform_errors(run_ids: Sequence[str]) -> Select[tuple[str, str, 
     Columns: ``run_id``, ``token_id``, ``transform_id`` (the deciding node),
     ``destination`` (``"discard"`` or the on_error target) and
     ``error_details_json``. See the module docstring for the three conditions.
+
+    Start a query from this list. A query that starts from other rows asks
+    :func:`deciding_error_id` for each of them.
+    """
+    ranked = _ranked_errors(transform_errors_table.c.run_id.in_(run_ids)).subquery("ranked_attempts")
+    return _only_deciding(
+        ranked,
+        select(
+            ranked.c.run_id,
+            ranked.c.token_id,
+            ranked.c.transform_id,
+            ranked.c.destination,
+            ranked.c.error_details_json,
+        ),
+    )
+
+
+def deciding_error_id(of: FromClause) -> ScalarSelect[str]:
+    """Return the ``error_id`` of the error that decided the token of ``of``, a table of the enclosing query, or NULL.
+
+    It reads the errors of that one token. Joined as a list, SQLite expects one
+    row in it, builds no index for it, and reads all of it for each token. A
+    token belongs to one run. With the run in the condition as well, SQLite
+    can choose to read every error of the run for each token.
+    """
+    ranked = _ranked_errors(transform_errors_table.c.token_id == of.c.token_id).correlate(of).subquery("ranked_attempts")
+    return _only_deciding(ranked, select(ranked.c.error_id)).scalar_subquery()
+
+
+def _ranked_errors(among: ColumnElement[bool]) -> Select[tuple[str, str, str, str, str, str | None, int]]:
+    """Rank the errors of each token. ``among`` takes all errors of a token or none.
+
+    Rank 1 is the token's latest error row. The window partitions every
+    error row, not only the rows the outer filters keep, so a
+    superseded row can never rank first because the latest row was filtered.
     """
     errors = transform_errors_table
-    # Rank 1 is the token's latest error row. The window partitions every
-    # error row of the runs, not only the rows the outer filters keep, so a
-    # superseded row can never rank first because the latest row was filtered.
-    ranked = (
-        select(
-            errors.c.run_id,
-            errors.c.token_id,
-            errors.c.transform_id,
-            errors.c.destination,
-            errors.c.error_details_json,
-            func.row_number()
-            .over(
-                partition_by=(errors.c.run_id, errors.c.token_id),
-                order_by=(errors.c.created_at.desc(), errors.c.error_id.desc()),
-            )
-            .label("recency_rank"),
+    return select(
+        errors.c.error_id,
+        errors.c.run_id,
+        errors.c.token_id,
+        errors.c.transform_id,
+        errors.c.destination,
+        errors.c.error_details_json,
+        func.row_number()
+        .over(
+            partition_by=(errors.c.run_id, errors.c.token_id),
+            order_by=(errors.c.created_at.desc(), errors.c.error_id.desc()),
         )
-        .where(errors.c.run_id.in_(run_ids))
-        .subquery("ranked_attempts")
-    )
+        .label("recency_rank"),
+    ).where(among)
+
+
+def _only_deciding[*Columns](ranked: Subquery, columns: Select[tuple[*Columns]]) -> Select[tuple[*Columns]]:
+    """Keep the errors that decided their token."""
     # The token's last attempt at the node completed. Both lookups name the
     # token and the node, the leading columns of the table's unique
     # ``(token_id, node_id, attempt)``, so each reads one token's attempts at
@@ -208,14 +242,7 @@ def deciding_transform_errors(run_ids: Sequence[str]) -> Select[tuple[str, str, 
         node_states_table.c.attempt == last_attempt,
     )
     return (
-        select(
-            ranked.c.run_id,
-            ranked.c.token_id,
-            ranked.c.transform_id,
-            ranked.c.destination,
-            ranked.c.error_details_json,
-        )
-        .select_from(
+        columns.select_from(
             ranked.join(
                 token_outcomes_table,
                 and_(

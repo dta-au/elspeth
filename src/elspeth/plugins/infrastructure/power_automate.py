@@ -28,13 +28,13 @@ from pydantic import (
     model_validator,
 )
 
+from elspeth.contracts.audited_url import is_sensitive_query_param
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identifiers import validate_field_names
 from elspeth.contracts.json_parser import DuplicateJSONKeyError, _reject_duplicate_keys, check_json_depth
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.secrets import is_deferred_secret_value
-from elspeth.plugins.infrastructure.clients.fingerprinting import is_sensitive_query_param
 from elspeth.plugins.infrastructure.clients.json_utils import contains_non_finite
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, NormalizedFieldMappingOption, declared_source_schema_field_names
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value

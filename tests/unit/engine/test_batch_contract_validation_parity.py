@@ -148,13 +148,13 @@ class TestSharedValidators:
 
     def test_conforming_emitted_rows_pass(self, node_kind: str) -> None:
         result = TransformResult.success_multi((_row({"item": 3}),), success_reason={"action": "collected"})
-        validate_success_outputs(_FakeBatchTransform(), result, node_kind=node_kind)
+        validate_success_outputs(_FakeBatchTransform(), result, node_kind=node_kind, input_rows=(_row({}),), one_row_per_input=False)
 
     def test_an_emitted_row_violating_the_output_contract_is_rejected(self, node_kind: str) -> None:
         result = TransformResult.success_multi((_row({"assembled": True}),), success_reason={"action": "collected"})
 
         with pytest.raises(PluginContractViolation) as excinfo:
-            validate_success_outputs(_FakeBatchTransform(), result, node_kind=node_kind)
+            validate_success_outputs(_FakeBatchTransform(), result, node_kind=node_kind, input_rows=(_row({}),), one_row_per_input=False)
 
         assert str(excinfo.value).startswith(f"{node_kind} transform 'fake_batch' output validation failed for emitted row 0")
 
@@ -166,7 +166,11 @@ class TestSharedValidators:
         has none. The zero-row question belongs to `can_drop_rows`.
         """
         validate_success_outputs(
-            _FakeBatchTransform(), TransformResult.success_empty(success_reason={"action": "noop"}), node_kind=node_kind
+            _FakeBatchTransform(),
+            TransformResult.success_empty(success_reason={"action": "noop"}),
+            node_kind=node_kind,
+            input_rows=(_row({}),),
+            one_row_per_input=False,
         )
 
     def test_a_rejected_buffered_row_value_never_reaches_the_message(self, node_kind: str) -> None:
@@ -192,7 +196,7 @@ class TestSharedValidators:
         result = TransformResult.success_multi((_row({"item": _SENTINEL}),), success_reason={"action": "collected"})
 
         with pytest.raises(PluginContractViolation) as excinfo:
-            validate_success_outputs(_FakeBatchTransform(), result, node_kind=node_kind)
+            validate_success_outputs(_FakeBatchTransform(), result, node_kind=node_kind, input_rows=(_row({}),), one_row_per_input=False)
 
         message = str(excinfo.value)
         # Rendered against the OUTPUT schema, so the declared field keeps its name.
@@ -219,7 +223,7 @@ class TestSharedValidators:
         result = TransformResult.success_multi((_row({"item": 1, "total": unsafe}),), success_reason={"action": "collected"})
 
         with pytest.raises(PluginContractViolation) as excinfo:
-            validate_success_outputs(transform, result, node_kind=node_kind)
+            validate_success_outputs(transform, result, node_kind=node_kind, input_rows=(_row({}),), one_row_per_input=False)
 
         message = str(excinfo.value)
         assert message == (

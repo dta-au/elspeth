@@ -36,6 +36,7 @@ import structlog
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_lease import install_fenced_compose_adapter
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.stage_entry import require_stage_entry
@@ -311,7 +312,7 @@ def _seed_resolved_shield_behind_scrape(state: CompositionState) -> CompositionS
             "draft": SHIELD_DRAFT,
             "event_id": "shield-event",
             "accepted_value": SHIELD_DRAFT,
-            "accepted_artifact_hash": pipeline_decision_artifact_hash(llm, nodes, user_term=PROMPT_SHIELD_USER_TERM),
+            "accepted_artifact_hash": pipeline_decision_artifact_hash(llm, state_of(*nodes), user_term=PROMPT_SHIELD_USER_TERM),
             "resolved_prompt_template_hash": None,
         }
     )

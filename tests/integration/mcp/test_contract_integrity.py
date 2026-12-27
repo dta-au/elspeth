@@ -41,7 +41,7 @@ def _record_contract(setup: RecorderSetup) -> None:
         source_name="orders",
         plugin_name="csv",
         config_hash=fake_sha256("csv"),
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         source_schema_json='{"type":"object"}',
         schema_contract=SchemaContract(mode="OBSERVED", fields=(FieldContract("id", "id", int, True, "inferred"),), locked=True),
         coordination_token=setup.coordination_token,

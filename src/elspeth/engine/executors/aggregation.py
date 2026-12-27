@@ -350,11 +350,6 @@ class AggregationExecutor:
             proven=batch_declared_input_proof(self._declared_input_proof, node_id=node_id, transform=transform, node_kind="Aggregation"),
         )
 
-    @staticmethod
-    def _validate_success_outputs(transform: BatchTransformProtocol, result: TransformResult) -> None:
-        """Validate successful batch output rows before audit completion."""
-        validate_success_outputs(transform, result, node_kind="Aggregation")
-
     def _snapshot_flush_inputs(self, *, node_id: NodeID, node: _AggregationNodeState) -> _FlushInputSnapshot:
         """Snapshot buffered tokens and reconstruct batch transform input rows."""
         buffered_tokens = tuple(node.tokens)
@@ -508,7 +503,7 @@ class AggregationExecutor:
                 result, producer=f"Aggregation transform '{transform.name}'", input_rows=pipeline_rows
             )
             if result.status == "success":
-                self._check_successful_result(node=node, transform=transform, result=result)
+                self._check_successful_result(node=node, transform=transform, pipeline_rows=pipeline_rows, result=result)
         except contract_errors.TIER_1_ERRORS:
             raise
         except PluginContractViolation as violation:
@@ -528,6 +523,7 @@ class AggregationExecutor:
         *,
         node: _AggregationNodeState,
         transform: BatchTransformProtocol,
+        pipeline_rows: Sequence[PipelineRow],
         result: TransformResult,
     ) -> None:
         """The plugin-contract checks a success result must pass before completion.
@@ -535,7 +531,13 @@ class AggregationExecutor:
         Each raises a Tier-2 ``PluginContractViolation``, which ``execute_flush``
         routes as a failed batch — they run before anything is recorded.
         """
-        self._validate_success_outputs(transform, result)
+        validate_success_outputs(
+            transform,
+            result,
+            node_kind="Aggregation",
+            input_rows=pipeline_rows,
+            one_row_per_input=node.settings.output_mode is OutputMode.PASSTHROUGH,
+        )
 
         if result.row is None and result.rows is None:
             raise PluginContractViolation(

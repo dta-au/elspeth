@@ -37,6 +37,7 @@
 import { type JSX, useState } from "react";
 import type { InlineSourceSummary, InlineSourceProvenance } from "@/types/api";
 import { Button } from "@/components/ui";
+import { leadingCharacters } from "@/lib/messageLength";
 import { describeRowCount } from "@/utils/contentStructure";
 
 /**
@@ -67,19 +68,17 @@ const PREVIEW_MAX_LENGTH = 280;
 const PREVIEW_ELLIPSIS = "…"; // single-char "…" so we don't bust the budget
 
 function clipPreview(text: string): string {
-  if (text.length <= PREVIEW_MAX_LENGTH) {
+  if (leadingCharacters(text, PREVIEW_MAX_LENGTH) === text) {
     return text;
   }
-  return text.slice(0, PREVIEW_MAX_LENGTH - 1) + PREVIEW_ELLIPSIS;
+  return leadingCharacters(text, PREVIEW_MAX_LENGTH - 1) + PREVIEW_ELLIPSIS;
 }
 
 export interface InlineSourceCreatedTurnProps {
   summary: InlineSourceSummary;
   /**
    * Invoked when the user clicks "Edit the list". The handler receives the
-   * full summary so the modal/textarea can pre-fill from `contentPreview`
-   * (full payload may need a separate fetch — that's the caller's
-   * responsibility, not the widget's).
+   * full summary; `previewCut` says whether `contentPreview` is only a part.
    */
   onEdit?: (summary: InlineSourceSummary) => void;
 }

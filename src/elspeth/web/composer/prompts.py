@@ -320,10 +320,11 @@ def project_server_owned_option_metadata(serialized: CompositionStatePayload) ->
     ``provider_current_state`` in ``planning_application.py``) so a read-modify-write over
     what the planner sees is round-trippable into ``set_pipeline``. Drops
     ``source_authoring`` and ``approved_prompt_artifact_hash`` from every
-    source/node/output options block. Public ``prompt_template_parts`` remain
-    exact. Requirement rows retain identity and status without resolver linkage;
-    a resolved row's original draft is explicitly ``historical_draft``. The
-    compiled ``prompt_template`` retains the current accepted wording. Never
+    source/node/output options block, and ``owed_decisions`` from the metadata.
+    Public ``prompt_template_parts`` remain exact. Requirement rows retain
+    identity and status without resolver linkage; a resolved row's original
+    draft is explicitly ``historical_draft``. The compiled
+    ``prompt_template`` retains the current accepted wording. Never
     strip inside ``to_dict()`` itself: that serialization feeds
     ``composition_content_hash`` (pinned literals in
     ``test_state_serialisation_contract.py``).
@@ -354,6 +355,9 @@ def project_server_owned_option_metadata(serialized: CompositionStatePayload) ->
                 )
                 for component in components
             ]
+    metadata = serialized["metadata"] if "metadata" in serialized else None
+    if isinstance(metadata, Mapping):
+        projected["metadata"] = {key: value for key, value in metadata.items() if key != "owed_decisions"}
     return projected
 
 

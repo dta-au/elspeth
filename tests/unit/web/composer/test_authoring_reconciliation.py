@@ -30,6 +30,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     UnregisteredStoredDecisionReviewError,
     current_source_data_contract_demand,
@@ -40,6 +41,7 @@ from elspeth.web.interpretation_state import (
     reconcile_authoritative_reviews,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.tool_calls import execute_tool
 
@@ -412,7 +414,7 @@ def test_pipeline_decision_review_uses_kind_and_user_term_hash_authority() -> No
     node = _node(node_id="scrape", plugin="web_scrape", options=options)
     artifact_hash = pipeline_decision_artifact_hash(
         node,
-        (node,),
+        state_of(node),
         user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     )
     resolved = _requirement(
@@ -459,7 +461,7 @@ def _reviewed_web_scrape_state() -> tuple[CompositionState, dict[str, object]]:
         accepted_value="approved",
         accepted_artifact_hash=pipeline_decision_artifact_hash(
             node,
-            (node,),
+            state_of(node),
             user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         ),
     )
@@ -548,7 +550,7 @@ def test_exact_payload_round_trips_through_real_set_pipeline_with_authoritative_
         accepted_value="approved",
         accepted_artifact_hash=pipeline_decision_artifact_hash(
             node,
-            (node,),
+            state_of(node),
             user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         ),
     )
@@ -806,10 +808,10 @@ def test_stale_source_contract_round_trip_remains_blocked_for_review() -> None:
 
 def test_prompt_shield_recommendation_is_removed_when_effective_shield_is_inserted() -> None:
     llm = _node(
-        options={"prompt_template": "Summarise {{ row.text }}", "schema": {"mode": "observed"}},
+        options={"prompt_template": "Summarise {{ row.text }}", "required_input_fields": ["text"], "schema": {"mode": "observed"}},
         input_name="llm_in",
     )
-    artifact_hash = pipeline_decision_artifact_hash(llm, (llm,), user_term=PROMPT_SHIELD_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(llm, state_of(llm), user_term=PROMPT_SHIELD_USER_TERM)
     resolved = _requirement(
         requirement_id="prompt-shield:model",
         kind=InterpretationKind.PIPELINE_DECISION,
@@ -1189,8 +1191,12 @@ def test_stale_accepted_hash_is_rejected_instead_of_silently_reopened() -> None:
         )
     )
 
-    with pytest.raises(ValueError, match="hash drifted"):
+    with pytest.raises(InterpretationReviewIntegrityError, match="hash that does not match the accepted model") as caught:
         reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    assert caught.value.component_id == "model"
+    assert caught.value.component_type == "transform"
+    assert caught.value.kind is InterpretationKind.LLM_MODEL_CHOICE
 
 
 def test_duplicate_review_identity_and_incoherent_resolved_metadata_fail_closed() -> None:
@@ -1220,7 +1226,7 @@ def test_duplicate_review_identity_and_incoherent_resolved_metadata_fail_closed(
     previous_incoherent = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [incoherent]}),))
     proposed = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [shell]}),))
 
-    with pytest.raises(ValueError, match="has no event_id"):
+    with pytest.raises(InterpretationReviewIntegrityError, match="has no event_id"):
         reconcile_authoritative_reviews(previous_incoherent, proposed, turn_start=None)
 
 
@@ -1356,7 +1362,8 @@ def test_review_reconciliation_failure_names_the_underlying_cause() -> None:
     assert result.updated_state.version == previous.version
     assert result.validation.errors[0].error_code == "review_reconciliation_failed"
     # The specific invariant, not just the generic retry instruction.
-    assert "hash drifted" in result.validation.errors[0].message, result.validation.errors[0].message
+    assert "hash that does not match the accepted model" in result.validation.errors[0].message, result.validation.errors[0].message
+    assert "transform 'enrich'" in result.validation.errors[0].message
     # ...and WHICH requirement drifted. This asserts a server-owned requirement
     # id reaching the planner, which is deliberate and redaction-safe: the id is
     # a pipeline identifier derived from kind + node id, not row content, and
@@ -1546,12 +1553,10 @@ def test_reconcile_output_matches_the_pre_fix14_implementation() -> None:
     assert _digest(carried) == _digest(replace(previous, metadata=proposed.metadata))
 
 
-def test_reconcile_still_validates_review_evidence_when_nothing_changes() -> None:
+def test_reconcile_still_judges_review_evidence_when_nothing_changes() -> None:
     """The identity fast path compares the reconciled content; it never skips reconciliation."""
-    from elspeth.web.interpretation_state import InterpretationReviewIntegrityError
-
     model = "bedrock/example.model"
-    drifted = _requirement(
+    unfit = _requirement(
         requirement_id="model_choice_review:model",
         kind=InterpretationKind.LLM_MODEL_CHOICE,
         user_term="llm_model_choice:model",
@@ -1560,10 +1565,13 @@ def test_reconcile_still_validates_review_evidence_when_nothing_changes() -> Non
         accepted_value=model,
         resolved_prompt_template_hash=model_choice_artifact_hash("bedrock/other.model"),
     )
-    state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [drifted]}),))
+    state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [unfit]}),))
 
-    with pytest.raises(InterpretationReviewIntegrityError, match="hash drifted"):
+    with pytest.raises(InterpretationReviewIntegrityError, match="hash that does not match the accepted model") as caught:
         reconcile_authoritative_reviews(state, state, turn_start=None)
+    assert caught.value.component_id == "model"
+    assert caught.value.component_type == "transform"
+    assert caught.value.kind is InterpretationKind.LLM_MODEL_CHOICE
 
 
 @pytest.mark.parametrize(

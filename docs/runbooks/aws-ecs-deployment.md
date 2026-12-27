@@ -1641,7 +1641,7 @@ approvals, not invented evidence:
   "rollback_doctor_task_definition": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 85, "landscape_epoch": 55, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 85, "landscape_epoch": 56, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -1671,7 +1671,7 @@ v2 records/receipts do not satisfy the current v3 contract.
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
-session epoch 85, Landscape epoch 55 and `run_web_plugin_policy` presence,
+session epoch 85, Landscape epoch 56 and `run_web_plugin_policy` presence,
 change/reset facts, decision, two distinct approvals, and expiry. It
 stores only a sanitized receipt and document hash. Reopen and revalidate the
 raw record before init-capable doctor, ordinary doctor, candidate deploy, and
@@ -2974,11 +2974,10 @@ this doctor step.
 ### 3. Apply the schema compatibility gate
 
 `--init-schema` may initialize a session or Landscape schema only when it is
-MISSING and belongs to a genuinely fresh/new deployment; a partially present
-or predecessor schema is STALE. Read-only and `create_tables=False` inspection
-opens report incompatibility without mutation. Aurora detection is
-structural-only: a semantics-only schema-epoch change can still appear CURRENT,
-so structural inspection alone does not authorize an existing-store transition.
+MISSING and belongs to a genuinely fresh/new deployment. The doctor reports
+a partial Landscape schema as PARTIAL and a predecessor schema as STALE.
+Read-only and `create_tables=False` inspection opens report incompatibility
+without mutation. Aurora checks include the schema epoch.
 
 Attach the approved release/schema compatibility record before deployment.
 AWS ECS validate-only startup must fail closed before uvicorn binds for
@@ -3372,7 +3371,7 @@ if test "$DEPLOYMENT_MODE" = upgrade; then
     .backward_compatible == false
     and .rollback_permitted == false
     and .schema_facts.previous.landscape_epoch == 29
-    and .schema_facts.candidate.landscape_epoch == 55
+    and .schema_facts.candidate.landscape_epoch == 56
   ' "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null
   persist_sanitized_receipt "$ACTIVE_SCENARIO_ID" compatibility-record \
     "$COMPATIBILITY_RECORD_SHA256" "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null

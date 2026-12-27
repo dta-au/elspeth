@@ -24,7 +24,7 @@ from elspeth.core.payload_ledger.publication import SourceLoadDeclaration
 from elspeth.core.payload_ledger.published import hold_published
 from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
 
-SOURCE_SNAPSHOT_VERSION = 2
+SOURCE_SNAPSHOT_VERSION = 3
 
 
 def _source_output_child(content: bytes, expected_hash: str | None) -> str | None:

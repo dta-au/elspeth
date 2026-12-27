@@ -550,8 +550,8 @@ describe("ChatInput message length", () => {
 
   it("sends a message at the limit and counts an emoji as one character", () => {
     const { onSend, input, write, send } = open();
-    const message = "\u{1F600}".repeat(10_000);
-    write(`  ${message}\n`);
+    const message = `  ${"\u{1F600}".repeat(9_996)}\n\n`;
+    write(message);
     expect(screen.getByText("10,000 of 10,000 characters")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(input).toHaveAccessibleDescription(/10,000 of 10,000 characters/);
@@ -561,7 +561,7 @@ describe("ChatInput message length", () => {
 
   it("keeps the whole of a longer text and says why it cannot be sent", () => {
     const { onSend, input, write, send } = open();
-    const text = "x".repeat(10_001);
+    const text = `  ${"x".repeat(9_997)}\n\n`;
     write(text);
     expect(input).not.toHaveAttribute("maxlength");
     expect(input.value).toBe(text);

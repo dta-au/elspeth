@@ -232,16 +232,16 @@ def _source3_local_transfers(units):
     compose_calls = _calls(turn, compose_predicate)
     if len(compose_calls) != 1 or compose_calls[0].func.attr != "compose":
         return ["composer turn compose call universe changed"], None
-    if not isinstance(turn.body[36], ast.Try) or len(turn.body[36].body) < 22:
+    if not isinstance(turn.body[37], ast.Try) or len(turn.body[37].body) < 22:
         return ["composer call executed path or preceding terminal changed"], None
-    dispatch = composer_dispatch_calls(turn.body[36].body[21])
-    if dispatch is None or set(dispatch) != set(compose_calls) or _direct_prefix_has_terminal(turn, 36):
+    dispatch = composer_dispatch_calls(turn.body[37].body[21])
+    if dispatch is None or set(dispatch) != set(compose_calls) or _direct_prefix_has_terminal(turn, 37):
         return ["composer turn direct await, authority or result capture changed"], None
     (compose_call,) = dispatch
     if _shape(_keyword(compose_call, "retained_operation_context")) != _shape(ast.Name(id="retained_operation_context", ctx=ast.Load())):
         return ["composer retained operation context argument changed"], None
     if _executed_path(turn, compose_call) != (
-        ("AsyncFunctionDef", "body", 36, "Try"),
+        ("AsyncFunctionDef", "body", 37, "Try"),
         ("Try", "body", 21, "Try"),
         ("Try", "body", 1, "Assign"),
         ("Assign", "value", None, "Await"),
@@ -384,8 +384,8 @@ def _source3_local_transfers(units):
 # hashes bind structural ASTs, not import identity or physical custody; those
 # remain explicit common-boundary obligations in the returned receipt.
 _REVIEWED_METHOD_SHAPES = {
-    TURN: "6ea36551ab848b669c71227179a102cb68953443457cccb24027094cc5181bc9",
-    SERVICE: "169a39bc1eb1b7061c75cb37bea9a2db22ed0f68f3243121c91a9b28750d43f1",
+    TURN: "3fe23a0ec17ad713f4b00085e795e596cef97c2b35b69820f32b5cf1629a78af",
+    SERVICE: "9e9022ffeb5e24fce7cf122b17eb8dbc7eb59138d51f775b73381d5673cbc35f",
     PROPOSALS: "3bb64235c1aeaa4ae8affbee85156cafb7af9f1916d87106c78ed8b93d647e6d",
     SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
 }

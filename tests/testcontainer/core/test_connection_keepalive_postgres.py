@@ -1,6 +1,7 @@
-"""Both ends of a Landscape connection probe a silent peer, and nothing about that can prevent a connection."""
+"""Both ends of Landscape and session connections probe a silent peer."""
 
 import socket
+import threading
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -15,6 +16,8 @@ from elspeth.core.landscape.connection_keepalive import (
     keep_connections_alive,
 )
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.held_locks import RunLockWaits
+from elspeth.web.sessions.engine import create_session_engine
 
 pytestmark = pytest.mark.testcontainer
 
@@ -83,6 +86,22 @@ def test_a_landscape_connection_is_probed_from_both_ends(url: URL, opened: Calla
     assert _system(url) != _OURS
 
 
+def test_the_connection_that_looks_for_the_waits_of_a_run_is_probed_too(url: URL) -> None:
+    with LandscapeDB(url.render_as_string(hide_password=False)) as db:
+        stop = threading.Event()
+        waits = RunLockWaits(db.engine, run_id="a-run", stop=stop)
+        with waits.at_work(), waits.stopped_by(stop):
+            watch = waits._server
+            assert watch is not None
+            assert _both_ends(watch._looks) == (_OURS, _OURS)
+
+
+def test_a_session_connection_is_probed_from_both_ends(url: URL) -> None:
+    assert _system(url) != _OURS
+    engine = create_session_engine(url.render_as_string(hide_password=False))
+    assert _both_ends(engine) == (_OURS, _OURS)
+
+
 @pytest.mark.parametrize(
     ("query", "ours", "servers"),
     [
@@ -97,6 +116,16 @@ def test_the_values_of_the_url_win(url: URL, query: dict[str, str], ours: Number
     system = _system(url)
     expected = system if servers is None else tuple(mine if mine is not None else its for mine, its in zip(servers, system, strict=True))
     assert _both_ends(_probed(url.update_query_dict(query))) == (ours, expected)
+
+
+def test_an_engine_that_commits_each_statement_keeps_doing_so(url: URL) -> None:
+    engine = create_session_engine(url.render_as_string(hide_password=False), isolation_level="AUTOCOMMIT")
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("CREATE DATABASE outside_a_transaction"))
+            conn.execute(text("DROP DATABASE outside_a_transaction"))
+    finally:
+        engine.dispose()
 
 
 def test_a_server_that_refuses_the_setting_still_serves_the_connection(url: URL) -> None:
