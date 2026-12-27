@@ -242,6 +242,17 @@ rest. Correct the file and start a new run. If an output write failed after
 all sources finished or stopped, `elspeth resume` can finish writing the rows
 already read. It still reports any source that stopped early.
 
+### A CSV output refused to append
+
+If the file ends inside a quoted cell, the CSV output leaves it unchanged.
+Close the quoted cell, ask an operator to repair the file, or choose a new
+destination in Composer or your settings.
+
+After a repair, a resume that passes the initial checks and reuses the
+recorded file inspection ends with `UNKNOWN`. Check which rows each output
+already received and [avoid writing them twice](sink-effect-recovery.md#finish-the-work-after-unknown)
+before you start a new run.
+
 ### A row raised an unexpected error
 
 The run stopped with a traceback from a transform (a plugin bug or an ELSPETH
