@@ -1,0 +1,173 @@
+{
+  "teaching": [
+    [
+      "Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`.",
+      "test_paths",
+      "Note bytes and descriptor"
+    ],
+    [
+      "Each complete JSON tool response, including metadata, is bounded to 4,096 UTF-8 bytes and preserves original Unicode code points.",
+      "test_paths",
+      "Serialized provider feedback byte count and exact Unicode page"
+    ],
+    [
+      "Read `next_offset_chars` with `expected_content_hash` to continue; ranges are [start_char,end_char), page sizes vary, so never guess later offsets or parallelize dependent pages of one blob. `total_chars` counts the full decoded text and `content_hash` identifies the verified original bytes. `truncated` means end_char < total_chars, not whole-file inspection; `size_bytes` is the full byte size.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "The result also carries the blob's recorded origin — `created_by` (user, assistant, or pipeline) and `creation_modality` — so content the assistant generated earlier is not mistaken for a discovered file.",
+      "test_examples",
+      "Ready user and pipeline files"
+    ],
+    [
+      "A partial `get_blob_content` page may include `read_attachment_suggestion`: advice to use the complete reader when the whole attachment is needed.",
+      "test_paths",
+      "Partial page suggestion"
+    ],
+    [
+      "It does not promise that complete delivery will fit or override either reader's credential/guard refusal.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "The complete reader does not return that paging hint.",
+      "test_examples",
+      "Complete delivery omits the hint"
+    ],
+    [
+      "For a successful `get_blob_content` page, `start_char` is the inclusive decoded-character offset and `end_char` is the exclusive offset of the returned content.",
+      "test_examples",
+      "Advancing character ranges reconstruct the file"
+    ],
+    [
+      "These are character positions, not byte offsets.",
+      "test_examples",
+      "Advancing character ranges reconstruct the file"
+    ],
+    [
+      "A page does not establish inspection of content outside that range; continue using the returned continuation offset and the same content hash when more remains.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Page length varies: do not guess later offsets or parallelize dependent pages of one blob.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Independent files may be read together.",
+      "test_paths",
+      "Separate note and metadata IDs in one batch"
+    ],
+    [
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "If only the complete response envelope cannot fit, use `get_blob_content` for selected pages instead.",
+      "test_examples",
+      "Oversize serialized envelope and successful selected page"
+    ],
+    [
+      "ID of the blob to read.",
+      "test_paths",
+      "Selected note ID"
+    ],
+    [
+      "Start offset in original Unicode code points.",
+      "test_examples",
+      "Advancing character ranges reconstruct the file"
+    ],
+    [
+      "Verified original-byte SHA256.",
+      "test_paths",
+      "Original byte digest"
+    ],
+    [
+      "Use null at offset 0 for no expected identity constraint; a canonical non-null hash is required after offset 0.",
+      "test_examples",
+      "Hash required for nonzero continuation"
+    ],
+    [
+      "Every non-null hash is checked, even at offset 0.",
+      "test_examples",
+      "Matching, absent and mismatched byte digests"
+    ],
+    [
+      "Pass null to use the default (0).",
+      "test_paths",
+      "Strict null offset and ordinary start agree"
+    ],
+    [
+      "blob_id is not a valid UUID.",
+      "test_examples",
+      "Exact invalid UUID refusal"
+    ],
+    [
+      "Use list_blobs or list_composer_blobs to select an uploaded blob, ask the user to upload the source file, or use create_blob for inline content before calling this tool.",
+      "known",
+      "Planner offer omits create_blob"
+    ]
+  ],
+  "recorded, not proved": [
+    "wording and authoring advice"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "get_blob_content",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000c",
+              "extra": true
+            },
+            "answer": {
+              "success": false,
+              "error_code": "schema_validation",
+              "error": "Tool 'get_blob_content' arguments do not match the declared schema.",
+              "validation_errors": [
+                {
+                  "loc": [],
+                  "msg": "Unexpected value",
+                  "type": "unexpected"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "get_blob_content",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000c"
+            },
+            "answer": {
+              "success": true,
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "blob_id": "00000000-0000-4000-8000-00000000000c",
+                "filename": "note.txt",
+                "mime_type": "text/plain",
+                "content": "Café \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿",
+                "truncated": true,
+                "size_bytes": 2880,
+                "created_by": "user",
+                "creation_modality": "verbatim",
+                "content_hash": "ceae245638e302fe53fad02d3eebaddfe2d851ef10a094b25c54c277c11924bc",
+                "total_chars": 1980,
+                "start_char": 0,
+                "end_char": 1077,
+                "next_offset_chars": 1077,
+                "read_attachment_suggestion": "This is a partial page of a large attachment. If you need the whole file, use read_attachment for complete guarded UTF-8 text in one call; it explicitly refuses if the full response cannot fit."
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {}
+  }
+}

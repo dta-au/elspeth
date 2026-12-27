@@ -1,0 +1,297 @@
+{
+  "teaching": [
+    [
+      "Return bounded structural facts about a blob-backed source: `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), `sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), `url_candidates`, and `warnings`, plus `byte_range_inspected` (the byte window inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, `content_hash_prefix` — nothing secret).",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Inspects at most an 8 KiB prefix and parses at most 100 rows; streams the full file to verify its integrity hash.",
+      "known",
+      "Parsing work can exceed the sample"
+    ],
+    [
+      "Use this before declaring a fixed CSV/JSON schema — observed_headers are raw headers.",
+      "known",
+      "Headerless first row and JSON key union"
+    ],
+    [
+      "For CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; field_name_mapping preserves the raw-label provenance and headerless columns are carried as written.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Null runtime_headers means the bounded header could not be resolved reliably because of naming, parsing, truncation, or encoding; follow warnings to correct or inspect the input before declaring fields.",
+      "known",
+      "JSON Lines and text have no runtime names"
+    ],
+    [
+      "For CSV/TSV, pass encoding when the intended source encoding is known (for example utf-8-sig for a UTF-8 BOM).",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "This selects only the inspection's decoding; configure the same encoding on the source separately.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Uploaded/path-bound headers are samples, not guaranteed_fields: use a flexible/fixed schema with non-optional fields for a runtime contract, or source_data_contract review and user acknowledgement for observed-mode guarantees.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Inferred types are lexical observations that tell you what numeric coercion is needed before any gate or value_transform numeric op.",
+      "known",
+      "Numeric strings and numbers can share an inferred type"
+    ],
+    [
+      "Never returns raw row content; only summary facts.",
+      "known",
+      "First row used as headers"
+    ],
+    [
+      "Use `inspect_source` for existing blobs before declaring fixed fields.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Field names come from source inspection or user-provided inline content, not guesses.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Declarations name a field as rows carry it.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Headered sources normalize raw headers to lowercase identifiers (spaces and punctuation become `_`, a leading digit gains a `_` prefix, a Python keyword gains a `_` suffix), and `inspect_source`'s `observed_headers` are the RAW headers; for CSV, `runtime_headers` gives the actual row keys before any configured `field_mapping`, and `field_name_mapping` records original label to runtime name.",
+      "known",
+      "Headerless input and JSON key union"
+    ],
+    [
+      "Use those runtime names for declarations; `inferred_types` remains keyed by raw labels.",
+      "test_paths",
+      "CSV raw keys, normalized names and type keys"
+    ],
+    [
+      "Leading/trailing underscores are stripped: `Case Study_` and `case_study_` become `case_study`; to require the literal `case_study_` row key, configure `field_mapping: {case_study: case_study_}` and declare `case_study_` consistently.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "A null runtime-name projection means inspection cannot certify runtime names; read the warnings for header parsing, encoding, sample truncation, or normalization collisions.",
+      "known",
+      "Null projection without header warnings"
+    ],
+    [
+      "For CSV/TSV with a known intended encoding, pass `encoding` to `inspect_source` (for example `utf-8-sig` for a UTF-8 BOM), and configure that encoding on the pipeline source separately.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "The returned warning records the selected inspection interpretation; it does not establish full-file coverage.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Resolve remaining issues before declaring fields; do not invent names or alter a valid label merely because the bounded sample cut its header.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Header `Approved` is declared `approved`, `First Name` is `first_name`, `Price USD` is `price_usd`.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "A source `field_mapping` renames after normalizing: under `field_mapping: {name: b}` header `Name` is declared `b`, and `Name`, `NAME` and the mapping key `name` are all refused as spellings of `b`.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "A headerless CSV source (`columns`, or `has_header: false`) carries each column as written: under `columns: [Name]` and `field_mapping: {Name: b}` declare `b`, not `Name`.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "A transform that renames a field carries its header with it: behind a rename of `name` to `c`, declare `c`, not `Name` or `name`.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "This holds for every DECLARATION on a transform, aggregation or output: schema `fields`, `required_input_fields`, the input-column options a plugin declares it requires (its live schema and assistance name them — for example the column a batch statistic reads, a conversion's field, or the named `fields` a keyword filter or content-safety / prompt-shield guardrail scans), a custom output-header key, and a name the node creates.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "A header spelling there is refused: at validation with `field_name_header_spelling` where the upstream's declared schema proves it, otherwise at run time, where every row routes to `on_error` (reason `declared_field_is_header_spelling` or `target_is_header_spelling`), observed schemas included.",
+      "known",
+      "Sink declarations and row keys"
+    ],
+    [
+      "Two names one node creates must not spell one another either (`total` and `Total`): write one spelling.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Row LOOKUPS keep either spelling: an expression or template reading `row['Price USD']`, a rename source, and an option that only locates a field to read in place resolve the header too, when a source header can reach the node.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "A field with no source header behind it (an LLM response field, a statistics aggregation's output, a headerless source's column, a `field_mapping` target) is carried only under its own name, so a template reading it by another spelling (`row['Score_Text']` for `score_text`) is refused with `field_name_lookup_unreachable`; read it by its name.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Use `inspect_source` for tabular structure rather than reading every data row.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "For a pipeline input, call `inspect_source` before declaring fields, schema facts, or gate conditions, then bind the blob as the source.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "ID of the blob to inspect.",
+      "test_paths",
+      "CSV identity"
+    ],
+    [
+      "Explicit CSV/TSV text encoding for this bounded inspection only.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Use null for default blob inspection.",
+      "test_paths",
+      "Strict null and omitted encoding"
+    ],
+    [
+      "At least 1 character.",
+      "test_paths",
+      "Empty encoding rejected and declared lower bound"
+    ],
+    [
+      "At most 128 characters.",
+      "test_paths",
+      "129 characters rejected and declared upper bound"
+    ],
+    [
+      "blob_id is not a valid UUID.",
+      "test_examples",
+      "Exact invalid UUID refusal"
+    ],
+    [
+      "Use list_blobs or list_composer_blobs to select an uploaded blob, ask the user to upload the source file, or use create_blob for inline content before calling this tool.",
+      "known",
+      "Planner offer omits create_blob"
+    ]
+  ],
+  "recorded, not proved": [
+    "wording and authoring advice"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "inspect_source",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000d",
+              "extra": true
+            },
+            "answer": {
+              "success": false,
+              "error_code": "schema_validation",
+              "error": "Tool 'inspect_source' arguments do not match the declared schema.",
+              "validation_errors": [
+                {
+                  "loc": [],
+                  "msg": "Unexpected value",
+                  "type": "unexpected"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "inspect_source",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000d"
+            },
+            "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
+                    "severity": "medium"
+                  }
+                ],
+                "suggestions": [
+                  {
+                    "component": "pipeline",
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "severity": "low"
+                  }
+                ],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "source_kind": "csv",
+                "redacted_identity": {
+                  "filename": "case.csv",
+                  "mime_type": "text/csv",
+                  "byte_size": "23",
+                  "blob_id": "00000000-0000-4000-8000-00000000000d",
+                  "content_hash_prefix": "372bbbca"
+                },
+                "byte_range_inspected": [
+                  0,
+                  23
+                ],
+                "sample_row_count": 1,
+                "observed_headers": [
+                  "Case Study_",
+                  "Qty"
+                ],
+                "inferred_types": {
+                  "Case Study_": "str",
+                  "Qty": "int"
+                },
+                "url_candidates": [],
+                "warnings": [
+                  "csv_lexical_types_advisory: 1 column(s) have int/float/bool inferred_types — these are lexical observations of CSV text. At runtime every csv value arrives as str unless the SOURCE schema declares the field's type (declared source fields are coerced at ingestion). Do not copy an inferred type into a downstream node's schema without declaring it on the source or inserting a type_coerce."
+                ],
+                "runtime_headers": [
+                  "case_study",
+                  "qty"
+                ],
+                "field_name_mapping": {
+                  "Case Study_": "case_study",
+                  "Qty": "qty"
+                }
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {}
+  }
+}

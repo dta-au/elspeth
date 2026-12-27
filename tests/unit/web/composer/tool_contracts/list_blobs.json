@@ -1,0 +1,188 @@
+{
+  "teaching": [
+    [
+      "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, `mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`.",
+      "test_paths",
+      "Exact seven fields per file including both origins and pending status"
+    ],
+    [
+      "At most 50 per page, newest first.",
+      "test_examples",
+      "Slice of ordered fixture IDs with timestamp ties"
+    ],
+    [
+      "Start at `offset` 0.",
+      "test_paths",
+      "Default first page"
+    ],
+    [
+      "In `post_call_hints`, `Incomplete list:` gives this tool's next offset or End of list.",
+      "test_examples",
+      "Exact next offset and end notices"
+    ],
+    [
+      "An unlisted file still works by its id; no tool finds a file by name.",
+      "known",
+      "Only eligible files outside this page"
+    ],
+    [
+      "Do not call `list_blobs` and stop because a blob from a failed mutation is absent.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "Check file size with `list_blobs` or `get_blob_metadata` when needed.",
+      "test_paths",
+      "Byte lengths of the listed files"
+    ],
+    [
+      "Call `list_blobs` or `list_composer_blobs` and choose a ready blob when there is exactly one obvious match.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "(2) Once it is uploaded, find it with `list_blobs` / `get_blob_metadata`.",
+      "test_examples",
+      "Oldest ID found on page two and fetched"
+    ]
+  ],
+  "recorded, not proved": [
+    "wording and authoring advice"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "list_blobs",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "success": false,
+              "error_code": "schema_validation",
+              "error": "Tool 'list_blobs' arguments do not match the declared schema.",
+              "validation_errors": [
+                {
+                  "loc": [],
+                  "msg": "Unexpected value",
+                  "type": "unexpected"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "list_blobs",
+            "arguments": {},
+            "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
+                    "severity": "medium"
+                  }
+                ],
+                "suggestions": [
+                  {
+                    "component": "pipeline",
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "severity": "low"
+                  }
+                ],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
+              "affected_nodes": [],
+              "version": 1,
+              "data": [
+                {
+                  "id": "00000000-0000-4000-8000-000000000015",
+                  "filename": "large.txt",
+                  "mime_type": "text/plain",
+                  "size_bytes": 262145,
+                  "created_by": "user",
+                  "creation_modality": "verbatim",
+                  "status": "ready"
+                },
+                {
+                  "id": "00000000-0000-4000-8000-000000000014",
+                  "filename": "quotes.txt",
+                  "mime_type": "text/plain",
+                  "size_bytes": 140000,
+                  "created_by": "user",
+                  "creation_modality": "verbatim",
+                  "status": "ready"
+                },
+                {
+                  "id": "00000000-0000-4000-8000-00000000000f",
+                  "filename": "dot.png",
+                  "mime_type": "image/png",
+                  "size_bytes": 68,
+                  "created_by": "user",
+                  "creation_modality": "verbatim",
+                  "status": "ready"
+                },
+                {
+                  "id": "00000000-0000-4000-8000-000000000010",
+                  "filename": "waiting.txt",
+                  "mime_type": "text/plain",
+                  "size_bytes": 0,
+                  "created_by": "user",
+                  "creation_modality": "verbatim",
+                  "status": "pending"
+                },
+                {
+                  "id": "00000000-0000-4000-8000-00000000000c",
+                  "filename": "note.txt",
+                  "mime_type": "text/plain",
+                  "size_bytes": 2880,
+                  "created_by": "user",
+                  "creation_modality": "verbatim",
+                  "status": "ready"
+                },
+                {
+                  "id": "00000000-0000-4000-8000-00000000000d",
+                  "filename": "case.csv",
+                  "mime_type": "text/csv",
+                  "size_bytes": 23,
+                  "created_by": "user",
+                  "creation_modality": "verbatim",
+                  "status": "ready"
+                },
+                {
+                  "id": "00000000-0000-4000-8000-00000000000e",
+                  "filename": "log.jsonl",
+                  "mime_type": "application/jsonl",
+                  "size_bytes": 39,
+                  "created_by": "pipeline",
+                  "creation_modality": "verbatim",
+                  "status": "ready"
+                },
+                {
+                  "id": "00000000-0000-4000-8000-00000000000b",
+                  "filename": "orders.csv",
+                  "mime_type": "text/csv",
+                  "size_bytes": 19,
+                  "created_by": "user",
+                  "creation_modality": "verbatim",
+                  "status": "ready"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {}
+  }
+}
