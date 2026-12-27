@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -169,6 +170,9 @@ class RunPayloadPolicy:
 
     limits: ArbitrationLimits = _LIMITS
     reopen_policy: ReopenPolicy = _REOPEN
+    read_user_id: str | None = None
+    read_auth_provider_type: str | None = None
+    read_content_hashes: frozenset[str] = frozenset()
     max_members: int = 4
     # Payloads that are stored already are taken over in larger pages. A page
     # costs about the same statements and commits whatever its size. No bytes
@@ -195,9 +199,13 @@ class RunPayloadPolicy:
     window_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
     def __post_init__(self) -> None:
+        read_identity = (self.read_user_id, self.read_auth_provider_type)
         if (
             not isinstance(self.limits, ArbitrationLimits)
             or not isinstance(self.reopen_policy, ReopenPolicy)
+            or (read_identity != (None, None) and any(type(value) is not str or not value.strip() for value in read_identity))
+            or type(self.read_content_hashes) is not frozenset
+            or any(type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in self.read_content_hashes)
             or type(self.max_members) is not int
             or self.max_members < 1
             or type(self.adopt_members) is not int

@@ -2766,6 +2766,24 @@ class SessionServiceImpl:
             forked_from_message_id=UUID(row.forked_from_message_id) if row.forked_from_message_id else None,
         )
 
+    @staticmethod
+    def _listed_session(user_id: str, auth_provider_type: AuthProviderType) -> ColumnElement[bool]:
+        return and_(
+            sessions_table.c.user_id == user_id,
+            sessions_table.c.auth_provider_type == auth_provider_type,
+            visible_session(),
+            or_(
+                sessions_table.c.forked_from_session_id.is_(None),
+                exists(
+                    select(session_operation_receipts_table.c.operation_id).where(
+                        session_operation_receipts_table.c.kind == "session_fork",
+                        session_operation_receipts_table.c.status == "completed",
+                        session_operation_receipts_table.c.result_session_id == sessions_table.c.id,
+                    )
+                ),
+            ),
+        )
+
     async def list_sessions(
         self,
         user_id: str,
@@ -2778,21 +2796,7 @@ class SessionServiceImpl:
 
         def _sync() -> Any:
             with self._engine.begin() as conn:
-                conditions: list[ColumnElement[bool]] = [
-                    sessions_table.c.user_id == user_id,
-                    sessions_table.c.auth_provider_type == auth_provider_type,
-                    visible_session(),
-                    or_(
-                        sessions_table.c.forked_from_session_id.is_(None),
-                        exists(
-                            select(session_operation_receipts_table.c.operation_id).where(
-                                session_operation_receipts_table.c.kind == "session_fork",
-                                session_operation_receipts_table.c.status == "completed",
-                                session_operation_receipts_table.c.result_session_id == sessions_table.c.id,
-                            )
-                        ),
-                    ),
-                ]
+                conditions = [self._listed_session(user_id, auth_provider_type)]
                 if not include_archived:
                     conditions.append(sessions_table.c.archived_at.is_(None))
                 return conn.execute(
@@ -2815,6 +2819,26 @@ class SessionServiceImpl:
             )
             for row in rows
         ]
+
+    async def list_user_blob_content_hashes(self, user_id: str, auth_provider_type: AuthProviderType) -> frozenset[str]:
+        """List distinct ready content hashes belonging to one Web user."""
+
+        def _sync() -> frozenset[str]:
+            with self._engine.connect() as conn:
+                return frozenset(
+                    conn.execute(
+                        select(blobs_table.c.content_hash)
+                        .distinct()
+                        .select_from(blobs_table.join(sessions_table, sessions_table.c.id == blobs_table.c.session_id))
+                        .where(
+                            self._listed_session(user_id, auth_provider_type),
+                            blobs_table.c.status == "ready",
+                            blobs_table.c.content_hash.is_not(None),
+                        )
+                    ).scalars()
+                )
+
+        return cast("frozenset[str]", await self._run_sync(_sync))
 
     async def reconcile_consumed_archives(self) -> int:
         """Discharge exact obligations only after terminal DB absence is proven.

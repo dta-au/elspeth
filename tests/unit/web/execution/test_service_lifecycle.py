@@ -90,6 +90,7 @@ from tests.unit.web.execution.test_service import (
     _run_record_stub,
     _successful_core_validation_result,
     _WebSettingsStub,
+    _worker_args,
     _YamlGeneratorStub,
 )
 
@@ -1168,7 +1169,7 @@ class TestB2ShutdownEvent:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(str(run_id), "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
+            service._run_pipeline(str(run_id), "source:\n  plugin: csv", shutdown_event, **_worker_args())
 
         # B2 invariant: shutdown_event was passed
         orch_run_call = mock_orch.run.call_args
@@ -1232,7 +1233,7 @@ class TestB2ShutdownEvent:
                 return_value=_run_accounting_for_status(RunStatus.COMPLETED),
             ),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         create_store.assert_called_once_with(export_settings)
         assert mock_orch.run.call_args.kwargs["audit_export_content_store"] is store
@@ -1414,7 +1415,7 @@ class TestCancelMechanism:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED_WITH_FAILURES),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, **_worker_args())
 
         # The cancel comes BEFORE _run_pipeline, so the early
         # shutdown check (line 534) fires — no orchestrator runs, no row counts.
@@ -1477,7 +1478,7 @@ class TestCancelMechanism:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED_WITH_FAILURES),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, **_worker_args())
 
         status_calls = mock_session_service.update_run_status.call_args_list
         # Second call is the GSE handler (first is running transition)
@@ -1558,7 +1559,7 @@ class TestCancelMechanism:
             patch("elspeth.web.execution.service.Orchestrator", return_value=orchestrator),
             pytest.raises(RuntimeError) if ends == "failed" else contextlib.nullcontext(),
         ):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, **_worker_args())
 
         assert before == {False}
         assert after == passes
@@ -1575,7 +1576,7 @@ class TestCancelMechanism:
             patch("elspeth.web.execution.service.slog") as log,
             pytest.raises(IllegalRunTransitionError) as raised,
         ):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         assert raised.value is original
         log.warning.assert_any_call(
@@ -1603,7 +1604,7 @@ class TestCancelMechanism:
             patch("elspeth.web.execution.service.slog") as log,
             pytest.raises(IllegalRunTransitionError) as raised,
         ):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         assert raised.value is original
         assert [call.args[0] for call in log.error.call_args_list] == ["run_status_transition_refused"]
@@ -1626,7 +1627,7 @@ class TestCancelMechanism:
             raise ValueError("unrelated caller failure")
         except ValueError:
             with pytest.raises(RequiredGenerationUnavailable) as raised:
-                service._run_pipeline(run_id, _TEST_PIPELINE_YAML, shutdown, session_operation_lease=_execute_lease())
+                service._run_pipeline(run_id, _TEST_PIPELINE_YAML, shutdown, **_worker_args())
         assert raised.value is refusal
 
     @pytest.mark.parametrize("step", ["shutdown_status", "shutdown_event", "recovery_output_settlement"])
@@ -1671,7 +1672,7 @@ class TestCancelMechanism:
             patch("elspeth.web.execution.service.slog") as log,
             pytest.raises(GracefulShutdownError) as raised,
         ):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, stop_signal, **_worker_args())
 
         assert raised.value is shutdown
         assert shutdown.__cause__ is cause
@@ -1738,7 +1739,7 @@ class TestCancelMechanism:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED_WITH_FAILURES),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, **_worker_args())
 
         # Must be "completed", NOT "cancelled"
         status_calls = mock_session_service.update_run_status.call_args_list
@@ -1767,7 +1768,7 @@ class TestCancelMechanism:
 
         # Should NOT raise — graceful exit
         with _admitted_runtime_setup():
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         # No Orchestrator or LandscapeDB instantiated (early return)
         mock_landscape.assert_not_called()
@@ -1792,7 +1793,7 @@ class TestCancelMechanism:
         shutdown_event = threading.Event()
         _cancelled_by_its_user(service, run_id, shutdown_event)
 
-        service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, session_operation_lease=_execute_lease())
+        service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown_event, **_worker_args())
 
         # No LandscapeDB or PayloadStore constructed (skipped setup)
         mock_landscape.assert_not_called()
@@ -1820,7 +1821,7 @@ class TestCancelMechanism:
         mock_session_service.get_run.return_value = _run_record_stub(status="completed")
 
         with _admitted_runtime_setup(), pytest.raises(IllegalRunTransitionError, match="completed"):
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
@@ -1851,7 +1852,7 @@ class TestCancelMechanism:
         with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
             mock_slog.error.side_effect = record_error
             with pytest.raises(IllegalRunTransitionError) as raised:
-                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         assert raised.value is original
         assert order.count("run_status_transition_refused") == 1, order
@@ -1886,7 +1887,7 @@ class TestCancelMechanism:
             mock_slog.error.side_effect = lambda event, **_fields: order.append(event)
             mock_slog.warning.side_effect = lambda event, **_fields: order.append(event)
             with pytest.raises(IllegalRunTransitionError) as raised:
-                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+                service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         assert raised.value is original
         assert not isinstance(raised.value, BaseExceptionGroup)
@@ -1918,7 +1919,7 @@ class TestCancelMechanism:
         with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as mock_slog:
             mock_slog.error.side_effect = record_error
             with pytest.raises(RunNotFoundError) as raised:
-                service._run_pipeline(str(run_id), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+                service._run_pipeline(str(run_id), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         assert raised.value is original
         assert not isinstance(raised.value, BaseExceptionGroup)
@@ -1974,7 +1975,7 @@ class TestCancelMechanism:
         service._broadcaster.broadcast = spy_broadcast  # type: ignore[assignment]
 
         with _admitted_runtime_setup(), pytest.raises(ValueError, match="sentinel-existing-id") as exc_info:
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         # Discriminator #1: the propagating exception is bare ValueError, not the
         # narrow subclass — proves the catch did not match.
@@ -2123,7 +2124,7 @@ class TestCompletionPathExternalCancellation:
         mock_session_service.get_run.return_value = _run_record_stub(status="cancelled")
 
         # Should NOT raise — graceful exit
-        service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+        service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         # The "failed" path should NOT have been entered: check that
         # update_run_status was called exactly twice (running + completed),
@@ -2187,7 +2188,7 @@ class TestCompletionPathExternalCancellation:
 
         service._broadcaster.broadcast = spy_broadcast  # type: ignore[assignment]
 
-        service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+        service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         event_types = [call[1].event_type for call in broadcast_calls]
         terminal_types = [et for et in event_types if et in ("completed", "failed", "cancelled")]
@@ -2252,7 +2253,7 @@ class TestCompletionPathExternalCancellation:
             "elspeth.web.execution.service.load_run_accounting_from_db",
             return_value=_run_accounting_for_status(RunStatus.COMPLETED),
         ):
-            service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         assert blob_calls == [False]
         assert blob_state["status"] == "error"
@@ -2299,7 +2300,7 @@ class TestCompletionPathExternalCancellation:
         mock_session_service.get_run.return_value = _run_record_stub(status="completed")
 
         with pytest.raises(IllegalRunTransitionError, match="completed"):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
@@ -2349,7 +2350,7 @@ class TestCompletionPathExternalCancellation:
         with patch("elspeth.web.execution.service.slog") as mock_slog:
             mock_slog.error.side_effect = record_error
             with pytest.raises(IllegalRunTransitionError) as raised:
-                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         assert raised.value is original
         assert order.count("run_status_transition_refused") == 1, order
@@ -2406,7 +2407,7 @@ class TestCompletionPathExternalCancellation:
             mock_slog.error.side_effect = lambda event, **_fields: order.append(event)
             mock_slog.warning.side_effect = lambda event, **_fields: order.append(event)
             with pytest.raises(IllegalRunTransitionError) as raised:
-                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+                service._run_pipeline(str(uuid4()), "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         assert raised.value is original
         assert not isinstance(raised.value, BaseExceptionGroup)
@@ -2490,7 +2491,7 @@ class TestCompletionPathExternalCancellation:
         service._broadcaster.broadcast = spy_broadcast  # type: ignore[assignment]
 
         with pytest.raises(ValueError, match="sentinel-existing-id") as exc_info:
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         # Discriminator #1: bare ValueError, not the narrow subclass.
         assert not isinstance(exc_info.value, IllegalRunTransitionError)
@@ -2630,7 +2631,7 @@ class TestPostCompletionExceptionRecovery:
             ),
             pytest.raises(RuntimeError, match="simulated SSE crash"),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         # Exactly two status updates: "running" (line 650) and the terminal
         # "completed" (line 857).  No third "failed" call.
@@ -2723,7 +2724,7 @@ class TestPostCompletionExceptionRecovery:
             ),
             pytest.raises(RuntimeError),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         statuses = [c.kwargs.get("status") for c in mock_session_service.update_run_status.call_args_list]
         assert statuses == ["running", "completed_with_failures"], f"Expected [running, completed_with_failures], got {statuses}"
@@ -2795,7 +2796,7 @@ class TestPostCompletionExceptionRecovery:
             ),
             pytest.raises(RuntimeError, match="simulated SSE crash"),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         # The probe failure must surface as a structured log so it's observable.
         probe_failed_logs = [c for c in mock_slog.error.call_args_list if c.args and c.args[0] == "post_exception_run_state_probe_failed"]
@@ -2913,7 +2914,7 @@ class TestPostCompletionExceptionRecovery:
             ),
             pytest.raises(RuntimeError, match="simulated SSE crash"),
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         # Audit-primacy completion: branch 3 must NOT have broadcast a
         # ``failed`` SSE event (the audit row is in a real terminal status
@@ -3004,7 +3005,7 @@ class TestPostCompletionExceptionRecovery:
             ),
             pytest.raises(ValueError, match="stored run hydration") as exc_info,
         ):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         # Exception chain pins the original cause — the probe ValueError
         # is raised while handling the RuntimeError, so __context__ MUST
@@ -3067,7 +3068,7 @@ class TestPostCompletionExceptionRecovery:
 
         run_id = str(uuid4())
         with patch("elspeth.web.execution.service.slog") as mock_slog, pytest.raises(RuntimeError, match="orchestrator blew up"):
-            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), **_worker_args())
 
         statuses = [c.kwargs.get("status") for c in mock_session_service.update_run_status.call_args_list]
         assert statuses == ["running", "failed"], f"Non-terminal path must still record failure; got {statuses}"
@@ -3515,7 +3516,7 @@ class TestRunningStatusFailure:
 
         run_id = str(uuid4())
         with _admitted_runtime_setup(), patch("elspeth.web.execution.service.slog") as log, pytest.raises(ConnectionError) as raised:
-            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            service._run_pipeline(run_id, _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
         assert raised.value is original
         if drain_at_settlement:
@@ -3599,7 +3600,7 @@ class TestTerminalOrderingInvariant:
             cast(Any, svc)._call_async = lambda coro: _real_loop.run_until_complete(coro)
 
             with contextlib.suppress(Exception):
-                svc._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+                svc._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
             terminals = _collect_terminal_types(mock_broadcaster)
             assert len(terminals) == 1, (
@@ -3669,7 +3670,7 @@ class TestTerminalOrderingInvariant:
         try:
             cast(Any, svc)._call_async = lambda coro: _real_loop.run_until_complete(coro)
 
-            svc._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), session_operation_lease=_execute_lease())
+            svc._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
             terminals = _collect_terminal_types(mock_broadcaster)
             assert len(terminals) == 1, (
