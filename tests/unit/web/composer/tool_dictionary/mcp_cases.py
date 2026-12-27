@@ -34,6 +34,7 @@ from elspeth.composer_mcp import server
 from elspeth.composer_mcp.audit import events_sidecar_path, verify_events_sidecar_integrity
 from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -45,7 +46,7 @@ from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import ToolArgumentBinding
 from elspeth.web.dependencies import create_catalog_service
-from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.drafts import draft_of
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import (
@@ -62,6 +63,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     VariantObservation,
     WireBlock,
     WireObservation,
+    made,
 )
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
 from tests.unit.web.composer.tool_dictionary.web_cases import _sequence
@@ -100,8 +102,6 @@ class McpExecution:
         assert row.result_canonical is not None and row.result_hash is not None
         evidence = EvidenceObservation(
             Receipt(row.arguments_canonical, row.arguments_hash, row),
-            Missing.ABSENT,
-            Missing.NOT_APPLICABLE,
             Receipt(row.result_canonical, row.result_hash, row),
         )
         step = StepObservation(
@@ -112,7 +112,7 @@ class McpExecution:
             self.admitted,
             self.meaningful_fields,
             self.wire,
-            ResourceObservation(None, None, None),
+            _RESOURCES,
             evidence,
         )
         return VariantObservation(self.ref, self.surface, (step,))
@@ -126,6 +126,13 @@ def _reload(path: Path, name: str) -> tuple[ComposerToolInvocation, ...]:
     ids = [loaded["tool_call_id"], *(row["tool_call_id"] for row in rows)]
     assert len(ids) == len(set(ids))
     return tuple(_invocation(row, name, loaded["tool_call_id"]) for row in rows)
+
+
+# The cases whose arguments are not an object. Null is none of them: it counts as an empty object.
+FRAMES = frozenset({"array", "text-arguments", "number-arguments"})
+# The MCP server has no session store, so that there is nothing to count. Both recorders below hold that no
+# call leaves the record of a planner's attempt.
+_RESOURCES = ResourceObservation(Missing.NOT_MEASURED, Missing.NOT_MEASURED, Missing.ABSENT, Missing.ABSENT)
 
 
 def _invocation(row: dict[str, Any], name: str, loaded_id: str) -> ComposerToolInvocation:
@@ -202,8 +209,15 @@ def _surface(snapshot: RegistrarSnapshot, name: str) -> SurfaceKey:
     return surface
 
 
+def _working(copies: list[object]) -> CompositionState:
+    """The draft that the server works on now."""
+    copy = copies[-1]
+    assert type(copy) is server._WorkingSnapshot
+    return copy.state
+
+
 def assert_saved_draft(described: CompositionState, saved: CompositionState) -> None:
-    """The saved session holds the draft that the last answer described."""
+    """The saved session holds the draft that the server worked on after the last call."""
     assert described == saved
 
 
@@ -219,14 +233,14 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
     surface = _surface(snapshot, name)
     # An independent, meaning-checked direct execution of each call supplies the same input recipe and data control.
     cases = _sequence(name, case)
-    controls = [run_direct_case(snapshot, tool, "read" if sent in _WITHOUT_ARGUMENTS else sent)[1] for sent in cases]
+    draft = draft_of(case, "mcp")
+    controls = [run_direct_case(snapshot, tool, "read" if sent in _WITHOUT_ARGUMENTS else sent, draft=draft)[1] for sent in cases]
     for control in controls:
         assert_direct_meaning(control)
-    direct = controls[0]
     manager = SessionManager(root)
-    manager.save(_SESSION, direct.before)
+    manager.save(_SESSION, draft)
     before = manager.checkout(_SESSION).state
-    assert before == direct.before
+    assert before == draft
     outcomes: list[ReturnedObservation | ToolArgumentErrorObservation] = []
     admitted: list[str] = []
     revisions: list[str | None] = []
@@ -262,7 +276,13 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
     ids = count(1)
     ticks = count(0, 1_000_000)
     catalog = create_catalog_service()
-    with pytest.MonkeyPatch.context() as source:
+    # The server works on a copy of the saved draft, and makes a new one for each change of it.
+    working: list[CompositionState] = []
+    with (
+        pytest.MonkeyPatch.context() as source,
+        made(server._WorkingSnapshot) as copies,
+        made(ComposerPlannerAttempt) as attempts,
+    ):
         source.setattr(server, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=next(ids), version=4)))
         source.setattr(server, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 1, 1, tzinfo=UTC).astimezone(tz)))
         source.setattr(server, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks)))
@@ -272,6 +292,7 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
             assert type(listing) is JSONRPCResponse
             assert tuple(item["name"] for item in listing.result["tools"]) == snapshot.mcp
             await _load(ask)
+            working.append(_working(copies))
             replies: list[CallToolResult] = []
             received: list[str | None] = []
             with pytest.MonkeyPatch.context() as observer:
@@ -290,6 +311,7 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
                     received.append(raw)
                     params = {"name": name} if raw is None else {"name": name, "arguments": json.loads(raw)}
                     answer = await ask("tools/call", params)
+                    working.append(_working(copies))
                     replies.append(_result(answer))
                     (content,) = replies[-1].content
                     assert type(answer) is JSONRPCResponse and type(content) is TextContent
@@ -303,19 +325,18 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
             assert type(content) is TextContent
             wires.append(WireObservation((WireBlock("text", invocation.tool_call_id, content.text),), None, None, reply.isError, 0))
     after = SessionManager(root).checkout(_SESSION).state
+    assert working[0] == before and not attempts
     runs = []
-    reached = before
     taken = list(zip(admitted, revisions, strict=True)) if admitted else []
-    for actual, wire, invocation, control, sent, raw in zip(outcomes, wires, invocations, controls, cases, received, strict=True):
+    for index, (actual, wire, invocation, control, sent, raw) in enumerate(
+        zip(outcomes, wires, invocations, controls, cases, received, strict=True)
+    ):
         admission = revision = expected_data = None
         if type(actual) is ReturnedObservation:
             admission, revision = taken.pop(0)
             assert type(control.actual) is ToolResult
             expected_data = json.dumps(deep_thaw(control.actual.data))
         assert admission == control.admitted
-        entered = reached
-        if type(actual) is ReturnedObservation:
-            reached = CompositionState.from_dict(json.loads(actual.members_json)["updated_state"])
         runs.append(
             McpExecution(
                 ObservationRef(tool, case, "mcp"),
@@ -323,8 +344,8 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
                 actual,
                 wire,
                 invocation,
-                entered,
-                reached,
+                working[index],
+                working[index + 1],
                 None if raw is None else json.dumps(json.loads(raw), separators=(",", ":")),
                 admission,
                 control.meaningful_fields,
@@ -334,20 +355,20 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
             )
         )
     assert not taken
-    assert_saved_draft(reached, after)
+    assert_saved_draft(working[-1], after)
     return tuple(runs)
 
 
-async def run_mcp_frame(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, raw: str) -> VariantObservation:
+async def run_mcp_frame(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, case_id: str, raw: str) -> VariantObservation:
     """Send a tools/call request whose arguments are not an object. A read after it shows that the session keeps records."""
     arguments = json.loads(raw)
     assert type(arguments) is not dict
     manager = SessionManager(root)
-    manager.save(_SESSION, _empty_state())
+    manager.save(_SESSION, draft_of(case_id, "mcp"))
     before = manager.checkout(_SESSION).state
     sdk = server.create_server(create_catalog_service(), root, runtime_preflight=None, runtime_preflight_settings_hash=None)
     executed = Mock(wraps=server._dispatch_tool)
-    with pytest.MonkeyPatch.context() as observer:
+    with pytest.MonkeyPatch.context() as observer, made(ComposerPlannerAttempt) as attempts:
         observer.setattr(server, "_dispatch_tool", executed)
         async with _client(sdk) as ask:
             await _load(ask)
@@ -360,8 +381,8 @@ async def run_mcp_frame(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, r
             assert _result(await ask("tools/call", {"name": _CONTROL, "arguments": {}})).isError is False
             assert (kept, _recorded_tools(root)) == (["load_session"], ["load_session", _CONTROL])
             await _save(ask)
+    assert not attempts
     after = SessionManager(root).checkout(_SESSION).state
-    absent = Missing.ABSENT
     step = StepObservation(
         str(refused.id),
         RefusedFrameObservation(FrameBoundary.MCP_REQUEST, str(refused.error.code), refused.error.message),
@@ -370,10 +391,10 @@ async def run_mcp_frame(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, r
         None,
         (),
         None,
-        ResourceObservation(None, None, None),
-        EvidenceObservation(absent, absent, Missing.NOT_APPLICABLE, absent),
+        _RESOURCES,
+        EvidenceObservation(Missing.ABSENT, Missing.ABSENT),
     )
-    return VariantObservation(ObservationRef(tool, "array", "mcp"), _surface(snapshot, tool.value), (step,))
+    return VariantObservation(ObservationRef(tool, case_id, "mcp"), _surface(snapshot, tool.value), (step,))
 
 
 def assert_mcp_frame_meaning(variant: VariantObservation) -> None:

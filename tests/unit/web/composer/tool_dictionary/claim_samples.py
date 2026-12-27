@@ -127,3 +127,30 @@ def altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[di
     # Python takes 1, 1.0 and True for equal, and a change from one to the other is a change here.
     assert repr(found) != repr(list(runs))
     return tuple(found)
+
+
+def stores(name: str, before: int, after: float) -> Callable[[dict[str, Any]], None]:
+    """The recording says that the call changed this table."""
+
+    def change(step: dict[str, Any]) -> None:
+        step["resources"]["changed"] = [row for row in step["resources"]["changed"] if row[0] != name] + [[name, before, after]]
+
+    return change
+
+
+def leaves(name: str) -> Callable[[dict[str, Any]], None]:
+    """The recording says nothing of a change of this table."""
+
+    def change(step: dict[str, Any]) -> None:
+        step["resources"]["changed"] = [row for row in step["resources"]["changed"] if row[0] != name]
+
+    return change
+
+
+def had_none(name: str) -> Callable[[dict[str, Any]], None]:
+    """The recording says that this table had no row before the call."""
+
+    def change(step: dict[str, Any]) -> None:
+        step["resources"]["held"].remove(name)
+
+    return change

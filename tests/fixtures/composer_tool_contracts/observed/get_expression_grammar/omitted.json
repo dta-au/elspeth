@@ -1,7 +1,323 @@
 {
+  "blocks": {
+    "3ceaa807e5144f5f": {
+      "availability": "present",
+      "blocks": [
+        {
+          "call_id": "call_0",
+          "role": "tool",
+          "text": "{\"success\": false, \"error_code\": \"tool_not_offered\", \"error\": \"This tool was not offered in this request. Nothing ran and nothing changed.\", \"repair_instruction\": \"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\"}"
+        }
+      ],
+      "next_provider_request_count": 1,
+      "sdk_is_error": null,
+      "strict_stamp": null,
+      "wire_conformant": null
+    },
+    "47aa553145ffb270": {
+      "$json": {
+        "error": "This tool was not offered in this request. Nothing ran and nothing changed.",
+        "error_code": "tool_not_offered",
+        "repair_instruction": "Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.",
+        "success": false
+      }
+    },
+    "57cc8e42d4f07d69": {
+      "after": {
+        "$block": "9abdf89195f1008a"
+      },
+      "before": {
+        "$block": "9abdf89195f1008a"
+      }
+    },
+    "65a6cad6dd5d52c1": {
+      "attempt": [
+        "discovery_executed",
+        "tool_not_offered"
+      ],
+      "changed": [
+        [
+          "chat_messages",
+          14,
+          18
+        ],
+        [
+          "quota_provider_attempts",
+          4,
+          5
+        ],
+        [
+          "sessions",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger",
+          3,
+          4
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "token_usage_ledger",
+        "stored_files"
+      ],
+      "information": [
+        [],
+        []
+      ]
+    },
+    "6eba38a099d17015": {
+      "$json": {
+        "actor": "planner-user",
+        "arguments_canonical": "{\"_redaction_status\":\"tool_not_offered\"}",
+        "arguments_hash": "19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def",
+        "cache_hit": false,
+        "error_category": "tool_not_offered",
+        "error_class": "ToolArgumentError",
+        "error_message": "'tool argument' must be a valid value, got invalid value",
+        "finished_at": "2026-01-01T00:00:00+00:00",
+        "latency_ms": 1,
+        "result_canonical": {
+          "$block": "47aa553145ffb270"
+        },
+        "result_hash": "b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba",
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "status": "arg_error",
+        "strict_sent": null,
+        "tool_call_id": "call_0",
+        "tool_name": "get_expression_grammar",
+        "version_after": null,
+        "version_before": 1,
+        "wire_conformant": null
+      }
+    },
+    "9148d1cde3e75818": {
+      "actual_type": "invalid value",
+      "argument": "tool argument",
+      "category": "tool_not_offered",
+      "code": "tool_not_offered",
+      "expected": "a valid value",
+      "kind": "raised",
+      "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+      "safe_message": "'tool argument' must be a valid value, got invalid value",
+      "schema_violations": []
+    },
+    "93049d6e790f23c6": {
+      "attempt": [
+        "discovery_executed",
+        "tool_not_offered"
+      ],
+      "changed": [
+        [
+          "chat_messages",
+          2,
+          6
+        ],
+        [
+          "quota_provider_attempts",
+          1,
+          2
+        ],
+        [
+          "sessions",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger",
+          0,
+          1
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "stored_files"
+      ],
+      "information": [
+        [],
+        []
+      ]
+    },
+    "9abdf89195f1008a": {
+      "edges": [],
+      "metadata": {
+        "description": "Saved description",
+        "name": "Orders"
+      },
+      "nodes": [
+        {
+          "id": "code_themes",
+          "input": "source_out",
+          "node_type": "transform",
+          "on_error": "discard",
+          "on_success": "main",
+          "options": {
+            "api_key": {
+              "secret_ref": "OPENROUTER_API_KEY"
+            },
+            "approved_prompt_artifact_hash": "2c218b7020b36de34eeb6da8e654bf244f3daa4ba6687e68cbce4481d2c581b7",
+            "interpretation_requirements": [
+              {
+                "accepted_artifact_hash": null,
+                "accepted_value": "System prompt:\nClassify the row using the requested categories.\n\nPrompt template:\nΩ Classify support categories for {{ row.text }}. Audience: new users",
+                "draft": "System prompt:\nClassify the row using the requested categories.\n\nPrompt template:\nΩ Classify support categories for {{ row.text }}. Audience: new users",
+                "event_id": "prompt-event",
+                "id": "prompt_template_review:code_themes",
+                "kind": "llm_prompt_template",
+                "resolved_prompt_template_hash": "b3112cb7c723536d70b26888fbea7387682953223706be48c28c6e25ee7f8e13",
+                "status": "resolved",
+                "user_term": "llm_prompt_template:code_themes"
+              },
+              {
+                "accepted_artifact_hash": null,
+                "accepted_value": "openai/gpt-4o",
+                "draft": "openai/gpt-4o",
+                "event_id": "forged-model-event",
+                "id": "model_choice_review:code_themes",
+                "kind": "llm_model_choice",
+                "resolved_prompt_template_hash": "fd6d7a47b5d55a09fc3bd897ac7360389f8b03b7eee447c841a6bb0973ff77a0",
+                "status": "resolved",
+                "user_term": "llm_model_choice:code_themes"
+              },
+              {
+                "accepted_artifact_hash": null,
+                "accepted_value": "support categories",
+                "display_title": "Category definition",
+                "draft": "old rejected broad categories",
+                "event_id": "category-event",
+                "id": "category",
+                "kind": "vague_term",
+                "resolved_prompt_template_hash": "def2401c583072a6c3d01b9c2e30c9987043558070ba9d6530a64b9d52f3bb21",
+                "status": "resolved",
+                "user_term": "category"
+              },
+              {
+                "accepted_artifact_hash": null,
+                "accepted_value": "new users",
+                "draft": "everyone",
+                "event_id": "audience-event",
+                "id": "audience",
+                "kind": "vague_term",
+                "resolved_prompt_template_hash": "e159cb3bee360a14764edfe02799b136ff921f54e9edb7c9020dde0c83b761b9",
+                "status": "resolved",
+                "user_term": "audience"
+              }
+            ],
+            "model": "openai/gpt-4o",
+            "prompt_template": "Ω Classify support categories for {{ row.text }}. Audience: new users",
+            "prompt_template_parts": [
+              {
+                "kind": "text",
+                "text": "Ω Classify "
+              },
+              {
+                "kind": "interpretation_ref",
+                "requirement_id": "category"
+              },
+              {
+                "kind": "text",
+                "text": " for {{ row.text }}."
+              },
+              {
+                "kind": "text",
+                "text": " Audience: "
+              },
+              {
+                "kind": "interpretation_ref",
+                "requirement_id": "audience"
+              }
+            ],
+            "provider": "openrouter",
+            "required_input_fields": [],
+            "schema": {
+              "mode": "observed"
+            },
+            "system_prompt": "Classify the row using the requested categories."
+          },
+          "plugin": "llm"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "main",
+          "on_write_failure": "discard",
+          "options": {
+            "path": "/data/output.csv",
+            "schema": {
+              "mode": "observed"
+            }
+          },
+          "plugin": "csv"
+        }
+      ],
+      "sources": {
+        "source": {
+          "on_success": "source_out",
+          "on_validation_failure": "discard",
+          "options": {
+            "path": "/data/input.csv",
+            "schema": {
+              "mode": "observed"
+            }
+          },
+          "plugin": "csv"
+        }
+      },
+      "version": 1
+    },
+    "b83da4b805ce8506": {
+      "received": {
+        "availability": "present",
+        "call_id": "call_0",
+        "canonical": "{\"_redaction_status\":\"tool_not_offered\"}",
+        "digest": "19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def",
+        "reloaded_json": {
+          "$block": "6eba38a099d17015"
+        },
+        "status": "arg_error",
+        "tool": "get_expression_grammar"
+      },
+      "settled": {
+        "availability": "present",
+        "call_id": "call_0",
+        "canonical": {
+          "$block": "47aa553145ffb270"
+        },
+        "digest": "b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba",
+        "reloaded_json": {
+          "$block": "6eba38a099d17015"
+        },
+        "status": "arg_error",
+        "tool": "get_expression_grammar"
+      }
+    }
+  },
   "case_id": "omitted",
-  "observed_on": "17d650e5836486e99364ae00d36b2ed6c769e4d1",
-  "schema_version": 1,
+  "observed_on": "0000000000000000000000000000000000000000",
+  "schema_version": 2,
   "tool": "get_expression_grammar",
   "variants": [
     {
@@ -14,106 +330,23 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid value",
-            "argument": "tool argument",
-            "category": "tool_not_offered",
-            "code": "tool_not_offered",
-            "expected": "a valid value",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool argument' must be a valid value, got invalid value",
-            "schema_violations": []
+            "$block": "9148d1cde3e75818"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
-            "received": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"_redaction_status\":\"tool_not_offered\"}",
-              "digest": "19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            },
-            "settled": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"error\":\"This tool was not offered in this request. Nothing ran and nothing changed.\",\"error_code\":\"tool_not_offered\",\"repair_instruction\":\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\",\"success\":false}",
-              "digest": "b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            }
+            "$block": "b83da4b805ce8506"
           },
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "attempt": [
-              "discovery_executed",
-              "tool_not_offered"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "93049d6e790f23c6"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "57cc8e42d4f07d69"
           },
           "wire": {
-            "availability": "present",
-            "blocks": [
-              {
-                "call_id": "call_0",
-                "role": "tool",
-                "text": "{\"success\": false, \"error_code\": \"tool_not_offered\", \"error\": \"This tool was not offered in this request. Nothing ran and nothing changed.\", \"repair_instruction\": \"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\"}"
-              }
-            ],
-            "next_provider_request_count": 1,
-            "sdk_is_error": null,
-            "strict_stamp": null,
-            "wire_conformant": null
+            "$block": "3ceaa807e5144f5f"
           }
         }
       ],
@@ -129,106 +362,23 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid value",
-            "argument": "tool argument",
-            "category": "tool_not_offered",
-            "code": "tool_not_offered",
-            "expected": "a valid value",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool argument' must be a valid value, got invalid value",
-            "schema_violations": []
+            "$block": "9148d1cde3e75818"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
-            "received": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"_redaction_status\":\"tool_not_offered\"}",
-              "digest": "19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            },
-            "settled": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"error\":\"This tool was not offered in this request. Nothing ran and nothing changed.\",\"error_code\":\"tool_not_offered\",\"repair_instruction\":\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\",\"success\":false}",
-              "digest": "b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            }
+            "$block": "b83da4b805ce8506"
           },
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "attempt": [
-              "discovery_executed",
-              "tool_not_offered"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "93049d6e790f23c6"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "57cc8e42d4f07d69"
           },
           "wire": {
-            "availability": "present",
-            "blocks": [
-              {
-                "call_id": "call_0",
-                "role": "tool",
-                "text": "{\"success\": false, \"error_code\": \"tool_not_offered\", \"error\": \"This tool was not offered in this request. Nothing ran and nothing changed.\", \"repair_instruction\": \"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\"}"
-              }
-            ],
-            "next_provider_request_count": 1,
-            "sdk_is_error": null,
-            "strict_stamp": null,
-            "wire_conformant": null
+            "$block": "3ceaa807e5144f5f"
           }
         }
       ],
@@ -244,106 +394,23 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid value",
-            "argument": "tool argument",
-            "category": "tool_not_offered",
-            "code": "tool_not_offered",
-            "expected": "a valid value",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool argument' must be a valid value, got invalid value",
-            "schema_violations": []
+            "$block": "9148d1cde3e75818"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
-            "received": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"_redaction_status\":\"tool_not_offered\"}",
-              "digest": "19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            },
-            "settled": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"error\":\"This tool was not offered in this request. Nothing ran and nothing changed.\",\"error_code\":\"tool_not_offered\",\"repair_instruction\":\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\",\"success\":false}",
-              "digest": "b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            }
+            "$block": "b83da4b805ce8506"
           },
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "attempt": [
-              "discovery_executed",
-              "tool_not_offered"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "65a6cad6dd5d52c1"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "57cc8e42d4f07d69"
           },
           "wire": {
-            "availability": "present",
-            "blocks": [
-              {
-                "call_id": "call_0",
-                "role": "tool",
-                "text": "{\"success\": false, \"error_code\": \"tool_not_offered\", \"error\": \"This tool was not offered in this request. Nothing ran and nothing changed.\", \"repair_instruction\": \"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\"}"
-              }
-            ],
-            "next_provider_request_count": 1,
-            "sdk_is_error": null,
-            "strict_stamp": null,
-            "wire_conformant": null
+            "$block": "3ceaa807e5144f5f"
           }
         }
       ],
@@ -359,106 +426,23 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid value",
-            "argument": "tool argument",
-            "category": "tool_not_offered",
-            "code": "tool_not_offered",
-            "expected": "a valid value",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool argument' must be a valid value, got invalid value",
-            "schema_violations": []
+            "$block": "9148d1cde3e75818"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
-            "received": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"_redaction_status\":\"tool_not_offered\"}",
-              "digest": "19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            },
-            "settled": {
-              "availability": "present",
-              "call_id": "call_0",
-              "canonical": "{\"error\":\"This tool was not offered in this request. Nothing ran and nothing changed.\",\"error_code\":\"tool_not_offered\",\"repair_instruction\":\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\",\"success\":false}",
-              "digest": "b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba",
-              "reloaded_json": "{\"actor\":\"planner-user\",\"arguments_canonical\":\"{\\\"_redaction_status\\\":\\\"tool_not_offered\\\"}\",\"arguments_hash\":\"19736fe0658b5b65cdc68a80f9af15ac76a22fd5b54dc2948e831e5a234d0def\",\"cache_hit\":false,\"error_category\":\"tool_not_offered\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool argument' must be a valid value, got invalid value\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"This tool was not offered in this request. Nothing ran and nothing changed.\\\",\\\"error_code\\\":\\\"tool_not_offered\\\",\\\"repair_instruction\\\":\\\"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\\\",\\\"success\\\":false}\",\"result_hash\":\"b5d44a09dcba032ce2aaf47aba580e58d7cec58e5c5c6088754818bbddde5fba\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":1,\"wire_conformant\":null}",
-              "status": "arg_error",
-              "tool": "get_expression_grammar"
-            }
+            "$block": "b83da4b805ce8506"
           },
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "attempt": [
-              "discovery_executed",
-              "tool_not_offered"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "65a6cad6dd5d52c1"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "57cc8e42d4f07d69"
           },
           "wire": {
-            "availability": "present",
-            "blocks": [
-              {
-                "call_id": "call_0",
-                "role": "tool",
-                "text": "{\"success\": false, \"error_code\": \"tool_not_offered\", \"error\": \"This tool was not offered in this request. Nothing ran and nothing changed.\", \"repair_instruction\": \"Call only a tool offered in this request: diff_pipeline, explain_validation_error, get_audit_info, get_pipeline_state, get_plugin_assistance, get_plugin_schema, list_models, list_sinks, list_sources, list_transforms, preview_pipeline, get_blob_content, read_attachment, get_blob_metadata, inspect_source, list_blobs, list_composer_blobs, list_secret_refs, validate_secret_ref, handoff_to_user, restore_parked_graph, emit_pipeline_proposal.\"}"
-              }
-            ],
-            "next_provider_request_count": 1,
-            "sdk_is_error": null,
-            "strict_stamp": null,
-            "wire_conformant": null
+            "$block": "3ceaa807e5144f5f"
           }
         }
       ],

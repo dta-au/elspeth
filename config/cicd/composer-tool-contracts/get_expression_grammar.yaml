@@ -136,19 +136,32 @@ cases:
       - variants: [mcp]
         calls:
           - {leaves_out: arguments, outcome: admitted}
+  - id: text-arguments
+    recipe: observe_case
+    runs:
+      - variants: [mcp]
+        calls:
+          - {sends: '"{}"', outcome: refused, code: '-32602'}
+  - id: number-arguments
+    recipe: observe_case
+    runs:
+      - variants: [mcp]
+        calls:
+          - {sends: '7', outcome: refused, code: '-32602'}
 claims:
-  - id: arguments.none
+  - id: arguments.empty_object
     kind: arguments
     basis:
       kind: implementation
     rule: >-
       The tool takes no arguments. It admits an empty object and refuses a call that names an argument, or
       whose arguments are not an object. Over MCP a request that sends null for the arguments, or leaves them
-      out, counts as one with an empty object. A strict provider sends the one marker that stands for a call
-      without arguments, and nothing beside it. On the Web and in the planner the record of a call says
-      whether the call kept the form that was offered. Two calls have no such note: one outside the offer,
-      whose form nobody reads, and in the planner one whose arguments are not an object, of which no record is
-      kept.
+      out, counts as one with an empty object. On the strict wire the server admits only the one marker that
+      stands for a call without arguments, and nothing beside it. On the Web and in the planner the record of
+      a call says whether the call kept the form that was offered. A call outside the offer has no such note,
+      because nobody reads its form. Neither has a Web call whose arguments are no readable JSON:
+      tests/unit/web/composer/tool_dictionary/test_q1b_framing.py::test_identifiable_framing. In the planner
+      no record is kept of a call whose arguments are not an object.
     implementation_owners:
       - module: elspeth.web.composer.tools._common
         qualname: EmptyToolArgumentsModel
@@ -161,7 +174,7 @@ claims:
     assertion: constraint
     replaces:
       - namespace: get_expression_grammar
-        claim_id: qualification.complete
+        claim_id: arguments.none
     constraints:
       - layers: [semantic, model, wire.none, wire.openai_strict]
         at: [/additionalProperties, /type]
@@ -191,32 +204,40 @@ claims:
     assertion: marker_is_an_argument
     cases:
       - id: true-marker
-  - id: arguments.unchanged
+  - id: arguments.admitted_empty
     kind: arguments
     basis:
       kind: implementation
     rule: >-
-      The tool receives an empty object on every path. The strict marker never reaches it.
+      Each admitted call is admitted with an empty object, on every path. The strict marker never reaches the
+      tool.
     implementation_owner:
       module: elspeth.web.composer.tools._dispatch
       qualname: execute_tool
     assertion: admitted_unchanged
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: arguments.unchanged
     cases:
       - id: read
       - id: root-repair
       - id: repeat
-  - id: refusal.arguments
+  - id: refusal.answered
     kind: refusal
     basis:
       kind: implementation
     rule: >-
-      A call with an argument, or whose arguments are not an object, is refused before the tool runs. The
-      answer says that the call failed, names one stable code and the reason, and returns nothing of the
-      reference.
+      A call with an argument, or whose arguments are not an object, is refused before the tool runs. Where
+      the call is answered, the answer says that the call failed, names one stable code and the reason, and
+      has nothing else but what helps to repair the call. A Python caller gets the same as an exception or as
+      a result, as it asked. An array is not answered as a call in the planner and over MCP.
     implementation_owner:
       module: elspeth.web.composer.tools._dispatch
       qualname: require_schema_valid_arguments
     assertion: argument_refusal
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: refusal.arguments
     cases:
       - id: extra
       - id: root-repair
@@ -232,27 +253,34 @@ claims:
               that.
           - variants: [mcp]
             reason: >-
-              The protocol library answers it. The claim refusal.mcp_frame holds that.
-  - id: effects.none
+              The protocol library answers it. The claim refusal.mcp_not_an_object holds that.
+  - id: effects.whole_store
     kind: effects
     basis:
       kind: implementation
     rule: >-
-      No call changes the draft, a proposal, a file or a review, whether it is answered or refused. The Web
-      and the planner keep the last three in the session store. The session of their runs holds one of each,
-      and each run compares their number and their content before and after each call. A plain Python call and
-      the MCP server have no such store.
+      No call changes the saved draft, a proposal, a file, a review or a request to approve a run, whether it
+      is answered or refused. On the Web and in the planner each run compares the whole session store before
+      and after each call, and starts with one of each of these five. A refused call on the Web leaves one
+      entry in the session's list of refused calls. Beside that only what every turn writes changes: its
+      messages, the time of the session's last change, and what its requests to a model cost. A table that is
+      empty in the runs shows nothing, and this test lists them:
+      tests/unit/web/composer/tool_dictionary/test_session_store.py::test_every_table_is_shown_or_listed_as_not_shown.
+      For a plain Python call and over MCP nobody counts these. There only the draft is compared.
     implementation_owner:
       module: elspeth.web.composer.tools.generation
       qualname: _handle_get_expression_grammar
     assertion: reads_only
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: effects.none
     cases:
       - id: read
       - id: extra
       - id: array
       - id: repeat
       - id: root-repair
-  - id: result.reference
+  - id: result.full_reference
     kind: result
     basis:
       kind: implementation
@@ -260,13 +288,16 @@ claims:
         The result carries the full reference text under `grammar`.
     rule: >-
       The result holds the complete expression reference under grammar and nothing else. The rest of the
-      envelope describes the unchanged draft. Each sentence of the reference is shown by the expression
-      language that the pipeline runs:
+      envelope describes the unchanged draft. Each sentence of the reference has at least one example that the
+      code of the pipeline fulfils:
       tests/unit/web/composer/tool_dictionary/test_reference_sentences.py::test_every_sentence_of_the_reference_is_shown_by_the_language.
     implementation_owner:
       module: elspeth.web.composer.tools.generation
       qualname: get_expression_grammar
     assertion: reference_returned
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: result.reference
     cases:
       - id: read
   - id: result.decided
@@ -282,21 +313,23 @@ claims:
     assertion: read_decides_nothing
     cases:
       - id: read
-  - id: result.no_change_keys
+  - id: result.nothing_of_a_change
     kind: result
     basis:
       kind: implementation
     rule: >-
       A read touches no step, so that affected_nodes is empty and the result has no applied_component,
-      validation_delta or runtime_preflight. Its shared constructor sets no hint, so that the result has no
-      post_call_hints.
+      validation_delta or runtime_preflight. The result has no post_call_hints.
     implementation_owner:
       module: elspeth.web.composer.tools._common
       qualname: _discovery_result
     assertion: read_fills_no_change_keys
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: result.no_change_keys
     cases:
       - id: read
-  - id: result.envelope
+  - id: result.recorded_envelope
     kind: result
     basis:
       kind: ruling
@@ -305,27 +338,40 @@ claims:
         Paraphrase: a tool takes the same arguments on every path, and what it returns, its hints above all,
         is the same on every path, too.
     rule: >-
-      Each path shows every key of the recorded result with its value. Of a hint the model gets the text
-      alone, and the draft itself is not part of what is compared.
+      Each path that keeps a record shows every key of the recorded result with its value. Over MCP the draft
+      is one of these keys. The other paths do not send it. A plain Python call has no record, and its
+      validation is that of the draft. Of a hint the model gets the text alone. This tool has none, so that
+      three tests show it with a filled result:
+      tests/unit/web/composer/tool_dictionary/test_carried_envelope.py::test_web_shows_the_filled_envelope_unchanged,
+      tests/unit/web/composer/tool_dictionary/test_carried_envelope.py::test_planner_shows_the_filled_envelope_unchanged
+      and
+      tests/unit/web/composer/tool_dictionary/test_carried_envelope.py::test_mcp_shows_the_filled_envelope_and_draft_unchanged.
     implementation_owner:
       module: elspeth.web.composer.tools._common
       qualname: ToolResult
       selector: [to_dict]
     assertion: carried_unchanged
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: result.envelope
     cases:
       - id: read
-  - id: evidence.call
+  - id: evidence.tool_record
     kind: evidence
     basis:
       kind: implementation
     rule: >-
-      Every audited call that reaches the server as a call leaves one record with its arguments, its outcome
-      and the version of the draft. A call that ran keeps the arguments that the tool received. A refused call
-      keeps them as they were sent, an array under _decoded_non_object. Where they broke the strict wire, or
-      came over MCP, a marker stands in their place: with the number of the fields in the planner and over
-      MCP, without it on the Web. Of a call outside the offer the record keeps the marker tool_not_offered
-      alone. No record is written of a call whose arguments are not an object in the planner and over MCP, nor
-      of a plain Python call.
+      Every audited call that reaches the server as a call leaves one tool record with its arguments, its
+      outcome and the version of the draft before it. A call that ran also has the version after it. The Web
+      and the planner keep the call once more in a private row. A call that ran keeps the arguments that the
+      tool received. A refused call keeps them as they were sent, an array under _decoded_non_object. Where
+      they broke the strict wire, or came over MCP, a marker stands in their place: with the number of the
+      fields in the planner and over MCP, without it on the Web. The private row keeps what was sent. A Web
+      call whose arguments are no JSON keeps the text under _unparseable_arguments, and one that nests too
+      deep leaves the marker:
+      tests/unit/web/composer/tool_dictionary/test_q1b_framing.py::test_identifiable_framing. Of a call
+      outside the offer the record keeps the marker tool_not_offered alone. No record is written of a call
+      whose arguments are not an object in the planner and over MCP, nor of a plain Python call.
     implementation_owners:
       - module: elspeth.web.composer.audit
         qualname: finish_success
@@ -336,6 +382,9 @@ claims:
         part: >-
           The record of a refused call.
     assertion: recorded
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: evidence.call
     cases:
       - id: read
       - id: extra
@@ -345,16 +394,16 @@ claims:
             reason: >-
               No record is written of such a call. The rule says so, and the checker refuses a run that has
               one.
-  - id: evidence.attempt
+  - id: evidence.attempt_information
     kind: evidence
     basis:
       kind: implementation
     rule: >-
-      The planner's record of its attempt, and that of the senior model's, names what a call asked for as soon
-      as the wire form of the call could be read, also if the tool then refuses the call. Of a call that could
-      not be read it names nothing. A call brings no new information, because the request carries the
-      reference already. Only the case of the repeated read arranges a request without it, and there the first
-      read brings it.
+      The planner's record of its attempt, and that of the senior model's, lists the information that a call
+      asked for as soon as the wire form of the call could be read, also if the tool then refuses the call. Of
+      a call that could not be read that list is empty. If the call broke the strict wire, the record still
+      names the tool. A call brings no new information, because the request carries the reference already.
+      Only the case of the repeated read arranges a request without it, and there the first read brings it.
     implementation_owners:
       - module: elspeth.web.composer.pipeline_planner
         qualname: planner_discovery_information_keys
@@ -365,6 +414,9 @@ claims:
         part: >-
           The class of information that the tool stands for.
     assertion: attempt_recorded
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: evidence.attempt
     cases:
       - id: read
         silent:
@@ -391,7 +443,7 @@ claims:
           - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
             reason: >-
               Only the planner keeps a record of its attempts.
-  - id: evidence.attempt_unread
+  - id: evidence.attempt_unread_frames
     kind: evidence
     basis:
       kind: implementation
@@ -409,6 +461,9 @@ claims:
         part: >-
           The codes that such a record may carry.
     assertion: attempt_says_unread
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: evidence.attempt_unread
     cases:
       - id: extra
         silent:
@@ -417,7 +472,7 @@ claims:
               Only the planner keeps a record of its attempts.
           - variants: [planner.none, senior.none]
             reason: >-
-              The form of this call is right on the plain wire, so that it could be read.
+              On the plain wire this call can be read. The tool's schema refuses it.
       - id: false-marker
         silent:
           - variants: [web.none, web.openai_strict]
@@ -425,7 +480,7 @@ claims:
               Only the planner keeps a record of its attempts.
           - variants: [planner.none, senior.none]
             reason: >-
-              The form of this call is right on the plain wire, so that it could be read.
+              On the plain wire this call can be read. The tool's schema refuses it.
       - id: array
         silent:
           - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, mcp]
@@ -468,17 +523,20 @@ claims:
           - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery]
             reason: >-
               A Python caller names the tool. There is no list to choose from.
-  - id: reach.never_proposed
+  - id: reach.nothing_to_approve
     kind: reach
     basis:
       kind: implementation
     rule: >-
-      The tool is answered in its turn, also while the user approves each change. It never waits for approval,
-      so that no approval can replay it.
+      The tool is answered in its turn, also while the user approves each change. A read leaves no proposal,
+      so that there is nothing to approve.
     implementation_owner:
       module: elspeth.web.composer.tool_batch
       qualname: run_tool_batch
     assertion: never_proposed
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: reach.never_proposed
     cases:
       - id: read
         silent:
@@ -515,7 +573,7 @@ claims:
     assertion: reference_is_taught
     cases:
       - id: read
-  - id: refusal.instruction
+  - id: refusal.instruction_admitted
     kind: refusal
     basis:
       kind: ruling
@@ -525,30 +583,39 @@ claims:
         be a bad idea teaches the model to ignore the next one.
     rule: >-
       A refusal may say which call to make instead. That call, made word for word, is admitted on the same
-      path. For a call outside the offer two tests hold it, not a run:
+      path, on the Web, in the planner and over MCP. For a call outside the offer two tests hold it for one of
+      the listed tools each:
       tests/unit/web/composer/test_tool_offer.py::test_loop_runs_a_tool_that_the_refusal_names and
       tests/unit/web/composer/test_tool_offer.py::test_planner_runs_a_tool_that_the_refusal_names.
     implementation_owner:
       module: elspeth.web.composer.tool_error_payloads
       qualname: arg_error_payload
     assertion: instruction_followed
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: refusal.instruction
     cases:
       - id: root-repair
-  - id: refusal.mcp_frame
+  - id: refusal.mcp_not_an_object
     kind: refusal
     basis:
       kind: implementation
     rule: >-
-      Over MCP a call whose arguments are not an object never becomes a tool call. The protocol library
-      answers it with its own code -32602. Nothing runs and nothing is recorded, and the next call of the
-      session is recorded as ever.
+      Over MCP a call whose arguments are an array, a text or a number never becomes a tool call. The protocol
+      library answers it with its own code -32602. Nothing runs and nothing is recorded, and the next call of
+      the session is recorded as ever.
     implementation_owner:
       module: elspeth.composer_mcp.server
       qualname: create_server
     assertion: refused_by_the_protocol
+    replaces:
+      - namespace: get_expression_grammar
+        claim_id: refusal.mcp_frame
     cases:
       - id: array
         silent:
           - variants: [direct.default, direct.schema-raising, direct.schema-returning, direct.audited, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, senior.none, senior.openai_strict]
             reason: >-
               The claim speaks of MCP alone.
+      - id: text-arguments
+      - id: number-arguments

@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
-from itertools import count
+from itertools import count, pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -24,13 +24,14 @@ from elspeth.contracts.composer_audit import (
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer import audit, tool_batch
 from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, Lifecycle, Reach, SurfaceCapability, SurfaceKey, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
@@ -49,10 +50,9 @@ from tests.unit.web.composer.conftest import build_test_sessions_service
 from tests.unit.web.composer.test_compose_loop_persistence import _patch_auto_commit_preferences, _tool_batch_response
 from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_assistant_entries, _settings_for
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
-from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
-from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
+from tests.unit.web.composer.tool_dictionary.drafts import draft_of
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
@@ -68,8 +68,17 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireBlock,
     WireObservation,
     capture_step,
+    made,
 )
-from tests.unit.web.composer.tool_dictionary.session_store import SAVED_DRAFT, Holdings, counted, fill, held
+from tests.unit.web.composer.tool_dictionary.session_store import (
+    SAVED_DRAFT,
+    Holdings,
+    counted,
+    fill,
+    held,
+    record_retired_approvals,
+    stored_draft,
+)
 from tests.unit.web.conftest import _make_session
 
 _STRICT = ToolContractDialect.OPENAI_STRICT
@@ -233,8 +242,6 @@ class WebStep:
             resources=self.resources,
             evidence=EvidenceObservation(
                 Receipt(inv.arguments_canonical, inv.arguments_hash, inv),
-                Missing.ABSENT,
-                Missing.NOT_APPLICABLE,
                 Receipt(inv.result_canonical, inv.result_hash, inv),
             ),
         )
@@ -265,32 +272,23 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
         _make_session(connection, session_id=sid, user_id="test-user")
         grant_test_pipeline_user(connection, identity_id="test-user")
         seed_session_operation_fence(connection, sid, owner_instance_id=sessions.session_operation_owner_instance_id)
+    retired = record_retired_approvals(sessions)
     composer = ComposerServiceImpl.for_trained_operator(catalog=_mock_catalog(), settings=settings, sessions_service=sessions)
     assert composer._planner_dialect is dialect
-    if name == "inspect_prompt_targets":
-        before = _amended_approved_state(literal_prefix="Ω ")
-    else:
-        draft = _stage1_valid_preview_state()
-        source = draft.sources["source"]
-        (sink,) = draft.outputs
-        before = replace(
-            draft,
-            sources={"source": replace(source, options={**source.options, "path": f"/data/blobs/{sid}/input.csv"})},
-            outputs=(replace(sink, options={**sink.options, "path": f"/data/outputs/{sid}/out.csv"}),),
-            metadata=PipelineMetadata(name="Orders", description="Saved description"),
-        )
     requests: list[dict[str, Any]] = []
     batches: list[tuple[CompositionState, _DispatchOutcome]] = []
     outcomes: list[ToolResult | ToolArgumentError | RefusedFrameObservation] = []
     admissions: dict[int, str] = {}
     ids = tuple(f"call_{index}" for index in range(len(cases)))
     holdings: list[Holdings] = []
+    drafts: list[CompositionState] = []
 
     async def completion(**kwargs: Any) -> Any:
         index = len(requests)
         requests.append(deepcopy({"messages": kwargs["messages"], "tools": kwargs["tools"]}))
         with sessions._engine.connect() as connection:
-            holdings.append(held(connection, sid, data_dir))
+            holdings.append(held(connection, data_dir))
+        drafts.append(await stored_draft(sessions, session_id))
         if index >= len(cases):
             assert index <= len(cases) + 2, kwargs["messages"][-1]
             return _make_llm_response(content="Done.")
@@ -348,7 +346,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
         outcomes.append(actual)
         return actual
 
-    with pytest.MonkeyPatch.context() as patch:
+    with pytest.MonkeyPatch.context() as patch, made(ComposerPlannerAttempt) as attempts:
         # Deterministic clock inputs only for the invocation recorder, leaving leases on real time.
         ticks = count(0, 1_000_000)
         patch.setattr(audit, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 1, 1, tzinfo=UTC).astimezone(tz)))
@@ -363,7 +361,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
         _observe_schema_rejection(patch, outcomes)
         patch.setattr(tool_batch, "decode_wire_arguments", observe_decode)
         async with acquire_compose_context(sessions, session_id) as context:
-            head = await fill(sessions, sessions._engine, session_id, data_dir, context, before)
+            before = await fill(sessions, sessions._engine, session_id, data_dir, context, draft_of(ref.case_id, ref.variant_id))
             if surface.lifecycle is Lifecycle.STAGE:
                 changed = await sessions.update_composer_preferences(
                     session_id, trust_mode="explicit_approve", density_default="high", actor="test-user"
@@ -377,15 +375,20 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
                 [],
                 before,
                 session_id=sid,
-                current_state_id=head,
+                current_state_id=str(SAVED_DRAFT),
                 user_message_id=str(message.id),
                 session_operation_context=context,
             )
 
-    # The open review makes the product ask once more before the turn ends. That is after the last recorded call.
-    assert len(requests) > len(ids)
+    # An open review makes the product ask once more before the turn ends. That is after the last recorded call.
+    assert len(requests) > len(ids) and not attempts
+    # Only the first new version of a complete draft finds a request for approval that is still open.
+    edited = any(one.version != other.version for one, other in pairwise(drafts))
+    assert len(retired) == (1 if edited and before.outputs else 0)
     assert len(outcomes) == len(batches) == len(ids)
     assert batches[0][0] == before and batches[-1][1].state == result.state
+    # The turn works on a copy of the draft. The store has the same one before and after each call.
+    assert drafts[: len(ids) + 1] == [batches[0][0], *(dispatch.state for _, dispatch in batches)]
     rows = await sessions.get_messages(session_id, limit=None)
     evidence = [ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=sid) for row in _private_rows(rows)]
     stored = [item for item in evidence if item.status != "provider_request"]
@@ -417,7 +420,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
                 invocation,
                 stored[index],
                 wire,
-                counted(holdings[index], holdings[index + 1]),
+                counted(holdings[index], holdings[index + 1], information=Missing.ABSENT, attempt=Missing.ABSENT),
             )
         )
     if name == "set_metadata" and cases[-1] in _EDITS:
@@ -495,7 +498,6 @@ def assert_web_meaning(run: WebExecution) -> None:
         assert inv.tool_call_id == f"call_{index}" and inv.tool_name == name
         assert inv.version_before == step.before.version
         assert step.before == (run.steps[index - 1].after if index else run.steps[0].before)
-        assert step.resources.pending_proposals == (1, 1)
         # The wire schema cannot say that a name is not blank. The tool's own model refuses such a name.
         conformant = expected == "blank-name" or not (_refused(name, expected) or expected in UNCONFORMING)
         assert step.wire.wire_conformant is conformant

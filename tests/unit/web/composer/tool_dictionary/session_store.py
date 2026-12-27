@@ -1,11 +1,13 @@
-"""What a session keeps beside its draft: proposals, files and reviews.
+"""Everything that a session keeps in its store, before and after a call.
 
-A run that is said to change none of it starts with one of each, and compares what they contain. A count alone would miss
-a proposal that was decided, a file that was overwritten or a review that was answered.
+The tables come from the live schema, so that a new one is watched from its first day. A run that is said to leave
+something alone starts with a row of it, and compares what the row contains. A count alone would miss a proposal that was
+decided, a file that was overwritten or a review that was answered.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -15,58 +17,76 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Connection, Engine, Table, func, insert, select
+from sqlalchemy import Connection, Engine, insert, select
 
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.coordination.approval_authority import ApprovalSupersession
+from elspeth.web.coordination.repository import _SessionOperationAuthorityRepository
 from elspeth.web.sessions import service
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.graph_recovery import checkpoint_data
-from elspeth.web.sessions.models import blobs_table, composition_proposals_table, interpretation_events_table
+from elspeth.web.sessions.models import (
+    approvals_table,
+    blobs_table,
+    composition_proposals_table,
+    interpretation_events_table,
+    metadata,
+)
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.fixtures.identities import ensure_test_identity
+from tests.unit.web.composer.tool_dictionary.drafts import REVIEWED_TERM, STEP
 from tests.unit.web.composer.tool_dictionary.observations import ResourceObservation
 
-_TABLES = (composition_proposals_table, blobs_table, interpretation_events_table)
+# The files of a session lie beside its tables. They are compared like one more table.
+STORED_FILES = "stored_files"
+TABLES = (*sorted(metadata.tables), STORED_FILES)
 _MADE = datetime(2026, 1, 1, tzinfo=UTC)
 SAVED_DRAFT = UUID(int=10, version=4)
 _FILE = b"order,total\n1,9.50\n"
+_APPROVER = "test-approver"
 
 
 @dataclass(frozen=True, slots=True)
 class Holdings:
-    """How many proposals, files and reviews a session has, and everything that the whole store has of each."""
+    """How many rows each table of the whole store has, and what they contain."""
 
-    counts: tuple[int, int, int]
-    contents: tuple[str, str, str]
-
-
-def _files(folder: Path) -> list[tuple[str, str]]:
-    return sorted((str(path.relative_to(folder)), sha256(path.read_bytes()).hexdigest()) for path in folder.rglob("*") if path.is_file())
+    rows: Mapping[str, int]
+    contents: Mapping[str, str]
 
 
-def held(connection: Connection, session_id: str, data_dir: Path) -> Holdings:
-    def count(table: Table) -> int:
-        return int(connection.execute(select(func.count()).select_from(table).where(table.c.session_id == session_id)).scalar_one())
+def _files(folder: Path) -> list[str]:
+    return sorted(
+        repr((str(path.relative_to(folder)), sha256(path.read_bytes()).hexdigest())) for path in folder.rglob("*") if path.is_file()
+    )
 
-    def content(table: Table) -> str:
-        return repr([tuple(row) for row in connection.execute(select(table).order_by(table.c.id))])
 
-    proposals, blobs, reviews = _TABLES
-    stored = content(blobs) + repr(_files(data_dir / "blobs"))
-    return Holdings((count(proposals), count(blobs), count(reviews)), (content(proposals), stored, content(reviews)))
+def held(connection: Connection, data_dir: Path) -> Holdings:
+    found = {name: sorted(repr(tuple(row)) for row in connection.execute(select(table))) for name, table in metadata.tables.items()}
+    found[STORED_FILES] = _files(data_dir / "blobs")
+    return Holdings({name: len(rows) for name, rows in found.items()}, {name: repr(rows) for name, rows in found.items()})
 
 
 def counted(before: Holdings, after: Holdings, **attempt: Any) -> ResourceObservation:
-    proposals, files, reviews = zip(before.counts, after.counts, strict=True)
-    names = ("pending_proposals", "blob_writes", "review_writes")
-    changed = tuple(name for name, one, other in zip(names, before.contents, after.contents, strict=True) if one != other)
-    return ResourceObservation(proposals, files, reviews, changed=changed, **attempt)
+    """What the call could have changed, and what it changed. A table without a row before the call shows nothing."""
+    return ResourceObservation(
+        held=tuple(name for name in TABLES if before.rows[name]),
+        changed=tuple((name, before.rows[name], after.rows[name]) for name in TABLES if before.contents[name] != after.contents[name]),
+        **attempt,
+    )
+
+
+async def stored_draft(sessions: SessionServiceImpl, session_id: UUID) -> CompositionState:
+    """The draft as the store has it now."""
+    record = await sessions.get_current_state(session_id)
+    assert record is not None
+    return state_from_record(record)
 
 
 async def fill(
     sessions: SessionServiceImpl, engine: Engine, session_id: UUID, data_dir: Path, context: Any, draft: CompositionState
-) -> str:
-    """Give the session its draft, one waiting proposal, one file and one open review. Returns the name of the saved draft."""
-    sid = str(session_id)
+) -> CompositionState:
+    """Give the session its draft, and a row of each thing that a call might change beside it. Returns the saved draft."""
     with pytest.MonkeyPatch.context() as patch:
         # A read may name the saved draft in its answer, so that each run has to save it under the same name.
         patch.setattr(service, "uuid", SimpleNamespace(uuid4=lambda: SAVED_DRAFT, UUID=UUID))
@@ -74,65 +94,110 @@ async def fill(
             session_id, checkpoint_data(draft), provenance="session_seed", session_operation_context=context
         )
     assert state.id == SAVED_DRAFT
+    with engine.begin() as connection:
+        add_waiting_proposal(connection, str(session_id))
+        add_rows(connection, engine, str(session_id), str(state.id), data_dir, finished=bool(draft.outputs))
+    return state_from_record(state)
+
+
+def record_retired_approvals(sessions: SessionServiceImpl) -> list[ApprovalSupersession]:
+    """A new version of the draft retires an open request for approval. The product refuses that if nobody records it."""
+    retired: list[ApprovalSupersession] = []
+    authority = sessions.session_operation_authority
+    assert isinstance(authority, _SessionOperationAuthorityRepository)
+    sessions._approval_supersession_recorder = authority._approval_supersession_recorder = retired.append
+    return retired
+
+
+def add_waiting_proposal(connection: Connection, session_id: str) -> None:
+    connection.execute(
+        insert(composition_proposals_table).values(
+            id=str(UUID(int=12, version=4)),
+            session_id=session_id,
+            tool_call_id="call_earlier_edit",
+            tool_name="set_metadata",
+            status="pending",
+            summary="Name the pipeline",
+            rationale="Requested earlier",
+            affects=["metadata"],
+            arguments_json={"patch": {"name": "Earlier"}},
+            arguments_redacted_json={"patch": {"name": "Earlier"}},
+            created_at=_MADE,
+            updated_at=_MADE,
+        )
+    )
+
+
+def add_rows(connection: Connection, engine: Engine, session_id: str, state_id: str, data_dir: Path, *, finished: bool) -> None:
+    """One file, one review of the draft's step and one request to approve a run.
+
+    Only a finished draft can wait for the approval of a run, and only an unfinished one has an open review.
+    """
     name = "orders.csv"
     blob_id = str(UUID(int=11, version=4))
-    path = BlobServiceImpl(engine, data_dir)._storage_path(sid, blob_id, name)
+    path = BlobServiceImpl(engine, data_dir)._storage_path(session_id, blob_id, name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(_FILE)
-    with engine.begin() as connection:
-        connection.execute(
-            insert(blobs_table).values(
-                id=blob_id,
-                session_id=sid,
-                filename=name,
-                mime_type="text/csv",
-                size_bytes=len(_FILE),
-                content_hash=sha256(_FILE).hexdigest(),
-                storage_path=str(path),
-                created_at=_MADE,
-                created_by="user",
-                status="ready",
-            )
+    connection.execute(
+        insert(blobs_table).values(
+            id=blob_id,
+            session_id=session_id,
+            filename=name,
+            mime_type="text/csv",
+            size_bytes=len(_FILE),
+            content_hash=sha256(_FILE).hexdigest(),
+            storage_path=str(path),
+            created_at=_MADE,
+            created_by="user",
+            status="ready",
         )
-        connection.execute(
-            insert(composition_proposals_table).values(
-                id=str(UUID(int=12, version=4)),
-                session_id=sid,
-                tool_call_id="call_earlier_edit",
-                tool_name="set_metadata",
-                status="pending",
-                summary="Name the pipeline",
-                rationale="Requested earlier",
-                affects=["metadata"],
-                arguments_json={"patch": {"name": "Earlier"}},
-                arguments_redacted_json={"patch": {"name": "Earlier"}},
-                created_at=_MADE,
-                updated_at=_MADE,
-            )
+    )
+    connection.execute(
+        insert(interpretation_events_table).values(
+            id=str(UUID(int=13, version=4)),
+            session_id=session_id,
+            composition_state_id=state_id,
+            affected_node_id=STEP,
+            tool_call_id="call_earlier_review",
+            user_term=REVIEWED_TERM,
+            kind="vague_term",
+            llm_draft="everyone",
+            accepted_value="new users" if finished else None,
+            choice="amended" if finished else "pending",
+            created_at=_MADE,
+            resolved_at=_MADE if finished else None,
+            actor="composer-llm",
+            model_identifier="test/model",
+            model_version="1",
+            provider="test",
+            composer_skill_hash="a" * 64,
+            arguments_hash=None,
+            hash_domain_version=None,
+            interpretation_source="user_approved",
+            surface_origin="composer_llm",
         )
-        connection.execute(
-            insert(interpretation_events_table).values(
-                id=str(UUID(int=13, version=4)),
-                session_id=sid,
-                composition_state_id=str(state.id),
-                affected_node_id="rate",
-                tool_call_id="call_earlier_review",
-                user_term="good",
-                kind="vague_term",
-                llm_draft="A score above 0.8.",
-                accepted_value=None,
-                choice="pending",
-                created_at=_MADE,
-                resolved_at=None,
-                actor="composer-llm",
-                model_identifier="test/model",
-                model_version="1",
-                provider="test",
-                composer_skill_hash="a" * 64,
-                arguments_hash=None,
-                hash_domain_version=None,
-                interpretation_source="user_approved",
-                surface_origin="composer_llm",
-            )
+    )
+    author = connection.execute(
+        select(metadata.tables["sessions"].c.user_id).where(metadata.tables["sessions"].c.id == session_id)
+    ).scalar_one()
+    ensure_test_identity(connection, identity_id=_APPROVER)
+    connection.execute(
+        insert(approvals_table).values(
+            approval_id=str(UUID(int=14, version=4)),
+            session_id=session_id,
+            state_id=state_id,
+            binding_json={
+                "config_hash": "a" * 64,
+                "canonical_version": "1",
+                "runtime_val_manifest_sha256": "a" * 64,
+                "openrouter_catalog_sha256": "a" * 64,
+                "binding_generation_fingerprint": "a" * 64,
+                "policy_hash": "a" * 64,
+            },
+            requested_by_identity_id=author,
+            approver_identity_id=_APPROVER,
+            requested_at=_MADE,
+            decided_at=None if finished else _MADE,
+            decision=None if finished else "superseded",
         )
-    return str(state.id)
+    )

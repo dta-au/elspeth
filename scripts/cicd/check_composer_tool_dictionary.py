@@ -327,9 +327,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root: Path = args.root.resolve()
     sys.path.insert(0, str(root))
-    from tests.unit.web.composer.tool_dictionary.binder import assess_entries, check_succession
+    from tests.unit.web.composer.tool_dictionary.binder import assess_entries, check_succession, runs_of_replaced_claim
     from tests.unit.web.composer.tool_dictionary.capture import audit_observations
-    from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs, decode_runs
+    from tests.unit.web.composer.tool_dictionary.evidence import approved_runs
     from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
@@ -362,16 +362,17 @@ def main(argv: list[str] | None = None) -> int:
         read_base = base_witness_reader(root, comparison.merge_base)
         by_tool = {entry.namespace: entry for entry in entries}
         for item in comparison.successions:
-            base_runs: list[Run] = []
+            recorded: dict[str, bytes] = {}
             for case in item.old.cases:
                 raw = read_base(item.tool, case.id)
                 if raw is None:
                     raise ValueError(f"replaced claim has no base observation: {item.tool.value}/{case.id}")
-                base_runs.extend(decode_runs(raw, item.tool, case.id))
+                recorded[case.id] = raw
             record = next(record for record in records if record.tool == item.tool)
             claims = by_tool[item.tool].claims
             heirs = tuple(claim for claim in claims if isinstance(claim, ReviewedClaim) and claim.id in item.new)
-            check_succession(snapshot, record, item.old, tuple(base_runs), heirs, approved_runs(root, item.tool))
+            runs = approved_runs(root, item.tool)
+            check_succession(snapshot, record, item.old, runs_of_replaced_claim(item.tool, item.old, recorded, runs), heirs, runs)
         beyond = paths_out_of_reach(entries)
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
         generated = with_block(page, render_block(records, verdicts, open_questions(entries), shared.questions, beyond))

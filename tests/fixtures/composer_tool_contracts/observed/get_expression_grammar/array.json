@@ -1,7 +1,537 @@
 {
+  "blocks": {
+    "049d539281bf922b": {
+      "$json": {
+        "actor": "composer-web:anonymous",
+        "arguments_canonical": "{\"_decoded_non_object\":[]}",
+        "arguments_hash": "a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8",
+        "cache_hit": false,
+        "error_category": "wire_not_object",
+        "error_class": "ToolArgumentError",
+        "error_message": "non-object arguments (list)",
+        "finished_at": "2026-01-01T00:00:00+00:00",
+        "latency_ms": 1,
+        "result_canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\",\"error_code\":\"wire_not_object\",\"success\":false}",
+        "result_hash": "c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66",
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "status": "arg_error",
+        "strict_sent": true,
+        "tool_call_id": "call_0",
+        "tool_name": "get_expression_grammar",
+        "version_after": null,
+        "version_before": 1,
+        "wire_conformant": false
+      }
+    },
+    "11d0cd95d207183d": {
+      "attempt": [
+        "malformed_response",
+        "malformed_response"
+      ],
+      "changed": [
+        [
+          "chat_messages",
+          2,
+          6
+        ],
+        [
+          "quota_provider_attempts",
+          1,
+          2
+        ],
+        [
+          "sessions",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger",
+          0,
+          1
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "stored_files"
+      ],
+      "information": [
+        [],
+        []
+      ]
+    },
+    "11e774fe6f2f9959": {
+      "$json": {
+        "actor": "direct-audited",
+        "arguments_canonical": "{\"_decoded_non_object\":[]}",
+        "arguments_hash": "a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8",
+        "cache_hit": false,
+        "error_category": "schema_shape",
+        "error_class": "ToolArgumentError",
+        "error_message": {
+          "$block": "f0a28e0cd6d17e98"
+        },
+        "finished_at": "2026-01-01T00:00:00+00:00",
+        "latency_ms": 1,
+        "result_canonical": {
+          "$block": "1e271724abcb0dc1"
+        },
+        "result_hash": "21931aba8e336b9015a3f2eea0bb7846a8d7bc555f76321f0dd455aaaf1d807b",
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "status": "arg_error",
+        "strict_sent": null,
+        "tool_call_id": "direct.audited",
+        "tool_name": "get_expression_grammar",
+        "version_after": null,
+        "version_before": 6,
+        "wire_conformant": null
+      }
+    },
+    "18ef6faca39c5cc8": {
+      "edges": [],
+      "metadata": {
+        "description": "Saved description",
+        "name": "Orders"
+      },
+      "nodes": {
+        "$block": "4361f4b7c2bcdca9"
+      },
+      "outputs": [],
+      "sources": {
+        "source": {
+          "on_success": "source_out",
+          "on_validation_failure": "discard",
+          "options": {
+            "path": "/data/input.csv",
+            "schema": {
+              "mode": "observed"
+            }
+          },
+          "plugin": "csv"
+        }
+      },
+      "version": 1
+    },
+    "1e271724abcb0dc1": {
+      "$json": {
+        "error": "Tool 'get_expression_grammar' arguments do not match the declared schema.",
+        "error_code": "schema_validation",
+        "success": false,
+        "validation_errors": [
+          {
+            "loc": [],
+            "msg": "Value has invalid type",
+            "type": "invalid_type"
+          }
+        ]
+      }
+    },
+    "3da73b4d87510c8b": {
+      "attempt": [
+        "malformed_response",
+        "malformed_response"
+      ],
+      "changed": [
+        [
+          "chat_messages",
+          14,
+          17
+        ],
+        [
+          "quota_provider_attempts",
+          4,
+          4
+        ],
+        [
+          "sessions",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger",
+          3,
+          4
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "token_usage_ledger",
+        "stored_files"
+      ],
+      "information": [
+        [],
+        []
+      ]
+    },
+    "4361f4b7c2bcdca9": [
+      {
+        "id": "code_themes",
+        "input": "source_out",
+        "node_type": "transform",
+        "on_error": "discard",
+        "on_success": "main",
+        "options": {
+          "api_key": {
+            "secret_ref": "OPENROUTER_API_KEY"
+          },
+          "approved_prompt_artifact_hash": "2810c0dbbc42fb03b1dcfacedf969a38d51fb092b66809abfbb898a157222c6c",
+          "interpretation_requirements": [
+            {
+              "accepted_artifact_hash": null,
+              "accepted_value": null,
+              "draft": "System prompt:\nClassify the row using the requested categories.\n\nPrompt template:\nΩ Classify support categories for {{ row.text }}. Audience: pending interpretation",
+              "event_id": null,
+              "id": "prompt_template_review:code_themes",
+              "kind": "llm_prompt_template",
+              "resolved_prompt_template_hash": null,
+              "status": "pending",
+              "user_term": "llm_prompt_template:code_themes"
+            },
+            {
+              "$block": "906c9de713500460"
+            },
+            {
+              "$block": "8aaadcdd8091caa8"
+            },
+            {
+              "accepted_artifact_hash": null,
+              "accepted_value": null,
+              "draft": "everyone",
+              "event_id": null,
+              "id": "audience",
+              "kind": "vague_term",
+              "resolved_prompt_template_hash": null,
+              "status": "pending",
+              "user_term": "audience"
+            }
+          ],
+          "model": "openai/gpt-4o",
+          "prompt_template": "Ω Classify support categories for {{ row.text }}. Audience: pending interpretation",
+          "prompt_template_parts": {
+            "$block": "e0e520e528725787"
+          },
+          "provider": "openrouter",
+          "required_input_fields": [],
+          "schema": {
+            "mode": "observed"
+          },
+          "system_prompt": "Classify the row using the requested categories."
+        },
+        "plugin": "llm"
+      }
+    ],
+    "6f5d63091458ad77": {
+      "actual_type": "invalid_schema",
+      "argument": "tool arguments",
+      "category": "schema_shape",
+      "code": "schema_validation",
+      "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
+      "kind": "raised",
+      "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
+      "safe_message": {
+        "$block": "f0a28e0cd6d17e98"
+      },
+      "schema_violations": [
+        {
+          "code": "invalid_type",
+          "loc": [],
+          "remove_root_extras": false
+        }
+      ]
+    },
+    "78259fedafc97d20": {
+      "after": {
+        "$block": "18ef6faca39c5cc8"
+      },
+      "before": {
+        "$block": "18ef6faca39c5cc8"
+      }
+    },
+    "8aaadcdd8091caa8": {
+      "accepted_artifact_hash": null,
+      "accepted_value": "support categories",
+      "display_title": "Category definition",
+      "draft": "old rejected broad categories",
+      "event_id": "category-event",
+      "id": "category",
+      "kind": "vague_term",
+      "resolved_prompt_template_hash": "def2401c583072a6c3d01b9c2e30c9987043558070ba9d6530a64b9d52f3bb21",
+      "status": "resolved",
+      "user_term": "category"
+    },
+    "906c9de713500460": {
+      "accepted_artifact_hash": null,
+      "accepted_value": "openai/gpt-4o",
+      "draft": "openai/gpt-4o",
+      "event_id": "forged-model-event",
+      "id": "model_choice_review:code_themes",
+      "kind": "llm_model_choice",
+      "resolved_prompt_template_hash": "fd6d7a47b5d55a09fc3bd897ac7360389f8b03b7eee447c841a6bb0973ff77a0",
+      "status": "resolved",
+      "user_term": "llm_model_choice:code_themes"
+    },
+    "9561bb3ebd25444c": {
+      "attempt": "absent",
+      "changed": [
+        [
+          "chat_messages",
+          2,
+          8
+        ],
+        [
+          "composition_rejection_events",
+          0,
+          1
+        ],
+        [
+          "quota_provider_attempts",
+          1,
+          2
+        ],
+        [
+          "sessions",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger",
+          0,
+          1
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "skill_markdown_history",
+        "stored_files"
+      ],
+      "information": "absent"
+    },
+    "992441292278c3d2": {
+      "after": {
+        "$block": "a6a5a654da63f91b"
+      },
+      "before": {
+        "$block": "a6a5a654da63f91b"
+      }
+    },
+    "a6a5a654da63f91b": {
+      "edges": [],
+      "metadata": {
+        "description": "Saved description",
+        "name": "Orders"
+      },
+      "nodes": [
+        {
+          "id": "code_themes",
+          "input": "source_out",
+          "node_type": "transform",
+          "on_error": "discard",
+          "on_success": "main",
+          "options": {
+            "api_key": {
+              "secret_ref": "OPENROUTER_API_KEY"
+            },
+            "approved_prompt_artifact_hash": "2c218b7020b36de34eeb6da8e654bf244f3daa4ba6687e68cbce4481d2c581b7",
+            "interpretation_requirements": [
+              {
+                "accepted_artifact_hash": null,
+                "accepted_value": "System prompt:\nClassify the row using the requested categories.\n\nPrompt template:\nΩ Classify support categories for {{ row.text }}. Audience: new users",
+                "draft": "System prompt:\nClassify the row using the requested categories.\n\nPrompt template:\nΩ Classify support categories for {{ row.text }}. Audience: new users",
+                "event_id": "prompt-event",
+                "id": "prompt_template_review:code_themes",
+                "kind": "llm_prompt_template",
+                "resolved_prompt_template_hash": "b3112cb7c723536d70b26888fbea7387682953223706be48c28c6e25ee7f8e13",
+                "status": "resolved",
+                "user_term": "llm_prompt_template:code_themes"
+              },
+              {
+                "$block": "906c9de713500460"
+              },
+              {
+                "$block": "8aaadcdd8091caa8"
+              },
+              {
+                "accepted_artifact_hash": null,
+                "accepted_value": "new users",
+                "draft": "everyone",
+                "event_id": "audience-event",
+                "id": "audience",
+                "kind": "vague_term",
+                "resolved_prompt_template_hash": "e159cb3bee360a14764edfe02799b136ff921f54e9edb7c9020dde0c83b761b9",
+                "status": "resolved",
+                "user_term": "audience"
+              }
+            ],
+            "model": "openai/gpt-4o",
+            "prompt_template": "Ω Classify support categories for {{ row.text }}. Audience: new users",
+            "prompt_template_parts": {
+              "$block": "e0e520e528725787"
+            },
+            "provider": "openrouter",
+            "required_input_fields": [],
+            "schema": {
+              "mode": "observed"
+            },
+            "system_prompt": "Classify the row using the requested categories."
+          },
+          "plugin": "llm"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "main",
+          "on_write_failure": "discard",
+          "options": {
+            "path": "/data/output.csv",
+            "schema": {
+              "mode": "observed"
+            }
+          },
+          "plugin": "csv"
+        }
+      ],
+      "sources": {
+        "source": {
+          "on_success": "source_out",
+          "on_validation_failure": "discard",
+          "options": {
+            "path": "/data/input.csv",
+            "schema": {
+              "mode": "observed"
+            }
+          },
+          "plugin": "csv"
+        }
+      },
+      "version": 6
+    },
+    "d5d4e958c4516b62": {
+      "$json": {
+        "actor": "composer-web:anonymous",
+        "arguments_canonical": "{\"_decoded_non_object\":[]}",
+        "arguments_hash": "a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8",
+        "cache_hit": false,
+        "error_category": "wire_not_object",
+        "error_class": "ToolArgumentError",
+        "error_message": "non-object arguments (list)",
+        "finished_at": "2026-01-01T00:00:00+00:00",
+        "latency_ms": 1,
+        "result_canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\",\"error_code\":\"wire_not_object\",\"success\":false}",
+        "result_hash": "c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66",
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "status": "arg_error",
+        "strict_sent": null,
+        "tool_call_id": "call_0",
+        "tool_name": "get_expression_grammar",
+        "version_after": null,
+        "version_before": 1,
+        "wire_conformant": false
+      }
+    },
+    "debc509ced4e5edf": {
+      "answer": "{\"error\":\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\",\"error_code\":\"wire_not_object\",\"success\":false}",
+      "boundary": "web-reply",
+      "code": "wire_not_object",
+      "kind": "refused-frame"
+    },
+    "e0e520e528725787": [
+      {
+        "kind": "text",
+        "text": "Ω Classify "
+      },
+      {
+        "kind": "interpretation_ref",
+        "requirement_id": "category"
+      },
+      {
+        "kind": "text",
+        "text": " for {{ row.text }}."
+      },
+      {
+        "kind": "text",
+        "text": " Audience: "
+      },
+      {
+        "kind": "interpretation_ref",
+        "requirement_id": "audience"
+      }
+    ],
+    "ee6e3dc665bb76e6": {
+      "edges": [],
+      "metadata": {
+        "description": "Saved description",
+        "name": "Orders"
+      },
+      "nodes": {
+        "$block": "4361f4b7c2bcdca9"
+      },
+      "outputs": [],
+      "sources": {
+        "source": {
+          "on_success": "source_out",
+          "on_validation_failure": "discard",
+          "options": {
+            "path": "/data/input.csv",
+            "schema": {
+              "mode": "observed"
+            }
+          },
+          "plugin": "csv"
+        }
+      },
+      "version": 6
+    },
+    "f0a28e0cd6d17e98": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
+    "f2f08917c6a27a88": {
+      "after": {
+        "$block": "ee6e3dc665bb76e6"
+      },
+      "before": {
+        "$block": "ee6e3dc665bb76e6"
+      }
+    },
+    "ffad666a038ba6f9": {
+      "answer": "Your previous response was malformed and has been discarded. Send one message with the intended tool calls again. Each call needs a unique ID, a declared tool name, and one strict JSON object of arguments that matches that tool's declared parameters. If one of them is emit_pipeline_proposal, send it alone.",
+      "boundary": "planner-reply",
+      "code": "malformed_response",
+      "kind": "refused-frame"
+    }
+  },
   "case_id": "array",
-  "observed_on": "17d650e5836486e99364ae00d36b2ed6c769e4d1",
-  "schema_version": 1,
+  "observed_on": "0000000000000000000000000000000000000000",
+  "schema_version": 2,
   "tool": "get_expression_grammar",
   "variants": [
     {
@@ -14,71 +544,28 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid_schema",
-            "argument": "tool arguments",
-            "category": "schema_shape",
-            "code": "schema_validation",
-            "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
-            "schema_violations": [
-              {
-                "code": "invalid_type",
-                "loc": [],
-                "remove_root_extras": false
-              }
-            ]
+            "$block": "6f5d63091458ad77"
           },
           "admitted_arguments_json": null,
           "call_id": "direct.default",
           "evidence": {
-            "admitted": {
-              "availability": "not-applicable"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
-              "availability": "not-applicable"
+              "availability": "absent"
             },
             "settled": {
-              "availability": "not-applicable"
+              "availability": "absent"
             }
           },
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": null,
-            "changed": null,
-            "information": null,
-            "pending_proposals": null,
-            "review_writes": null
+            "attempt": "absent",
+            "changed": "not-measured",
+            "held": "not-measured",
+            "information": "absent"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            }
+            "$block": "992441292278c3d2"
           },
           "wire": {
             "availability": "not-applicable"
@@ -97,71 +584,28 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid_schema",
-            "argument": "tool arguments",
-            "category": "schema_shape",
-            "code": "schema_validation",
-            "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
-            "schema_violations": [
-              {
-                "code": "invalid_type",
-                "loc": [],
-                "remove_root_extras": false
-              }
-            ]
+            "$block": "6f5d63091458ad77"
           },
           "admitted_arguments_json": null,
           "call_id": "direct.schema-raising",
           "evidence": {
-            "admitted": {
-              "availability": "not-applicable"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
-              "availability": "not-applicable"
+              "availability": "absent"
             },
             "settled": {
-              "availability": "not-applicable"
+              "availability": "absent"
             }
           },
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": null,
-            "changed": null,
-            "information": null,
-            "pending_proposals": null,
-            "review_writes": null
+            "attempt": "absent",
+            "changed": "not-measured",
+            "held": "not-measured",
+            "information": "absent"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            }
+            "$block": "f2f08917c6a27a88"
           },
           "wire": {
             "availability": "not-applicable"
@@ -201,15 +645,7 @@
               "post_call_hints": [],
               "success": false,
               "updated_state": {
-                "edges": [],
-                "metadata": {
-                  "description": "Saved description",
-                  "name": "Orders"
-                },
-                "nodes": [],
-                "outputs": [],
-                "sources": {},
-                "version": 7
+                "$block": "a6a5a654da63f91b"
               },
               "validation": {
                 "edge_contracts": [],
@@ -239,52 +675,23 @@
           "admitted_arguments_json": null,
           "call_id": "direct.schema-returning",
           "evidence": {
-            "admitted": {
-              "availability": "not-applicable"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
-              "availability": "not-applicable"
+              "availability": "absent"
             },
             "settled": {
-              "availability": "not-applicable"
+              "availability": "absent"
             }
           },
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": null,
-            "changed": null,
-            "information": null,
-            "pending_proposals": null,
-            "review_writes": null
+            "attempt": "absent",
+            "changed": "not-measured",
+            "held": "not-measured",
+            "information": "absent"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            }
+            "$block": "992441292278c3d2"
           },
           "wire": {
             "availability": "not-applicable"
@@ -303,46 +710,32 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid_schema",
-            "argument": "tool arguments",
-            "category": "schema_shape",
-            "code": "schema_validation",
-            "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
-            "schema_violations": [
-              {
-                "code": "invalid_type",
-                "loc": [],
-                "remove_root_extras": false
-              }
-            ]
+            "$block": "6f5d63091458ad77"
           },
           "admitted_arguments_json": null,
           "call_id": "direct.audited",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "present",
               "call_id": "direct.audited",
               "canonical": "{\"_decoded_non_object\":[]}",
               "digest": "a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8",
-              "reloaded_json": "{\"actor\":\"direct-audited\",\"arguments_canonical\":\"{\\\"_decoded_non_object\\\":[]}\",\"arguments_hash\":\"a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Value has invalid type\\\",\\\"type\\\":\\\"invalid_type\\\"}]}\",\"result_hash\":\"21931aba8e336b9015a3f2eea0bb7846a8d7bc555f76321f0dd455aaaf1d807b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"direct.audited\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":7,\"wire_conformant\":null}",
+              "reloaded_json": {
+                "$block": "11e774fe6f2f9959"
+              },
               "status": "arg_error",
               "tool": "get_expression_grammar"
             },
             "settled": {
               "availability": "present",
               "call_id": "direct.audited",
-              "canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments do not match the declared schema.\",\"error_code\":\"schema_validation\",\"success\":false,\"validation_errors\":[{\"loc\":[],\"msg\":\"Value has invalid type\",\"type\":\"invalid_type\"}]}",
+              "canonical": {
+                "$block": "1e271724abcb0dc1"
+              },
               "digest": "21931aba8e336b9015a3f2eea0bb7846a8d7bc555f76321f0dd455aaaf1d807b",
-              "reloaded_json": "{\"actor\":\"direct-audited\",\"arguments_canonical\":\"{\\\"_decoded_non_object\\\":[]}\",\"arguments_hash\":\"a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8\",\"cache_hit\":false,\"error_category\":\"schema_shape\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments do not match the declared schema.\\\",\\\"error_code\\\":\\\"schema_validation\\\",\\\"success\\\":false,\\\"validation_errors\\\":[{\\\"loc\\\":[],\\\"msg\\\":\\\"Value has invalid type\\\",\\\"type\\\":\\\"invalid_type\\\"}]}\",\"result_hash\":\"21931aba8e336b9015a3f2eea0bb7846a8d7bc555f76321f0dd455aaaf1d807b\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"direct.audited\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":7,\"wire_conformant\":null}",
+              "reloaded_json": {
+                "$block": "11e774fe6f2f9959"
+              },
               "status": "arg_error",
               "tool": "get_expression_grammar"
             }
@@ -350,36 +743,13 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": null,
-            "changed": null,
-            "information": null,
-            "pending_proposals": null,
-            "review_writes": null
+            "attempt": "absent",
+            "changed": "not-measured",
+            "held": "not-measured",
+            "information": "absent"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            }
+            "$block": "f2f08917c6a27a88"
           },
           "wire": {
             "availability": "not-applicable"
@@ -398,71 +768,28 @@
       "steps": [
         {
           "actual": {
-            "actual_type": "invalid_schema",
-            "argument": "tool arguments",
-            "category": "schema_shape",
-            "code": "schema_validation",
-            "expected": "an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON.",
-            "kind": "raised",
-            "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
-            "safe_message": "'tool arguments' must be an object conforming to the declared argument schema. Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings containing JSON., got invalid_schema",
-            "schema_violations": [
-              {
-                "code": "invalid_type",
-                "loc": [],
-                "remove_root_extras": false
-              }
-            ]
+            "$block": "6f5d63091458ad77"
           },
           "admitted_arguments_json": null,
           "call_id": "discovery",
           "evidence": {
-            "admitted": {
-              "availability": "not-applicable"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
-              "availability": "not-applicable"
+              "availability": "absent"
             },
             "settled": {
-              "availability": "not-applicable"
+              "availability": "absent"
             }
           },
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": null,
-            "changed": null,
-            "information": null,
-            "pending_proposals": null,
-            "review_writes": null
+            "attempt": "absent",
+            "changed": "not-measured",
+            "held": "not-measured",
+            "information": "absent"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            }
+            "$block": "f2f08917c6a27a88"
           },
           "wire": {
             "availability": "not-applicable"
@@ -481,32 +808,11 @@
               "post_call_hints": [],
               "success": true,
               "updated_state": {
-                "edges": [],
-                "metadata": {
-                  "description": "Saved description",
-                  "name": "Orders"
-                },
-                "nodes": [],
-                "outputs": [],
-                "sources": {},
-                "version": 7
+                "$block": "ee6e3dc665bb76e6"
               },
               "validation": {
                 "edge_contracts": [],
                 "errors": [
-                  {
-                    "coalesce_union_type": null,
-                    "component": "source",
-                    "contract": null,
-                    "error_code": "no_source_configured",
-                    "message": "No source configured.",
-                    "missing_controls": [],
-                    "plugin_identity": null,
-                    "rejected_component": null,
-                    "review_reference": null,
-                    "row_union_schema": null,
-                    "severity": "high"
-                  },
                   {
                     "coalesce_union_type": null,
                     "component": "pipeline",
@@ -519,12 +825,53 @@
                     "review_reference": null,
                     "row_union_schema": null,
                     "severity": "high"
+                  },
+                  {
+                    "coalesce_union_type": null,
+                    "component": "node:code_themes",
+                    "contract": null,
+                    "error_code": "transform_on_success_dangling",
+                    "message": "Transform 'code_themes' on_success 'main' is neither a sink nor a known connection.",
+                    "missing_controls": [],
+                    "plugin_identity": null,
+                    "rejected_component": null,
+                    "review_reference": null,
+                    "row_union_schema": null,
+                    "severity": "high"
                   }
                 ],
                 "is_valid": false,
                 "semantic_contracts": [],
-                "suggestions": [],
-                "warnings": []
+                "suggestions": [
+                  {
+                    "coalesce_union_type": null,
+                    "component": "pipeline",
+                    "contract": null,
+                    "error_code": null,
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "missing_controls": [],
+                    "plugin_identity": null,
+                    "rejected_component": null,
+                    "review_reference": null,
+                    "row_union_schema": null,
+                    "severity": "low"
+                  }
+                ],
+                "warnings": [
+                  {
+                    "coalesce_union_type": null,
+                    "component": "node:code_themes",
+                    "contract": null,
+                    "error_code": null,
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
+                    "missing_controls": [],
+                    "plugin_identity": null,
+                    "rejected_component": null,
+                    "review_reference": null,
+                    "row_union_schema": null,
+                    "severity": "medium"
+                  }
+                ]
               }
             },
             "python_type": "elspeth.web.composer.tools._common.ToolResult"
@@ -532,52 +879,23 @@
           "admitted_arguments_json": "{}",
           "call_id": "discovery.repair",
           "evidence": {
-            "admitted": {
-              "availability": "not-applicable"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
-              "availability": "not-applicable"
+              "availability": "absent"
             },
             "settled": {
-              "availability": "not-applicable"
+              "availability": "absent"
             }
           },
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "attempt": null,
-            "blob_writes": null,
-            "changed": null,
-            "information": null,
-            "pending_proposals": null,
-            "review_writes": null
+            "attempt": "absent",
+            "changed": "not-measured",
+            "held": "not-measured",
+            "information": "absent"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 7
-            }
+            "$block": "f2f08917c6a27a88"
           },
           "wire": {
             "availability": "not-applicable"
@@ -596,26 +914,19 @@
       "steps": [
         {
           "actual": {
-            "answer": "{\"error\":\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\",\"error_code\":\"wire_not_object\",\"success\":false}",
-            "boundary": "web-reply",
-            "code": "wire_not_object",
-            "kind": "refused-frame"
+            "$block": "debc509ced4e5edf"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "present",
               "call_id": "call_0",
               "canonical": "{\"_decoded_non_object\":[]}",
               "digest": "a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8",
-              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_decoded_non_object\\\":[]}\",\"arguments_hash\":\"a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8\",\"cache_hit\":false,\"error_category\":\"wire_not_object\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"non-object arguments (list)\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\\\",\\\"error_code\\\":\\\"wire_not_object\\\",\\\"success\\\":false}\",\"result_hash\":\"c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "reloaded_json": {
+                "$block": "d5d4e958c4516b62"
+              },
               "status": "arg_error",
               "tool": "get_expression_grammar"
             },
@@ -624,7 +935,9 @@
               "call_id": "call_0",
               "canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\",\"error_code\":\"wire_not_object\",\"success\":false}",
               "digest": "c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66",
-              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_decoded_non_object\\\":[]}\",\"arguments_hash\":\"a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8\",\"cache_hit\":false,\"error_category\":\"wire_not_object\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"non-object arguments (list)\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\\\",\\\"error_code\\\":\\\"wire_not_object\\\",\\\"success\\\":false}\",\"result_hash\":\"c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":null,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "reloaded_json": {
+                "$block": "d5d4e958c4516b62"
+              },
               "status": "arg_error",
               "tool": "get_expression_grammar"
             }
@@ -632,93 +945,10 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": null,
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "9561bb3ebd25444c"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [
-                {
-                  "name": "main",
-                  "on_write_failure": "discard",
-                  "options": {
-                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              ],
-              "sources": {
-                "source": {
-                  "on_success": "main",
-                  "on_validation_failure": "discard",
-                  "options": {
-                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              },
-              "version": 3
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [
-                {
-                  "name": "main",
-                  "on_write_failure": "discard",
-                  "options": {
-                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              ],
-              "sources": {
-                "source": {
-                  "on_success": "main",
-                  "on_validation_failure": "discard",
-                  "options": {
-                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              },
-              "version": 3
-            }
+            "$block": "78259fedafc97d20"
           },
           "wire": {
             "availability": "present",
@@ -748,26 +978,19 @@
       "steps": [
         {
           "actual": {
-            "answer": "{\"error\":\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\",\"error_code\":\"wire_not_object\",\"success\":false}",
-            "boundary": "web-reply",
-            "code": "wire_not_object",
-            "kind": "refused-frame"
+            "$block": "debc509ced4e5edf"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "present",
               "call_id": "call_0",
               "canonical": "{\"_decoded_non_object\":[]}",
               "digest": "a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8",
-              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_decoded_non_object\\\":[]}\",\"arguments_hash\":\"a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8\",\"cache_hit\":false,\"error_category\":\"wire_not_object\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"non-object arguments (list)\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\\\",\\\"error_code\\\":\\\"wire_not_object\\\",\\\"success\\\":false}\",\"result_hash\":\"c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "reloaded_json": {
+                "$block": "049d539281bf922b"
+              },
               "status": "arg_error",
               "tool": "get_expression_grammar"
             },
@@ -776,7 +999,9 @@
               "call_id": "call_0",
               "canonical": "{\"error\":\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\",\"error_code\":\"wire_not_object\",\"success\":false}",
               "digest": "c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66",
-              "reloaded_json": "{\"actor\":\"composer-web:anonymous\",\"arguments_canonical\":\"{\\\"_decoded_non_object\\\":[]}\",\"arguments_hash\":\"a618d04f6b3208c041040f6b1e65262056359882b1d9c07dcd0dca8ed5ebc1d8\",\"cache_hit\":false,\"error_category\":\"wire_not_object\",\"error_class\":\"ToolArgumentError\",\"error_message\":\"non-object arguments (list)\",\"finished_at\":\"2026-01-01T00:00:00+00:00\",\"latency_ms\":1,\"result_canonical\":\"{\\\"error\\\":\\\"Tool 'get_expression_grammar' arguments must be a JSON object, got list.\\\",\\\"error_code\\\":\\\"wire_not_object\\\",\\\"success\\\":false}\",\"result_hash\":\"c41c5c4755b11ae52ee602a36a927bbc63bdf17bfffc04d34771d51064845f66\",\"started_at\":\"2026-01-01T00:00:00+00:00\",\"status\":\"arg_error\",\"strict_sent\":true,\"tool_call_id\":\"call_0\",\"tool_name\":\"get_expression_grammar\",\"version_after\":null,\"version_before\":3,\"wire_conformant\":false}",
+              "reloaded_json": {
+                "$block": "049d539281bf922b"
+              },
               "status": "arg_error",
               "tool": "get_expression_grammar"
             }
@@ -784,93 +1009,10 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": null,
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "9561bb3ebd25444c"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [
-                {
-                  "name": "main",
-                  "on_write_failure": "discard",
-                  "options": {
-                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              ],
-              "sources": {
-                "source": {
-                  "on_success": "main",
-                  "on_validation_failure": "discard",
-                  "options": {
-                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              },
-              "version": 3
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "Saved description",
-                "name": "Orders"
-              },
-              "nodes": [],
-              "outputs": [
-                {
-                  "name": "main",
-                  "on_write_failure": "discard",
-                  "options": {
-                    "path": "/data/outputs/00000000-0000-4000-8000-000000000001/out.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              ],
-              "sources": {
-                "source": {
-                  "on_success": "main",
-                  "on_validation_failure": "discard",
-                  "options": {
-                    "path": "/data/blobs/00000000-0000-4000-8000-000000000001/input.csv",
-                    "schema": {
-                      "mode": "observed"
-                    }
-                  },
-                  "plugin": "csv"
-                }
-              },
-              "version": 3
-            }
+            "$block": "78259fedafc97d20"
           },
           "wire": {
             "availability": "present",
@@ -900,20 +1042,11 @@
       "steps": [
         {
           "actual": {
-            "answer": "Your previous response was malformed and has been discarded. Send one message with the intended tool calls again. Each call needs a unique ID, a declared tool name, and one strict JSON object of arguments that matches that tool's declared parameters. If one of them is emit_pipeline_proposal, send it alone.",
-            "boundary": "planner-reply",
-            "code": "malformed_response",
-            "kind": "refused-frame"
+            "$block": "ffad666a038ba6f9"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "absent"
             },
@@ -924,51 +1057,10 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": [
-              "malformed_response",
-              "malformed_response"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "11d0cd95d207183d"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "78259fedafc97d20"
           },
           "wire": {
             "availability": "not-applicable"
@@ -987,20 +1079,11 @@
       "steps": [
         {
           "actual": {
-            "answer": "Your previous response was malformed and has been discarded. Send one message with the intended tool calls again. Each call needs a unique ID, a declared tool name, and one strict JSON object of arguments that matches that tool's declared parameters. If one of them is emit_pipeline_proposal, send it alone.",
-            "boundary": "planner-reply",
-            "code": "malformed_response",
-            "kind": "refused-frame"
+            "$block": "ffad666a038ba6f9"
           },
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "absent"
             },
@@ -1011,51 +1094,10 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": [
-              "malformed_response",
-              "malformed_response"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "11d0cd95d207183d"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "78259fedafc97d20"
           },
           "wire": {
             "availability": "not-applicable"
@@ -1082,12 +1124,6 @@
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "absent"
             },
@@ -1098,51 +1134,10 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": [
-              "malformed_response",
-              "malformed_response"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "3da73b4d87510c8b"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "78259fedafc97d20"
           },
           "wire": {
             "availability": "absent-terminal",
@@ -1171,12 +1166,6 @@
           "admitted_arguments_json": null,
           "call_id": "call_0",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "absent"
             },
@@ -1187,51 +1176,10 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": [
-              "malformed_response",
-              "malformed_response"
-            ],
-            "blob_writes": [
-              1,
-              1
-            ],
-            "changed": [],
-            "information": [
-              [],
-              []
-            ],
-            "pending_proposals": [
-              1,
-              1
-            ],
-            "review_writes": [
-              1,
-              1
-            ]
+            "$block": "3da73b4d87510c8b"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "78259fedafc97d20"
           },
           "wire": {
             "availability": "absent-terminal",
@@ -1260,12 +1208,6 @@
           "admitted_arguments_json": null,
           "call_id": "3",
           "evidence": {
-            "admitted": {
-              "availability": "absent"
-            },
-            "prepared": {
-              "availability": "not-applicable"
-            },
             "received": {
               "availability": "absent"
             },
@@ -1276,36 +1218,13 @@
           "meaningful_fields": [],
           "received_arguments_json": "[]",
           "resources": {
-            "attempt": null,
-            "blob_writes": null,
-            "changed": null,
-            "information": null,
-            "pending_proposals": null,
-            "review_writes": null
+            "attempt": "absent",
+            "changed": "not-measured",
+            "held": "not-measured",
+            "information": "absent"
           },
           "state": {
-            "after": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            },
-            "before": {
-              "edges": [],
-              "metadata": {
-                "description": "",
-                "name": "Untitled Pipeline"
-              },
-              "nodes": [],
-              "outputs": [],
-              "sources": {},
-              "version": 1
-            }
+            "$block": "f2f08917c6a27a88"
           },
           "wire": {
             "availability": "not-applicable"

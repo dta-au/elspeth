@@ -41,8 +41,16 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from tests.unit.web.composer.tool_dictionary import binder, carried_envelope, facts
 from tests.unit.web.composer.tool_dictionary.binder import DESELECTED, RULES, check_claim_owner, check_claim_owners, check_named_tests
-from tests.unit.web.composer.tool_dictionary.claim_rules import Facet, Ground
-from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_claim, sample_entry, sample_record
+from tests.unit.web.composer.tool_dictionary.claim_rules import COMPARED, Facet, Ground
+from tests.unit.web.composer.tool_dictionary.claim_samples import (
+    altered,
+    assess_sample,
+    had_none,
+    sample_claim,
+    sample_entry,
+    sample_record,
+    stores,
+)
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.mcp_cases import run_mcp_frame
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_bytes
@@ -140,10 +148,10 @@ _ALTERATIONS: dict[str, tuple[str, str, Callable[[dict[str, Any]], None]]] = {
     "schemas-sent": ("read", "direct.default", lambda s: s["actual"]["members"].update(plugin_schemas={"a": {"b": 1}})),
     "hint-sent": ("read", "direct.default", lambda s: s["actual"]["members"].update(post_call_hints=[{"text": "x"}])),
     "step-touched": ("read", "direct.default", lambda s: s["actual"]["members"].update(affected_nodes=["a"])),
-    "another-validation": ("read", "direct.default", lambda s: s["actual"]["members"]["validation"].update(is_valid=True)),
+    "another-validation": ("read", "direct.default", lambda s: s["actual"]["members"]["validation"].update(is_valid=False)),
     "draft-changed": ("read", "direct.default", lambda s: s["after"].update(version=99)),
     "draft-changed-by-a-refusal": ("extra", "direct.default", lambda s: s["after"].update(version=99)),
-    "review-written": ("read", "direct.default", lambda s: s["resources"].update(review_writes=[0, 1])),
+    "review-written": ("read", "direct.default", lambda s: s["resources"].update(changed=[["interpretation_events", 0, 1]])),
     "argument-added": ("read", "direct.default", lambda s: s["admitted"].update(extra=True)),
     "refused-value-admitted": ("extra", "direct.default", lambda s: s.update(admitted={"extra": True})),
     "refusal-without-a-reason": ("extra", "direct.default", lambda s: s["actual"].update(safe_message=" ")),
@@ -192,7 +200,7 @@ def test_a_credit_that_the_claim_does_not_promise_contradicts_it(
         repeats = altered(repeats, "repeat", "planner.none", lambda step: step["resources"].update(information=[asked, []]))
     else:
         for call in (0, 1):
-            repeats = altered(repeats, "repeat", "planner.none", lambda step: step["resources"].update(information=None), call=call)
+            repeats = altered(repeats, "repeat", "planner.none", lambda step: step["resources"].update(information="absent"), call=call)
         monkeypatch.setattr(facts, "_tool_information_keys", lambda *args, **kwargs: ())
     with pytest.raises(ValueError, match=rf"{_FAULT}: get_expression_grammar/repeat/planner\.none"):
         _assess(live, repeats, entry)
@@ -403,16 +411,15 @@ async def test_a_path_with_a_session_store_has_to_count_what_it_holds(live: Regi
     planner = decode_runs(case_bytes(_TOOL, "read", REVISION, tuple(run.observation() for run in made)), _TOOL, "read")
     entry = _entry(planner, {"reads_only": ("read",)})
     _assess(live, planner, entry)
-    for name in ("pending_proposals", "blob_writes", "review_writes"):
-        assert {tuple(step.resources[name]) for run in planner for step in run.steps} == {(1, 1)}
-        for pair, says in (
-            (None, "is not complete"),
-            ([1, 2], r"contradicts effects\.reads_only"),
-            ([0, 0], r"contradicts effects\.reads_only"),
-        ):
-            changed = altered(planner, "read", f"{path}.none", lambda step, name=name, pair=pair: step["resources"].update({name: pair}))
-            with pytest.raises(ValueError, match=rf"{says}: .*{name}"):
-                _assess(live, changed, entry)
+    for name in ("held", "changed"):
+        for value in (None, "not-measured", "absent"):
+            unsaid = altered(planner, "read", f"{path}.none", lambda step, name=name, value=value: step["resources"].update({name: value}))
+            with pytest.raises(ValueError, match=rf"is not complete: .*{name}"):
+                _assess(live, unsaid, entry)
+    for name in sorted(COMPARED):
+        for change in (stores(name, 1, 2), stores(name, 1, 1), had_none(name)):
+            with pytest.raises(ValueError, match=rf"contradicts effects\.reads_only: .*{name}"):
+                _assess(live, altered(planner, "read", f"{path}.none", change), entry)
 
 
 @pytest.mark.asyncio
@@ -436,7 +443,7 @@ async def test_a_planner_reply_that_starts_to_answer_makes_the_shared_exception_
 
 @pytest.mark.asyncio
 async def test_the_protocol_refuses_arguments_that_are_no_object_before_any_tool_call(live: RegistrarSnapshot, tmp_path: Path) -> None:
-    observed = (await run_mcp_frame(live, tmp_path, _TOOL, "[]"),)
+    observed = (await run_mcp_frame(live, tmp_path, _TOOL, "array", "[]"),)
     refused = decode_runs(case_bytes(_TOOL, "array", REVISION, observed), _TOOL, "array")
     entry = _entry(refused, {"refused_by_the_protocol": ("array",)})
     result = _assess(live, refused, entry)

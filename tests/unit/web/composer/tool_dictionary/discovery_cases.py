@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    ComposerToolInvocation,
+    SchemaViolation,
+    SchemaViolationCode,
+    ToolArgumentErrorCategory,
+)
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
-from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Reach, SurfaceCapability, SurfaceKey, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
@@ -23,10 +28,9 @@ from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBindin
 from elspeth.web.composer.tools.declarations import ToolEffects
 from tests.helpers.tool_calls import execute_discovery_tool_with_context
 from tests.unit.web.composer.test_output_rejection_contracts import _context
-from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
-from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
-from tests.unit.web.composer.tool_dictionary.observations import VariantObservation
+from tests.unit.web.composer.tool_dictionary.drafts import draft_of
+from tests.unit.web.composer.tool_dictionary.observations import VariantObservation, made
 from tests.unit.web.composer.tool_dictionary.reference_cases import _REVISION, DirectExecution, assert_direct_meaning
 
 _DISCOVERY_INPUTS = {
@@ -68,17 +72,24 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
         return bound
 
     actual: ToolResult | ToolArgumentError
-    prior = before.to_dict()
-    with pytest.MonkeyPatch.context() as observer:
+    # The call gets the draft itself. What it was before the call is kept beside it.
+    prior = CompositionState.from_dict(before.to_dict())
+    assert prior == before
+    with (
+        pytest.MonkeyPatch.context() as observer,
+        made(ComposerToolInvocation) as records,
+        made(ComposerPlannerAttempt) as attempts,
+    ):
         observer.setattr(ToolArgumentBinding, "admit", observe)
         try:
             actual = execute_discovery_tool_with_context(name, ReceivedToolArguments(json.loads(raw)), before, request)
         except ToolArgumentError as error:
             actual = error
-    assert before.to_dict() == prior and len(calls) <= 1
+    assert not records and not attempts and len(calls) <= 1
+    after = actual.updated_state if type(actual) is ToolResult else before
     admitted = admissions[0] if admissions else None
     fields = tuple(json.loads(admitted)) if admitted is not None else ()
-    return DirectExecution(ref, surface, before, actual, raw, bool(calls), admitted, fields, ref.variant_id)
+    return DirectExecution(ref, surface, prior, after, actual, raw, bool(calls), admitted, fields, ref.variant_id)
 
 
 def run_discovery_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, data_dir: Path) -> tuple[DirectExecution, ...]:
@@ -91,11 +102,7 @@ def run_discovery_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, 
         if row.surface.member.path is EntryPath.DISCOVERY and row.capability is SurfaceCapability.CALLABLE
     )
     assert row.reach is (Reach.EXCLUDED if name == "set_metadata" else Reach.ELIGIBLE)
-    before = (
-        _amended_approved_state(literal_prefix="Ω ")
-        if name == "inspect_prompt_targets"
-        else replace(_empty_state(), version=7, metadata=PipelineMetadata(name="Orders", description="Saved description"))
-    )
+    before = draft_of(case_id, "discovery")
     request = _context(current_state_id=_REVISION, data_dir=str(data_dir))
     first = _execute(ObservationRef(tool, case_id, "discovery"), row.surface, before, request)
     if name == "set_metadata" or case_id in ("multipart", "read"):
@@ -143,5 +150,5 @@ def assert_discovery_meaning(runs: tuple[DirectExecution, ...]) -> None:
     _, corrected = runs
     expected = "multipart" if name == "inspect_prompt_targets" else "read"
     assert corrected.ref == ObservationRef(first.ref.tool, expected, "discovery.repair")
-    assert corrected.surface == first.surface and corrected.before is first.before
+    assert corrected.surface == first.surface and corrected.before == first.after
     assert_direct_meaning(corrected)

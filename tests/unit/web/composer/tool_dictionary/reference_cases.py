@@ -20,6 +20,7 @@ from elspeth.contracts.composer_audit import (
     SchemaViolationCode,
     ToolArgumentErrorCategory,
 )
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.core.expression_parser import ExpressionParser
@@ -27,7 +28,7 @@ from elspeth.web.composer import audit
 from elspeth.web.composer.call_arguments import CustodySafeArguments, NonObjectCallArguments
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
-from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier, EntryPath, SurfaceKey, eligibility_for
@@ -40,9 +41,8 @@ from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBindin
 from elspeth.web.composer.tools.declarations import ToolEffects
 from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer.test_output_rejection_contracts import _context
-from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
-from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
+from tests.unit.web.composer.tool_dictionary.drafts import draft_of
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import (
@@ -52,6 +52,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     ResourceObservation,
     VariantObservation,
     capture_step,
+    made,
 )
 
 _REVISION = "inspection-revision"
@@ -59,9 +60,12 @@ _REVISION = "inspection-revision"
 
 @dataclass(frozen=True, slots=True)
 class DirectExecution:
+    """``after`` is the draft that the caller holds when the call is over: the returned one, or the one that was passed."""
+
     ref: ObservationRef
     surface: SurfaceKey
     before: CompositionState
+    after: CompositionState
     actual: ToolResult | ToolArgumentError
     received: str
     binding_reached: bool
@@ -71,27 +75,26 @@ class DirectExecution:
     invocation: ComposerToolInvocation | None = None
 
     def observation(self) -> VariantObservation:
-        na = Missing.NOT_APPLICABLE
-        evidence = EvidenceObservation(na, na, na, na)
+        # ``_execute`` holds that a plain call makes neither a record of itself nor one of a planner's attempt.
+        evidence = EvidenceObservation(Missing.ABSENT, Missing.ABSENT)
         if self.invocation is not None:
             row = self.invocation
             assert row.result_canonical is not None and row.result_hash is not None
             evidence = EvidenceObservation(
                 Receipt(row.arguments_canonical, row.arguments_hash, row),
-                Missing.ABSENT,
-                na,
                 Receipt(row.result_canonical, row.result_hash, row),
             )
         step = capture_step(
             call_id=self.call_id,
             actual=self.actual,
             before=self.before,
-            after=self.actual.updated_state if type(self.actual) is ToolResult else self.before,
+            after=self.after,
             received_arguments_json=self.received,
             admitted_arguments_json=self.admitted,
             meaningful_fields=self.meaningful_fields,
             wire=None,
-            resources=ResourceObservation(None, None, None),
+            # A Python call gets no session store, so that there is nothing to count.
+            resources=ResourceObservation(Missing.NOT_MEASURED, Missing.NOT_MEASURED, Missing.ABSENT, Missing.ABSENT),
             evidence=evidence,
         )
         return VariantObservation(self.ref, self.surface, (step,))
@@ -146,6 +149,9 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
     name = ref.tool.value
     received = _INPUTS[name, ref.case_id]
     arguments = json.loads(received)
+    # The call gets the draft itself. What it was before the call is kept beside it.
+    passed, before = before, CompositionState.from_dict(before.to_dict())
+    assert passed == before
     original = ToolArgumentBinding.admit
     binding = _DECLARATIONS_BY_NAME[name].binding
     calls: list[ReceivedToolArguments] = []
@@ -166,13 +172,13 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
         admissions.append(bound)
         return bound
 
-    admission = open_call(name, before, context)
+    admission = open_call(name, passed, context)
 
     def run() -> ToolResult:
         return execute_tool(
             name,
             ReceivedToolArguments(arguments),
-            before,
+            passed,
             context.catalog,
             plugin_snapshot=context.plugin_snapshot,
             current_state_id=context.current_state_id,
@@ -183,7 +189,11 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
 
     actual: ToolResult | ToolArgumentError
     invocation: ComposerToolInvocation | None = None
-    with pytest.MonkeyPatch.context() as observer:
+    with (
+        pytest.MonkeyPatch.context() as observer,
+        made(ComposerToolInvocation) as records,
+        made(ComposerPlannerAttempt) as attempts,
+    ):
         observer.setattr(ToolArgumentBinding, "admit", observe)
         if surface.carrier is Carrier.AUDITED:
             actual, invocation = _audited(name, arguments, call_id, before.version, admission, run)
@@ -192,6 +202,7 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
                 actual = run()
             except ToolArgumentError as error:
                 actual = error
+    assert records == ([] if invocation is None else [invocation]) and not attempts
     assert len(calls) <= 1
     if calls:
         assert deep_thaw(calls[0].value) == json.loads(received)
@@ -203,25 +214,23 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
         admitted = model.model_dump_json(exclude_unset=True)
         values = json.loads(admitted)
         supplied = tuple(values["patch"] if name == "set_metadata" else values)
-    return DirectExecution(ref, surface, before, actual, received, bool(calls), admitted, supplied, call_id, invocation)
+    after = actual.updated_state if type(actual) is ToolResult else passed
+    return DirectExecution(ref, surface, before, after, actual, received, bool(calls), admitted, supplied, call_id, invocation)
 
 
-def run_direct_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, *, again: bool = False) -> tuple[DirectExecution, ...]:
-    """Run one case on the three argument modes and in the audit envelope. ``again`` only names a second call."""
+def run_direct_case(
+    snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, *, again: bool = False, draft: CompositionState | None = None
+) -> tuple[DirectExecution, ...]:
+    """Run one case on the three argument modes and in the audit envelope. ``again`` only names a second call.
+
+    ``draft`` is the one that another recorder compares its own call with. Else each mode has the draft that is due to it.
+    """
     name = tool.value
     if (name, case_id) not in _INPUTS:
         raise ValueError(f"unknown direct case: {name}/{case_id}")
     record = InventoryRecord(
         tool, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
     )
-    before = (
-        _amended_approved_state(literal_prefix="Ω ")
-        if name == "inspect_prompt_targets"
-        else replace(_empty_state(), version=7, metadata=PipelineMetadata(name="Orders", description="Saved description"))
-    )
-    if again and name == "set_metadata":
-        # A write leaves another draft behind, and the second call has to meet that one.
-        before = replace(before, version=before.version + 1, metadata=EDITS[case_id].applied(before.metadata))
     context = _context(current_state_id=_REVISION)
     runs = []
     for fact in surface_facts(snapshot, record):
@@ -229,6 +238,10 @@ def run_direct_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str, *, 
         if surface.member.path is EntryPath.DIRECT:
             variant = "direct.audited" if surface.carrier is Carrier.AUDITED else f"direct.{surface.admission.value}"
             call_id = f"{variant}.again" if again else variant
+            before = draft_of(case_id, variant) if draft is None else draft
+            if again and name == "set_metadata":
+                # A write leaves another draft behind, and the second call has to meet that one.
+                before = replace(before, version=before.version + 1, metadata=EDITS[case_id].applied(before.metadata))
             runs.append(_execute(ObservationRef(tool, case_id, variant), surface, before, context, call_id))
     return tuple(runs)
 

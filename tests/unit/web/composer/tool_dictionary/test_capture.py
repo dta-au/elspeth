@@ -18,6 +18,7 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, OutOfReach, parse_entry_text
 from tests.unit.web.composer.tool_dictionary.binder import FRAMING_TESTS, GUARDS
+from tests.unit.web.composer.tool_dictionary.blocks import fold, unfold
 from tests.unit.web.composer.tool_dictionary.capture import audit_observations, write_candidate
 from tests.unit.web.composer.tool_dictionary.test_base import _WITNESS_PATH, _envelope, _git, _repo, _stated_case, _with_cases
 
@@ -26,6 +27,10 @@ _CASE = "empty_patch"
 _VARIANT = "direct.default"
 _RAW = _envelope(_VARIANT)
 _CLAIM = _with_cases(_stated_case(_CASE, _VARIANT), f"      - id: {_CASE}\n")
+
+
+# What a claim on the base says of its own predecessor. A successor names the claim itself.
+_REPLACES = re.compile(r"^    replaces:\n(?:      .*\n)+", re.M)
 
 
 def _checkout(tmp_path: Path) -> tuple[Path, Path]:
@@ -88,12 +93,14 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     whole = recorded.read_text(encoding="utf-8")
     for part, field, change in (("resources", "changed", "is missing"), ("wire", "sent_at", "is unknown"), ("", "evidence", "is missing")):
         document = json.loads(whole)
+        document["variants"] = unfold(document)
         call = document["variants"][0]["steps"][0]
         place = call[part] if part else call
         if change == "is missing":
             del place[field]
         else:
             place[field] = None
+        document["variants"], document["blocks"] = fold(document["variants"])
         recorded.write_text(json.dumps(document), encoding="utf-8")
         assert main(args) == 1
         name = f"{part}/{field}" if part else field
@@ -212,12 +219,12 @@ def test_dictionary_command_compares_a_successor_with_what_it_replaces(
     monkeypatch.setattr(sys, "path", sys.path.copy())
     path = repo / "config/cicd/composer-tool-contracts/get_expression_grammar.yaml"
     text = path.read_text(encoding="utf-8")
-    lost, taken = "refusal.instruction", "refusal.arguments"
+    lost, taken = "refusal.instruction_admitted", "refusal.answered"
     # Either one claim takes the place of two and proves what the other of them said, or it takes the place of one and proves the same.
     names = [taken, lost] if weaker else [lost]
     head, *rows = text.split("\n  - id: ")
     claims = dict(row.split("\n", 1) for row in rows)
-    body = claims[names[0]]
+    body = _REPLACES.sub("", claims[names[0]])
     replaced = "".join(f"      - {{namespace: get_expression_grammar, claim_id: {name}}}\n" for name in names)
     claims = {name: row for name, row in claims.items() if name not in names}
     claims["refusal.repaired"] = body.replace("    cases:\n", f"    replaces:\n{replaced}    cases:\n")
@@ -225,7 +232,7 @@ def test_dictionary_command_compares_a_successor_with_what_it_replaces(
     args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
     assert main(args) == (1 if weaker else 0)
     if weaker:
-        fault = "takes the place of get_expression_grammar/refusal.instruction and proves less: refusal.repaired"
+        fault = "takes the place of get_expression_grammar/refusal.instruction_admitted and proves less: refusal.repaired"
         assert fault in capsys.readouterr().err
 
 
@@ -237,8 +244,9 @@ def test_dictionary_command_lets_a_claim_go_back_to_an_open_question_in_sight(
     config = repo / "config/cicd"
     path, backlog = config / "composer-tool-contracts/get_expression_grammar.yaml", config / "composer-tool-contract-backlog.yaml"
     proven, owing = path.read_text(encoding="utf-8"), backlog.read_text(encoding="utf-8")
-    before, _, rest = proven.partition("  - id: effects.none\n")
+    before, _, rest = proven.partition("  - id: effects.whole_store\n")
     row, following, after = rest.partition("  - id: ")
+    row = _REPLACES.sub("", row)
 
     def write(claim_id: str | None, basis: str, replaced: str, owed: str) -> None:
         names = f"    replaces:\n      - {{namespace: get_expression_grammar, claim_id: {replaced}}}\n"
@@ -258,13 +266,13 @@ def test_dictionary_command_lets_a_claim_go_back_to_an_open_question_in_sight(
 
     question = "      kind: finding\n      question: What does it change?\n"
     because = "      because: A run changed a file.\n"
-    write("effects.open", question, "effects.none", "effects.open")
+    write("effects.open", question, "effects.whole_store", "effects.open")
     code, said = check()
     assert code == 1 and "does not say why it takes the place of a claim" in said
     # The tool cannot stay out of the backlog, and the page cannot stay silent.
-    write("effects.open", question + because, "effects.none", "")
+    write("effects.open", question + because, "effects.whole_store", "")
     assert check()[0] == 1
-    write("effects.open", question + because, "effects.none", "effects.open")
+    write("effects.open", question + because, "effects.whole_store", "effects.open")
     code, said = check()
     assert code == 1 and "differs from the live tools" in said
     code, said = check(page=True)
@@ -275,9 +283,9 @@ def test_dictionary_command_lets_a_claim_go_back_to_an_open_question_in_sight(
     _git(repo, "add", "--", str(config))
     _git(repo, "commit", "-qm", "an open question")
     # Once it is on the base it cannot vanish, neither from the backlog nor from the claims.
-    write("effects.open", question + because, "effects.none", "")
+    write("effects.open", question + because, "effects.whole_store", "")
     assert check()[0] == 1
-    write(None, question, "effects.none", "")
+    write(None, question, "effects.whole_store", "")
     code, said = check(page=True)
     assert code == 1
     write("effects.proven", "      kind: implementation\n", "effects.open", "")

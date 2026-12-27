@@ -409,7 +409,7 @@ def _cited_case(value: JsonValue, cases: dict[str, ReviewedCase]) -> ReviewedCas
 
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
-_ENVELOPE_FIELDS = frozenset({"schema_version", "tool", "case_id", "observed_on", "variants"})
+_ENVELOPE_FIELDS = frozenset({"schema_version", "tool", "case_id", "observed_on", "variants", "blocks"})
 # The variant body (path ... steps) is decoded by the later observation-meaning records; identity needs variant_id.
 _VARIANT_FIELDS = frozenset({"variant_id", "path", "carrier", "dialect", "admission", "lifecycle", "offer_profile", "steps"})
 
@@ -419,7 +419,7 @@ def decode_witness_identities(raw: bytes, tool: ToolId, case_id: str) -> frozens
     try:
         document: JsonValue = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
         envelope = _object(document, _ENVELOPE_FIELDS, _ENVELOPE_FIELDS)
-        if type(envelope["schema_version"]) is not int or envelope["schema_version"] != 1:
+        if type(envelope["schema_version"]) is not int or envelope["schema_version"] != 2:
             raise ValueError("unsupported schema version")
         if _COMMIT.fullmatch(_string(envelope["observed_on"])) is None:
             raise ValueError("observed_on is not a commit")

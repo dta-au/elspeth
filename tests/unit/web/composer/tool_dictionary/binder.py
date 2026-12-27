@@ -70,6 +70,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 from tests.unit.web.composer.tool_dictionary.claim_rules import (
     OMITTED,
     SHARED_RULES,
+    WITH_STORE,
     ClaimRule,
     Facet,
     Ground,
@@ -77,10 +78,11 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
     constraint,
     failed_as_stated,
 )
-from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, same
+from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, decode_runs, same, wrong_form
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.grammar_rules import GRAMMAR_RULES
 from tests.unit.web.composer.tool_dictionary.metadata_rules import METADATA_RULES
+from tests.unit.web.composer.tool_dictionary.observations import Missing
 from tests.unit.web.composer.tool_dictionary.snapshot import strict_capable
 
 # The rules that know the words of one tool. A claim of another tool cannot stand under them.
@@ -199,7 +201,6 @@ _MAY_BE_EMPTY = frozenset(
         "wire/strict_stamp",
         "wire/wire_conformant",
         "wire/sdk_is_error",
-        *(f"resources/{name}" for name in ("pending_proposals", "blob_writes", "review_writes", "changed", "information", "attempt")),
     }
 )
 # What a draft or a result contains is for the claims to judge.
@@ -342,14 +343,16 @@ def _missing_parts(run: Run, step: Step) -> list[str]:
         # The rest reads the record by its keys.
         return wrong
     path, wire, resources = run.surface.member.path, step.wire, step.resources
-    with_store = path in (EntryPath.WEB, EntryPath.PLANNER)
-    counted: tuple[str, ...] = ("pending_proposals", "blob_writes", "review_writes", "changed")
-    if run.surface.lifecycle is Lifecycle.STAGE:
-        # A change that waits for approval counts its proposals. A claim on effects asks for the others itself.
-        counted = counted[:1]
-    wrong = [name for name in counted if (resources[name] is not None) is not with_store]
-    wrong += [name for name in ("information", "attempt") if (resources[name] is not None) is not (path is EntryPath.PLANNER)]
-    wrong += [name for name in counted if name != "changed" and any(type(count) is not int for count in resources[name] or ())]
+    with_store, planned = path in WITH_STORE, path is EntryPath.PLANNER
+    # Nobody can count where no store is. That a call left no attempt of a planner is looked up on every path.
+    due = (
+        ("held", with_store, Missing.NOT_MEASURED),
+        ("changed", with_store, Missing.NOT_MEASURED),
+        ("information", planned, Missing.ABSENT),
+        ("attempt", planned, Missing.ABSENT),
+    )
+    wrong = [name for name, kept, none in due if (type(resources[name]) is not list if kept else resources[name] != none)]
+    wrong += ["changed"] if with_store and any(type(rows) is not int for _, *counts in resources["changed"] for rows in counts) else []
     wrong += _broken_receipts(run, step)
     if step.executed and (step.admitted is None) is not (step.refusal is not None):
         wrong.append("admitted")
@@ -780,6 +783,18 @@ def _due(tool: _Tool, claim: ReviewedClaim, runs: tuple[Run, ...]) -> dict[Proof
                     shown = rule.owed(cell)
                 due.setdefault(cell, set()).update(shown)
     return due
+
+
+def runs_of_replaced_claim(tool: ToolId, old: ReviewedClaim, recorded: Mapping[str, bytes], runs: tuple[Run, ...]) -> tuple[Run, ...]:
+    """The runs that show what a replaced claim had to meet: those that the base has recorded.
+
+    If the recorder writes another form since then, those files are not read. The same runs then speak as they are
+    recorded today. None may be missing, and each has to make the calls that the old claim states, with their outcomes.
+    """
+    if all(wrong_form(raw) is None for raw in recorded.values()):
+        return tuple(run for case_id, raw in recorded.items() for run in decode_runs(raw, tool, case_id))
+    by_ref = {run.ref: run for run in runs}
+    return tuple(run for case in old.cases for run in _stated_runs(tool.value, case, by_ref))
 
 
 def check_succession(

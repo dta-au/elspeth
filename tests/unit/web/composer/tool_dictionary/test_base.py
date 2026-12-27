@@ -74,11 +74,12 @@ _WITNESS_PATH = "tests/fixtures/composer_tool_contracts/observed/set_metadata/em
 def _envelope(*variants: str, tool: str = "set_metadata", case_id: str = "empty_patch") -> bytes:
     """A case-file observation envelope (SCHEMA §5) holding only the identity fields the decoder reads."""
     body = {
-        "schema_version": 1,
+        "schema_version": 2,
         "tool": tool,
         "case_id": case_id,
         "observed_on": "0" * 40,
         "variants": [{"variant_id": variant} for variant in variants],
+        "blocks": {},
     }
     return json.dumps(body).encode("utf-8")
 
@@ -724,7 +725,7 @@ def test_g4_witness_names_all_missing_variants_in_request_order(tmp_path: Path, 
         (b"{}", r"exception witness is not an observation envelope: set_metadata/empty_patch"),
         (_envelope("direct.default", tool="list_sources"), r"exception witness envelope identity differs from its path"),
         (_envelope("direct.default", case_id="other_case"), r"exception witness envelope identity differs from its path"),
-        (_envelope("direct.default").replace(b'"schema_version": 1', b'"schema_version": 2'), r"empty_patch: unsupported schema version$"),
+        (_envelope("direct.default").replace(b'"schema_version": 2', b'"schema_version": 1'), r"empty_patch: unsupported schema version$"),
         (_envelope(), r"empty_patch: no variants$"),
         (
             _envelope("direct.default").replace(b'{"variant_id": "direct.default"}', b'{"path": "direct"}'),

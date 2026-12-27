@@ -21,9 +21,16 @@ from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.sessions.routes.composer import proposals
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.tool_dictionary.approval_cases import ApprovalRun, assert_approval_meaning, run_approval_case
+from tests.unit.web.composer.tool_dictionary.observations import Missing
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.web_cases import WebStep
 from tests.unit.web.sessions.routes.composer.test_proposal_accept_terminal_refusal import _proposal
 from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app
+
+
+def _proposals(step: WebStep) -> list[tuple[str, int, int]]:
+    assert type(step.resources.changed) is tuple
+    return [row for row in step.resources.changed if row[0] == "composition_proposals"]
 
 
 @pytest.fixture(scope="module")
@@ -40,8 +47,7 @@ async def test_ordinary_approval_stages_only_corrected_metadata(
     run = await run_approval_case(live, tmp_path, dialect, "accept", refusal=refusal)
     assert_approval_meaning(run)
     assert run.refusal == refusal
-    assert run.refused.resources.pending_proposals == (0, 0)
-    assert run.corrected.resources.pending_proposals == (0, 1)
+    assert _proposals(run.refused) == [] and _proposals(run.corrected) == [("composition_proposals", 0, 1)]
     assert run.settled.status == "committed"
     assert run.capture()
 
@@ -211,7 +217,9 @@ async def test_g11_approval_rebaseline_cannot_redefine_staging(
         changed = replace(run.preview.updated_state, outputs=())
         altered = replace(run, preview=replace(run.preview, updated_state=changed))
     elif mutation == "pending":
-        resources = replace(run.corrected.resources, pending_proposals=(0, 0))
+        assert not isinstance(run.corrected.resources.changed, Missing)
+        kept = tuple(row for row in run.corrected.resources.changed if row[0] != "composition_proposals")
+        resources = replace(run.corrected.resources, changed=kept)
         altered = replace(run, corrected=replace(run.corrected, resources=resources))
     elif mutation == "creator":
         altered = replace(run, waiting=replace(run.waiting, actor="someone-else"))

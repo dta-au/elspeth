@@ -58,9 +58,8 @@ _SENIOR = replace(_PLANNER, carrier=Carrier.SENIOR_HATCH)
 _MCP = SurfaceKey(EntryMember(EntryPath.MCP, None), AdmissionMode.ADAPTER, Lifecycle.CALL, OfferProfile.DIRECT, Carrier.MCP_CALL)
 _TOOL = ToolId("get_expression_grammar")
 _REF = ObservationRef(_TOOL, "empty", "direct.default")
-_NA = Missing.NOT_APPLICABLE
-_NONE = EvidenceObservation(_NA, _NA, _NA, _NA)
-_RESOURCES = ResourceObservation(None, None, None)
+_NONE = EvidenceObservation(Missing.ABSENT, Missing.ABSENT)
+_RESOURCES = ResourceObservation(Missing.NOT_MEASURED, Missing.NOT_MEASURED, Missing.ABSENT, Missing.ABSENT)
 
 
 def _dispatch(name: str, arguments: dict[str, object], *, raising: bool = False) -> ToolResult:
@@ -176,26 +175,29 @@ def _audited_step():
     invocation = replace(_make_invocation(1), tool_name=_TOOL.value, arguments_canonical="{}", arguments_hash=sha256(b"{}").hexdigest())
     received = Receipt("{}", invocation.arguments_hash, invocation)
     settled = Receipt(invocation.result_canonical, invocation.result_hash, invocation)
-    evidence = EvidenceObservation(received, Missing.ABSENT, _NA, settled)
-    return replace(_step(result), evidence=evidence, resources=ResourceObservation((0, 1), (0, 0), (0, 0)))
+    resources = replace(_RESOURCES, held=("blobs",), changed=(("blobs", 1, 2),))
+    return replace(_step(result), evidence=EvidenceObservation(received, settled), resources=resources)
 
 
 def test_evidence_and_resources_require_complete_typed_call_bindings() -> None:
     step = _audited_step()
     assert step.evidence.received.status is ComposerToolStatus.SUCCESS
-    assert step.evidence.admitted is Missing.ABSENT
-    assert step.evidence.prepared is Missing.NOT_APPLICABLE
-    assert step.resources.pending_proposals == (0, 1)
+    assert step.resources.changed == (("blobs", 1, 2),)
     with pytest.raises(ValueError):
         replace(step, call_id="foreign-call")
     with pytest.raises(ValueError):
         Receipt("{}", "0" * 64, _make_invocation(1))
     with pytest.raises(ValueError):
         Receipt("{}", "", _make_invocation(1))
+    for wrong in ((("blobs", False, 1),), (("blobs", 1),), (("blobs", -1, 1),), (("", 1, 1),), None):
+        with pytest.raises((TypeError, ValueError)):
+            replace(step.resources, changed=wrong)
+    # A value that nobody looked up has to say so. An empty one is no such word.
+    for name in ("held", "information", "attempt"):
+        with pytest.raises(TypeError):
+            replace(step.resources, **{name: None})
     with pytest.raises((TypeError, ValueError)):
-        replace(step.resources, blob_writes=(False, 1))
-    with pytest.raises((TypeError, ValueError)):
-        replace(step.evidence, prepared=None)
+        replace(step.evidence, settled=None)
     with pytest.raises(ValueError):
         VariantObservation(_REF, _WEB, (_step(_dispatch(_TOOL.value, {})),))
 
@@ -237,8 +239,6 @@ def test_wire_bytes_flags_terminal_and_block_order_are_independent_of_nominal_re
     ids=["mcp", "other-path", "web-without-answer", "python"],
 )
 def test_refused_frame_is_bound_to_the_path_that_refuses_it(surface: SurfaceKey, boundary: FrameBoundary, accepted: bool) -> None:
-    absent = Missing.ABSENT
-
     def observe() -> VariantObservation:
         step = capture_step(
             call_id="tc-1",
@@ -250,7 +250,7 @@ def test_refused_frame_is_bound_to_the_path_that_refuses_it(surface: SurfaceKey,
             meaningful_fields=(),
             wire=None,
             resources=_RESOURCES,
-            evidence=EvidenceObservation(absent, absent, _NA, absent),
+            evidence=_NONE,
         )
         return VariantObservation(_REF, surface, (step,))
 
@@ -276,7 +276,7 @@ def test_only_the_senior_model_ends_the_planning_with_an_unreadable_reply() -> N
         meaningful_fields=(),
         wire=None,
         resources=_RESOURCES,
-        evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT, _NA, Missing.ABSENT),
+        evidence=_NONE,
     )
     ended = replace(asked_again, wire=TerminalObservation("finished", 0))
     VariantObservation(_REF, _PLANNER, (asked_again,))

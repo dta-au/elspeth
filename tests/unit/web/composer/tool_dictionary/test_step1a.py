@@ -187,7 +187,7 @@ def test_a_tool_cannot_change_its_strict_form_in_silence(change: str) -> None:
 def test_a_path_out_of_reach_is_listed_once_for_each_path_and_its_reason_names_real_tests() -> None:
     """Several paths in one line of the file still count one by one."""
     (entry,) = (entry for entry in _entries() if entry.namespace.value == "get_expression_grammar")
-    (claim,) = (claim for claim in entry.claims if claim.id == "refusal.arguments")
+    (claim,) = (claim for claim in entry.claims if claim.id == "refusal.answered")
     assert isinstance(claim, ReviewedClaim)
     named = "It holds: tests/unit/web/composer/test_tool_offer.py::test_nobody_wrote_it."
     items = (OutOfReach("web", named), OutOfReach("planner", named))

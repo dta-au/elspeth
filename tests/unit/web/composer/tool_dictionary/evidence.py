@@ -29,6 +29,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     StatedError,
     decode_witness_identities,
 )
+from tests.unit.web.composer.tool_dictionary.blocks import FORM, unfold
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     Receipt,
@@ -208,7 +209,7 @@ def decode_runs(raw: bytes, tool: ToolId, case_id: str) -> tuple[Run, ...]:
     decode_witness_identities(raw, tool, case_id)
     return tuple(
         Run(ObservationRef(tool, case_id, row["variant_id"]), _surface(row), tuple(_step(step) for step in row["steps"]))
-        for row in json.loads(raw)["variants"]
+        for row in unfold(json.loads(raw))
     )
 
 
@@ -228,16 +229,20 @@ class _Nothing:
     """A part that says only that there is nothing to record."""
 
 
-def _check_form(path: str, raw: bytes) -> None:
-    """An approved file has the form that the recorder writes today. An older one is not read, but recorded again."""
-    for row in json.loads(raw)["variants"]:
+def wrong_form(raw: bytes) -> str | None:
+    """Where a recorded file has another form than the one that the recorder writes today."""
+    document = json.loads(raw)
+    if document["schema_version"] != FORM:
+        return f"the file has form {document['schema_version']}"
+    for row in unfold(document):
         for number, call in enumerate(row["steps"], 1):
             for place, part, written, added in _recorded_parts(call):
                 expected = {field.name for field in fields(written)} | added
                 wrong = [f"{place}{name} is missing" for name in sorted(expected - part.keys())]
                 wrong += [f"{place}{name} is unknown" for name in sorted(part.keys() - expected)]
                 if wrong:
-                    raise ValueError(f"{path}: {row['variant_id']}: call {number}: {', '.join(wrong)}. Record this case again")
+                    return f"{row['variant_id']}: call {number}: {', '.join(wrong)}"
+    return None
 
 
 def approved_runs(repo: Path, tool: ToolId) -> tuple[Run, ...]:
@@ -246,6 +251,8 @@ def approved_runs(repo: Path, tool: ToolId) -> tuple[Run, ...]:
     for path in sorted((repo / WITNESS_ROOT / tool.value).glob("*.json")):
         raw = path.read_bytes()
         decode_witness_identities(raw, tool, path.stem)
-        _check_form(path.relative_to(repo).as_posix(), raw)
+        # An older form is not read. The case is recorded again.
+        if wrong := wrong_form(raw):
+            raise ValueError(f"{path.relative_to(repo).as_posix()}: {wrong}. Record this case again")
         found.extend(decode_runs(raw, tool, path.stem))
     return tuple(found)

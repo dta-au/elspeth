@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Lifecycle
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     ClaimRef,
@@ -28,6 +28,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     evaluate_inventory,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    WITNESS_ROOT,
     Admitted,
     EntryDocument,
     ExcusedRun,
@@ -40,9 +41,10 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     parse_shared,
 )
 from tests.unit.web.composer.tool_dictionary import binder
-from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, check_succession
+from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, check_succession, runs_of_replaced_claim
+from tests.unit.web.composer.tool_dictionary.blocks import fold, unfold
 from tests.unit.web.composer.tool_dictionary.claim_rules import INSTRUCTED, MARKER, NO_OBJECT, OMITTED, constraint
-from tests.unit.web.composer.tool_dictionary.claim_samples import altered, rewritten, sample_record
+from tests.unit.web.composer.tool_dictionary.claim_samples import altered, had_none, rewritten, sample_record, stores
 from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.grammar_rules import ATTEMPT, UNREAD
@@ -129,17 +131,17 @@ def test_the_submission_that_the_others_start_from_is_verified(
 
 
 @pytest.mark.parametrize(
-    ("case_id", "variants", "subjects"),
+    ("cases", "variants", "subjects"),
     [
         # A repaired call was shown on the plain Web wire alone.
-        ("root-repair", ("web.openai_strict", *_PLANNER, *_SENIOR, "mcp"), {INSTRUCTED}),
-        ("root-repair", ("mcp",), {INSTRUCTED}),
-        ("omitted", ("planner.openai_strict",), {OMITTED}),
+        (("root-repair",), ("web.openai_strict", *_PLANNER, *_SENIOR, "mcp"), {INSTRUCTED}),
+        (("root-repair",), ("mcp",), {INSTRUCTED}),
+        (("omitted",), ("planner.openai_strict",), {OMITTED}),
         # The planner's own refusal does not speak for the senior model.
-        ("omitted", ("senior.openai_strict",), {OMITTED}),
-        ("array", ("mcp",), {NO_OBJECT}),
-        ("true-marker", ("web.none",), {MARKER}),
-        ("true-marker", ("planner.none", "senior.none"), {MARKER}),
+        (("omitted",), ("senior.openai_strict",), {OMITTED}),
+        (("array", "text-arguments", "number-arguments"), ("mcp",), {NO_OBJECT}),
+        (("true-marker",), ("web.none",), {MARKER}),
+        (("true-marker",), ("planner.none", "senior.none"), {MARKER}),
     ],
     ids=[
         "instruction-on-one-path",
@@ -152,9 +154,17 @@ def test_the_submission_that_the_others_start_from_is_verified(
     ],
 )
 def test_a_path_without_a_run_leaves_the_claim_s_own_obligation_owed(
-    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], case_id: str, variants: tuple[str, ...], subjects: set[str]
+    live: RegistrarSnapshot,
+    entry: EntryDocument,
+    runs: tuple[Run, ...],
+    cases: tuple[str, ...],
+    variants: tuple[str, ...],
+    subjects: set[str],
 ) -> None:
-    verdict, missing = _judge(live, *_without(entry, runs, case_id, *variants))
+    changed, left = entry, runs
+    for case_id in cases:
+        changed, left = _without(changed, left, case_id, *variants)
+    verdict, missing = _judge(live, changed, left)
     assert verdict.verdict is InventoryVerdict.INVENTORY_ONLY
     reviewed = {cell for cell in missing if cell.scenario is Scenario.REVIEWED}
     assert {cell.subject[0] for cell in reviewed} == subjects
@@ -162,7 +172,7 @@ def test_a_path_without_a_run_leaves_the_claim_s_own_obligation_owed(
     gone = {
         (run.surface.member.path, run.surface.member.dialect)
         for run in runs
-        if run.ref in {ObservationRef(_TOOL, case_id, v) for v in variants}
+        if run.ref in {ObservationRef(_TOOL, case_id, v) for case_id in cases for v in variants}
     }
     assert paths == gone
 
@@ -170,9 +180,9 @@ def test_a_path_without_a_run_leaves_the_claim_s_own_obligation_owed(
 @pytest.mark.parametrize(
     ("claim_id", "case_id", "variants"),
     [
-        ("refusal.instruction", "root-repair", ("web.openai_strict", *_PLANNER, *_SENIOR, "mcp")),
-        ("evidence.attempt", "read", ("planner.openai_strict",)),
-        ("evidence.attempt_unread", "array", ("planner.openai_strict",)),
+        ("refusal.instruction_admitted", "root-repair", ("web.openai_strict", *_PLANNER, *_SENIOR, "mcp")),
+        ("evidence.attempt_information", "read", ("planner.openai_strict",)),
+        ("evidence.attempt_unread_frames", "array", ("planner.openai_strict",)),
         ("reach.omitted", "omitted", ("planner.openai_strict",)),
     ],
 )
@@ -227,10 +237,29 @@ def test_an_easier_claim_beside_another_one_takes_nothing_off_it(
     assert verdict.verdict is InventoryVerdict.INVENTORY_ONLY and {cell.scenario for cell in missing} == {Scenario.TEACHING}
 
 
+def _returns_the_grammar(step: dict[str, Any]) -> None:
+    if step["actual"]["kind"] == "returned":
+        step["actual"]["members"]["data"]["grammar"] = "row['a']"
+        return
+    (block,) = step["wire"]["blocks"]
+    block["text"] = json.dumps({**json.loads(block["text"]), "grammar": "row['a']"})
+
+
+@pytest.mark.parametrize(
+    ("case_id", "variant"),
+    [("extra", "direct.schema-returning"), ("extra", _WEB[0]), ("extra", _PLANNER[1]), ("extra", "mcp"), ("array", _WEB[1])],
+)
+def test_a_refusal_holds_nothing_but_what_a_refusal_may_hold(
+    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], case_id: str, variant: str
+) -> None:
+    with pytest.raises(ValueError, match=rf"contradicts refusal\.answered: .*{case_id}/{variant}: .*the refusal returns something else"):
+        _judge(live, entry, altered(runs, case_id, variant, _returns_the_grammar))
+
+
 def test_the_answer_to_an_unread_call_is_no_proof_that_the_tool_refuses_an_argument(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]
 ) -> None:
-    frames = _with_cases(entry, lambda case: case if case.id == "array" else None, only="refusal.arguments")
+    frames = _with_cases(entry, lambda case: case if case.id == "array" else None, only="refusal.answered")
     _, missing = _judge(live, frames, runs)
     refusals = {cell.surface.member.path for cell in missing if cell.kind is RequirementKind.REFUSAL and cell.scenario is Scenario.REFUSAL}
     assert refusals == {EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP}
@@ -246,9 +275,9 @@ def test_a_call_outside_the_offer_is_no_proof_that_the_wire_form_is_asked_for(
     misplaced = replace(outside, ref=replace(outside.ref, case_id="misplaced"), surface=usual)
     (case,) = _claim(entry, "reach.omitted").cases
     cited = replace(case, id="misplaced", runs=tuple(run for run in case.runs if run.variant_id == variant))
-    arguments = _claim(entry, "arguments.none")
+    arguments = _claim(entry, "arguments.empty_object")
     claims = tuple(replace(arguments, cases=(*arguments.cases, cited)) if claim is arguments else claim for claim in entry.claims)
-    with pytest.raises(ValueError, match=r"approved run contradicts arguments\.none: .*no record says whether the call kept"):
+    with pytest.raises(ValueError, match=r"approved run contradicts arguments\.empty_object: .*no record says whether the call kept"):
         _judge(live, replace(entry, claims=claims), (*runs, misplaced))
 
 
@@ -399,7 +428,7 @@ def test_every_claim_is_owed_again_on_a_surface_without_runs(
         for claim in claims
     }
     lost = {name: cells - left[name] for name, cells in shown.items() if cells - left[name]}
-    assert {"effects.none", "evidence.call"} <= set(lost) or variant in _STAGED
+    assert {"effects.whole_store", "evidence.tool_record"} <= set(lost) or variant in _STAGED
     stripped, kept = entry, runs
     for case_id in {run.ref.case_id for run in runs if run.ref.variant_id == variant}:
         stripped, kept = _without(stripped, kept, case_id, variant)
@@ -423,7 +452,7 @@ def test_a_claim_cannot_stand_under_an_easier_assertion(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], assertion: str, fault: str
 ) -> None:
     """Its text would stay, and nothing would ask for the call that the refusal names."""
-    instruction = _claim(entry, "refusal.instruction")
+    instruction = _claim(entry, "refusal.instruction_admitted")
     changed = tuple(replace(instruction, assertion_id=assertion) if claim is instruction else claim for claim in entry.claims)
     with pytest.raises(ValueError, match=fault):
         _judge(live, replace(entry, claims=changed), runs)
@@ -495,11 +524,10 @@ def _zero_success(step: dict[str, Any]) -> None:
             "read",
             "web.none",
             0,
-            lambda step: step["resources"].update(pending_proposals=[True, True]),
-            r"is not complete.*pending_proposals",
+            stores("blobs", True, True),
+            r"is not complete.*changed",
         ),
-        ("read", "web.none", 0, lambda step: step["resources"].update(blob_writes=[1, 1.0]), r"is not complete.*blob_writes"),
-        ("omitted", "planner.none", 0, lambda step: step["resources"].update(review_writes=[1.0, 1.0]), r"is not complete.*review_writes"),
+        ("omitted", "planner.none", 0, stores("blobs", 1, 1.0), r"is not complete.*changed"),
         ("omitted", "planner.none", 0, _says_that_the_tool_ran, r"contradicts reach\.omitted"),
         ("omitted", "planner.none", 0, lambda step: _change_record(step, status="success"), r"contradicts reach\.omitted"),
         (
@@ -528,7 +556,6 @@ def _zero_success(step: dict[str, Any]) -> None:
         "answer",
         "count-true",
         "count-float",
-        "count-outside-the-offer",
         "record-of-a-run",
         "status-outside-the-offer",
         "category-outside-the-offer",
@@ -573,10 +600,12 @@ def test_a_rule_that_sees_nothing_is_an_error(
 
 def test_only_the_claim_on_the_arguments_states_constraints(live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]) -> None:
     stated = next(claim.constraints for claim in entry.claims if isinstance(claim, ReviewedClaim) and claim.constraints)
-    effects = _claim(entry, "effects.none")
+    effects = _claim(entry, "effects.whole_store")
     claims = tuple(replace(effects, constraints=stated) if claim is effects else claim for claim in entry.claims)
     changed = replace(entry, claims=claims)
-    with pytest.raises(ValueError, match=r"only the claim on the arguments states constraints: get_expression_grammar/effects\.none"):
+    with pytest.raises(
+        ValueError, match=r"only the claim on the arguments states constraints: get_expression_grammar/effects\.whole_store"
+    ):
         _judge(live, changed, runs)
 
 
@@ -597,8 +626,6 @@ def _left_to_what_follows(run: Run, part: tuple[str, ...]) -> str | None:
             return "approved run is not true"
         # Null is a value there. The case states what was sent.
         return "approved run differs from its case"
-    if run.surface.lifecycle is Lifecycle.STAGE and part in {("resources", name) for name in ("blob_writes", "review_writes", "changed")}:
-        return r"approved run contradicts effects\.none"
     return None
 
 
@@ -649,9 +676,11 @@ def test_each_part_of_a_recorded_call_is_missed_when_it_is_gone(
 @pytest.mark.parametrize(
     ("variant", "group", "name", "value"),
     [
-        *[("direct.default", "resources", name, [1, 1]) for name in ("pending_proposals", "blob_writes", "review_writes")],
-        ("direct.default", "resources", "changed", []),
+        *[(variant, "resources", name, []) for variant in ("direct.default", "mcp") for name in ("held", "changed")],
+        # Somebody who says that there is none has looked. On these paths nobody can.
+        *[(variant, "resources", name, "absent") for variant in ("direct.default", "mcp") for name in ("held", "changed")],
         *[("web.none", "resources", name, [[], []]) for name in ("information", "attempt")],
+        *[(variant, "resources", name, "not-measured") for variant in ("web.none", "mcp") for name in ("information", "attempt")],
         ("web.none", "wire", "sdk_is_error", False),
         *[(variant, "wire", "availability", "not-applicable") for variant in (*_WEB, *_PLANNER, "mcp")],
         ("planner.none", "wire", "availability", "absent-terminal"),
@@ -812,7 +841,15 @@ def _another_field(validation: dict[str, Any]) -> None:
 
 
 def _a_warning(validation: dict[str, Any]) -> None:
-    validation["warnings"] = [{"component": "source", "message": "Slow.", "severity": "low", "error_code": "slow_source"}]
+    validation["warnings"].append({"component": "source", "message": "Slow.", "severity": "low", "error_code": "slow_source"})
+
+
+def _no_warning(validation: dict[str, Any]) -> None:
+    validation["warnings"] = []
+
+
+def _another_suggestion(validation: dict[str, Any]) -> None:
+    validation["suggestions"][0]["message"] = "All is well."
 
 
 def _another_word(validation: dict[str, Any]) -> None:
@@ -829,22 +866,30 @@ def _an_error_of_a_whole_draft(validation: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("variant", "change"),
+    ("case", "variant", "change"),
     [
+        # An unfinished draft. The call is the first of a run that repeats it, or a Python call.
         *[
-            (variant, change)
-            for variant in ("direct.default", _PLANNER[1], _SENIOR[0], "mcp")
+            (case, variant, change)
+            for case, variant in (
+                ("read", "direct.schema-raising"),
+                *(("repeat", name) for name in (*_WEB, _PLANNER[1], _SENIOR[0], "mcp")),
+            )
             for change in (_another_code, _another_field, _another_word, _a_warning, _valid_when_empty)
         ],
-        # The draft of a Web run has a source and an output, and nothing is wrong with it.
-        *[(variant, change) for variant in _WEB for change in (_a_warning, _an_error_of_a_whole_draft)],
+        # A complete draft. It has a warning and a suggestion, and no error.
+        *[
+            ("read", variant, change)
+            for variant in ("direct.default", *_WEB, _PLANNER[1], _SENIOR[0], "mcp")
+            for change in (_a_warning, _no_warning, _another_suggestion, _an_error_of_a_whole_draft)
+        ],
     ],
 )
 def test_the_validation_of_a_draft_is_stated_and_not_asked_of_the_product(
-    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], variant: str, change: Callable[[dict[str, Any]], None]
+    live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], case: str, variant: str, change: Callable[[dict[str, Any]], None]
 ) -> None:
-    with pytest.raises(ValueError, match=rf"approved run contradicts .*read/{variant}"):
-        _judge(live, entry, altered(runs, "read", variant, lambda step: _drop_from_the_wire(step, change)))
+    with pytest.raises(ValueError, match=rf"approved run contradicts .*{case}/{variant}"):
+        _judge(live, entry, altered(runs, case, variant, lambda step: _drop_from_the_wire(step, change)))
 
 
 @pytest.mark.parametrize(
@@ -859,11 +904,11 @@ def test_the_validation_of_a_draft_is_stated_and_not_asked_of_the_product(
 def test_a_claim_states_every_constraint_of_the_live_schemas(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], constraints: Callable[[Any], Any], says: str
 ) -> None:
-    arguments = _claim(entry, "arguments.none")
+    arguments = _claim(entry, "arguments.empty_object")
     claims = tuple(
         replace(arguments, constraints=constraints(arguments.constraints)) if claim is arguments else claim for claim in entry.claims
     )
-    with pytest.raises(ValueError, match=rf"constraints differ from the claim: {_TOOL.value}/arguments\.none: .*{says} \[\("):
+    with pytest.raises(ValueError, match=rf"constraints differ from the claim: {_TOOL.value}/arguments\.empty_object: .*{says} \[\("):
         _judge(live, replace(entry, claims=claims), runs)
 
 
@@ -894,15 +939,26 @@ def _moves_the_draft(step: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     ("change", "says"),
     [
-        (lambda step: step["resources"].update(changed=["pending_proposals"]), "content changed"),
-        # The judge misses a part before it asks a claim. A run under explicit approval leaves these two to the claim.
-        (lambda step: step["resources"].update(changed=None), "changed"),
-        (lambda step: step["resources"].update(blob_writes=None), "blob_writes"),
-        (lambda step: step["resources"].update(review_writes=[1, 2]), "review_writes"),
-        (lambda step: step["resources"].update(pending_proposals=[0, 0]), "nothing that a call could change"),
+        (stores("composition_proposals", 1, 1), "changed what no claim names: .'composition_proposals'"),
+        (lambda step: step["resources"].update(changed="not-measured"), "changed"),
+        (lambda step: step["resources"].update(held="not-measured"), "held"),
+        (stores("interpretation_events", 1, 2), "changed what no claim names: .'interpretation_events'"),
+        # A table that the schema gets one day, or one that no run fills.
+        (stores("a_table_of_tomorrow", 0, 1), "changed what no claim names: .'a_table_of_tomorrow'"),
+        (stores("composition_states", 1, 1), "changed what no claim names: .'composition_states'"),
+        (had_none("approvals"), "nothing that a call could change: .'approvals'"),
         (_moves_the_draft, "the draft changed"),
     ],
-    ids=["same-count-other-content", "content-not-compared", "not-counted", "one-more", "nothing-there", "draft"],
+    ids=[
+        "same-count-other-content",
+        "content-not-compared",
+        "not-counted",
+        "one-more",
+        "new-table",
+        "saved-draft",
+        "nothing-there",
+        "draft",
+    ],
 )
 def test_every_run_with_a_store_shows_that_nothing_changed(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...], change: Callable[[dict[str, Any]], None], says: str
@@ -911,7 +967,7 @@ def test_every_run_with_a_store_shows_that_nothing_changed(
     assert {"omitted", "explicit", "true-marker"} <= {ref.case_id for ref in stored}
     for ref in stored:
         place = f"{_TOOL.value}/{ref.case_id}/{ref.variant_id}"
-        with pytest.raises(ValueError, match=rf"approved run (contradicts effects\.none|is not complete): {place}: .*{says}"):
+        with pytest.raises(ValueError, match=rf"approved run (contradicts effects\.whole_store|is not complete): {place}: .*{says}"):
             _judge(live, entry, altered(runs, ref.case_id, ref.variant_id, change))
 
 
@@ -954,7 +1010,7 @@ def test_a_read_that_is_not_answered_in_its_turn_is_an_error(
     )
     reach = _of_kind(entry, RequirementKind.REACH)
     with pytest.raises(
-        ValueError, match=rf"approved run contradicts reach\.never_proposed: .*explicit/{variant}: .*the call was not answered at once"
+        ValueError, match=rf"approved run contradicts reach\.nothing_to_approve: .*explicit/{variant}: .*the call was not answered at once"
     ):
         _judge(live, _with_cases(reach, restated), moved)
 
@@ -965,9 +1021,9 @@ def test_a_read_that_leaves_a_proposal_is_no_read(
 ) -> None:
     # Without the claim on effects, which refuses such a run too, the claim on proposals has to see it.
     reach = _of_kind(entry, RequirementKind.REACH)
-    waits = altered(runs, "explicit", variant, lambda step: step["resources"].update(pending_proposals=[1, 2]))
+    waits = altered(runs, "explicit", variant, stores("composition_proposals", 1, 2))
     with pytest.raises(
-        ValueError, match=rf"approved run contradicts reach\.never_proposed: .*explicit/{variant}: .*the call left a proposal"
+        ValueError, match=rf"approved run contradicts reach\.nothing_to_approve: .*explicit/{variant}: .*the call left a proposal"
     ):
         _judge(live, reach, waits)
 
@@ -986,14 +1042,16 @@ def test_a_successor_with_the_same_proof_is_accepted(live: RegistrarSnapshot, en
 
 
 def test_a_successor_that_proves_less_is_refused(live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]) -> None:
-    instruction, arguments = _claim(entry, "refusal.instruction"), _claim(entry, "refusal.arguments")
+    instruction, arguments = _claim(entry, "refusal.instruction_admitted"), _claim(entry, "refusal.answered")
     # The other assertion of the same kind reads the same runs and never asks whether the instruction works.
     weaker = replace(arguments, id="refusal.other", cases=instruction.cases)
-    with pytest.raises(ValueError, match=r"takes the place of .*/refusal\.instruction and proves less: refusal\.other: 7 obligations"):
+    with pytest.raises(
+        ValueError, match=r"takes the place of .*/refusal\.instruction_admitted and proves less: refusal\.other: 7 obligations"
+    ):
         _succeed(live, entry, runs, instruction, weaker)
     # Several claims may share the place of one. Together they have to meet all of it.
     _succeed(live, entry, runs, instruction, weaker, replace(instruction, id="refusal.kept"))
-    none = _claim(entry, "arguments.none")
+    none = _claim(entry, "arguments.empty_object")
     halves = [replace(none, id=f"arguments.{case.id}", cases=(case,)) for case in none.cases]
     _succeed(live, entry, runs, none, *halves)
     for left_out in ("read", "extra"):
@@ -1023,7 +1081,7 @@ def test_a_claim_that_proves_false_goes_back_to_an_open_question(
 def test_an_open_question_keeps_the_debt_of_the_claim_that_it_replaced(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]
 ) -> None:
-    call, instruction = _claim(entry, "evidence.call"), _claim(entry, "refusal.instruction")
+    call, instruction = _claim(entry, "evidence.tool_record"), _claim(entry, "refusal.instruction_admitted")
     # Fewer runs, no run at all, or an assertion that adds less would lose obligations on the way.
     for old, less in (
         (call, replace(_taken_back(call), cases=tuple(case for case in call.cases if case.id == "read"))),
@@ -1035,7 +1093,7 @@ def test_an_open_question_keeps_the_debt_of_the_claim_that_it_replaced(
     # Whatever takes the place of the question is measured as if it took the place of the claim.
     question = _taken_back(instruction)
     weaker = replace(instruction, id="refusal.other", assertion_id="argument_refusal")
-    with pytest.raises(ValueError, match=r"takes the place of .*/refusal\.instruction_open and proves less: refusal\.other"):
+    with pytest.raises(ValueError, match=r"takes the place of .*/refusal\.instruction_admitted_open and proves less: refusal\.other"):
         _succeed(live, entry, runs, question, weaker)
     _succeed(live, entry, runs, question, replace(instruction, id="refusal.repaired"))
     # A second question neither drops the reason nor the debt.
@@ -1055,12 +1113,12 @@ def test_a_run_that_contradicts_the_claim_does_not_lighten_the_debt(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]
 ) -> None:
     """That is the usual reason to take a claim back: the tool does something else, and new recordings show it."""
-    call, record = _claim(entry, "evidence.call"), sample_record(live, entry)
+    call, record = _claim(entry, "evidence.tool_record"), sample_record(live, entry)
     changed = runs
     for run in runs:
         if run.ref.case_id == "read" and run.steps[0].receipt("settled") is not None:
             changed = altered(changed, "read", run.ref.variant_id, _another_version)
-    with pytest.raises(ValueError, match=r"contradicts evidence\.call"):
+    with pytest.raises(ValueError, match=r"contradicts evidence\.tool_record"):
         _judge(live, entry, changed)
     question = _taken_back(call)
     check_succession(live, record, call, runs, (question,), changed)
@@ -1074,14 +1132,14 @@ def test_a_run_that_contradicts_the_claim_does_not_lighten_the_debt(
 def test_a_question_of_the_first_review_owes_nothing_to_its_successor(
     live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]
 ) -> None:
-    none = _claim(entry, "effects.none")
+    none = _claim(entry, "effects.whole_store")
     _succeed(live, entry, runs, replace(none, id="effects.open", basis=FindingBasis("What does it change?"), cases=()), none)
 
 
 def test_an_open_question_with_runs_names_a_rule_that_exists(live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]) -> None:
-    question = replace(_taken_back(_claim(entry, "effects.none")), assertion_id="nobody_wrote_it")
+    question = replace(_taken_back(_claim(entry, "effects.whole_store")), assertion_id="nobody_wrote_it")
     with pytest.raises(ValueError, match="names an unknown assertion"):
-        _judge(live, replace(entry, claims=tuple(question if claim.id == "effects.none" else claim for claim in entry.claims)), runs)
+        _judge(live, replace(entry, claims=tuple(question if claim.id == "effects.whole_store" else claim for claim in entry.claims)), runs)
 
 
 def test_what_the_base_owed_and_did_not_show_is_owed_by_the_successor(
@@ -1098,14 +1156,40 @@ def test_a_base_run_that_the_rule_of_today_refuses_still_names_the_obligation(
 ) -> None:
     record = sample_record(live, entry)
     refused = altered(runs, "read", "web.none", _another_version)
-    evidence = _claim(entry, "evidence.call")
+    evidence = _claim(entry, "evidence.tool_record")
     (read,) = (case for case in evidence.cases if case.id == "read")
     old = replace(evidence, cases=(read,))
     # The refusals show the other half of what a record owes.
     check_succession(live, record, old, refused, (evidence,), runs)
     beside = replace(read, runs=tuple(run for run in read.runs if run.variant_id != "web.none"))
-    with pytest.raises(ValueError, match=r"and proves less: evidence\.call: 1 obligations, \['web/audit/"):
+    with pytest.raises(ValueError, match=r"and proves less: evidence\.tool_record: 1 obligations, \['web/audit/"):
         check_succession(live, record, old, refused, (replace(evidence, cases=(beside,)),), runs)
+
+
+def test_a_replaced_claim_speaks_through_the_base_or_through_the_same_runs_of_today(entry: EntryDocument, runs: tuple[Run, ...]) -> None:
+    """The base may have recorded the calls in another form. That form is not read, and no run may get lost by it."""
+    whole = _claim(entry, "effects.whole_store")
+    old = replace(whole, cases=tuple(case for case in whole.cases if case.id in ("read", "extra")))
+    recorded = {case.id: (_REPO / WITNESS_ROOT / _TOOL.value / f"{case.id}.json").read_bytes() for case in old.cases}
+    # Today's runs are no part of it as long as the base can speak for itself.
+    base = runs_of_replaced_claim(_TOOL, old, recorded, ())
+    assert {run.ref.case_id for run in base} == {"read", "extra"} and set(map(repr, base)) <= set(map(repr, runs))
+    older = json.loads(recorded["extra"])
+    older["variants"] = unfold(older)
+    del older["variants"][-1]["steps"][-1]["resources"]["held"]
+    older["variants"], older["blocks"] = fold(older["variants"])
+    named = {(case.id, run.variant_id) for case in old.cases for run in case.runs}
+    # Another part of a call, or a file of the time before it had a table.
+    for written in (older, {"schema_version": 1, "variants": []}):
+        recorded["extra"] = json.dumps(written).encode()
+        today = runs_of_replaced_claim(_TOOL, old, recorded, runs)
+        assert {(run.ref.case_id, run.ref.variant_id) for run in today} == named and len(today) == len(named)
+    lost = tuple(run for run in runs if (run.ref.case_id, run.ref.variant_id) != ("extra", "mcp"))
+    with pytest.raises(ValueError, match="no approved run: get_expression_grammar/extra/mcp"):
+        runs_of_replaced_claim(_TOOL, old, recorded, lost)
+    sends = altered(runs, "extra", "mcp", lambda step: step.update(received={"another": 1}))
+    with pytest.raises(ValueError, match="approved run differs from its case: get_expression_grammar/extra/mcp"):
+        runs_of_replaced_claim(_TOOL, old, recorded, sends)
 
 
 def test_the_assertion_of_a_replaced_claim_stays_until_the_replacement_is_the_base(

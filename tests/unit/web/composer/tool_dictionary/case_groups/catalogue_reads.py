@@ -18,6 +18,8 @@ GROUP = CaseGroup(
         ("get_expression_grammar", "read"): "{}",
         ("get_expression_grammar", "extra"): '{"extra":true}',
         ("get_expression_grammar", "array"): "[]",
+        ("get_expression_grammar", "text-arguments"): '"{}"',
+        ("get_expression_grammar", "number-arguments"): "7",
         ("get_expression_grammar", "repeat"): "{}",
         ("get_expression_grammar", "explicit"): "{}",
     },
@@ -36,5 +38,8 @@ GROUP = CaseGroup(
         ("get_expression_grammar", "explicit"): STAGED,
         ("get_expression_grammar", "null-arguments"): ("mcp",),
         ("get_expression_grammar", "left-out"): ("mcp",),
+        # Only an MCP client can send these on a line of their own. Everywhere else they are refused like an array.
+        ("get_expression_grammar", "text-arguments"): ("mcp",),
+        ("get_expression_grammar", "number-arguments"): ("mcp",),
     },
 )

@@ -13,7 +13,6 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from sqlalchemy import Engine
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
@@ -44,6 +43,7 @@ from elspeth.web.composer.tools import get_expression_grammar
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
+from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.conftest import build_test_sessions_service
 from tests.unit.web.composer.test_authoring_reconciliation import _trained_context
@@ -51,7 +51,6 @@ from tests.unit.web.composer.test_llm_call_audit_summary import _PlannerAuditHos
 from tests.unit.web.composer.test_pipeline_planner import (
     _budget,
     _custody,
-    _empty_state,
     _plan,
     _response_with_call_id,
     _ScriptedCompletion,
@@ -62,6 +61,7 @@ from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _M
 from tests.unit.web.composer.test_planner_strict_dialect import _PLANNER_MODEL
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
+from tests.unit.web.composer.tool_dictionary.drafts import draft_of
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
@@ -75,7 +75,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireObservation,
     capture_step,
 )
-from tests.unit.web.composer.tool_dictionary.session_store import Holdings, counted, fill, held
+from tests.unit.web.composer.tool_dictionary.session_store import Holdings, counted, fill, held, stored_draft
 from tests.unit.web.composer.tool_dictionary.snapshot import _provider_names
 from tests.unit.web.composer.tool_dictionary.web_cases import _MARKERS, _feedback, _instruction
 
@@ -90,7 +90,10 @@ _CLOSED = "All declared information gaps are closed; emit the terminal proposal 
 
 @dataclass(frozen=True, slots=True)
 class PlannerStep:
+    """``before`` and ``after`` are the draft that the session store has around the call. The planner itself holds a copy."""
+
     before: CompositionState
+    after: CompositionState
     actual: ToolResult | ToolArgumentError
     admitted: str | None
     received: str
@@ -106,7 +109,7 @@ class PlannerStep:
             call_id=inv.tool_call_id,
             actual=self.actual,
             before=self.before,
-            after=self.actual.updated_state if type(self.actual) is ToolResult else self.before,
+            after=self.after,
             received_arguments_json=self.received,
             admitted_arguments_json=self.admitted,
             meaningful_fields=(),
@@ -114,8 +117,6 @@ class PlannerStep:
             resources=counted(self.held, self.held_after, information=_information(attempt), attempt=_ended(attempt)),
             evidence=EvidenceObservation(
                 Receipt(inv.arguments_canonical, inv.arguments_hash, inv),
-                Missing.ABSENT,
-                Missing.NOT_APPLICABLE,
                 Receipt(inv.result_canonical, inv.result_hash, inv),
             ),
         )
@@ -138,6 +139,7 @@ class PlannerFrame:
     """
 
     before: CompositionState
+    after: CompositionState
     received: str
     notice: dict[str, Any] | None
     held: Holdings
@@ -151,13 +153,13 @@ class PlannerFrame:
                 FrameBoundary.PLANNER_REPLY, attempt.planner_code.value, _NO_ANSWER if self.notice is None else self.notice["content"]
             ),
             before=self.before,
-            after=self.before,
+            after=self.after,
             received_arguments_json=self.received,
             admitted_arguments_json=None,
             meaningful_fields=(),
             wire=TerminalObservation(attempt.outcome.value, 0) if self.notice is None else None,
             resources=counted(self.held, self.held_after, information=_information(attempt), attempt=_ended(attempt)),
-            evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT, Missing.NOT_APPLICABLE, Missing.ABSENT),
+            evidence=EvidenceObservation(Missing.ABSENT, Missing.ABSENT),
         )
 
 
@@ -258,29 +260,31 @@ def _shown(selected: str) -> str:
 
 
 class _Counting(_ScriptedCompletion):
-    """Counts what the session holds whenever the planner sends a request."""
+    """Reads what the session store holds whenever the planner sends a request, the saved draft among it."""
 
-    def __init__(self, engine: Engine, session_id: str, data_dir: Path, *responses: Any) -> None:
+    def __init__(self, sessions: SessionServiceImpl, session_id: str, data_dir: Path, *responses: Any) -> None:
         super().__init__(*responses)
-        self._engine = engine
-        self._session_id = session_id
+        self._sessions = sessions
+        self._session_id = UUID(session_id)
         self._data_dir = data_dir
         self.holdings: list[Holdings] = []
+        self.drafts: list[CompositionState] = []
 
-    def count(self) -> None:
-        with self._engine.connect() as connection:
-            self.holdings.append(held(connection, self._session_id, self._data_dir))
+    async def count(self) -> None:
+        with self._sessions._engine.connect() as connection:
+            self.holdings.append(held(connection, self._data_dir))
+        self.drafts.append(await stored_draft(self._sessions, self._session_id))
 
     async def __call__(self, **kwargs: Any) -> Any:
-        self.count()
+        await self.count()
         return await super().__call__(**kwargs)
 
 
 class _Obedient(_Counting):
     """Answers the refusal of its first call with the call that the refusal asks for."""
 
-    def __init__(self, sent: Any, lead: int, engine: Engine, session_id: str, data_dir: Path, *responses: Any) -> None:
-        super().__init__(engine, session_id, data_dir, *responses)
+    def __init__(self, sent: Any, lead: int, sessions: SessionServiceImpl, session_id: str, data_dir: Path, *responses: Any) -> None:
+        super().__init__(sessions, session_id, data_dir, *responses)
         self._sent = sent
         self._lead = lead
 
@@ -312,7 +316,6 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         "escape_hatch_tool_contract_dialect": dialect,
     }
     recorder = audit.BufferingRecorder()
-    state = _empty_state()
     frame = case == "array"
     outcomes: list[ToolResult | ToolArgumentError] = []
     admissions: dict[int, str] = {}
@@ -357,12 +360,12 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         return replace(policy, discovery_tool_names=tuple(tool for tool in policy.discovery_tool_names if tool != name))
 
     engine, origin = await _session_context(content="Explain the expression syntax.")
-    counting = (engine, origin.session_id, tmp_path, *replies)
-    completion = _Obedient(inputs[0], lead, *counting) if case == "root-repair" else _Counting(*counting)
+    sessions = build_test_sessions_service(engine=engine, data_dir=tmp_path)
+    counting = (sessions, origin.session_id, tmp_path)
+    completion = _Obedient(inputs[0], lead, *counting, *replies) if case == "root-repair" else _Counting(*counting, *replies)
     try:
-        sessions = build_test_sessions_service(engine=engine, data_dir=tmp_path)
         with fenced_operation_context(engine, origin.session_id) as context:
-            await fill(sessions, engine, UUID(origin.session_id), tmp_path, context, state)
+            state = await fill(sessions, engine, UUID(origin.session_id), tmp_path, context, draft_of(case, ref.variant_id))
             custody = replace(
                 _custody(tmp_path),
                 session_engine=engine,
@@ -403,7 +406,7 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
                     )
             ended = ComposerPlannerCode.MALFORMED_RESPONSE if frame and senior else ComposerPlannerCode.DECLINED
             assert terminal.value.planner_code is ended
-            completion.count()
+            await completion.count()
             received = await _reload(sessions, UUID(origin.session_id), context, recorder, completion, lead)
     finally:
         engine.dispose()
@@ -417,6 +420,8 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
     for offer in offers:
         assert offer.names == tuple(tool["function"]["name"] for tool in completion.requests[lead]["tools"]) and not offer.admits(name)
     requests, attempts, holdings = completion.requests[lead:], recorder.planner_attempts[lead:], completion.holdings[lead:]
+    drafts = completion.drafts[lead:]
+    assert drafts[0] == state
     assert len(requests) == len(attempts) == (1 if frame and senior else len(inputs) + 1)
     assert len(outcomes) == (0 if frame else len(inputs))
     assert {request["model"] for request in requests} == {advisor["escape_hatch_model"] if senior else _PLANNER_MODEL}
@@ -437,12 +442,13 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
             # The refused reply leaves no trace in the conversation. The next request only adds the notice.
             assert second[:-1] == first
             notice = second[-1]
-        return PlannerExecution(ref, surface, attempts, (PlannerFrame(state, json.dumps(inputs[0]), notice, *holdings[:2]),))
+        read = PlannerFrame(drafts[0], drafts[1], json.dumps(inputs[0]), notice, holdings[0], holdings[1])
+        return PlannerExecution(ref, surface, attempts, (read,))
     steps = []
     for i, (actual, inv, raw) in enumerate(zip(outcomes, recorder.invocations, received, strict=True)):
         blocks = _feedback(requests[i + 1]["messages"], inv.tool_call_id)
         wire = WireObservation(blocks, inv.strict_sent, inv.wire_conformant, None, 1)
-        steps.append(PlannerStep(state, actual, admissions.get(i), raw, inv, wire, holdings[i], holdings[i + 1]))
+        steps.append(PlannerStep(drafts[i], drafts[i + 1], actual, admissions.get(i), raw, inv, wire, holdings[i], holdings[i + 1]))
     return PlannerExecution(ref, surface, attempts, tuple(steps))
 
 
