@@ -201,6 +201,8 @@ export interface DecisionMatter {
   /** Whether the card shows the values the decision is about. The server decides it. */
   shown_by_value: boolean;
   facts: DecisionFact[];
+  /** Specific reason for a disabled decision, when the server can name the repair. */
+  refusal?: string | null;
   /** False when `llm_draft` holds only the marker for a missing text. */
   llm_gave_text: boolean;
 }

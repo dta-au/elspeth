@@ -304,6 +304,17 @@ describe("AcknowledgementCard — per-kind copy", () => {
       expect(await screen.findByText(/step 'g' has no condition/i)).toBeTruthy();
     });
 
+    it("names the fields to remove while acknowledgement is disabled", async () => {
+      const refusal = 'Remove "page_body", "page_hash" from the cleanup mapping.';
+      const decision = { shown_by_value: true, facts: [], llm_gave_text: true, refusal };
+      renderCard(gateEvent({ user_term: "drop_raw_html_fields", decision }), { showAmend: false });
+      const accept = screen.getByRole("button", { name: /acknowledge the pipeline decision/i });
+      expect(accept).toHaveAttribute("aria-disabled", "true");
+      expect(accept).toHaveAccessibleDescription(refusal);
+      await userEvent.click(accept);
+      expect(api.resolveInterpretation).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["no values in the draft", { shown_by_value: true, facts: [], llm_gave_text: true }],
       ["no matter at all", null],

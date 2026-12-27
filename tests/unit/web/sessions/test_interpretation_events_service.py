@@ -94,6 +94,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateProvenance,
     CompositionStateRecord,
     CompositionValidationError,
+    InterpretationDecisionValuesMissingError,
     InterpretationNodeMissingError,
     PendingInterpretationCreationResult,
 )
@@ -3677,7 +3678,7 @@ async def test_resolve_pipeline_decision_rejects_custom_raw_field_preservation(s
             )
         )
 
-    with pytest.raises(ValueError, match=r"page_body|page_hash"):
+    with pytest.raises(InterpretationDecisionValuesMissingError) as caught:
         await service.resolve_interpretation_event(
             session_id=session_id,
             event_id=event_id,
@@ -3687,6 +3688,11 @@ async def test_resolve_pipeline_decision_rejects_custom_raw_field_preservation(s
             runtime_model_identifier=None,
             runtime_model_version=None,
         )
+    assert "Step 'drop_raw_html'" in str(caught.value)
+    assert 'Remove "page_body", "page_hash"' in str(caught.value)
+    assert "primary_colours" not in str(caught.value)
+    assert [event.id for event in await service.list_interpretation_events(session_id, status="pending")] == [event_id]
+    assert await service.get_current_state(session_id) == state
 
 
 @pytest.mark.asyncio

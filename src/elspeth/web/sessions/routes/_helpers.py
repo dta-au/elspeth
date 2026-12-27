@@ -1200,14 +1200,15 @@ def _open_decision_matter(event: InterpretationEventRecord, state: CompositionSt
     node = next((candidate for candidate in state.nodes if candidate.id == event.affected_node_id), None)
     if node is None or event.user_term is None:
         raise AuditIntegrityError(f"Open decision event {event.id} names no step of its own composition state")
+    llm_gave_text = event.llm_draft != NO_LLM_TEXT_DRAFT
     try:
         facts = pipeline_decision_facts(node, state, user_term=event.user_term)
-    except DecisionValuesMissingError:
-        facts = ()
+    except DecisionValuesMissingError as exc:
+        return DecisionMatterResponse(shown_by_value=True, facts=(), llm_gave_text=llm_gave_text, refusal=exc.refusal)
     return DecisionMatterResponse(
         shown_by_value=True,
         facts=tuple(DecisionFactResponse(name=fact.name, value=fact.value, label=fact.label) for fact in facts),
-        llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT,
+        llm_gave_text=llm_gave_text,
     )
 
 

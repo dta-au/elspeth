@@ -338,7 +338,7 @@ def _require_decision_values(stored: StoredDraft, *, affected_node_id: str, user
     try:
         pipeline_decision_facts(target, state, user_term=user_term)
     except DecisionValuesMissingError as exc:
-        raise InterpretationDecisionValuesMissingError(component_id=exc.component_id, missing=exc.missing) from exc
+        raise InterpretationDecisionValuesMissingError(component_id=exc.component_id, missing=exc.missing, refusal=exc.refusal) from exc
 
 
 def _validate_pipeline_decision_semantics_from_state_record(

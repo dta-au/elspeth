@@ -910,7 +910,7 @@ export function AcknowledgementCard({
           <DecisionMatterBody matter={decisionMatter} llmText={stripUserTermAnnotation(llmDraft)} />
         )}
         {decisionGated && (
-          <p id={decisionGateId} className="ack-card-gate-note">{DECISION_VALUES_MISSING}</p>
+          <p id={decisionGateId} className="ack-card-gate-note">{decision?.refusal ?? DECISION_VALUES_MISSING}</p>
         )}
         {/* Gate note: says WHY Approve is disabled and names the unlock
             condition, so the gated primary is never an unexplained dead

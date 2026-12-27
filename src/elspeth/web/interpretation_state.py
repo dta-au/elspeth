@@ -350,23 +350,32 @@ def resolved_review_evidence_is_coherent(
     kind: InterpretationKind,
 ) -> bool:
     """Whether one resolved row carries the complete evidence for ``kind``."""
-    if requirement["status"] != "resolved":
-        return False
+    return requirement["status"] == "resolved" and _resolved_evidence_problem(requirement, kind) is None
+
+
+def _resolved_evidence_problem(requirement: InterpretationRequirement, kind: InterpretationKind) -> str | None:
+    """Name the failed check without including the accepted value or either hash."""
     event_id = requirement["event_id"]
     if type(event_id) is not str or not event_id.strip():
-        return False
-    if type(requirement["accepted_value"]) is not str:
-        return False
+        return "has no event_id"
+    accepted = requirement["accepted_value"]
+    if type(accepted) is not str:
+        return "has no accepted_value"
     evidence_field = resolved_review_evidence_field(kind)
     other_evidence_field: ResolvedReviewEvidenceField = (
         "resolved_prompt_template_hash" if evidence_field == "accepted_artifact_hash" else "accepted_artifact_hash"
     )
     evidence = requirement[evidence_field]
+    if type(evidence) is not str or not evidence.strip():
+        return f"has no {evidence_field}"
+    if requirement[other_evidence_field] is not None:
+        return f"has unexpected {other_evidence_field}"
     if kind is InterpretationKind.LLM_MODEL_CHOICE:
-        accepted = requirement["accepted_value"]
-        if not accepted.strip() or evidence != model_choice_artifact_hash(accepted):
-            return False
-    return type(evidence) is str and bool(evidence.strip()) and requirement[other_evidence_field] is None
+        if not accepted.strip():
+            return "has no accepted model"
+        if evidence != model_choice_artifact_hash(accepted):
+            return "has a hash that does not match the accepted model"
+    return None
 
 
 class PromptTextPart(TypedDict):
@@ -637,6 +646,18 @@ def strip_authoring_options(options: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in options.items() if key not in AUTHORING_METADATA_OPTION_KEYS}
 
 
+class _RawFieldsPreservedError(ValueError):
+    """A complete cleanup mapping still carries raw fields."""
+
+    def __init__(self, *, context: str, node_id: str, fields: Sequence[str]) -> None:
+        self.refusal = _listed_line(
+            f"Step {node_id!r} keeps raw HTML or fingerprint fields in the cleanup mapping. Remove ",
+            [_quoted_name(field) for field in fields],
+            omission_note="",
+        )
+        super().__init__(f"{context}: raw-html cleanup decision preserves raw HTML/fingerprint field(s). {self.refusal}")
+
+
 @trust_boundary(
     tier=3,
     source="NodeSpec.options, an untyped Mapping[str, Any] persisted on the composer node and "
@@ -751,10 +772,7 @@ def validate_pipeline_decision_semantics(
         }
     )
     if preserved_raw_fields:
-        raise ValueError(
-            f"{context}: raw-html cleanup decision preserves raw HTML/fingerprint field(s) "
-            f"on node {node_id!r}: {preserved_raw_fields}. Remove them from mapping when select_only=true."
-        )
+        raise _RawFieldsPreservedError(context=context, node_id=node_id, fields=preserved_raw_fields)
 
 
 def validate_pipeline_decision_node_semantics(
@@ -2667,10 +2685,11 @@ class DecisionValuesMissingError(ValueError):
     to show, so it can be neither displayed as complete nor accepted.
     """
 
-    def __init__(self, *, component_id: str, missing: str) -> None:
+    def __init__(self, *, component_id: str, missing: str, refusal: str | None = None) -> None:
         super().__init__(f"step {component_id!r} has no {missing}")
         self.component_id = component_id
         self.missing = missing
+        self.refusal = refusal
 
 
 def pipeline_decision_facts(node: NodeSpec, state: CompositionState, *, user_term: str) -> tuple[DecisionFact, ...]:
@@ -2725,6 +2744,8 @@ def pipeline_decision_facts(node: NodeSpec, state: CompositionState, *, user_ter
             validate_pipeline_decision_node_semantics(
                 node=node, all_nodes=state.nodes, user_term=user_term, draft=None, context="cleanup review"
             )
+        except _RawFieldsPreservedError as exc:
+            raise DecisionValuesMissingError(component_id=node.id, missing="valid cleanup mapping", refusal=exc.refusal) from exc
         except ValueError as exc:
             raise DecisionValuesMissingError(component_id=node.id, missing="valid cleanup mapping") from exc
         return (
@@ -3512,14 +3533,14 @@ def _quoted_name(name: str) -> str:
     return json.dumps(shown, ensure_ascii=False)
 
 
-def _listed_line(intro: str, parts: Sequence[str]) -> str:
+def _listed_line(intro: str, parts: Sequence[str], *, omission_note: str = "; the review attests all of them") -> str:
     """``intro`` and as many ``parts`` as fit one bounded line; it says how many do not."""
     shown: list[str] = []
     length = len(intro)
     for part in parts:
         length += len(part) + (2 if shown else 0)
         omitted = len(parts) - len(shown)
-        suffix = f", and {omitted} more not listed; the review attests all of them."
+        suffix = f", and {omitted} more not listed{omission_note}."
         if shown and length + (len(suffix) if omitted > 1 else 1) > _PROMPT_REQUEST_LINE_MAX_CHARS:
             return f"{intro}{', '.join(shown)}{suffix}"
         shown.append(part)
@@ -4183,17 +4204,18 @@ def _validated_review_index(options: Mapping[str, Any]) -> dict[tuple[str, Inter
     return by_identity
 
 
-def _require_resolved_review_coherence(requirement: InterpretationRequirement) -> None:
-    if requirement["status"] != "resolved":
-        return
-    event_id = requirement["event_id"]
-    if type(event_id) is not str or not event_id.strip():
-        raise ValueError(f"resolved interpretation requirement {requirement['id']!r} has no event_id")
-    if type(requirement["accepted_value"]) is not str:
-        raise ValueError(f"resolved interpretation requirement {requirement['id']!r} has no accepted_value")
+def _require_resolved_review_coherence(
+    requirement: InterpretationRequirement, *, component_id: str, component_type: Literal["source", "transform"]
+) -> None:
     kind = InterpretationKind(requirement["kind"])
-    if not resolved_review_evidence_is_coherent(requirement, kind):
-        raise ValueError(f"resolved interpretation requirement {requirement['id']!r} has incoherent evidence")
+    problem = _resolved_evidence_problem(requirement, kind)
+    if problem is not None:
+        raise InterpretationReviewIntegrityError(
+            f"resolved interpretation requirement {requirement['id']!r} on {component_type} {component_id!r} {problem}",
+            component_id=component_id,
+            component_type=component_type,
+            kind=kind,
+        )
 
 
 def _node_review_artifact(
@@ -4426,7 +4448,7 @@ def _kept_decision_row(
     user_term = row["user_term"].strip()
     earlier_hash = _decision_matter_hash(earlier, earlier_state, user_term=user_term)
     if row["status"] == "resolved":
-        _require_resolved_review_coherence(row)
+        _require_resolved_review_coherence(row, component_id=earlier.id, component_type="transform")
         if row["accepted_artifact_hash"] != earlier_hash:
             raise InterpretationReviewIntegrityError(
                 f"resolved interpretation requirement {row['id']!r} hash drifted",
@@ -4640,7 +4662,7 @@ def _reconcile_node_options(
             reconciled.append(shell)
             continue
 
-        _require_resolved_review_coherence(previous_requirement)
+        _require_resolved_review_coherence(previous_requirement, component_id=previous.id, component_type="transform")
         if kind is InterpretationKind.VAGUE_TERM:
             unchanged = _vague_review_is_unchanged(previous, proposed, previous_requirement, proposed_requirement["draft"])
             if not unchanged and proposed_requirement["draft"] == previous_requirement["draft"]:
@@ -4811,7 +4833,7 @@ def _reconcile_source_options(
             if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
                 reconciled.append(shell)
                 continue
-            _require_resolved_review_coherence(previous_requirement)
+            _require_resolved_review_coherence(previous_requirement, component_id=component_id, component_type="source")
             acknowledged_fields = resolved_source_data_contract_fields(previous_requirement)
             if acknowledged_fields is None:
                 raise InterpretationReviewIntegrityError(
@@ -4841,7 +4863,7 @@ def _reconcile_source_options(
             reconciled.append(shell)
             continue
 
-        _require_resolved_review_coherence(previous_requirement)
+        _require_resolved_review_coherence(previous_requirement, component_id=component_id, component_type="source")
         if previous_authoring is None or proposed_authoring is None:
             raise ValueError("invented_source review requires reconstructible source_authoring metadata")
         stored_artifact = _resolved_review_hash(previous_requirement, kind)

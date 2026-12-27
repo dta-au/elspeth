@@ -30,6 +30,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     UnregisteredStoredDecisionReviewError,
     current_source_data_contract_demand,
@@ -1190,8 +1191,12 @@ def test_stale_accepted_hash_is_rejected_instead_of_silently_reopened() -> None:
         )
     )
 
-    with pytest.raises(ValueError, match="hash drifted"):
+    with pytest.raises(InterpretationReviewIntegrityError, match="hash that does not match the accepted model") as caught:
         reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    assert caught.value.component_id == "model"
+    assert caught.value.component_type == "transform"
+    assert caught.value.kind is InterpretationKind.LLM_MODEL_CHOICE
 
 
 def test_duplicate_review_identity_and_incoherent_resolved_metadata_fail_closed() -> None:
@@ -1221,7 +1226,7 @@ def test_duplicate_review_identity_and_incoherent_resolved_metadata_fail_closed(
     previous_incoherent = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [incoherent]}),))
     proposed = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [shell]}),))
 
-    with pytest.raises(ValueError, match="has no event_id"):
+    with pytest.raises(InterpretationReviewIntegrityError, match="has no event_id"):
         reconcile_authoritative_reviews(previous_incoherent, proposed, turn_start=None)
 
 
@@ -1357,7 +1362,8 @@ def test_review_reconciliation_failure_names_the_underlying_cause() -> None:
     assert result.updated_state.version == previous.version
     assert result.validation.errors[0].error_code == "review_reconciliation_failed"
     # The specific invariant, not just the generic retry instruction.
-    assert "hash drifted" in result.validation.errors[0].message, result.validation.errors[0].message
+    assert "hash that does not match the accepted model" in result.validation.errors[0].message, result.validation.errors[0].message
+    assert "transform 'enrich'" in result.validation.errors[0].message
     # ...and WHICH requirement drifted. This asserts a server-owned requirement
     # id reaching the planner, which is deliberate and redaction-safe: the id is
     # a pipeline identifier derived from kind + node id, not row content, and
@@ -1561,8 +1567,11 @@ def test_reconcile_still_judges_review_evidence_when_nothing_changes() -> None:
     )
     state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [unfit]}),))
 
-    with pytest.raises(ValueError, match="incoherent evidence"):
+    with pytest.raises(InterpretationReviewIntegrityError, match="hash that does not match the accepted model") as caught:
         reconcile_authoritative_reviews(state, state, turn_start=None)
+    assert caught.value.component_id == "model"
+    assert caught.value.component_type == "transform"
+    assert caught.value.kind is InterpretationKind.LLM_MODEL_CHOICE
 
 
 @pytest.mark.parametrize(

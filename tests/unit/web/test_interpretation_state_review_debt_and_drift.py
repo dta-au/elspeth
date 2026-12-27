@@ -23,6 +23,7 @@ component and review kind.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -38,6 +39,7 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+    DecisionValuesMissingError,
     InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     interpretation_sites,
@@ -45,6 +47,7 @@ from elspeth.web.interpretation_state import (
     model_choice_artifact_hash,
     pending_execution_interpretation_sites,
     pipeline_decision_artifact_hash,
+    pipeline_decision_facts,
     reconcile_authoritative_reviews,
     source_component_id,
 )
@@ -59,6 +62,7 @@ from tests.unit.web.test_interpretation_state import (
     _pipeline_decision_options,
     _state_with_cleanup_node,
     _state_with_llm,
+    _state_with_web_scrape_cleanup_node,
 )
 from tests.unit.web.test_interpretation_state_source_data_contract import _resolved_contract_options
 from tests.unit.web.test_interpretation_state_source_data_contract import _state as _contract_state
@@ -362,6 +366,41 @@ def test_reconcile_node_review_without_a_hash_raises_typed_integrity_error() -> 
         component_type="transform",
         kind=InterpretationKind.LLM_MODEL_CHOICE,
     )
+
+
+def test_reconcile_incoherent_review_evidence_names_the_step_and_kind() -> None:
+    shell = {"id": "model-choice-review", "kind": "llm_model_choice", "user_term": "model", "status": "pending"}
+    proposed = _state_with_llm({"model": "another-model", INTERPRETATION_REQUIREMENTS_KEY: [shell]})
+    for damage in (
+        {"resolved_prompt_template_hash": None},
+        {"accepted_artifact_hash": "a" * 64},
+        {"event_id": ""},
+    ):
+        review = _resolved_model_review(model_choice_artifact_hash(_MODEL))
+        review.update(damage)
+        previous = _state_with_llm({"model": _MODEL, INTERPRETATION_REQUIREMENTS_KEY: [review]})
+        with pytest.raises(InterpretationReviewIntegrityError) as caught:
+            reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+        _assert_integrity_error(caught.value, component_id=_NODE_ID, component_type="transform", kind=InterpretationKind.LLM_MODEL_CHOICE)
+        assert "model-choice-review" in str(caught.value)
+        assert "does not match the accepted model" not in str(caught.value)
+
+
+def test_cleanup_refusal_quotes_and_bounds_the_raw_fields_only() -> None:
+    names = [f'{index:02d}"\n' + "x" * 100 for index in range(20)]
+    mapping = {**dict.fromkeys(names, "output"), "ordinary": "output"}
+    state = _state_with_web_scrape_cleanup_node({"select_only": True, "mapping": mapping})
+    scrape, cleanup = state.nodes
+    producers = tuple(replace(scrape, id=f"fetch_{index}", options={"content_field": name}) for index, name in enumerate(names))
+    with pytest.raises(DecisionValuesMissingError) as caught:
+        pipeline_decision_facts(cleanup, replace(state, nodes=(*producers, cleanup)), user_term=RAW_HTML_CLEANUP_USER_TERM)
+    refusal = caught.value.refusal
+    assert refusal is not None
+    assert 'Remove "00\\"\\n' + "x" * 76 + '…"' in refusal
+    assert len(refusal) <= 1000
+    assert "more not listed" in refusal
+    assert "ordinary" not in refusal
+    assert "attests" not in refusal
 
 
 def test_reconcile_resolved_decision_the_previous_node_no_longer_implements_raises_typed_integrity_error() -> None:

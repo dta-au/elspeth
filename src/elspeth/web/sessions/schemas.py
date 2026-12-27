@@ -591,6 +591,7 @@ class DecisionMatterResponse(_StrictResponse):
     shown_by_value: bool
     facts: tuple[DecisionFactResponse, ...]
     llm_gave_text: bool
+    refusal: str | None = None
 
 
 class InterpretationEventResponse(_StrictResponse):
