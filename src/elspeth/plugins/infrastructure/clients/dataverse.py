@@ -978,6 +978,16 @@ class DataverseClient:
 
         # A successful PATCH may have no representation to decode.
         if has_no_content(response) or not response.content:
+            if method != "PATCH":
+                raise DataverseClientError(
+                    f"Dataverse GET returned HTTP {response.status_code} with no body",
+                    retryable=False,
+                    status_code=response.status_code,
+                    latency_ms=latency_ms,
+                    limiter_wait_ms=limiter_wait_ms,
+                    request_url=url,
+                    request_headers=fingerprinted,
+                )
             return DataversePageResponse(
                 status_code=response.status_code,
                 rows=[],

@@ -927,6 +927,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The CLI now names the output that refused a row and explains why. The failure report counts every failed result once and distinguishes rows omitted by a batch or collector from source validation failures. Outputs record a reason code so changing the message cannot change the report.
 - CSV output starts the first appended row on a new line even if the file lacks a final line ending.
   If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
+- A Dataverse read without a response body now fails instead of silently dropping rows or treating a record as missing.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
