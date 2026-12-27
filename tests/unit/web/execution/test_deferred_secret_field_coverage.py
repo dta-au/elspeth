@@ -122,9 +122,14 @@ def _state(kind: Kind, plugin: str, options: dict[str, Any]) -> CompositionState
 
 def _loaded_options(kind: Kind, plugin: str, path: tuple[str, ...], held: str, *, names: frozenset[str], wired: bool) -> Any:
     """What the settings loader is given at ``path`` when deferred validation knows ``names``."""
-    state = _state(kind, plugin, _nested(path, held))
+    options = _nested(path, held)
+    origin = None
+    if plugin == "azure_blob" and path in (("sas_token",), ("client_secret",)):
+        origin = "https://coverage.blob.core.windows.net"
+        options["account_url"] = origin
+    state = _state(kind, plugin, options)
     policy = PolicyLoweredState(state, state, (), (), (), frozenset())
-    rules = (SecretWiringRule(_NAME, kind, plugin, ".".join(path)),) if wired else ()
+    rules = (SecretWiringRule(_NAME, kind, plugin, ".".join(path), origin),) if wired else ()
     given: list[Mapping[str, Any]] = []
 
     def load(config: Mapping[str, object], *, expand_env_vars: bool = False) -> ElspethSettings:

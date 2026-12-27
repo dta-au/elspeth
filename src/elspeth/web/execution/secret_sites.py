@@ -42,6 +42,7 @@ from elspeth.contracts.secrets import (
     WebSecretResolver,
 )
 from elspeth.core.secrets import collect_disallowed_secret_ref_markers, collect_option_secret_references
+from elspeth.plugins.infrastructure.azure_auth import azure_blob_managed_identity_requested
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.yaml_generator import (
     node_option_document_path,
@@ -75,7 +76,7 @@ class UnauthorizedSecretWiring:
     component_id: str | None
     component_type: str
     plugin: str
-    secret_name: str
+    secret_name: str | None
     field_path: str
     denial: str
 
@@ -120,6 +121,13 @@ class SecretSiteAdmissionDiverged(RuntimeError):
     secret evidence moments earlier, so a refusal here means the two states
     diverged; the run is never frozen with a guessed site set.
     """
+
+
+def unauthorized_wirings_without_service(
+    admission: SecretSiteAdmission, policy: SecretWiringPolicy | None
+) -> tuple[UnauthorizedSecretWiring, ...]:
+    """Return secretless wiring refusals that remain enforceable without an inventory."""
+    return tuple(item for item in admission.unauthorized if item.secret_name is None) if policy is not None else ()
 
 
 def _reference_identity(reference: OptionSecretReference) -> tuple[object, ...]:
@@ -191,7 +199,11 @@ def admit_secret_sites(
         return tuple(collect_option_secret_references(component.options, inventory_names))
 
     def judge_authorization(
-        component_id: str | None, component_type: str, plugin: str, authored_references: tuple[OptionSecretReference, ...]
+        component_id: str | None,
+        component_type: str,
+        plugin: str,
+        authored_component: SourceSpec | NodeSpec | OutputSpec,
+        authored_references: tuple[OptionSecretReference, ...],
     ) -> None:
         for reference in authored_references:
             denial = secret_wiring_authorization_error(
@@ -200,11 +212,29 @@ def admit_secret_sites(
                 component_type=component_type,
                 plugin=plugin,
                 option_key=reference.field_path,
+                component_id=component_id,
+                component_options=authored_component.options,
             )
             if denial is not None:
                 unauthorized.append(
                     UnauthorizedSecretWiring(component_id, component_type, plugin, reference.secret_name, reference.field_path, denial)
                 )
+        if (
+            plugin == "azure_blob"
+            and component_type in ("source", "sink")
+            and azure_blob_managed_identity_requested(authored_component.options)
+        ):
+            denial = secret_wiring_authorization_error(
+                secret_wiring_policy,
+                secret_name=None,
+                component_type=component_type,
+                plugin=plugin,
+                option_key="use_managed_identity",
+                component_id=component_id,
+                component_options=authored_component.options,
+            )
+            if denial is not None:
+                unauthorized.append(UnauthorizedSecretWiring(component_id, component_type, plugin, None, "use_managed_identity", denial))
 
     def judge_placement(component_id: str | None, component_type: str, plugin: str, lowered: SourceSpec | NodeSpec | OutputSpec) -> None:
         violations = collect_disallowed_secret_ref_markers(
@@ -268,7 +298,7 @@ def admit_secret_sites(
         component_id = _source_policy_component_id(source_name)
         authored_references = references_in(authored_source)
         judge_placement(component_id, "source", lowered_source.plugin, lowered_source)
-        judge_authorization(component_id, "source", authored_source.plugin, authored_references)
+        judge_authorization(component_id, "source", authored_source.plugin, authored_source, authored_references)
         account(
             component_name=source_name,
             component_type="source",
@@ -281,7 +311,7 @@ def admit_secret_sites(
             raise SecretSiteAdmissionDiverged("Plugin-policy lowering reordered the pipeline's nodes")
         authored_references = references_in(authored_node)
         judge_placement(lowered_node.id, "transform", lowered_node.plugin or "<unset>", lowered_node)
-        judge_authorization(authored_node.id, "transform", authored_node.plugin or "<unset>", authored_references)
+        judge_authorization(authored_node.id, "transform", authored_node.plugin or "<unset>", authored_node, authored_references)
         account(
             component_name=lowered_node.id,
             component_type="transform",
@@ -294,7 +324,7 @@ def admit_secret_sites(
             raise SecretSiteAdmissionDiverged("Plugin-policy lowering reordered the pipeline's sinks")
         authored_references = references_in(authored_output)
         judge_placement(lowered_output.name, "sink", lowered_output.plugin, lowered_output)
-        judge_authorization(authored_output.name, "sink", authored_output.plugin, authored_references)
+        judge_authorization(authored_output.name, "sink", authored_output.plugin, authored_output, authored_references)
         account(
             component_name=lowered_output.name,
             component_type="sink",
@@ -325,19 +355,26 @@ def admit_frozen_secret_sites(
 ) -> AdmittedSecretSites | None:
     """Recompute admission for the exact state pair a run's frozen document is generated from.
 
-    ``None`` when there is no secret service or principal: the gate did not
-    run, so nothing resolves. Any refusal raises: the preflight passed the
-    same evidence, so a refusal here is divergence, never a run to start.
+    ``None`` when there is no secret service or principal, after enforcing
+    secretless wiring rules that need no inventory. Other refusals require the
+    service-backed evidence used by preflight.
     """
-    if secret_service is None or user_id is None:
-        return None
+    inventory_names = (
+        frozenset() if secret_service is None or user_id is None else frozenset(item.name for item in secret_service.list_refs(user_id))
+    )
     admission = admit_secret_sites(
         authored=authored,
         lowered=lowered,
         operator_profile_references=operator_profile_references,
-        inventory_names=frozenset(item.name for item in secret_service.list_refs(user_id)),
+        inventory_names=inventory_names,
         secret_wiring_policy=secret_wiring_policy,
     )
-    if admission.refused:
-        raise SecretSiteAdmissionDiverged("Secret-site admission refused a state its preflight admitted")
+    without_service = secret_service is None or user_id is None
+    unauthorized = unauthorized_wirings_without_service(admission, secret_wiring_policy) if without_service else admission.unauthorized
+    if unauthorized or (admission.refused and not without_service):
+        denials = "; ".join(item.denial for item in unauthorized)
+        detail = f": {denials}" if denials else ""
+        raise SecretSiteAdmissionDiverged(f"Secret-site admission refused a state its preflight admitted{detail}")
+    if without_service:
+        return None
     return admission.sites

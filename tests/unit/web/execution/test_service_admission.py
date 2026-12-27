@@ -36,8 +36,10 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.errors import ExecutionApprovalRequired, PipelineValidationError
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.secret_guard import ExecutionSecretApprovalRequired
+from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged
 from elspeth.web.execution.service import ExecutionServiceImpl
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.web.execution import test_service as _service_tests
@@ -986,6 +988,176 @@ class TestFanoutGuardProducerIndexDerivesPublication:
 
 
 class TestExecutionFanoutGuard:
+    @pytest.mark.asyncio
+    async def test_launch_uses_the_managed_identity_address_admitted_without_a_secret_service(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+    ) -> None:
+        address = "https://TEAMSTORE.BLOB.CORE.WINDOWS.NET:8443/"
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "use_managed_identity": "yes",
+                        "account_url": address,
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+        policy = SecretWiringPolicy(
+            rules=(SecretWiringRule(None, "source", "azure_blob", "use_managed_identity", "https://teamstore.blob.core.windows.net:8443"),)
+        )
+
+        with patch.object(service, "_secret_wiring_policy", policy), patch.object(service, "_run_pipeline") as run_pipeline:
+            run_id = await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+
+        assert isinstance(run_id, UUID)
+        run_pipeline.assert_called_once()
+        assert mock_session_service.get_current_state.return_value.sources["source"]["options"]["account_url"] == address
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("managed_identity_value", ["yes", 1])
+    async def test_launch_rechecks_blob_managed_identity_origin_without_a_secret_service(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+        managed_identity_value: object,
+    ) -> None:
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "auth_mode": "managed_identity",
+                        "use_managed_identity": managed_identity_value,
+                        "account_url": "https://teamstore.blob.core.windows.net",
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+
+        with patch.object(service, "_run_pipeline"), pytest.raises(SecretSiteAdmissionDiverged) as raised:
+            await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+
+        message = str(raised.value)
+        assert "step 'source'" in message
+        assert "option 'use_managed_identity'" in message
+        assert "secret_wiring_allowlist" in message
+        mock_session_service.create_run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_launch_reads_false_managed_identity_flag_as_sas(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+    ) -> None:
+        class _AdmissionReached(Exception):
+            pass
+
+        class _Store(WebSecretResolver):
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                return [SecretInventoryItem("BLOB_KEY", "user", True)]
+
+            def has_ref(self, user_id: str, name: str) -> bool:
+                return name == "BLOB_KEY"
+
+            def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+                return ResolvedSecret(name, "sv=test&sig=test", "user", "a" * 64)
+
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "use_managed_identity": "false",
+                        "sas_token": {"secret_ref": "BLOB_KEY"},
+                        "account_url": "https://teamstore.blob.core.windows.net",
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+        store = _Store()
+        policy = SecretWiringPolicy(
+            rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://teamstore.blob.core.windows.net"),)
+        )
+
+        def stop_after_admission(frozen: FrozenRunSettings, **_kwargs: object) -> None:
+            assert frozen.admitted_secret_sites is not None
+            assert [(site.secret_name, site.document_path) for site in frozen.admitted_secret_sites.sites] == [
+                ("BLOB_KEY", ("sources", "source", "options", "sas_token"))
+            ]
+            raise _AdmissionReached
+
+        with (
+            patch.object(service, "_secret_service", store),
+            patch.object(service, "_secret_wiring_policy", policy),
+            patch("elspeth.web.execution.service.capture_execution_envelope", side_effect=stop_after_admission),
+        ):
+            with pytest.raises(ExecutionSecretApprovalRequired) as raised:
+                await _execute(
+                    service,
+                    session_id=session_id,
+                    user_id="alice",
+                    auth_provider_type="local",
+                    execution_fixture=execution_fixture,
+                )
+            with pytest.raises(_AdmissionReached):
+                await _execute(
+                    service,
+                    session_id=session_id,
+                    user_id="alice",
+                    auth_provider_type="local",
+                    secret_ack_token=raised.value.guard.ack_token,
+                    execution_fixture=execution_fixture,
+                )
+
     def test_source_native_llm_bounds_downstream_llm_transform_to_one_row(self, tmp_path: Path) -> None:
         """A source:llm may emit zero or one row, never unknown fanout."""
         from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec

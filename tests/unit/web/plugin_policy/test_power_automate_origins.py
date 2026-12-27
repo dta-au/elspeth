@@ -118,12 +118,14 @@ def test_both_source_and_sink_origins_are_checked_before_resolution(origin: obje
 
 def test_allowed_origin_and_secret_wiring_are_independent() -> None:
     wiring = SecretWiringPolicy((SecretWiringRule("FLOW_URL", "source", "power_automate", "auth.trigger_url_secret"),))
-    assert wiring.authorizes(secret_name="FLOW_URL", component_type="source", plugin="power_automate", option_key="auth.trigger_url_secret")
+    assert wiring.matching_rules(
+        secret_name="FLOW_URL", component_type="source", plugin="power_automate", option_key="auth.trigger_url_secret"
+    )
     refused = validate_plugin_policy(
         _state("https://flow.example"), snapshot=_snapshot(()), profile_registry=None, catalog=_NoCatalogRead()
     )
     assert any(finding.error_code == "power_automate_origin_not_allowed" for finding in refused.findings)
-    assert not SecretWiringPolicy(()).authorizes(
+    assert not SecretWiringPolicy(()).matching_rules(
         secret_name="FLOW_URL", component_type="source", plugin="power_automate", option_key="auth.trigger_url_secret"
     )
 

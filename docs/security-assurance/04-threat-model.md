@@ -272,9 +272,11 @@ Model output is Tier 3. Controls:
   planner (composer invariants,
   [AGENTS.md](../../AGENTS.md#composer-invariants-non-negotiable)).
 - **Bounded authority over connectors.** Web-authored pipelines may use only
-  plugins in the operator's policy; cloud targets, LLM endpoints and search
-  services are reached only through operator profiles whose endpoints and
-  credentials the author cannot set; LLM nodes cannot set a base URL
+  plugins in the operator's policy; LLM endpoints and search services are
+  reached only through operator profiles whose endpoints and credentials the
+  author cannot set; LLM nodes cannot set a base URL. Azure Blob with SAS,
+  service-principal or managed-identity authentication reaches only the exact
+  origin that an operator's rule names, and follows no redirect
   ([02 § 4.2](02-data-flows-and-trust-boundaries.md#42-operator-profiles-for-web-authored-pipelines))
   [EV-013] [EV-503].
 - **Data minimisation.** A prompt or query template can read only the
@@ -344,9 +346,10 @@ Controls:
   from plugin declarations.
 - Server secrets come only from the operator allowlist and never include
   `ELSPETH_*` internal names; wiring a secret into an option is denied
-  unless the operator's wiring allowlist names that exact destination; the
-  user must acknowledge the exact wiring set immediately before launch; the
-  model sees secret names, never values
+  unless the operator's wiring allowlist names that exact destination, for
+  Azure Blob with its exact origin; Azure Blob with managed identity needs
+  such a rule too; the user must acknowledge the exact wiring set immediately
+  before launch; the model sees secret names, never values
   ([07 § 2.3](07-secrets-and-key-management.md#23-secrets-used-by-web-authored-pipelines))
   [EV-211] [EV-214] [EV-215].
 - A finite, versioned detector refuses credential-named control fields,

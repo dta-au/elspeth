@@ -99,6 +99,27 @@ class TestEvaluateExecutionSecretGuard:
         # one snapshot can never authorize a mutated one.
         assert guard_a1.ack_token != guard_b.ack_token
 
+    def test_blob_address_is_disclosed_and_rekeys_approval(self) -> None:
+        first = _state(
+            source=_source(
+                {"account_url": "https://teamstore.blob.core.windows.net", "sas_token": {"secret_ref": "BLOB_KEY"}},
+                plugin="azure_blob",
+            )
+        )
+        changed = _state(
+            source=_source(
+                {"account_url": "https://other.blob.core.windows.net", "sas_token": {"secret_ref": "BLOB_KEY"}},
+                plugin="azure_blob",
+            )
+        )
+
+        first_guard = evaluate_execution_secret_guard(first)
+        changed_guard = evaluate_execution_secret_guard(changed)
+
+        assert first_guard is not None and changed_guard is not None
+        assert first_guard.wirings[0].address == "https://teamstore.blob.core.windows.net"
+        assert first_guard.ack_token != changed_guard.ack_token
+
     def test_annotation_prepends_audit_comment_with_token(self) -> None:
         state = _state(source=_source({"path": "/data/in.csv", "api_key": {"secret_ref": "KEY"}}))
         guard = evaluate_execution_secret_guard(state)

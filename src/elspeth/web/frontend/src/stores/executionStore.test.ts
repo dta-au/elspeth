@@ -1352,6 +1352,7 @@ describe("executionStore secret guard", () => {
         component_type: "transform" as const,
         plugin: "llm_transform",
         option_key: "api_key",
+        address: null,
       },
     ],
   };
