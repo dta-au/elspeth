@@ -50,7 +50,14 @@ or an image.
 
   Web import refuses a YAML file with a missing gate choice. The message
   names `gates.item.on_error` and gives both choices.
-
+- **Names that differ only in capitals are refused.** Two sources `Orders` and `orders`, two outputs, two queues or two
+  settings that a run reads as one name stop the file or pipeline before it starts, and so do two such names in
+  `ELSPETH_*` variables. The message names both; rename or remove one. Earlier releases kept only the later of the two
+  without a message, and a file with two such queues ran. Check earlier runs of such a pipeline: rows of one source may
+  be missing, or rows may be in the other output's file.
+- **The YAML import refuses a pipeline that could not be opened afterwards.** Source, output and queue names, also those
+  from an older export, must be in lower case, in the form the message shows. The present draft stays. Correct the file
+  and import it again. Shared pipelines and library entries follow the same rule.
 - **Only the settings file you name is read.** A `<name>.local.yaml` and a `dynaconf_hooks.py` beside it were used without
   a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
   place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
@@ -98,6 +105,14 @@ or an image.
   change ends, also when it does not use the changed plugin or credential. Run
   it again. A credential that is only missing ends no run: the run waits and
   continues once the credential is back, or until its user cancels it.
+- **Where the prompt shield is required, send every source that feeds a queue before an LLM step through it,** or put
+  one shield behind the queue. The run is refused otherwise. The message names up to three pairs of queue and source.
+- **Names of sources, queues and outputs, and the labels and destinations of gate routes, may not end with a line
+  break.** Such a settings file is refused.
+- **Where content safety is required, every output that the answers of an LLM step reach needs it.** The run is
+  refused otherwise.
+- **`keyword_filter` with `fields: all` also scans inside objects and lists, including the keys inside them.** The names
+  of the fields themselves are not searched. Name the fields if you want to scan only some.
 - **Give each output its own path.** Settings in which two outputs write to one
   file or object are refused before the run starts. Local outputs may share a
   path if each uses `append_or_create` or `auto_increment`; appending needs one

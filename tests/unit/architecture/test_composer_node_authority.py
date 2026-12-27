@@ -22,7 +22,6 @@ _NODE_CONSTRUCTOR_AUTHORITIES: dict[tuple[str, str], str] = {
     (_COMPOSER + "yaml_importer", "_queues_from_runtime_mapping"): "Import queues from the user's YAML.",
     (_COMPOSER + "tools.state_responses", "_node"): "Decode an already-owned node from an existing result.",
     (_COMPOSER + "state", "CompositionState._restore"): "Restore verbatim stored nodes without authoring any.",
-    ("elspeth.web.sessions.pending_interpretation", "_node_specs_from_state_record"): "Read existing nodes to check review evidence.",
 }
 _NODE_MAPPING_PROJECTIONS: dict[tuple[str, str], str] = {
     (_COMPOSER + "state", "_serialize_composition_node"): "Serialize an existing owned node.",

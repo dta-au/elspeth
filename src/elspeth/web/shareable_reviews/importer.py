@@ -32,6 +32,7 @@ from uuid import UUID, uuid4
 import structlog
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
+from sqlalchemy import Dialect
 
 from elspeth.contracts.blobs import (
     BlobQuotaExceededError,
@@ -65,6 +66,7 @@ from elspeth.web.sessions.routes.composer.state import (
     SharedImportFile,
     SinkPathBindingRequest,
     SourceBlobRowsBindingRequest,
+    require_draft_that_can_be_opened,
 )
 from elspeth.web.sessions.shared_imports import (
     CopyManifest,
@@ -339,7 +341,7 @@ class _SeedPlan:
     title: str
 
 
-def _plan_seed(snapshot: ParsedSnapshot) -> _SeedPlan:
+def _plan_seed(snapshot: ParsedSnapshot, dialect: Dialect) -> _SeedPlan:
     if not snapshot.import_allowed:
         raise ImportNotAllowedError("this share link does not allow import")
     plan = _plan_bindings(snapshot.files, snapshot.sink_paths)
@@ -347,6 +349,9 @@ def _plan_seed(snapshot: ParsedSnapshot) -> _SeedPlan:
         composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
     except CompositionRestoreError as exc:
         raise unreadable_shared_composition(exc) from exc
+    require_draft_that_can_be_opened(
+        composition, dialect=dialect, remedy="Ask the person who shared it to correct the pipeline and share it again."
+    )
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids
     # (the YAML length cap) before anything is created. 422 matches what
@@ -418,7 +423,7 @@ async def _prepare(
     """Commit the exact transfer decision while the original grant is held."""
     async with service.hold_snapshot(token=token) as (payload, snapshot, held):
         # Reject an unreadable graph before allocating durable storage.
-        await run_pinned_worker(_plan_seed, snapshot)
+        await run_pinned_worker(_plan_seed, snapshot, repository.engine.dialect)
         size = sum(entry["size_bytes"] for entry in snapshot.files)
         if size > settings.max_blob_storage_per_session_bytes:
             raise HTTPException(status_code=413, detail="Shared files exceed this session's storage limit")
@@ -472,7 +477,7 @@ async def _consume(
     manifest = record.manifest
     copy = await run_pinned_worker(repository.read_copy, manifest)
     snapshot = await run_pinned_worker(ShareableReviewService.parse_snapshot, copy.snapshot)
-    plan = await run_pinned_worker(_plan_seed, snapshot)
+    plan = await run_pinned_worker(_plan_seed, snapshot, repository.engine.dialect)
     copies = tuple(_FrozenCopy(entry, content) for entry, content in zip(snapshot.files, copy.files, strict=True))
     payload_digest = f"sha256:{manifest.grant.grant_hash}"
     session_service: SessionServiceProtocol = request.app.state.session_service

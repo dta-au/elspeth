@@ -12,8 +12,11 @@ from sqlalchemy.engine import make_url
 from tests.helpers.ordered_draft import DECLARED_ORDER, order_of, ordered_document, read_in_pages, stored_and_reloaded, submit
 
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
+from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.sessions.converters import preview_stored_graph
 from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.routes.composer.state import require_draft_that_can_be_opened
 from elspeth.web.sessions.schema import initialize_session_schema
 
 pytestmark = pytest.mark.testcontainer
@@ -56,3 +59,22 @@ async def test_a_stored_draft_comes_back_in_its_order_and_reads_the_same(session
     pages, _document = read_in_pages(state, catalog, tmp_path)
     assert len(pages) > 1
     assert read_in_pages(reloaded, catalog, tmp_path)[0] == pages
+
+
+@pytest.mark.asyncio
+async def test_import_preview_matches_postgres_json_with_escaped_characters(session_engine: Engine) -> None:
+    draft = composition_state_from_runtime_yaml(
+        r"""
+sinks:
+  main:
+    plugin: json
+    on_write_failure: discard
+    options:
+      note: {"z": "a\u0000b", "\ud83d\ude00": "\ud83d\ude00", "a": 1}
+"""
+    )
+    require_draft_that_can_be_opened(draft, dialect=session_engine.dialect)
+    preview = preview_stored_graph(draft, session_engine.dialect)
+    reloaded = await stored_and_reloaded(draft, session_engine)
+    assert list(reloaded.outputs[0].options["note"].items()) == [("z", "a\x00b"), ("😀", "😀"), ("a", 1)]
+    assert reloaded.to_dict() == preview.to_dict()

@@ -7,6 +7,7 @@ operator placeholders into output data.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -31,10 +32,13 @@ from elspeth.core.config import (
     _reject_file_backed_template_options_for_in_memory_loader,
     load_bounded_pipeline_yaml,
 )
+from elspeth.core.dynaconf_normalization import USER_DATA_KEYS, refuse_names_dynaconf_joins
 
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
 if TYPE_CHECKING:
+    from dynaconf.base import Settings
+
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive, PowerAutomateNonliveConstruction
 
 
@@ -76,6 +80,40 @@ def _admit_power_automate_effective_settings(settings: ElspethSettings, archive:
         raise ValueError("power_automate_execution_settings_differ")
 
 
+def _section_value(key: object, value: object) -> object:
+    """Compare all section names but only descend into settings.
+
+    In particular, secrets.mapping holds case-sensitive environment names.
+    """
+    return value if str(key).lower() in ElspethSettings.model_fields else None
+
+
+def _refuse_two_variables_for_one_setting(dynaconf_settings: Settings) -> None:
+    """Refuse names in the ELSPETH_ variables that Dynaconf would join before the settings are compared.
+
+    They stand in the names of two variables, or both in the value of one.
+    Names below options, routes and branches may differ only in capitals.
+    """
+    from dynaconf.utils.parse_conf import Merge, boolean_fix, parse_conf_data
+
+    variables: dict[tuple[str, ...], str] = {}
+    for variable in sorted(os.environ):
+        parts = variable.removeprefix("ELSPETH_").replace("__", ".").split(".")
+        if not variable.startswith("ELSPETH_") or parts[0].lower() not in ElspethSettings.model_fields:
+            continue
+        kept = next((index for index, part in enumerate(parts, 1) if part.lower() in USER_DATA_KEYS), len(parts))
+        setting = (*(part.lower() for part in parts[:kept]), *parts[kept:])
+        if setting in variables:
+            raise ValueError(f"The environment variables {variables[setting]!r} and {variable!r} name the same setting; remove one of them")
+        variables[setting] = variable
+        value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True, box_settings=dynaconf_settings)
+        if isinstance(value, Merge):
+            value = value.value
+        for part in reversed(parts):
+            value = {part: value}
+        refuse_names_dynaconf_joins(value)
+
+
 def load_nonlive_settings_from_config_dict(
     config_dict: Mapping[str, object],
     *,
@@ -96,7 +134,10 @@ def load_nonlive_settings(config_path: Path, *, archive: PowerAutomateArchive) -
     raw = load_bounded_pipeline_yaml(config_path.read_text())
     if not isinstance(raw, Mapping):
         raise ValueError("Configuration must be a mapping")
-    _, context = project_power_automate_nonlive(_lowercase_schema_keys(dict(raw)), archive)
+    sections = _lowercase_schema_keys({key: _section_value(key, value) for key, value in raw.items()})
+    _, context = project_power_automate_nonlive(
+        {key: value for key, value in sections.items() if key in ElspethSettings.model_fields}, archive
+    )
     settings = load_settings(config_path, source_settings=archive.settings, power_automate_archive=archive)
     _admit_power_automate_effective_settings(settings, archive)
     return LoadedNonliveSettings(settings, context)
@@ -399,6 +440,7 @@ def load_settings(
     from dynaconf.base import Settings
     from dynaconf.loaders import env_loader
     from dynaconf.vendor.ruamel import yaml as dynaconf_yaml
+    from dynaconf.vendor.ruamel.yaml.constructor import DuplicateKeyError
 
     requested_path = config_path
     config_path = config_path.absolute()
@@ -442,14 +484,22 @@ def load_settings(
     )
     if _yaml_only:
         contents.seek(0)
-        # Two spellings of one section are one key; the later one replaces the earlier.
-        sections = {str(key).upper(): value for key, value in dynaconf_yaml.safe_load(contents).items()}
+        try:
+            document = dynaconf_yaml.safe_load(contents)
+        except DuplicateKeyError as exc:
+            # The text of the library shows the value.
+            line = exc.problem_mark.line + 1
+            raise ValueError(
+                f"{requested_path.name}: the key in line {line} stands twice in its section; rename or remove one of them"
+            ) from None
+        # The names of the file are compared before the environment is mixed in: a variable is written in capitals and replaces a value of the file.
+        normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in document.items()})
+        sections = {key.upper(): value for key, value in normalized.items() if key in known_fields}
         dynaconf_settings.update(sections, loader_identifier=str(config_path))
+    _refuse_two_variables_for_one_setting(dynaconf_settings)
     env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
-    raw_config = _lowercase_schema_keys(dynaconf_settings.as_dict())
-
-    # Filter Dynaconf internals (now safe — all non-known keys are Dynaconf's)
-    raw_config = {k: v for k, v in raw_config.items() if k in known_fields}
+    normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in dynaconf_settings.as_dict().items()})
+    raw_config = {key: value for key, value in normalized.items() if key in known_fields}
     from elspeth.plugins.infrastructure.power_automate_nonlive import has_power_automate_components, project_power_automate_nonlive
 
     if power_automate_archive is not None:

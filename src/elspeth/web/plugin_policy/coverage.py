@@ -10,11 +10,13 @@ from elspeth.contracts.enums import Determinism
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary
+from elspeth.core.dynaconf_normalization import output_name_in_a_run
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
 from elspeth.web.composer._producer_resolver import published_success_connection, source_producer_id
 from elspeth.web.composer.state import CompositionState, NodeSpec, SourceSpec, _coalesce_branch_connections
 
-_NON_PRODUCED_ROUTE_TARGETS = frozenset({"discard", "fork", "stop"})
+_DISCARD = "discard"
+_FORK = "fork"
 
 
 class _ControlEffectEvaluator(Protocol):
@@ -30,14 +32,21 @@ class _ControlEffectEvaluator(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class OutputStreamGraph:
-    """Canonical producer/consumer indexes for authored stream names."""
+    """Canonical producer/consumer indexes for authored stream names.
+
+    ``sources_by_stream`` names the sources that publish to a stream. A source
+    is no node, so no other index holds it; :func:`producers_into` counts it.
+    ``joins`` names every coalesce and row_union, see :func:`_node_output_streams`.
+    """
 
     producers_by_stream: Mapping[str, tuple[NodeSpec, ...]]
     queue_predecessors: Mapping[str, tuple[NodeSpec, ...]]
     consumers_by_stream: Mapping[str, tuple[NodeSpec, ...]]
+    sources_by_stream: Mapping[str, tuple[str, ...]]
+    joins: frozenset[str]
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "producers_by_stream", "queue_predecessors", "consumers_by_stream")
+        freeze_fields(self, "producers_by_stream", "queue_predecessors", "consumers_by_stream", "sources_by_stream")
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +85,12 @@ class ControlCoverageFinding:
     ``protected_fields`` and ``scanned_fields`` carry the two sets the message
     can name; ``scanned_fields`` is populated only when a control structurally
     dominates, is diagnosis-only, and is never a credit decision.
+
+    ``direct_queue_sources`` pairs a queue on the way into the node with a
+    source that publishes straight to it, so that its rows meet no control
+    before the queue. ``open_way`` says that the wiring is the cause: there is
+    such a source, or one way into the node meets a control and another meets
+    none. Diagnosis only as well.
     """
 
     component_id: str
@@ -92,11 +107,14 @@ class ControlCoverageFinding:
     uncovered_stream: str | None = None
     protected_fields: tuple[str, ...] = ()
     scanned_fields: tuple[str, ...] = ()
+    direct_queue_sources: tuple[tuple[str, str], ...] = ()
+    open_way: bool = False
 
 
-def build_output_stream_graph(nodes: Sequence[NodeSpec]) -> OutputStreamGraph:
+def build_output_stream_graph(nodes: Sequence[NodeSpec], sources: Mapping[str, SourceSpec]) -> OutputStreamGraph:
     """Build insertion-order-independent queue-aware stream indexes."""
     queue_ids = {node.id for node in nodes if node.node_type == "queue"}
+    joins = frozenset(_connection_name(node.id) for node in nodes if node.node_type in ("coalesce", "row_union"))
     ordinary: dict[str, dict[str, NodeSpec]] = {}
     queue_predecessors: dict[str, dict[str, NodeSpec]] = {queue_id: {} for queue_id in queue_ids}
     consumers: dict[str, dict[str, NodeSpec]] = {}
@@ -115,7 +133,7 @@ def build_output_stream_graph(nodes: Sequence[NodeSpec]) -> OutputStreamGraph:
             entries[node.id] = node
 
     def register(stream: str | None, producer: NodeSpec) -> None:
-        if stream is None or stream == "" or stream in _NON_PRODUCED_ROUTE_TARGETS:
+        if not stream:
             return
         if stream in queue_ids and producer.id != stream:
             register_first(queue_predecessors, stream, producer)
@@ -123,7 +141,7 @@ def build_output_stream_graph(nodes: Sequence[NodeSpec]) -> OutputStreamGraph:
         register_first(ordinary, stream, producer)
 
     for node in nodes:
-        for stream in _node_output_streams(node):
+        for stream in _node_output_streams(node, joins):
             register(stream, node)
         for stream in _node_input_streams(node):
             register_first(consumers, stream, node)
@@ -132,10 +150,18 @@ def build_output_stream_graph(nodes: Sequence[NodeSpec]) -> OutputStreamGraph:
         if node.node_type == "queue":
             ordinary[node.id] = {node.id: node}
 
+    sources_by_stream: dict[str, list[str]] = {}
+    for source_name in sorted(sources):
+        published = _valid_source_stream(sources[source_name].on_success)
+        if published is not None:
+            sources_by_stream.setdefault(published, []).append(source_name)
+
     return OutputStreamGraph(
         producers_by_stream={stream: tuple(entries[key] for key in sorted(entries)) for stream, entries in ordinary.items()},
         queue_predecessors={queue_id: tuple(entries[key] for key in sorted(entries)) for queue_id, entries in queue_predecessors.items()},
         consumers_by_stream={stream: tuple(entries[key] for key in sorted(entries)) for stream, entries in consumers.items()},
+        sources_by_stream={stream: tuple(names) for stream, names in sources_by_stream.items()},
+        joins=joins,
     )
 
 
@@ -362,8 +388,8 @@ def _stable_source_items(state: CompositionState) -> tuple[tuple[str, SourceSpec
 
 
 def _valid_source_stream(value: object) -> str | None:
-    """Return an exact non-empty authored stream name, else fail closed."""
-    return value if type(value) is str and bool(value.strip()) else None
+    """Return the name a run connects by, or ``None`` for anything but a non-empty string: fail closed."""
+    return (_connection_name(value) or None) if type(value) is str else None
 
 
 def control_coverage_findings(
@@ -373,12 +399,10 @@ def control_coverage_findings(
     """Return one stable finding for each LLM lacking required coverage."""
     if capability not in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY):
         return ()
-    graph = build_output_stream_graph(state.nodes)
+    graph = build_output_stream_graph(state.nodes, state.sources)
     source_items = _stable_source_items(state)
-    source_streams = frozenset(
-        stream for _source_name, source in source_items if (stream := _valid_source_stream(source.on_success)) is not None
-    )
-    sink_streams = frozenset(output.name for output in state.outputs)
+    # An output counts under the name as written and under the name a run gives it.
+    sink_streams = frozenset(name for output in state.outputs for name in (output.name, output_name_in_a_run(output.name)))
     findings: list[ControlCoverageFinding] = []
     if capability is PluginCapability.CONTENT_SAFETY:
         for source_name, source in source_items:
@@ -419,10 +443,9 @@ def control_coverage_findings(
             continue
         if capability is PluginCapability.PROMPT_SHIELD:
             input_fields = _llm_input_fields(node)
-            covered = _stream_proves_input_control(
-                node.input,
+            covered = _inputs_prove_control(
+                node,
                 graph,
-                source_streams=source_streams,
                 visited=frozenset(),
                 protected_fields=input_fields,
                 enforce_field_scope=True,
@@ -435,10 +458,9 @@ def control_coverage_findings(
                 # scope-only failure is distinguished from a broken topology
                 # by the credit walk itself rather than by a second, weaker
                 # traversal that could disagree with it.
-                structurally_covered = _stream_proves_input_control(
-                    node.input,
+                structurally_covered = _inputs_prove_control(
+                    node,
                     graph,
-                    source_streams=source_streams,
                     visited=frozenset(),
                     protected_fields=input_fields,
                     enforce_field_scope=False,
@@ -447,6 +469,7 @@ def control_coverage_findings(
                 # every control the scan then finds is a real dominator, so the
                 # message cannot point at an irrelevant one.
                 scanned_fields = _upstream_control_scan_scopes(node, graph, capability) if structurally_covered else None
+                direct_queue_sources, open_way = _ways_past_the_control(node, graph, capability)
                 findings.append(
                     ControlCoverageFinding(
                         component_id=node.id,
@@ -460,11 +483,13 @@ def control_coverage_findings(
                         ),
                         protected_fields=tuple(sorted(input_fields.fields)),
                         scanned_fields=scanned_fields or (),
+                        direct_queue_sources=direct_queue_sources,
+                        open_way=open_way,
                     )
                 )
         else:
             protected_fields = _llm_output_fields(node)
-            outputs = _node_output_streams(node)
+            outputs = _node_output_streams(node, graph.joins - sink_streams)
             # Same predicate as before, evaluated per stream instead of through
             # a short-circuiting all(): ``covered`` is still "every authored
             # output stream is post-dominated by the control". The helpers are
@@ -473,7 +498,8 @@ def control_coverage_findings(
             uncovered = tuple(
                 stream
                 for stream in outputs
-                if not _stream_proves_output_control(
+                if not _gate_route_drops(node, stream, graph, sink_streams)
+                and not _stream_proves_output_control(
                     stream,
                     graph,
                     sink_streams=sink_streams,
@@ -484,15 +510,14 @@ def control_coverage_findings(
             if not outputs or uncovered:
                 # Diagnosis only. The node's own on_error edge is singled out
                 # when it is the SOLE uncovered stream, because that case has
-                # exactly one authorable repair (on_error must name a sink or
-                # 'discard' — engine invariant, core/dag/builder.py:1108 — so
-                # no control can be interposed on an error branch). An
-                # on_error of 'discard' is exempt in
-                # ``_NON_PRODUCED_ROUTE_TARGETS`` and therefore never lands in
-                # ``uncovered``, so a failure elsewhere in the graph keeps the
-                # general reason even when on_error is set.
-                error_route = node.on_error if node.on_error and node.on_error != node.on_success else None
-                names_error_route = error_route is not None and uncovered == (error_route,)
+                # exactly one authorable repair (on_error must name a sink,
+                # 'discard' or the join of its own branch — engine invariant,
+                # core/dag/builder.py — so no control can be interposed on an
+                # error branch). Of these only a sink is an output stream; the
+                # other two never land in ``uncovered``, so a failure elsewhere in the graph
+                # keeps the general reason even when on_error is set.
+                error_route = _connection_name(node.on_error) if node.on_error else None
+                names_error_route = error_route is not None and error_route != _published_name(node) and uncovered == (error_route,)
                 findings.append(
                     ControlCoverageFinding(
                         component_id=node.id,
@@ -506,15 +531,73 @@ def control_coverage_findings(
     return tuple(findings)
 
 
-def _upstream_producers(node: NodeSpec, graph: OutputStreamGraph) -> tuple[NodeSpec, ...]:
-    """Return the nodes producing this node's inputs, queue predecessors included."""
+def producers_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[NodeSpec | None, ...]:
+    """Every way rows reach ``node``: one entry for each step that feeds one of its inputs.
+
+    THE statement of which ways count. A queue is fed by whatever publishes to
+    its id, a coalesce and a row_union by every branch, any other step by its
+    ``input``. ``None`` stands for rows no step in the draft has handled: an
+    input a source feeds, alone or beside steps, or a name nothing publishes.
+    The result is never empty; a step without any input has the one entry
+    ``None``.
+    """
     if node.node_type == "queue":
-        return graph.queue_predecessors[node.id] if node.id in graph.queue_predecessors else ()
-    return tuple(
-        producer
-        for stream in _node_input_streams(node)
-        if stream in graph.producers_by_stream
-        for producer in graph.producers_by_stream[stream]
+        predecessors = graph.queue_predecessors[node.id] if node.id in graph.queue_predecessors else ()
+        return predecessors if predecessors and node.id not in graph.sources_by_stream else (*predecessors, None)
+    ways: list[NodeSpec | None] = []
+    for stream in _node_input_streams(node):
+        producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
+        ways.extend(producers)
+        # A source that feeds a queue is counted at the queue, not again here.
+        if not producers or (stream in graph.sources_by_stream and stream not in graph.queue_predecessors):
+            ways.append(None)
+    return tuple(ways) or (None,)
+
+
+def _ways_past_the_control(
+    node: NodeSpec, graph: OutputStreamGraph, capability: PluginCapability
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Each queue on an uncontrolled way into ``node`` with its direct sources, and whether the wiring is the cause.
+
+    DIAGNOSIS ONLY, for the message. A queue behind a blocking control is not
+    listed: that control handles its rows. The wiring is the cause when a source
+    is listed, or when one way meets a control and another meets none. Without
+    any control the message has to say as well which fields it must scan.
+    """
+    seen = {node.id}
+    frontier = list(producers_into(node, graph))
+    found: list[tuple[str, str]] = []
+    meets_a_control = meets_none = False
+    while frontier:
+        producer = frontier.pop()
+        if producer is None:
+            meets_none = True
+            continue
+        if producer.id in seen:
+            continue
+        seen.add(producer.id)
+        if node_has_blocking_control(producer, capability, ControlRole.INPUT):
+            meets_a_control = True
+            continue
+        if producer.node_type == "queue" and producer.id in graph.sources_by_stream:
+            found.extend((producer.id, source_name) for source_name in graph.sources_by_stream[producer.id])
+        frontier.extend(producers_into(producer, graph))
+    return tuple(sorted(found)), bool(found) or (meets_a_control and meets_none)
+
+
+_MAX_NAMED_QUEUE_SOURCES = 3
+
+
+def direct_queue_sources_text(pairs: Sequence[tuple[str, str]]) -> str:
+    """Name the sources that feed a queue past the control, and the repair; empty without any."""
+    named = sorted(set(pairs))
+    if not named:
+        return ""
+    listed = ", ".join(f"source '{source}' into queue '{queue}'" for queue, source in named[:_MAX_NAMED_QUEUE_SOURCES])
+    more = f" and {len(named) - _MAX_NAMED_QUEUE_SOURCES} more" if len(named) > _MAX_NAMED_QUEUE_SOURCES else ""
+    return (
+        f" Rows go straight from {listed}{more}, with no control before the queue. "
+        "Send each of these sources through the control before the queue, or put the control behind the queue."
     )
 
 
@@ -525,7 +608,7 @@ def _upstream_control_scan_scopes(
 ) -> tuple[str, ...] | None:
     """Return the field scopes of the nearest upstream blocking controls.
 
-    DIAGNOSIS ONLY. This never decides coverage — ``_stream_proves_input_control``
+    DIAGNOSIS ONLY. This never decides coverage — ``_inputs_prove_control``
     is the sole credit authority and this walk deliberately ignores the
     field-scope, mapper-translation and overwrite rules that make coverage
     sound. It answers exactly one question for the message: is there a blocking
@@ -534,7 +617,7 @@ def _upstream_control_scan_scopes(
     failure rather than a field-scope failure.
     """
     seen = {node.id}
-    frontier = list(_upstream_producers(node, graph))
+    frontier = [way for way in producers_into(node, graph) if way is not None]
     scopes: set[str] = set()
     found = False
     while frontier:
@@ -546,7 +629,7 @@ def _upstream_control_scan_scopes(
             found = True
             scopes.update(_declared_scan_scopes(producer.options))
             continue
-        frontier.extend(_upstream_producers(producer, graph))
+        frontier.extend(way for way in producers_into(producer, graph) if way is not None)
     return tuple(sorted(scopes)) if found else None
 
 
@@ -588,27 +671,54 @@ def _declared_scan_scopes(options: Mapping[str, object]) -> frozenset[str]:
     return frozenset()
 
 
-def _node_output_streams(node: NodeSpec) -> tuple[str, ...]:
-    # ``published_success_connection`` is THE statement of this rule and is
-    # called rather than restated. The previous form tested ``node.on_success``
-    # with a coalesce-only fallback — one of the authority's three arms — so an
-    # AGGREGATION or QUEUE omitting ``on_success`` published under its own id at
-    # runtime while reading here as publishing nothing. That is a security
-    # defect, not a cosmetic one: such a node's only remaining stream is its
-    # ``on_error`` target, and ``_stream_proves_output_control`` short-circuits
-    # True on a non-produced route target like ``discard``, so a REQUIRED
-    # CONTENT_SAFETY control was reported satisfied on a pipeline carrying none
-    # (elspeth-b231af0c16). A false accept on an admission gate.
+def _connection_name(authored: str) -> str:
+    """The name a run connects by, for the kinds the settings of a run trim (``core/config.py``).
+
+    Trimmed: a step's ``input``, ``on_success`` and ``on_error``, a source's
+    ``on_success``, fork branches, the branches of a join, and the id of a step
+    that publishes under its own id. Taken as written: gate routes, and the
+    names of queues, sources and outputs. For the case of an output's name see
+    ``output_name_in_a_run``.
+    """
+    return authored.strip()
+
+
+def _published_name(node: NodeSpec) -> str | None:
+    """The name a run publishes the step's success output under; a queue's own id is taken as written."""
     published = published_success_connection(node)
+    return published if published is None or node.node_type == "queue" else _connection_name(published)
+
+
+def _node_output_streams(node: NodeSpec, joins: frozenset[str] = frozenset()) -> tuple[str, ...]:
+    """Every name the step sends rows to, as a run reads it.
+
+    ``on_error: discard`` drops the row at every kind of step, also beside an
+    output of that name, and the gate route ``fork`` stands for the fork
+    branches: neither is a name. A gate route ``discard`` can be one, see
+    :func:`_gate_route_drops`.
+
+    ``joins`` are the names of joins that are no output. A step or gate on a
+    branch may name the join that closes it in ``on_error``: a run ends the
+    failed row there as with ``discard``, and the join never gets it. The graph
+    check of a run refuses the name of any other join, and of a join at an
+    aggregation.
+    """
+    # ``published_success_connection`` is the statement of this rule: an
+    # aggregation, a queue or a coalesce without ``on_success`` publishes under
+    # its own id.
+    published = _published_name(node)
     streams: list[str] = []
     if published:
         streams.append(published)
     if node.on_error:
-        streams.append(node.on_error)
+        error_route = _connection_name(node.on_error)
+        ends_at_its_join = error_route in joins and node.node_type in ("transform", "gate")
+        if error_route != _DISCARD and not ends_at_its_join:
+            streams.append(error_route)
     if node.routes:
-        streams.extend(node.routes.values())
+        streams.extend(destination for destination in node.routes.values() if destination != _FORK or not node.fork_to)
     if node.fork_to:
-        streams.extend(node.fork_to)
+        streams.extend(_connection_name(branch) for branch in node.fork_to)
     return tuple(dict.fromkeys(streams))
 
 
@@ -616,8 +726,8 @@ def _node_input_streams(node: NodeSpec) -> tuple[str, ...]:
     if node.node_type == "queue":
         return ()
     if node.node_type in ("coalesce", "row_union"):
-        return _coalesce_branch_connections(node.branches)
-    return (node.input,) if node.input else ()
+        return tuple(_connection_name(branch) for branch in _coalesce_branch_connections(node.branches))
+    return (_connection_name(node.input),) if node.input else ()
 
 
 @observation_boundary(
@@ -744,16 +854,17 @@ def _deterministic_written_fields(node: NodeSpec) -> frozenset[str] | None:
     return frozenset(targets)
 
 
-def _stream_proves_input_control(
-    stream: str | None,
+def _inputs_prove_control(
+    node: NodeSpec,
     graph: OutputStreamGraph,
     *,
-    source_streams: frozenset[str],
     visited: frozenset[str],
     protected_fields: _ProtectedFields,
     enforce_field_scope: bool,
 ) -> bool:
-    """Prove a blocking input control dominates ``stream``.
+    """Prove a blocking input control dominates every way into ``node``.
+
+    Rows no step has handled are untrusted, so a way without a step proves nothing.
 
     ``enforce_field_scope=False`` is the DIAGNOSIS PROBE: it asks the same
     question with the field-scope rule switched off — "does a blocking control
@@ -764,30 +875,23 @@ def _stream_proves_input_control(
     at fault. The probe is never a credit decision: coverage is decided by the
     call with the real protected set.
     """
-    if type(stream) is not str or not stream:
-        return False
-    producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
-    if producers:
-        return all(
-            _producer_proves_input_control(
-                producer,
-                graph,
-                source_streams=source_streams,
-                visited=visited,
-                protected_fields=protected_fields,
-                enforce_field_scope=enforce_field_scope,
-            )
-            for producer in producers
+    return all(
+        way is not None
+        and _producer_proves_input_control(
+            way,
+            graph,
+            visited=visited,
+            protected_fields=protected_fields,
+            enforce_field_scope=enforce_field_scope,
         )
-    # Source rows and missing/unknown producers are untrusted.
-    return False
+        for way in producers_into(node, graph)
+    )
 
 
 def _producer_proves_input_control(
     producer: NodeSpec,
     graph: OutputStreamGraph,
     *,
-    source_streams: frozenset[str],
     visited: frozenset[str],
     protected_fields: _ProtectedFields,
     enforce_field_scope: bool,
@@ -802,41 +906,22 @@ def _producer_proves_input_control(
         protected_fields=(protected_fields.fields if protected_fields.provable else frozenset()) if enforce_field_scope else None,
     ):
         return True
-    if producer.node_type == "queue":
-        predecessors = graph.queue_predecessors[producer.id] if producer.id in graph.queue_predecessors else ()
-        return bool(predecessors) and all(
-            _producer_proves_input_control(
-                predecessor,
-                graph,
-                source_streams=source_streams,
-                visited=visited,
-                protected_fields=protected_fields,
-                enforce_field_scope=enforce_field_scope,
-            )
-            for predecessor in predecessors
-        )
-    if producer.node_type == "row_union":
-        branches = _coalesce_branch_connections(producer.branches)
-        return bool(branches) and all(
-            _stream_proves_input_control(
-                branch,
-                graph,
-                source_streams=source_streams,
-                visited=visited,
-                protected_fields=protected_fields,
-                enforce_field_scope=enforce_field_scope,
-            )
-            for branch in branches
+    if producer.node_type in ("queue", "row_union"):
+        return _inputs_prove_control(
+            producer,
+            graph,
+            visited=visited,
+            protected_fields=protected_fields,
+            enforce_field_scope=enforce_field_scope,
         )
     if producer.node_type == "gate" and producer.plugin is None:
         # Config gates route and fork rows without modifying them (GateExecutor
         # emits output_hash == input_hash and forks children with the parent's
         # row data verbatim), so a control dominating the gate's single input
         # dominates every route and fork branch it emits.
-        return _stream_proves_input_control(
-            producer.input,
+        return _inputs_prove_control(
+            producer,
             graph,
-            source_streams=source_streams,
             visited=visited,
             protected_fields=protected_fields,
             enforce_field_scope=enforce_field_scope,
@@ -868,13 +953,24 @@ def _producer_proves_input_control(
     )
     if translated_fields is None:
         return False
-    return _stream_proves_input_control(
-        producer.input,
+    return _inputs_prove_control(
+        producer,
         graph,
-        source_streams=source_streams,
         visited=visited,
         protected_fields=_ProtectedFields(translated_fields, protected_fields.provable),
         enforce_field_scope=enforce_field_scope,
+    )
+
+
+def _gate_route_drops(node: NodeSpec, stream: str, graph: OutputStreamGraph, sink_streams: frozenset[str]) -> bool:
+    """Whether ``stream`` is a gate route ``discard`` that no output, no step and no queue of that name takes."""
+    return (
+        stream == _DISCARD
+        and bool(node.routes)
+        and stream not in {_connection_name(branch) for branch in node.fork_to or ()}
+        and stream not in sink_streams
+        and stream not in graph.consumers_by_stream
+        and stream not in graph.queue_predecessors
     )
 
 
@@ -886,8 +982,6 @@ def _stream_proves_output_control(
     visited: frozenset[str],
     protected_fields: frozenset[str],
 ) -> bool:
-    if stream in _NON_PRODUCED_ROUTE_TARGETS:
-        return True
     if stream in sink_streams:
         return False
     consumers = graph.consumers_by_stream[stream] if stream in graph.consumers_by_stream else ()
@@ -930,9 +1024,10 @@ def _consumer_proves_output_control(
     )
     if translated_fields is None:
         return False
-    outputs = _node_output_streams(consumer)
+    outputs = _node_output_streams(consumer, graph.joins - sink_streams)
     return bool(outputs) and all(
-        _stream_proves_output_control(
+        _gate_route_drops(consumer, stream, graph, sink_streams)
+        or _stream_proves_output_control(
             stream,
             graph,
             sink_streams=sink_streams,

@@ -648,6 +648,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # The row projection inside the restore adapter itself; every site that
     # restores through state_from_record carries its own disposition here.
     "src/elspeth/web/sessions/converters.py:state_from_record.composition_payload_from_record": "restore_adapter",
+    "src/elspeth/web/sessions/converters.py:preview_stored_graph.state_from_record": "copy_structure_check",
     # The restore adapter translates failures for committed records; the caller
     # still owns checkpoint comparison or execution admission.
     "src/elspeth/web/sessions/converters.py:state_from_committed_record.state_from_record": "committed_restore_adapter",
@@ -665,6 +666,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__.state_from_record": "interpretation_internal",
+    "src/elspeth/web/sessions/pending_interpretation.py:_find_node_spec_from_state_record.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/_helpers.py:_open_decision_matters._state_from_record": "authenticated_state_response",

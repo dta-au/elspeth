@@ -2490,23 +2490,25 @@ When a control mode is `required`, the web surface checks that the control
 *dominates* (for `prompt_shield`) or *post-dominates* (for `content_safety`)
 every `llm` node. The check treats **each stream a node emits as an independent
 path**: `on_success`, `on_error`, every gate route, and every fork branch.
-There is one exemption — the virtual `discard` target, which produces no
-stream.
+Two targets produce no stream. One is the virtual `discard` target. The other
+is the `coalesce` or `row_union` that closes the branch a step stands on: the
+step's `on_error` may also name it, and the failed row ends there as with
+`discard`.
 
-**With `content_safety: required`, an `llm` node's `on_error` must be
-`discard`.** Two independent rules combine to leave exactly one option:
+**With `content_safety: required`, an `llm` node's `on_error` may not name a
+sink.** Two independent rules combine:
 
-- A transform's `on_error` is a **sink name or `discard`** — never a connection
-  name. Naming a stream there fails graph construction with
-  `No producer for connection '<name>'`, because only `on_success` publishes a
-  connection. So no transform, including a control, can be interposed on an
-  error path.
+- A transform's `on_error` is a sink name, `discard` or, on a branch, the join
+  that closes it — never a **connection name**. Naming a stream there fails
+  graph construction with `No producer for connection '<name>'`, because only
+  `on_success` publishes a connection. So no transform, including a control, can
+  be interposed on an error path.
 - Any sink target on that path fails the coverage check with
   `output_error_route_not_post_dominated`, because the row reaches a sink
   without passing the control.
 
-`discard` is therefore the only conforming value, and it is what the check
-accepts:
+`discard` therefore always conforms, and so does the join that closes the
+node's own branch:
 
 ```yaml
 transforms:
@@ -2514,7 +2516,7 @@ transforms:
     plugin: llm
     input: summarize_in
     on_success: screen_summary_in
-    on_error: discard                 # the only value that satisfies the check
+    on_error: discard                 # a sink here fails the check
     options:
       provider: bedrock
       model: bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0
@@ -2560,10 +2562,17 @@ CLI/batch runtime, where the web plugin policy does not apply.
 
 On the success path, intermediate transforms between the `llm` node and the
 control are allowed — the check keeps walking downstream until it finds one —
-but every stream that intermediate node emits must itself reach a control or
-`discard`, and a `field_mapper` that renames a protected field is followed
+but every stream that intermediate node emits must itself reach a control,
+`discard` or, for `on_error`, the join that closes its branch, and a `field_mapper` that renames a protected field is followed
 through while one that drops it (`select_only: true` without that field) fails
 the check.
+
+On the input side, every way into the `llm` node counts: each branch of a
+`row_union`, and each source and step that publishes to a queue. A source whose
+`on_success` names the queue brings its rows in without a control, also when
+the other producers of that queue pass one. Send each source through the
+control first, or put one control behind the queue. For a source that publishes
+straight to a queue, the refusal names the queue and the source.
 
 The input side has the mirror-image trap: a node between the prompt shield and
 the `llm` node that writes a shielded field replaces scanned content with

@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import Annotated, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from sqlalchemy import Dialect
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
 from elspeth.contracts.blobs_inline import (
@@ -30,6 +31,7 @@ from elspeth.web.blobs.protocol import BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
+from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
@@ -88,6 +90,7 @@ from elspeth.web.paths import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.sessions.converters import preview_stored_graph
 from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, require_editable_stored_graph
 from elspeth.web.sessions.http_group_reduction import (
     http_route_template,
@@ -1454,6 +1457,37 @@ async def import_state_yaml(
         raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
 
 
+def require_draft_that_can_be_opened(
+    state: CompositionState, *, dialect: Dialect, remedy: str = "Correct the YAML file and import it again."
+) -> None:
+    """Refuse a draft that ``GET .../state`` would refuse to open, before anything of it is stored.
+
+    Both ask ``qualify_editable_checkpoint``. An unfinished or faulty draft
+    that can be opened passes.
+    """
+    try:
+        stored = preview_stored_graph(state, dialect)
+    except CompositionRestoreError:
+        problems = []
+    else:
+        if qualify_editable_checkpoint(stored).eligible:
+            return
+        problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]
+        queues = [node.id for node in stored.nodes if node.node_type == "queue"]
+        if any(name != name.lower() for name in (*stored.sources, *(output.name for output in stored.outputs), *queues)):
+            problems.append("Sources, outputs and queues take names in lower case, and two names may not differ only in capitals.")
+    raise HTTPException(
+        status_code=400,
+        detail=" ".join(
+            [
+                "This pipeline was not imported, because it could not be opened afterwards.",
+                *(problems or ["Its content cannot be stored as it is written."]),
+                remedy,
+            ]
+        ),
+    )
+
+
 async def seed_state_from_runtime_yaml(
     *,
     session: SessionRecord,
@@ -1540,6 +1574,7 @@ async def seed_state_from_runtime_yaml(
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
             )
+            await run_sync_in_worker(require_draft_that_can_be_opened, imported_state, dialect=request.app.state.session_engine.dialect)
             _reject_redacted_sources_without_rebind(imported_state, yaml_text=body.yaml)
             _reject_unbound_blob_storage_sources(
                 imported_state,

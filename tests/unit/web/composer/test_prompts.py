@@ -80,6 +80,7 @@ from elspeth.web.plugin_policy.models import (
     PluginUnavailableReason,
 )
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_tool_calls import call_declared_tool
 
 EXPECTED_REDACTED_BLOB_SOURCE_PATH = "<redacted-blob-source-path>"
@@ -1554,7 +1555,7 @@ class TestServerOwnedMetadataProjection:
             "accepted_value": "approved",
             "accepted_artifact_hash": pipeline_decision_artifact_hash(
                 node,
-                (node,),
+                state_of(node),
                 user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
             ),
             "resolved_prompt_template_hash": None,

@@ -252,7 +252,7 @@ def _validate_node_name_chars(value: str, *, field_label: str) -> None:
     underscores, and hyphens. This prevents NUL injection, whitespace
     smuggling, unicode confusables, and SQL/shell metacharacters.
     """
-    if not _VALID_NODE_NAME_RE.match(value):
+    if not _VALID_NODE_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field_label} '{value}' contains invalid characters. "
             "Node names must start with a letter and contain only letters, digits, underscores, and hyphens."
@@ -279,7 +279,7 @@ def _validate_connection_name_chars(value: str, *, field_label: str) -> None:
     Connection names can start with a letter or digit and contain only
     letters, digits, underscores, and hyphens.
     """
-    if not _VALID_CONNECTION_NAME_RE.match(value):
+    if not _VALID_CONNECTION_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field_label} '{value}' contains invalid characters. "
             "Names must start with a letter or digit and contain only letters, digits, underscores, and hyphens."

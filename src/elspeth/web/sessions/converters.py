@@ -12,12 +12,22 @@ from a route module.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from itertools import chain
 from typing import TypedDict
+from uuid import UUID
 
 from pydantic import JsonValue
+from sqlalchemy import Dialect
 
-from elspeth.contracts.composer_state import CompositionJsonObject
+from elspeth.contracts.composer_state import (
+    CompositionEdgePayload,
+    CompositionJsonObject,
+    CompositionMetadataPayload,
+    CompositionNodePayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
+)
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState
@@ -27,7 +37,64 @@ from elspeth.web.interpretation_state import (
     refuse_unregistered_stored_decision_pipeline,
     refuse_unregistered_stored_decision_reviews,
 )
-from elspeth.web.sessions.protocol import CompositionStateRecord
+from elspeth.web.sessions.models import composition_states_table
+from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
+from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
+
+
+class CompositionSaveColumns(TypedDict):
+    """Graph fields of CompositionStateData. The store allocates the version."""
+
+    sources: dict[str, CompositionSourcePayload]
+    nodes: list[CompositionNodePayload]
+    edges: list[CompositionEdgePayload]
+    outputs: list[CompositionOutputPayload]
+    metadata_: CompositionMetadataPayload
+
+
+def composition_save_columns(state: CompositionState) -> CompositionSaveColumns:
+    """Select the same graph columns for the save and its in-memory preview."""
+    payload = state.to_dict()
+    return CompositionSaveColumns(
+        sources=payload["sources"],
+        nodes=payload["nodes"],
+        edges=payload["edges"],
+        outputs=payload["outputs"],
+        metadata_=payload["metadata"],
+    )
+
+
+def preview_stored_graph(state: CompositionState, dialect: Dialect) -> CompositionState:
+    """Restore the candidate through the session JSON codec without allocating a row."""
+    data = CompositionStateData(**composition_save_columns(state))
+
+    def round_trip(name: str, value: object) -> object:
+        # Use the declared JSON processors. PostgreSQL delegates one or both
+        # to the driver, so its driver-specific result processor can be absent.
+        column_type = composition_states_table.c[name].type
+        encode = column_type.bind_processor(dialect)
+        decode = column_type.result_processor(dialect, None)
+        if encode is None or decode is None:
+            raise TypeError(f"Expected a JSON codec for composition_states.{name}")
+        return decode(encode(envelope_state_column(value)))
+
+    # The reader freezes the same columns as a real row. Row identity, time
+    # and validation results have no part in graph restoration.
+    record = CompositionStateRecord(
+        id=UUID(int=0),
+        session_id=UUID(int=0),
+        version=state.version,
+        sources=unwrap_state_column(round_trip("sources", data.sources)),
+        nodes=unwrap_state_column(round_trip("nodes", data.nodes)),
+        edges=unwrap_state_column(round_trip("edges", data.edges)),
+        outputs=unwrap_state_column(round_trip("outputs", data.outputs)),
+        metadata_=unwrap_state_column(round_trip("metadata_", data.metadata_)),
+        is_valid=False,
+        validation_errors=None,
+        created_at=datetime.min.replace(tzinfo=UTC),
+        derived_from_state_id=None,
+    )
+    return state_from_record(record)
 
 
 class CompositionColumnPayload(TypedDict):
@@ -88,7 +155,7 @@ def composition_payload_from_columns(
 def composition_payload_from_record(record: CompositionStateRecord) -> CompositionColumnPayload:
     """Project an owned row and keep its required metadata check at this boundary."""
     if record.metadata_ is None:
-        msg = f"CompositionStateRecord {record.id} has None metadata_ — database corruption or migration gap"
+        msg = f"CompositionStateRecord {record.id} has None metadata_"
         raise CompositionRestoreError(msg)
     return composition_payload_from_columns(
         version=record.version,
@@ -146,7 +213,7 @@ def refuse_unregistered_stored_decision_record(record: CompositionStateRecord) -
 
 
 def require_readable_reviews(state: CompositionState) -> None:
-    """Validate every stored row before classifying an earlier-release term."""
+    """Validate every stored row before refusing unregistered review terms."""
     for options in chain((source.options for source in state.sources.values()), (node.options for node in state.nodes)):
         try:
             parse_interpretation_requirements(options)
