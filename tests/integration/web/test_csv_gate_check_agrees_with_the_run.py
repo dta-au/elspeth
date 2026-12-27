@@ -245,6 +245,37 @@ async def _check_gate_verdict(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_neither_csv_source_gets_a_row_through_its_gate(tmp_path: Path) -> None:
+    async def run(name: str) -> SourceRunOutcome:
+        folder = tmp_path / name
+        folder.mkdir()
+        return await validate_and_run(
+            folder,
+            _orders(2),
+            second_csv=(b"id,amount\nsecond,1000\n", {}),
+            second_on_success="refunds",
+            nodes=(
+                _gate(_NUMBER, node_id="order_gate"),
+                _gate(_NUMBER, node_id="refund_gate", reads="refunds", on_true="large", on_false="small"),
+            ),
+            output_names=("matched", "other", "large", "small"),
+        )
+
+    checked = await run("checked")
+    assert (checked.validation["is_valid"], checked.blocking_codes, checked.execute_status) == (False, [_MISMATCH, _MISMATCH], 422)
+    assert {error["component_id"] for error in checked.validation["errors"]} == {"order_gate", "refund_gate"}
+    assert checked.run is None
+
+    with patch.object(generation, "compute_proof_diagnostics", return_value=generation.ProofEvaluated(())):
+        outcome = await run("unchecked")
+    assert outcome.execute_status == 202, outcome.validation
+    assert outcome.run is not None and outcome.run["status"] == "failed", outcome.run
+    assert "No row reached a success path" in outcome.run["error"]
+    assert not any(outcome.outputs.values())
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize("size", [2, 120])
 @pytest.mark.parametrize("destination", ["discard", "rejected"])
 @pytest.mark.parametrize(
