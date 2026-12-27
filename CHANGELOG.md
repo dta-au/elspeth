@@ -992,6 +992,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Composer changes the contents of text files only. For a PDF or an image, it tells the model to create a new
   text file and leaves the upload unchanged.
 - The Web run page shows the final status and counts, lists discards by stage and labels recent errors separately.
+- Publishing to the shared library stops and names each option in a step, source or output that uses an uploaded file.
+  Before, the entry was published without that content.
 - A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
   names the open reviews.
 - The card for a term closes when an edit takes the term out of the prompt.
