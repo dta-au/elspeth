@@ -5053,7 +5053,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.prepare_graph_recovery._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "2fa5dbf5b821248d",
+        "866aae097f9a3f2e",
         1,
         None,
     ),

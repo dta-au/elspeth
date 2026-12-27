@@ -13,6 +13,7 @@ from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import (
     PLAIN,
+    RENAME,
     VAGUE,
     _client,
     _message,
@@ -45,6 +46,7 @@ from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_
 
 from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
 from elspeth.contracts.composer_messages import SystemMessage
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
@@ -68,6 +70,10 @@ execution_fixture = execution_custody.execution_fixture
 ADD: Write = ("upsert_node", DECIDED_GATE)
 CHANGE_GATE: Write = ("upsert_node", {**DECIDED_GATE, "condition": LOWER})
 CHANGE_PROMPT: Write = ("patch_node_options", {"node_id": NODE, "patch": {"prompt_template": "Explain this row: {{ row.text }}"}})
+RESTORE_NOTICE = (
+    "The parked draft was not restored because its steps or sources differ from the current draft. "
+    "To restore it, open Composition history on the page and choose Revert to v"
+)
 
 
 async def _head(harness: _Harness) -> CompositionStateRecord:
@@ -80,7 +86,7 @@ def _handoff(action: str) -> Write:
     return "handoff_to_user", {"action": action, "message": "Which part should we work on next?"}
 
 
-async def _park(harness: _Harness) -> Write:
+async def _park(harness: _Harness) -> tuple[Write, int]:
     before = await _head(harness)
     reply = await _message(harness, _handoff("park"))
     assert reply.status_code == 200, reply.text
@@ -90,10 +96,11 @@ async def _park(harness: _Harness) -> Write:
         park_id = conn.execute(
             select(parks.id).where(parks.session_id == str(harness.session_id), parks.state_id == str(before.id))
         ).scalar_one()
-    return "restore_parked_graph", {"park_id": park_id, "message": "Please check this draft."}
+    return ("restore_parked_graph", {"park_id": park_id, "message": "Please check this draft."}), before.version
 
 
-async def _refused(harness: _Harness, restore: Write) -> None:
+async def _refused(harness: _Harness, parked: tuple[Write, int]) -> None:
+    restore, version = parked
     before = await _head(harness)
     cards = await _open_cards(harness)
     reply = await _message(harness, restore)
@@ -102,7 +109,7 @@ async def _refused(harness: _Harness, restore: Write) -> None:
     assert reply.json()["state"]["id"] == str(before.id)
     assert await _open_cards(harness) == cards
     notice = reply.json()["recovery_notice"]["content"]
-    assert "different decisions" in notice and "nothing changed" in notice and "ordinary tools" in notice
+    assert notice == f"{RESTORE_NOTICE}{version}."
     history = _composer_chat_history(await harness.service.get_messages(harness.session_id, limit=None))
     assert SystemMessage(notice) in history
 
@@ -200,6 +207,36 @@ async def test_only_user_can_restore_over_a_later_answer(tmp_path: Path, monkeyp
     await _post(harness, "/state/revert", {"operation_id": str(uuid4()), "state_id": str(parked.id)})
     assert (await _head(harness)).derived_from_state_id == parked.id
     await _waits_for(harness, "g", UPPER)
+
+
+@pytest.mark.asyncio
+async def test_restore_explains_a_changed_step_without_a_review_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+    await _write(harness, ("upsert_node", GATE))
+    restore = await _park(harness)
+    await _write(harness, ("upsert_node", {**GATE, "condition": LOWER}))
+    assert await _open_cards(harness) == []
+    await _refused(harness, restore)
+
+
+@pytest.mark.asyncio
+async def test_restore_cannot_replace_a_later_answer_with_the_parked_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _gate_session(tmp_path, monkeypatch)
+    parked = await _head(harness)
+    assert state_from_record(parked).nodes[0].condition == UPPER
+    restore = await _park(harness)
+    await _write(harness, CHANGE_GATE)
+    await _waits_for(harness, "g", LOWER)
+    await _accept_the_card(harness, "g")
+    answered = state_from_record(await _head(harness))
+    assert answered.nodes[0].condition == LOWER
+    [later] = answered.nodes[0].options["interpretation_requirements"]
+    [earlier] = state_from_record(parked).nodes[0].options["interpretation_requirements"]
+    assert earlier["status"] == later["status"] == "resolved"
+    assert earlier["event_id"] != later["event_id"]
+
+    await _refused(harness, restore)
+    assert state_from_record(await _head(harness)).nodes == answered.nodes
 
 
 def _requires(state: CompositionState, *fields: str) -> CompositionState:
@@ -366,8 +403,67 @@ async def _reset_notice(harness: _Harness, *calls: Write) -> None:
     assert reply.status_code == 200, reply.text
     assert reply.json()["state"]["id"] == str((await _head(harness)).id)
     notice = reply.json()["recovery_notice"]["content"]
-    assert "nothing changed" in notice and "ordinary tools" in notice
+    assert notice == (
+        "Resetting would remove or replace a decision, so the current draft keeps the changes from this message. "
+        "You can restore an earlier version from Composition history on the page."
+    )
     assert SystemMessage(notice) in _composer_chat_history(await harness.service.get_messages(harness.session_id, limit=None))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["duplicate", "status", "kind", "event_id", "accepted_artifact_hash", "unreadable_nodes"])
+async def test_turn_reset_restores_the_older_draft_with_any_note_from_the_unreadable_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    if damage == "unreadable_nodes":
+        harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
+        calls = [ADD, REMOVE]
+    else:
+        harness = await _gate_session(tmp_path, monkeypatch)
+        calls = [RENAME]
+    before = await _head(harness)
+    assert await _noted(harness) == {}
+    prepare = harness.service.prepare_graph_recovery
+
+    async def damage_after_write(*args: Any, **kwargs: Any) -> GraphRecoverySettlement:
+        head = await _head(harness)
+        assert head.version > before.version
+        if damage == "unreadable_nodes":
+            assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+            nodes: list[dict[str, Any]] = [{}]
+        else:
+            nodes = deep_thaw(head.nodes)
+            rows = nodes[0]["options"]["interpretation_requirements"]
+            [row] = rows
+            assert row["status"] == "resolved" and row["event_id"] and row["accepted_artifact_hash"]
+            if damage == "duplicate":
+                rows.append({**row, "id": "other"})
+            else:
+                row[damage] = "unknown" if damage in ("status", "kind") else None
+        table = composition_states_table
+        with harness.service._engine.begin() as conn:
+            changed = conn.execute(update(table).where(table.c.id == str(head.id)).values(nodes=envelope_state_column(nodes)))
+            assert changed.rowcount == 1
+        settlement: GraphRecoverySettlement = await prepare(*args, **kwargs)
+        return settlement
+
+    monkeypatch.setattr(harness.service, "prepare_graph_recovery", damage_after_write)
+    reply = await _message(harness, *calls, _handoff("reset_to_turn_start"))
+    assert reply.status_code == 200, reply.text
+    restored = await _head(harness)
+    assert restored.derived_from_state_id == before.id
+    assert restored.version > before.version + len(calls)
+    assert reply.json()["state"]["id"] == str(restored.id)
+    assert (restored.nodes, restored.sources, restored.edges, restored.outputs) == (
+        before.nodes,
+        before.sources,
+        before.edges,
+        before.outputs,
+    )
+    if damage == "unreadable_nodes":
+        assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+    else:
+        assert restored.metadata_ == before.metadata_
 
 
 @pytest.mark.asyncio
@@ -536,7 +632,7 @@ async def test_safe_reset_can_undo_an_automatic_answer(tmp_path: Path, monkeypat
 async def test_equal_decisions_restore_the_parked_content(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     harness = await _gate_session(tmp_path, monkeypatch, decided=False)
     parked = await _head(harness)
-    restore = await _park(harness)
+    restore, _ = await _park(harness)
     state = state_from_record(parked)
     if change == "description":
         changed = state.with_source(replace(state.sources["source"], description="CSV exports")).with_node(
@@ -561,10 +657,10 @@ async def test_restore_refusal_returns_the_gate_written_during_this_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
 ) -> None:
     harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
-    restore = await _park(harness)
+    restore, version = await _park(harness)
     answer = await _message(harness, ADD, restore)
     assert answer.status_code == 200, answer.text
     head = await _head(harness)
     assert answer.json()["state"]["id"] == str(head.id)
-    assert "different decisions" in answer.json()["recovery_notice"]["content"]
+    assert answer.json()["recovery_notice"]["content"] == f"{RESTORE_NOTICE}{version}."
     await _run_waits(harness, execution_fixture, validate=True)

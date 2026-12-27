@@ -7501,7 +7501,7 @@ class SessionServiceImpl:
                 expected_id = recovery_identity(head.id) if head is not None else None
                 version = head.version if head is not None else 0
 
-                def _refusal(reason: str = "target_unavailable") -> GraphRecoverySettlement:
+                def _refusal(reason: str = "target_unavailable", *, parked_version: int | None = None) -> GraphRecoverySettlement:
                     return GraphRecoverySettlement(
                         session_id=session_id,
                         operation_id=operation_id,
@@ -7515,6 +7515,7 @@ class SessionServiceImpl:
                         empty_fallback=False,
                         failure_reason=reason,
                         receipt_id=uuid.uuid4(),
+                        parked_version=parked_version,
                     )
 
                 target_id: UUID | None = None
@@ -7566,7 +7567,7 @@ class SessionServiceImpl:
                         if intent.action == "restore_parked_graph" and target_id != expected_id:
                             latest = read_editable_checkpoint(conn, session_id, expected_id) if expected_id is not None else None
                             if latest is None or not _same_recovery_decisions(latest, state):
-                                return _refusal("different_decisions")
+                                return _refusal("different_decisions", parked_version=state.version)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                         return _refusal()
                 empty_fallback = state is None
@@ -7583,15 +7584,15 @@ class SessionServiceImpl:
                     try:
                         row = conn.execute(select(table).where(table.c.session_id == sid, table.c.id == str(expected_id))).one()
                         current = state_from_committed_record(self._row_to_state_record(row))
+                        left = _decisions_left_out((current,), state, build_output_stream_graph(state.nodes))
+                        displaced = _answers_displaced_by_reset(current, state)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                         data = self._with_owed_decisions_of_head(conn, sid, data)
                     else:
-                        left = _decisions_left_out((current,), state, build_output_stream_graph(state.nodes))
                         # The target carries its own reviews. Only standing decisions
                         # can still require a row after the edit itself is undone.
                         if left.rows:
                             return _refusal("reset_decisions")
-                        displaced = _answers_displaced_by_reset(current, state)
                         if displaced:
                             # Automatic resolutions also write resolved rows. Only
                             # the session's recorded opt-out events establish that.
@@ -10326,12 +10327,17 @@ class SessionServiceImpl:
         if receipt_id is None:
             raise AuditIntegrityError("Graph recovery receipt identity is missing")
         if recovery.failure_reason == "different_decisions":
+            if recovery.parked_version is None:
+                raise AuditIntegrityError("Restore refusal is missing the parked version")
             notice = (
-                "The parked draft has different decisions from the current draft, so nothing changed — "
-                "use the ordinary tools to build the steps you want."
+                "The parked draft was not restored because its steps or sources differ from the current draft. "
+                f"To restore it, open Composition history on the page and choose Revert to v{recovery.parked_version}."
             )
         elif recovery.failure_reason == "reset_decisions":
-            notice = "The reset would change your decisions, so nothing changed — use the ordinary tools to build the steps you want."
+            notice = (
+                "Resetting would remove or replace a decision, so the current draft keeps the changes from this message. "
+                "You can restore an earlier version from Composition history on the page."
+            )
         elif recovery.failure_reason is not None:
             notice = (
                 "Graph recovery did not complete: the requested draft could not be preserved or restored. The current graph is unchanged."
