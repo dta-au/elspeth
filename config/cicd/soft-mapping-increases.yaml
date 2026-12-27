@@ -2418,10 +2418,18 @@ reasons:
   - reason: The stored options of a node or a source, thawed and read for the review key; the plugin decides the other keys.
     sites:
       - {file: src/elspeth/web/composer/tool_batch.py, context: '_preserve_candidate_review_requirements.with_reviews', position: 'param:canonical_options', form: 'erasure:object', boundary: false, count: 1}
-  - reason: Walks the schema of a tool for its constraint paths; JSON Schema decides the keys.
+  - reason: JSON Schema defines the keys and values at each constraint address in a tool's argument schema.
     sites:
-      - {file: src/elspeth/web/composer/tool_dictionary/floor.py, context: '_constraint_paths', position: 'annassign:root', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tool_dictionary/floor.py, context: '_constraint_paths.walk', position: 'param:node', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/floor.py, context: '_constraints', position: 'annassign:root', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/floor.py, context: '_constraints.walk', position: 'param:node', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/floor.py, context: '_constraints.walk', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/constraints.py, context: 'possible_refusals.examples', position: 'param:node', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/constraints.py, context: 'possible_refusals.sample', position: 'param:node', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: A recorded argument or a validator probe can have any JSON shape, including one the tool refuses.
+    sites:
+      - {file: src/elspeth/web/composer/tool_dictionary/constraints.py, context: 'possible_refusals.examples', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/constraints.py, context: 'possible_refusals.sample', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/constraints.py, context: 'refusals', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
   - reason: Holds or returns the Python object a symbol names (function, model class, table); used only for its identity, any type is right.
     sites:
       - {file: src/elspeth/web/composer/tool_dictionary/owners.py, context: '<module>', position: 'annassign:_CLOSED_OWNERS', form: 'erasure:nested Any', boundary: false, count: 1}

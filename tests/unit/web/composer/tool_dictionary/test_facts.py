@@ -18,7 +18,7 @@ from elspeth.web.composer.pipeline_planner import planner_tool_definitions
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Lifecycle, Reach, SurfaceCapability, eligibility_for
-from elspeth.web.composer.tool_dictionary.floor import Presence, StoredCall, SurfaceFacts, compile_floor, unsent_cells
+from elspeth.web.composer.tool_dictionary.floor import Presence, StoredCall, SurfaceFacts, compile_floor, partition_floor
 from elspeth.web.composer.tool_dictionary.owners import Registrar, ToolId, resolve_owner
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryRecord, Scenario
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, should_augment_with_plugin_schemas
@@ -406,7 +406,7 @@ def test_unqualified_or_contradictory_record_cannot_produce_facts(live: Registra
 
 
 def test_the_request_to_accept_a_proposal_brings_no_arguments() -> None:
-    assert accept_request_fields() == {"draft_hash"}
+    assert accept_request_fields() == (("body", "draft_hash"), ("path", "proposal_id"), ("path", "session_id"))
     with pytest.raises(ValidationError):
         AcceptProposalRequest.model_validate({"arguments": {"patch": {"name": "Another"}}})
 
@@ -420,10 +420,10 @@ def test_an_accepted_proposal_owes_less_and_each_duty_is_owed_elsewhere(live: Re
         kept = {fact.stored for fact in facts if fact.surface.member.path is EntryPath.APPROVAL_REPLAY}
         assert {fact.stored for fact in facts if fact.surface.member.path is not EntryPath.APPROVAL_REPLAY} == {None}
         (stored[name],) = kept
-        cells = unsent_cells(record, eligibility, facts)
+        owed, exemptions = partition_floor(record, eligibility, facts)
+        cells = tuple(item.duty for item in exemptions)
         assert {cell.surface.member.path for cell in cells} <= {EntryPath.APPROVAL_REPLAY}
         full = compile_floor(record, eligibility, tuple(replace(fact, stored=None) for fact in facts))
-        owed = compile_floor(record, eligibility, facts)
         assert set(full) - set(owed) == set(cells) and len(cells) == len(set(cells))
         unsent[name] = len(cells)
     # Its proposal holds a prepared pipeline and not the call, and it has a commit of its own.
@@ -439,9 +439,10 @@ def test_a_request_of_another_form_takes_every_exemption_back(
     live: RegistrarSnapshot, monkeypatch: pytest.MonkeyPatch, fields: set[str]
 ) -> None:
     record, eligibility = _record(live, "set_metadata"), eligibility_for(live, "set_metadata")
-    assert unsent_cells(record, eligibility, surface_facts(live, record))
+    assert partition_floor(record, eligibility, surface_facts(live, record))[1]
     monkeypatch.setattr(facts_module, "accept_request_fields", lambda: frozenset(fields))
     changed = surface_facts(live, record)
-    assert unsent_cells(record, eligibility, changed) == ()
-    owed = {cell.scenario for cell in compile_floor(record, eligibility, changed) if cell.surface.lifecycle is Lifecycle.ACCEPT}
+    cells, exemptions = partition_floor(record, eligibility, changed)
+    assert exemptions == ()
+    owed = {cell.scenario for cell in cells if cell.surface.lifecycle is Lifecycle.ACCEPT}
     assert {Scenario.CONSTRAINT, Scenario.TEACHING} < owed and Scenario.STORED_CALL not in owed

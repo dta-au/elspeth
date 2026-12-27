@@ -40,6 +40,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     CaseRef,
     ClaimRef,
     DivergenceWitness,
+    Exemption,
     FloorAssessment,
     InventoryRecord,
     ObservationRef,
@@ -81,7 +82,7 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
     failed_as_stated,
 )
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, decode_runs, same, wrong_form
-from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.facts import PLANNER_SCHEMA_FORMS, surface_facts
 from tests.unit.web.composer.tool_dictionary.grammar_rules import GRAMMAR_RULES
 from tests.unit.web.composer.tool_dictionary.metadata_rules import METADATA_RULES
 from tests.unit.web.composer.tool_dictionary.observations import Missing
@@ -534,7 +535,11 @@ class _Tool:
     eligibility: ToolEligibility
     facts: tuple[SurfaceFacts, ...]
     floor: tuple[ProofCell, ...]
-    unsent: tuple[ProofCell, ...]
+    exemptions: tuple[Exemption, ...]
+
+    @property
+    def unsent(self) -> tuple[ProofCell, ...]:
+        return tuple(item.duty for item in self.exemptions)
 
     @property
     def name(self) -> str:
@@ -553,7 +558,7 @@ class _Tool:
 def _live_tool(snapshot: RegistrarSnapshot, record: InventoryRecord) -> _Tool:
     eligibility, facts = eligibility_for(snapshot, record.tool.value), surface_facts(snapshot, record)
     floor, exemptions = partition_floor(record, eligibility, facts)
-    return _Tool(snapshot, record, eligibility, facts, floor, tuple(item.duty for item in exemptions))
+    return _Tool(snapshot, record, eligibility, facts, floor, exemptions)
 
 
 def _added(tool: _Tool, kind: RequirementKind, subjects: Callable[[SurfaceKey], tuple[str, ...]]) -> tuple[ProofCell, ...]:
@@ -622,6 +627,9 @@ def _claimed(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule) -> tuple[ProofC
 
 def _shows(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, run: Run, cell: ProofCell) -> frozenset[str]:
     """The facets of one obligation that one run shows. A run that contradicts the claim is an error."""
+    stored = cell.scenario in (Scenario.STORED_CALL, Scenario.STORED_REFUSAL, Scenario.STORED_DAMAGE)
+    if rule.acceptance != ((cell.scenario, cell.subject[0]) if stored else None):
+        return frozenset()
     try:
         shown = rule.check(run, cell, tool.ground(cell.surface))
     except AssertionError as error:
@@ -743,6 +751,10 @@ def _check_positions(tool: _Tool, run: Run) -> None:
             named = frozenset(leaf.path for leaf in fact.result_leaves if leaf.projection == projection and leaf.path[0] == "data")
             for number, step in enumerate(run.steps, 1):
                 product = step.product(projection) if step.succeeded else {}
+                if step.succeeded and projection == "planner" and tool.name == "get_plugin_schema":
+                    data = product.get("data")
+                    if not isinstance(data, dict) or data.keys() not in PLANNER_SCHEMA_FORMS:
+                        raise ValueError(f"unknown planner schema answer: {run.ref}: call {number}")
                 lost = _unnamed(product["data"], named, ("data",)) if "data" in product else set()
                 if lost:
                     place = f"{run.ref.tool.value}/{run.ref.case_id}/{run.ref.variant_id}: call {number}"
@@ -830,8 +842,7 @@ def assess_tool(
                 witnesses.extend(() if witness is None else (witness,))
     assessment = assess_floor(
         record,
-        tool.eligibility,
-        tool.facts,
+        (tool.floor, tool.exemptions),
         tuple(bindings),
         tuple(proofs),
         tuple(witnesses),

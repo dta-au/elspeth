@@ -241,7 +241,8 @@ def render_block(
         if unshown := sum(tool == record.tool for tool, _ in beyond):
             contract += f". One handler test supports the claim that the tool never fails across {_count(unshown, 'path')}"
         if record.tool in unsent:
-            contract += f". {_count(unsent[record.tool], 'rule')} not asked of an accepted proposal, which no model sends"
+            number = unsent[record.tool]
+            contract += f". {_count(number, 'check')} {'applies' if number == 1 else 'apply'} when the model sends the call. Acceptance uses the stored arguments."
         lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {contract} |")
     asked = [(claim, questions[claim]) for verdict in verdicts for claim in verdict.outstanding if claim in questions]
     if questions.keys() != {claim for claim, _ in asked}:

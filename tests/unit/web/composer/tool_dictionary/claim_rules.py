@@ -23,6 +23,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.state import CompositionState, ValidationEntryDict
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
+from elspeth.web.composer.tool_dictionary.constraints import refusals
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle, OfferProfile, SurfaceCapability, SurfaceKey
 from elspeth.web.composer.tool_dictionary.floor import DECIDED_KEYS, NEVER_ABSENT, NEVER_PRESENT, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario, SchemaDocument
@@ -79,6 +80,8 @@ class ClaimRule:
     # What holds for each run of the tool, whatever its surface.
     every: Callable[[Run], None] = field(default=lambda run: None)
     owed: Callable[[ProofCell], frozenset[str]] = field(default=facets_owed)
+    # Only a rule for this exact acceptance outcome may answer it.
+    acceptance: tuple[Scenario, str] | None = None
 
 
 # Arguments ------------------------------------------------------------------------------------------------------------
@@ -94,12 +97,6 @@ def broken_constraints(schema: SchemaDocument, value: Any) -> frozenset[tuple[st
         else:
             found.add(path)
     return frozenset(found)
-
-
-def _isolates(broken: frozenset[tuple[str, ...]], target: tuple[str, ...]) -> bool:
-    """Only the target is broken. A wrong type also misses the allowed values of the same position."""
-    beside = {(*target[:-1], keyword) for keyword in ("enum", "const")} if target[-1] == "type" else set()
-    return target in broken and broken - {target} <= beside
 
 
 def semantic(run: Run, value: Any, facts: SurfaceFacts | None) -> Any:
@@ -137,16 +134,16 @@ def _wire_constraint(run: Run, path: tuple[str, ...], facts: SurfaceFacts) -> Fa
     assert facts.wire_schema is not None
     shown = None
     for step in run.steps:
-        broken = broken_constraints(facts.wire_schema, step.received)
+        broken, isolated = refusals(facts.wire_schema, step.received, wire=True)
         conformant = None if step.receipt("settled") is None else _record(step)["wire_conformant"]
         if conformant is None:
             assert step.unread, "no record says whether the call kept the wire schema"
-            if _isolates(broken, path):
+            if path in isolated:
                 shown = Facet.BREACHED
             continue
         if not broken and step.executed:
             shown = shown or Facet.ADMITTED
-        elif _isolates(broken, path):
+        elif path in isolated:
             shown = Facet.BREACHED
     return shown
 
@@ -162,11 +159,23 @@ def constraint(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     assert schema is not None
     shown = None
     for step in run.steps:
-        broken = broken_constraints(schema, semantic(run, step.received, ground.facts))
-        if step.executed:
-            assert not broken, f"admitted a call that breaks {sorted(broken)}"
+        value = semantic(run, step.received, ground.facts)
+        invalid, isolated = refusals(schema, value)
+        if invalid and step.executed:
+            # The inline blob handler checks the UUID after its argument model admits the string.
+            outcome = step.outcome
+            assert (
+                ground.tool == "wire_blob_inline_ref"
+                and isolated == {("properties", "blob_id", "format")}
+                and same(step.admitted, value)
+                and isinstance(outcome, Failed)
+                and outcome.errors[0].code == "inline_blob_id_invalid"
+            ), f"admitted a call that breaks {sorted(isolated)}"
+            if tuple(path) in isolated:
+                shown = Facet.REFUSED
+        elif step.executed:
             shown = shown or Facet.ADMITTED
-        elif _isolates(broken, tuple(path)):
+        elif tuple(path) in isolated:
             assert step.admitted is None
             shown = Facet.REFUSED
     return shown
@@ -207,7 +216,7 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground, expected: Callab
 
     ``expected`` gives the code and category that a tool with rules beyond its schema owes for a call.
     """
-    if cell.kind is not RequirementKind.REFUSAL:
+    if cell.kind is not RequirementKind.REFUSAL or cell.scenario is not Scenario.REFUSAL:
         return None
     shown: set[str] = set()
     for step in run.steps:
@@ -330,9 +339,9 @@ def _position(product: Mapping[str, Any], path: tuple[str, ...]) -> list[Any]:
     around: list[Any] = [product]
     for part in path[:-1]:
         if part == "*":
-            around = [item for value in around for item in value]
+            around = [item for value in around if value is not None for item in (value.values() if isinstance(value, Mapping) else value)]
         else:
-            around = [value[part] for value in around if part in value]
+            around = [value[part] for value in around if isinstance(value, Mapping) and part in value]
     return [value[path[-1]] if path[-1] in value else _LOST for value in around]
 
 

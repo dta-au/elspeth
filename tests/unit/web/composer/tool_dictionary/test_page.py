@@ -203,8 +203,8 @@ def test_the_block_replaces_only_what_is_between_its_markers() -> None:
 def test_the_page_counts_apart_what_an_accepted_proposal_is_not_asked(inventory: _Inventory) -> None:
     records, verdicts = inventory
     block = page.render_block(records, verdicts, {}, (), (), {ToolId("set_metadata"): 19, ToolId("remove_edge"): 1})
-    assert _row(block, "set_metadata").endswith(". 19 rules not asked of an accepted proposal, which no model sends |")
-    assert _row(block, "remove_edge").endswith(". 1 rule not asked of an accepted proposal, which no model sends |")
-    assert "accepted proposal" not in _row(block, "set_source")
+    assert _row(block, "set_metadata").endswith(". 19 checks apply when the model sends the call. Acceptance uses the stored arguments. |")
+    assert _row(block, "remove_edge").endswith(". 1 check applies when the model sends the call. Acceptance uses the stored arguments. |")
+    assert "Acceptance uses" not in _row(block, "set_source")
     with pytest.raises(ValueError, match="belongs to no tool"):
         page.render_block(records, verdicts, {}, (), (), {ToolId("no_such_tool"): 1})

@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.web.composer.tool_dictionary.constraints import refusals
 from elspeth.web.composer.tool_dictionary.eligibility import (
     AdmissionMode,
     Carrier,
@@ -26,7 +27,7 @@ from elspeth.web.composer.tool_dictionary.floor import (
     StoredCall,
     SurfaceFacts,
     compile_floor,
-    unsent_cells,
+    partition_floor,
 )
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryRecord, ProofCell, RequirementKind, Scenario, SchemaDocument
@@ -44,6 +45,15 @@ _SCHEMA = SchemaDocument(
     '{"x":{"type":"integer","minimum":0},"y":{"type":"array","items":{"$ref":"#/$defs/T"}}},'
     '"$defs":{"T":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}]}}}',
 )
+
+
+def test_two_refused_items_cannot_hide_one_anothers_branch_failures() -> None:
+    path = ("properties", "y", "items", "anyOf", "0", "minLength")
+    assert path in refusals(_SCHEMA, {"x": 0, "y": [""]})[1]
+    for items in ([2, ""], ["", 2]):
+        assert path not in refusals(_SCHEMA, {"x": 0, "y": items})[1]
+
+
 _FACTS = SurfaceFacts(
     _TOOL,
     _DIRECT,
@@ -243,9 +253,10 @@ def _on(cells: tuple[ProofCell, ...], surface: SurfaceKey) -> set[tuple[Requirem
 
 def test_a_stored_call_owes_what_no_model_sends_nowhere_but_where_it_is_sent() -> None:
     facts = (_SENDS, _RUNS_STORED)
-    whole = compile_floor(_TWO, _BOTH, (_SENDS, replace(_RUNS_STORED, stored=None)))
-    assert unsent_cells(_TWO, _BOTH, (_SENDS, replace(_RUNS_STORED, stored=None))) == ()
-    owed, unsent = compile_floor(_TWO, _BOTH, facts), unsent_cells(_TWO, _BOTH, facts)
+    whole, none = partition_floor(_TWO, _BOTH, (_SENDS, replace(_RUNS_STORED, stored=None)))
+    assert none == ()
+    owed, exemptions = partition_floor(_TWO, _BOTH, facts)
+    unsent = tuple(item.duty for item in exemptions)
     assert {cell.surface for cell in unsent} == {_REPLAY} and {cell.scenario for cell in unsent} == _ONLY_SENT
     # Nothing falls between the two: what is no longer owed is listed, and the surface that a model reaches keeps all of it.
     assert not set(owed) & set(unsent) and set(whole) <= set(owed) | set(unsent)
@@ -253,6 +264,8 @@ def test_a_stored_call_owes_what_no_model_sends_nowhere_but_where_it_is_sent() -
     assert _on(owed, _REPLAY) - _on(whole, _REPLAY) == {
         (RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call",)),
         (RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call after a restart",)),
+        (RequirementKind.EFFECTS, Scenario.STORED_CALL, ("accepted again",)),
+        (RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, ("first draft",)),
         (RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, ("refused arguments",)),
         (RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, ("another draft",)),
         (RequirementKind.REFUSAL, Scenario.STORED_DAMAGE, ("proposal",)),

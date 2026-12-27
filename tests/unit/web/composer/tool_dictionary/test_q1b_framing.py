@@ -21,7 +21,7 @@ from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, OfferProfile, SurfaceCapability, eligibility_for
-from elspeth.web.composer.tool_dictionary.floor import assess_floor, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import assess_floor, partition_floor
 from elspeth.web.composer.tool_dictionary.owners import resolve_owner
 from elspeth.web.composer.tool_dictionary.records import (
     Binding,
@@ -261,7 +261,8 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
     record = _record(snapshot, _GRAMMAR)
     eligibility = eligibility_for(snapshot, _GRAMMAR)
     facts = surface_facts(snapshot, record)
-    floor = compile_floor(record, eligibility, facts)
+    partition = partition_floor(record, eligibility, facts)
+    floor = partition[0]
     reference = ClaimRef(document.namespace, claim.id)
     case = CaseRef(reference, case_id)
     refs = tuple(ObservationRef(record.tool, case_id, f"{path.value}.{dialect.value}") for path in (EntryPath.WEB, EntryPath.PLANNER))
@@ -285,8 +286,8 @@ def _assess(case_id: str, dialect: ToolContractDialect, web: dict[str, Any], pla
         proofs = (RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, refs),)
         for invalid in ((), (mismatch,)):
             with pytest.raises(ValueError, match="matching witness"):
-                assess_floor(record, eligibility, facts, bindings, proofs, invalid, reviewed=(cell,), shared_claims=(reference,))
-        result = assess_floor(record, eligibility, facts, bindings, proofs, (observed,), reviewed=(cell,), shared_claims=(reference,))
+                assess_floor(record, partition, bindings, proofs, invalid, reviewed=(cell,), shared_claims=(reference,))
+        result = assess_floor(record, partition, bindings, proofs, (observed,), reviewed=(cell,), shared_claims=(reference,))
         assert result.shared_framing and not result.divergent and not result.complete
         assert result.missing == floor
 

@@ -199,7 +199,7 @@ def test_a_stored_call_still_has_to_match_the_claimed_schema(live: RegistrarSnap
     claim = replace(sample_claim(record.tool, "constraint", (), ()), constraints=binder.live_constraints(live, record))
     binder._check_constraints(tool, claim, RULES["constraint"])
     lost = next(cell for cell in tool.unsent if cell.scenario is Scenario.CONSTRAINT)
-    changed = replace(tool, unsent=tuple(cell for cell in tool.unsent if cell != lost))
+    changed = replace(tool, exemptions=tuple(item for item in tool.exemptions if item.duty != lost))
     with pytest.raises(ValueError, match=r"constraints differ from the claim: set_metadata/arguments\.constraint: approval-replay: lost"):
         binder._check_constraints(changed, claim, RULES["constraint"])
 

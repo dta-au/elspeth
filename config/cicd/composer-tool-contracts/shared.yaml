@@ -173,9 +173,26 @@ claims:
       Each broken argument rule, taught sentence and argument widening still needs proof on a path where a model
       sends the call, as checked by
       tests/unit/web/composer/tool_dictionary/test_facts.py::test_an_accepted_proposal_owes_less_and_each_duty_is_owed_elsewhere.
-      At acceptance each tool must show that the same call runs even after a restart, and that refused arguments,
-      a changed target or a damaged proposal or creation event leave the target unchanged. A file edit must also
-      show what happens on a later draft. This rule excludes set_pipeline, whose proposal stores a prepared pipeline.
+      After a restart, acceptance uses the stored call. If a file edit already took effect, acceptance finishes
+      without running it again. Accepting that edit again returns the committed outcome:
+      tests/unit/web/sessions/test_blob_proposal_accept.py::test_retry_after_blob_effect_before_proposal_settlement_does_not_reexecute.
+      A repeated decision on a committed graph edit or a rejected call leaves the decision in place:
+      tests/unit/web/composer/tool_dictionary/test_approval_cases.py::test_explicit_metadata_repair_and_decision and
+      tests/unit/web/composer/tool_dictionary/test_approval_cases.py::test_seeded_invalid_metadata_terminalizes_once.
+      Acceptance checks that the tool is still eligible:
+      tests/unit/web/sessions/routes/composer/test_proposal_accept_tool_eligibility.py::test_accept_rejects_ineligible_stored_tool_without_dispatch.
+      A graph edit requires the same base, including when there was no draft:
+      tests/unit/web/sessions/routes/composer/test_proposal_stale_base.py::test_stale_base_has_named_refusal_and_remains_rejectable and
+      tests/unit/web/sessions/routes/composer/test_proposal_accept_terminal_refusal.py::test_graph_change_staged_before_any_state_is_refused_as_stale_before_it_runs.
+      It must change the content, meet the current control requirements and produce an editable checkpoint:
+      tests/unit/web/sessions/routes/composer/test_proposal_accept_terminal_refusal.py::test_content_identity_controls_legacy_accept,
+      tests/unit/web/sessions/routes/composer/test_proposal_accept_terminal_refusal.py::test_per_tool_proposal_accept_checks_new_required_control_gaps and
+      tests/unit/web/sessions/routes/composer/test_proposal_checkpoint_admission.py::test_accept_pending_edge_requires_an_editable_checkpoint.
+      The accepted draft and its review cards are committed together:
+      tests/unit/web/sessions/routes/composer/test_explicit_approve_accept_review_cards.py::test_accepted_proposal_commits_head_with_its_review_card and
+      tests/unit/web/sessions/routes/composer/test_explicit_approve_accept_review_cards.py::test_fault_while_recording_the_card_leaves_no_new_head.
+      Each tool must show that refused arguments, a changed target or a damaged proposal or creation event
+      leave the target unchanged. This rule excludes set_pipeline, whose proposal stores a prepared pipeline.
     implementation_owner:
       module: elspeth.web.sessions.routes.composer.proposals
       qualname: accept_composition_proposal

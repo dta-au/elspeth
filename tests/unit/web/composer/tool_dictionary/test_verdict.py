@@ -18,7 +18,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceKey,
     ToolEligibility,
 )
-from elspeth.web.composer.tool_dictionary.floor import Presence, ResultLeaf, SurfaceFacts, assess_floor, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import Presence, ResultLeaf, SurfaceFacts, assess_floor, partition_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     SHARED_EXCEPTION,
@@ -61,8 +61,8 @@ _FACTS = SurfaceFacts(
     credit_bearing=False,
     mutating=False,
 )
-_INPUTS = (_RECORD, _ELIGIBILITY, (_FACTS,))
-_FLOOR = compile_floor(*_INPUTS)
+_INPUTS = (_RECORD, partition_floor(_RECORD, _ELIGIBILITY, (_FACTS,)))
+_FLOOR = _INPUTS[1][0]
 
 
 def _requirement(index: int, claim: ClaimRef = _CLAIM) -> Requirement:
@@ -150,7 +150,7 @@ def test_g13_recomputed_floor_rejects_stale_projection_or_identity() -> None:
     changed = replace(_FACTS, result_leaves=(ResultLeaf("history", ("success",), Presence.OPTIONAL),))
     for stale in (changed, replace(_FACTS, credit_bearing=True)):
         with pytest.raises(ValueError, match="unrecognized proof cell"):
-            assess_floor(_RECORD, _ELIGIBILITY, (stale,), _BINDINGS, _PROOFS)
+            assess_floor(_RECORD, partition_floor(_RECORD, _ELIGIBILITY, (stale,)), _BINDINGS, _PROOFS)
 
 
 def test_g13_missing_assessment_cannot_cite_unbound_observations() -> None:
@@ -189,7 +189,7 @@ def test_g13_inventory_placeholder_cannot_be_promoted_by_bindings() -> None:
     bindings = tuple(Binding(cell, _requirement(index, placeholder)) for index, cell in enumerate(_FLOOR))
     proofs = tuple(RequirementAssessment(b.requirement, ProofOutcome.CONFORMS, b.requirement.observations) for b in bindings)
     with pytest.raises(ValueError, match="inventory"):
-        assess_floor(record, _ELIGIBILITY, (_FACTS,), bindings, proofs)
+        assess_floor(record, partition_floor(record, _ELIGIBILITY, (_FACTS,)), bindings, proofs)
 
 
 def test_g13_shared_framing_cannot_excuse_direct_authoring() -> None:
@@ -209,7 +209,8 @@ def test_g13_only_the_named_shared_framing_divergence_is_separate(name: str) -> 
     record = replace(_RECORD, members=(member,))
     eligibility = ToolEligibility((replace(_ELIGIBILITY.rows[0], surface=surface),))
     facts = (replace(_FACTS, surface=surface, wire_schema=_FACTS.arguments),)
-    floor = compile_floor(record, eligibility, facts)
+    partition = partition_floor(record, eligibility, facts)
+    floor = partition[0]
     requirement = replace(_requirement(0, shared), surface=surface)
     # The separate shared status must never replace a tool's ordinary proof.
     extra = replace(floor[0], scenario=Scenario.REVIEWED, subject=(name,))
@@ -217,8 +218,8 @@ def test_g13_only_the_named_shared_framing_divergence_is_separate(name: str) -> 
     proofs = (RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, requirement.observations),)
     witnesses = (_exception(requirement),)
     with pytest.raises(ValueError, match="claim"):
-        assess_floor(record, eligibility, facts, bindings, proofs, witnesses, reviewed=(extra,))
-    result = assess_floor(record, eligibility, facts, bindings, proofs, witnesses, reviewed=(extra,), shared_claims=(shared,))
+        assess_floor(record, partition, bindings, proofs, witnesses, reviewed=(extra,))
+    result = assess_floor(record, partition, bindings, proofs, witnesses, reviewed=(extra,), shared_claims=(shared,))
     assert result.missing == floor
     assert result.divergent == (name != "framing.q1b_i")
     assert result.shared_framing == (name == "framing.q1b_i")
@@ -270,7 +271,8 @@ def test_g13_verified_shows_the_one_shared_exception_and_admits_no_second(name: 
     record = replace(_RECORD, members=(member,))
     eligibility = ToolEligibility((replace(_ELIGIBILITY.rows[0], surface=surface),))
     facts = (replace(_FACTS, surface=surface, wire_schema=_FACTS.arguments),)
-    floor = compile_floor(record, eligibility, facts)
+    partition = partition_floor(record, eligibility, facts)
+    floor = partition[0]
     refs = (ObservationRef(_TOOL, "case", "web"),)
     own = tuple(
         Binding(cell, Requirement(_CLAIM, cell.kind, surface, CaseRef(_CLAIM, "case"), f"assert_{index}", refs))
@@ -283,9 +285,7 @@ def test_g13_verified_shows_the_one_shared_exception_and_admits_no_second(name: 
         *(RequirementAssessment(item.requirement, ProofOutcome.CONFORMS, refs) for item in own),
         RequirementAssessment(requirement, ProofOutcome.CONTRADICTS, refs),
     )
-    result = assess_floor(
-        record, eligibility, facts, bindings, proofs, (_exception(requirement),), reviewed=(extra,), shared_claims=(shared,)
-    )
+    result = assess_floor(record, partition, bindings, proofs, (_exception(requirement),), reviewed=(extra,), shared_claims=(shared,))
     assert result.missing == () and result.shared == (shared,)
     if name != "framing.q1b_i":
         assert result.divergent and not result.shared_framing
@@ -296,12 +296,12 @@ def test_g13_verified_shows_the_one_shared_exception_and_admits_no_second(name: 
     verdict = evaluate_inventory(record, result)
     assert verdict.verdict is InventoryVerdict.VERIFIED and verdict.shared_exception
     # A proof that never looked at the shared difference is no proof for a tool that has it.
-    silent = assess_floor(record, eligibility, facts, own, proofs[:-1])
+    silent = assess_floor(record, partition, own, proofs[:-1])
     assert silent.complete
     with pytest.raises(ValueError, match="other shared claims"):
         evaluate_inventory(record, silent)
     # Leaving the shared difference unproved is a gap in the tool, never a silent pass.
-    unproved = evaluate_inventory(record, assess_floor(record, eligibility, facts, own, proofs[:-1], shared_claims=(shared,)))
+    unproved = evaluate_inventory(record, assess_floor(record, partition, own, proofs[:-1], shared_claims=(shared,)))
     assert unproved.verdict is InventoryVerdict.INVENTORY_ONLY and unproved.outstanding == (_CLAIM,)
 
 

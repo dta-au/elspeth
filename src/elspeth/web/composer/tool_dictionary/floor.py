@@ -6,11 +6,13 @@ import json
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from types import MappingProxyType
 
 from jsonschema import Draft202012Validator
 from pydantic import JsonValue
 
+from elspeth.web.composer.tool_dictionary.constraints import Address, possible_refusals
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Reach, SurfaceCapability, SurfaceKey, ToolEligibility
 from elspeth.web.composer.tool_dictionary.owners import Registrar, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
@@ -134,7 +136,8 @@ class SurfaceFacts:
     stored: StoredCall | None = None
 
 
-def _constraint_paths(document: SchemaDocument, layer: str) -> Iterator[tuple[str, ...]]:
+@lru_cache(maxsize=256)
+def _constraints(document: SchemaDocument, layer: str) -> dict[Address, str]:
     """Walk resolved schema positions. Keep each use of a shared definition at its own path."""
     root: JsonValue = json.loads(document.json_text)
     if not isinstance(root, dict):
@@ -142,10 +145,10 @@ def _constraint_paths(document: SchemaDocument, layer: str) -> Iterator[tuple[st
     Draft202012Validator.check_schema(root)
     definitions = root.get("$defs", {})
 
-    def walk(node: JsonValue, path: tuple[str, ...], refs: frozenset[str]) -> Iterator[tuple[str, ...]]:
+    def walk(node: JsonValue, path: Address, refs: frozenset[str]) -> Iterator[tuple[Address, JsonValue]]:
         if not isinstance(node, dict):
             if node is False:
-                yield (*path, "forbidden")
+                yield (*path, "forbidden"), False
             return
         for key, value in node.items():
             here = (*path, key)
@@ -161,22 +164,27 @@ def _constraint_paths(document: SchemaDocument, layer: str) -> Iterator[tuple[st
                     yield from walk(child, (*here, field), refs)
             elif key == "required" and isinstance(value, list):
                 for required_name in value:
-                    yield (*here, str(required_name))
+                    yield (*here, str(required_name)), required_name
             elif key in {"oneOf", "anyOf", "allOf", "prefixItems"} and isinstance(value, list):
-                yield here
+                yield here, value
                 for index, branch in enumerate(value):
                     yield from walk(branch, (*here, str(index)), refs)
             elif key in {"items", "contains", "not", "if", "then", "else", "propertyNames"}:
                 yield from walk(value, here, refs)
             elif key in {"additionalProperties", "unevaluatedProperties"}:
                 if value is False:
-                    yield here
+                    yield here, value
                 elif isinstance(value, dict):
                     yield from walk(value, here, refs)
             elif key not in {"$defs", "$schema", "$id", "title", "description", "examples", "default", "deprecated", "$comment"}:
-                yield here
+                yield here, value
 
-    yield from walk(root, (layer,), frozenset())
+    rules: dict[Address, str] = {}
+    for path, value in walk(root, (layer,), frozenset()):
+        if path in rules:
+            raise ValueError(f"duplicate constraint: {path}")
+        rules[path] = json.dumps(value, sort_keys=True)
+    return rules
 
 
 def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple[RequirementKind, Scenario, tuple[str, ...]]]:
@@ -201,7 +209,7 @@ def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple
             yield kind, scenario, () if facts.mutating else ("read-only",)
     for layer, schema in (("semantic", facts.arguments), ("model", facts.model_schema), ("wire", facts.wire_schema)):
         if schema is not None:
-            for path in _constraint_paths(schema, layer):
+            for path in _constraints(schema, layer):
                 yield RequirementKind.ARGUMENTS, Scenario.CONSTRAINT, path
     for leaf in facts.result_leaves:
         if not leaf.projection or not leaf.path or not all(leaf.path) or {NEVER_ABSENT, NEVER_PRESENT} & set(leaf.path):
@@ -224,21 +232,17 @@ def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple
     if facts.stored is not None:
         yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call",)
         yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call after a restart",)
+        yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("accepted again",)
         if not facts.stored.draft_bound:
+            yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("already applied",)
             yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("another draft",)
-        moved = ("another draft",) if facts.stored.draft_bound else ("another file", "no file")
+        moved: tuple[str, ...] = ("another draft", "first draft") if facts.stored.draft_bound else ("another file", "no file")
+        if record.tool.value == "wire_secret_ref":
+            moved += ("changed reference", "changed policy")
         for change in ("refused arguments", *moved):
             yield RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, (change,)
         for part in ("proposal", "creation event"):
             yield RequirementKind.REFUSAL, Scenario.STORED_DAMAGE, (part,)
-
-
-def unsent_cells(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> tuple[ProofCell, ...]:
-    """The obligations that do not apply where a stored call runs, because no model sends it there.
-
-    Each of them is owed on a surface where a model sends the call. One that would be owed nowhere is an error.
-    """
-    return tuple(item.duty for item in partition_floor(record, eligibility, facts)[1])
 
 
 def compile_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> tuple[ProofCell, ...]:
@@ -246,9 +250,10 @@ def compile_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: 
     return partition_floor(record, eligibility, facts)[0]
 
 
-def partition_floor(
-    record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]
-) -> tuple[tuple[ProofCell, ...], tuple[Exemption, ...]]:
+type Partition = tuple[tuple[ProofCell, ...], tuple[Exemption, ...]]
+
+
+def partition_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> Partition:
     """The obligations of a tool, and those that do not apply where nobody sends the call."""
     cells = _every_cell(record, eligibility, facts)
     stored = {fact.surface for fact in facts if fact.stored is not None}
@@ -257,12 +262,20 @@ def partition_floor(
     if any(surface.member.path is not EntryPath.APPROVAL_REPLAY for surface in stored):
         raise ValueError(f"only approval replay can run a stored call: {record.tool.value}")
     unsent = tuple(cell for cell in cells if cell.surface in stored and cell.scenario in _SENT)
-    sent = {
-        (cell.kind, cell.scenario, cell.subject): cell
-        for cell in cells
-        if cell.surface.member.path in _MODEL_PATHS and cell.scenario in _SENT
-    }
-    nowhere = sorted({"/".join((cell.scenario, *cell.subject)) for cell in unsent if (cell.kind, cell.scenario, cell.subject) not in sent})
+    by_surface = {fact.surface: fact for fact in facts}
+
+    def rule(cell: ProofCell) -> tuple[RequirementKind, Scenario, Address, str]:
+        value = ""
+        if cell.scenario is Scenario.CONSTRAINT:
+            fact = by_surface[cell.surface]
+            layer = cell.subject[0]
+            document = {"semantic": fact.arguments, "model": fact.model_schema, "wire": fact.wire_schema}[layer]
+            assert document is not None
+            value = _constraints(document, layer)[cell.subject]
+        return cell.kind, cell.scenario, cell.subject, value
+
+    sent = {rule(cell): cell for cell in cells if cell.surface.member.path in _MODEL_PATHS and cell.scenario in _SENT}
+    nowhere = sorted({"/".join((cell.scenario, *cell.subject)) for cell in unsent if rule(cell) not in sent})
     if nowhere:
         raise ValueError(f"obligations that no surface owes: {record.tool.value}: {len(nowhere)}: {nowhere[:3]}")
     replacements = {
@@ -275,7 +288,14 @@ def partition_floor(
     }
     if not all(replacements.values()):
         raise ValueError(f"no replacement for a stored call: {record.tool.value}")
-    exemptions = tuple(Exemption(c, sent[c.kind, c.scenario, c.subject], replacements[c.surface]) for c in unsent)
+    exemptions = tuple(Exemption(c, sent[rule(c)], replacements[c.surface]) for c in unsent)
+    for item in exemptions:
+        cell = item.retained
+        if cell.scenario is Scenario.CONSTRAINT:
+            fact = by_surface[cell.surface]
+            document = fact.arguments if cell.subject[0] == "semantic" else fact.model_schema
+            if document is None or cell.subject[1:] not in possible_refusals(document):
+                raise ValueError(f"no isolated refusal for {record.tool.value}: {'/'.join(cell.subject)}")
     left_out = frozenset(unsent)
     return tuple(cell for cell in cells if cell not in left_out), exemptions
 
@@ -328,8 +348,7 @@ def _validate_binding(record: InventoryRecord, binding: Binding, claims: set[Cla
 
 def assess_floor(
     record: InventoryRecord,
-    eligibility: ToolEligibility,
-    facts: tuple[SurfaceFacts, ...],
+    partition: Partition,
     bindings: tuple[Binding, ...],
     assessments: tuple[RequirementAssessment, ...],
     witnesses: tuple[WitnessAssessment, ...] = (),
@@ -343,7 +362,9 @@ def assess_floor(
     ``reviewed`` holds what the claims add to the floor, on every surface where they add it. The caller derives it from
     the rules and the surfaces, never from the runs at hand. A binding can meet such a cell and cannot bring one along.
     """
-    floor, unsent = partition_floor(record, eligibility, facts)
+    floor, unsent = partition
+    if not floor or any(cell.tool != record.tool for cell in floor):
+        raise ValueError("missing or foreign floor")
     if any(claim.namespace != record.tool for claim in record.claims) or any(
         claim.namespace is not SharedNamespace.SHARED for claim in shared_claims
     ):

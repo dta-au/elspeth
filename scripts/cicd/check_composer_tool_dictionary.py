@@ -330,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     from tests.unit.web.composer.tool_dictionary.binder import assess_entries, check_succession, runs_of_replaced_claim
     from tests.unit.web.composer.tool_dictionary.capture import audit_observations
     from tests.unit.web.composer.tool_dictionary.evidence import approved_runs
+    from tests.unit.web.composer.tool_dictionary.facts import plain_json_count
     from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
     from elspeth.web.composer.tool_dictionary.checker import check_inventory
@@ -376,6 +377,9 @@ def main(argv: list[str] | None = None) -> int:
         beyond = paths_out_of_reach(entries)
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
         unsent = {item.tool: len(item.unsent) for item in assessments if item.unsent}
+        for record in records:
+            count = plain_json_count(record.tool.value)
+            print(f"tool={record.tool.value} plain_json={count if count is not None else 'not-measured'}")
         generated = with_block(page, render_block(records, verdicts, open_questions(entries), shared.questions, beyond, unsent))
         if args.write_page:
             (root / PAGE_PATH).write_text(generated, encoding="utf-8")

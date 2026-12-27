@@ -22,6 +22,7 @@ from typing import (
     is_typeddict,
 )
 
+from fastapi.dependencies.utils import get_flat_dependant
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, JsonValue
 from scripts.cicd.composer_teaching import teaching_blocks
@@ -33,6 +34,7 @@ from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_s
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.discovery_response import BOUNDED_READS_WITHOUT_VALIDATION, AdmittedDiscoveryPayload
 from elspeth.web.composer.pipeline_planner import _tool_information_keys, planner_tool_definitions
+from elspeth.web.composer.planner_authoring_aids import PlannerPluginContract
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
@@ -54,18 +56,23 @@ from elspeth.web.composer.tool_dictionary.floor import CarriedEnvelope, Presence
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, SchemaDocument
 from elspeth.web.composer.tools._common import ToolResultPayload
 from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES
-from elspeth.web.composer.tools._generation_schema_response import SchemaSecretRequirementWire
+from elspeth.web.composer.tools._generation_schema_response import (
+    PLUGIN_SCHEMA_RESPONSE_CONTRACT,
+    PluginSchemaWire,
+    SchemaSecretRequirementWire,
+)
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME, should_augment_with_plugin_schemas
 from elspeth.web.composer.tools.declarations import ToolDeclaration, ToolKind
 from elspeth.web.composer.tools.discovery import is_blob_store_only_mutation_tool, is_cacheable_discovery_tool
 from elspeth.web.composer.tools.generation import EXPRESSION_GRAMMAR_RESPONSE_CONTRACT, get_expression_grammar
-from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
+from elspeth.web.composer.tools.mutation_responses import FrozenItems, MutationResponseContract
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, StripNull
 from elspeth.web.sessions.routes.composer import proposals
-from elspeth.web.sessions.schemas import CompositionProposalResponse
+from elspeth.web.sessions.schemas import AcceptProposalRequest, CompositionProposalResponse
 
 type _Path = tuple[str, ...]
 _MCP_TRANSPORT = (("isError",), ("content", "*", "type"), ("content", "*", "text"))
+PLANNER_SCHEMA_FORMS = (PluginSchemaWire.__required_keys__, frozenset(field.name for field in fields(PlannerPluginContract)))
 
 # The planner names the information of a call by its arguments. Only the reads of one file need an argument for that, and
 # the others do not look at it.
@@ -186,27 +193,40 @@ def _can_be_null(kind: Any) -> bool:
     return kind in (None, NoneType, Any, object) or (_is_union(kind) and any(_can_be_null(branch) for branch in get_args(kind)))
 
 
-def _shape(kind: Any, active: AbstractSet[Any] = frozenset()) -> dict[_Path, Presence]:
+def _shape(
+    kind: Any, active: AbstractSet[Any] = frozenset(), *, plain: set[_Path] | None = None, path: _Path = ()
+) -> dict[_Path, Presence]:
     """The positions below a value of one owned type. Nobody promises what plain JSON contains, so it has none."""
+
+    def child(hint: Any, *way: str) -> dict[_Path, Presence]:
+        return _shape(hint, active, plain=plain, path=(*path, *way))
+
+    if kind in (JsonValue, Any, object):
+        if plain is not None:
+            plain.add(path)
+        return {}
     if isinstance(kind, TypeAliasType):
-        return {} if kind is JsonValue else _shape(kind.__value__, active)
+        return child(kind.__value__)
     origin, inner = get_origin(kind), get_args(kind)
     if origin in (Annotated, Required, NotRequired, ReadOnly):
-        return _shape(inner[0], active)
+        return child(inner[0])
     if _is_union(kind):
-        return _either([_shape(branch, active) for branch in inner if branch is not NoneType])
+        return _either([child(branch) for branch in inner if branch is not NoneType])
     if origin is Literal:
         return {}
-    if origin in (list, dict, frozenset, Mapping, Sequence):
-        return _below(_shape(inner[-1], active), "*")
+    if origin in (list, dict, frozenset, Mapping, Sequence, FrozenItems):
+        members = child(inner[-1], "*")
+        if plain is not None and origin in (dict, Mapping) and not members:
+            plain.add((*path, "*"))
+        return _below(members, "*")
     if origin is tuple:
-        return _below(_either([_shape(member, active) for member in inner if member is not Ellipsis]), "*")
+        return _below(_either([child(member, "*") for member in inner if member is not Ellipsis]), "*")
     if not isinstance(kind, type) or kind in active:
         raise ValueError(f"unsupported response type: {kind}")
     found: dict[_Path, Presence] = {}
     for key, hint, always in _members(kind):
         found[(key,)] = Presence.ALWAYS if always and not _can_be_null(hint) else Presence.OPTIONAL
-        found.update(_below(_shape(hint, {*active, kind}), key))
+        found.update(_below(_shape(hint, {*active, kind}, plain=plain, path=(*path, key)), key))
     return found
 
 
@@ -240,6 +260,23 @@ def _answer_type(contract: ResponseContract) -> Any:
     if written is JsonValue:
         raise ValueError("no qualified response owner")
     return written
+
+
+def plain_json_count(name: str) -> int | None:
+    """Distinct open positions in the tool's own answers, including state for session tools."""
+    if name in SESSION_TOOL_RESPONSES:
+        answers = SESSION_TOOL_RESPONSES[name]
+    elif name in _DECLARATIONS_BY_NAME:
+        contract = _DECLARATIONS_BY_NAME[name].response_contract
+        if contract is None:
+            return None
+        answers = (*contract.success, *contract.failure) if isinstance(contract, MutationResponseContract) else (_answer_type(contract),)
+    else:
+        return None
+    plain: set[_Path] = set()
+    for answer in answers:
+        _shape(answer, plain=plain)
+    return len(plain)
 
 
 def _data_leaves(tool: ToolDeclaration) -> dict[_Path, Presence]:
@@ -314,6 +351,9 @@ def _result_leaves(
     carried = [CarriedEnvelope("result", _nested(ToolResultPayload))]
     if path in (EntryPath.WEB, EntryPath.PLANNER):
         envelope = AdmittedDiscoveryPayload if tool.kind is ToolKind.DISCOVERY else ToolResultPayload
+        if path is EntryPath.PLANNER and tool.response_contract is PLUGIN_SCHEMA_RESPONSE_CONTRACT:
+            compact = {("data",): Presence.ALWAYS, **_below(_shape(PlannerPluginContract), "data")}
+            data = _either([data, compact])
         projections[path.value] = {**_envelope_leaves(tool, envelope, surface.lifecycle, wire=True), **data}
         carried.append(CarriedEnvelope(path.value, _nested_on_wire(envelope)))
     elif path is EntryPath.MCP:
@@ -366,24 +406,39 @@ def _session_facts(record: InventoryRecord, surface: SurfaceKey) -> SurfaceFacts
     )
 
 
-def accept_request_fields() -> frozenset[str]:
-    """All that a user's request to accept a proposal can bring beside its address, as the live route reads it."""
+def accept_request_fields() -> tuple[tuple[str, str], ...]:
+    """Public inputs of the route and its dependencies, preserving duplicates."""
     (route,) = (
         route
         for route in proposals.router.routes
         if isinstance(route, APIRoute) and route.path.endswith("/proposals/{proposal_id}/accept") and "POST" in route.methods
     )
-    asked = route.dependant
-    found = {field.name for fields in (asked.query_params, asked.header_params, asked.cookie_params) for field in fields}
-    for body in asked.body_params:
-        annotation = body.field_info.annotation
-        for model in get_args(annotation) or (annotation,):
-            if model is NoneType:
-                continue
-            if not isinstance(model, type) or not issubclass(model, BaseModel):
-                raise ValueError(f"the request to accept a proposal has a body of an unknown form: {model}")
-            found |= model.model_fields.keys()
-    return frozenset(found)
+    asked = get_flat_dependant(route.dependant)
+    found = [
+        (place, field.alias)
+        for place, params in (
+            ("path", asked.path_params),
+            ("query", asked.query_params),
+            ("header", asked.header_params),
+            ("cookie", asked.cookie_params),
+        )
+        for field in params
+    ]
+    if len(asked.body_params) != 1:
+        return ()
+    body = asked.body_params[0].field_info
+    if (
+        body.annotation != AcceptProposalRequest | None
+        or body.is_required()
+        or body.embed
+        or AcceptProposalRequest.model_config["extra"] != "forbid"
+    ):
+        return ()
+    for name, field in AcceptProposalRequest.model_fields.items():
+        if field.is_required() or field.annotation != str | None or not isinstance(field.validation_alias, str | None):
+            return ()
+        found.append(("body", field.validation_alias or name))
+    return tuple(sorted(found))
 
 
 def _stored_call(surface: SurfaceKey, name: str, eligible: AbstractSet[EntryPath]) -> StoredCall | None:
@@ -395,7 +450,7 @@ def _stored_call(surface: SurfaceKey, name: str, eligible: AbstractSet[EntryPath
     """
     if surface.member.path is not EntryPath.APPROVAL_REPLAY or EntryPath.CANONICAL_COMMIT in eligible:
         return None
-    if accept_request_fields() != {"draft_hash"}:
+    if accept_request_fields() != (("body", "draft_hash"), ("path", "proposal_id"), ("path", "session_id")):
         return None
     return StoredCall(draft_bound=not is_blob_store_only_mutation_tool(name))
 
