@@ -115,7 +115,7 @@ class TestAuthoritativeProofDiagnostics:
             "configuration_after_cap",
         ],
     )
-    async def test_unavailable_source_blocks_and_keeps_the_gate_finding_of_another_source(
+    async def test_unavailable_source_cannot_improve_independent_authoring_readiness(
         self,
         service: ExecutionServiceImpl,
         tmp_path: Path,
@@ -125,7 +125,8 @@ class TestAuthoritativeProofDiagnostics:
         blob_id = uuid4()
         path = tmp_path / "amounts.csv"
         path.write_text("amount\n750.00\n", encoding="utf-8")
-        state = _proof_gate_state(source_path=path, blob_id=blob_id)
+        # This condition is refused whatever the other sources deliver.
+        state = _proof_gate_state(source_path=path, blob_id=blob_id, condition="row['amount'] * 2 == '55'")
         blob_service = _install_ready_proof_blob(service, session_id=session_id, blob_id=blob_id, source_path=path)
         ready_record = blob_service.get_blob.return_value
 
@@ -160,8 +161,7 @@ class TestAuthoritativeProofDiagnostics:
         assert result.is_valid is False
         assert result.readiness.execution_ready is False
         assert result.readiness.completion_ready is False
-        # A gate that no row of one source passes stops the run only where that is the one source.
-        assert result.readiness.authoring_valid is (mode != "configuration_only")
+        assert result.readiness.authoring_valid is (mode == "availability_only")
         assert result.checks[23].name == "proof_diagnostics"
         assert result.checks[23].passed is False
         if mode == "configuration_after_cap":
@@ -171,10 +171,7 @@ class TestAuthoritativeProofDiagnostics:
         else:
             codes = {error.error_code for error in result.errors}
             assert ("source_blob_unavailable" in codes) is (mode != "configuration_only")
-            assert ("gate_expression_type_mismatch_against_source_schema" in codes) is (mode == "configuration_only")
-        warned = [(warning.component_id, warning.warning_code) for warning in result.warnings]
-        finding = ("amount_gate", "gate_expression_type_mismatch_against_source_schema")
-        assert warned == ([] if mode in ("availability_only", "configuration_only") else [finding])
+            assert ("gate_expression_unbounded_string_amplification" in codes) is (mode != "availability_only")
         assert blob_service.get_blob.await_count == unavailable_count + int(mode != "availability_only")
         assert blob_service.read_blob_content_prefix_verified.await_count == int(mode != "availability_only")
 

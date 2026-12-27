@@ -352,3 +352,11 @@ async def test_parts_re_split_without_a_text_change_keep_every_approval(
     assert _rows(session.state) == original_rows
     assert _prompt(session.state) == original_prompt
     assert not isinstance(materialize_state_for_execution(session.state), InterpretationReviewPending)
+
+    # One changed word opens the prompt review and keeps the terms.
+    reworded = _patch(session.state, {"prompt_template_parts": _with_first_text(TWO_TERM_PARTS, "Sort {{ row.text }} into ")})
+    assert reworded.success, _errors(reworded)
+    assert _cards(await session.commit(reworded.updated_state)) == [PROMPT_CARD]
+    assert _rows(session.state)[CATEGORY] == original_rows[CATEGORY]
+    assert _rows(session.state)[AUDIENCE] == original_rows[AUDIENCE]
+    assert isinstance(materialize_state_for_execution(session.state), InterpretationReviewPending)
