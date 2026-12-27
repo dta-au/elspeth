@@ -113,7 +113,14 @@ _VALID = ValidationResult(
 )
 
 
+@pytest.fixture
+def own_working_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The export settings look at the relative spool folder, so it must not be the developer's."""
+    monkeypatch.chdir(tmp_path)
+
+
 class TestExecutionFlow:
+    @pytest.mark.usefixtures("own_working_folder")
     @pytest.mark.parametrize("authored_compartment", [None, "forged"])
     @pytest.mark.parametrize("signing_mode", ["unsigned", "hmac_sha256"])
     @pytest.mark.asyncio
@@ -166,6 +173,7 @@ class TestExecutionFlow:
 
         mock_session_service.create_run.assert_not_awaited()
 
+    @pytest.mark.usefixtures("own_working_folder")
     @pytest.mark.asyncio
     async def test_web_export_refuses_deployment_auth_coverage_before_run(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock, execution_fixture: ExecutionTestCustody

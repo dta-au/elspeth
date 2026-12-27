@@ -138,7 +138,7 @@ def test_explain_cli_shows_persisted_verdict(tmp_path: Path, is_match: bool, out
     result = CliRunner().invoke(app, ["explain", "--run", "current", "--token", token_id, "--database", str(db_path), output_flag])
     assert result.exit_code == 0, result.output
     if output_flag == "--json":
-        records = json.loads(result.output)["verification_decisions"]
+        records = json.loads(result.stdout)["verification_decisions"]
         assert len(records) == 1
         assert records[0]["is_match"] is is_match
         assert records[0]["differences_json"] == decision.differences_json
@@ -325,7 +325,7 @@ def test_explain_reads_only_the_lineage_verdicts(tmp_path: Path) -> None:
 
     result = CliRunner().invoke(app, ["explain", "--run", "current", "--token", token_ids[0], "--database", str(db_path), "--json"])
     assert result.exit_code == 0, result.output
-    records = json.loads(result.output)["verification_decisions"]
+    records = json.loads(result.stdout)["verification_decisions"]
     assert [record["current_call_id"] for record in records] == [decisions[0].current_call_id]
     assert records[0]["differences_json"] == decisions[0].differences_json
 
