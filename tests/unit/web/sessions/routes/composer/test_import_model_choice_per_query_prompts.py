@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
 
 import pytest
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.routes.composer.test_import_missing_prompt_files import COMMON, NODE, _import, _yaml
+from tests.unit.web.sessions.test_converters import _make_record
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import _Env
 from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
@@ -29,8 +28,8 @@ from elspeth.web.composer.interpretation_surfacing import (
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import InterpretationReviewPending, interpretation_sites, materialize_state_for_execution
-from elspeth.web.sessions.converters import state_from_record
-from elspeth.web.sessions.pending_interpretation import _find_llm_transform_node
+from elspeth.web.sessions.converters import composition_save_columns, state_from_record
+from elspeth.web.sessions.pending_interpretation import StoredDraft, _find_llm_transform_node
 from elspeth.web.sessions.protocol import CompositionStateData, InterpretationPlaceholderConsumedError
 
 OWN_PROMPTS = (
@@ -126,8 +125,9 @@ def test_the_check_and_the_writer_give_one_answer(node_options: str, complete: b
     assert InterpretationKind.LLM_MODEL_CHOICE in {site.kind for site in sites}
 
     offered = {_backend_surface_args_for_site(state, site) is not None for site in sites}
+    stored = StoredDraft(_make_record(**composition_save_columns(state), version=state.version, is_valid=False))
     try:
-        _find_llm_transform_node(cast(Any, SimpleNamespace(nodes=state.to_dict()["nodes"])), affected_node_id=NODE, context="test")
+        _find_llm_transform_node(stored, affected_node_id=NODE, context="test")
         writable = True
     except InterpretationPlaceholderConsumedError:
         writable = False

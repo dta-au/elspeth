@@ -5,9 +5,9 @@ Closes rev-3 W7 / rev-4 W7. Each declarative entry is exercised through
 minimal representative payload, asserting:
 
   1. The redaction call returns without raising.
-  2. For entries with ``sensitive_argument_keys``: the named keys are
-     replaced with the summarizer output (or no-summarizer sentinel) when
-     present in the payload; absent keys are no-ops (not added).
+  2. For entries with ``sensitive_argument_keys``: values outside the
+     declared display schema are summarized or replaced with a sentinel.
+     Absent keys are not added.
   3. For entries with ``sensitive_response_keys``: the named keys are
      replaced when present; unknown keys are aggregated under the fixed
      ``_unknown_response`` field with sentinel
@@ -52,8 +52,7 @@ _DECLARATIVE_ENTRIES: list[tuple[str, ToolRedaction]] = [
     ids=[name for name, _ in _DECLARATIVE_ENTRIES],
 )
 def test_declarative_entry_argument_redaction_runtime(tool_name: str, entry: ToolRedaction) -> None:
-    """Each declarative entry's argument redaction path executes without raising
-    and replaces every declared sensitive key when present in the payload.
+    """Exercise replacement for every sensitive key, including malformed wiring.
 
     Handles the four shapes documented in the module docstring:
 
@@ -108,12 +107,22 @@ def test_declarative_entry_argument_redaction_runtime(tool_name: str, entry: Too
             payload[key] = ["error one", "error two"]
         elif key in str_keys:
             payload[key] = "RUNTIME-SMOKE-SENTINEL"
+        elif key == "routes":
+            # A string destination is displayed. A nested value must be summarized.
+            payload[key] = {"true": {"runtime_smoke_key": "RUNTIME-SMOKE-VALUE"}}
         elif key in dict_keys:
             payload[key] = {"runtime_smoke_key": "RUNTIME-SMOKE-VALUE"}
         else:
             payload[key] = "RUNTIME-SMOKE-SENTINEL"
 
     out = redact_tool_call_arguments(tool_name, payload, telemetry=telemetry)
+
+    if tool_name == "upsert_node":
+        wiring = {"routes": {"true": "main", "false": "discard"}, "trigger": {"count": 10}}
+        assert redact_tool_call_arguments(tool_name, wiring, telemetry=telemetry) == wiring
+        for key in ("routes", "trigger", "options"):
+            assert out[key] == policy.argument_summarizers[key](payload[key])
+            assert "RUNTIME-SMOKE-VALUE" not in out[key]
 
     for key in policy.sensitive_argument_keys:
         assert key in out, (

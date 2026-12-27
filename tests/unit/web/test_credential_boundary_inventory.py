@@ -647,6 +647,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # fingerprint and field bounds; neither hydration dispatches or publishes it.
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state.state_from_committed_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._validate_terminal_graph_review.state_from_committed_record": "committed_checkpoint_comparison",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl.prepare_graph_recovery._sync.state_from_committed_record": "committed_checkpoint_comparison",
     "src/elspeth/web/composer/held_draft.py:HeldDraft.after.state_from_committed_record": "provider_guard_downstream",
     "src/elspeth/web/sessions/graph_recovery.py:read_editable_checkpoint.composition_payload_from_record": "recovery_checkpoint_guard",
     "src/elspeth/web/sessions/graph_recovery.py:require_editable_stored_graph.state_from_committed_record": "recovery_checkpoint_guard",
