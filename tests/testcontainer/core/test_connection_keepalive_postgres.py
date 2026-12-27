@@ -118,6 +118,16 @@ def test_the_values_of_the_url_win(url: URL, query: dict[str, str], ours: Number
     assert _both_ends(_probed(url.update_query_dict(query))) == (ours, expected)
 
 
+def test_an_engine_that_commits_each_statement_keeps_doing_so(url: URL) -> None:
+    engine = create_session_engine(url.render_as_string(hide_password=False), isolation_level="AUTOCOMMIT")
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("CREATE DATABASE outside_a_transaction"))
+            conn.execute(text("DROP DATABASE outside_a_transaction"))
+    finally:
+        engine.dispose()
+
+
 def test_a_server_that_refuses_the_setting_still_serves_the_connection(url: URL) -> None:
     system = _system(url)
     admin = create_engine(url, isolation_level="AUTOCOMMIT")
