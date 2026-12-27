@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { parseResponse } from "@/api/client";
 import * as library from "@/api/library";
 import { useAuthStore } from "@/stores/authStore";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
@@ -113,6 +114,22 @@ describe("LibraryDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Publish for review" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Affected sources: invoices");
     expect(screen.getByRole("tab", { name: "Browse" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("shows the step and its file-backed option at the publish button", async () => {
+    roles("user");
+    useSessionStore.setState({ activeSessionId: "session-current", compositionState: {} as never });
+    const detail = "Library entries cannot include uploaded files. Write the text directly into the prompt for query 'q2' in step 'rate', then publish again.";
+    api.publishLibraryEntry.mockImplementationOnce(() => parseResponse(new Response(JSON.stringify({ detail: {
+      error_type: "library_entry_needs_inline_text", detail, nodes: { rate: ["queries.q2.template"] },
+    } }), { status: 409, headers: { "Content-Type": "application/json" } })));
+    render(<LibraryDialog onClose={vi.fn()} />);
+    await userEvent.type(screen.getByLabelText("Title"), "Ratings");
+    const publish = screen.getByRole<HTMLButtonElement>("button", { name: "Publish for review" });
+    await userEvent.click(publish);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(detail);
+    expect(publish.form).toContainElement(alert);
   });
 
   it("names the open review and refreshes cards only for that refusal", async ({ onTestFinished }) => {

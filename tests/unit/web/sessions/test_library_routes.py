@@ -27,6 +27,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer import source_demand
+from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import LibraryForkSource, RepositoryLibraryAuthority
@@ -38,6 +39,7 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    prompt_review_anchor_hash_from_options,
 )
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
@@ -331,6 +333,62 @@ def _assert_nothing_published(client: SyncASGITestClient, events: list[str]) -> 
     assert not any(client.app.state.library_authority._payload_store.base_path.iterdir())
     with client.app.state.session_engine.connect() as conn:
         assert conn.execute(select(library_entries_table)).first() is None
+
+
+@pytest.mark.parametrize(
+    ("path", "label"),
+    [
+        ("prompt_template", "the prompt"),
+        ("system_prompt", "the system prompt"),
+        ("queries.q2.template", "the prompt for query 'q2'"),
+        ("lookup.guide", "lookup 'guide'"),
+    ],
+)
+def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestClient, _Actor, list[str]], path: str, label: str) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    url = f"/api/sessions/{session_id}/library/publish"
+
+    def save(value: object) -> None:
+        options: dict[str, Any] = {"prompt_template": "Rate {{ row.review }}", "system_prompt": "Rate reviews."}
+        target = options
+        *parents, key = path.split(".")
+        for parent in parents:
+            target[parent] = {}
+            target = target[parent]
+        target[key] = value
+        if isinstance(options["prompt_template"], str):
+            review = _pending_requirement(InterpretationKind.LLM_PROMPT_TEMPLATE, component_id="rate")
+            review.update(
+                status="resolved",
+                event_id=str(uuid4()),
+                accepted_value=review["draft"],
+                resolved_prompt_template_hash=prompt_review_anchor_hash_from_options(options),
+            )
+            options[INTERPRETATION_REQUIREMENTS_KEY] = [review]
+        node = replace(state.nodes[0], id="rate", plugin="llm", options=options)
+        _persist_state(client, session_id, replace(state, nodes=(node,)))
+
+    save({"blob_ref": str(uuid4()), "mode": "inline_content", "sha256": "ab" * 32, "encoding": "utf-8"})
+    refused = client.post(url, json={"title": "Ratings"})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"] == {
+        "error_type": "library_entry_needs_inline_text",
+        "detail": f"Library entries cannot include uploaded files. Write the text directly into {label} in step 'rate', "
+        "then publish again.",
+        "nodes": {"rate": [path]},
+    }
+    _assert_nothing_published(client, events)
+
+    save("Give a score for {{ row.review }}")
+    published = client.post(url, json={"title": "Ratings"})
+    assert published.status_code == 201, published.text
+    inline = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    payload = client.app.state.library_authority._payload_store.retrieve(published.json()["payload_digest"])
+    assert payload == generate_public_yaml(inline).encode()
+    assert b"Give a score for {{ row.review }}" in payload
+    assert events == ["published"]
 
 
 def test_publish_review_drift_refuses_without_writing(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:

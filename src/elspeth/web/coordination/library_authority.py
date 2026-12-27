@@ -24,6 +24,7 @@ from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import (
     generate_public_yaml,
+    public_export_redaction,
     sources_reading_uploaded_blobs,
 )
 from elspeth.web.coordination.database_clock import database_now
@@ -48,6 +49,25 @@ class LibraryEntryNeedsProfileBoundSource(LibraryAuthorityRefusal):
     def __init__(self, source_names: tuple[str, ...]) -> None:
         self.source_names = source_names
         super().__init__(f"source(s) {', '.join(source_names)} read an uploaded blob; publish a profile-bound source instead")
+
+
+def _step_option_label(path: str) -> str:
+    if path == "prompt_template":
+        return "the prompt"
+    if path == "system_prompt":
+        return "the system prompt"
+    if path.startswith("queries.") and path.endswith(".template"):
+        return f"the prompt for query {path.removeprefix('queries.').removesuffix('.template')!r}"
+    if path.startswith("lookup."):
+        return f"lookup {path.removeprefix('lookup.')!r}"
+    return f"option {path!r}"
+
+
+class LibraryEntryNeedsInlineText(LibraryAuthorityRefusal):
+    def __init__(self, nodes: dict[str, list[str]]) -> None:
+        self.nodes = nodes
+        options = ", ".join(f"{_step_option_label(path)} in step {step!r}" for step, paths in nodes.items() for path in paths)
+        super().__init__(f"Library entries cannot include uploaded files. Write the text directly into {options}, then publish again.")
 
 
 class LibraryPublisherNotActive(LibraryAuthorityRefusal):
@@ -368,6 +388,8 @@ class RepositoryLibraryAuthority:
         blob_backed = sources_reading_uploaded_blobs(state)
         if blob_backed:
             raise LibraryEntryNeedsProfileBoundSource(blob_backed)
+        if nodes := public_export_redaction(state)["nodes"]:
+            raise LibraryEntryNeedsInlineText(nodes)
         payload_bytes = generate_public_yaml(state).encode("utf-8")
         payload_digest = hashlib.sha256(payload_bytes).hexdigest()
         entry_id = str(uuid.uuid4())
