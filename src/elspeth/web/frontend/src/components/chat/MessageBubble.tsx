@@ -112,13 +112,13 @@ export function MessageBubble({
     setEditContent(message.content);
   }, [message.content]);
 
+  const canFork = isEditing && editContent.trim().length > 0 && !isMessageTooLong(editContent);
   const handleForkSubmit = useCallback(() => {
-    const edited = editContent.trim();
-    if (onFork && edited && !isMessageTooLong(edited)) {
-      onFork(message.id, edited);
+    if (onFork && canFork) {
+      onFork(message.id, editContent);
       setIsEditing(false);
     }
-  }, [onFork, message.id, editContent]);
+  }, [onFork, message.id, editContent, canFork]);
 
   useEffect(() => {
     if (isEditing && editRef.current) {
@@ -212,7 +212,7 @@ export function MessageBubble({
               rows={Math.min(10, Math.max(4, editContent.split("\n").length + 1))}
               className="message-edit-textarea"
             />
-            <MessageLengthNotice text={editContent.trim()} />
+            <MessageLengthNotice text={editContent} />
             <div className="message-edit-actions">
               <Button
                 variant="bare"
@@ -224,7 +224,7 @@ export function MessageBubble({
               <Button
                 variant="bare"
                 onClick={handleForkSubmit}
-                disabled={!editContent.trim() || isMessageTooLong(editContent.trim())}
+                disabled={!canFork}
                 className="message-edit-fork"
               >
                 Fork

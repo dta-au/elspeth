@@ -1,6 +1,8 @@
 import { useDeferredValue, useId, useMemo, useRef, useState } from "react";
 import type { BlobMetadata, CompositionState } from "@/types/api";
 import { Button, Input } from "@/components/ui";
+import { MessageLengthNotice } from "@/components/chat/MessageLengthNotice";
+import { isMessageTooLong } from "@/lib/messageLength";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { inlineContentMarker, promptFileSlots } from "@/lib/blobBindings";
 import { promptSlotLabel } from "@/components/inspector/OptionRows";
@@ -32,8 +34,6 @@ interface WiringSlot {
   current: string;
   alreadyConnected: boolean;
 }
-
-const FILE_WIRING_INSTRUCTIONS_MAX_LENGTH = 4000;
 
 function wiringSlots(state: CompositionState | null, blob: BlobMetadata, blobs: readonly BlobMetadata[], listComplete: boolean): WiringSlot[] {
   const blobId = blob.id.toLowerCase();
@@ -92,7 +92,13 @@ export function FileWiringPad({ blob, state, blobs, listComplete, disabledReason
     return [...byStep.entries()];
   }, [slots, query]);
   const destinations = slots.filter((slot) => selected.has(slot.path) && !slot.alreadyConnected).map((slot) => slot.path);
-  const canConnect = disabledReason === null && (mode === "select" ? destinations.length > 0 : instructions.trim().length > 0);
+  const file = JSON.stringify({ blob_id: blob.id, filename: blob.filename });
+  const task = mode === "select"
+    ? `Connect this session file ${file} as the whole UTF-8 prompt at these selected slots using wire_blob_inline_ref: ${JSON.stringify(destinations)}. Replace the existing prompts only at those slots.`
+    : `Connect this session file ${file} to prompts as requested: ${instructions}`;
+  const request = `${task}\nKeep file references in the graph; use the file's exact contents without pasting or rewriting them. Keep all other graph and file content unchanged.`;
+  const canConnect = disabledReason === null && !isMessageTooLong(request)
+    && (mode === "select" ? destinations.length > 0 : instructions.trim().length > 0);
 
   const toggle = (path: string, checked: boolean) => {
     setSelected((previous) => {
@@ -105,11 +111,7 @@ export function FileWiringPad({ blob, state, blobs, listComplete, disabledReason
 
   const connect = () => {
     if (!canConnect) return;
-    const file = JSON.stringify({ blob_id: blob.id, filename: blob.filename });
-    const task = mode === "select"
-      ? `Connect this session file ${file} as the whole UTF-8 prompt at these selected slots using wire_blob_inline_ref: ${JSON.stringify(destinations)}. Replace the existing prompts only at those slots.`
-      : `Connect this session file ${file} to prompts as requested: ${instructions.trim()}`;
-    onConnect(`${task}\nKeep file references in the graph; use the file's exact contents without pasting or rewriting them. Keep all other graph and file content unchanged.`);
+    onConnect(request);
   };
 
   return <>
@@ -158,9 +160,10 @@ export function FileWiringPad({ blob, state, blobs, listComplete, disabledReason
           </>}
         </fieldset> : <label className="file-wiring-instructions" htmlFor={`${id}-instructions`}>
           What should Composer connect?
-          <textarea className="input" id={`${id}-instructions`} rows={4} maxLength={FILE_WIRING_INSTRUCTIONS_MAX_LENGTH}
+          <textarea className="input" id={`${id}-instructions`} rows={4}
             value={instructions} onChange={(event) => setInstructions(event.target.value)} />
         </label>}
+        <MessageLengthNotice text={request} advice={mode === "select" ? "This message is too long to send. Select fewer prompts." : undefined} />
       </div>
       <footer className="confirm-dialog-actions file-wiring-actions">
         {/* Why Connect is unavailable, or why the last request was not taken,

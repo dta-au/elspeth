@@ -952,6 +952,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - When you attach a file to an unknown query, Composer lists the available queries and leaves the step unchanged.
 - Composer checks a term definition before showing its review card. Keep template expressions in the prompt.
 - The Composer’s optional prompt-shield recommendation names unchecked prompt fields or the step that changes them.
+- The Composer MCP server writes the record of each call to the history of the session that the call names, before it
+  answers, and keeps that history when the session is deleted. A call without a session has a file of its own.
+- Composer sends pasted text as it is, with its indentation and trailing blank lines, in messages, edits and requests about
+  a file. The length limit counts what is sent.
 - A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
   source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
   holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or

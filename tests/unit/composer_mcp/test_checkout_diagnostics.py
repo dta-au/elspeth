@@ -60,13 +60,10 @@ async def test_checkout_refusal_preserves_diagnostic_in_sdk_and_audit(tmp_path: 
         "active_session_id": active,
     }
     assert requested_path.read_bytes() == before
-    if active is None:
-        # Resolve the documented pre-session buffer using an ordinary load.
-        await _call(server, "load_session", requested)
-    else:
+    if active is not None:
         assert active_path.read_bytes() == active_before
 
-    sidecar = events_sidecar_path(tmp_path, active if active is not None else requested)
+    sidecar = events_sidecar_path(tmp_path, requested)
     rows = [json.loads(line) for line in sidecar.read_text().splitlines()]
     save_rows = [row for row in rows if row["tool_name"] == "save_session"]
     assert len(save_rows) == 1
@@ -78,10 +75,17 @@ async def test_checkout_refusal_preserves_diagnostic_in_sdk_and_audit(tmp_path: 
     assert row["error_message"] is None
     assert row["version_before"] == row["version_after"] == (3 if active is not None else 1)
     assert row["result_variant"] == row["display_result_variant"] == "completed"
-    (load_row,) = [item for item in rows if item["tool_name"] == "load_session"]
+    assert rows == [row]
+    if active is None:
+        await _call(server, "load_session", requested)
+    loaded_path = events_sidecar_path(tmp_path, active if active is not None else requested)
+    loaded_rows = [json.loads(line) for line in loaded_path.read_text().splitlines()]
+    assert [item["tool_name"] for item in loaded_rows] == (["load_session"] if active else ["save_session", "load_session"])
+    load_row = loaded_rows[-1]
     assert load_row["status"] == "success"
     assert load_row["result_variant"] == load_row["display_result_variant"] == "completed"
     verify_events_sidecar_integrity(sidecar)
+    verify_events_sidecar_integrity(loaded_path)
 
     # The refusal must leave checkout authority and in-memory state usable.
     saved = await _call(server, "save_session", active if active is not None else requested)
