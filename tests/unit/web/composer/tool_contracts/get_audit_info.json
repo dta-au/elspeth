@@ -16,5 +16,5 @@
     ["Call it with {}.", "check_read", "literal repair instruction"]
   ],
   "recorded, not proved": ["wording and standing diagnostics"],
-  "web": null
+  "web": {"variants": [{"start": "ordinary", "steps": [{"tool": "get_audit_info", "arguments": {"extra": true}, "answer": {"success": false, "error_code": "schema_validation", "error": "Tool 'get_audit_info' arguments do not match the declared schema.", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], "repair_instruction": "This tool takes no arguments. Call it with {}."}}, {"tool": "get_audit_info", "arguments": {}, "answer": {"success": true, "validation": "a01e34b4cf832b1ef1353d38f8cd0eb5e75ae7f25b438a2486a3b74569ed13f9", "affected_nodes": [], "version": 1, "data": "af3ddeee3016129b4dee7f065a3323fe5657e72afa50651d86abec66ed00804a"}}]}], "blocks": {}}
 }

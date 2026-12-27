@@ -21,5 +21,5 @@
     ["Allowed properties: limit, provider.", "check_read", "literal repair instruction"]
   ],
   "recorded, not proved": ["wording and standing diagnostics"],
-  "web": null
+  "web": {"variants": [{"start": "ordinary", "steps": [{"tool": "list_models", "arguments": {"extra": true, "limit": 1, "provider": "openrouter/"}, "answer": {"success": false, "error_code": "schema_validation", "error": "Tool 'list_models' arguments do not match the declared schema.", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], "repair_instruction": "Remove unsupported root properties. Allowed properties: limit, provider."}}, {"tool": "list_models", "arguments": {"limit": 1, "provider": "openrouter/"}, "answer": {"success": true, "validation": "a01e34b4cf832b1ef1353d38f8cd0eb5e75ae7f25b438a2486a3b74569ed13f9", "affected_nodes": [], "version": 1, "data": {"models": ["maker/a"], "count": 2, "truncated": true}}}]}], "blocks": {}}
 }

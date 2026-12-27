@@ -15,5 +15,5 @@
     ["Call it with {}.", "check_read", "literal repair instruction"]
   ],
   "recorded, not proved": ["wording and standing diagnostics"],
-  "web": null
+  "web": {"variants": [{"start": "ordinary", "steps": [{"tool": "preview_pipeline", "arguments": {"extra": true}, "answer": {"success": false, "error_code": "schema_validation", "error": "Tool 'preview_pipeline' arguments do not match the declared schema.", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], "repair_instruction": "This tool takes no arguments. Call it with {}."}}, {"tool": "preview_pipeline", "arguments": {}, "answer": {"success": true, "validation": "a01e34b4cf832b1ef1353d38f8cd0eb5e75ae7f25b438a2486a3b74569ed13f9", "affected_nodes": [], "version": 1, "data": {"preview_is_valid": true, "preview_errors": [], "edge_contracts": [], "proof_diagnostics": [], "sources": {"source": {"plugin": "csv", "on_success": "source_out", "has_schema_config": true}}, "node_count": 1, "output_count": 1, "nodes": [{"id": "code_themes", "node_type": "transform", "plugin": "llm"}], "outputs": [{"name": "main", "plugin": "csv"}]}, "runtime_preflight": {"is_valid": true, "checks": [], "errors": [], "warnings": [], "readiness": {"authoring_valid": true, "execution_ready": true, "completion_ready": true, "blockers": []}, "semantic_contracts": []}}}]}], "blocks": {}}
 }
