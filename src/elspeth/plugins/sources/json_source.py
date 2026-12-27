@@ -164,7 +164,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1255dabeaf0f8b07"
+    source_file_hash: str | None = "sha256:41cd81347d2b61bb"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -371,6 +371,7 @@ class JSONSource(BaseSource):
         """
         try:
             with open(self._path, encoding=self._read_encoding) as f:
+                line_byte_codec(f, self._read_encoding)
                 # parse_constant rejects NaN/Infinity at parse time (canonical JSON policy)
                 try:
                     # Same nesting bound as the JSONL path, over the whole file.

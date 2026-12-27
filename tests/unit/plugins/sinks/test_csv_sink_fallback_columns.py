@@ -281,6 +281,21 @@ def test_a_fixed_schema_refuses_another_header_below_a_blank_line(tmp_path: Path
     assert not CSVSink({"path": str(path), "schema": _FIXED, "mode": "append"}).validate_output_target().valid
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+def test_second_write_after_widening_a_marked_file(tmp_path: Path, encoding: str) -> None:
+    file = _File(tmp_path / "out.csv", mode="append", encoding=encoding)
+    file.path.write_bytes("\ufeffid,name\n0,z\n".encode(encoding))
+    assert file.write(_fallback(id="1", name="a")) == []
+    assert file.write({"id": "2", "name": "b"}) == []
+
+    assert file.path.read_bytes().decode(encoding).startswith("\ufeff")
+    assert file.rows(encoding="utf-8-sig" if encoding == "utf-8" else encoding.rsplit("-", 1)[0]) == [
+        _full(id="0", name="z"),
+        _full(id="1", name="a", **_WHY_TEXT),
+        _full(id="2", name="b"),
+    ]
+
+
 @pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED], ids=["observed", "flexible", "fixed"])
 def test_the_next_run_appends_direct_rows_to_a_widened_file(tmp_path: Path, schema: dict[str, Any]) -> None:
     path = tmp_path / "out.csv"

@@ -79,6 +79,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_he
 from elspeth.plugins.infrastructure.clients.http import (
     LOGICAL_URL_EXTENSION,
     AuditedHTTPClient,
+    HTTPRedirectFingerprintRefused,
     HTTPResponseBodyRefused,
     ResponseParse,
 )
@@ -908,7 +909,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:553c52bab3f3da12"
+    source_file_hash: str | None = "sha256:dd164d674b4212c3"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1610,7 +1611,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
             final_resolved_ip = _final_response_ip(response)
         except LimiterWaitExceeded as e:
             return TransformResult.error(e.to_transform_error_reason(), retryable=False)
-        except HTTPResponseBodyRefused as e:
+        except (HTTPResponseBodyRefused, HTTPRedirectFingerprintRefused) as e:
             return TransformResult.error(e.as_transform_reason())
         except WebScrapeError as e:
             if e.retryable and self._method == "GET":
@@ -1785,7 +1786,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                     final_resolved_ip = _final_response_ip(response)
             except LimiterWaitExceeded as exc:
                 return _page_error(exc.to_transform_error_reason(), pagination_pages)
-            except HTTPResponseBodyRefused as exc:
+            except (HTTPResponseBodyRefused, HTTPRedirectFingerprintRefused) as exc:
                 return _page_error(exc.as_transform_reason(), pagination_pages)
             except WebScrapeError as exc:
                 if time_limit.reached(pagination_pages):

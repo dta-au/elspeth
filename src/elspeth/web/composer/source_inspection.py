@@ -248,7 +248,7 @@ class ConfiguredJsonInspection:
 
 def decode_leading_text(sample: bytes, encoding: str, *, complete: bool, errors: str = "strict") -> str:
     """Decode, as a source reads the file, a sample that may end inside a character."""
-    codec = decoding_codec(encoding)
+    codec = decoding_codec(encoding, sample)
     b"".decode(codec)  # refuses a codec that is not a text encoding
     return codecs.getincrementaldecoder(codec)(errors).decode(sample, final=complete)
 
@@ -337,7 +337,7 @@ def inspect_json_source_content(
         if leading_records and kind == "json":
             text = decode_leading_text(sample, config.encoding, complete=complete)
         else:
-            text = sample.decode(decoding_codec(config.encoding), errors="surrogateescape" if kind == "jsonl" else "strict")
+            text = sample.decode(decoding_codec(config.encoding, sample), errors="surrogateescape" if kind == "jsonl" else "strict")
     except LookupError as exc:
         # Registry-known codecs can still be nontext codecs. The plugin config
         # admits them, but file/bytes decoding refuses them at this boundary.

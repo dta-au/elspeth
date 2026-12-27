@@ -971,7 +971,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9e7ac9245afda5ef"
+    source_file_hash: str | None = "sha256:5963af1dd27eef8e"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1476,7 +1476,9 @@ class AWSS3Source(BaseSource):
         except ImportError as exc:
             raise ImportError('ijson is required for aws_s3 JSON sources; install Elspeth with the "aws" extra') from exc
 
-        stream = io.TextIOWrapper(handle, encoding=decoding_codec(self._json_options.encoding), errors="strict", newline="")
+        head = handle.read(4)
+        handle.seek(0)
+        stream = io.TextIOWrapper(handle, encoding=decoding_codec(self._json_options.encoding, head), errors="strict", newline="")
         bounded = _BoundedJSONTokenReader(stream, self._max_record_chars)
         events = cast(ABCIterator[tuple[str, Any]], iter(ijson.basic_parse(bounded, use_float=False)))
         items = _iter_selected_json_items(

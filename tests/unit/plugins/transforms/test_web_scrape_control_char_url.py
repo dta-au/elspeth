@@ -21,6 +21,7 @@ import respx
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.plugins.infrastructure.clients.fingerprinting import row_url_fingerprint_refusal
 from elspeth.plugins.transforms.blob_fetch import BlobFetch
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
@@ -172,6 +173,53 @@ def test_row_needing_a_fingerprint_is_refused_before_dns(context: PluginContext,
     assert result.reason is not None and result.reason["reason"] == "validation_failed"
     assert "Set ELSPETH_FINGERPRINT_KEY" in result.reason["error"]
     assert all(part not in repr(result.reason) for part in ("example.com", "private", "hidden", "aB3-"))
+
+
+@pytest.mark.parametrize("blob", [False, True], ids=["web", "blob"])
+@respx.mock
+def test_redirect_needing_a_fingerprint_fails_only_its_row(
+    context: PluginContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, blob: bool
+) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    transform = BlobFetch(blob_config()) if blob else _transform(None)
+    target = "https://example.com/marker-path?X-Amz-Signature=marker-value"
+    caplog.set_level("DEBUG")
+    route = respx.get().respond(302, headers={"Location": target})
+    assert context.landscape is not None
+    with (
+        patch("socket.getaddrinfo", side_effect=_dns) as dns,
+        patch.object(context.landscape, "record_call", wraps=context.landscape.record_call) as calls,
+    ):
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row({"url": "https://example.com/start"}), context)
+    assert result.status == "error" and not result.retryable
+    assert result.reason is not None and result.reason == row_url_fingerprint_refusal(target)
+    assert route.call_count == dns.call_count == calls.call_count == 1
+    assert "marker-" not in repr((result.reason, calls.call_args_list, caplog.text))
+
+
+@respx.mock
+def test_oversized_query_withheld_as_a_whole_needs_no_fingerprint(context: PluginContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    options = dict(_transform(None).config)
+    options.update(query_fields={"code": "country", "q": "text"})
+    transform = WebScrapeTransform(options)
+    route = respx.get().respond(200, headers={"content-type": "text/html"}, text="<p>hi</p>")
+    row = {"url": "https://example.com/start", "country": "aB3-" * 13 + "xy==", "text": "x" * 4097}
+    assert context.landscape is not None
+    with (
+        patch("socket.getaddrinfo", side_effect=_dns),
+        patch.object(context.landscape, "record_call", wraps=context.landscape.record_call) as calls,
+    ):
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row(row), context)
+    assert result.status == "success"
+    assert route.call_count == 1
+    assert route.calls.last.request.url.params["code"] == row["country"]
+    assert calls.call_count == 1
+    assert row["country"] not in repr(calls.call_args_list)
 
 
 @pytest.mark.parametrize("query", QUERIES)

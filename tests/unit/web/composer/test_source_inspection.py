@@ -197,13 +197,30 @@ class TestSourceKindDetection:
             "(format json) or one JSON object per line (format jsonl); read on with get_blob_content or, if it refuses the file, ask the user",
         )
 
-    @pytest.mark.parametrize(("file_format", "content"), [("jsonl", b'{"id":1}\n{"id":2}\n'), ("json", b'[{"id":1},{"id":2}]')])
-    def test_a_configured_source_reads_past_a_byte_order_mark(self, file_format: str, content: bytes) -> None:
-        options = {"path": "x.json", "format": file_format, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    @pytest.mark.parametrize(
+        ("file_format", "content", "leading_records"),
+        [("jsonl", '{"id":1}\n{"id":2}\n', False), ("json", '[{"id":1},{"id":2}]', False), ("json", '[{"id":1},{"id":2}]', True)],
+    )
+    def test_a_configured_source_reads_past_a_byte_order_mark(
+        self, file_format: str, content: str, encoding: str, leading_records: bool
+    ) -> None:
+        options = {
+            "path": "x.json",
+            "format": file_format,
+            "schema": {"mode": "observed"},
+            "on_validation_failure": "discard",
+            "encoding": encoding,
+        }
         config = JSONSourceConfig.from_dict(options, plugin_name="json")
-        marked = b"\xef\xbb\xbf" + content
+        marked = ("\ufeff" + content).encode(encoding)
         inspection = inspect_json_source_content(
-            content=marked, filename="x.json", mime_type="application/json", config=config, total_size_bytes=len(marked)
+            content=marked,
+            filename="x.json",
+            mime_type="application/json",
+            config=config,
+            total_size_bytes=len(marked),
+            leading_records=leading_records,
         )
         assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), True, ())
 

@@ -105,6 +105,16 @@ def test_blob_csv_expand_parses_rows_and_preserves_url_order() -> None:
     assert transform.creates_tokens is True
 
 
+def test_mark_before_a_quoted_header_with_an_explicit_byte_order() -> None:
+    body = '\ufeff"first,id",name\n1,alice\n2,bob\n'.encode("utf-16-be")
+    blob_ref = _hash(body)
+    transform = _build_transform(encoding="utf-16-be")
+    transform._payload_store = _PayloadStoreFake({blob_ref: body})
+    result = transform.process(make_pipeline_row({"url": "https://example.test/a.csv", "blob_ref": blob_ref}), make_context())
+    assert result.rows is not None
+    assert [row.to_dict()["first_id"] for row in result.rows] == ["1", "2"]
+
+
 def test_blob_csv_expand_supports_headerless_columns() -> None:
     body = b"1,alice\n2,bob\n"
     blob_ref = _hash(body)

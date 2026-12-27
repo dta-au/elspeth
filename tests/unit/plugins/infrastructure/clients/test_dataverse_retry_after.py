@@ -227,6 +227,32 @@ class TestClientHonoursRetryAfter:
 
 
 class TestSourceRecordsThrottledCalls:
+    def test_shutdown_interrupts_the_source_during_limiter_wait(self) -> None:
+        from elspeth.plugins.sources.dataverse import DataverseSource
+
+        stop = threading.Event()
+
+        def acquire(*, shutdown_event: threading.Event) -> None:
+            assert shutdown_event is stop
+            stop.set()
+            raise InterruptedError
+
+        registry = SimpleNamespace(get_limiter=lambda service: SimpleNamespace(acquire=acquire))
+        source = DataverseSource(_base_config())
+        with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
+            source.on_start(cast(Any, _LifecycleContextFake(shutdown_event=stop, rate_limit_registry=registry)))
+        ctx = _SourceContextFake()
+        assert source._client is not None
+        try:
+            with patch.object(source._client, "_send_request") as send, pytest.raises(SourceShutdownRequested):
+                next(source.load(cast(Any, ctx)))
+            assert stop.is_set()
+            assert source._load_state == "partial"
+            send.assert_not_called()
+            ctx.record_call.assert_not_called()
+        finally:
+            source.close()
+
     @pytest.mark.parametrize("page", [False, True], ids=["metadata", "page"])
     @pytest.mark.parametrize("status", [429, 503])
     def test_shutdown_interrupts_the_source_after_recording_the_call(self, page: bool, status: int) -> None:

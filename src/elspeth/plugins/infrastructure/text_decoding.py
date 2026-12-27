@@ -120,6 +120,7 @@ def copy_for_append(baseline: Iterator[bytes], encoding: str) -> Generator[bytes
 def line_byte_codec(stream: io.TextIOWrapper, read_encoding: str) -> LineByteCodec:
     """Derive a reconstruction codec from the first bytes of a stream from which nothing was read yet.
 
+    When a matching mark is present, switch the stream's decoder as needed to consume it.
     The bytes stay in the stream's own buffer. A second opening would take them
     away from a pipe, which gives its bytes only once.
     """

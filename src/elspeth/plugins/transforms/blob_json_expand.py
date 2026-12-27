@@ -474,7 +474,7 @@ class BlobJSONExpand(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:794e3cfbf532f035"
+    source_file_hash: str | None = "sha256:ba3a9bef45fb969e"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
@@ -865,7 +865,7 @@ class BlobJSONExpand(BaseTransform, TimeBoundedCall):
             )
 
         try:
-            text = body.decode(decoding_codec(self._encoding))
+            text = body.decode(decoding_codec(self._encoding, body))
         except UnicodeDecodeError as exc:
             raise _BlobJSONParseError(
                 TransformErrorReason(

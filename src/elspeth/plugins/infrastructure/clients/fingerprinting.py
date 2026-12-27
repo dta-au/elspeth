@@ -439,6 +439,17 @@ def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedUR
         return NO_ADDRESS
 
 
+def _judged_params(params: Mapping[str, str | int | float], *, request_url: str) -> tuple[tuple[str, str | int | float, bool], ...] | None:
+    """Classify query fields, or return None when the audit withholds the whole query."""
+    if len(params) > MAX_AUDIT_QUERY_FIELDS or _param_payload_too_large(params):
+        return None
+    judge = QueryFieldJudge.for_address(request_url)
+    fields = tuple((name, value, judge.is_sensitive(name, str(value))) for name, value in params.items())
+    if sum(sensitive for _name, _value, sensitive in fields) > MAX_AUDIT_QUERY_FINGERPRINTS:
+        return None
+    return fields
+
+
 def row_url_fingerprint_refusal(url: str, params: Mapping[str, str | int | float] | None = None) -> TransformErrorReason | None:
     """Check row-supplied addresses and query values before DNS or request recording."""
     if fingerprint_key_available() or os.environ.get("ELSPETH_ALLOW_RAW_SECRETS", "").lower() == "true":
@@ -454,8 +465,9 @@ def row_url_fingerprint_refusal(url: str, params: Mapping[str, str | int | float
 
     clean_url(url, withhold, bounded=True)
     if params:
-        judge = QueryFieldJudge.for_address(url)
-        needs_key |= any(judge.is_sensitive(name, str(value)) for name, value in params.items())
+        fields = _judged_params(params, request_url=url)
+        if fields is not None:
+            needs_key |= any(sensitive for _name, _value, sensitive in fields)
     if needs_key:
         return {"reason": "validation_failed", "error": "Set ELSPETH_FINGERPRINT_KEY to fingerprint this row's web address."}
     return None
@@ -479,11 +491,8 @@ def fingerprint_params(
     """
     if params is None:
         return None
-    if len(params) > MAX_AUDIT_QUERY_FIELDS or _param_payload_too_large(params):
-        return query_redaction_sentinel()
-    judge = QueryFieldJudge.for_address(request_url)
-    fields = tuple((name, value, judge.is_sensitive(name, str(value))) for name, value in params.items())
-    if sum(sensitive for _name, _value, sensitive in fields) > MAX_AUDIT_QUERY_FINGERPRINTS:
+    fields = _judged_params(params, request_url=request_url)
+    if fields is None:
         return query_redaction_sentinel()
 
     from elspeth.core.security import get_fingerprint_key, secret_fingerprint

@@ -404,14 +404,14 @@ def test_append_refuses_open_cell_before_staging(tmp_path: Path, monkeypatch: py
     "before,reason",
     [(b'id,name\n0,"unfinished', "quoted cell"), (b"id,name\n0,z,extra\n", "more cells")],
 )
-def test_widening_refusal_names_output(tmp_path: Path, before: bytes, reason: str) -> None:
+def test_widening_refusal_names_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: bytes, reason: str) -> None:
     path = tmp_path / "out.csv"
     path.write_bytes(before)
-    with (
-        pytest.raises(ValueError, match=rf"{_CTX.sink_node_id}.*{reason}"),
-        csv_sink._widened_records(path, encoding="utf-8", delimiter=",", added=["new"], sink_node_id=_CTX.sink_node_id) as (_, records),
-    ):
-        list(records)
+    # Exercise the widening reader's own refusal even for a quote the earlier scan would catch.
+    monkeypatch.setattr(csv_sink, "_append_needs_ending", lambda *args, **kwargs: False)
+    member = replace(_member(0, _fallback(id="1", name="a")), primary_effect_id="e" * 64)
+    with pytest.raises(ValueError, match=rf"{_CTX.sink_node_id}.*{reason}"):
+        _append_plan(_append_sink(path), member)
 
 
 def test_header_refusal_names_output(tmp_path: Path) -> None:

@@ -940,8 +940,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
-- A web address that needs a fingerprint when `ELSPETH_FINGERPRINT_KEY` is missing now fails only its row.
-- Stopping a Dataverse source during a throttle wait now interrupts the run.
+- When `ELSPETH_FINGERPRINT_KEY` is missing, a row address or redirect that needs a fingerprint fails only that row in `web_scrape` and `blob_fetch`.
+- Stopping a Dataverse source during a throttle or rate limiter wait now interrupts the run.
 - A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
   source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
   holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or
@@ -964,8 +964,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The CLI now names the output that refused a row and explains why. The failure report counts every failed result once and distinguishes rows omitted by a batch or collector from source validation failures. Outputs record a reason code so changing the message cannot change the report.
 - Appending to a CSV file keeps its byte order and works with files that have a UTF-8 mark.
 - Appending JSON Lines preserves the file's byte order and accepts a file containing only a byte-order mark.
-- CSV, JSON Lines and text sources consume one matching leading mark when the UTF-16 or UTF-32 byte order is specified.
-- Azure Blob CSV input accepts carriage returns as line endings.
+- CSV, JSON, JSON Lines and text sources, blob expansion and Composer previews consume one matching leading mark when the UTF-16 or UTF-32 byte order is specified.
+- In Azure Blob CSV input, a lone carriage return outside quotes ends a record even among other line endings, as it does in local and S3 input.
 - CSV output preserves a matching leading mark when appending rows or adding columns with an explicit UTF-16 or UTF-32 byte order.
 - CSV append errors for incompatible headers and records now name the output.
 - Dataverse queries stop and identify the page if its response omits the `value` array.

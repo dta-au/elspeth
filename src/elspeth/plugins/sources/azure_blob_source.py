@@ -414,7 +414,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:df29121eb98580ce"
+    source_file_hash: str | None = "sha256:69fea13612406c7a"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -959,7 +959,7 @@ class AzureBlobSource(BaseSource):
         # THEIR DATA: the document is one whole. If it cannot be read, none of
         # its rows can, and the source says so.
         try:
-            text_data = blob_data.decode(decoding_codec(encoding))
+            text_data = blob_data.decode(decoding_codec(encoding, blob_data))
         except UnicodeDecodeError as e:
             return self._end_early(ctx, json_document_fault(e, encoding))
 

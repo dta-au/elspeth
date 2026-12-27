@@ -213,7 +213,7 @@ class BlobTextExpand(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:77afbffe5c887d2e"
+    source_file_hash: str | None = "sha256:5e7f4c5c5ed734bf"
     config_model = BlobTextExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a plain-text blob and you need "
@@ -444,7 +444,7 @@ class BlobTextExpand(BaseTransform, TimeBoundedCall):
         # onto the row and hand a corrupted value downstream under a success
         # status; an undecodable blob is a quarantine case, not a repair case.
         try:
-            text = body.decode(decoding_codec(self._encoding))
+            text = body.decode(decoding_codec(self._encoding, body))
         except UnicodeDecodeError as exc:
             return TransformResult.error(
                 {

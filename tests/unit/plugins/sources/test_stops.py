@@ -99,6 +99,8 @@ def test_explicit_byte_order_consumes_one_leading_mark(tmp_path: Path, plugin: s
     assert [row.row for row in csv.rows()] == [{"first_name": "Ada", "id": "1"}]
     lines = _read(tmp_path, plugin, '\ufeff{"id":"\ufeff1"}\n'.encode(encoding), "jsonl", encoding=encoding)
     assert [row.row for row in lines.rows()] == [{"id": "\ufeff1"}]
+    document = _read(tmp_path, plugin, '\ufeff[{"id":"\ufeff1"}]'.encode(encoding), "json", encoding=encoding)
+    assert [row.row for row in document.rows()] == [{"id": "\ufeff1"}]
     if plugin == "local":
         text = _read(tmp_path, plugin, "\ufeff\ufeffone\n\ufefftwo\n".encode(encoding), "text", encoding=encoding)
         assert [row.row for row in text.rows()] == [{"v": "\ufeffone"}, {"v": "\ufefftwo"}]
