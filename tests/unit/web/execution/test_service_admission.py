@@ -540,10 +540,10 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        # Each finding covers one source, so each is a warning.
-        assert result.is_valid is True
-        assert result.errors == []
-        assert [warning.component_id for warning in result.warnings] == ["order_gate", "refund_gate"]
+        assert result.is_valid is False
+        assert [error.component_id for error in result.errors] == ["order_gate", "refund_gate"]
+        assert all(error.error_code == "gate_expression_type_mismatch_against_source_schema" for error in result.errors)
+        assert all("the run cannot succeed" in error.message and "does not stop" not in error.message for error in result.errors)
         blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(
             blob_id,
             prefix_bytes=8 * 1024,

@@ -17,6 +17,7 @@ from opentelemetry import metrics
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy import Engine
 
+from elspeth.contracts.contract_builder import ContractBuilder
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -26,6 +27,7 @@ from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, Tra
 from elspeth.contracts.plugin_roles import require_output_declaring_plugin
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
@@ -40,6 +42,7 @@ from elspeth.plugins.infrastructure.manager import (
     get_shared_plugin_manager,
     http_fetch_transform_names,
 )
+from elspeth.plugins.sources.field_normalization import check_declared_fields_reachable
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.plugins.transforms.llm.model_catalog import (
     MODEL_CATALOG_OPENROUTER,
@@ -3770,6 +3773,7 @@ class _ProofWalks:
         self.inspections: dict[tuple[str, str], SourceInspectionFacts] = {}
         self.samples: dict[tuple[str, str, str], CSVSourceSample] = {}
         self.gates: dict[str, _GateProbe | None] = {}
+        self.stopped_sources: dict[str, tuple[int, list[_DiagnosticPayload]]] = {}
 
     def gate(self, node: NodeSpec) -> _GateProbe | None:
         condition = node.condition
@@ -3961,23 +3965,36 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
     return diagnostics
 
 
-def _with_run_verdict(
-    findings: list[_DiagnosticPayload], *, walks: _ProofWalks, source: SourceSpec, sample: CSVSourceSample
+_INCOMPLETE_SAMPLE = "The CSV sample does not cover every row"
+
+
+def _check_source_delivery(
+    findings: list[_DiagnosticPayload], *, walks: _ProofWalks, source_name: str, sample: CSVSourceSample, position: int
 ) -> list[_DiagnosticPayload]:
-    """Keep the certain type findings as blocking only when no row can get past them, and warn otherwise."""
+    """Defer certain failures until we know whether another source can deliver."""
     certain = [finding for finding in findings if finding["severity"] == "blocking"]
     if not certain:
         return findings
+    multiple = len(walks.sources) > 1
+    if multiple and not sample.is_every_row:
+        return _with_run_verdict(findings, _INCOMPLETE_SAMPLE)
     places = [finding["evidence_locator"] for finding in certain]
     reason = _reason_to_warn(
         steps=frozenset(place["node_id"] for place in places if "node_id" in place),
         outputs=frozenset(place["output_name"] for place in places if "output_name" in place),
         walks=walks,
-        source=source,
+        source=walks.sources[source_name],
         sample=sample,
     )
+    if multiple and reason is None:
+        walks.stopped_sources[source_name] = position, findings
+        return []
+    return _with_run_verdict(findings, reason)
+
+
+def _with_run_verdict(findings: list[_DiagnosticPayload], reason: str | None, *, scope: str = "the source") -> list[_DiagnosticPayload]:
     verdict = (
-        " No row of the source gets through, so the run cannot succeed."
+        f" No row from {scope} reaches a success path, so the run cannot succeed."
         if reason is None
         else f" {reason}, so this finding does not stop the run."
     )
@@ -4005,8 +4022,9 @@ def _reason_to_warn(
     a row that the source refuses must not go to an output. A row that a step
     or gate sends to its ``on_error`` output counts as failed, as in the run.
     """
-    if len(walks.sources) != 1:
-        return "This check covers only one source"
+    # For a complete multi-source check, a direct output mismatch needs no further graph visits.
+    if len(walks.sources) > 1 and source.on_success in outputs:
+        return None
     readers = walks.readers
 
     def way_past(first_row: PipelineRow | None) -> str | None:
@@ -4332,10 +4350,21 @@ def _compute_proof_diagnostics_for_source(
     if source.plugin == "csv":
         try:
             field_mapping = _csv_source_field_mapping(source.options)
-            runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
+            headers = runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
         except ValueError as exc:
             diagnostics.append(_csv_source_field_resolution_error_diagnostic(blob_id=blob_id, facts=facts, exc=exc))
             field_resolution_failed = True
+
+    multiple = len(walks.sources) > 1
+    destination = source.on_validation_failure
+
+    def report_rejection(finding: _BlockingDiagnosticPayload) -> None:
+        if multiple and destination == "discard":
+            walks.stopped_sources[source_name] = len(diagnostics), [finding]
+        elif multiple and destination in walks.sinks:
+            diagnostics.extend(_with_run_verdict([finding], "This source sends every row to its rejection output"))
+        else:
+            diagnostics.append(finding)
 
     # 1. Fixed CSV schema omits observed columns + discard => silent all-row drop.
     if facts.source_kind in {"csv", "json", "jsonl"}:
@@ -4378,9 +4407,21 @@ def _compute_proof_diagnostics_for_source(
             missing_declared: tuple[str, ...] = ()
             if not field_resolution_failed and source.plugin == "csv":
                 missing_declared = derive_required_header_mismatch_risk(facts, declared, field_mapping=field_mapping)
-            if missing_declared and source.on_validation_failure == "discard":
+                if multiple and missing_declared:
+                    resolution = dict(zip(facts.observed_headers or (), headers, strict=True))
+                    try:
+                        columns = _csv_source_columns(source.options)
+                        check_declared_fields_reachable(missing_declared, columns=columns, field_mapping=field_mapping)
+                        contract = create_contract_from_config(schema_config, field_resolution=resolution)
+                        ContractBuilder(contract).refuse_uninferable_width(headers, subject="CSV header")
+                    except ValueError as exc:
+                        return [_csv_source_field_resolution_error_diagnostic(blob_id=blob_id, facts=facts, exc=exc)]
+            effect = "This source discards every row." if destination == "discard" else "Every row of this source fails validation."
+            if missing_declared and (multiple or destination == "discard"):
+                if not multiple:
+                    effect = "Every row will fail validation; with on_validation_failure='discard', the run will terminate empty."
                 observed_header_count = len(facts.observed_headers or ())
-                diagnostics.append(
+                report_rejection(
                     _blocking_diagnostic(
                         code="csv_source_blob_header_mismatch",
                         message=(
@@ -4388,9 +4429,7 @@ def _compute_proof_diagnostics_for_source(
                             f"but the bound blob's parsed header has {observed_header_count} column(s) "
                             "missing these required field names. Header values are redacted because "
                             "headerless CSV input can make the first data row look like headers. "
-                            "Every row will fail validation; "
-                            "with on_validation_failure='discard', the run will terminate empty. "
-                            "Either prepend a header row containing the declared field names or set "
+                            f"{effect} Either prepend a header row containing the declared field names or set "
                             "source options.columns to those names for headerless CSV input."
                         ),
                         suggested_repair=(
@@ -4413,15 +4452,18 @@ def _compute_proof_diagnostics_for_source(
                 missing: tuple[str, ...] = ()
                 if source.plugin == "csv":
                     missing = derive_extra_column_risk(facts, declared, field_mapping=field_mapping)
-                    if missing and source.on_validation_failure == "discard":
-                        diagnostics.append(
+                    if missing and (multiple or destination == "discard"):
+                        if not multiple:
+                            effect = (
+                                "Combined with on_validation_failure='discard', every row will be dropped because "
+                                "each contains an undeclared column."
+                            )
+                        report_rejection(
                             _blocking_diagnostic(
                                 code="csv_fixed_schema_omits_observed_columns",
                                 message=(
                                     f"Source schema is mode=fixed but {len(missing)} observed column(s) "
-                                    "are not declared in schema.fields. Combined with "
-                                    "on_validation_failure='discard', every row will be dropped because "
-                                    "each contains an undeclared column. (Observed and missing column "
+                                    f"are not declared in schema.fields. {effect} (Observed and missing column "
                                     "values are withheld: an observed-mode or headerless CSV can make a "
                                     "data row look like column headers.)"
                                 ),
@@ -4508,7 +4550,9 @@ def _compute_proof_diagnostics_for_source(
                         inferred_types=facts.inferred_types,
                     )
                 )
-                diagnostics.extend(_with_run_verdict(findings, walks=walks, source=source, sample=sample))
+                diagnostics.extend(
+                    _check_source_delivery(findings, walks=walks, source_name=source_name, sample=sample, position=len(diagnostics))
+                )
             except _ProofLimit:
                 # No verdict from a partial walk. Independent header findings still stand.
                 declared_input_type_budget.exhausted = True
@@ -4790,8 +4834,9 @@ def compute_proof_diagnostics(
     diagnostics: list[Mapping[str, Any]] = []
     walks = _ProofWalks(state)
     declared_input_type_budget = walks.budget
+    by_source = {}
     for source_name, source, blob_id in blob_sources:
-        source_diagnostics = _compute_proof_diagnostics_for_source(
+        by_source[source_name] = _compute_proof_diagnostics_for_source(
             state,
             walks=walks,
             source_name=source_name,
@@ -4800,6 +4845,17 @@ def compute_proof_diagnostics(
             blob_resolver=_memoized_resolver,
             declared_input_type_budget=declared_input_type_budget,
         )
+    reason = None
+    if declared_input_type_budget.exhausted:
+        reason = "The CSV check reached its work limit"
+    elif walks.stopped_sources.keys() != state.sources.keys():
+        incomplete = any(not sample.is_every_row for sample in walks.samples.values())
+        reason = _INCOMPLETE_SAMPLE if incomplete else "Another source may still deliver rows"
+    # Restore each deferred group in place before attribution and the diagnostic display limit.
+    for source_name, source_diagnostics in by_source.items():
+        if source_name in walks.stopped_sources:
+            position, findings = walks.stopped_sources[source_name]
+            source_diagnostics[position:position] = _with_run_verdict(findings, reason, scope="any source")
         diagnostics.extend(_attribute_proof_diagnostic_to_source(diagnostic, source_name=source_name) for diagnostic in source_diagnostics)
     diagnostics = _with_listed_type_findings(diagnostics)
     if declared_input_type_budget.exhausted:

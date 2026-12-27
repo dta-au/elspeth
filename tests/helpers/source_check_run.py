@@ -94,6 +94,7 @@ async def validate_and_run(
     mime_type: str = "text/csv",
     options: dict[str, Any] | None = None,
     second_csv: tuple[bytes, dict[str, Any]] | None = None,
+    second_on_success: str = "rows",
     nodes: tuple[NodeSpec, ...] = (),
     output_names: tuple[str, ...] = ("rows",),
     output_schema: Mapping[str, Any] | None = None,
@@ -134,10 +135,10 @@ async def validate_and_run(
                 )
             return stored
 
-        def bound(blob: BlobRecord, config: dict[str, Any]) -> SourceSpec:
+        def bound(blob: BlobRecord, config: dict[str, Any], on_success: str = "rows") -> SourceSpec:
             return SourceSpec(
                 plugin=plugin,
-                on_success="rows",
+                on_success=on_success,
                 options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": {"mode": "observed"}, **config},
                 on_validation_failure=on_validation_failure,
             )
@@ -154,7 +155,7 @@ async def validate_and_run(
             blob = await store(filename, content, mime_type)
         sources = {"source": bound(blob, options or {})}
         if second_csv is not None:
-            sources["second"] = bound(await store("second.csv", second_csv[0], "text/csv"), second_csv[1])
+            sources["second"] = bound(await store("second.csv", second_csv[0], "text/csv"), second_csv[1], second_on_success)
         output_dir = tmp_path / "outputs" / str(session_id)
         state = CompositionState(
             sources=sources,
