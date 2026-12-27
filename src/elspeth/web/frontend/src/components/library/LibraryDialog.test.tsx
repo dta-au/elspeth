@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import * as library from "@/api/library";
 import { useAuthStore } from "@/stores/authStore";
+import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { useMailboxStore } from "@/stores/mailboxStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import type { LibraryEntry } from "@/types/library";
@@ -114,10 +115,16 @@ describe("LibraryDialog", () => {
     expect(screen.getByRole("tab", { name: "Browse" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("shows the named review place when publication waits for an answer", async () => {
+  it("names the open review and refreshes cards only for that refusal", async ({ onTestFinished }) => {
     roles("user");
     useSessionStore.setState({ activeSessionId: "session-current", compositionState: {} as never });
-    api.publishLibraryEntry.mockRejectedValue({
+    const refresh = vi.spyOn(useInterpretationEventsStore.getState(), "refreshInBackground").mockImplementation(() => {});
+    onTestFinished(() => refresh.mockRestore());
+    api.publishLibraryEntry.mockRejectedValueOnce({
+      status: 422,
+      error_type: "source_data_contract_analysis_limit_exceeded",
+      detail: "Source data-contract review analysis exceeds the bounded work limit. Nothing was published.",
+    }).mockRejectedValueOnce({
       status: 422,
       error_type: "interpretation_placeholder_unresolved",
       detail: "Unresolved interpretation review(s) — source_data_contract review for source 'invoices': source_data_contract. Open the session in the composer and decide on the open cards there, then publish it again.",
@@ -126,8 +133,13 @@ describe("LibraryDialog", () => {
     render(<LibraryDialog onClose={vi.fn()} />);
     await userEvent.type(screen.getByLabelText("Title"), "Invoice triage");
     await userEvent.click(screen.getByRole("button", { name: "Publish for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing was published");
+    expect(refresh).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Publish for review" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("source_data_contract review for source 'invoices'");
     expect(screen.getByRole("alert")).toHaveTextContent("then publish it again");
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("session-current");
   });
 
   it("requires a reason for rejection and prevents self-curation", async () => {

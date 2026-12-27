@@ -26,6 +26,7 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer import source_demand
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import LibraryForkSource, RepositoryLibraryAuthority
@@ -223,6 +224,7 @@ def _open_invented_source_review(client: SyncASGITestClient, session_id: UUID) -
     assert record is not None
     state = state_from_committed_record(record)
     [(source_name, source)] = state.sources.items()
+    draft = "https://example.gov.au/data.csv"
     source_options = {
         **source.options,
         SOURCE_AUTHORING_KEY: {
@@ -231,6 +233,9 @@ def _open_invented_source_review(client: SyncASGITestClient, session_id: UUID) -
             "review_event_id": None,
             "resolved_kind": None,
         },
+        INTERPRETATION_REQUIREMENTS_KEY: [
+            {**_pending_requirement(InterpretationKind.INVENTED_SOURCE, component_id=SOURCE_COMPONENT_ID), "draft": draft}
+        ],
     }
     anchor = _persist_state(client, session_id, replace(state, sources={source_name: replace(source, options=source_options)}))
     service = client.app.state.session_service
@@ -251,7 +256,7 @@ def _open_invented_source_review(client: SyncASGITestClient, session_id: UUID) -
                 tool_call_id="call-library-publication-review",
                 user_term="inline_source_url_list",
                 kind=InterpretationKind.INVENTED_SOURCE,
-                llm_draft="https://example.gov.au/data.csv",
+                llm_draft=draft,
                 model_identifier="anthropic/test-model",
                 model_version="1",
                 provider="anthropic",
@@ -321,6 +326,65 @@ def test_publish_curate_and_browse_hides_source_session(library_client: tuple[Sy
     assert [call["entry_compartment_id"] for call in client.app.state.library_audit_calls] == ["test-compartment"] * 2
 
 
+def _assert_nothing_published(client: SyncASGITestClient, events: list[str]) -> None:
+    assert events == []
+    assert not any(client.app.state.library_authority._payload_store.base_path.iterdir())
+    with client.app.state.session_engine.connect() as conn:
+        assert conn.execute(select(library_entries_table)).first() is None
+
+
+def test_publish_review_drift_refuses_without_writing(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = _state_with_pending_kind(client, session_id, InterpretationKind.LLM_PROMPT_TEMPLATE)
+    [node] = state.nodes
+    [requirement] = node.options[INTERPRETATION_REQUIREMENTS_KEY]
+    # The saved answer lacks the hash that binds it to the prompt.
+    resolved = {**requirement, "status": "resolved", "event_id": str(uuid4()), "accepted_value": requirement["draft"]}
+    options = {"prompt_template": requirement["draft"], INTERPRETATION_REQUIREMENTS_KEY: [resolved]}
+    _persist_state(client, session_id, replace(state, nodes=(replace(node, options=options),)))
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Reviewed prompt"})
+
+    assert refused.status_code == 409, refused.text
+    message = "The approved llm_prompt_template review for transform 'pass' no longer matches the current pipeline. Nothing was published."
+    assert refused.json()["detail"] == {
+        "error_type": "interpretation_review_drift",
+        "kind": "interpretation_review_drift",
+        "detail": message,
+        "message": message,
+        "component_id": "pass",
+        "component_type": "transform",
+        "review_kind": "llm_prompt_template",
+    }
+    _assert_nothing_published(client, events)
+
+
+def test_publish_review_capacity_refuses_without_writing(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = _state_with_pending_kind(client, session_id, InterpretationKind.SOURCE_DATA_CONTRACT)
+    _persist_state(client, session_id, state)
+    monkeypatch.setattr(source_demand, "MAX_SOURCE_DEMAND_HYPOTHESIS_FIELD_REFERENCES", 0)
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Source contract"})
+
+    assert refused.status_code == 422, refused.text
+    message = "Source data-contract review analysis exceeds the bounded work limit. Nothing was published."
+    assert refused.json()["detail"] == {
+        "error_type": "source_data_contract_analysis_limit_exceeded",
+        "kind": "source_data_contract_analysis_limit_exceeded",
+        "detail": message,
+        "message": message,
+        "component_id": "source",
+        "component_type": "source",
+        "review_kind": "source_data_contract",
+    }
+    _assert_nothing_published(client, events)
+
+
 def test_publish_waits_for_an_open_review_without_writing_an_entry_payload_or_audit_event(
     library_client: tuple[SyncASGITestClient, _Actor, list[str]],
 ) -> None:
@@ -341,10 +405,7 @@ def test_publish_waits_for_an_open_review_without_writing_an_entry_payload_or_au
         ),
         "placeholders": [],
     }
-    assert events == []
-    assert not any(payload_root.iterdir())
-    with client.app.state.session_engine.connect() as conn:
-        assert conn.execute(select(library_entries_table)).first() is None
+    _assert_nothing_published(client, events)
 
     _resolve_review(client, session_id, event.id)
     published = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Reviewed source"})
