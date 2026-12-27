@@ -59,6 +59,7 @@ _PIPELINE_USER_ROUTES: dict[str, frozenset[str]] = {
             "get_state_versions",
             "revert_state",
             "import_state_yaml",
+            "list_files_missing_from_import",
             "seed_state_for_e2e",
             "get_state_yaml",
         }

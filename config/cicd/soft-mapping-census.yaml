@@ -852,7 +852,7 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 5
   src/elspeth/web/composer/state.py:
-    Mapping[str, Any]: 17
+    Mapping[str, Any]: 20
     dict[str, Any]: 1
     dict[str, object]: 1
   src/elspeth/web/composer/tool_batch.py:
@@ -1060,10 +1060,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 733
+  Mapping[str, Any]: 736
   Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 68
   dict[str, Any]: 882
   dict[str, object]: 385
-  soft: 2329
+  soft: 2332

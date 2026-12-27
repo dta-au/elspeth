@@ -40,6 +40,7 @@ from elspeth.web.composer.protocol import (
     INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION,
     INTERPRETATION_RATE_CAP_PER_TERM_EXPECTATION,
     LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
+    LLM_QUERY_PROMPT_EXPECTATION,
     PIPELINE_DECISION_NAME_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_VALUES,
@@ -76,6 +77,7 @@ from elspeth.web.composer.state import (
     _batch_aware_required_input_fields_error,
     _validate_gate_expression,
     _validate_gate_route_parity,
+    llm_queries_without_prompt,
     queue_node_contract_error,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
@@ -198,9 +200,9 @@ from elspeth.web.interpretation_state import (
     UnknownInterpretationRequirementError,
     composition_review_contract_error,
     current_source_data_contract_demand,
-    has_reviewable_prompt,
     interpretation_sites,
     is_registered_decision_term,
+    llm_prompt_review_refusal,
     open_unfit_reviews,
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
@@ -3304,21 +3306,35 @@ def _assert_affected_component(
             actual_type=f"node {affected_node_id!r} has plugin={plugin!r}",
         )
 
-    options = node.options if node.options else {}
-    prompt_template = options.get("prompt_template")
-    if kind is InterpretationKind.VAGUE_TERM:
-        has_prompt = isinstance(prompt_template, str) and bool(prompt_template)
-        expected_prompt = "non-empty options.prompt_template"
-    else:
-        has_prompt = has_reviewable_prompt(options)
-        expected_prompt = "non-empty options.prompt_template or per-query templates"
-    if not has_prompt:
-        raise ToolArgumentError(
-            code="semantic_rule",
-            argument="affected_node_id",
-            expected=f"node {affected_node_id!r} to declare {expected_prompt}",
-            actual_type=f"options.prompt_template is {type(prompt_template).__name__}",
-        )
+    options = node.options
+    if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+        # The writer of either review requires the step's prompts.
+        if llm_prompt_review_refusal(options) is not None:
+            # Query names belong in the draft diagnostic, not the tool response.
+            if llm_queries_without_prompt(options):
+                expectation = LLM_QUERY_PROMPT_EXPECTATION
+                actual = "missing value"
+            elif options.get("queries") is None:
+                expectation = "the current non-empty options.prompt_template"
+                actual = "invalid prompt_template state"
+            else:
+                expectation = LLM_PROMPT_REVIEW_DRAFT_EXPECTATION
+                actual = "invalid value"
+            raise ToolArgumentError(
+                code="semantic_rule",
+                argument="affected_node_id",
+                expected=expectation,
+                actual_type=actual,
+            )
+    elif kind is InterpretationKind.VAGUE_TERM:
+        prompt_template = options.get("prompt_template")
+        if not isinstance(prompt_template, str) or not prompt_template:
+            raise ToolArgumentError(
+                code="semantic_rule",
+                argument="affected_node_id",
+                expected=f"node {affected_node_id!r} to declare non-empty options.prompt_template",
+                actual_type=f"options.prompt_template is {type(prompt_template).__name__}",
+            )
 
     matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
     if not matched_terms:

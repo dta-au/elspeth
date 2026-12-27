@@ -353,13 +353,14 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "gate_expression_unbounded_string_amplification",
         "source_inspection_failed",
         # Session-route validation (persisted runtime-preflight failure, and
-        # the YAML import's refusal of a prompt file it cannot verify or that
-        # is over an inline size cap; the last is PromptFileTooLargeError's
+        # the YAML import's refusal of a prompt file it cannot verify, that an
+        # export left out, or that is over an inline size cap; the last is PromptFileTooLargeError's
         # code, which the prompt-file save route reports too).
         # Not tool responses; registered so the census covers
         # the whole web tree without a special case.
         "runtime_preflight_failed",
         "import_prompt_file_unverified",
+        "import_prompt_files_missing",
         "prompt_file_too_large",
     }
 )
@@ -492,6 +493,7 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "fabricated_secret": "A credential-bearing option contains text that was refused as a literal credential.",
         "hash_mismatch_inline_blob_content": "The inline blob content does not match the pinned hash.",
         "import_prompt_file_unverified": "The import could not verify a file-backed prompt binding.",
+        "import_prompt_files_missing": "The export left out prompt files, and the import does not say what replaces them.",
         "interpretation_review_drift": "Interpretation review integrity could not be established. A reviewed value or its evidence is missing, invalid, or inconsistent.",
         "llm_base_url_not_allowed": "An explicit LLM base_url is not permitted for this pipeline under the provider endpoint policy.",
         "llm_tracing_not_allowed": "The author-supplied LLM tracing configuration is not permitted. Tracing is operator-controlled.",

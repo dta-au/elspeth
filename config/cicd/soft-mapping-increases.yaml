@@ -7,12 +7,53 @@
 # Scope entries ending in '/' name directories. Others are filename prefixes.
 scope:
   - src/elspeth/web/composer/
+  - src/elspeth/web/interpretation_state.py
   - src/elspeth/web/sessions/
   - src/elspeth/web/execution/
   - src/elspeth/composer_mcp/
   - src/elspeth/web/shareable_reviews/
   - src/elspeth/contracts/composer
 reasons:
+  - file: src/elspeth/web/composer/state.py
+    context: llm_common_prompt_supplied
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks the common prompt in step options written by the planner or in YAML.
+      The review writer supplies options from a stored node record.
+  - file: src/elspeth/web/composer/state.py
+    context: llm_queries_without_own_prompt
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks list and mapping query templates in planner or YAML step options,
+      including the stored options the review writer supplies.
+  - file: src/elspeth/web/composer/state.py
+    context: llm_queries_without_prompt
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks which queries lack both prompts in planner or YAML step options.
+      The draft and the review writer use the same check on the stored options.
+  - file: src/elspeth/web/interpretation_state.py
+    context: llm_prompt_review_refusal
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work.
+      Checks that the prompts in planner or YAML step options can be reviewed.
+      The event writer has the options of a stored node record without a NodeSpec.
   - file: src/elspeth/web/sessions/schemas.py
     context: RevertStateRequest._parse_expected_head
     position: param:value
@@ -981,3 +1022,93 @@ reasons:
     reason: >-
       Receives a persisted JSON value and admits only a filled list of dictionaries with exactly the expected
       text keys.
+  - file: src/elspeth/web/interpretation_state.py
+    context: _image_input_text
+    position: param:entry
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives one image entry of an LLM step's options as authored. ImageInputConfig checks it; an entry it
+      refuses is named as rejected. Only text for the review leaves.
+  - file: src/elspeth/web/interpretation_state.py
+    context: _lookup_line
+    position: param:lookup
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives the authored lookup value of an LLM step, which may be a mapping, a file marker or any other
+      JSON value. Only the line shown on the review leaves.
+  - file: src/elspeth/web/interpretation_state.py
+    context: _lookup_value_text
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives one JSON value of the authored lookup data. The user decides its shape; it is shown as JSON
+      text or counted, never read by key.
+  - file: src/elspeth/web/interpretation_state.py
+    context: _output_field_text
+    position: param:entry
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives one output field entry of an LLM step's options as authored. OutputFieldConfig checks it; an
+      entry it refuses is named as rejected. Only text for the review leaves.
+  - file: src/elspeth/web/interpretation_state.py
+    context: _stored_pipeline_decision_review_refs
+    position: param:pipeline
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives raw stored pipeline JSON before any other reader has checked it. It leaves as owned
+      StoredDecisionReviewRef values.
+  - file: src/elspeth/web/interpretation_state.py
+    context: _template_can_read_unnamed_fields
+    position: param:text
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives the authored template value, which is text or a file marker. Anything but text counts as able
+      to read every field, so the review then lists the fields.
+  - file: src/elspeth/web/interpretation_state.py
+    context: _template_row_fields
+    position: param:text
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives the authored template value, which is text or a file marker. Anything but text gives None,
+      which means that the fields are not known here.
+  - file: src/elspeth/web/interpretation_state.py
+    context: prompt_request_items_from_options
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: true
+    count: 1
+    reason: >-
+      Reads the options of an LLM step, whose schema the plugin owns. What the review covers leaves as typed
+      PromptRequestItem values.
+  - file: src/elspeth/web/interpretation_state.py
+    context: refuse_unregistered_stored_decision_pipeline
+    position: param:pipeline
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives raw stored pipeline JSON, hands it to the parser of decision references and raises when one
+      names an unregistered term. Nothing of the raw value is returned.
+  - file: src/elspeth/web/interpretation_state.py
+    context: stored_decision_review_refs
+    position: param:options
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives the raw stored options of a step or source. Rows that are not decision reviews are passed
+      over; the others leave as owned StoredDecisionReviewRef values.

@@ -67,6 +67,8 @@ from elspeth.web.composer.state import (
     SourceSpec,
     _coalesce_branch_connections,
     _well_formed_query_entries,
+    llm_common_prompt_supplied,
+    llm_queries_without_prompt,
 )
 from elspeth.web.plugin_policy.coverage import (
     OutputStreamGraph as _OutputStreamGraph,
@@ -1221,7 +1223,8 @@ def _producer_reaches_untrusted(producer: NodeSpec, graph: _OutputStreamGraph, v
     if producer.node_type == "row_union":
         reached = set()
         for branch in _coalesce_branch_connections(producer.branches):
-            reached |= set(_stream_reaches_untrusted(branch, graph, visited))
+            if type(branch) is str:
+                reached |= set(_stream_reaches_untrusted(branch, graph, visited))
         return frozenset(reached)
     return _stream_reaches_untrusted(producer.input, graph, visited)
 
@@ -1265,9 +1268,12 @@ def _producer_proves_shield(producer: NodeSpec, graph: _OutputStreamGraph, visit
         if not predecessors:
             return False  # queue with no known predecessor → unknown → fail-safe
         return all(_producer_proves_shield(predecessor, graph, visited) for predecessor in predecessors)
-    if producer.node_type == "row_union":
+    if producer.node_type in ("coalesce", "row_union"):
         branches = _coalesce_branch_connections(producer.branches)
-        return bool(branches) and all(_stream_proves_shield(branch, graph, visited) for branch in branches)
+        if any(type(branch) is not str for branch in branches):
+            return False
+        if producer.node_type == "row_union":
+            return bool(branches) and all(_stream_proves_shield(branch, graph, visited) for branch in branches)
     return _stream_proves_shield(producer.input, graph, visited)
 
 
@@ -1820,15 +1826,6 @@ def _replace_prompt_if_changed(node: NodeSpec, prompt: str, *, include_hash: boo
 def _is_inline_prompt_blob(value: object) -> bool:
     marker = is_widened_blob_ref(deep_thaw(value))
     return marker is not None and marker.mode == "inline_content"
-
-
-def has_reviewable_prompt(options: Mapping[str, Any]) -> bool:
-    """The prompt shapes the LLM review writer accepts, including per-query templates."""
-    if multi_query_prompt_surface_from_options(options) is not None:
-        approved_prompt_artifact_hash_from_options(options)
-        return True
-    prompt = options["prompt_template"] if "prompt_template" in options else None
-    return (type(prompt) is str and bool(prompt)) or _is_inline_prompt_blob(prompt)
 
 
 def _ensure_prompt_template_hash(node: NodeSpec) -> NodeSpec:
@@ -3891,6 +3888,31 @@ def approved_prompt_artifact_hash_from_options(options: Mapping[str, Any]) -> st
     if prompt is None:
         raise ValueError("Approved prompt artifact requires an effective prompt template")
     return approved_prompt_artifact_hash(prompt_template=prompt, system_prompt=system)
+
+
+def llm_prompt_review_refusal(options: Mapping[str, Any]) -> str | None:
+    """Why no review of this LLM step can be written now, or ``None`` when one can.
+
+    The event writer and the check that decides whether to offer a card both
+    ask here, so a card is offered exactly when it can be written. A step
+    with queries needs a prompt for every one of them, its own or the common
+    ``prompt_template``; only then is the strict artifact hash asked, which
+    refuses a prompt that is not text. Any other step needs a
+    ``prompt_template``. The text continues a sentence that names the step.
+    """
+    try:
+        if multi_query_prompt_surface_from_options(options) is not None:
+            unprompted = llm_queries_without_prompt(options)
+            if unprompted:
+                return f"has no prompt for {', '.join(repr(name) for name in unprompted)}"
+            approved_prompt_artifact_hash_from_options(options)
+            return None
+    except (KeyError, TypeError, ValueError):
+        return "has prompt options that no review can cover"
+    prompt = options["prompt_template"] if "prompt_template" in options else None
+    if type(prompt) is not str and not _is_inline_prompt_blob(prompt):
+        return "options.prompt_template is not a string"
+    return None if llm_common_prompt_supplied(options) else "must declare non-empty options.prompt_template"
 
 
 @observation_boundary(

@@ -94,6 +94,9 @@ LLM_PROMPT_REVIEW_DRAFT_EXPECTATION: Final[str] = (
     "the current prompt review draft for the node: the rendered multi-query prompt surface on a "
     "multi-query LLM node, otherwise options.prompt_template"
 )
+LLM_QUERY_PROMPT_EXPECTATION: Final[str] = (
+    "the id of a step where each query has its own template or uses the step's common prompt_template"
+)
 
 # Source-data-contract repair vocabulary. Producers and the secret-safe
 # ToolArgumentError projector share these exact operator-owned strings so the
@@ -1085,6 +1088,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             "the current non-empty options.model",
             "the current non-empty options.prompt_template",
             LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
+            LLM_QUERY_PROMPT_EXPECTATION,
             INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION,
             INTERPRETATION_RATE_CAP_PER_TERM_EXPECTATION,
             COMPOSER_BUG_REPORT_TOO_LARGE_EXPECTATION,

@@ -5145,6 +5145,7 @@ class TestIDORCoverageDrift:
             "revert_state",
             "get_state_yaml",
             "import_state_yaml",
+            "list_files_missing_from_import",
             "fork_from_message",
             # Phase 5b Task 6 / Task 7: interpretation event HTTP surface
             # (resolve / list) and opt-out endpoints, added in
@@ -5409,6 +5410,7 @@ class TestIDORProtection:
     - ``POST /{session_id}/state/revert``    (revert_state)
     - ``GET  /{session_id}/state/yaml``      (get_state_yaml)
     - ``POST /{session_id}/state/yaml``      (import_state_yaml)
+    - ``POST /{session_id}/state/yaml/missing-files`` (list_files_missing_from_import)
     - ``POST /{session_id}/fork``            (fork_from_message)
     - ``POST /{session_id}/state/e2e-seed``  (seed_state_for_e2e)
 
@@ -5589,6 +5591,13 @@ class TestIDORProtection:
             },
         )
         assert resp.status_code == 404
+
+        # The file check of an import names nothing of another user's session.
+        check_body = {"yaml": "sources: {}"}
+        foreign = bob_client.post(f"/api/sessions/{session_id}/state/yaml/missing-files", json=check_body)
+        unknown = bob_client.post(f"/api/sessions/{uuid.uuid4()}/state/yaml/missing-files", json=check_body)
+        assert foreign.status_code == unknown.status_code == 404
+        assert foreign.json() == unknown.json() == {"detail": "Session not found"}
 
         # Bob tries to POST fork -- should be 404.  A successful fork
         # would create a new session owned by Bob but seeded from
