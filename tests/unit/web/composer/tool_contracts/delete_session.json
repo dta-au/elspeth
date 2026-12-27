@@ -1,0 +1,283 @@
+{
+ "teaching": [
+  [
+   "Delete a saved composition session.",
+   "check_delete",
+   "Selected file removed"
+  ],
+  [
+   "Session ID to delete.",
+   "check_delete",
+   "Other files and event history retained"
+  ]
+ ],
+ "mcp": {
+  "variants": [
+   {
+    "steps": [
+     {
+      "tool": "delete_session",
+      "case": "extra",
+      "arguments": {
+       "session_id": "012345abcdef",
+       "extra": true
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'delete_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [],
+         "msg": "Unexpected value",
+         "type": "unexpected"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 2
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "delete_session",
+      "case": "type",
+      "arguments": {
+       "session_id": 123
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'delete_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [
+          "session_id"
+         ],
+         "msg": "Value has invalid type",
+         "type": "invalid_type"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "delete_session",
+      "case": "absent",
+      "arguments": {},
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'delete_session' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [
+          "session_id"
+         ],
+         "msg": "Required value is missing",
+         "type": "missing"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 0
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "delete_session",
+      "case": "foreign",
+      "arguments": {
+       "session_id": "notes"
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "semantic_rule",
+       "error": "Tool 'delete_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "delete_session",
+      "case": "malformed",
+      "arguments": {
+       "session_id": "012345ABCDEF"
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "semantic_rule",
+       "error": "Tool 'delete_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "delete_session",
+      "case": "inactive",
+      "arguments": {
+       "session_id": "aaaaaaaaaaaa"
+      },
+      "status": "success",
+      "versions": [
+       2,
+       2
+      ],
+      "answer": {
+       "success": true,
+       "data": {
+        "session_id": "aaaaaaaaaaaa"
+       },
+       "state": {
+        "version": 2,
+        "metadata": {
+         "name": "Keep",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "bbbbbbbbbbbb",
+       "args": {
+        "session_id": "aaaaaaaaaaaa"
+       },
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "delete_session",
+      "case": "active",
+      "arguments": {
+       "session_id": "bbbbbbbbbbbb"
+      },
+      "status": "success",
+      "versions": [
+       2,
+       2
+      ],
+      "answer": {
+       "success": true,
+       "data": {
+        "session_id": "bbbbbbbbbbbb"
+       },
+       "state": {
+        "version": 2,
+        "metadata": {
+         "name": "Keep",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "bbbbbbbbbbbb",
+       "args": {
+        "session_id": "bbbbbbbbbbbb"
+       },
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "delete_session",
+      "case": "missing",
+      "arguments": {
+       "session_id": "bbbbbbbbbbbb"
+      },
+      "status": "failed",
+      "versions": [
+       2,
+       2
+      ],
+      "answer": {
+       "success": false,
+       "error": "Session not found: bbbbbbbbbbbb",
+       "state": {
+        "version": 2,
+        "metadata": {
+         "name": "Keep",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "012345abcdef",
+       "args": {
+        "session_id": "bbbbbbbbbbbb"
+       },
+       "variant": "completed"
+      }
+     }
+    ]
+   }
+  ],
+  "blocks": {}
+ }
+}

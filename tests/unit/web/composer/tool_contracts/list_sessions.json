@@ -1,0 +1,153 @@
+{
+ "teaching": [
+  [
+   "List all saved composition sessions.",
+   "open",
+   "Readable files only"
+  ]
+ ],
+ "mcp": {
+  "variants": [
+   {
+    "steps": [
+     {
+      "tool": "list_sessions",
+      "case": "empty",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       1,
+       1
+      ],
+      "answer": {
+       "success": true,
+       "data": {
+        "sessions": []
+       },
+       "state": {
+        "version": 1,
+        "metadata": {
+         "name": "Untitled Pipeline",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "list_sessions",
+      "case": "manual",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       6,
+       6
+      ],
+      "answer": {
+       "$block": "a87151bc3e8d0d78"
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "list_sessions",
+      "case": "mixed",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       6,
+       6
+      ],
+      "answer": {
+       "$block": "a87151bc3e8d0d78"
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "list_sessions",
+      "case": "extra",
+      "arguments": {
+       "extra": true
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'list_sessions' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [],
+         "msg": "Unexpected value",
+         "type": "unexpected"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     }
+    ]
+   }
+  ],
+  "blocks": {
+   "a87151bc3e8d0d78": {
+    "success": true,
+    "data": {
+     "sessions": [
+      {
+       "session_id": "012345abcdef",
+       "name": "Mail",
+       "version": 7
+      },
+      {
+       "session_id": "999999999999",
+       "name": "Archive",
+       "version": 2
+      },
+      {
+       "session_id": "aaaaaaaaaaaa",
+       "name": "Theirs",
+       "version": 5
+      }
+     ]
+    },
+    "state": {
+     "version": 6,
+     "metadata": {
+      "name": "Unsaved",
+      "description": ""
+     },
+     "sources": {},
+     "nodes": [],
+     "edges": [],
+     "outputs": []
+    }
+   }
+  }
+ }
+}
