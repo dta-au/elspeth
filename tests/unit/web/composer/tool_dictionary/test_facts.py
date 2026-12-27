@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NotRequired, ReadOnly, Required, TypedDict
 
 import pytest
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, JsonValue, ValidationError, create_model
 
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS, SESSION_TOOL_EFFECTS, SESSION_TOOL_MODELS
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.pipeline_planner import planner_tool_definitions
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath, Lifecycle, Reach, SurfaceCapability, eligibility_for
-from elspeth.web.composer.tool_dictionary.floor import Presence, SurfaceFacts, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import Presence, StoredCall, SurfaceFacts, compile_floor, unsent_cells
 from elspeth.web.composer.tool_dictionary.owners import Registrar, ToolId, resolve_owner
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryRecord, Scenario
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, should_augment_with_plugin_schemas
@@ -24,8 +26,9 @@ from elspeth.web.composer.tools.declarations import ToolKind
 from elspeth.web.composer.tools.generation import get_expression_grammar
 from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
 from elspeth.web.composer.tools.prompt_target_responses import PromptTargetsResponse
-from elspeth.web.sessions.schemas import CompositionProposalResponse
-from tests.unit.web.composer.tool_dictionary.facts import _presence, surface_facts
+from elspeth.web.sessions.schemas import AcceptProposalRequest, CompositionProposalResponse
+from tests.unit.web.composer.tool_dictionary import facts as facts_module
+from tests.unit.web.composer.tool_dictionary.facts import _presence, _shape, accept_request_fields, surface_facts
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 _REFERENCES = ("set_metadata", "inspect_prompt_targets", "get_expression_grammar")
@@ -39,7 +42,9 @@ def live() -> RegistrarSnapshot:
 
 def _record(snapshot: RegistrarSnapshot, name: str) -> InventoryRecord:
     tool = ToolId(name)
-    return InventoryRecord(tool, Registrar.DECLARED, dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members)
+    return InventoryRecord(
+        tool, snapshot.origins()[name], dict(snapshot.declared_kinds).get(name), (), eligibility_for(snapshot, name).members
+    )
 
 
 def _positions(fact: SurfaceFacts) -> set[tuple[str, tuple[str, ...]]]:
@@ -179,6 +184,140 @@ def test_facts_follow_live_owners_for_every_executable_surface(live: RegistrarSn
         compile_floor(record, eligibility, facts[1:])
 
 
+# Written by hand from the answers as a caller reads them. A question mark says that the key can be missing or null.
+_READS = {
+    "list_transforms": "available available/*/name available/*/description available/*/capability_tags available/*/web_config_authority "
+    "available/*/policy_capabilities available/*/policy_capabilities/*/capability available/*/policy_capabilities/*/control_role? "
+    "available/*/policy_capabilities/*/blocks_positive_detection prohibited prohibited/*/name prohibited/*/reason "
+    "prohibited/*/explanation details_tool",
+    "get_audit_info": "enabled composer_modifiable summary audit_export_summary",
+    "get_plugin_assistance": "plugin_type plugin_name issue_code? summary? suggested_fixes examples examples/*/title examples/*/before? "
+    "examples/*/after? composer_hints composer_hints/*/text composer_hints/*/requires_tools",
+    "list_composer_blobs": "blobs blobs/*/blob_id blobs/*/filename blobs/*/mime_type blobs/*/size_bytes blobs/*/content_hash",
+    "list_blobs": "*/id */filename */mime_type */size_bytes */status */created_by */creation_modality",
+    "list_models": "models? count? truncated? providers? total_models? hint?",
+    "read_attachment": "blob_id filename mime_type content truncated size_bytes created_by creation_modality content_hash total_chars "
+    "start_char end_char next_offset_chars?",
+}
+
+
+@pytest.mark.parametrize("name", _READS)
+def test_the_answer_of_a_read_has_the_positions_of_its_own_type(live: RegistrarSnapshot, name: str) -> None:
+    for fact in surface_facts(live, _record(live, name)):
+        data = {leaf.path[1:]: leaf.presence for leaf in fact.result_leaves if leaf.projection == "result" and leaf.path[0] == "data"}
+        assert data.pop(()) is Presence.ALWAYS
+        told = {"/".join(path) + ("" if presence is Presence.ALWAYS else "?") for path, presence in data.items()}
+        assert told == set(_READS[name].split())
+
+
+def test_every_declared_read_has_facts_and_a_floor(live: RegistrarSnapshot) -> None:
+    reads = {tool.name for tool in _REGISTERED_TOOLS if not isinstance(tool.response_contract, MutationResponseContract)}
+    assert len(reads) == 21 and reads == {name for name, kind in live.declared_kinds if not kind.value.endswith("mutation")}
+    for name in sorted(reads):
+        record = _record(live, name)
+        facts = surface_facts(live, record)
+        assert compile_floor(record, eligibility_for(live, name), facts)
+        assert not any(fact.mutating for fact in facts)
+
+
+type _Alias = tuple[int | None, ...]
+
+
+class _Inner(TypedDict):
+    kept: str
+
+
+class _Keys(TypedDict, total=False):
+    sure: Required[int]
+    maybe: str
+
+
+class _Nested(TypedDict):
+    left_out: NotRequired[int]
+    nothing: ReadOnly[str | None]
+    plain: JsonValue
+    one_of: Literal["a", None]
+    counted: _Alias
+    rows: list[_Inner]
+    keyed: Mapping[str, _Inner]
+    either: _Inner | _Keys
+
+
+@dataclass(frozen=True)
+class _Owned:
+    inner: _Keys
+    pair: tuple[int, _Inner]
+
+
+@pytest.mark.parametrize(
+    ("kind", "told"),
+    [
+        (_Keys, "sure maybe?"),
+        (
+            _Nested,
+            "left_out? nothing? plain? one_of? counted rows rows/*/kept keyed keyed/*/kept either either/kept? either/sure? either/maybe?",
+        ),
+        (_Owned, "inner inner/sure inner/maybe? pair pair/*/kept?"),
+        (list[_Inner], "*/kept"),
+        (JsonValue, ""),
+    ],
+    ids=["totality", "nested", "owned", "list", "plain-json"],
+)
+def test_a_type_says_where_its_keys_are_and_which_can_be_missing(kind: Any, told: str) -> None:
+    found = {"/".join(path) + ("" if presence is Presence.ALWAYS else "?") for path, presence in _shape(kind).items()}
+    assert found == set(told.split())
+
+
+class _Loop(TypedDict):
+    again: list[_Loop]
+
+
+@pytest.mark.parametrize("kind", [_Loop, set[int]], ids=["contains-itself", "unknown-form"])
+def test_a_type_that_nobody_can_read_out_has_no_facts(kind: Any) -> None:
+    with pytest.raises(ValueError, match="unsupported response type"):
+        _shape(kind)
+
+
+@pytest.mark.parametrize("default", [Field(default=0), Field(default_factory=list)], ids=["value", "factory"])
+def test_a_read_with_a_default_that_is_not_null_has_no_facts(default: Any) -> None:
+    with pytest.raises(ValueError, match="unsupported response default: count"):
+        _shape(create_model("Answer", count=(Any, default)))
+
+
+def test_session_facts_follow_the_live_arguments_and_typed_answers(live: RegistrarSnapshot) -> None:
+    answers = {
+        "new_session": "success data data/name data/session_id state",
+        "save_session": "success data? data/session_id state? error? code? requested_session_id? active_session_id?",
+        "load_session": "success data? data/session_id error? state",
+        "delete_session": "success data? data/session_id error? state",
+        "list_sessions": "success data data/sessions data/sessions/*/session_id data/sessions/*/name data/sessions/*/version state",
+        "generate_yaml": "success data? error? validation? state",
+    }
+    assert {d["name"] for d in SESSION_TOOL_DEFS} == answers.keys()
+    for definition in SESSION_TOOL_DEFS:
+        name = definition["name"]
+        record = _record(live, name)
+        (fact,) = surface_facts(live, record)
+        assert fact.surface.member.path is EntryPath.MCP and fact.audited
+        assert json.loads(fact.arguments.json_text) == definition["parameters"]
+        assert fact.model_schema and json.loads(fact.model_schema.json_text) == SESSION_TOOL_MODELS[name].model_json_schema()
+        assert definition["description"] in fact.teaching
+        effect = SESSION_TOOL_EFFECTS[name]
+        assert fact.mutating is (effect.saved_sessions or effect.draft)
+        for projection in ("result", "mcp"):
+            keys = {
+                "/".join(leaf.path) + ("?" if leaf.presence is Presence.OPTIONAL else "")
+                for leaf in fact.result_leaves
+                if leaf.projection == projection
+            }
+            transport = {"content/*/type", "content/*/text", "isError"} if projection == "mcp" else set()
+            assert keys == set(answers[name].split()) | transport
+            (paths,) = (item.paths for item in fact.carried if item.projection == projection)
+            assert ("state", "nodes") in paths
+            assert (("validation", "errors", "*", "message") in paths) is (name == "generate_yaml")
+        assert compile_floor(record, eligibility_for(live, name), (fact,))
+
+
 def test_every_declared_write_has_facts_and_a_floor(live: RegistrarSnapshot) -> None:
     writes = {tool.name: tool for tool in _REGISTERED_TOOLS if isinstance(tool.response_contract, MutationResponseContract)}
     assert len(writes) == 23
@@ -255,7 +394,7 @@ def test_grammar_marker_is_wire_only_and_returned_reference_is_teaching(live: Re
 def test_unqualified_or_contradictory_record_cannot_produce_facts(live: RegistrarSnapshot) -> None:
     record = _record(live, "set_metadata")
     for invalid in (
-        _record(live, "list_sources"),
+        replace(record, tool=ToolId("list_sessions")),
         replace(record, registrar=Registrar.ASYNC),
         replace(record, kind=ToolKind.DISCOVERY),
         replace(record, members=record.members[1:]),
@@ -264,3 +403,45 @@ def test_unqualified_or_contradictory_record_cannot_produce_facts(live: Registra
             surface_facts(live, invalid)
     with pytest.raises(ValueError, match="web_strict"):
         surface_facts(replace(live, web_strict=live.web_strict[::-1]), record)
+
+
+def test_the_request_to_accept_a_proposal_brings_no_arguments() -> None:
+    assert accept_request_fields() == {"draft_hash"}
+    with pytest.raises(ValidationError):
+        AcceptProposalRequest.model_validate({"arguments": {"patch": {"name": "Another"}}})
+
+
+def test_an_accepted_proposal_owes_less_and_each_duty_is_owed_elsewhere(live: RegistrarSnapshot) -> None:
+    """Counted from the live tools. ``compile_floor`` refuses a duty that would be owed nowhere."""
+    stored, unsent = {}, {}
+    for name in live.proposal:
+        record, eligibility = _record(live, name), eligibility_for(live, name)
+        facts = surface_facts(live, record)
+        kept = {fact.stored for fact in facts if fact.surface.member.path is EntryPath.APPROVAL_REPLAY}
+        assert {fact.stored for fact in facts if fact.surface.member.path is not EntryPath.APPROVAL_REPLAY} == {None}
+        (stored[name],) = kept
+        cells = unsent_cells(record, eligibility, facts)
+        assert {cell.surface.member.path for cell in cells} <= {EntryPath.APPROVAL_REPLAY}
+        full = compile_floor(record, eligibility, tuple(replace(fact, stored=None) for fact in facts))
+        owed = compile_floor(record, eligibility, facts)
+        assert set(full) - set(owed) == set(cells) and len(cells) == len(set(cells))
+        unsent[name] = len(cells)
+    # Its proposal holds a prepared pipeline and not the call, and it has a commit of its own.
+    assert stored.pop("set_pipeline") is None and unsent.pop("set_pipeline") == 0
+    files = {name for name, call in stored.items() if call == StoredCall(draft_bound=False)}
+    assert files == {"update_blob", "delete_blob"}
+    assert {stored[name] for name in stored.keys() - files} == {StoredCall(draft_bound=True)}
+    assert len(stored) == 20 and all(unsent.values())
+
+
+@pytest.mark.parametrize("fields", [{"draft_hash", "arguments"}, set()], ids=["brings-more", "brings-nothing"])
+def test_a_request_of_another_form_takes_every_exemption_back(
+    live: RegistrarSnapshot, monkeypatch: pytest.MonkeyPatch, fields: set[str]
+) -> None:
+    record, eligibility = _record(live, "set_metadata"), eligibility_for(live, "set_metadata")
+    assert unsent_cells(record, eligibility, surface_facts(live, record))
+    monkeypatch.setattr(facts_module, "accept_request_fields", lambda: frozenset(fields))
+    changed = surface_facts(live, record)
+    assert unsent_cells(record, eligibility, changed) == ()
+    owed = {cell.scenario for cell in compile_floor(record, eligibility, changed) if cell.surface.lifecycle is Lifecycle.ACCEPT}
+    assert {Scenario.CONSTRAINT, Scenario.TEACHING} < owed and Scenario.STORED_CALL not in owed

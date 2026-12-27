@@ -16,6 +16,7 @@ from elspeth.web.composer.tool_dictionary.owners import Registrar, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     Binding,
     ClaimRef,
+    Exemption,
     FloorAssessment,
     InventoryRecord,
     ProofCell,
@@ -52,6 +53,12 @@ MANDATORY_FLOOR = MappingProxyType(
         (Registrar.PLANNER_CONTROL, None): _COMMON,
     }
 )
+
+
+# What only a call can show that a model wrote: arguments that break a rule, taught sentences and widened arguments.
+_SENT = frozenset({Scenario.CONSTRAINT, Scenario.TEACHING, Scenario.WIDENING})
+# The paths on which a model sends the call.
+_MODEL_PATHS = frozenset({EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP})
 
 
 NEVER_ABSENT = "never absent"
@@ -98,6 +105,16 @@ class CarriedEnvelope:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredCall:
+    """The surface runs a call that was stored when a model sent it. Its caller cannot give it any arguments.
+
+    ``draft_bound`` says that the call runs only on the draft that it was made for. The other calls change a stored file.
+    """
+
+    draft_bound: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SurfaceFacts:
     """Resolved owner inputs for one tool on one executable surface. Never populated from the reviewed cases."""
 
@@ -114,6 +131,7 @@ class SurfaceFacts:
     model_schema: SchemaDocument | None = None
     wire_schema: SchemaDocument | None = None
     widenings: tuple[str, ...] = ()
+    stored: StoredCall | None = None
 
 
 def _constraint_paths(document: SchemaDocument, layer: str) -> Iterator[tuple[str, ...]]:
@@ -203,10 +221,66 @@ def _obligations(facts: SurfaceFacts, record: InventoryRecord) -> Iterator[tuple
         yield RequirementKind.TEACHING, Scenario.TEACHING, (span,)
     for address in facts.widenings:
         yield RequirementKind.WIDENING, Scenario.WIDENING, (address,)
+    if facts.stored is not None:
+        yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call",)
+        yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call after a restart",)
+        if not facts.stored.draft_bound:
+            yield RequirementKind.EFFECTS, Scenario.STORED_CALL, ("another draft",)
+        moved = ("another draft",) if facts.stored.draft_bound else ("another file", "no file")
+        for change in ("refused arguments", *moved):
+            yield RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, (change,)
+        for part in ("proposal", "creation event"):
+            yield RequirementKind.REFUSAL, Scenario.STORED_DAMAGE, (part,)
+
+
+def unsent_cells(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> tuple[ProofCell, ...]:
+    """The obligations that do not apply where a stored call runs, because no model sends it there.
+
+    Each of them is owed on a surface where a model sends the call. One that would be owed nowhere is an error.
+    """
+    return tuple(item.duty for item in partition_floor(record, eligibility, facts)[1])
 
 
 def compile_floor(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> tuple[ProofCell, ...]:
     """Expand obligations for the actual surface matrix before considering reviewed claims."""
+    return partition_floor(record, eligibility, facts)[0]
+
+
+def partition_floor(
+    record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]
+) -> tuple[tuple[ProofCell, ...], tuple[Exemption, ...]]:
+    """The obligations of a tool, and those that do not apply where nobody sends the call."""
+    cells = _every_cell(record, eligibility, facts)
+    stored = {fact.surface for fact in facts if fact.stored is not None}
+    if not stored:
+        return cells, ()
+    if any(surface.member.path is not EntryPath.APPROVAL_REPLAY for surface in stored):
+        raise ValueError(f"only approval replay can run a stored call: {record.tool.value}")
+    unsent = tuple(cell for cell in cells if cell.surface in stored and cell.scenario in _SENT)
+    sent = {
+        (cell.kind, cell.scenario, cell.subject): cell
+        for cell in cells
+        if cell.surface.member.path in _MODEL_PATHS and cell.scenario in _SENT
+    }
+    nowhere = sorted({"/".join((cell.scenario, *cell.subject)) for cell in unsent if (cell.kind, cell.scenario, cell.subject) not in sent})
+    if nowhere:
+        raise ValueError(f"obligations that no surface owes: {record.tool.value}: {len(nowhere)}: {nowhere[:3]}")
+    replacements = {
+        surface: tuple(
+            c
+            for c in cells
+            if c.surface == surface and c.scenario in (Scenario.STORED_CALL, Scenario.STORED_REFUSAL, Scenario.STORED_DAMAGE)
+        )
+        for surface in stored
+    }
+    if not all(replacements.values()):
+        raise ValueError(f"no replacement for a stored call: {record.tool.value}")
+    exemptions = tuple(Exemption(c, sent[c.kind, c.scenario, c.subject], replacements[c.surface]) for c in unsent)
+    left_out = frozenset(unsent)
+    return tuple(cell for cell in cells if cell not in left_out), exemptions
+
+
+def _every_cell(record: InventoryRecord, eligibility: ToolEligibility, facts: tuple[SurfaceFacts, ...]) -> tuple[ProofCell, ...]:
     key = (record.registrar, record.kind)
     if key not in MANDATORY_FLOOR:
         raise ValueError("unsupported registrar and tool kind")
@@ -269,7 +343,7 @@ def assess_floor(
     ``reviewed`` holds what the claims add to the floor, on every surface where they add it. The caller derives it from
     the rules and the surfaces, never from the runs at hand. A binding can meet such a cell and cannot bring one along.
     """
-    floor = compile_floor(record, eligibility, facts)
+    floor, unsent = partition_floor(record, eligibility, facts)
     if any(claim.namespace != record.tool for claim in record.claims) or any(
         claim.namespace is not SharedNamespace.SHARED for claim in shared_claims
     ):
@@ -348,4 +422,5 @@ def assess_floor(
         tuple(claim for claim in claims if claim in outstanding),
         divergent,
         shared_framing,
+        unsent,
     )

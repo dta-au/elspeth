@@ -26,6 +26,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     CaseRef,
     ClaimRef,
     DivergenceWitness,
+    Exemption,
     FloorAssessment,
     InventoryRecord,
     InventoryVerdict,
@@ -313,4 +314,6 @@ def test_g13_an_assessment_has_no_verdict_field_to_set() -> None:
         "outstanding",
         "divergent",
         "shared_framing",
+        "unsent",
     }
+    assert {field.name for field in fields(Exemption)} == {"duty", "retained", "replacements"}

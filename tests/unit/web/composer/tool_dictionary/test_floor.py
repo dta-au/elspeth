@@ -18,9 +18,18 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceKey,
     ToolEligibility,
 )
-from elspeth.web.composer.tool_dictionary.floor import MANDATORY_FLOOR, CarriedEnvelope, Presence, ResultLeaf, SurfaceFacts, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import (
+    MANDATORY_FLOOR,
+    CarriedEnvelope,
+    Presence,
+    ResultLeaf,
+    StoredCall,
+    SurfaceFacts,
+    compile_floor,
+    unsent_cells,
+)
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, Registrar, SymbolRef, ToolId
-from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryRecord, RequirementKind, Scenario, SchemaDocument
+from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryRecord, ProofCell, RequirementKind, Scenario, SchemaDocument
 from elspeth.web.composer.tools.declarations import ToolKind
 
 _OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "execute_tool"))
@@ -211,3 +220,71 @@ def test_f1_listing_is_a_reach_check_not_an_executable_member() -> None:
         compile_floor(_RECORD, ToolEligibility((listed,)), ())
     cells = compile_floor(_RECORD, ToolEligibility((listed, _ROW)), (_FACTS,))
     assert [cell.kind for cell in cells if cell.capability is SurfaceCapability.LISTED] == [RequirementKind.REACH]
+
+
+_MCP = replace(_DIRECT, member=EntryMember(EntryPath.MCP, None), admission=AdmissionMode.ADAPTER, carrier=Carrier.MCP_CALL)
+_REPLAY = replace(
+    _DIRECT,
+    member=EntryMember(EntryPath.APPROVAL_REPLAY, None),
+    admission=AdmissionMode.ADAPTER,
+    lifecycle=Lifecycle.ACCEPT,
+    carrier=Carrier.AUDITED,
+)
+_BOTH = ToolEligibility((replace(_ROW, surface=_MCP), replace(_ROW, surface=_REPLAY, capability=SurfaceCapability.REPLAYABLE)))
+_TWO = replace(_RECORD, kind=ToolKind.MUTATION, members=_BOTH.members)
+_SENDS = replace(_FACTS, surface=_MCP, mutating=True)
+_RUNS_STORED = replace(_SENDS, surface=_REPLAY, stored=StoredCall(draft_bound=True))
+_ONLY_SENT = {Scenario.CONSTRAINT, Scenario.TEACHING, Scenario.WIDENING}
+
+
+def _on(cells: tuple[ProofCell, ...], surface: SurfaceKey) -> set[tuple[RequirementKind, Scenario, tuple[str, ...]]]:
+    return {(cell.kind, cell.scenario, cell.subject) for cell in cells if cell.surface == surface}
+
+
+def test_a_stored_call_owes_what_no_model_sends_nowhere_but_where_it_is_sent() -> None:
+    facts = (_SENDS, _RUNS_STORED)
+    whole = compile_floor(_TWO, _BOTH, (_SENDS, replace(_RUNS_STORED, stored=None)))
+    assert unsent_cells(_TWO, _BOTH, (_SENDS, replace(_RUNS_STORED, stored=None))) == ()
+    owed, unsent = compile_floor(_TWO, _BOTH, facts), unsent_cells(_TWO, _BOTH, facts)
+    assert {cell.surface for cell in unsent} == {_REPLAY} and {cell.scenario for cell in unsent} == _ONLY_SENT
+    # Nothing falls between the two: what is no longer owed is listed, and the surface that a model reaches keeps all of it.
+    assert not set(owed) & set(unsent) and set(whole) <= set(owed) | set(unsent)
+    assert _on(owed, _MCP) == _on(whole, _MCP) >= _on(unsent, _REPLAY)
+    assert _on(owed, _REPLAY) - _on(whole, _REPLAY) == {
+        (RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call",)),
+        (RequirementKind.EFFECTS, Scenario.STORED_CALL, ("the same call after a restart",)),
+        (RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, ("refused arguments",)),
+        (RequirementKind.REFUSAL, Scenario.STORED_REFUSAL, ("another draft",)),
+        (RequirementKind.REFUSAL, Scenario.STORED_DAMAGE, ("proposal",)),
+        (RequirementKind.REFUSAL, Scenario.STORED_DAMAGE, ("creation event",)),
+    }
+
+
+def test_a_stored_change_of_a_file_owes_what_happens_when_the_file_moved_on() -> None:
+    cells = compile_floor(_TWO, _BOTH, (_SENDS, replace(_RUNS_STORED, stored=StoredCall(draft_bound=False))))
+    changes = {cell.subject for cell in cells if cell.scenario is Scenario.STORED_REFUSAL}
+    assert changes == {("refused arguments",), ("another file",), ("no file",)}
+    assert ("another draft",) in {cell.subject for cell in cells if cell.scenario is Scenario.STORED_CALL}
+
+
+@pytest.mark.parametrize(
+    "lost",
+    [
+        replace(_SENDS, teaching=("description",)),
+        replace(_SENDS, widenings=()),
+        replace(_SENDS, arguments=SchemaDocument(_OWNER, '{"type":"object","additionalProperties":false}')),
+        replace(_SENDS, stored=StoredCall(draft_bound=True)),
+    ],
+    ids=["teaching", "widening", "constraint", "sent-is-stored"],
+)
+def test_a_duty_that_no_surface_owes_is_an_error(lost: SurfaceFacts) -> None:
+    """The surface that a model reaches lost one duty. The stored call may not take the last place of it away."""
+    message = "only approval replay" if lost.stored else "obligations that no surface owes: synthetic"
+    with pytest.raises(ValueError, match=message):
+        compile_floor(_TWO, _BOTH, (lost, _RUNS_STORED))
+
+
+def test_a_plain_python_call_is_no_place_where_a_model_sends_the_call() -> None:
+    eligibility = ToolEligibility((_ROW, _BOTH.rows[1]))
+    with pytest.raises(ValueError, match="obligations that no surface owes"):
+        compile_floor(replace(_TWO, members=eligibility.members), eligibility, (replace(_FACTS, mutating=True), _RUNS_STORED))

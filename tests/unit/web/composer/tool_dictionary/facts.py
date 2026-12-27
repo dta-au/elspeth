@@ -3,12 +3,31 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from dataclasses import fields
-from typing import Any, get_args, get_origin, get_type_hints, is_typeddict
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import fields, is_dataclass
+from types import NoneType, UnionType
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    NotRequired,
+    ReadOnly,
+    Required,
+    TypeAliasType,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+    is_typeddict,
+)
 
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, JsonValue
 from scripts.cicd.composer_teaching import teaching_blocks
 
+from elspeth.composer_mcp.server import SESSION_TOOL_RESPONSES
+from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS, SESSION_TOOL_EFFECTS, SESSION_TOOL_MODELS
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.freeze import deep_thaw
@@ -17,6 +36,7 @@ from elspeth.web.composer.pipeline_planner import _tool_information_keys, planne
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
+from elspeth.web.composer.response_contracts import ResponseContract, SelectedResponseContract
 from elspeth.web.composer.tool_batch import _ProposalPayload
 from elspeth.web.composer.tool_dictionary import owners
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
@@ -30,20 +50,26 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     SurfaceKey,
     eligibility_for,
 )
-from elspeth.web.composer.tool_dictionary.floor import CarriedEnvelope, Presence, ResultLeaf, SurfaceFacts
+from elspeth.web.composer.tool_dictionary.floor import CarriedEnvelope, Presence, ResultLeaf, StoredCall, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import InventoryRecord, SchemaDocument
 from elspeth.web.composer.tools._common import ToolResultPayload
 from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES
+from elspeth.web.composer.tools._generation_schema_response import SchemaSecretRequirementWire
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME, should_augment_with_plugin_schemas
 from elspeth.web.composer.tools.declarations import ToolDeclaration, ToolKind
-from elspeth.web.composer.tools.discovery import is_cacheable_discovery_tool
-from elspeth.web.composer.tools.generation import EXPRESSION_GRAMMAR_RESPONSE_CONTRACT, ExpressionGrammarResponse, get_expression_grammar
+from elspeth.web.composer.tools.discovery import is_blob_store_only_mutation_tool, is_cacheable_discovery_tool
+from elspeth.web.composer.tools.generation import EXPRESSION_GRAMMAR_RESPONSE_CONTRACT, get_expression_grammar
 from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
-from elspeth.web.composer.tools.prompt_target_responses import PROMPT_TARGETS_RESPONSE_CONTRACT, PromptTargetsResponse
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, StripNull
+from elspeth.web.sessions.routes.composer import proposals
 from elspeth.web.sessions.schemas import CompositionProposalResponse
 
 type _Path = tuple[str, ...]
+_MCP_TRANSPORT = (("isError",), ("content", "*", "type"), ("content", "*", "text"))
+
+# The planner names the information of a call by its arguments. Only the reads of one file need an argument for that, and
+# the others do not look at it.
+_ANY_READ = ReceivedToolArguments({"blob_id": "00000000-0000-4000-8000-000000000001"})
 
 
 def _payload_paths(schema: type, prefix: _Path = ()) -> Iterator[_Path]:
@@ -137,9 +163,90 @@ def _either(variants: list[dict[_Path, Presence]]) -> dict[_Path, Presence]:
     return joined
 
 
+# The inventory module imports this type only for the type checker, because its owner imports the inventory module.
+_IMPORTED_FOR_CHECKING = {"SchemaSecretRequirementWire": SchemaSecretRequirementWire}
+
+
+def _below(paths: dict[_Path, Presence], *way: str) -> dict[_Path, Presence]:
+    return {(*way, *path): presence for path, presence in paths.items()}
+
+
+def _is_union(kind: Any) -> bool:
+    return get_origin(kind) in (Union, UnionType)
+
+
+def _can_be_null(kind: Any) -> bool:
+    """Whether a value of this type can be null. Plain JSON can, and a caller cannot tell null from a missing key."""
+    if isinstance(kind, TypeAliasType):
+        return kind is JsonValue or _can_be_null(kind.__value__)
+    if get_origin(kind) in (Annotated, Required, NotRequired, ReadOnly):
+        return _can_be_null(get_args(kind)[0])
+    if get_origin(kind) is Literal:
+        return None in get_args(kind)
+    return kind in (None, NoneType, Any, object) or (_is_union(kind) and any(_can_be_null(branch) for branch in get_args(kind)))
+
+
+def _shape(kind: Any, active: AbstractSet[Any] = frozenset()) -> dict[_Path, Presence]:
+    """The positions below a value of one owned type. Nobody promises what plain JSON contains, so it has none."""
+    if isinstance(kind, TypeAliasType):
+        return {} if kind is JsonValue else _shape(kind.__value__, active)
+    origin, inner = get_origin(kind), get_args(kind)
+    if origin in (Annotated, Required, NotRequired, ReadOnly):
+        return _shape(inner[0], active)
+    if _is_union(kind):
+        return _either([_shape(branch, active) for branch in inner if branch is not NoneType])
+    if origin is Literal:
+        return {}
+    if origin in (list, dict, frozenset, Mapping, Sequence):
+        return _below(_shape(inner[-1], active), "*")
+    if origin is tuple:
+        return _below(_either([_shape(member, active) for member in inner if member is not Ellipsis]), "*")
+    if not isinstance(kind, type) or kind in active:
+        raise ValueError(f"unsupported response type: {kind}")
+    found: dict[_Path, Presence] = {}
+    for key, hint, always in _members(kind):
+        found[(key,)] = Presence.ALWAYS if always and not _can_be_null(hint) else Presence.OPTIONAL
+        found.update(_below(_shape(hint, {*active, kind}), key))
+    return found
+
+
+def _members(kind: Any) -> Iterator[tuple[str, Any, bool]]:
+    """The keys of an owned record as a caller reads them, each with its type and whether it is always written."""
+    if not (issubclass(kind, BaseModel) or is_typeddict(kind) or is_dataclass(kind)):
+        return
+    hints = get_type_hints(kind, localns=_IMPORTED_FOR_CHECKING, include_extras=True)
+    if issubclass(kind, BaseModel):
+        for name, field in kind.model_fields.items():
+            if not field.is_required() and field.get_default(call_default_factory=True) is not None:
+                raise ValueError(f"unsupported response default: {name}")
+            yield field.alias or name, hints[name], field.is_required()
+    elif is_typeddict(kind):
+        for key, hint in hints.items():
+            # The class itself knows only its own totality. What stands around one type is not resolved there.
+            stated = get_origin(hint)
+            yield key, hint, stated is Required or (stated is not NotRequired and key in kind.__required_keys__)
+    else:
+        # The writer of an owned record writes all of it.
+        for field in fields(kind):
+            yield field.name, hints[field.name], True
+
+
+def _answer_type(contract: ResponseContract) -> Any:
+    """The type of what the last step writes for a caller. If that is plain JSON, the owned value that it writes."""
+    if isinstance(contract, SelectedResponseContract):
+        written = get_type_hints(contract.encode).get("return", JsonValue)
+        return get_type_hints(contract.parse)["return"] if written is JsonValue else written
+    written = get_type_hints(get_type_hints(contract.admit)["return"].to_wire)["return"]
+    if written is JsonValue:
+        raise ValueError("no qualified response owner")
+    return written
+
+
 def _data_leaves(tool: ToolDeclaration) -> dict[_Path, Presence]:
     """The tool's own positions below ``data``, and ``data`` itself."""
     contract = tool.response_contract
+    if contract is None:
+        raise ValueError(f"{tool.name}: no qualified response owner")
     if isinstance(contract, MutationResponseContract):
         success = _either([_presence(model.model_json_schema()) for model in contract.success])
         failure = _either([_presence(model.model_json_schema()) for model in contract.failure])
@@ -149,12 +256,9 @@ def _data_leaves(tool: ToolDeclaration) -> dict[_Path, Presence]:
         if not contract.success and not contract.failure:
             root = Presence.NEVER
         own = {**success, **extra}
-    elif tool.name == "inspect_prompt_targets" and contract is PROMPT_TARGETS_RESPONSE_CONTRACT:
-        own, root = _presence(PromptTargetsResponse.model_json_schema()), Presence.ALWAYS
-    elif tool.name == "get_expression_grammar" and contract is EXPRESSION_GRAMMAR_RESPONSE_CONTRACT:
-        own, root = {(field.name,): Presence.ALWAYS for field in fields(ExpressionGrammarResponse)}, Presence.ALWAYS
     else:
-        raise ValueError(f"{tool.name}: no qualified response owner")
+        # A read always answers with data. The type says what is in it, and no recording may show anything else.
+        own, root = _shape(_answer_type(contract)), Presence.ALWAYS
     return {("data",): root, **{("data", *path): presence for path, presence in own.items()}}
 
 
@@ -214,8 +318,7 @@ def _result_leaves(
         carried.append(CarriedEnvelope(path.value, _nested_on_wire(envelope)))
     elif path is EntryPath.MCP:
         # _dispatch_tool adds state. The SDK adds a text block and independent operation flag.
-        transport: tuple[_Path, ...] = (("state",), ("isError",), ("content", "*", "type"), ("content", "*", "text"))
-        projections["mcp"] = {**result, **dict.fromkeys(transport, Presence.ALWAYS)}
+        projections["mcp"] = {**result, **dict.fromkeys((("state",), *_MCP_TRANSPORT), Presence.ALWAYS)}
         carried.append(CarriedEnvelope("mcp", (*_nested_on_wire(ToolResultPayload), *_payload_paths(CompositionStatePayload, ("state",)))))
     elif path is EntryPath.APPROVAL_REPLAY:
         response = _presence(CompositionProposalResponse.model_json_schema())
@@ -232,20 +335,92 @@ def _all_optional(schema: dict[str, Any], layer: str) -> Iterator[str]:
             yield f"{layer}:/properties/{'/properties/'.join(path)}:all-optional"
 
 
+def _session_facts(record: InventoryRecord, surface: SurfaceKey) -> SurfaceFacts:
+    name = record.tool.value
+    (definition,) = (item for item in SESSION_TOOL_DEFS if item["name"] == name)
+    owner = owners.mcp_session_parser_ref(name)
+    semantic = deep_thaw(definition["parameters"])
+    model = SESSION_TOOL_MODELS[name].model_json_schema()
+    effect = SESSION_TOOL_EFFECTS[name]
+    answer = _either([_shape(response) for response in SESSION_TOOL_RESPONSES[name]])
+    nested = tuple(path for path in answer if len(path) > 1 and path[0] != "data")
+    leaves = tuple(
+        ResultLeaf(projection, path, presence)
+        for projection in ("result", "mcp")
+        for path, presence in answer.items()
+        if path not in nested
+    )
+    return SurfaceFacts(
+        tool=record.tool,
+        surface=surface,
+        arguments=SchemaDocument(owner, json.dumps(semantic)),
+        model_schema=SchemaDocument(owner, json.dumps(model)),
+        result_leaves=(*leaves, *(ResultLeaf("mcp", path, Presence.ALWAYS) for path in _MCP_TRANSPORT)),
+        carried=tuple(CarriedEnvelope(projection, nested) for projection in ("result", "mcp")),
+        teaching=(definition["description"], *(child["description"] for _, child in _properties(semantic) if "description" in child)),
+        audited=True,
+        cacheable=False,
+        credit_bearing=False,
+        mutating=effect.saved_sessions or effect.draft,
+        widenings=(*_all_optional(semantic, "semantic"), *_all_optional(model, "model")),
+    )
+
+
+def accept_request_fields() -> frozenset[str]:
+    """All that a user's request to accept a proposal can bring beside its address, as the live route reads it."""
+    (route,) = (
+        route
+        for route in proposals.router.routes
+        if isinstance(route, APIRoute) and route.path.endswith("/proposals/{proposal_id}/accept") and "POST" in route.methods
+    )
+    asked = route.dependant
+    found = {field.name for fields in (asked.query_params, asked.header_params, asked.cookie_params) for field in fields}
+    for body in asked.body_params:
+        annotation = body.field_info.annotation
+        for model in get_args(annotation) or (annotation,):
+            if model is NoneType:
+                continue
+            if not isinstance(model, type) or not issubclass(model, BaseModel):
+                raise ValueError(f"the request to accept a proposal has a body of an unknown form: {model}")
+            found |= model.model_fields.keys()
+    return frozenset(found)
+
+
+def _stored_call(surface: SurfaceKey, name: str, eligible: AbstractSet[EntryPath]) -> StoredCall | None:
+    """Whether the surface runs a call that a proposal stores, and nothing that its caller brings.
+
+    A tool with a commit of its own stores a prepared pipeline instead of the call, and another function runs it. If the
+    request to accept a proposal ever brings more than the hash of a draft, no surface has a stored call, and each tool
+    owes there what it owes wherever a model sends the call.
+    """
+    if surface.member.path is not EntryPath.APPROVAL_REPLAY or EntryPath.CANONICAL_COMMIT in eligible:
+        return None
+    if accept_request_fields() != {"draft_hash"}:
+        return None
+    return StoredCall(draft_bound=not is_blob_store_only_mutation_tool(name))
+
+
 def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple[SurfaceFacts, ...]:
     """Resolve all executable rows of one qualified tool. Claims cannot supply any facts."""
     name = record.tool.value
     origins = snapshot.origins()
-    if name not in _DECLARATIONS_BY_NAME or name not in origins:
+    if name not in origins:
+        raise ValueError(f"{name}: no qualified declaration")
+    eligibility = eligibility_for(snapshot, name)
+    if origins[name] is not record.registrar or record.members != eligibility.members:
+        raise ValueError(f"{name}: contradictory inventory record")
+    if record.registrar is owners.Registrar.MCP_MANAGEMENT and record.kind is None:
+        (surface,) = (
+            row.surface for row in eligibility.rows if row.reach is Reach.ELIGIBLE and row.capability is SurfaceCapability.CALLABLE
+        )
+        return (_session_facts(record, surface),)
+    if name not in _DECLARATIONS_BY_NAME:
         raise ValueError(f"{name}: no qualified declaration")
     tool = _DECLARATIONS_BY_NAME[name]
-    eligibility = eligibility_for(snapshot, name)
     if (
         record.registrar is not owners.Registrar.DECLARED
-        or origins[name] is not record.registrar
         or record.kind is not tool.kind
         or dict(snapshot.declared_kinds)[name] is not tool.kind
-        or record.members != eligibility.members
     ):
         raise ValueError(f"{name}: contradictory inventory record")
     data = _data_leaves(tool)
@@ -262,6 +437,7 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
         # The blank line after a scope marker is a block of its own. It teaches nothing.
         if block.text.strip() and (any(scope.tool == name for scope in block.scopes) if block.scopes else block.implicit_tool == name)
     )
+    eligible = {row.surface.member.path for row in eligibility.rows if row.reach is Reach.ELIGIBLE}
     facts: list[SurfaceFacts] = []
     for row in eligibility.rows:
         if row.reach is not Reach.ELIGIBLE or row.capability not in (
@@ -304,9 +480,10 @@ def surface_facts(snapshot: RegistrarSnapshot, record: InventoryRecord) -> tuple
                 teaching=tuple(dict.fromkeys(teaching)),
                 audited=surface.carrier is not Carrier.DIRECT,
                 cacheable=path is EntryPath.WEB and is_cacheable_discovery_tool(name),
-                credit_bearing=path is EntryPath.PLANNER and bool(_tool_information_keys(name, ReceivedToolArguments({}))),
+                credit_bearing=path is EntryPath.PLANNER and bool(_tool_information_keys(name, _ANY_READ)),
                 mutating=name in _ALL_MUTATION_TOOL_NAMES,
                 widenings=tuple(addresses),
+                stored=_stored_call(surface, name, eligible),
             )
         )
     return tuple(facts)

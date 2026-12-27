@@ -88,7 +88,7 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
     assert "orphan" in capsys.readouterr().err
     orphan.unlink()
     assert main(args) == 0
-    # A file of an older form is no crash of the check. The message names the file, the call and the field.
+    # A malformed recording must identify the file, call and field.
     recorded = repo / WITNESS_ROOT / "get_expression_grammar/read.json"
     whole = recorded.read_text(encoding="utf-8")
     for part, field, change in (("resources", "changed", "is missing"), ("wire", "sent_at", "is unknown"), ("", "evidence", "is missing")):
@@ -137,11 +137,11 @@ def test_dictionary_command_checks_the_index_and_approved_cases(
 
 
 def test_the_dictionary_is_complete_only_with_every_tool_and_without_an_open_question() -> None:
-    assert completeness(55, 55, 0, 0) == "shared_questions=0 out_of_reach=0 complete=yes"
-    assert completeness(55, 55, 1, 0) == "shared_questions=1 out_of_reach=0 complete=no"
-    assert completeness(54, 55, 0, 0) == "shared_questions=0 out_of_reach=0 complete=no"
-    # What was only read stays in sight, also when nothing is owed any more.
-    assert completeness(55, 55, 0, 7) == "shared_questions=0 out_of_reach=7 complete=yes"
+    assert completeness(55, 55, 0, 0, 0) == "shared_questions=0 out_of_reach=0 not_sent=0 complete=yes"
+    assert completeness(55, 55, 1, 0, 0) == "shared_questions=1 out_of_reach=0 not_sent=0 complete=no"
+    assert completeness(54, 55, 0, 0, 0) == "shared_questions=0 out_of_reach=0 not_sent=0 complete=no"
+    assert completeness(55, 55, 0, 7, 0) == "shared_questions=0 out_of_reach=7 not_sent=0 complete=yes"
+    assert completeness(55, 55, 0, 0, 19) == "shared_questions=0 out_of_reach=0 not_sent=19 complete=yes"
 
 
 def _with_question(shared: str, rule: str, qualname: str) -> str:
@@ -168,7 +168,7 @@ def test_dictionary_command_counts_an_open_shared_question_and_keeps_the_tool_ve
     args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
     assert main(args) == 0
     before = capsys.readouterr().out
-    (count,) = re.findall(r"^shared_questions=(\d+) out_of_reach=5 complete=no$", before, re.M)
+    (count,) = re.findall(r"^shared_questions=(\d+) out_of_reach=5 not_sent=622 complete=no$", before, re.M)
 
     def ask(rule: str, qualname: str) -> None:
         shared.write_text(_with_question(whole, rule, qualname), encoding="utf-8")
@@ -178,7 +178,7 @@ def test_dictionary_command_counts_an_open_shared_question_and_keeps_the_tool_ve
     assert "differs from the live tools" in capsys.readouterr().err
     assert main([*args, "--write-page"]) == 0
     after = capsys.readouterr().out
-    assert f"\nshared_questions={int(count) + 1} out_of_reach=5 complete=no\n" in after
+    assert f"\nshared_questions={int(count) + 1} out_of_reach=5 not_sent=622 complete=no\n" in after
     # No tool loses its verdict by it, and the page shows the question.
     assert re.findall(r"^tools=.*$", after, re.M) == re.findall(r"^tools=.*$", before, re.M)
     assert "- `turn.asked_here`: Is it asked here?\n" in public.read_text(encoding="utf-8")
@@ -207,7 +207,7 @@ def test_dictionary_command_counts_what_was_only_read(
     assert main(args) == 1
     assert "differs from the live tools" in capsys.readouterr().err
     assert main([*args, "--write-page"]) == 0
-    assert re.search(r"^shared_questions=\d+ out_of_reach=2 complete=no$", capsys.readouterr().out, re.M)
+    assert re.search(r"^shared_questions=\d+ out_of_reach=2 not_sent=622 complete=no$", capsys.readouterr().out, re.M)
     assert "- `list_blobs`, `planner`: It has a session.\n" in public.read_text(encoding="utf-8")
 
 
