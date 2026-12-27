@@ -16436,6 +16436,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # A node state requires the column of the attempt its claim began with. No admission or stamp change.
     # A run at work asks for a busy write lock as long as it is held, and engines probe a silent
     # server. Locked EMPTY admission, occupancy and stamping are unchanged.
+    # run_sources.cut_short_error_id joins the required entries with its foreign key and its check.
+    # Those three entries are the whole difference; admission and stamping are unchanged.
     "src/elspeth/core/landscape/database.py": "87565fc2b8098ee0b91c4c9a5a982a15eb0a8e35e68e527d638f5151c9dd2acc",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
@@ -18564,7 +18566,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # Four indexes join _REQUIRED_INDEXES: empty groups, waiting sink rows, held rows and
     # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
-    # node_states.claim_first_attempt joins _REQUIRED_COLUMNS. That one entry is the whole difference.
+    # node_states.claim_first_attempt joins _REQUIRED_COLUMNS.
+    # run_sources.cut_short_error_id joins the required entries with its foreign key and its check.
+    # Those three entries are the whole difference; admission and stamping are unchanged.
     "src/elspeth/core/landscape/database.py": "e50caa81d6f8afcad69db9d0670d06657604ceaa287b54d19bda29f22f54cfdc",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route

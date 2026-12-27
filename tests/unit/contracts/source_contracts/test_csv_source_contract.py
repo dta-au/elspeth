@@ -100,8 +100,10 @@ class TestCSVSourceContract(SourceContractPropertyTestBase):
 
         Note: After the csv.reader refactor, empty files are handled
         gracefully by detecting StopIteration on the first next() call
-        (no headers available). No schema contract or validation error is
-        fabricated because there is no header or row payload to audit.
+        (no headers available). No validation error is recorded because there
+        is no header or row payload to audit. The schema contract is the
+        configured one, locked and without fields: a resume of a run with
+        several sources needs a contract for each of them.
         """
         empty_file = tmp_path / "empty.csv"
         empty_file.write_text("")
@@ -129,7 +131,9 @@ class TestCSVSourceContract(SourceContractPropertyTestBase):
 
         rows = list(source.load(ctx))
         assert rows == []
-        assert source.get_schema_contract() is None
+        contract = source.get_schema_contract()
+        assert contract is not None
+        assert (contract.mode, contract.fields, contract.locked) == ("OBSERVED", (), True)
         assert source.get_field_resolution() is None
         assert setup.factory.data_flow.get_validation_errors_for_run(setup.run_id) == []
 
