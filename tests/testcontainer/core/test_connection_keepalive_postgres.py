@@ -1,4 +1,4 @@
-"""Both ends of a Landscape connection probe a silent peer, and nothing about that can prevent a connection."""
+"""Both ends of Landscape and session connections probe a silent peer."""
 
 import socket
 import threading
@@ -17,6 +17,7 @@ from elspeth.core.landscape.connection_keepalive import (
 )
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.held_locks import RunLockWaits
+from elspeth.web.sessions.engine import create_session_engine
 
 pytestmark = pytest.mark.testcontainer
 
@@ -93,6 +94,12 @@ def test_the_connection_that_looks_for_the_waits_of_a_run_is_probed_too(url: URL
             watch = waits._server
             assert watch is not None
             assert _both_ends(watch._looks) == (_OURS, _OURS)
+
+
+def test_a_session_connection_is_probed_from_both_ends(url: URL) -> None:
+    assert _system(url) != _OURS
+    engine = create_session_engine(url.render_as_string(hide_password=False))
+    assert _both_ends(engine) == (_OURS, _OURS)
 
 
 @pytest.mark.parametrize(

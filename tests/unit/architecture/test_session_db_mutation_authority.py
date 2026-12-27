@@ -5734,8 +5734,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="create_session_engine",
         table="<sessions-write-connection>",
         operation="write_connection",
-        # Filename checks precede startup. The connection still stays in its with block for PRAGMA readback.
-        fingerprint="03901c733128cdd2",
+        # PostgreSQL installs keepalives before returning. Only SQLite opens the contained PRAGMA probe.
+        fingerprint="5f630db0d6ae65a7",
         ordinal=1,
         authority=None,
         connection_escape=False,

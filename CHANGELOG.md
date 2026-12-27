@@ -1372,6 +1372,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Both ends of a PostgreSQL connection to the Landscape database notice after
   about a minute that the machine at the other end is gone. Keepalive values in
   the database URL win.
+- PostgreSQL connections to the session database use the same keepalives as Landscape.
 - A follower no longer leaves its run while a transaction holds the leader's
   seat, and a leader no longer evicts a follower for beats that could not be
   answered while the leader's own were not answered either. A follower that is

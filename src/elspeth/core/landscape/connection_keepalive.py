@@ -16,6 +16,8 @@ from sqlalchemy import Engine, event
 # An idle connection is given up after 30 + 3 x 10 = 60 seconds without any
 # answer. That is shorter than the 80 seconds of the run liveness window, so
 # the lock of a holder that is gone is free before its run may be taken over.
+# The session store uses the same probes because its default 30-second
+# operation lease can expire while a transaction still holds the session lock.
 # A network that is away for less than about 50 seconds does no harm.
 KEEPALIVE_IDLE_SECONDS = 30
 KEEPALIVE_INTERVAL_SECONDS = 10
