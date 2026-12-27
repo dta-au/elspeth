@@ -3181,6 +3181,22 @@ def _source_schema_mode(source: SourceSpec) -> str | None:
     return mode.strip().lower()
 
 
+@trust_boundary(
+    tier=3,
+    source="CSV-source 'encoding' option from external / LLM-authored composer source options",
+    source_param="source",
+    suppresses=("R5",),
+    invariant="raises ValueError when 'encoding' is present but not a string; never coerces",
+    test_ref="tests/unit/web/composer/test_generation_source_option_boundaries.py::test_csv_source_encoding_rejects_non_string",
+    test_fingerprint="ec6ee4fdc8d51d3f5183e1b93e0b6d2b2a8db37aec294b222b81e6f1e5f4cf82",
+)
+def _csv_source_encoding(source: SourceSpec) -> str:
+    encoding = source.options["encoding"] if "encoding" in source.options else "utf-8"
+    if not isinstance(encoding, str):
+        raise ValueError("CSV source encoding must be a string")
+    return encoding
+
+
 def _row_field_name(node: ast.AST) -> str | None:
     match node:
         case ast.Subscript(value=ast.Name(id="row"), slice=ast.Constant(value=str() as name)):
@@ -4177,7 +4193,7 @@ def _compute_proof_diagnostics_for_source(
                 columns=columns,
                 content_hash=blob["content_hash"],
                 total_size_bytes=total_size_bytes,
-                encoding=source.options["encoding"] if "encoding" in source.options else "utf-8",
+                encoding=_csv_source_encoding(source),
             )
         except ValueError as exc:
             diagnostics.append(

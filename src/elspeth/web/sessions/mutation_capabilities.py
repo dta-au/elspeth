@@ -409,7 +409,7 @@ class _SessionComposerMutations:
             raise ProposalEffectRequiresAcceptanceError(f"Proposal {proposal_id} has an applied blob effect and must complete acceptance")
         if ordinary_proposal_rejected_payload(refusal) not in ordinary_rejection_payloads_for_tool(proposal_row.tool_name):
             raise AuditIntegrityError(f"Proposal {proposal_id} cannot record refusal {refusal} for tool {proposal_row.tool_name!r}")
-        payload: dict[str, JsonValue | AdmissionRecord] = dict(ordinary_proposal_rejected_payload(refusal))
+        payload: dict[str, str | AdmissionRecord] = dict(ordinary_proposal_rejected_payload(refusal))
         if admission is not None:
             payload["admission"] = admission.to_record()
             ordinary_rejection_outcome(payload, tool_name=proposal_row.tool_name, session_id=session_id)

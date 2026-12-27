@@ -16,9 +16,12 @@ from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
 from elspeth.web.composer.source_demand import sample_header_for_source
+from elspeth.web.composer.source_inspection import SourceInspectionFacts
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
+from elspeth.web.composer.tools import generation as generation_module
 from elspeth.web.composer.tools._common import _source_options_for_prevalidation
 from elspeth.web.composer.tools.generation import (
+    ProofDiagnosticPayload,
     ResolvedProofBlob,
     _compute_proof_diagnostics_for_source,
     _DeclaredInputTypeProofBudget,
@@ -433,3 +436,29 @@ def test_csv_proof_already_reports_known_nontext_codec_failure(tmp_path: Path, e
         CSVSource(
             {"path": str(tmp_path / "source.csv"), "schema": {"mode": "observed"}, "encoding": encoding, "on_validation_failure": "discard"}
         )
+
+
+@pytest.mark.parametrize("encoding", [None, 7, ["utf-8"]], ids=["null", "number", "list"])
+def test_csv_encoding_that_is_not_text_blocks_the_proof(tmp_path: Path, encoding: object) -> None:
+    diagnostics, _ = _proof_and_runtime(
+        tmp_path, content=b"a\n1\n", plugin="csv", schema={"mode": "observed"}, options={"encoding": encoding}, load_runtime=False
+    )
+    assert [(item["code"], item["severity"], item["evidence_locator"]["error_class"]) for item in diagnostics] == [
+        ("csv_source_field_resolution_error", "blocking", "ValueError")
+    ]
+
+
+def test_csv_options_are_refused_in_a_fixed_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    refusals: list[str] = []
+    build = generation_module._csv_source_field_resolution_error_diagnostic
+
+    def record(*, blob_id: str, facts: SourceInspectionFacts, exc: ValueError) -> ProofDiagnosticPayload:
+        refusals.append(str(exc))
+        return build(blob_id=blob_id, facts=facts, exc=exc)
+
+    monkeypatch.setattr(generation_module, "_csv_source_field_resolution_error_diagnostic", record)
+    options: dict[str, Any] = {"columns": [1], "delimiter": ",,", "skip_rows": -1, "encoding": 7}
+    for name in ("columns", "delimiter", "skip_rows", "encoding"):
+        _proof_and_runtime(tmp_path, content=b"a\n1\n", plugin="csv", schema={"mode": "observed"}, options=options, load_runtime=False)
+        assert len(refusals) == 1 and name in refusals.pop()
+        del options[name]

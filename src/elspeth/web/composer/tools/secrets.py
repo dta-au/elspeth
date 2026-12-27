@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal, TypedDict
 
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
@@ -89,7 +89,7 @@ class _WireSecretRefArgumentsModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class _SecretInventoryItemPayload(TypedDict):
+class SecretInventoryItemPayload(TypedDict):
     name: str
     scope: SecretScope
     available: bool
@@ -97,7 +97,14 @@ class _SecretInventoryItemPayload(TypedDict):
     reason: SecretUnavailabilityReason | None
 
 
-def _inventory_item_payload(item: SecretInventoryItem) -> _SecretInventoryItemPayload:
+class SecretRefStatusPayload(TypedDict):
+    """The status of a reference that the inventory does not list."""
+
+    name: str
+    available: bool
+
+
+def _inventory_item_payload(item: SecretInventoryItem) -> SecretInventoryItemPayload:
     return {
         "name": item.name,
         "scope": item.scope,
@@ -109,7 +116,7 @@ def _inventory_item_payload(item: SecretInventoryItem) -> _SecretInventoryItemPa
 
 _SECRET_SCOPE_ADAPTER: TypeAdapter[SecretScope] = TypeAdapter(SecretScope)
 _SECRET_REASON_ADAPTER: TypeAdapter[SecretUnavailabilityReason | None] = TypeAdapter(SecretUnavailabilityReason | None)
-_SECRET_INVENTORY_ITEM_REQUIRED_FIELDS = resolve_payload_schema_key_sets(_SecretInventoryItemPayload)[0]
+_SECRET_INVENTORY_ITEM_REQUIRED_FIELDS = resolve_payload_schema_key_sets(SecretInventoryItemPayload)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,15 +167,15 @@ def _admit_secret_status(value: object) -> SecretInventoryItem | _UnlistedSecret
     return _UnlistedSecretRefStatus(name, available)
 
 
-def _encode_secret_inventory_item(item: SecretInventoryItem) -> JsonValue:
+def _encode_secret_inventory_item(item: SecretInventoryItem) -> SecretInventoryItemPayload:
     return {"name": item.name, "scope": item.scope, "available": item.available, "source_kind": item.source_kind, "reason": item.reason}
 
 
-def _encode_secret_inventory(items: tuple[SecretInventoryItem, ...]) -> JsonValue:
+def _encode_secret_inventory(items: tuple[SecretInventoryItem, ...]) -> list[SecretInventoryItemPayload]:
     return [_encode_secret_inventory_item(item) for item in items]
 
 
-def _encode_secret_status(item: SecretInventoryItem | _UnlistedSecretRefStatus) -> JsonValue:
+def _encode_secret_status(item: SecretInventoryItem | _UnlistedSecretRefStatus) -> SecretInventoryItemPayload | SecretRefStatusPayload:
     if type(item) is SecretInventoryItem:
         return _encode_secret_inventory_item(item)
     return {"name": item.name, "available": item.available}

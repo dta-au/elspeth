@@ -21,6 +21,7 @@ from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.tools.blobs import BlobContentPayload, BlobInventoryPayload, BlobMetadataPayload, ComposerBlobsPayload
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable, _admit_source_proof_claims
+from elspeth.web.composer.tools.secrets import SecretInventoryItemPayload, SecretRefStatusPayload
 from elspeth.web.composer.tools.state_responses import PipelineStateWire
 
 type NamedDiscoveryWire = (
@@ -33,6 +34,9 @@ type NamedDiscoveryWire = (
     | BlobContentPayload
     | list[BlobInventoryPayload]
     | ComposerBlobsPayload
+    | SecretInventoryItemPayload
+    | list[SecretInventoryItemPayload]
+    | SecretRefStatusPayload
     | PipelineStateWire
 )
 

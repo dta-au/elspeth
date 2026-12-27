@@ -545,7 +545,7 @@ def _reject_disallowed_source_paths(state: CompositionState, *, data_dir: str, s
 def _reject_fabricated_secret_literals(
     state: CompositionState,
     *,
-    secret_service: Any | None,
+    secret_service: WebSecretResolver | None,
     user_id: str,
 ) -> None:
     """Reject literal credential values in pasted YAML before persistence.

@@ -208,11 +208,9 @@ def inspect_csv_source_content(
     blob_id: UUID | None = None,
     content_hash: str | None = None,
     total_size_bytes: int | None = None,
-    encoding: object = "utf-8",
+    encoding: str = "utf-8",
 ) -> SourceInspectionFacts:
     """Inspect blob bytes using CSVSource semantics instead of MIME inference."""
-    if not isinstance(encoding, str):
-        raise ValueError("CSV source encoding must be a string")
     inspected = content[:_MAX_BYTES]
     byte_size = len(content) if total_size_bytes is None else total_size_bytes
     return _inspect_csv(
