@@ -91,6 +91,7 @@ from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
+    _well_formed_query_entries,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
@@ -133,6 +134,9 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
     VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
+    InterpretationRequirement,
+    PromptPart,
+    _prompt_parts,
     _requirements_by_id,
     prompt_review_anchor_hash_from_options,
     reconcile_authoritative_reviews,
@@ -879,7 +883,7 @@ def _set_nested_option(
 
             position = _inline_list_index(keys[1], len(child))
             if len(keys) == 2:
-                if not replace_existing:
+                if not replace_existing and child[position] is not None:
                     raise ValueError(f"field_path leaf {keys[1]!r} already holds a value")
                 child[position] = value
             else:
@@ -974,7 +978,23 @@ def _apply_inline_blob_marker(
                         "edit use patch_node_options, or upsert_node for a full node edit, without the runtime hash; "
                         "ELSPETH re-derives it during review reconciliation or execution."
                     )
-                patched_options = _set_nested_option(dict(deep_thaw(node.options)), keys, marker, replace_existing=replace_existing)
+                node_options = dict(deep_thaw(node.options))
+                if node.plugin == "llm" and keys[0] == "queries" and len(keys) >= 2:
+                    queries = node_options["queries"] if "queries" in node_options else None
+                    entries = _well_formed_query_entries(queries)
+                    if type(queries) is list:
+                        positions = (str(i) for i, entry in enumerate(queries) if type(entry) is dict)
+                        choices = {pos: f"{pos} ({name!r})" for pos, (name, _) in zip(positions, entries, strict=True)}
+                    else:
+                        choices = {name: repr(name) for name, _ in entries}
+                    if keys[1] not in choices:
+                        action = (
+                            f"Use one of the existing queries: {', '.join(choices.values())}."
+                            if choices
+                            else "Define a query on this step before attaching a file to it."
+                        )
+                        raise ValueError(f"Cannot attach the file. Node {node_id!r} has no query at {keys[1]!r}. {action}")
+                patched_options = _set_nested_option(node_options, keys, marker, replace_existing=replace_existing)
                 new_nodes.append(replace(node, options=patched_options))
                 found = True
             else:
@@ -1370,24 +1390,39 @@ def _whole_prompt_text_replacement(
 
 def _written_options_for_prompt_replacement(
     written: Mapping[str, JsonValue],
-    replacement: _PromptReplacement,
-) -> Mapping[str, JsonValue]:
-    """The model's write without the replace signal's null key or the old prompt's rows.
+    stored_options: Mapping[str, JsonValue],
+) -> tuple[Mapping[str, JsonValue], str | None]:
+    """Strip echoed terms from a plain replacement, or explain a conflicting definition.
 
-    The skill tells the model to carry a node's requirement rows on every
-    write, so a replace call routinely echoes the rows it supersedes. Those are
-    dropped by id; every other row the model sent stays for admission and
-    reconciliation to judge. Call after the rows have been canonicalized, which
-    is what gives an echoed shell its stored id.
+    Canonicalization gives a new definition the same id as the term it edits.
+    Only the stored draft or the user's accepted value can be an echo.
     """
     remaining: dict[str, JsonValue] = {key: value for key, value in written.items() if key != PROMPT_TEMPLATE_PARTS_KEY}
     requirements = written[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in written else None
     if isinstance(requirements, (list, tuple)):
-        superseded = frozenset(replacement.superseded_review_ids)
-        remaining[INTERPRETATION_REQUIREMENTS_KEY] = [
-            row for row in requirements if not (_is_vague_term_requirement(row) and "id" in row and str(row["id"]) in superseded)
-        ]
-    return remaining
+        stored = _requirements_by_id(stored_options)
+        for row in requirements:
+            if not _is_vague_term_requirement(row):
+                continue
+            identity = row["id"] if "id" in row else None
+            if type(identity) is str and identity in stored:
+                previous = stored[identity]
+                if (
+                    previous["kind"] == InterpretationKind.VAGUE_TERM.value
+                    and "user_term" in row
+                    and "draft" in row
+                    and row["user_term"] == previous["user_term"]
+                    and row["draft"] in (previous["draft"], previous["accepted_value"])
+                    and ("display_title" not in row or ("display_title" in previous and row["display_title"] == previous["display_title"]))
+                ):
+                    continue
+            return written, (
+                "Nothing was changed. The new term definition has no place in a plain prompt. "
+                "Send the new prompt_template_parts with an interpretation_ref for the definition, "
+                "or omit the term row to replace the whole prompt with plain text."
+            )
+        remaining[INTERPRETATION_REQUIREMENTS_KEY] = [row for row in requirements if not _is_vague_term_requirement(row)]
+    return remaining, None
 
 
 # Result keys for a write that carried a node's existing prompt text. One
@@ -1432,6 +1467,24 @@ def _texts_of_the_stored_prompt(stored_options: Mapping[str, JsonValue]) -> froz
     return frozenset(texts)
 
 
+def _joined_prompt_parts(parts: list[JsonValue]) -> list[JsonValue]:
+    """Compare wording between slots independently of where text was split."""
+    joined: list[JsonValue] = []
+    text: list[str] = []
+    for part in parts:
+        match part:
+            case {"kind": "text", "text": str(fragment), **extra} if not extra:
+                text.append(fragment)
+            case _:
+                if text:
+                    joined.append({"kind": "text", "text": "".join(text)})
+                    text.clear()
+                joined.append(part)
+    if text:
+        joined.append({"kind": "text", "text": "".join(text)})
+    return joined
+
+
 def _written_options_keeping_an_unchanged_prompt(
     stored_options: Mapping[str, JsonValue],
     written: Mapping[str, JsonValue],
@@ -1453,13 +1506,17 @@ def _written_options_keeping_an_unchanged_prompt(
     Nothing here is authored: every value restored is the node's own stored
     value. Stored rows are restored in no other case.
 
-    Returns ``None`` for every other write, including one that sends
-    ``prompt_template_parts`` itself.
+    When only the text boundaries moved, retain the stored segmentation
+    for the review hash and let the ordinary text conflict check run.
     """
     stored_parts = stored_options[PROMPT_TEMPLATE_PARTS_KEY] if PROMPT_TEMPLATE_PARTS_KEY in stored_options else None
     if stored_parts is None:
         return None
     if PROMPT_TEMPLATE_PARTS_KEY in written and written[PROMPT_TEMPLATE_PARTS_KEY] is not None:
+        match deep_thaw(written[PROMPT_TEMPLATE_PARTS_KEY]), deep_thaw(stored_parts):
+            case (list() as proposed, list() as previous) if proposed != previous:
+                if _joined_prompt_parts(proposed) == _joined_prompt_parts(previous):
+                    return {**written, PROMPT_TEMPLATE_PARTS_KEY: previous}
         return None
     prompt = written["prompt_template"] if "prompt_template" in written else None
     if type(prompt) is not str or prompt not in _texts_of_the_stored_prompt(stored_options):
@@ -1522,6 +1579,39 @@ def _query_file_stranded_term_refusal(node_id: str, field_path: str, stranded_co
     )
 
 
+def _matches_authored_prompt(
+    text: str,
+    parts: tuple[PromptPart, ...],
+    stored: Mapping[str, InterpretationRequirement],
+    rows: Mapping[str, InterpretationRequirement],
+    *,
+    placeholders: bool,
+) -> bool:
+    """Check a definition edit against every part, without expanding repeated definitions."""
+    offset = 0
+    for part in parts:
+        if part["kind"] == "text":
+            fragment = part["text"]
+        else:
+            identity = part["requirement_id"]
+            if identity not in rows or identity not in stored:
+                return False
+            row = rows[identity]
+            previous = stored[identity]
+            value = row["draft"]
+            if previous["status"] == "resolved" and value in (previous["draft"], previous["accepted_value"]):
+                value = previous["accepted_value"]
+            if placeholders:
+                value = f"{{{{interpretation:{row['user_term']}}}}}"
+            if value is None:
+                return False
+            fragment = value
+        if not text.startswith(fragment, offset):
+            return False
+        offset += len(fragment)
+    return offset == len(text)
+
+
 def _structured_prompt_template_refusal(
     node_id: str,
     current_options: Mapping[str, JsonValue],
@@ -1546,15 +1636,34 @@ def _structured_prompt_template_refusal(
         )
     if parts is None:
         return None
+    if (
+        PROMPT_TEMPLATE_PARTS_KEY in patch
+        and current_parts is not None
+        and deep_thaw(parts) == deep_thaw(current_parts)
+        and (type(candidate) is not str or candidate not in _texts_of_the_stored_prompt(current_options))
+    ):
+        if type(candidate) is str:
+            stored_parts = _prompt_parts(current_options)
+            assert stored_parts is not None
+            stored = _requirements_by_id(current_options)
+            rows = _requirements_by_id(patch) if INTERPRETATION_REQUIREMENTS_KEY in patch else stored
+            if any(_matches_authored_prompt(candidate, stored_parts, stored, rows, placeholders=slots) for slots in (False, True)):
+                return None
+        return (
+            f"Node '{node_id}' has unchanged prompt_template_parts. They would overwrite the new prompt_template text. "
+            "Nothing was changed. To keep the term, edit the text in prompt_template_parts, keeping the interpretation_ref entries, "
+            "or replace the whole prompt by sending the new prompt_template with prompt_template_parts: null."
+        )
     if candidate != current_options.get("prompt_template") and PROMPT_TEMPLATE_PARTS_KEY not in patch:
         return (
             f"Node '{node_id}' has a structured prompt, and this call sends different prompt_template text without "
             "prompt_template_parts. Nothing was changed. If you are NOT replacing this prompt (for example the node was "
             "re-sent while changing something else), make the other change with a narrower tool that leaves this node "
             "alone, or send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') returns "
-            "it. Only to REPLACE the whole prompt with new text, send prompt_template together with "
+            "it. To keep the term, edit the text in prompt_template_parts and preserve its interpretation_ref entries. "
+            "Only to REPLACE the whole prompt with new text, send prompt_template together with "
             "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets its own review "
-            "card. prompt_template is compiled from prompt_template_parts and their interpretation_ref entries."
+            "card."
         )
     return None
 

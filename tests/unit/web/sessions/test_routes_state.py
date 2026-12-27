@@ -34,7 +34,11 @@ from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.yaml_generator import PUBLIC_EXPORT_REBIND_GUIDANCE, PUBLIC_EXPORT_REDACTION_HEADER
+from elspeth.web.composer.yaml_generator import (
+    PUBLIC_EXPORT_FILE_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REDACTION_HEADER,
+)
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.schemas import ValidationError
@@ -3407,7 +3411,7 @@ sinks:
             "stripped_node_options": {"lookup": ["tables.t.reference_content"]},
             "stripped_output_options": {},
             "blob_linked_sources": [],
-            "rebind_guidance": PUBLIC_EXPORT_REBIND_GUIDANCE,
+            "rebind_guidance": PUBLIC_EXPORT_FILE_REBIND_GUIDANCE,
         }
         assert body["yaml"].startswith(PUBLIC_EXPORT_REDACTION_HEADER)
 

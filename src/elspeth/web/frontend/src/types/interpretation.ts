@@ -246,7 +246,7 @@ export interface InterpretationEvent {
   interpretation_source: InterpretationSource;
   // What raised the surface. Null for rows with no surface (session-marker
   // opt-out rows and auto_interpreted_no_surfaces rows). The server always
-  // sends the key; it is optional here because no component reads it yet.
+  // sends the key. A missing origin cannot establish authorship.
   surface_origin?: InterpretationSurfaceOrigin | null;
   // ── LLM provenance bound to the draft author ─────────────────────────────
   // Null when no LLM was consulted: session-marker opt-out rows, and surfaces

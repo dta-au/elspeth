@@ -1793,7 +1793,12 @@ def _build_set_pipeline_candidate(
                     _failure_result(state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref)
                 )
                 continue
-            node_options = _written_options_for_prompt_replacement(node_options, replacement)
+            node_options, conflict = _written_options_for_prompt_replacement(node_options, current_nodes[node_id].options)
+            if conflict is not None:
+                _record_component_rejection(
+                    _failure_result(state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref)
+                )
+                continue
             superseded_review_ids.extend(replacement.superseded_review_ids)
         review_options = _options_with_default_llm_reviews(
             node_id=node_id,
@@ -3025,7 +3030,7 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
         "Use field_path for exact values; pass the hash to continue. "
         "When full diagnostics would crowd out any other page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
         "preview_pipeline returns the full diagnostics. "
-        "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`. "
+        "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`; `sources_order` or a node's `branches_order` is there only if that order changed. "
         'For the web set_pipeline tool, put the flat `set_pipeline_arguments` document inside {"pipeline": <document>}; do not send its source/nodes/edges/outputs fields at the top level. '
         "Full diagnostic reads include `inspection`: `requested_component`, `resolved_component` and `accepted_full_state_aliases`."
     ),

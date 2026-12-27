@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
-from sqlalchemy.dialects import sqlite
+from sqlalchemy import Dialect, select
+from sqlalchemy.dialects import postgresql, sqlite
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _make_app
@@ -81,7 +81,7 @@ async def test_import_agrees_with_opening_the_saved_value(tmp_path: Path) -> Non
         if label == "tuple":
             assert isinstance(composition_state_from_runtime_yaml(body["yaml"]).outputs[0].options["note"], tuple)
         admitted = client.post(f"{url}/yaml", json=body)
-        with patch.object(state, "require_draft_that_can_be_opened", autospec=True) as skipped:
+        with patch.object(state, "require_draft_that_can_be_opened", autospec=True, side_effect=lambda draft, **_: draft) as skipped:
             saved = client.post(f"{url}/yaml", json=body)
             skipped.assert_called_once()
         opened = client.get(url)
@@ -93,7 +93,7 @@ async def test_import_agrees_with_opening_the_saved_value(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("written", [r'"\ud800"', r'{"\udc00": 1}', str(2**53), ".nan", ".inf"])
+@pytest.mark.parametrize("written", [r'"\ud800"', r'{"\udc00": 1}', str(2**53), ".nan", ".inf", f'{{{_PAIR}: 1, "😀": 2}}'])
 async def test_import_refuses_unrepresentable_values_before_saving(tmp_path: Path, written: str) -> None:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Refused value", "local")
@@ -112,6 +112,17 @@ async def test_unreadable_import_gets_the_same_refusal_before_saving(tmp_path: P
     assert response.status_code == 400, response.text
     assert "Its content cannot be stored as it is written." in response.json()["detail"]
     assert await service.get_current_state(session.id) is None
+
+
+@pytest.mark.parametrize("dialect", [sqlite.dialect(), postgresql.dialect()], ids=["sqlite", "postgresql"])
+def test_import_returns_decoded_keys_and_refuses_collisions(dialect: Dialect) -> None:
+    draft = composition_state_from_runtime_yaml(_yaml(f'{{{_PAIR}: 1, "other": 2}}'))
+    checked = state.require_draft_that_can_be_opened(draft, dialect=dialect)
+    assert list(checked.outputs[0].options["note"].items()) == [("😀", 1), ("other", 2)]
+    collision = composition_state_from_runtime_yaml(_yaml(f'{{{_PAIR}: 1, "😀": 2}}'))
+    with pytest.raises(HTTPException) as refused:
+        state.require_draft_that_can_be_opened(collision, dialect=dialect)
+    assert refused.value.status_code == 400
 
 
 @pytest.mark.parametrize("note", ["\ud800", {"\udc00": 1}])

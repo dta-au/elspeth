@@ -52,11 +52,10 @@ from elspeth.web.composer.tools.blobs import (
     _structured_prompt_template_refusal,
 )
 from elspeth.web.composer.yaml_generator import (
-    PUBLIC_EXPORT_REBIND_GUIDANCE,
     PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX,
+    PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX,
     PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX,
-    public_export_redaction,
-    public_export_redaction_header,
+    public_export_notice,
 )
 from elspeth.web.composer.yaml_importer import (
     MAX_RUNTIME_YAML_IMPORT_CHARS,
@@ -81,6 +80,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
+    _is_inline_prompt_blob,
     composer_pipeline_decision_user_term_error,
     parse_interpretation_requirements,
     refuse_unregistered_stored_decision_reviews,
@@ -116,7 +116,7 @@ from elspeth.web.sessions.inline_blob_preflight import (
     prepare_session_inline_blob_snapshot,
 )
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
-from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, prompt_file_binding_paths
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, _surface_slots, prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
     CompositionStateNotFoundError,
     CompositionStateRecord,
@@ -237,9 +237,7 @@ async def _surface_reverted_interpretation_reviews(
     )
 
     state = _state_from_record(state_record)
-    # A replayed revert's result is stored data. One holding a decision review
-    # this release does not register is an earlier release's session, refused
-    # before any debt is computed or any card is written from it.
+    # Refuse an unregistered stored decision before computing review debt.
     refuse_unregistered_stored_decision_reviews(state)
     if not await has_pending_interpretation_review_surfacing_debt(
         state,
@@ -336,8 +334,7 @@ class StateYamlRedaction(TypedDict):
     ``identity_sidecar``) forbids blob identity beside the scrubbed YAML,
     which is why ``blob_linked_sources`` carries the sources whose
     verified blob linkage was stripped rather than the ids themselves.
-    ``stripped_node_options`` names, per node id, the option paths of the
-    uploaded-file markers the projection removed from that node.
+    All three option lists include the paths of removed file markers.
     """
 
     stripped_source_options: dict[str, list[str]]
@@ -445,7 +442,8 @@ def _unusable_source_path(source_name: str) -> HTTPException:
 # bounded \S{1,64} capture admits every legitimate name and nothing
 # multi-token; anything else in the pasted text is ignored.
 _REDACTED_SOURCE_MARKER_RE = re.compile(
-    "^" + re.escape(PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX) + r"(\S{1,64}) stripped=",
+    # An options= line asks for inline files, never for the source's data.
+    "^" + re.escape(PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX) + r"(\S{1,64}) stripped=[\w,-]+[ \t\r]*$",
     re.MULTILINE,
 )
 
@@ -462,8 +460,13 @@ def _redaction_marker_source_names(yaml_text: str) -> frozenset[str]:
     return frozenset(_REDACTED_SOURCE_MARKER_RE.findall(yaml_text))
 
 
-_REDACTED_NODE_MARKER_RE = re.compile(
-    "^" + re.escape(PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX) + r"(\S{1,64}) stripped=[a-z,-]+(?: options=(\[.*\]))?[ \t\r]*$",
+_FILE_MARKER_KINDS = {
+    PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX: "node",
+    PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX: "source",
+    PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX: "output",
+}
+_FILE_MARKER_RE = re.compile(
+    "^(" + "|".join(map(re.escape, _FILE_MARKER_KINDS)) + r")(\S{1,64}) stripped=[a-z,-]+(?: options=(\[.*\]))?[ \t\r]*$",
     re.MULTILINE,
 )
 _EXPORTED_LIST_POSITION_RE = re.compile(r"\[(\d+)\]")
@@ -477,18 +480,22 @@ IMPORT_PROMPT_FILES_MISSING_CODE = "import_prompt_files_missing"
     source_param="yaml_text",
     suppresses=("R5",),
     invariant=(
-        "returns, for each step a marker line names, the option paths its lines list, or None when one of them lists none "
+        "returns, for each component a file marker names, the option paths its lines list, or None when one of them lists none "
         "or its list is not a JSON list of strings; text without marker lines yields an empty mapping; never raises"
     ),
 )
-def _redaction_marker_node_options(yaml_text: str) -> dict[str, frozenset[str] | None]:
-    """Steps the pasted document's export marker says lost files, and the options that held them.
+def _redaction_marker_options(yaml_text: str) -> dict[str, frozenset[str] | None]:
+    """File options by the component prefix used in inline_blob_bindings.
 
     ``None`` means that the line does not say which options. Paths are returned
     in the form ``inline_blob_bindings`` uses: list positions between dots.
     """
     marked: dict[str, frozenset[str] | None] = {}
-    for node_id, listed in _REDACTED_NODE_MARKER_RE.findall(yaml_text):
+    for prefix, name, listed in _FILE_MARKER_RE.findall(yaml_text):
+        kind = _FILE_MARKER_KINDS[prefix]
+        if kind != "node" and not listed:
+            continue  # Top-level storage notice.
+        component = f"{kind}:{name}"
         options: frozenset[str] | None = None
         if listed:
             try:
@@ -497,9 +504,8 @@ def _redaction_marker_node_options(yaml_text: str) -> dict[str, frozenset[str] |
                 parsed = None
             if isinstance(parsed, list) and parsed and all(isinstance(path, str) for path in parsed):
                 options = frozenset(_EXPORTED_LIST_POSITION_RE.sub(r".\1", path) for path in parsed)
-        # Several lines for one step add up; a line that does not say which options leaves the step unknown.
-        earlier = marked.get(node_id, frozenset())
-        marked[node_id] = None if options is None or earlier is None else earlier | options
+        earlier = marked.get(component, frozenset())
+        marked[component] = None if options is None or earlier is None else earlier | options
     return marked
 
 
@@ -514,7 +520,7 @@ class ImportMissingSource(BaseModel):
 
 
 class ImportMissingPrompt(BaseModel):
-    """An option of a step that may have lost its file, bound through ``inline_blob_bindings``."""
+    """A file option grouped by step id or by the source or output label."""
 
     step: str
     field_path: str
@@ -540,11 +546,11 @@ class ImportMissingFilesResponse(BaseModel):
     sources: list[ImportMissingSource]
     prompts: list[ImportMissingPrompt]
     outputs: list[ImportMissingOutput]
-    # Steps whose comment line says that they lost files, where neither the line nor the step shows at which option.
+    # A prompt question cannot account for files the marker did not name.
     steps_without_names: list[str]
 
 
-def _has_option_at(spec: NodeSpec | OutputSpec, option_path: str) -> bool:
+def _has_option_at(spec: SourceSpec | NodeSpec | OutputSpec, option_path: str) -> bool:
     """Whether a dotted option path holds a non-null value."""
     value: object = spec.options
     for part in option_path.split("."):
@@ -634,30 +640,54 @@ def _outputs_without_path(state: CompositionState, catalog: PolicyCatalogView) -
 def _files_missing_from_import(
     state: CompositionState, *, yaml_text: str, catalog: PolicyCatalogView, data_dir: str, session_id: str
 ) -> ImportMissingFilesResponse:
-    marked = _checked_marker_node_options(state, yaml_text)
-    steps = {node.id: _step_missing_prompts(node, marked[node.id]) for node in state.nodes if node.id in marked}
+    marked = _checked_marker_options(state, yaml_text)
+    prompts = [
+        prompt for node in state.nodes if f"node:{node.id}" in marked for prompt in _step_missing_prompts(node, marked[f"node:{node.id}"])
+    ]
+    components: list[tuple[str, str, SourceSpec | OutputSpec]] = [
+        *(("source", name, source) for name, source in state.sources.items()),
+        *(("output", output.name, output) for output in state.outputs),
+    ]
+    for kind, name, spec in components:
+        component = f"{kind}:{name}"
+        for path in sorted(marked.get(component) or ()):
+            if not _has_option_at(spec, path):
+                prompts.append(
+                    ImportMissingPrompt(
+                        step=f"{kind} {name}",
+                        field_path=f"{component}.options.{path}",
+                        role="system" if spec.plugin == "llm" and path == "system_prompt" else "other",
+                        name=path,
+                        has_common_prompt=False,
+                        needed=True,
+                    )
+                )
     return ImportMissingFilesResponse(
         sources=[
             ImportMissingSource(name=name, takes="files" if source.plugin == "blob_rows" else "file", path=_source_path_text(source))
             for name, source in state.sources.items()
             if _source_lacks_its_file(state, name, yaml_text=yaml_text, data_dir=data_dir, session_id=session_id)
         ],
-        prompts=[prompt for prompts in steps.values() for prompt in prompts],
+        prompts=prompts,
         outputs=_outputs_without_path(state, catalog),
-        steps_without_names=[step for step, prompts in steps.items() if marked[step] is None and not prompts],
+        steps_without_names=[key.removeprefix("node:").replace(":", " ", 1) for key, paths in marked.items() if paths is None],
     )
 
 
-def _checked_marker_node_options(state: CompositionState, yaml_text: str) -> dict[str, frozenset[str] | None]:
-    marked = _redaction_marker_node_options(yaml_text)
-    absent = marked.keys() - {node.id for node in state.nodes}
+def _checked_marker_options(state: CompositionState, yaml_text: str) -> dict[str, frozenset[str] | None]:
+    marked = _redaction_marker_options(yaml_text)
+    absent = marked.keys() - {
+        *(f"node:{node.id}" for node in state.nodes),
+        *(f"source:{name}" for name in state.sources),
+        *(f"output:{output.name}" for output in state.outputs),
+    }
     if absent:
         names = _bounded_field_path_list(tuple(sorted(absent)), limit=_LOST_PROMPT_LIMIT)
         raise HTTPException(
             status_code=400,
             detail=(
-                f"The document has no step named {names}. "
-                "If you renamed a step, rename it in the comment line too. If you removed it, delete the line."
+                f"The document has no matching component for {names}. "
+                "If you renamed it, rename it in the comment line too. If you removed it, delete the line."
             ),
         )
     return marked
@@ -684,8 +714,8 @@ def _reject_unanswered_lost_prompts(
     unanswered = [
         prompt
         for node in state.nodes
-        if node.id in marked
-        for prompt in _step_missing_prompts(node, marked[node.id])
+        if f"node:{node.id}" in marked
+        for prompt in _step_missing_prompts(node, marked[f"node:{node.id}"])
         if prompt.has_common_prompt and prompt.field_path not in common_prompt_queries
     ]
     unknown = sorted(common_prompt_queries - answerable)
@@ -701,7 +731,7 @@ def _reject_unanswered_lost_prompts(
         return
     reason = (
         "This export says that the step lost prompt files, but not which queries they belonged to."
-        if any(marked[prompt.step] is None for prompt in unanswered)
+        if any(marked[f"node:{prompt.step}"] is None for prompt in unanswered)
         else "The export left out the prompt files of these queries."
     )
     fields = _bounded_field_path_list(tuple(prompt.field_path for prompt in unanswered), limit=_LOST_PROMPT_LIMIT)
@@ -1768,7 +1798,7 @@ async def list_files_missing_from_import(
     except RuntimeYamlImportError as exc:
         raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
-    await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
+    state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
     return await run_sync_in_worker(
         _files_missing_from_import,
         state,
@@ -1781,8 +1811,8 @@ async def list_files_missing_from_import(
 
 def require_draft_that_can_be_opened(
     state: CompositionState, *, dialect: Dialect, remedy: str = "Correct the YAML file and import it again."
-) -> None:
-    """Refuse a draft that ``GET .../state`` would refuse to open, before anything of it is stored.
+) -> CompositionState:
+    """Return the draft as it will open, or refuse it before anything is stored.
 
     Both ask ``qualify_editable_checkpoint``. An unfinished or faulty draft
     that can be opened passes.
@@ -1793,7 +1823,7 @@ def require_draft_that_can_be_opened(
         problems = []
     else:
         if qualify_editable_checkpoint(stored).eligible:
-            return
+            return stored
         problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]
         queues = [node.id for node in stored.nodes if node.node_type == "queue"]
         if any(name != name.lower() for name in (*stored.sources, *(output.name for output in stored.outputs), *queues)):
@@ -1853,7 +1883,7 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
-            marked = await run_sync_in_worker(_checked_marker_node_options, imported_state, body.yaml)
+            marked = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
             await _reject_pasted_inline_prompt_blob_mime(
                 imported_state,
                 request=request,
@@ -1896,7 +1926,9 @@ async def seed_state_from_runtime_yaml(
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
             )
-            await run_sync_in_worker(require_draft_that_can_be_opened, imported_state, dialect=request.app.state.session_engine.dialect)
+            imported_state = await run_sync_in_worker(
+                require_draft_that_can_be_opened, imported_state, dialect=request.app.state.session_engine.dialect
+            )
             _reject_redacted_sources_without_rebind(imported_state, yaml_text=body.yaml)
             _reject_unanswered_lost_prompts(
                 imported_state,
@@ -1964,6 +1996,14 @@ async def seed_state_from_runtime_yaml(
                         "interpretation_requirements entry must fit its step. Repair the step and import again."
                     ),
                 )
+
+            # A malformed prompt can also leave the step with no review site.
+            for node in imported_state.nodes:
+                if node.plugin != "llm":
+                    continue
+                for path, value in _surface_slots(node.options):
+                    if value is not None and type(value) is not str and not _is_inline_prompt_blob(value):
+                        raise HTTPException(status_code=400, detail=f"Step {node.id!r} needs text or a prompt file for {path}.")
 
             state_data, _validation = await _state_data_from_composer_state(
                 imported_state,
@@ -2592,9 +2632,7 @@ async def get_state_yaml(
         if state_record is None:
             raise HTTPException(status_code=404, detail="No composition state exists")
         state = _state_from_record(state_record)
-        # Public YAML drops review rows. A head holding a decision review this
-        # release does not register is an earlier release's session; refuse it
-        # before either export branch builds the document or writes the event.
+        # Public YAML drops review rows. Check them before building the export.
         refuse_unregistered_stored_decision_reviews(state)
         policy_catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
         # Historical states must remain exportable in their authored, public form
@@ -2622,7 +2660,8 @@ async def get_state_yaml(
         # share, and acceptance-import consumers of that function must keep bare
         # bytes (see its docstring).
         compartment_header = compartment_marking_header(request.app.state.settings.compartment_id)
-        yaml_str = compartment_header + public_export_redaction_header(state) + generate_public_yaml(state)
+        export_redaction, header, guidance = public_export_notice(state)
+        yaml_str = compartment_header + header + generate_public_yaml(state)
 
         # Audit-first and fence-first: a failed or stale COMPOSE authority
         # returns no YAML and emits no completion telemetry.
@@ -2648,8 +2687,7 @@ async def get_state_yaml(
         )
 
         response: StateYamlResponse = {"yaml": yaml_str}
-        export_redaction = public_export_redaction(state)
-        if export_redaction["sources"] or export_redaction["nodes"] or export_redaction["outputs"]:
+        if guidance:
             response["redaction"] = {
                 "stripped_source_options": export_redaction["sources"],
                 "stripped_node_options": export_redaction["nodes"],
@@ -2657,7 +2695,7 @@ async def get_state_yaml(
                 # Names from the custody-verified sidecar map; the UUID values
                 # stay server-side (scrub ruling 2304d57fb).
                 "blob_linked_sources": sorted(source_blob_ids),
-                "rebind_guidance": PUBLIC_EXPORT_REBIND_GUIDANCE,
+                "rebind_guidance": guidance,
             }
         return response
     finally:

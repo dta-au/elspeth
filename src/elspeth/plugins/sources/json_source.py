@@ -164,7 +164,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:41cd81347d2b61bb"
+    source_file_hash: str | None = "sha256:d8e8396912c881af"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -434,7 +434,7 @@ class JSONSource(BaseSource):
             row_items = list(row.items())
         except AttributeError:
             # Tier-3 data fault: a non-object element in the JSON array/JSONL stream.
-            # Raise ExternalHeaderError (not plain ValueError) so _validate_and_yield
+            # Raise ExternalHeaderError (not plain ValueError) so admit_record
             # catches it and quarantines the row rather than crashing the run.
             # Mirrors azure_blob_source.py:_normalize_row_keys (elspeth-bdcdce6f58).
             raise ExternalHeaderError(f"Expected JSON object, got {type(row).__name__}") from None
@@ -487,13 +487,19 @@ class JSONSource(BaseSource):
 
         return normalized, prospective_resolution
 
-    def _normalize_row_keys(self, row: Any) -> dict[str, Any]:
-        """Preview normalized values without publishing row metadata."""
-        normalized, _ = self._prepare_normalized_row_keys(row)
-        return normalized
-
     def _validate_and_yield(self, row: Any, ctx: SourceContext, *, source_row_index: int, rest: str | None = None) -> LoadedRows:
-        """Validate a row and yield if valid, otherwise quarantine.
+        try:
+            result, _ = self.admit_record(row, ctx, source_row_index=source_row_index, rest=rest)
+        except SourceNotReadToEndError as stop:
+            return stop
+        if result is not None:
+            yield result
+        return None
+
+    def admit_record(
+        self, row: Any, ctx: SourceContext, *, source_row_index: int, rest: str | None = None
+    ) -> tuple[SourceRow | None, dict[str, JsonValue] | None]:
+        """Admit one decoded record, advancing field resolution only on success.
 
         Field names are normalized to valid Python identifiers before validation.
         For FLEXIBLE/OBSERVED schemas, the first valid row triggers type inference and
@@ -503,10 +509,15 @@ class JSONSource(BaseSource):
             row: Row data to validate. May be a non-dict JSON value from the
                  external source boundary.
             ctx: Plugin context for recording validation errors
+            source_row_index: Zero-based position of the record in the input.
             rest: Why the row may hold the rest of the input; the source ends with it if it is refused
 
-        Yields:
-            SourceRow.valid() if valid, SourceRow.quarantined() if invalid
+        Returns:
+            The emitted row (None for discard) and its normalized input before
+            coercion, even on rejection. Unresolvable keys give no field evidence.
+
+        Raises:
+            SourceNotReadToEndError: A refused record may hold the rest of the file.
         """
         # Normalize JSON keys at the source boundary (Tier 3 -> Tier 2)
         # Catch only ExternalHeaderError (Tier-3 data faults: non-object row,
@@ -518,8 +529,8 @@ class JSONSource(BaseSource):
         try:
             normalized_row, prospective_resolution = self._prepare_normalized_row_keys(row)
         except ExternalHeaderError as exc:
-            return (
-                yield from self._refuse(
+            quarantined = _refused_row(
+                self._refuse(
                     ctx,
                     row,
                     record_fault(exc, rest=rest),
@@ -528,6 +539,7 @@ class JSONSource(BaseSource):
                     rest=rest,
                 )
             )
+            return quarantined, None
 
         try:
             # Validate and potentially coerce row data
@@ -535,8 +547,8 @@ class JSONSource(BaseSource):
         except ValidationError as e:
             # Input-free text: str(e) echoes the offending Tier-3 value
             # into audit surfaces (elspeth-a300402c58).
-            return (
-                yield from self._refuse(
+            quarantined = _refused_row(
+                self._refuse(
                     ctx,
                     normalized_row,
                     safe_validation_error_text(e, self._schema_class),
@@ -546,6 +558,7 @@ class JSONSource(BaseSource):
                     resolution=prospective_resolution,
                 )
             )
+            return quarantined, normalized_row
 
         # Schema growth, the contract and the raw-name resolution are published
         # together below, and only for a row every check accepted.
@@ -564,8 +577,8 @@ class JSONSource(BaseSource):
         except ContractRowRejected as e:
             # Type drift on an established field. The text names fields and
             # types, never a value.
-            return (
-                yield from self._refuse(
+            quarantined = _refused_row(
+                self._refuse(
                     ctx,
                     validated.to_row(),
                     record_fault(e, rest=rest),
@@ -575,9 +588,10 @@ class JSONSource(BaseSource):
                     resolution=prospective_resolution,
                 )
             )
+            return quarantined, normalized_row
         except ContractFieldLimitExceeded as e:
-            return (
-                yield from self._refuse(
+            quarantined = _refused_row(
+                self._refuse(
                     ctx,
                     normalized_row,
                     record_fault(e, rest=rest),
@@ -587,12 +601,12 @@ class JSONSource(BaseSource):
                     resolution=prospective_resolution,
                 )
             )
+            return quarantined, normalized_row
         self._contract_builder = admitted.builder
         self.set_schema_contract(admitted.contract)
         self._field_resolution = admitted.resolution
         self._first_valid_row_processed = True
-        yield admitted.source_row
-        return None
+        return admitted.source_row, normalized_row
 
     def _refuse(
         self,
@@ -708,3 +722,13 @@ class JSONSource(BaseSource):
                 ),
             )
         return ()
+
+
+def _refused_row(refusal: LoadedRows) -> SourceRow | None:
+    """A single refusal yields a quarantine row, discards it, or returns a stop carrying it."""
+    try:
+        return next(refusal)
+    except StopIteration as end:
+        if end.value is not None:
+            raise end.value from None
+        return None

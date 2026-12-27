@@ -908,7 +908,12 @@ def _execute_upsert_node(
             return _saved_graph_rejection_result(
                 state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref
             )
-        node_options = _written_options_for_prompt_replacement(node_options, replacement)
+        assert existing_node is not None
+        node_options, conflict = _written_options_for_prompt_replacement(node_options, existing_node.options)
+        if conflict is not None:
+            return _saved_graph_rejection_result(
+                state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
+            )
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,
@@ -2357,6 +2362,11 @@ def _apply_guarded_node_option_patch(
             return _saved_graph_rejection_result(
                 state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref
             )
+    patch = _canonicalize_authored_interpretation_requirements(
+        patch,
+        component_id=node_id,
+        existing_options=current.options,
+    )
     base_options = replacement.base_options if replacement is not None else current.options
     structured_error = _structured_prompt_template_refusal(node_id, base_options, patch) if current.plugin == "llm" else None
     if structured_error is not None:
@@ -2366,11 +2376,6 @@ def _apply_guarded_node_option_patch(
             error_code="prompt_template_parts_required",
             rejected_component=node_ref,
         )
-    patch = _canonicalize_authored_interpretation_requirements(
-        patch,
-        component_id=node_id,
-        existing_options=current.options,
-    )
     omitted_queries = (
         _queries_omitted_by_patch(current.options["queries"], patch["queries"])
         if "queries" in patch and "queries" in current.options
@@ -2384,7 +2389,11 @@ def _apply_guarded_node_option_patch(
             rejected_component=node_ref,
         )
     if replacement is not None:
-        patch = _written_options_for_prompt_replacement(patch, replacement)
+        patch, conflict = _written_options_for_prompt_replacement(patch, current.options)
+        if conflict is not None:
+            return _saved_graph_rejection_result(
+                state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
+            )
     new_options: Mapping[str, Any] = _apply_merge_patch(base_options, dict(patch))
     new_options = _options_with_default_llm_reviews(
         node_id=node_id,

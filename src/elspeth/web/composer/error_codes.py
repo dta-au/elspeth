@@ -525,19 +525,29 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "web_fetch_resource_limit_exceeded": "An HTTP-fetch transform sets a resource limit above the fixed web-execution maximum.",
         "web_scrape_private_network_not_allowed": "The deployment does not allow authoring private-network access for web_scrape.",
         # Preview's bounded source proof.
-        "aggregation_numeric_value_field_type_mismatch_against_source_schema": "A plugin's numeric value_field receives strings unchanged from an observed-mode CSV source.",
+        "aggregation_numeric_value_field_type_mismatch_against_source_schema": (
+            "An observed-mode CSV source delivers text for the numeric value_field of a plugin, and a row that arrives with text fails there. "
+            "Blocking means no row gets through. A warning allows the run but does not promise delivery."
+        ),
         "csv_duplicate_headers": "The CSV header row or declared columns repeat an identical value before normalization.",
         "csv_fixed_schema_omits_observed_columns": "A fixed source schema omits observed fields and the configured validation failure route discards those rows.",
         "csv_source_blob_header_mismatch": "The bound CSV header has no matching column for a required field, and the source discards rows that fail validation.",
-        "csv_source_field_resolution_error": "CSV inspection, header normalization, or field mapping failed, or the source schema declaration could not be parsed.",
-        "declared_input_type_mismatch_against_source_schema": "A transform or output declares a concrete non-string type for a field that flows unchanged from an observed-mode CSV source.",
+        "csv_source_field_resolution_error": (
+            "The CSV source cannot read the configured header, mapping or schema. "
+            "If the sample is too short to decode the header, preview reports the skipped check as information."
+        ),
+        "declared_input_type_mismatch_against_source_schema": (
+            "A transform or output declares a concrete non-string type for a field that an observed-mode CSV source delivers as text, "
+            "and a row that arrives with text fails there. "
+            "Blocking means no row gets through. A warning allows the run but does not promise delivery."
+        ),
         "gate_expression_preview_memory_exhaustion": "Evaluating the gate expression during source preview exhausted its memory budget.",
         "gate_expression_type_mismatch_against_source_schema": (
             "The gate condition can fail for observed CSV rows. Blocking means no row can get through the gate. "
-            "Correct the field name or type. A warning does not stop the run. Rows that fail at the gate leave through on_error."
+            "Check the field name, type and route labels. A warning does not stop the run. Rows that fail at the gate leave through on_error."
         ),
         "gate_expression_unbounded_string_amplification": "The gate expression can amplify a source string without a provable bound.",
-        "source_inspection_failed": "Preview could not complete the required source inspection or source-backed proof.",
+        "source_inspection_failed": "Preview could not complete a required source check. A limit on CSV type checks only gives an information message.",
         # Closed argument codes and their distinct audit category values.
         "schema_validation": "The tool arguments did not pass the tool's declared schema.",
         "invalid_metadata_name": "The metadata patch must supply a nonblank name when the name is present.",

@@ -387,17 +387,6 @@ class TestDispatchTool:
         "version": 2
       }
     ]
-  },
-  "state": {
-    "version": 1,
-    "metadata": {
-      "name": "Untitled Pipeline",
-      "description": ""
-    },
-    "sources": {},
-    "nodes": [],
-    "edges": [],
-    "outputs": []
   }
 }"""
         )
@@ -874,7 +863,7 @@ class TestDispatchTool:
 
         assert result["success"] is False
         assert result["error"] == f"Session not found: {session_id}"
-        assert result["state"] == _empty_state().to_dict()
+        assert "state" not in result
 
     def test_generate_yaml_returns_string_for_valid_state(self, scratch_dir: Path) -> None:
         result = _dispatch_session_once(

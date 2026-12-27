@@ -35,6 +35,7 @@ from elspeth.web.composer.yaml_generator import (
     public_export_redaction,
     public_export_redaction_header,
     public_projection_digest,
+    uploaded_file_options,
 )
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, SOURCE_AUTHORING_KEY
@@ -1854,7 +1855,7 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
 
         public = generate_public_composition_dict(state)
 
-        assert public["nodes"][0]["options"] == {"parts": ["intro", "outro"]}
+        assert public["nodes"][0]["options"] == {"parts": ["intro", None, "outro"]}
 
     def test_no_fragment_or_file_digest_reaches_public_yaml(self) -> None:
         state = self._state({"tables": {"t": {"reference_content": _NODE_INLINE_MARKER, "reference_format": "csv"}}})
@@ -1891,6 +1892,44 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
         assert f'{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}lookup stripped=blob-linkage options=["tables.t.reference_content"]\n' in header
         assert _NODE_MARKER_BLOB_ID not in header
         assert _NODE_MARKER_SHA256 not in header
+
+    def test_only_root_authoring_records_are_skipped(self) -> None:
+        state = self._state({SOURCE_AUTHORING_KEY: {"draft": _NODE_INLINE_MARKER}, "lookup": {SOURCE_AUTHORING_KEY: _NODE_INLINE_MARKER}})
+        assert uploaded_file_options(state) == {("step", "lookup"): ["lookup.source_authoring"]}
+        assert public_export_redaction(state)["nodes"] == {"lookup": ["lookup.source_authoring"]}
+
+    def test_a_source_prompt_and_a_sink_path_need_no_source_data(self) -> None:
+        state = self._state({})
+        source = replace(state.sources["source"], plugin="llm", options={"system_prompt": _NODE_INLINE_MARKER})
+        output = replace(state.outputs[0], options={"path": "out.json"})
+        header = public_export_redaction_header(replace(state, sources={"source": source}, outputs=(output,)))
+        assert "inline_blob_bindings" in header and "sink_path_bindings" in header
+        assert "source_blob_ids" not in header
+
+    def test_a_field_named_blob_ref_is_not_a_file(self) -> None:
+        state = self._state({"mapping": {"blob_ref": "document"}})
+        assert uploaded_file_options(state) == {}
+        assert public_export_redaction(state)["nodes"] == {}
+        header = public_export_redaction_header(state)
+        assert '["step:lookup.options.mapping"]' in header and "Enter these options again" in header
+        assert "upload" not in header and "inline_blob_bindings" not in header
+
+    def test_notice_names_only_the_options_missing_from_the_projection(self) -> None:
+        state = self._state({})
+        mapper = replace(state.nodes[0], plugin="field_mapper", options={"mapping": {"blob_id": "document", "x": "y"}, "select_only": True})
+        source = replace(
+            state.sources["source"],
+            options={"path": "in.csv", "blob_ref": _NODE_MARKER_BLOB_ID, "mode": "bind_source", "field_mapping": {"blob_id": "id"}},
+        )
+        output = replace(state.outputs[0], options={"path": "out.json", "items": [{"custody": {"sample_blob_id": "removed"}}]})
+        state = replace(state, sources={"source": source}, nodes=(mapper,), outputs=(output,))
+        assert generate_public_composition_dict(state)["nodes"][0]["options"] == {"mapping": {"x": "y"}, "select_only": True}
+        header = public_export_redaction_header(state)
+        assert '"step:lookup.options.mapping.blob_id"' in header
+        assert '"source:source.options.field_mapping.blob_id"' in header
+        assert '"output:out.options.items[0].custody.sample_blob_id"' in header
+        assert ".options.mode" not in header and ".mapping.x" not in header
+        assert "inline_blob_bindings" not in header and "removed" not in header and ".options.path" not in header
 
 
 _BLOB_ROWS_BLOB_ID = "33333333-3333-4333-8333-333333333333"

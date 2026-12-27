@@ -98,6 +98,7 @@ class DiffResponse(_ResponseRecord):
     edges: ChangeSet
     outputs: ChangeSet
     sources: ChangeSet | None = None
+    order_changed: Annotated[tuple[Literal["sources", "nodes", "edges", "outputs"], ...], BeforeValidator(_sequence)] | None = None
     warnings_introduced: Strings
     warnings_resolved: Strings
     total_changes: int
@@ -106,6 +107,9 @@ class DiffResponse(_ResponseRecord):
     def _sources_presence(self) -> Self:
         if ("sources" in self.model_fields_set) != self.sources_changed or ("sources" in self.model_fields_set and self.sources is None):
             raise FrameworkBugError("Invalid source diff presence")
+        order = self.order_changed or ()
+        if ("order_changed" in self.model_fields_set and not order) or len(set(order)) != len(order) or self.total_changes < len(order):
+            raise FrameworkBugError("Invalid order diff presence")
         return self
 
 
@@ -233,7 +237,6 @@ class ProofEvidence(_ResponseRecord):
     blob_source_count: int | None = None
     max_blob_sources: int | None = None
     max_declared_input_type_checks: int | None = None
-    max_declared_input_type_diagnostics: int | None = None
     selected_record_count: int | None = Field(default=None, ge=0)
     sample_extra_record_count: int | None = Field(default=None, ge=0)
     all_rows_inspected: bool | None = None
@@ -243,7 +246,7 @@ class ProofEvidence(_ResponseRecord):
         if self.source == "pipeline":
             pipeline_evidence_shapes = (
                 {"source", "blob_source_count", "max_blob_sources"},
-                {"source", "max_declared_input_type_checks", "max_declared_input_type_diagnostics"},
+                {"source", "max_declared_input_type_checks"},
             )
             if self.model_fields_set not in pipeline_evidence_shapes:
                 raise FrameworkBugError("Invalid pipeline proof evidence")

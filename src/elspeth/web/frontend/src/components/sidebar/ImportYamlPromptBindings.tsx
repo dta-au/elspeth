@@ -55,13 +55,13 @@ export function ImportYamlPromptBindings({
   if (steps.length === 0) return null;
   const busy = disabled || uploadStatus !== null;
   return (
-    <section className="import-yaml-source-bindings" aria-label="Prompt files">
-      <div className="import-yaml-source-bindings-heading">Prompt files</div>
+    <section className="import-yaml-source-bindings" aria-label="Files for prompts and other options">
+      <div className="import-yaml-source-bindings-heading">Files for prompts and other options</div>
       <p className="field-hint">
-        Add all prompt files at once. Match by file name gives q01.txt to the query q01. Check each row before you import.
+        Add all files at once. Match by file name gives q01.txt to the query q01. Check each row before you import.
       </p>
       <div className="import-yaml-prompt-tools">
-        <Input type="file" multiple className="input" aria-label="Add prompt files" onChange={onAddFiles} disabled={busy} />
+        <Input type="file" multiple className="input" aria-label="Add files for prompts and other options" onChange={onAddFiles} disabled={busy} />
         <Button onClick={onMatchByName} disabled={busy || files.length === 0}>
           Match by file name
         </Button>
@@ -72,7 +72,7 @@ export function ImportYamlPromptBindings({
         const offersCommon = stepOffersCommonPrompt(step, answers);
         const hasOpenQuery = step.prompts.some((prompt) => prompt.role === "query" && !answers[prompt.field_path]);
         return (
-          <div key={step.step} className="import-yaml-source-bindings-list" role="group" aria-label={`Prompts of ${step.step}`}>
+          <div key={step.step} className="import-yaml-source-bindings-list" role="group" aria-label={`Files for ${step.step}`}>
             <div className="import-yaml-source-binding-name">{step.step}</div>
             {step.prompts.map((prompt) => {
               const answer = answers[prompt.field_path] ?? "";

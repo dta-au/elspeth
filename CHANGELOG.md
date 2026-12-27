@@ -953,6 +953,23 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Local outputs can grow beyond 1 GiB while staging and checking the file in bounded parts.
 - After a gap of at least 24 hours, automatic recovery starts counting attempts without progress from zero again.
 - Replay and verify can read a file that a step used successfully even if a later batch rejected the same file for another row.
+- Narrative results identify partial and unavailable previews and keep the summaries they can show.
+- Prompt cards use neutral wording when an instruction combines file and inline text.
+- Review cards and their headings name the author only when the review establishes who wrote the text.
+- YAML import names the step when a prompt needs text or a file.
+- YAML import uses the checked draft for review and refuses keys that would merge when saved.
+- The import notice lists steps with unnamed missing files even when they also need prompts.
+- Saving a prompt file keeps the previous validation result and marks the edit as awaiting a fresh check.
+- A new term definition needs a place in the replacement prompt and a fresh review. For plain text, omit the definition.
+- To change a structured prompt, edit its parts or replace the whole prompt. Composer refuses a text edit that unchanged parts would overwrite.
+- When you attach a file to an unknown query, Composer lists the available queries and leaves the step unchanged.
+- Composer checks a term definition before showing its review card. Keep template expressions in the prompt.
+- The Composer’s optional prompt-shield recommendation names unchecked prompt fields or the step that changes them.
+- The Composer MCP server records calls in the named session’s history before reporting success and keeps that history
+  after deletion. Calls without a session use a separate file. If the deletion record cannot be confirmed, the answer
+  says the session was deleted.
+- Composer sends pasted text as it is, with its indentation and trailing blank lines, in messages, edits and requests about
+  a file. The length limit counts what is sent.
 - A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
   source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
   holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or
@@ -997,6 +1014,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The Web run page shows the final status and counts, lists discards by stage and labels recent errors separately.
 - Publishing to the shared library stops and names each option in a step, source or output that uses an uploaded file.
   Before, the entry was published without that content.
+- The YAML export lists each source, step and output option whose file you need to supply on import.
 - A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
   names the open reviews.
 - The card for a term closes when an edit takes the term out of the prompt.
@@ -1029,6 +1047,21 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   decision for you, the next step of that kind waits for your decision, also in
   a later message and under another name. The same holds when it removes a
   prompt shield that had settled the decision.
+- CSV preview reads IDNA files and skips the header check when the sample is too short to decode the column names.
+- CSV preview reports when a gate condition returns a result that matches no configured route.
+- CSV preview checks the selected arm of a constant conditional even when the other arm reads a field of unknown type.
+- Source inspection no longer calls a file binary because the sample ends partway through a character.
+- JSON preview lets a later record use a mapped field name from a rejected record.
+- A CSV file with a batch step that needs numbers is refused only when no row can get through the pipeline. Before, one
+  path to the step was enough, also when no row took it.
+- The same holds for a step or output that declares a number for a column that arrives as text.
+- A text source over a `.csv` or `.json` file is no longer refused for the columns or records of that file, for example a
+  repeated header, and gets no notices about them.
+- A `field_mapping` that names no column of the CSV header that the check read is refused before the run. Before, the
+  run started and failed.
+- A pipeline over a CSV file is no longer refused because its steps and outputs declare more than 256 field types.
+- The check of a CSV file reads a quoted first column name after a byte order mark as the run does, and no longer takes
+  a column name that it saw only in part for a repeated one.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
@@ -1086,8 +1119,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A text file over 8 KB is no longer refused on upload with "Detected content type 'application/octet-stream'" when the
   first 8,192 bytes end inside a character, such as an accented letter.
 - The model looks up a validation error by its code. By the text of the message it could get the explanation of another error.
+- The comparisons that the model reads also report another order of sources or branches, and a change between `1` and `true`.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
+- A forked session asks for its own reviews of prompts read from files and the terms in those prompts.
 - On shared network storage, a file named in row data that shows late fails only
   the row that reads it. Once the file shows, it can be read and stored normally.
   If one row was split into several that read the same file, and only some of

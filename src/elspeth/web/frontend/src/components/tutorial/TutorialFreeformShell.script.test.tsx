@@ -50,6 +50,7 @@ it("offers Accept without an amendment control for a scripted interpretation", a
     kind: "vague_term", llm_draft: "interesting and engaging", accepted_value: null,
     choice: "pending", created_at: "2026-11-13T12:00:00Z", resolved_at: null,
     actor: "system:composer", interpretation_source: "user_approved",
+    surface_origin: "composer_llm",
     model_identifier: "anthropic/claude-opus-4-7", model_version: "20260518",
     provider: "anthropic", composer_skill_hash: "0".repeat(64),
     arguments_hash: null, hash_domain_version: null,

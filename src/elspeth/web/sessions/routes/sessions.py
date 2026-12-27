@@ -34,7 +34,7 @@ from elspeth.web.coordination.contracts import (
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, reopen_prompt_terms
 from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
 from elspeth.web.sessions.converters import composition_payload_from_columns, require_readable_stored_state
@@ -256,19 +256,7 @@ def _rewrite_inline_content_blob_refs(
 
 
 def _reopen_rebased_prompt_file_reviews(nodes: Any) -> None:
-    """Return each rebased file-prompt node's prompt review to PENDING, in place.
-
-    A prompt-file review is anchored on the file marker's blob id, and the fork
-    has just rebased every such marker onto the child's copy. A review copied
-    RESOLVED would therefore drift in the child and refuse every run with no
-    card to approve, while the parent's approval rows are deliberately not
-    copied (they name the parent's events and blobs). The child gets a fresh
-    pending requirement drafted from its own rebased options, with no event, so
-    the ordinary surfacer mints the child's own card and snapshot.
-
-    Only nodes with a file-backed prompt are reopened: an all-inline prompt
-    review names no blob, so it carries over unchanged.
-    """
+    """Stage the fork's own reviews for each file-backed prompt and its terms."""
     if nodes is None:
         return
     if type(nodes) is not list:
@@ -277,22 +265,17 @@ def _reopen_rebased_prompt_file_reviews(nodes: Any) -> None:
         if type(node) is not dict:
             raise AuditIntegrityError(f"Tier 1 audit anomaly: nodes[{index}] must be an exact dict")
         options = node["options"]
-        if node["plugin"] != "llm" or options is None or not prompt_file_binding_paths(options):
+        needs_fork_reviews = node["plugin"] == "llm" and options is not None and bool(prompt_file_binding_paths(options))
+        if not needs_fork_reviews:
             continue
-        requirements = options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None
+        requirements, rendered = reopen_prompt_terms(options)
         cleared = dict(options)
-        if type(requirements) is list:
-            # Drop the copied prompt review outright so the stager appends a
-            # pending one; its id is kept through ``existing_options``.
-            cleared[INTERPRETATION_REQUIREMENTS_KEY] = [
-                requirement
-                for requirement in requirements
-                if not (
-                    type(requirement) is dict
-                    and "kind" in requirement
-                    and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value
-                )
-            ]
+        cleared[INTERPRETATION_REQUIREMENTS_KEY] = [
+            row for row in requirements if row["kind"] != InterpretationKind.LLM_PROMPT_TEMPLATE.value
+        ]
+        if rendered is not None:
+            cleared["prompt_template"] = rendered
+            cleared.pop("approved_prompt_artifact_hash", None)
         node["options"] = dict(
             _options_with_default_prompt_template_review(
                 node_id=node["id"],

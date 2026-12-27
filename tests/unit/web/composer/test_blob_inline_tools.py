@@ -1627,6 +1627,15 @@ def test_set_nested_option_never_creates_a_mapping_key_from_a_list_position(opti
     assert options == original
 
 
+def test_import_fills_only_vacant_list_positions() -> None:
+    from elspeth.web.composer.tools.blobs import _set_nested_option
+
+    options = {"columns": [None, "b"]}
+    with pytest.raises(ValueError, match="already holds a value"):
+        _set_nested_option(options, ["columns", "1"], "marker", replace_existing=False)
+    assert _set_nested_option(options, ["columns", "0"], "marker", replace_existing=False) == {"columns": ["marker", "b"]}
+
+
 def test_set_nested_option_does_not_overwrite_occupied_list_template_when_rebinding() -> None:
     from elspeth.web.composer.tools.blobs import _set_nested_option
 
