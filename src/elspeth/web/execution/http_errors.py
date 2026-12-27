@@ -1,12 +1,13 @@
 """Shared HTTP projections for execution admission errors."""
 
-from typing import Literal, TypedDict
+from typing import Literal, TypedDict, assert_never
 
 from fastapi import HTTPException
 
 from elspeth.web.execution.errors import PipelineValidationError
 from elspeth.web.execution.fanout_guard import ExecutionFanoutGuardPayload
 from elspeth.web.execution.secret_guard import ExecutionSecretApprovalGuardPayload
+from elspeth.web.interpretation_state import InterpretationReviewCapacityError, InterpretationReviewIntegrityError
 
 
 class FanoutApprovalDetail(TypedDict):
@@ -23,6 +24,40 @@ class SecretApprovalDetail(TypedDict):
 
 class ExecutionAcknowledgementRequired(TypedDict):
     detail: FanoutApprovalDetail | SecretApprovalDetail
+
+
+def interpretation_review_http_exception(
+    exc: InterpretationReviewCapacityError | InterpretationReviewIntegrityError, *, operation: Literal["execute", "publish"]
+) -> HTTPException:
+    """Name the affected component without exposing internal review evidence."""
+    match exc:
+        case InterpretationReviewCapacityError():
+            status_code = 422
+            error_type = "source_data_contract_analysis_limit_exceeded"
+            message = "Source data-contract review analysis exceeds the bounded work limit."
+        case InterpretationReviewIntegrityError():
+            status_code = 409
+            error_type = "interpretation_review_drift"
+            message = (
+                f"The approved {exc.kind.value} review for {exc.component_type} {exc.component_id!r} no longer matches the current pipeline"
+            )
+            message += ", so the run was not started." if operation == "execute" else "."
+        case _:
+            assert_never(exc)
+    if operation == "publish":
+        message += " Nothing was published."
+    return HTTPException(
+        status_code=status_code,
+        detail={
+            "error_type": error_type,
+            "kind": error_type,
+            "detail": message,
+            "message": message,
+            "component_id": exc.component_id,
+            "component_type": exc.component_type,
+            "review_kind": exc.kind.value,
+        },
+    )
 
 
 def pipeline_validation_http_exception(exc: PipelineValidationError) -> HTTPException:

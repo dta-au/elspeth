@@ -69,6 +69,9 @@ _FREE_TEXT_DISPOSITIONS = {
     "src/elspeth/web/preferences/models.py:UpdateComposerPreferencesRequest.tutorial_source_data_hash": "structural_identifier",
     "src/elspeth/web/secrets/schemas.py:CreateSecretRequest.name": "managed_secret_channel",
     "src/elspeth/web/secrets/schemas.py:CreateSecretRequest.value": "managed_secret_channel",
+    # Parsed in memory and answered to the same user; the import scans the text where it enters.
+    "src/elspeth/web/sessions/routes/composer/state.py:ImportMissingFilesRequest.yaml": "parsed_not_persisted",
+    "src/elspeth/web/sessions/routes/composer/state.py:ImportStateYamlRequest.common_prompt_queries": "structural_identifier",
     "src/elspeth/web/sessions/routes/composer/state.py:ImportStateYamlRequest.yaml": "parsed_state_guard",
     "src/elspeth/web/sessions/routes/composer/state.py:InlineBlobBindingRequest.blob_id": "structural_identifier",
     "src/elspeth/web/sessions/routes/composer/state.py:SourceBlobRowsBindingRequest.blob_ids": "structural_identifier",
@@ -173,6 +176,7 @@ def test_every_scoped_request_free_text_field_has_a_closed_disposition() -> None
         "inherited_model_guard",
         "managed_secret_channel",
         "model_guard",
+        "parsed_not_persisted",
         "parsed_state_guard",
         "private_acceptance_probe",
         "provider_boundary_guard",
@@ -180,6 +184,16 @@ def test_every_scoped_request_free_text_field_has_a_closed_disposition() -> None
         "server_configuration_probe",
         "structural_identifier",
         "unused_not_persisted",
+    }
+
+
+def test_only_the_missing_files_check_is_parsed_without_being_stored() -> None:
+    """The kind is true only for a field whose own test shows that its text stays nowhere.
+
+    For this field: test_missing_files_check_neither_stores_nor_logs_the_document.
+    """
+    assert {field for field, kind in _FREE_TEXT_DISPOSITIONS.items() if kind == "parsed_not_persisted"} == {
+        "src/elspeth/web/sessions/routes/composer/state.py:ImportMissingFilesRequest.yaml"
     }
 
 
@@ -633,6 +647,8 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # fingerprint and field bounds; neither hydration dispatches or publishes it.
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state.state_from_committed_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._validate_terminal_graph_review.state_from_committed_record": "committed_checkpoint_comparison",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl.prepare_graph_recovery._sync.state_from_committed_record": "committed_checkpoint_comparison",
+    "src/elspeth/web/composer/held_draft.py:HeldDraft.after.state_from_committed_record": "provider_guard_downstream",
     "src/elspeth/web/sessions/graph_recovery.py:read_editable_checkpoint.composition_payload_from_record": "recovery_checkpoint_guard",
     "src/elspeth/web/sessions/graph_recovery.py:require_editable_stored_graph.state_from_committed_record": "recovery_checkpoint_guard",
     "src/elspeth/web/audit_readiness/routes.py:create_audit_readiness_router.explain.state_from_committed_record": "provider_guard_downstream",
@@ -662,11 +678,14 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # written or published.
     "src/elspeth/web/sessions/converters.py:require_readable_stored_state.state_from_committed_record": "stored_state_admission_check",
     "src/elspeth/web/sessions/composer_turn.py:_run_composer_turn._state_from_record": "provider_guard_downstream",
+    # Reads the draft a decision was taken on, only to write its metadata into the next draft.
+    "src/elspeth/web/sessions/converters.py:stored_metadata_after_decision.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__.state_from_record": "interpretation_internal",
-    "src/elspeth/web/sessions/pending_interpretation.py:_find_node_spec_from_state_record.state_from_committed_record": "interpretation_internal",
+    # The draft a review is judged against; it is compared and dropped, never returned, sent or written.
+    "src/elspeth/web/sessions/pending_interpretation.py:StoredDraft.restored_draft.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/_helpers.py:_open_decision_matters._state_from_record": "authenticated_state_response",
@@ -675,12 +694,12 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/routes/composer/state.py:_surface_reverted_interpretation_reviews._state_from_record": "interpretation_internal",
     "src/elspeth/web/sessions/routes/composer/state.py:get_current_state._state_from_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/composer/state.py:get_state_yaml._state_from_record": "authenticated_state_response",
+    "src/elspeth/web/sessions/routes/composer/state.py:list_files_missing_from_import.composition_state_from_runtime_yaml": "read_only_diagnostics",
     "src/elspeth/web/sessions/routes/composer/state.py:seed_state_from_runtime_yaml.composition_state_from_runtime_yaml": "direct_state_guard",
     "src/elspeth/web/sessions/routes/workflow/inspect.py:create_workflow_inspect_router.inspect_workflow_state.state_from_committed_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.fork_entry.composition_state_from_runtime_yaml": "direct_state_guard",
     # Another user's copy is scanned where it arrives: the fork (fork_entry) and its seed.
     "src/elspeth/web/sessions/routes/workflow/library.py:create_library_router.publish_entry.state_from_committed_record": "consumer_scanned_at_fork",
-    "src/elspeth/web/sessions/service.py:SessionServiceImpl.resolve_interpretation_event._sync.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl.resolve_interpretation_event._sync.state_from_record": "interpretation_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._settle_pipeline_composition_proposal._sync.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._settle_pipeline_composition_proposal._sync.state_from_record": "proposal_internal",

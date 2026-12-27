@@ -13,7 +13,7 @@
 //      required: Response ready / Pipeline updated / Review required /
 //      Pipeline ready.
 //   3. useCompletionOutcome mirrors ExecuteButton's gate inputs EXACTLY:
-//      reviewPending is `!optedOut && pendingCount > 0` over the SAME
+//      reviewPending is `pendingCount > 0` over the SAME
 //      pendingBySession map (unfiltered — every pending row blocks Run, so
 //      every pending row must block a "ready" claim), and executionReady is
 //      `validationResult?.readiness?.execution_ready === true`. A label that
@@ -160,13 +160,13 @@ describe("useCompletionOutcome -- ExecuteButton gate mirror", () => {
     expect(result.current).toBe("pipeline_updated");
   });
 
-  it("session opt-out unblocks review, mirroring the run gate's complement", () => {
+  it("a card that still waits after the session opt-out requires review, exactly like the run gate", () => {
     useInterpretationEventsStore.setState({
       pendingBySession: { "sess-1": { "evt-1": PENDING_EVENT } },
       optedOutBySession: { "sess-1": true },
     });
     const { result } = renderHook(() => useCompletionOutcome("sess-1", true));
-    expect(result.current).toBe("pipeline_updated");
+    expect(result.current).toBe("review_required");
   });
 
   it("backend execution admission yields pipeline_ready", () => {

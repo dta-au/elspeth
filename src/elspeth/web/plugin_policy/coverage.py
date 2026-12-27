@@ -144,7 +144,8 @@ def build_output_stream_graph(nodes: Sequence[NodeSpec], sources: Mapping[str, S
         for stream in _node_output_streams(node, joins):
             register(stream, node)
         for stream in _node_input_streams(node):
-            register_first(consumers, stream, node)
+            if stream:
+                register_first(consumers, stream, node)
 
     for node in nodes:
         if node.node_type == "queue":
@@ -389,7 +390,7 @@ def _stable_source_items(state: CompositionState) -> tuple[tuple[str, SourceSpec
 
 def _valid_source_stream(value: object) -> str | None:
     """Return the name a run connects by, or ``None`` for anything but a non-empty string: fail closed."""
-    return (_connection_name(value) or None) if type(value) is str else None
+    return _connection_name(value) or None
 
 
 def control_coverage_findings(
@@ -546,12 +547,29 @@ def producers_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[NodeSpec |
         return predecessors if predecessors and node.id not in graph.sources_by_stream else (*predecessors, None)
     ways: list[NodeSpec | None] = []
     for stream in _node_input_streams(node):
+        if not stream:
+            ways.append(None)
+            continue
         producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
         ways.extend(producers)
         # A source that feeds a queue is counted at the queue, not again here.
         if not producers or (stream in graph.sources_by_stream and stream not in graph.queue_predecessors):
             ways.append(None)
     return tuple(ways) or (None,)
+
+
+def sources_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[str, ...]:
+    """Name direct sources at their first step, counting a queue's sources only at the queue."""
+    streams = (node.id,) if node.node_type == "queue" else tuple(s for s in _node_input_streams(node) if s not in graph.queue_predecessors)
+    return tuple(sorted({name for stream in streams if stream in graph.sources_by_stream for name in graph.sources_by_stream[stream]}))
+
+
+def declared_control_scan_scopes(node: NodeSpec) -> Literal["all"] | tuple[str, ...]:
+    """For display only, distinguish all fields from a list containing the name 'all'."""
+    if "fields" in node.options and node.options["fields"] == "all":
+        return "all"
+    fields = _declared_scan_scopes(node.options)
+    return tuple(sorted(fields)) if all(field.strip() for field in fields) else ()
 
 
 def _ways_past_the_control(
@@ -671,8 +689,12 @@ def _declared_scan_scopes(options: Mapping[str, object]) -> frozenset[str]:
     return frozenset()
 
 
-def _connection_name(authored: str) -> str:
+def _connection_name(authored: object) -> str:
     """The name a run connects by, for the kinds the settings of a run trim (``core/config.py``).
+
+    A value that is not text is no name and gives ``""``, which joins nothing:
+    the check of the draft names the wrong field, and what stands behind it has
+    an unknown producer.
 
     Trimmed: a step's ``input``, ``on_success`` and ``on_error``, a source's
     ``on_success``, fork branches, the branches of a join, and the id of a step
@@ -680,7 +702,7 @@ def _connection_name(authored: str) -> str:
     names of queues, sources and outputs. For the case of an output's name see
     ``output_name_in_a_run``.
     """
-    return authored.strip()
+    return authored.strip() if type(authored) is str else ""
 
 
 def _published_name(node: NodeSpec) -> str | None:
@@ -719,7 +741,7 @@ def _node_output_streams(node: NodeSpec, joins: frozenset[str] = frozenset()) ->
         streams.extend(destination for destination in node.routes.values() if destination != _FORK or not node.fork_to)
     if node.fork_to:
         streams.extend(_connection_name(branch) for branch in node.fork_to)
-    return tuple(dict.fromkeys(streams))
+    return tuple(dict.fromkeys(stream for stream in streams if stream))
 
 
 def _node_input_streams(node: NodeSpec) -> tuple[str, ...]:

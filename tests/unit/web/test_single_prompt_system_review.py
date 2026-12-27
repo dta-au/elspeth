@@ -7,7 +7,6 @@ from elspeth.web.composer.state import CompositionState
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
-    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     approved_prompt_artifact_hash_from_options,
     materialize_state_for_execution,
@@ -30,14 +29,16 @@ def _approved_options(*, structured: bool, system: str | None) -> dict[str, obje
 
 @pytest.mark.parametrize("structured", [False, True])
 @pytest.mark.parametrize("original,changed", [("Decorator", "Assistant"), (None, "Assistant"), ("Decorator", None)])
-def test_execution_rejects_system_drift_after_single_prompt_approval(structured: bool, original: str | None, changed: str | None) -> None:
+def test_execution_waits_when_the_system_prompt_is_not_the_approved_one(
+    structured: bool, original: str | None, changed: str | None
+) -> None:
     options = _approved_options(structured=structured, system=original)
     unchanged = materialize_state_for_execution(_state_with_llm(options))
     assert isinstance(unchanged, CompositionState)
     assert unchanged.nodes[0].options["approved_prompt_artifact_hash"] == options["approved_prompt_artifact_hash"]
 
-    with pytest.raises(InterpretationReviewIntegrityError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(_state_with_llm({**options, "system_prompt": changed}))
+    waiting = materialize_state_for_execution(_state_with_llm({**options, "system_prompt": changed}))
+    assert isinstance(waiting, InterpretationReviewPending)
 
 
 @pytest.mark.parametrize("structured", [False, True])

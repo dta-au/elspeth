@@ -1343,6 +1343,47 @@ export interface ImportCompositionYamlRequest {
    * blob-storage-path source that has no entry here rather than assuming one.
    */
   source_blob_ids?: Record<string, string>;
+  /** Field path -> uploaded file, for prompts that an export left out. */
+  inline_blob_bindings?: Record<string, { blob_id: string }>;
+  /** Field paths of queries that lost a file and are meant to use the step's common prompt. */
+  common_prompt_queries?: string[];
+  /** Source name -> uploaded files in row order, for a source that reads several files. */
+  source_blob_rows?: Record<string, { blob_ids: string[] }>;
+  /** Output name -> path option -> a file below the session's own outputs folder. */
+  sink_path_bindings?: Record<string, Record<string, { folder: "outputs"; relative_path: string }>>;
+}
+
+/** What the user answered for the rows of `ImportMissingFiles`, except the source files. */
+export type ImportAnswers = Omit<ImportCompositionYamlRequest, "yaml" | "source_blob_ids">;
+
+export interface ImportMissingSource { name: string; takes: "file" | "files"; path: string | null }
+export interface ImportMissingPrompt {
+  step: string;
+  field_path: string;
+  role: "query" | "common" | "system" | "other";
+  name: string;
+  has_common_prompt: boolean;
+  needed: boolean;
+}
+export interface ImportMissingOutput { name: string; option: string }
+
+/** What a YAML document lacks before it can be imported and run in this session. */
+export interface ImportMissingFiles {
+  sources: ImportMissingSource[];
+  prompts: ImportMissingPrompt[];
+  outputs: ImportMissingOutput[];
+  /** Steps that lost files, where the export does not say at which option. */
+  steps_without_names: string[];
+}
+
+/** Ask the server which files and output paths this YAML needs. Stores nothing. */
+export async function listFilesMissingFromImport(sessionId: string, yamlText: string): Promise<ImportMissingFiles> {
+  const response = await authFetch(`/api/sessions/${sessionId}/state/yaml/missing-files`, {
+    method: "POST",
+    headers: authHeaders("application/json"),
+    body: JSON.stringify({ yaml: yamlText }),
+  });
+  return parseResponse<ImportMissingFiles>(response);
 }
 
 /**
@@ -1369,10 +1410,13 @@ export async function importCompositionYaml(
   sessionId: string,
   yamlText: string,
   sourceBlobIds?: Record<string, string>,
+  answers?: ImportAnswers,
 ): Promise<ImportedCompositionState> {
-  const body: ImportCompositionYamlRequest = sourceBlobIds
-    ? { yaml: yamlText, source_blob_ids: sourceBlobIds }
-    : { yaml: yamlText };
+  const body: ImportCompositionYamlRequest = {
+    yaml: yamlText,
+    ...(sourceBlobIds ? { source_blob_ids: sourceBlobIds } : {}),
+    ...answers,
+  };
   const response = await authFetch(`/api/sessions/${sessionId}/state/yaml`, {
     method: "POST",
     headers: authHeaders("application/json"),

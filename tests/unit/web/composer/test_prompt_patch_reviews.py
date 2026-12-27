@@ -865,6 +865,104 @@ def test_the_stored_prompts_own_text_with_null_parts_and_carried_rows_replaces_n
 
 
 @pytest.mark.parametrize("writer", _WRITERS)
+@pytest.mark.parametrize("parts_null", [True, False], ids=["null-parts", "no-parts-key"])
+@pytest.mark.parametrize("rendering", ["stored", "export"])
+@pytest.mark.parametrize("definition", ["support categories", "billing categories"])
+def test_repeated_prompt_note_follows_the_reconciled_definition(writer: str, parts_null: bool, rendering: str, definition: str) -> None:
+    state = _approved_state(structured=True)
+    prompt = _export_prompt(state) if rendering == "export" else state.nodes[0].options["prompt_template"]
+    call = _replace_call(
+        writer,
+        state,
+        prompt=prompt,
+        parts_null=parts_null,
+        requirements=[{"kind": "vague_term", "user_term": "category", "draft": definition}],
+    )
+
+    result = execute_tool(writer, call, state, _mock_catalog())
+
+    if definition == "support categories":
+        _assert_prompt_kept(result, state)
+        return
+    assert result.success, result.validation.errors
+    options = result.updated_state.nodes[0].options
+    [term] = [row for row in options["interpretation_requirements"] if row["status"] == "pending"]
+    assert (term["id"], term["draft"], term["event_id"]) == ("category", "billing categories", None)
+    assert options["prompt_template"] == "Classify pending interpretation for {{ row.text }}."
+    data = result.data or {}
+    assert "prompt_unchanged_node_ids" not in data
+    assert "prompt_unchanged_note" not in data
+
+
+@pytest.mark.parametrize("copies", [1, 50], ids=["shown", "same-length-omitted"])
+@pytest.mark.parametrize("value", ["yes", "not"])
+def test_repeated_prompt_note_tracks_the_lookup_of_an_open_card(value: str, copies: int) -> None:
+    first = execute_tool(
+        "patch_node_options",
+        {"node_id": "code_themes", "patch": {"lookup": {"x": "yes" * copies}}},
+        _approved_state(structured=True),
+        _mock_catalog(),
+    )
+    assert first.success, first.validation.errors
+    state = first.updated_state
+    options = state.nodes[0].options
+    assert [row["kind"] for row in options["interpretation_requirements"] if row["status"] == "pending"] == ["llm_prompt_template"]
+    patch = {"prompt_template": options["prompt_template"], "lookup": {"x": value * copies}}
+    result = execute_tool("patch_node_options", {"node_id": "code_themes", "patch": patch}, state, _mock_catalog())
+
+    assert result.success, result.validation.errors
+    after = result.updated_state.nodes[0].options
+    assert after["lookup"] == {"x": value * copies}
+    assert after["prompt_template"] == options["prompt_template"]
+    if copies == 1 and value == "not":
+        assert '"x" = "not"' in after["interpretation_requirements"][0]["draft"]
+    else:
+        assert after["interpretation_requirements"] == options["interpretation_requirements"]
+    data = result.data or {}
+    assert ("prompt_unchanged_note" in data) is (value == "yes")
+    assert ("prompt_unchanged_node_ids" in data) is (value == "yes")
+
+
+def test_repeated_prompt_note_is_omitted_when_only_a_pending_definition_changes() -> None:
+    state = _amended_approved_state(pending_audience=True)
+    rows = _echoed_rows(state, "export")
+    next(row for row in rows if row["user_term"] == "audience")["draft"] = "first-time buyers"
+    call = _replace_call("patch_node_options", state, prompt=_export_prompt(state), requirements=rows)
+
+    result = execute_tool("patch_node_options", call, state, _mock_catalog())
+
+    assert result.success, result.validation.errors
+    before, after = state.nodes[0].options, result.updated_state.nodes[0].options
+    assert after["prompt_template"] == before["prompt_template"]
+    assert after["approved_prompt_artifact_hash"] == before["approved_prompt_artifact_hash"]
+    audience = next(row for row in after["interpretation_requirements"] if row["id"] == "audience")
+    assert (audience["status"], audience["draft"]) == ("pending", "first-time buyers")
+    data = result.data or {}
+    assert "prompt_unchanged_node_ids" not in data
+    assert "prompt_unchanged_note" not in data
+
+
+def test_set_pipeline_lists_only_the_repeated_prompt_that_keeps_its_approval() -> None:
+    state = _two_structured_nodes()
+    args, error = _serialize_set_pipeline_arguments(state)
+    assert error is None and args is not None
+    kept, edited = args["nodes"]
+    for node in (kept, edited):
+        del node["options"]["prompt_template_parts"]
+    edited["options"]["response_field"] = "second_response"
+    edited["options"]["system_prompt"] = "Use the categories in the prompt."
+
+    result = execute_tool("set_pipeline", args, state, _mock_catalog())
+
+    assert result.success, result.validation.errors
+    assert _node(result.updated_state, kept["id"]).options == _node(state, kept["id"]).options
+    reviews = _node(result.updated_state, edited["id"]).options["interpretation_requirements"]
+    assert [row["kind"] for row in reviews if row["status"] == "pending"] == ["llm_prompt_template"]
+    assert list(result.data["prompt_unchanged_node_ids"]) == [kept["id"]]
+    assert result.data["prompt_unchanged_note"] == _PROMPT_UNCHANGED_NOTE
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
 def test_keeping_the_prompt_does_not_stop_the_rest_of_the_write(writer: str) -> None:
     state = _approved_state(structured=True)
     stored = deep_thaw(state.nodes[0].options)

@@ -217,7 +217,9 @@ def _authored(source_options: Mapping[str, object] | None = None) -> Composition
                 description="writes rows",
             ),
         ),
-        metadata=PipelineMetadata(name="every kind", description="uses every node kind"),
+        metadata=PipelineMetadata(
+            name="every kind", description="uses every node kind", owed_decisions={"gate_condition_authored": ("split",)}
+        ),
         version=1,
     )
 

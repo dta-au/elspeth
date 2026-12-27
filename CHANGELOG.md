@@ -141,6 +141,9 @@ or an image.
   the run over, first end it with `elspeth abandon <run_id> --execute`. A web
   run that has failed or is interrupted can be resumed from the command line
   as before. Change scripts that resume a web run after its server was killed.
+- **A stored pipeline draft may hold one more metadata key.** `owed_decisions`
+  is there only when a step with a decision was removed. Tools that read the
+  Sessions store directly must allow it; the API and the YAML export leave it out.
 - **Check the settings of the Landscape PostgreSQL server.** A run now
   starts only if the server stores each commit durably. PostgreSQL needs
   `fsync` and `full_page_writes` on, any `synchronous_commit` level except
@@ -601,6 +604,13 @@ or an image.
 - A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
 - The Composer no longer adds a required prompt-shield or content-safety control for you. An edit that would leave an LLM step without a control this deployment requires is refused and changes nothing, both when it is proposed and when the proposal is accepted, unless that step already lacked the control before the edit and the edit does not widen that gap. The refusal lists each control the edit leaves missing, its role and plugin, and how many LLM steps are uncovered where the edit opens or widens a gap. Accepting such a proposal returns HTTP 422 (`proposal_required_controls_changed`), rejects it and applies nothing; ask the Composer to propose the change again with the control. A step that already lacked the control does not block other edits, and neither does a required control that has no plugin available in this deployment; in both cases the run is refused before it starts. Earlier releases inserted the missing control steps into the edit. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
+- **Accepted prompt reviews can open again after the upgrade.** The review of an LLM step now also covers what the step
+  sends beside its prompt text. An earlier acceptance no longer counts for a step with `queries`, lookup data, image
+  columns, answer fields or a prompt that reads the whole row, nor for a prompt held in a file when the step declares
+  `required_input_fields`. The run waits until the user has answered the new card.
+- **Accepted prompt-shield decisions open again after the upgrade.** The warning and decision follow every way into an
+  LLM step. The card names the upstream steps, prompt shields and fields they check, direct sources, and merged branch
+  order. The decision covers these steps and links, not their options. Answer each open card before starting the run.
 - If a pipeline in an admitted Sessions store contains a review of a control that an earlier Composer version added automatically, operations on that pipeline return HTTP 409 (`session_conversation_earlier_release`). This affects messages, review decisions, proposal acceptance, validation, execution, approval requests, prompt file saves, YAML export, library publication, marking the session ready for review and the audit-readiness view. Forking, reverting and attesting a review return HTTP 409 when the selected version holds such a review. Sending a message and reverting are also refused while such a review awaits a decision. Start a new session to continue. This release does not migrate those reviews.
 - SQLite databases ELSPETH writes now use full synchronous commits, so SQLite writes may be slower on slow disks. A sessions database that cannot be set to full sync refuses to start, naming the setting. The Azure Container Apps acceptance checks accept PostgreSQL database URLs only. Full sync changes no stored data.
 - This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
@@ -972,11 +982,50 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Composer changes the contents of text files only. For a PDF or an image, it tells the model to create a new
   text file and leaves the upload unchanged.
 - The Web run page shows the final status and counts, lists discards by stage and labels recent errors separately.
+- A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
+  names the open reviews.
+- The card for a term closes when an edit takes the term out of the prompt.
+- A proposal lists every setting that it changes, with the old and the new value, beside Accept and in the chat. Of
+  options it says only that they change. The proposal of one node shows its routes and trigger as a whole pipeline does.
+- The prompt review of an LLM step with several queries shows which row field stands behind each variable of a query. It
+  comes up again when that or `query_input_mode` changes.
+- When a step no longer holds what was approved, its review card opens with the present content. Other steps can still be
+  edited; the run waits for the answer.
+- An LLM step whose model was accepted can take an operator profile in one edit. The model review goes with it.
+- The prompt review of every LLM step also names the lookup data, image columns, answer fields and format, and the row
+  fields a whole-row prompt can read. It comes up again when one of them changes.
+- With reviews on, Composer asks you to approve a changed term definition before the pipeline runs.
+- Composer resets keep decisions owed, and Composer restores a parked draft only when its questions and answers match the current draft.
+- In a session where you chose "stop asking", a Composer message goes on from
+  the reviews the server decides during that message. The message ends with its
+  reply, and a proposal it makes can be accepted. A change from another tab is
+  refused while the message runs; one saved between sending and starting stays,
+  and the message ends in HTTP 409 (`stale_compose_state`).
+- After "stop asking", the identity of web requests and an LLM step without a
+  prompt shield still wait for your decision, as a prompt read from a file does.
+- After you stop reviews, you can still answer open cards. If Composer can't
+  load your open decisions, you can try again without starting another run.
+- After you stop reviews, a prompt file's card shows which definitions were used
+  without your review, and you can approve the prompt.
+- The advisor's objection to a pipeline stays with every draft that a message, an
+  accepted proposal or an answered review saves after it, also when a message ends
+  early.
+- When the Composer removes a gate, a web request or an LLM step that has a
+  decision for you, the next step of that kind waits for your decision, also in
+  a later message and under another name. The same holds when it removes a
+  prompt shield that had settled the decision.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
   server took it over. It sorted them by name, so a union merge could keep the value of another branch, and the sources
   could be read in another order, without a message. The command line was not affected. See the upgrade notes.
+- **Import YAML** lists what a pipeline lacks before it imports it: input files, prompt files and the names of output
+  files. It takes many prompt files at once and matches them by name. A query of a step with a common prompt needs an
+  answer, its file or the common prompt. An API client gets the same list from
+  `POST /api/sessions/{id}/state/yaml/missing-files` and sends `inline_blob_bindings` or the new
+  `common_prompt_queries`. Without them the import answers 400 `import_prompt_files_missing`. The export's comment line
+  now names the options that held a file. A line without that list names only the step.
+  Both the check and the import refuse a line that names a missing step.
 - A shared review shows sources and branches in the order in which the pipeline declares them, and an imported copy keeps
   that order. Both had the order of the names, so the copy could compute other values than the original.
 - A Composer MCP session file and a long pipeline that the model reads in parts keep the order of sources, branches and
@@ -1066,6 +1115,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   correction text now says to keep what you asked for and names the two values that a trigger condition can use.
 - The Composer can open and repair an imported pipeline whose aggregation trigger does not fit or whose gate has an empty
   `on_error`. Before, its reply was lost as soon as it read the pipeline.
+- An exported pipeline whose queries had their prompts in files can be imported without them. It is saved as a draft that
+  names each query without a prompt and cannot run until every one has its prompt. Its review card appears then.
+- A step that names its own `model` and has a prompt in every query, without a common `prompt_template`, can be imported,
+  and its model gets a review card. The import refused it before.
+- **Import YAML** offers a file for a source whose path an export left out.
 - The YAML import refuses a whole number beyond ±9007199254740991 and text that is not valid Unicode, and names the field;
   before, the pipeline was saved but could not be opened. Put a long ID in quotes.
 - When a store gives a Web run's worker no answer and the run goes on later, the log says `run_worker_ended_early` (a warning,

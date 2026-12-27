@@ -31,6 +31,7 @@ local paths after ownership checks pass.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, TypedDict
@@ -667,10 +668,12 @@ def generate_public_composition_dict(state: CompositionState) -> CompositionStat
     The shape remains ``CompositionState.to_dict()`` compatible so graph
     consumers retain source/node/edge/output structure. Only public facts
     survive: source/sink path carriers, nested transform persistence paths,
-    blob identifiers, bind-source markers, and recursively nested authoring
-    metadata are excluded.
+    blob identifiers, bind-source markers, recursively nested authoring
+    metadata and the note of owed decisions are excluded.
     """
     projected = state.to_dict()
+    if "owed_decisions" in projected["metadata"]:
+        del projected["metadata"]["owed_decisions"]
 
     for source in projected["sources"].values():
         source["options"] = _recursive_public_option_projection(
@@ -749,8 +752,9 @@ PUBLIC_EXPORT_REBIND_GUIDANCE = (
     'or pass sink_path_bindings={"<sink name>": {"path": {"folder": "outputs", "relative_path": "<file>"}}}.'
 )
 PUBLIC_EXPORT_NODE_REBIND_GUIDANCE = (
-    "Each redacted node lost an uploaded file it read; upload that file to the target session and "
-    "attach it to the named option again after import."
+    "Each redacted node lost the uploaded files it read, at the options its line names. Upload them to the target "
+    "session and choose them on import, or pass "
+    'inline_blob_bindings={"node:<node>.options.<option>": {"blob_id": "<session blob id>"}}.'
 )
 
 # Source top level only (the ``strip_bind_source_mode`` call): a ``blob_rows``
@@ -840,10 +844,14 @@ def public_export_redaction_header(state: CompositionState) -> str:
     lines = [PUBLIC_EXPORT_REDACTION_HEADER]
     for source_name, keys in redaction["sources"].items():
         lines.append(f"{PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX}{source_name} stripped={_marker_labels(keys)}")
-    for node_id in redaction["nodes"]:
-        # Option paths stay off the prose line (they are data on the
-        # structured route response); every node entry is blob linkage.
-        lines.append(f"{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}{node_id} stripped={_MARKER_LABELS['blob_ref']}")
+    for node_id, option_paths in redaction["nodes"].items():
+        # Every node entry is blob linkage. The option paths are listed because
+        # nothing else in the document says which option lost its file, and a
+        # query without its prompt falls back to the step's common one. JSON
+        # keeps any name on this one comment line.
+        lines.append(
+            f"{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}{node_id} stripped={_MARKER_LABELS['blob_ref']} options={json.dumps(option_paths)}"
+        )
     for output_name, keys in redaction["outputs"].items():
         lines.append(f"{PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX}{output_name} stripped={_marker_labels(keys)}")
     lines.append(f"# {PUBLIC_EXPORT_REBIND_GUIDANCE}")

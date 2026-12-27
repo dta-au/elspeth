@@ -31,7 +31,12 @@ from elspeth.web.composer.tools import blobs as blob_tools
 from elspeth.web.composer.tools._common import _SERVER_OWNED_SOURCE_OPTION_KEYS
 from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, pending_execution_interpretation_sites
+from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
+    InterpretationReviewPending,
+    materialize_state_for_execution,
+    pending_execution_interpretation_sites,
+)
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
 from elspeth.web.sessions.engine import create_session_engine
@@ -655,9 +660,10 @@ class TestWireBlobInlineRef:
         assert result.updated_state is state
         assert "prompt_template_parts" in result.updated_state.nodes[0].options
 
-    def test_a_drifted_review_of_another_kind_still_refuses_the_replacement(self, blob_env: dict[str, Any]) -> None:
-        """Replacing the prompt retires its term reviews only; a drifted model review is still refused."""
+    def test_a_drifted_model_review_reopens_on_prompt_replacement(self, blob_env: dict[str, Any]) -> None:
+        """A new prompt can be wired while the current model still needs approval."""
         blob = _create_blob(blob_env, content="Replacement prompt")
+        assert isinstance(blob.data, Mapping)
         state = _inline_ref_state()
         node = _structured_rating_node(state.nodes[0])
         drifted_model_review = {
@@ -686,9 +692,24 @@ class TestWireBlobInlineRef:
             session_operation_authority=blob_env["authority"],
         )
 
-        assert result.success is False
-        assert result.validation.errors[0].error_code == "review_reconciliation_failed"
-        assert result.updated_state is state
+        assert result.success is True, result.validation.errors
+        options = result.updated_state.nodes[0].options
+        assert options["prompt_template"]["blob_ref"] == blob.data["blob_id"]
+        (model_review,) = [row for row in options[INTERPRETATION_REQUIREMENTS_KEY] if row["kind"] == "llm_model_choice"]
+        assert model_review == {
+            **drifted_model_review,
+            "draft": options["model"],
+            "status": "pending",
+            "event_id": None,
+            "accepted_value": None,
+            "resolved_prompt_template_hash": None,
+        }
+        assert options["model"] == "openai/gpt-4o"
+        blocked = materialize_state_for_execution(result.updated_state)
+        assert isinstance(blocked, InterpretationReviewPending)
+        assert ("classify", "llm_model_choice", "llm_model_choice:classify") in {
+            (site.component_id, site.kind.value, site.user_term) for site in blocked.sites
+        }
 
     def test_replacing_a_prompt_retires_every_vague_term_review_of_the_old_text(self, blob_env: dict[str, Any]) -> None:
         """A pending term no part cites would otherwise block the run with no card to clear it."""

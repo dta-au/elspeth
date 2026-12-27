@@ -785,6 +785,63 @@ describe("executionStore.execute", () => {
     expect(state.error).toBe(driftDetail);
   });
 
+  it("returns the run refusal while the open decisions are still loading", async () => {
+    const { executePipeline, listInterpretationEvents } = await import("@/api/client");
+    const pending = deferred<InterpretationEvent[]>();
+    vi.mocked(listInterpretationEvents).mockReturnValueOnce(pending.promise);
+    vi.mocked(executePipeline).mockRejectedValueOnce({
+      status: 422, detail: "Review the open cards.", error_type: "interpretation_placeholder_unresolved",
+    });
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(listInterpretationEvents).toHaveBeenCalledWith("session-1", "all");
+    expect(useExecutionStore.getState().isExecuting).toBe(false);
+    expect(useExecutionStore.getState().error).toBe("Review the open cards.");
+    pending.resolve([]);
+    await vi.waitFor(() => expect(useInterpretationEventsStore.getState().pendingBySession["session-1"]).toEqual({}));
+  });
+
+  it("keeps the refusal and known cards when the background request fails", async () => {
+    const { executePipeline, listInterpretationEvents } = await import("@/api/client");
+    const launch = deferred<Awaited<ReturnType<typeof executePipeline>>>();
+    vi.mocked(executePipeline).mockReturnValueOnce(launch.promise);
+    vi.mocked(listInterpretationEvents).mockRejectedValueOnce(new Error("Offline"));
+    const attempt = useExecutionStore.getState().execute("session-1");
+    const card = makeInterpretationEvent({ session_id: "session-1" });
+    useInterpretationEventsStore.getState().addPendingEvent("session-1", card);
+    launch.reject({ status: 422, detail: "Review the open cards.", error_type: "interpretation_placeholder_unresolved" });
+    expect(await attempt).toBeNull();
+    await vi.waitFor(() => expect(useInterpretationEventsStore.getState().refreshFailedBySession["session-1"]).toBe(true));
+    expect(useExecutionStore.getState().error).toBe("Review the open cards.");
+    expect(useInterpretationEventsStore.getState().pendingBySession["session-1"]).toEqual({ [card.id]: card });
+  });
+
+  it("fetches the open cards when the server refuses a run because of an open decision", async () => {
+    const { executePipeline, listInterpretationEvents } = await import("@/api/client");
+    const refusal = "Unresolved interpretation review(s). Decide on the open cards, then run the pipeline again.";
+    vi.mocked(executePipeline).mockRejectedValueOnce({
+      status: 422,
+      detail: refusal,
+      error_type: "interpretation_placeholder_unresolved",
+    });
+    const card = makeInterpretationEvent({
+      session_id: "session-1",
+      kind: "pipeline_decision",
+      user_term: "prompt_injection_shield_recommendation",
+    });
+    vi.mocked(listInterpretationEvents).mockResolvedValueOnce([card]);
+    useInterpretationEventsStore.setState({ optedOutBySession: { "session-1": true } });
+
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(useExecutionStore.getState().error).toBe(refusal);
+    await vi.waitFor(() => {
+      expect(useInterpretationEventsStore.getState().pendingBySession["session-1"]).toEqual({ [card.id]: card });
+    });
+
+    // The card now stops the next attempt on the page, before any request.
+    expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+    expect(executePipeline).toHaveBeenCalledTimes(1);
+  });
+
   it.each([undefined, "future_conflict"])("preserves a non-run conflict detail (%s)", async (errorType) => {
     const { executePipeline } = await import("@/api/client");
     vi.mocked(executePipeline).mockRejectedValue({

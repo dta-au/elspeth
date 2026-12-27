@@ -335,9 +335,6 @@ function describePendingInterpretation(event: InterpretationEvent): string {
 
 function getRunBlockError(sessionId: string): string | null {
   const interpretationState = useInterpretationEventsStore.getState();
-  if (interpretationState.optedOutBySession[sessionId] === true) {
-    return null;
-  }
   const pending = interpretationState.pendingBySession[sessionId];
   if (!pending || Object.keys(pending).length === 0) {
     return null;
@@ -839,7 +836,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       // Validation is also the backend repair seam for review-event debt.
       // Refresh the independent projection so a repaired card is visible
       // without requiring a full session reload.
-      void useInterpretationEventsStore.getState().refreshAll(sessionId);
+      useInterpretationEventsStore.getState().refreshInBackground(sessionId);
       return true;
     } catch (err) {
       if (requestSeq !== validationRequestSeq) return false;
@@ -1030,6 +1027,10 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         error: message,
         uncertainLaunch: runId ? { runId, sessionId, message } : null,
       });
+      if (apiErr.error_type === "interpretation_placeholder_unresolved") {
+        // The refusal names open cards this page may not hold yet.
+        useInterpretationEventsStore.getState().refreshInBackground(sessionId);
+      }
       return null;
     }
   },

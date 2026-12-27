@@ -6825,7 +6825,16 @@ _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operation
 _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3987d289b82a8524f"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
-    "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
+    # _run_composer_turn has one statement more (30: it settles open decisions
+    # before the provider call, under the same COMPOSE lease), so its try block
+    # is statement 37. In that block two steps differ from the last review: step 5
+    # names the head it saves on (expected_head), step 21 also handles
+    # StaleComposeStateError. Every history and cancellation step compared
+    # literally is equal. receiver_transfer_prefix does not judge the body of
+    # step 5: this digest holds it.
+    # If a damaged lease record prevents recovery after failed adoption, the
+    # worker completes the projection, clears pending recovery and re-raises.
+    "src/elspeth/web/sessions/composer_turn.py": "a9ed21417ff73e9f3bdc6b775df88d06aa865a487b17fdfcd01043cd5655b647",
     "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
@@ -12604,7 +12613,7 @@ def _reserve_retained_failure_transfer_receipts(units):
     failure = _reserve_node_at(index[service_path], "SessionServiceImpl.fail_composer_async_operation")
     # Keep the independently checked history/cancellation structure even when a
     # caller grammar is deliberately rebound by an adversarial control.
-    prefix = turn.body[36].body[4:15] + turn.body[36].body[16:21]
+    prefix = turn.body[37].body[4:15] + turn.body[37].body[16:21]
     if not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["retained/private transfer history ownership or cancellation changed"], frozenset()
     expected = {

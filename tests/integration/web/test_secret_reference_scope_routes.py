@@ -158,20 +158,22 @@ async def _approve_own_prompt_cards(app: Any, session_id: UUID) -> list[str]:
         row = pending[0]
         kind = InterpretationKind(row["kind"])
         with fenced_operation_context(app.state.session_engine, session_id) as operation:
-            event = await service.create_pending_interpretation_event(
-                session_id=session_id,
-                composition_state_id=current.id,
-                affected_node_id="classify",
-                tool_call_id="secret-reference-scope",
-                user_term=row["user_term"],
-                kind=kind,
-                llm_draft=row["draft"],
-                model_identifier="test-model",
-                model_version="1",
-                provider="test-provider",
-                composer_skill_hash="a" * 64,
-                session_operation_context=operation,
-            )
+            event = (
+                await service.create_pending_interpretation_event(
+                    session_id=session_id,
+                    composition_state_id=current.id,
+                    affected_node_id="classify",
+                    tool_call_id="secret-reference-scope",
+                    user_term=row["user_term"],
+                    kind=kind,
+                    llm_draft=row["draft"],
+                    model_identifier="test-model",
+                    model_version="1",
+                    provider="test-provider",
+                    composer_skill_hash="a" * 64,
+                    session_operation_context=operation,
+                )
+            ).event
             await service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event.id,

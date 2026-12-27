@@ -42,6 +42,9 @@ function wiringSlots(state: CompositionState | null, blob: BlobMetadata, blobs: 
     // A step without a system prompt can still take one from a file.
     const withSystem = slots.some((slot) => slot.fieldPath === "system_prompt")
       ? slots : [...slots, { fieldPath: "system_prompt", value: undefined }];
+    const commonPrompt = node.options.prompt_template;
+    // A blank text is no prompt, as the server's draft check says.
+    const hasCommonPrompt = typeof commonPrompt === "string" ? commonPrompt.trim() !== "" : commonPrompt !== undefined && commonPrompt !== null;
     return withSystem.map((slot): WiringSlot => {
       const marker = inlineContentMarker(slot.value);
       const markerFile = marker ? blobs.find((file) => file.id.toLowerCase() === marker.blobId.toLowerCase()) : undefined;
@@ -53,7 +56,9 @@ function wiringSlots(state: CompositionState | null, blob: BlobMetadata, blobs: 
         current: sameFile ? `Replaces an earlier version of ${blob.filename}`
           : marker ? markerFile ? `Replaces ${markerFile.filename}`
             : listComplete ? "Replaces a file that is no longer in this session" : "File name unavailable"
-          : slot.value === undefined || slot.value === null ? "Not connected" : "Replaces the inline prompt",
+          : slot.value === undefined || slot.value === null
+            ? slot.queryName !== undefined && hasCommonPrompt ? "Uses the step's common prompt" : "Not connected"
+            : "Replaces the inline prompt",
         // Only the same file at its current hash counts as connected; a stale pin can be re-pointed.
         alreadyConnected: marker !== null && marker.blobId.toLowerCase() === blobId && marker.sha256 === blob.content_hash,
       };

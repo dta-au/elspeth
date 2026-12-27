@@ -148,13 +148,15 @@ async def test_the_planner_and_the_approver_are_told_when_kept_options_were_not_
         listed = await client.get(f"/api/sessions/{harness.session_id}/proposals")
     assert listed.status_code == 200, listed.text
     (shown,) = listed.json()
-    # The approval card shows the summary; the planner reads the same one.
-    assert answer["data"]["summary"] == shown["summary"]
+    # The planner reads the sentence with its note; the approval card shows the same one, then a line per change.
+    sentence, *changes = shown["summary"].split("\n")
+    assert answer["data"]["summary"] == sentence
+    assert changes == ['Source "source": options change (values not shown).']
     assert "set_source_from_blob" in shown["summary"]
     if note is None:
         assert "checked" not in shown["summary"]
     else:
-        assert note in shown["summary"]
+        assert note in sentence
     # The note is about the source, never about what the file holds.
     assert "hello" not in shown["summary"]
     accepted = await _accept(harness, (await _only_pending_proposal(harness, _TOOL)).id)

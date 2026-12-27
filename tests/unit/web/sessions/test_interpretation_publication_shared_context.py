@@ -227,20 +227,22 @@ async def test_single_card_does_not_load_other_term_surfacing_graphs(service: Se
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(service._session_operation_authority, "mutate", observed_mutate)
-            created = await service.create_pending_interpretation_event(
-                session_id=session_id,
-                composition_state_id=record.id,
-                affected_node_id=_NODE_ID,
-                tool_call_id="call-t4",
-                user_term="t4",
-                kind=InterpretationKind.VAGUE_TERM,
-                llm_draft="draft for t4",
-                model_identifier="model",
-                model_version="version",
-                provider="test",
-                composer_skill_hash=stable_hash("skill"),
-                session_operation_context=context,
-            )
+            created = (
+                await service.create_pending_interpretation_event(
+                    session_id=session_id,
+                    composition_state_id=record.id,
+                    affected_node_id=_NODE_ID,
+                    tool_call_id="call-t4",
+                    user_term="t4",
+                    kind=InterpretationKind.VAGUE_TERM,
+                    llm_draft="draft for t4",
+                    model_identifier="model",
+                    model_version="version",
+                    provider="test",
+                    composer_skill_hash=stable_hash("skill"),
+                    session_operation_context=context,
+                )
+            ).event
     assert created.choice is InterpretationChoice.PENDING
     # Anchor == head: one full-row read in the write transaction; the four
     # other-term pending rows no longer each load their surfacing graph.

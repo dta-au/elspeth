@@ -434,6 +434,7 @@ def test_pending_interpretation_validator_rejects_any_non_exact_input_carrier() 
         with pytest.raises(TypeError, match=r"validation_inputs must be exact SessionInterpretationValidationInputs"):
             _SessionPendingInterpretationValidator(
                 validation_inputs=types.SimpleNamespace(nested={"catalog": MixedStorageCatalog(engine)}),
+                read_reviewed_state=lambda _conn, stored: stored,
                 session_id="session",
                 user_id=None,
             )
@@ -593,13 +594,13 @@ def _assert_auto_title_ownership(public_source: str, helper_source: str) -> None
     # Semantic locators close earlier-return gaps without pinning list offsets.
     assert hashlib.sha256(_stable_ast_bytes(public)).hexdigest() == "fe4e8e57be8fd03171e86ac2516422ce4f5d2dc7e75e282ada139fb06980ce0c"
     assert hashlib.sha256(_stable_ast_bytes(ast.Module(body=helper.body[:-1], type_ignores=[]))).hexdigest() == (
-        "aea2a5d11da8d8c8fa91b607bc94905e7e33e23aa0b4225b87af34664c9c2dab"
+        "1aa858b7da9edb1166e04345afbdcaa9a7eb97821e36b1e8d0453de3730a738c"
     )
     assert (
         hashlib.sha256(
             _stable_ast_bytes(ast.Module(body=main_try.body[: main_try.body.index(invocation_try)], type_ignores=[]))
         ).hexdigest()
-        == "6f51ed9369070b0c3e75e041dcbe01d796cd0447d7f4d379b0b21bc1d82d1cfb"
+        == "db01c38e438a9b23d874b40a570ea373ef3182f74d6b346c7fd339c5ff6cd0af"
     )
     assert (
         hashlib.sha256(
@@ -1304,7 +1305,7 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                             sessions_protocol.SessionPendingInterpretationValidator,
                         ),
                     ),
-                    sessions_protocol.InterpretationEventRecord,
+                    sessions_protocol.PendingInterpretationCreationResult,
                 ),
                 "create_pipeline_candidate_pending": (
                     (

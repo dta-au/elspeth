@@ -8,7 +8,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
-import { Button, Icon } from "@/components/ui";
+import { AlertBanner, Button, Icon } from "@/components/ui";
 import {
   createInterpretationResolutionHandler,
   useSessionStore,
@@ -319,6 +319,10 @@ export function ChatPanelContent({
   const reviewEventsLoaded = useInterpretationEventsStore((state) =>
     activeSessionId !== null && state.pendingBySession[activeSessionId] !== undefined,
   );
+  const decisionsFailed = useInterpretationEventsStore((state) =>
+    activeSessionId !== null && state.refreshFailedBySession[activeSessionId],
+  );
+  const retryDecisions = useInterpretationEventsStore((state) => state.refreshInBackground);
   const pendingReviewCreatedAt = useMemo(
     () => reviewEventsLoaded
       ? pendingAcknowledgementEvents.map((event) => event.created_at)
@@ -1039,6 +1043,13 @@ export function ChatPanelContent({
     ) : null;
   const decisionPanel = (
     <>
+      {decisionsFailed && (
+        <AlertBanner action={
+          <Button onClick={() => retryDecisions(activeSessionId)}>Retry loading decisions</Button>
+        }>
+          We couldn't load your open decisions.
+        </AlertBanner>
+      )}
       <DecisionPanel
         rows={decisionRows.rows}
         blockedVerbs={decisionRows.blockedVerbs}

@@ -97,6 +97,18 @@ describe("ToolCallCard", () => {
     expect(screen.queryByText(/uploaded file|transform or gate/)).not.toBeInTheDocument();
   });
 
+  it("shows the old and the new target of a turned route", () => {
+    const route = 'Node "g", route "true": "main" becomes "discard".';
+    render(
+      <ToolCallCard
+        toolCall={makeToolCall("upsert_node")}
+        proposal={{ ...proposal, tool_name: "upsert_node", summary: `Apply composer tool upsert_node.\n${route}` }}
+      />,
+    );
+    expect(screen.getByText("Apply composer tool upsert_node.")).toBeInTheDocument();
+    expect(screen.getByText(route)).toBeInTheDocument();
+  });
+
   it("shows a compact edit target and count without rendering fragments", () => {
     render(
       <ToolCallCard

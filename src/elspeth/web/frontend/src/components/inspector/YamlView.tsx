@@ -24,6 +24,7 @@ import { useSessionStore } from "@/stores/sessionStore";
 import { Button } from "@/components/ui";
 import * as api from "@/api/client";
 import type { ApiError } from "@/types/index";
+import { proposalSentence } from "@/components/chat/ProposalSummaryText";
 import { YamlDisplay } from "./YamlDisplay";
 import { hasCompositionContent } from "@/utils/compositionState";
 
@@ -153,7 +154,7 @@ export function YamlView() {
   const pendingYamlProposalPanel =
     pendingYamlProposal === null ? null : (
       <div className="yaml-pending-summary" role="note">
-        <span>Pending YAML change: {pendingYamlProposal.summary}</span>
+        <span>Pending YAML change: {proposalSentence(pendingYamlProposal.summary)}</span>
         {pendingYamlProposalIsStale ? (
           <span className="tool-call-stale">
             Stale proposal. Ask the composer to rebase or revise this proposal.

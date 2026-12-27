@@ -27,7 +27,7 @@ from elspeth.web.sessions.converters import (
     state_from_committed_record,
     state_from_record,
 )
-from elspeth.web.sessions.pending_interpretation import _pipeline_decision_artifact_hash_from_state_record
+from elspeth.web.sessions.pending_interpretation import StoredDraft, _pipeline_decision_artifact_hash_from_state_record
 from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.routes.workflow.reviews import review_payload_digest
 from tests.helpers.composer_graphs import state_of
@@ -209,7 +209,7 @@ def test_pending_interpretation_hash_reads_the_actual_frozen_node_row() -> None:
     assert type(record.nodes[0]) is MappingProxyType
 
     assert _pipeline_decision_artifact_hash_from_state_record(
-        record,
+        StoredDraft(record),
         affected_node_id=gate.id,
         user_term=GATE_CONDITION_AUTHORED_USER_TERM,
     ) == pipeline_decision_artifact_hash(gate, state_of(gate), user_term=GATE_CONDITION_AUTHORED_USER_TERM)

@@ -220,6 +220,134 @@ describe("AcknowledgementStack — accessibility", () => {
 });
 
 describe("AcknowledgementStack — foot-of-stack opt-out", () => {
+  const other = "33333333-3333-3333-3333-333333333333";
+  const stopButton = () => screen.getByRole("button", { name: /stop reviewing interpretations this session/i });
+  const confirmButton = () => screen.getByRole("button", { name: /stop reviewing for this session/i });
+
+  function twoSessions() {
+    const user = userEvent.setup();
+    useInterpretationEventsStore.setState({
+      pendingBySession: {
+        [SID]: { first: makeEvent("first") },
+        [other]: { second: makeEvent("second", { session_id: other }) },
+      },
+    });
+    const onResolved = vi.fn();
+    const onFocusFallback = vi.fn();
+    const stack = (sessionId: string) => (
+      <AcknowledgementStack sessionId={sessionId} onResolved={onResolved} onFocusFallback={onFocusFallback} />
+    );
+    const { rerender } = render(stack(SID));
+    return { user, switchTo: (id: string) => rerender(stack(id)), onResolved, onFocusFallback };
+  }
+
+  it("dismisses the confirmation on a session change, including on return", async () => {
+    const { user, switchTo } = twoSessions();
+    await user.click(stopButton());
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    switchTo(other);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    switchTo(SID);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it.each([false, true])("retires the confirmation when reviews stop elsewhere (reset preference %s)", async (reset) => {
+    const { user, switchTo } = twoSessions();
+    await user.click(stopButton());
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    act(() => { useInterpretationEventsStore.setState({ optedOutBySession: { [SID]: true } }); });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    if (reset) {
+      act(() => { useInterpretationEventsStore.setState({ optedOutBySession: {} }); });
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    }
+    switchTo(other);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(stopButton()).toBeEnabled();
+  });
+
+  it("clears a displayed opt-out error on a session change", async () => {
+    const { user, switchTo } = twoSessions();
+    vi.mocked(api.optOutOfInterpretations).mockRejectedValueOnce({ status: 500, detail: "Try again" });
+    await user.click(stopButton());
+    await user.click(confirmButton());
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    switchTo(other);
+    expect(screen.queryByRole("alert")).toBeNull();
+    switchTo(SID);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it.each(["success", "failure"])("keeps a late %s separate from the next session's confirmation", async (outcome) => {
+    const { user, switchTo, onResolved, onFocusFallback } = twoSessions();
+    let finish!: () => void;
+    const waiting = new Promise<void>((resolve) => { finish = resolve; });
+    vi.mocked(api.optOutOfInterpretations).mockImplementationOnce(async () => {
+      await waiting;
+      if (outcome === "failure") throw new Error("Try again");
+      return { session_id: SID, interpretation_review_disabled: true, opted_out_at: "2026-06-22T01:00:00Z" };
+    });
+    await user.click(stopButton());
+    await user.click(confirmButton());
+    expect(stopButton()).toBeDisabled();
+    switchTo(other);
+    expect(stopButton()).toBeEnabled();
+    await user.click(stopButton());
+    const dialog = screen.getByRole("alertdialog");
+    await act(async () => { finish(); });
+    expect(screen.getByRole("alertdialog")).toBe(dialog);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(onResolved).not.toHaveBeenCalled();
+    expect(onFocusFallback).not.toHaveBeenCalled();
+  });
+
+  it("keeps the second request in flight until its own answer arrives", async () => {
+    const { user, switchTo } = twoSessions();
+    let finishFirst!: () => void;
+    let finishSecond!: () => void;
+    vi.mocked(api.optOutOfInterpretations)
+      .mockImplementationOnce(() => new Promise((_, reject) => { finishFirst = () => reject(new Error("First")); }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { finishSecond = () => reject(new Error("Second")); }));
+    await user.click(stopButton());
+    await user.click(confirmButton());
+    switchTo(other);
+    await user.click(stopButton());
+    await user.click(confirmButton());
+    expect(stopButton()).toBeDisabled();
+    await act(async () => { finishFirst(); });
+    expect(stopButton()).toBeDisabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await act(async () => { finishSecond(); });
+    expect(stopButton()).toBeEnabled();
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("keeps a decision answerable after reviews stop and closes the opt-out dialog", async () => {
+    const user = userEvent.setup();
+    const card = makeEvent("shield", {
+      kind: "pipeline_decision",
+      user_term: "prompt_injection_shield_recommendation",
+      llm_draft: "Run without a prompt shield.",
+      decision: { shown_by_value: true, llm_gave_text: true, facts: [{ name: "llm_step", value: "Rate rows", label: null }] },
+    });
+    seedPending([card]);
+    vi.mocked(api.resolveInterpretation).mockResolvedValueOnce({
+      event: { ...card, choice: "accepted_as_drafted", accepted_value: card.llm_draft },
+      new_state: makeCompositionState([]),
+    });
+    render(<AcknowledgementStack sessionId={SID} />);
+    const stop = /stop reviewing interpretations this session/i;
+    await user.click(screen.getByRole("button", { name: stop }));
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+    act(() => { useInterpretationEventsStore.setState({ optedOutBySession: { [SID]: true } }); });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByRole("button", { name: stop })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Acknowledge the pipeline decision" }));
+    await waitFor(() => expect(screen.queryByTestId("acknowledgement-card")).toBeNull());
+    expect(useInterpretationEventsStore.getState().resolvedBySession[SID][0].id).toBe(card.id);
+  });
+
   it("renders exactly one opt-out link", () => {
     seedPending([makeEvent("e1"), makeEvent("e2")]);
     render(<AcknowledgementStack sessionId={SID} />);
@@ -248,6 +376,9 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
     );
     const dialog = screen.getByRole("alertdialog");
     expect(dialog.textContent).toMatch(/this session/i);
+    expect(dialog.textContent).toMatch(
+      /still ask about the identity of web requests, an LLM step without a prompt shield, and a prompt read from a file/i,
+    );
     await user.click(
       screen.getByRole("button", { name: /stop reviewing for this session/i }),
     );

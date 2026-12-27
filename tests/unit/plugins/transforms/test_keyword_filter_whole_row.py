@@ -11,6 +11,7 @@ import pytest
 
 from elspeth.contracts.evidence_excerpt import MAX_EVIDENCE_BYTES
 from elspeth.contracts.freeze import FrozenJsonArray
+from elspeth.contracts.hashing import canonical_json
 from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.keyword_filter import KeywordFilter
@@ -66,6 +67,22 @@ def test_a_row_holds_its_objects_and_lists_frozen() -> None:
 @pytest.mark.parametrize("value", [{"a": "sec", "b": "ret"}, ["sec", "ret"], {"sec": "ret"}, [["sec"], ["ret"]]])
 def test_a_word_split_over_two_texts_is_no_match(value: object) -> None:
     assert _warnings(_scan({"report": value})) == []
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("width", [200, 10_000])
+def test_a_match_bounds_the_field_label_without_changing_the_lookup(nested: bool, width: int) -> None:
+    field = "x" * width
+    pattern = "a" * 999 + "+"
+    text = "a" * (MAX_EVIDENCE_BYTES + 1)
+    result = _scan({field: {"note": text} if nested else text}, pattern)
+
+    assert result.status == "error"
+    assert result.reason is not None
+    assert result.reason["field"] == (field if width == 200 else "<invalid-field>")
+    assert result.reason["matched_pattern"] == pattern
+    assert result.reason["match_length"] == len(text)
+    assert len(canonical_json(result.reason).encode("utf-8")) <= MAX_EVIDENCE_BYTES
 
 
 def test_a_match_in_a_plain_text_keeps_its_position() -> None:

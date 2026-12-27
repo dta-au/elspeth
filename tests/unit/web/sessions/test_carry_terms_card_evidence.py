@@ -33,6 +33,7 @@ from tests.unit.web.sessions.test_carry_terms_across_wording_edits import (
     ONE_TERM_ROWS,
     PROMPT_CARD,
     PROMPT_REVIEW,
+    SYSTEM_PROMPT,
     TWO_TERM_PARTS,
     TWO_TERM_ROWS,
     _approved_session,
@@ -113,6 +114,44 @@ async def test_the_slot_event_holds_the_run_value_for_drafted_and_amended_terms_
     expected = f"Sort {{{{ row.text }}}} into {CATEGORY_DRAFT} for {AUDIENCE_AMENDED}."
     assert snapshot["authored_surface"]["prompt_template"] == expected
     await session.resolve(opened[0])
+    assert _sent_prompt(session.state) == expected
+
+
+@pytest.mark.asyncio
+async def test_prompt_card_links_the_answer_to_a_term_with_a_trailing_space(service: SessionServiceImpl, tmp_path: Path) -> None:
+    session = await _approved_session(service, tmp_path, parts=ONE_TERM_PARTS, rows=ONE_TERM_ROWS)
+    original_id = _rows(session.state)[CATEGORY]["event_id"]
+    definition = " billing categories "
+    changed = _patch(
+        session.state,
+        {INTERPRETATION_REQUIREMENTS_KEY: [{"kind": "vague_term", "user_term": "category ", "draft": definition}]},
+    )
+    assert changed.success, _errors(changed)
+    [term] = await session.commit(changed.updated_state)
+    assert str(term.id) != original_id
+    assert (term.kind, term.user_term, term.llm_draft) == (InterpretationKind.VAGUE_TERM, "category", definition)
+    await session.resolve(term)
+    row = _rows(session.state)[CATEGORY]
+    assert (row["user_term"], row["event_id"], row["accepted_value"]) == ("category ", str(term.id), definition)
+    events = await service.list_interpretation_events(session.id, status="all")
+    [answer] = [event for event in events if event.id == term.id]
+    assert (answer.user_term, answer.choice, answer.accepted_value) == ("category", InterpretationChoice.ACCEPTED_AS_DRAFTED, definition)
+
+    edited = _edit_part(session, "Classify", "Sort")
+    assert edited.success, _errors(edited)
+    [prompt] = await session.commit(edited.updated_state)
+    assert _cards([prompt]) == [PROMPT_CARD]
+    snapshot = await service.get_prompt_review_snapshot(session.id, prompt.id)
+    assert snapshot is not None
+    # The same surface is read by promptTemplateDisplay.test.ts.
+    expected = "Sort {{ row.text }} into  billing categories ."
+    assert snapshot["authored_surface"] == {
+        "system_prompt": SYSTEM_PROMPT,
+        "prompt_template": expected,
+        "prompt_template_parts": [{"kind": "text", "text": "Sort {{ row.text }} into "}, *ONE_TERM_PARTS[1:]],
+        INTERPRETATION_REQUIREMENTS_KEY: [{"id": CATEGORY, "event_id": str(term.id), "user_term": "category "}],
+    }
+    await session.resolve(prompt)
     assert _sent_prompt(session.state) == expected
 
 

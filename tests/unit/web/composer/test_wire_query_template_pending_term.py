@@ -1036,20 +1036,22 @@ async def test_recovery_of_an_already_stranded_session_by_user_approving_a_card_
     healthy = _admitted_state(tmp_path)
     saved: CompositionStateRecord = await _save_composition_state(service, session_id, _state_data(healthy), provenance="tool_call")
     async with _compose_operation(service, session_id) as context:
-        event = await service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=saved.id,
-            affected_node_id=_NODE,
-            tool_call_id="call_tone",
-            user_term=_TERM,
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft=_DRAFT,
-            model_identifier="test-model",
-            model_version="test-model-v1",
-            provider="test-provider",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=saved.id,
+                affected_node_id=_NODE,
+                tool_call_id="call_tone",
+                user_term=_TERM,
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft=_DRAFT,
+                model_identifier="test-model",
+                model_version="test-model-v1",
+                provider="test-provider",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     assert event.choice is InterpretationChoice.PENDING
 
     # The stranded state becomes the next head, as the unfixed wire left it.
