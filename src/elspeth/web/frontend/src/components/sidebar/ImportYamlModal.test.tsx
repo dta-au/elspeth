@@ -755,6 +755,7 @@ describe("ImportYamlModal", () => {
     vi.mocked(api.listBlobs).mockResolvedValue([blob]);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-advanced",
+      nodes: [],
       version: 9,
       is_valid: true,
       validation_errors: null,
@@ -785,7 +786,7 @@ describe("ImportYamlModal", () => {
       step: "rate", field_path: `node:rate.options.queries.${name}.template`, role: "query", name,
       has_common_prompt: false, needed: true, ...over,
     });
-    const imported = { id: "state-back", version: 3, is_valid: true, validation_errors: null };
+    const imported = { id: "state-back", version: 3, nodes: [], is_valid: true, validation_errors: null };
 
     beforeEach(() => {
       useSessionStore.setState({ compositionState: emptyState() } as never);
@@ -1020,6 +1021,7 @@ describe("ImportYamlModal", () => {
     vi.mocked(api.uploadBlob).mockResolvedValue(blob);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-uploaded",
+      nodes: [],
       version: 10,
       is_valid: true,
       validation_errors: null,
@@ -1136,6 +1138,7 @@ describe("ImportYamlModal", () => {
     useSessionStore.setState({ compositionState: emptyState() } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-2",
+      nodes: [],
       version: 2,
       is_valid: true,
       validation_errors: null,
@@ -1214,6 +1217,7 @@ describe("ImportYamlModal", () => {
     beforeEach(() => {
       vi.mocked(api.importCompositionYaml).mockResolvedValue({
         id: "state-2",
+        nodes: [],
         version: 2,
         is_valid: true,
         validation_errors: null,
@@ -1357,6 +1361,7 @@ describe("ImportYamlModal", () => {
     useSessionStore.setState({ compositionState: nonEmptyState() } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-3",
+      nodes: [],
       version: 3,
       is_valid: true,
       validation_errors: null,
@@ -1393,10 +1398,59 @@ describe("ImportYamlModal", () => {
 
   // ── is_valid:false outcome ──────────────────────────────────────────────────
 
+  const review = { component: "rate", error_code: "interpretation_review_pending", message: "llm_prompt_template review pending" };
+  const problem = { component: null, error_code: null, message: "sinks: field required" };
+
+  it.each([
+    { kind: "review only", errors: [review], failure: false },
+    { kind: "review and an error", errors: [review, problem], failure: true },
+  ])("separates saved import review from failure for $kind", async ({ errors, failure }) => {
+    useSessionStore.setState({ compositionState: emptyState() });
+    vi.mocked(api.importCompositionYaml).mockResolvedValue({ ...nonEmptyState(), is_valid: false, validation_errors: errors });
+    render(<ImportYamlModal onClose={onClose} />);
+    typeYaml();
+    await clickImport();
+    expect(await screen.findByText(buildImportSuccessMessage(1))).toBeVisible();
+    const notice = screen.getByText("Review this pipeline before running it.");
+    expect(notice.closest('[role="status"]')).not.toBeNull();
+    expect(screen.queryByText(review.message)).toBeNull();
+    if (failure) {
+      expect(screen.getByRole("alert")).toHaveTextContent(IMPORT_YAML_NOT_RUNNABLE_INTRO);
+      expect(screen.getByRole("alert")).toHaveTextContent(problem.message);
+      expect(screen.getByRole("alert")).not.toContainElement(notice);
+    } else {
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByText(IMPORT_YAML_NOT_RUNNABLE_INTRO)).toBeNull();
+    }
+  });
+
+  it("shows the missing query and a human action instead of the planner instruction", async () => {
+    useSessionStore.setState({ compositionState: emptyState() });
+    const draft: CompositionState = {
+      ...nonEmptyState(), is_valid: false,
+      validation_errors: [{
+        component: "node:rate", error_code: "llm_user_prompt_missing",
+        message: "LLM node 'rate' has no user prompt: it is missing a template for 'q02'. Change ONLY that node: set options.prompt_template",
+      }],
+      nodes: [{
+        id: "rate", node_type: "transform", plugin: "llm", input: "reviews", on_success: "main", on_error: "discard",
+        options: { queries: { q01: { template: "Rate it" }, q02: {} } },
+      }],
+    };
+    vi.mocked(api.importCompositionYaml).mockResolvedValue(draft);
+    render(<ImportYamlModal onClose={onClose} />);
+    typeYaml();
+    await clickImport();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The Rate step has no prompt for query “q02”. Provide the missing prompt in chat.");
+    expect(alert).not.toHaveTextContent(/q01|Change ONLY|options\.prompt_template/);
+  });
+
   it("shows the not-runnable framing and the validation errors when is_valid is false", async () => {
     useSessionStore.setState({ compositionState: emptyState() } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-4",
+      nodes: [],
       version: 4,
       is_valid: false,
       validation_errors: [{ message: "sinks: field required", error_code: null, component: null }],
@@ -1422,6 +1476,7 @@ describe("ImportYamlModal", () => {
     useSessionStore.setState({ compositionState: emptyState() } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-5",
+      nodes: [],
       version: 5,
       is_valid: false,
       validation_errors: null,
@@ -1446,6 +1501,7 @@ describe("ImportYamlModal", () => {
     useSessionStore.setState({ compositionState: emptyState() } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-disabled",
+      nodes: [],
       version: 6,
       is_valid: false,
       validation_errors: [{ message: "A saved component is unavailable.", error_code: null, component: null }],
@@ -1490,6 +1546,7 @@ describe("ImportYamlModal", () => {
     useSessionStore.setState({ compositionState: emptyState() } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-disabled",
+      nodes: [],
       version: 6,
       is_valid: false,
       validation_errors: [{ message: "A saved component is unavailable.", error_code: null, component: null }],
@@ -1657,6 +1714,7 @@ describe("ImportYamlModal", () => {
     } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-6",
+      nodes: [],
       version: 6,
       is_valid: true,
       validation_errors: null,
@@ -1688,6 +1746,7 @@ describe("ImportYamlModal", () => {
     } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-7",
+      nodes: [],
       version: 7,
       is_valid: true,
       validation_errors: null,
@@ -1718,6 +1777,7 @@ describe("ImportYamlModal", () => {
     } as never);
     vi.mocked(api.importCompositionYaml).mockResolvedValue({
       id: "state-8",
+      nodes: [],
       version: 8,
       is_valid: true,
       validation_errors: null,

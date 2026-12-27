@@ -16,6 +16,11 @@
 
 import type { InterpretationEvent } from "@/types/interpretation";
 
+/** The stack and chat count exactly the same pending decisions. */
+export function isPendingAcknowledgement(event: InterpretationEvent): boolean {
+  return event.choice === "pending" && event.interpretation_source === "user_approved";
+}
+
 /** Kinds the operator can amend inline (vague_term / legacy null). */
 export function supportsAmendment(kind: InterpretationEvent["kind"]): boolean {
   return kind === null || kind === "vague_term";

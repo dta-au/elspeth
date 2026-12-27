@@ -179,6 +179,15 @@ async def test_import_without_the_files_saves_a_draft_that_names_each_query(
     assert len(named) == 1
     assert all(f"'{name}'" in named[0] for name in missing)
     assert not any(f"'{name}'" in named[0] for name in present)
+    # Checks and chat join the saved authoring error to the step after the dialog closes.
+    reloaded = env.client.get(f"/api/sessions/{session_id}/state")
+    assert reloaded.status_code == 200, reloaded.text
+    draft = reloaded.json()
+    assert draft["validation_errors"] == body["validation_errors"]
+    (finding,) = [entry for entry in draft["validation_errors"] if entry["error_code"] == "llm_user_prompt_missing"]
+    assert finding["component"] == f"node:{NODE}"
+    (step,) = [node for node in draft["nodes"] if node["id"] == NODE]
+    assert step["options"]["queries"] == body["nodes"][0]["options"]["queries"]
     assert await _prompt_cards(env, session_id) == []
     # The step still counts as not reviewed, so the run gate stays shut on its own.
     record = await env.service.get_current_state(session_id)
