@@ -8,21 +8,23 @@ records the provider role needed to reconstruct the exact outbound message.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Final, Literal, TypedDict
 
 from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.open_mappings import UnparsedObject
 
-COMPOSER_CONTROL_MESSAGE_KIND = "composer_control_message"
-COMPOSER_CONTROL_MESSAGE_SCHEMA = "composer.control-message.v2"
-_ANTI_ANCHOR_ORIGIN = "anti_anchor"
-_ADVISOR_SIGNOFF_WITHHELD_ORIGIN = "advisor_signoff_withheld"
+COMPOSER_CONTROL_MESSAGE_KIND: Final = "composer_control_message"
+COMPOSER_CONTROL_MESSAGE_SCHEMA: Final = "composer.control-message.v2"
+_ANTI_ANCHOR_ORIGIN: Final = "anti_anchor"
+_ADVISOR_SIGNOFF_WITHHELD_ORIGIN: Final = "advisor_signoff_withheld"
+ComposerControlOrigin = Literal["anti_anchor", "advisor_signoff_withheld"]
 # Closed origin vocabulary: every registered origin pins the exact provider
 # role its replayed message carries. An origin outside this mapping (or a
 # role that disagrees with it) fails replay closed — see
 # ``replay_composer_control_message``.
-_CONTROL_ORIGIN_PROVIDER_ROLES = {
+_CONTROL_ORIGIN_PROVIDER_ROLES: dict[ComposerControlOrigin, Literal["user"]] = {
     _ANTI_ANCHOR_ORIGIN: "user",
     _ADVISOR_SIGNOFF_WITHHELD_ORIGIN: "user",
 }
@@ -30,7 +32,17 @@ _ANTI_ANCHOR_PROVIDER_ROLE = _CONTROL_ORIGIN_PROVIDER_ROLES[_ANTI_ANCHOR_ORIGIN]
 _CONTROL_ENVELOPE_KEYS = frozenset({"_kind", "schema", "origin", "provider_role", "content_hash"})
 
 
-def _control_hash(origin: str, content: str) -> str:
+class ComposerControlEnvelope(TypedDict):
+    """The stored ``tool_calls`` envelope of one control message."""
+
+    _kind: Literal["composer_control_message"]
+    schema: Literal["composer.control-message.v2"]
+    origin: ComposerControlOrigin
+    provider_role: Literal["user"]
+    content_hash: str
+
+
+def _control_hash(origin: ComposerControlOrigin, content: str) -> str:
     """Bind exact content to its closed provenance contract.
 
     The v2 ``content_hash`` includes the envelope metadata: registered origins
@@ -47,7 +59,7 @@ def _control_hash(origin: str, content: str) -> str:
     )
 
 
-def _control_envelope(origin: str, content: str) -> dict[str, str]:
+def _control_envelope(origin: ComposerControlOrigin, content: str) -> ComposerControlEnvelope:
     if type(content) is not str or not content:
         raise ValueError(f"{origin} control content must be a non-empty string")
     return {
@@ -59,13 +71,13 @@ def _control_envelope(origin: str, content: str) -> dict[str, str]:
     }
 
 
-def anti_anchor_control_envelope(content: str) -> dict[str, str]:
+def anti_anchor_control_envelope(content: str) -> ComposerControlEnvelope:
     """Return bounded provenance for one redacted anti-anchor hint."""
 
     return _control_envelope(_ANTI_ANCHOR_ORIGIN, content)
 
 
-def advisor_signoff_withheld_control_envelope(content: str) -> dict[str, str]:
+def advisor_signoff_withheld_control_envelope(content: str) -> ComposerControlEnvelope:
     """Return bounded provenance for one advisor-withheld disclosure.
 
     elspeth-2306940c70 introduced this row to stand in for the prose the

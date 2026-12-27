@@ -31,9 +31,9 @@ ComposeLoopContextBudgetComponent = Literal["system", "catalog", "tools", "state
 class ReplyStageRefusalEnvelope(TypedDict):
     """The stored ``tool_calls`` envelope of a reply-stage refusal's audit row."""
 
-    _kind: str
-    schema: str
-    reason: str
+    _kind: Literal["composer_reply_stage_refusal"]
+    schema: Literal["composer.reply-stage-refusal.v1"]
+    reason: Literal["context_budget_exceeded"]
     ceiling: ContextBudgetCeiling
     estimated_tokens: int
     request_wire_bytes: int
