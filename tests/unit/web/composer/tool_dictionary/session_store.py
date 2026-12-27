@@ -7,6 +7,7 @@ decided, a file that was overwritten or a review that was answered.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -52,7 +53,9 @@ class Holdings:
     """How many rows each table of the whole store has, and what they contain."""
 
     rows: Mapping[str, int]
-    contents: Mapping[str, str]
+    contents: Mapping[str, Counter[str]]
+    sessions: frozenset[str]
+    attempts: Mapping[str, Mapping[str, Any]]
 
 
 def _files(folder: Path) -> list[str]:
@@ -62,16 +65,60 @@ def _files(folder: Path) -> list[str]:
 
 
 def held(connection: Connection, data_dir: Path) -> Holdings:
-    found = {name: sorted(repr(tuple(row)) for row in connection.execute(select(table))) for name, table in metadata.tables.items()}
+    found: dict[str, list[str]] = {}
+    sessions: set[str] = set()
+    attempts: dict[str, Mapping[str, Any]] = {}
+    for name, table in metadata.tables.items():
+        rows = connection.execute(select(table)).all()
+        found[name] = [repr(tuple(row)) for row in rows]
+        if name == "sessions":
+            sessions = {repr({k: v for k, v in row._asdict().items() if k != "updated_at"}) for row in rows}
+        if name == "quota_provider_attempts":
+            attempts = {row.attempt_id: row._asdict() for row in rows}
     found[STORED_FILES] = _files(data_dir / "blobs")
-    return Holdings({name: len(rows) for name, rows in found.items()}, {name: repr(rows) for name, rows in found.items()})
+    return Holdings(
+        {name: len(items) for name, items in found.items()},
+        {name: Counter(items) for name, items in found.items()},
+        frozenset(sessions),
+        attempts,
+    )
+
+
+def _only_settled(before: Holdings, after: Holdings) -> bool:
+    """The pending request may acquire its settlement time and ledger link together. Settled rows stay intact."""
+    for key, old in before.attempts.items():
+        if key not in after.attempts:
+            return False
+        current = after.attempts[key]
+        if old == current:
+            continue
+        if old["settled_at"] is not None or current["settled_at"] is None or current["ledger_entry_id"] is None:
+            return False
+        if {**current, "settled_at": None, "ledger_entry_id": None} != old:
+            return False
+    return True
+
+
+def _change(name: str, before: Holdings, after: Holdings) -> str:
+    """Name a routine write only when it accounts for the entire difference, including every earlier row."""
+    if name == "sessions" and before.sessions == after.sessions:
+        return "sessions.updated_at"
+    if name in ("chat_messages", "token_usage_ledger") and before.contents[name] < after.contents[name]:
+        return f"{name}.added"
+    if name == "quota_provider_attempts" and _only_settled(before, after):
+        return "quota_provider_attempts.reserved_or_settled"
+    return name
 
 
 def counted(before: Holdings, after: Holdings, **attempt: Any) -> ResourceObservation:
     """What the call could have changed, and what it changed. A table without a row before the call shows nothing."""
     return ResourceObservation(
         held=tuple(name for name in TABLES if before.rows[name]),
-        changed=tuple((name, before.rows[name], after.rows[name]) for name in TABLES if before.contents[name] != after.contents[name]),
+        changed=tuple(
+            (_change(name, before, after), before.rows[name], after.rows[name])
+            for name in TABLES
+            if before.contents[name] != after.contents[name]
+        ),
         **attempt,
     )
 

@@ -384,8 +384,7 @@ def _check_complete(run: Run) -> None:
         try:
             wrong = _missing_parts(run, step)
             # A plain call may have no wire or record that would ask for its outcome.
-            if step.actual["kind"] == "returned" and step.admitted is None and not step.succeeded:
-                _ = step.outcome
+            _ = step.outcome
         except ValueError as error:
             raise ValueError(f"approved run is not complete: {place}: call {number}: {error}") from error
         if wrong:
@@ -560,14 +559,13 @@ def _added(tool: _Tool, kind: RequirementKind, subjects: Callable[[SurfaceKey], 
 
 
 def _place(surface: SurfaceKey) -> str:
-    """How a claim names a surface that is out of its reach."""
+    """The path of a call, distinguishing a staged edit from one applied immediately."""
     return f"{surface.member.path.value}{'.stage' if surface.lifecycle is Lifecycle.STAGE else ''}"
 
 
 def _reviewed(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule) -> tuple[ProofCell, ...]:
-    """What the claim itself adds. It owes nothing where it says that no call can show it."""
-    beyond = {item.path for item in claim.out_of_reach}
-    return tuple(cell for cell in _added(tool, claim.kind, rule.reviewed) if _place(cell.surface) not in beyond)
+    """Only the handler test can stand in for the entire set of failed calls."""
+    return () if claim.out_of_reach else _added(tool, claim.kind, rule.reviewed)
 
 
 def _check_handler(tool: ToolId, claim: ReviewedClaim) -> None:
@@ -587,25 +585,25 @@ def _check_handler(tool: ToolId, claim: ReviewedClaim) -> None:
 
 
 def _check_reach(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, runs: tuple[Run, ...]) -> None:
-    """Whether a tool can fail on a path is for the claim to say. No run may contradict it, and it names real paths."""
+    """A claim either cites failed calls or names the same handler test for every callable path."""
     if rule.check is failed_as_stated and tool.name in tool.snapshot.data_on_failure:
         raise ValueError(f"a failed call of this tool can return data, which needs an assertion of its own: {tool.name}/{claim.id}")
     if rule.check is not failed_as_stated:
         if claim.out_of_reach:
             raise ValueError(f"only the claim on failed calls has paths out of reach: {tool.name}/{claim.id}")
         return
-    beyond, places = {item.path for item in claim.out_of_reach}, {_place(surface) for surface in tool.callable}
-    # A path that does not offer the tool is no place of it, so that nobody has to say so, and nobody can.
-    if not beyond <= places:
-        raise ValueError(f"paths out of reach are some of {sorted(places)}: {tool.name}/{claim.id}: {sorted(beyond)}")
-    if beyond and beyond == places:
-        if claim.cases:
-            raise ValueError(f"a claim with all paths out of reach has no cases: {tool.name}/{claim.id}")
-        _check_handler(tool.record.tool, claim)
-    elif not claim.cases:
-        raise ValueError(f"claim has no cases: {tool.name}/{claim.id}")
+    if not claim.out_of_reach:
+        if not claim.cases:
+            raise ValueError(f"claim has no cases: {tool.name}/{claim.id}")
+        return
+    _check_handler(tool.record.tool, claim)
+    places = {_place(surface) for surface in tool.callable}
+    if {item.path for item in claim.out_of_reach} != places:
+        raise ValueError(f"the handler test must cover all callable paths {sorted(places)}: {tool.name}/{claim.id}")
+    if claim.cases:
+        raise ValueError(f"a claim with all paths out of reach has no cases: {tool.name}/{claim.id}")
     for run in runs:
-        if _place(run.surface) in beyond and any(isinstance(step.outcome, Failed) for step in run.steps):
+        if any(isinstance(step.outcome, Failed) for step in run.steps):
             raise ValueError(f"a call failed on a path out of reach: {tool.name}/{claim.id}: {run.ref.case_id}/{run.ref.variant_id}")
 
 
@@ -732,7 +730,6 @@ def assess_tool(
     _check_one_place(tool.name, entry)
     bindings: list[Binding] = []
     reviewed: list[ProofCell] = []
-    failure_paths: set[str] = set()
     handler_claims: set[ClaimRef] = set()
     met: dict[ProofCell, set[str]] = defaultdict(set)
     owed: dict[ProofCell, set[str]] = defaultdict(set)
@@ -740,24 +737,20 @@ def assess_tool(
         if not isinstance(claim, ReviewedClaim):
             continue
         _check_teaching(tool.name, claim, tool.facts)
-        for item in claim.out_of_reach:
-            place = f"{tool.name}/{claim.id}/{item.path}"
-            if not NAMED_TEST.search(item.reason):
-                raise ValueError(f"reason names no test: {place}")
-            check_named_tests(repo, place, item.reason)
         cited = {case.id: _stated_runs(tool.name, case, by_ref) for case in claim.cases}
-        if isinstance(claim.basis, FindingBasis):
-            # Nothing says yet what is right, so that no run can prove it. The claim stays owed.
+        question = isinstance(claim.basis, FindingBasis)
+        if question and not claim.out_of_reach:
             if claim.cases:
-                # ``check_succession`` measures by its rule what has to be shown before the question can go.
-                _rule(tool.name, claim)
+                _rule(tool.name, claim)  # Succession measures the question by its original rule.
             continue
         rule, ref = _rule(tool.name, claim), ClaimRef(entry.namespace, claim.id)
-        _check_reach(tool, claim, rule, runs)
-        if rule.check is failed_as_stated:
-            failure_paths.update(item.path for item in claim.out_of_reach)
-            if not claim.cases:
-                handler_claims.add(ref)
+        _check_reach(tool, claim, rule, () if question else runs)
+        if claim.out_of_reach:
+            check_named_tests(repo, f"{tool.name}/{claim.id}", claim.out_of_reach[0].reason)
+            # A retracted handler claim keeps its test reference but proves nothing on any path.
+            if question:
+                continue
+            handler_claims.add(ref)
         reviewed.extend(_reviewed(tool, claim, rule))
         _check_constraints(tool, claim, rule)
         _check_every_run(tool, claim, rule, runs)
@@ -775,7 +768,8 @@ def assess_tool(
                     requirement = Requirement(ref, cell.kind, cell.surface, CaseRef(ref, case_id), assertion, refs)
                     bindings.append(Binding(cell, requirement))
     # No claim at all leaves a failed call owed on every callable surface.
-    reviewed.extend(_added(tool, RequirementKind.REFUSAL, lambda surface: () if _place(surface) in failure_paths else (FAILED,)))
+    if not handler_claims:
+        reviewed.extend(_added(tool, RequirementKind.REFUSAL, lambda surface: (FAILED,)))
     proofs = [
         RequirementAssessment(binding.requirement, ProofOutcome.CONFORMS, binding.requirement.observations)
         if owed[binding.cell] <= met[binding.cell]

@@ -259,7 +259,7 @@ claims:
     basis:
       kind: implementation
     rule: >-
-      The tool takes no arguments. Once called, it always returns the reference, even on an empty draft.
+      The tool takes no arguments. Once called, it never fails, even on an empty draft.
     implementation_owner:
       module: elspeth.web.composer.tools.generation
       qualname: _handle_get_expression_grammar
@@ -379,8 +379,11 @@ claims:
       and the planner keep the call once more in a private row. A call that ran keeps the arguments that the
       tool received. A refused call keeps them as they were sent, an array under _decoded_non_object. Where
       they broke the strict wire, or came over MCP, a marker stands in their place: with the number of the
-      fields in the planner and over MCP, without it on the Web. The private row keeps what was sent. A Web
-      call whose arguments are no JSON keeps the text under _unparseable_arguments, and one that nests too
+      fields in the planner and over MCP, without it on the Web. The planner's private row keeps what was
+      sent. On the Web the private row keeps the arguments and wire text of a refused call. For an admitted
+      call it keeps the empty object the tool received. It also keeps the wire text on the plain wire.
+      On the strict wire it omits the wire text containing the no-arguments marker. A Web call whose
+      arguments are no JSON keeps the text under _unparseable_arguments, and one that nests too
       deep leaves the marker:
       tests/unit/web/composer/tool_dictionary/test_q1b_framing.py::test_identifiable_framing. Of a call
       outside the offer the record keeps the marker tool_not_offered alone. No record is written of a call

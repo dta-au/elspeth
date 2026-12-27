@@ -74,6 +74,53 @@
         "wire_conformant": false
       }
     },
+    "39ed4f693d60baa3": {
+      "attempt": "absent",
+      "changed": [
+        [
+          "chat_messages.added",
+          2,
+          8
+        ],
+        [
+          "composition_rejection_events",
+          0,
+          1
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          1,
+          2
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
+          0,
+          1
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "skill_markdown_history",
+        "stored_files"
+      ],
+      "information": "absent"
+    },
     "3a273679051c6a78": {
       "$json": {
         "actor": "composer-web:anonymous",
@@ -174,53 +221,6 @@
       "resolved_prompt_template_hash": "fd6d7a47b5d55a09fc3bd897ac7360389f8b03b7eee447c841a6bb0973ff77a0",
       "status": "resolved",
       "user_term": "llm_model_choice:code_themes"
-    },
-    "9561bb3ebd25444c": {
-      "attempt": "absent",
-      "changed": [
-        [
-          "chat_messages",
-          2,
-          8
-        ],
-        [
-          "composition_rejection_events",
-          0,
-          1
-        ],
-        [
-          "quota_provider_attempts",
-          1,
-          2
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          0,
-          1
-        ]
-      ],
-      "held": [
-        "approvals",
-        "blobs",
-        "chat_messages",
-        "composition_proposals",
-        "composition_states",
-        "elspeth_schema_identity",
-        "identities",
-        "identity_roles",
-        "interpretation_events",
-        "quota_provider_attempts",
-        "session_operation_fences",
-        "sessions",
-        "skill_markdown_history",
-        "stored_files"
-      ],
-      "information": "absent"
     },
     "992441292278c3d2": {
       "after": {
@@ -1025,7 +1025,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"extra\": true}",
           "resources": {
-            "$block": "9561bb3ebd25444c"
+            "$block": "39ed4f693d60baa3"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -1078,7 +1078,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"extra\": true}",
           "resources": {
-            "$block": "9561bb3ebd25444c"
+            "$block": "39ed4f693d60baa3"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -1115,22 +1115,22 @@
             ],
             "changed": [
               [
-                "chat_messages",
+                "chat_messages.added",
                 2,
                 6
               ],
               [
-                "quota_provider_attempts",
+                "quota_provider_attempts.reserved_or_settled",
                 1,
                 2
               ],
               [
-                "sessions",
+                "sessions.updated_at",
                 1,
                 1
               ],
               [
-                "token_usage_ledger",
+                "token_usage_ledger.added",
                 0,
                 1
               ]
@@ -1181,22 +1181,22 @@
             ],
             "changed": [
               [
-                "chat_messages",
+                "chat_messages.added",
                 2,
                 6
               ],
               [
-                "quota_provider_attempts",
+                "quota_provider_attempts.reserved_or_settled",
                 1,
                 2
               ],
               [
-                "sessions",
+                "sessions.updated_at",
                 1,
                 1
               ],
               [
-                "token_usage_ledger",
+                "token_usage_ledger.added",
                 0,
                 1
               ]
@@ -1244,22 +1244,22 @@
             ],
             "changed": [
               [
-                "chat_messages",
+                "chat_messages.added",
                 14,
                 18
               ],
               [
-                "quota_provider_attempts",
+                "quota_provider_attempts.reserved_or_settled",
                 4,
                 5
               ],
               [
-                "sessions",
+                "sessions.updated_at",
                 1,
                 1
               ],
               [
-                "token_usage_ledger",
+                "token_usage_ledger.added",
                 3,
                 4
               ]
@@ -1310,22 +1310,22 @@
             ],
             "changed": [
               [
-                "chat_messages",
+                "chat_messages.added",
                 14,
                 18
               ],
               [
-                "quota_provider_attempts",
+                "quota_provider_attempts.reserved_or_settled",
                 4,
                 5
               ],
               [
-                "sessions",
+                "sessions.updated_at",
                 1,
                 1
               ],
               [
-                "token_usage_ledger",
+                "token_usage_ledger.added",
                 3,
                 4
               ]

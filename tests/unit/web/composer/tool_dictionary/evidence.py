@@ -93,6 +93,8 @@ class Step:
         """What came of the call. The errors of a failed one are all that its answer has, those of the draft too."""
         if self.succeeded:
             return Admitted()
+        if self.actual["kind"] == "raised" and self.admitted is not None:
+            raise ValueError(f"handler raised an argument error after admission: {self.call_id}")
         if self.actual["kind"] != "returned":
             return Refused(str(self.actual["code"]))
         members = self.actual["members"]
@@ -207,9 +209,12 @@ def _recorded_parts(call: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str,
     yield "resources/", call["resources"], ResourceObservation, frozenset()
     yield "evidence/", call["evidence"], EvidenceObservation, frozenset()
     wire = {"present": WireObservation, "absent-terminal": TerminalObservation}
-    parts = [("wire/", call["wire"], wire), *((f"evidence/{name}/", item, {"present": Receipt}) for name, item in call["evidence"].items())]
+    parts: list[tuple[str, Mapping[str, Any], Mapping[str, type]]] = [
+        ("wire/", call["wire"], wire),
+        *((f"evidence/{name}/", item, {"present": Receipt}) for name, item in call["evidence"].items()),
+    ]
     for place, part, written in parts:
-        yield place, part, written.get(part.get("availability"), _Nothing), frozenset({"availability"})
+        yield place, part, written.get(part.get("availability", ""), _Nothing), frozenset({"availability"})
 
 
 @dataclass(frozen=True, slots=True)

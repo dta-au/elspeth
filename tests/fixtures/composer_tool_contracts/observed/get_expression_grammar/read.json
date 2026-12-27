@@ -1,47 +1,5 @@
 {
   "blocks": {
-    "064db3ebf282b6ac": {
-      "attempt": "absent",
-      "changed": [
-        [
-          "chat_messages",
-          2,
-          8
-        ],
-        [
-          "quota_provider_attempts",
-          1,
-          2
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          0,
-          1
-        ]
-      ],
-      "held": [
-        "approvals",
-        "blobs",
-        "chat_messages",
-        "composition_proposals",
-        "composition_states",
-        "elspeth_schema_identity",
-        "identities",
-        "identity_roles",
-        "interpretation_events",
-        "quota_provider_attempts",
-        "session_operation_fences",
-        "sessions",
-        "skill_markdown_history",
-        "stored_files"
-      ],
-      "information": "absent"
-    },
     "1739f9c18a649ed0": {
       "availability": "present",
       "blocks": {
@@ -73,6 +31,54 @@
       "python_type": "elspeth.web.composer.tools._common.ToolResult"
     },
     "1ef4c67591a5c666": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
+    "2010c7fd54aba4fb": {
+      "attempt": [
+        "discovery_executed"
+      ],
+      "changed": [
+        [
+          "chat_messages.added",
+          2,
+          6
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          1,
+          2
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
+          0,
+          1
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "stored_files"
+      ],
+      "information": [
+        [
+          "expression.grammar"
+        ],
+        []
+      ]
+    },
     "229e24ffbd9fe680": [
       {
         "coalesce_union_type": null,
@@ -125,6 +131,55 @@
         "text": "All declared information gaps are closed; emit the terminal proposal now."
       }
     ],
+    "3e29bd439833e163": {
+      "attempt": [
+        "discovery_executed"
+      ],
+      "changed": [
+        [
+          "chat_messages.added",
+          14,
+          18
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          4,
+          5
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
+          3,
+          4
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "token_usage_ledger",
+        "stored_files"
+      ],
+      "information": [
+        [
+          "expression.grammar"
+        ],
+        []
+      ]
+    },
     "4167f990ea1a472a": [
       {
         "coalesce_union_type": null,
@@ -159,54 +214,6 @@
         }
       },
       "python_type": "elspeth.web.composer.tools._common.ToolResult"
-    },
-    "4e1650844866c67d": {
-      "attempt": [
-        "discovery_executed"
-      ],
-      "changed": [
-        [
-          "chat_messages",
-          2,
-          6
-        ],
-        [
-          "quota_provider_attempts",
-          1,
-          2
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          0,
-          1
-        ]
-      ],
-      "held": [
-        "approvals",
-        "blobs",
-        "chat_messages",
-        "composition_proposals",
-        "composition_states",
-        "elspeth_schema_identity",
-        "identities",
-        "identity_roles",
-        "interpretation_events",
-        "quota_provider_attempts",
-        "session_operation_fences",
-        "sessions",
-        "stored_files"
-      ],
-      "information": [
-        [
-          "expression.grammar"
-        ],
-        []
-      ]
     },
     "57cc8e42d4f07d69": {
       "after": {
@@ -245,6 +252,48 @@
         "version_before": 1,
         "wire_conformant": true
       }
+    },
+    "6fb5750328867306": {
+      "attempt": "absent",
+      "changed": [
+        [
+          "chat_messages.added",
+          2,
+          8
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          1,
+          2
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
+          0,
+          1
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "skill_markdown_history",
+        "stored_files"
+      ],
+      "information": "absent"
     },
     "7b64c2f871b8e13d": {
       "received": {
@@ -589,55 +638,6 @@
       "warnings": {
         "$block": "229e24ffbd9fe680"
       }
-    },
-    "c8ad578f1166afb6": {
-      "attempt": [
-        "discovery_executed"
-      ],
-      "changed": [
-        [
-          "chat_messages",
-          14,
-          18
-        ],
-        [
-          "quota_provider_attempts",
-          4,
-          5
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          3,
-          4
-        ]
-      ],
-      "held": [
-        "approvals",
-        "blobs",
-        "chat_messages",
-        "composition_proposals",
-        "composition_states",
-        "elspeth_schema_identity",
-        "identities",
-        "identity_roles",
-        "interpretation_events",
-        "quota_provider_attempts",
-        "session_operation_fences",
-        "sessions",
-        "token_usage_ledger",
-        "stored_files"
-      ],
-      "information": [
-        [
-          "expression.grammar"
-        ],
-        []
-      ]
     },
     "d304bf0881e5aceb": {
       "availability": "present",
@@ -1184,7 +1184,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "064db3ebf282b6ac"
+            "$block": "6fb5750328867306"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -1246,7 +1246,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "064db3ebf282b6ac"
+            "$block": "6fb5750328867306"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -1285,7 +1285,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "4e1650844866c67d"
+            "$block": "2010c7fd54aba4fb"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -1317,7 +1317,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "4e1650844866c67d"
+            "$block": "2010c7fd54aba4fb"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -1349,7 +1349,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "c8ad578f1166afb6"
+            "$block": "3e29bd439833e163"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -1381,7 +1381,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "c8ad578f1166afb6"
+            "$block": "3e29bd439833e163"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"

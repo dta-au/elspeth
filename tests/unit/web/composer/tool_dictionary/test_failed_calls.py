@@ -40,11 +40,19 @@ from elspeth.web.composer.tools._common import _failure_result
 from tests.helpers.tool_calls import open_call
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.tool_dictionary import binder, reference_cases
-from tests.unit.web.composer.tool_dictionary.approval_cases import run_waiting_case
+from tests.unit.web.composer.tool_dictionary.approval_cases import run_staged_case, run_waiting_case
 from tests.unit.web.composer.tool_dictionary.binder import assess_tool, check_succession
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
 from tests.unit.web.composer.tool_dictionary.claim_rules import FAILED, ClaimRule
-from tests.unit.web.composer.tool_dictionary.claim_samples import altered, leaves, sample_claim, sample_record, stores
+from tests.unit.web.composer.tool_dictionary.claim_samples import (
+    altered,
+    assess_sample,
+    leaves,
+    sample_claim,
+    sample_entry,
+    sample_record,
+    stores,
+)
 from tests.unit.web.composer.tool_dictionary.drafts import complete, draft_of, is_unfinished
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, decode_runs
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, ReturnedObservation, case_bytes, check_capture, check_invocation
@@ -330,6 +338,27 @@ def test_a_failed_call_agrees_in_every_member(
         _assess(live, altered(failed, _COMPLETE, variant, change), _stated())
 
 
+@pytest.mark.asyncio
+async def test_a_returned_refusal_must_agree_with_its_answer_and_record(live: RegistrarSnapshot, tmp_path: Path) -> None:
+    edit = ToolId("set_metadata")
+    observed = await run_staged_case(live, tmp_path, "repeat")
+    runs = decode_runs(case_bytes(edit, "repeat", REVISION, observed), edit, "repeat")
+    entry = sample_entry(edit, runs, {"failed_as_stated": ("repeat",)})
+    assert all(run.steps[1].outcome == Refused("approval_proposal_pending") for run in runs)
+    assert "web.stage" in _owed(assess_sample(live, runs, entry))
+    for change, says in (
+        (_answer(lambda b: b.update(success=True)), "answer does not say"),
+        (_answer(lambda b: b["validation"]["errors"][0].update(message="Applied.")), "answer has other errors"),
+        (_answer(lambda b: b["validation"].update(is_valid=True)), "answer differs at validation"),
+        (_answer(lambda b: b.update(data={"status": "APPLIED"})), "answer to the failed call has data"),
+        (_kept(lambda b: b.update(success=True, validation={**b["validation"], "errors": []})), "record says something else"),
+    ):
+        for run in runs:
+            changed = altered(runs, "repeat", run.ref.variant_id, change, call=1)
+            with pytest.raises(ValueError, match=rf"contradicts .*{run.ref.variant_id}: .*{says}"):
+                assess_sample(live, changed, entry)
+
+
 # Each row is tried on every draft that its path meets.
 _CHANGES: tuple[tuple[str, Callable[[dict[str, Any]], None], str], ...] = (
     ("direct.default", lambda step: step["actual"]["members"].update(data={"blob": None}), "the failed call returns data"),
@@ -462,10 +491,9 @@ def test_all_paths_cannot_have_a_case(live: RegistrarSnapshot) -> None:
         _assess(live, runs, claim)
 
 
-@pytest.mark.parametrize("paths", [(), ("web",)])
-def test_partial_reach_requires_a_case(live: RegistrarSnapshot, paths: tuple[str, ...]) -> None:
+def test_a_claim_without_the_handler_test_requires_a_case(live: RegistrarSnapshot) -> None:
     with pytest.raises(ValueError, match="has no cases"):
-        _assess(live, (), _never(paths))
+        _assess(live, (), _never(()))
 
 
 def test_a_tool_with_an_argument_must_show_a_failure(live: RegistrarSnapshot) -> None:
@@ -474,49 +502,36 @@ def test_a_tool_with_an_argument_must_show_a_failure(live: RegistrarSnapshot) ->
         assess_tool(live, sample_record(live, entry), entry, parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml"), ())
 
 
+def test_a_direct_failure_cannot_excuse_the_other_paths_of_a_tool_with_arguments(live: RegistrarSnapshot) -> None:
+    tool = ToolId("inspect_prompt_targets")
+    observed = tuple(call.observation() for call in reference_cases.run_direct_case(live, tool, "missing"))
+    runs = decode_runs(case_bytes(tool, "missing", REVISION, observed), tool, "missing")
+    claim = sample_claim(tool, "failed_as_stated", ("missing",), runs)
+    entry = EntryDocument(tool, (claim,))
+    assert _owed(assess_sample(live, runs, entry)) == {"discovery", "web", "mcp"}
+    other = "tests/unit/web/composer/tool_dictionary/test_blocks.py::test_two_values_that_differ_never_share_a_block"
+    paths = tuple(OutOfReach(path, other) for path in ("discovery", "web", "mcp"))
+    with pytest.raises(ValueError, match=r"has arguments.*inspect_prompt_targets"):
+        assess_sample(live, runs, EntryDocument(tool, (replace(claim, out_of_reach=paths),)))
+
+
 def test_an_argumentless_tool_must_be_in_the_table() -> None:
     with pytest.raises(ValueError, match=r"no handler test.*list_secret_refs"):
         binder._check_handler(ToolId("list_secret_refs"), _never())
 
 
-def test_a_path_without_a_failed_call_stays_owed_until_the_claim_says_why(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
+def test_a_path_without_a_failed_call_stays_owed(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
     kept = tuple(run for run in failed if run.surface.member.path is EntryPath.DIRECT)
     claim = _stated(places=[place for place in _PLACES if place[1] in _DIRECT])
     assert _owed(_assess(live, kept, claim)) == {"discovery", "web", "planner", "mcp"}
-    beyond = tuple(OutOfReach(path, _OTHER) for path in ("web", "planner"))
-    assert _owed(_assess(live, kept, replace(claim, out_of_reach=beyond))) == {"discovery", "mcp"}
+    with pytest.raises(ValueError, match="all callable paths"):
+        _assess(live, kept, replace(claim, out_of_reach=_never(_PATHS[1:]).out_of_reach))
 
 
-def test_each_reason_has_to_name_a_test(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
-    kept = tuple(run for run in failed if run.surface.member.path is EntryPath.DIRECT)
-    claim = _stated(places=[place for place in _PLACES if place[1] in _DIRECT])
-    for reason, message in (("No.", "names no test"), (_OTHER + "_absent", "does not exist")):
-        paths = (OutOfReach("web", _OTHER), OutOfReach("planner", reason))
-        with pytest.raises(ValueError, match=rf"{message}.*refusal.failed/planner"):
-            _assess(live, kept, replace(claim, out_of_reach=paths))
-
-
-@pytest.mark.parametrize(
-    ("paths", "says"),
-    [
-        (("mcp",), rf"a call failed on a path out of reach: {_TOOL.value}/refusal\.failed: {_COMPLETE}/mcp"),
-        (("web.stage",), "paths out of reach are some of"),
-        (("canonical-commit",), "paths out of reach are some of"),
-        (_PATHS, "all paths out of reach.*no cases"),
-    ],
-    ids=["fails-there", "not-called-there", "cannot-be-called", "everywhere"],
-)
-def test_a_path_is_out_of_reach_only_where_no_call_fails(
-    live: RegistrarSnapshot, failed: tuple[Run, ...], paths: tuple[str, ...], says: str
-) -> None:
-    tool = binder._live_tool(live, sample_record(live, EntryDocument(_TOOL, (_stated(),))))
-    places = {binder._place(surface) for surface in tool.callable}
-    if paths == _PATHS:
-        assert set(paths) == places
-    elif paths[0] in places and paths != ("mcp",):
-        pytest.fail(f"{paths[0]} is a path of this tool")
-    with pytest.raises(ValueError, match=says):
-        _assess(live, failed, replace(_stated(), out_of_reach=tuple(OutOfReach(path, _HANDLER) for path in paths)))
+@pytest.mark.parametrize("paths", [("web",), (*_PATHS, "web.stage"), (*_PATHS, "canonical-commit")])
+def test_the_handler_test_covers_exactly_the_callable_paths(live: RegistrarSnapshot, paths: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="all callable paths"):
+        _assess(live, (), _never(paths))
 
 
 def test_a_tool_that_returns_data_with_a_failure_needs_an_assertion_of_its_own(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
@@ -543,13 +558,12 @@ def test_no_other_claim_has_paths_out_of_reach(live: RegistrarSnapshot) -> None:
         _assess(live, runs, claim)
 
 
-def test_a_successor_cannot_put_a_path_out_of_reach_that_its_predecessor_owed(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
+def test_a_successor_cannot_drop_a_failed_call_that_its_predecessor_owed(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
     claim = _stated()
     record = sample_record(live, EntryDocument(_TOOL, (claim,)))
     less = replace(
         _stated(places=[place for place in _PLACES if place[1] != "mcp"]),
         id="refusal.failed_less",
-        out_of_reach=(OutOfReach("mcp", "No."),),
     )
     with pytest.raises(ValueError, match="and proves less"):
         check_succession(live, record, claim, failed, (less,), tuple(run for run in failed if run.ref.variant_id != "mcp"))
@@ -650,6 +664,23 @@ def test_success_without_admission_is_incomplete(read: dict[_Place, Run]) -> Non
     run = read[_COMPLETE, "direct.default"]
     with pytest.raises(ValueError, match=r"not complete.*admitted"):
         binder._check_complete(replace(run, steps=(replace(run.steps[0], admitted=None),)))
+
+
+def test_an_exception_after_admission_cannot_prove_a_refusal_before_the_tool(
+    live: RegistrarSnapshot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool = ToolId("report_composer_bug")
+    # Each field fits. The handler raises when the combined report exceeds the byte limit.
+    report = {"summary": "Report", "expected_behavior": "界" * 3000, "observed_behavior": "界" * 3000}
+    monkeypatch.setitem(INPUTS, (tool.value, "large"), json.dumps(report))
+    calls = reference_cases.run_direct_case(live, tool, "large")
+    runs = decode_runs(case_bytes(tool, "large", REVISION, tuple(call.observation() for call in calls)), tool, "large")
+    assert tuple(run.ref.variant_id for run in runs) == _DIRECT
+    for run in runs:
+        (step,) = run.steps
+        assert step.admitted == report and step.actual["kind"] == "raised" and step.actual["code"] == "semantic_rule"
+        with pytest.raises(ValueError, match="raised an argument error after admission"):
+            binder._check_complete(run)
 
 
 def test_the_recorder_catches_a_lost_or_invented_admission(live: RegistrarSnapshot) -> None:

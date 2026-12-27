@@ -285,7 +285,7 @@
             "attempt": "absent",
             "changed": [
               [
-                "chat_messages",
+                "chat_messages.added",
                 2,
                 8
               ],
@@ -295,17 +295,17 @@
                 1
               ],
               [
-                "quota_provider_attempts",
+                "quota_provider_attempts.reserved_or_settled",
                 1,
                 2
               ],
               [
-                "sessions",
+                "sessions.updated_at",
                 1,
                 1
               ],
               [
-                "token_usage_ledger",
+                "token_usage_ledger.added",
                 0,
                 1
               ]
@@ -364,22 +364,22 @@
             ],
             "changed": [
               [
-                "chat_messages",
+                "chat_messages.added",
                 2,
                 6
               ],
               [
-                "quota_provider_attempts",
+                "quota_provider_attempts.reserved_or_settled",
                 1,
                 2
               ],
               [
-                "sessions",
+                "sessions.updated_at",
                 1,
                 1
               ],
               [
-                "token_usage_ledger",
+                "token_usage_ledger.added",
                 0,
                 1
               ]
@@ -440,22 +440,22 @@
             ],
             "changed": [
               [
-                "chat_messages",
+                "chat_messages.added",
                 14,
                 18
               ],
               [
-                "quota_provider_attempts",
+                "quota_provider_attempts.reserved_or_settled",
                 4,
                 5
               ],
               [
-                "sessions",
+                "sessions.updated_at",
                 1,
                 1
               ],
               [
-                "token_usage_ledger",
+                "token_usage_ledger.added",
                 3,
                 4
               ]

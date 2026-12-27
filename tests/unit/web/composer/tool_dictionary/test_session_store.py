@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import insert, update
 
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath
@@ -15,6 +15,7 @@ from elspeth.web.composer.tool_dictionary.records import RequirementKind
 from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT
 from elspeth.web.sessions.models import composition_states_table, metadata
 from elspeth.web.sessions.state_envelope import envelope_state_column
+from tests.unit.web.composer.conftest import build_test_sessions_service
 from tests.unit.web.composer.test_pipeline_planner import _ScriptedCompletion
 from tests.unit.web.composer.tool_dictionary import session_store
 from tests.unit.web.composer.tool_dictionary.approval_cases import run_staged_case
@@ -22,7 +23,7 @@ from tests.unit.web.composer.tool_dictionary.binder import RULES
 from tests.unit.web.composer.tool_dictionary.claim_rules import COMPARED, EVERY_TURN, WITH_STORE, reads_only
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, leaves, sample_entry, stores
 from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs, decode_runs
-from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_bytes
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, Missing, case_bytes
 from tests.unit.web.composer.tool_dictionary.planner_cases import run_planner_case
 from tests.unit.web.composer.tool_dictionary.session_store import STORED_FILES, TABLES
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -93,7 +94,9 @@ def stored() -> tuple[Run, ...]:
 
 
 def test_the_tables_come_from_the_live_schema() -> None:
-    assert set(TABLES) == {*metadata.tables, STORED_FILES} and set(TABLES) >= COMPARED | EVERY_TURN.keys()
+    assert set(TABLES) == {*metadata.tables, STORED_FILES}
+    assert set(TABLES) >= COMPARED | {change.partition(".")[0] for change in EVERY_TURN}
+    assert set(TABLES).isdisjoint(EVERY_TURN)
 
 
 def test_every_table_is_shown_or_listed_as_not_shown(stored: tuple[Run, ...]) -> None:
@@ -183,6 +186,62 @@ async def test_a_refused_planner_call_that_changes_the_saved_draft_is_seen(
     monkeypatch.setattr(_ScriptedCompletion, "__call__", changes_the_draft_too)
     with pytest.raises(ValueError, match=rf"get_expression_grammar/{case}/planner\.none: .*the draft changed"):
         await judged()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("table", "column", "value"),
+    [
+        ("sessions", "title", "Renamed by the call"),
+        ("sessions", "trust_mode", "explicit_approve"),
+        ("chat_messages", "created_at", session_store._MADE),
+        ("quota_provider_attempts", "started_at", session_store._MADE),
+        ("quota_provider_attempts", "settled_at", session_store._MADE),
+    ],
+)
+async def test_a_read_cannot_rewrite_an_existing_row_during_a_turn(
+    live: RegistrarSnapshot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: str, column: str, value: object
+) -> None:
+    reply = _ScriptedCompletion.__call__
+    changed = 0
+
+    async def rewrite(self: Any, **kwargs: Any) -> Any:
+        nonlocal changed
+        response = await reply(self, **kwargs)
+        if any(call.id == "call_0" for call in response.choices[0].message.tool_calls or ()):
+            with self._sessions._engine.begin() as connection:
+                target = metadata.tables[table]
+                statement = update(target).values({column: value})
+                if column == "settled_at":
+                    statement = statement.where(target.c.settled_at.is_not(None))
+                changed += connection.execute(statement).rowcount
+        return response
+
+    monkeypatch.setattr(_ScriptedCompletion, "__call__", rewrite)
+    observed = tuple(run.observation() for run in await run_planner_case(live, tmp_path, _GRAMMAR, "read"))
+    assert changed > 0
+    runs = decode_runs(case_bytes(_GRAMMAR, "read", REVISION, observed), _GRAMMAR, "read")
+    with pytest.raises(ValueError, match=rf"changed what no claim names: .*'{table}'"):
+        assess_sample(live, runs, sample_entry(_GRAMMAR, runs, {"reads_only": ("read",)}))
+
+
+def test_a_new_usage_entry_cannot_hide_a_change_to_an_earlier_entry(tmp_path: Path) -> None:
+    engine = build_test_sessions_service(data_dir=tmp_path)._engine
+    ledger = metadata.tables["token_usage_ledger"]
+    entry = insert(ledger).values(source="system", model="test/model", recorded_at=session_store._MADE)
+    try:
+        with engine.begin() as connection:
+            connection.execute(entry.values(entry_id="first"))
+            before = session_store.held(connection, tmp_path)
+            connection.execute(entry.values(entry_id="second"))
+            added = session_store.held(connection, tmp_path)
+            connection.execute(update(ledger).where(ledger.c.entry_id == "first").values(model="other/model"))
+            edited = session_store.held(connection, tmp_path)
+    finally:
+        engine.dispose()
+    for after, change in ((added, "token_usage_ledger.added"), (edited, "token_usage_ledger")):
+        observed = session_store.counted(before, after, information=Missing.ABSENT, attempt=Missing.ABSENT)
+        assert observed.changed == ((change, 1, 2),)
 
 
 def test_the_files_are_compared_by_their_content(tmp_path: Path) -> None:

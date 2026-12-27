@@ -22,37 +22,29 @@
         "success": false
       }
     },
-    "57cc8e42d4f07d69": {
-      "after": {
-        "$block": "9abdf89195f1008a"
-      },
-      "before": {
-        "$block": "9abdf89195f1008a"
-      }
-    },
-    "65a6cad6dd5d52c1": {
+    "4beb050b41578f4c": {
       "attempt": [
         "discovery_executed",
         "tool_not_offered"
       ],
       "changed": [
         [
-          "chat_messages",
+          "chat_messages.added",
           14,
           18
         ],
         [
-          "quota_provider_attempts",
+          "quota_provider_attempts.reserved_or_settled",
           4,
           5
         ],
         [
-          "sessions",
+          "sessions.updated_at",
           1,
           1
         ],
         [
-          "token_usage_ledger",
+          "token_usage_ledger.added",
           3,
           4
         ]
@@ -77,6 +69,14 @@
         [],
         []
       ]
+    },
+    "57cc8e42d4f07d69": {
+      "after": {
+        "$block": "9abdf89195f1008a"
+      },
+      "before": {
+        "$block": "9abdf89195f1008a"
+      }
     },
     "6eba38a099d17015": {
       "$json": {
@@ -113,53 +113,6 @@
       "python_type": "elspeth.web.composer.protocol.ToolArgumentError",
       "safe_message": "'tool argument' must be a valid value, got invalid value",
       "schema_violations": []
-    },
-    "93049d6e790f23c6": {
-      "attempt": [
-        "discovery_executed",
-        "tool_not_offered"
-      ],
-      "changed": [
-        [
-          "chat_messages",
-          2,
-          6
-        ],
-        [
-          "quota_provider_attempts",
-          1,
-          2
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          0,
-          1
-        ]
-      ],
-      "held": [
-        "approvals",
-        "blobs",
-        "chat_messages",
-        "composition_proposals",
-        "composition_states",
-        "elspeth_schema_identity",
-        "identities",
-        "identity_roles",
-        "interpretation_events",
-        "quota_provider_attempts",
-        "session_operation_fences",
-        "sessions",
-        "stored_files"
-      ],
-      "information": [
-        [],
-        []
-      ]
     },
     "9abdf89195f1008a": {
       "edges": [],
@@ -313,6 +266,53 @@
         "status": "arg_error",
         "tool": "get_expression_grammar"
       }
+    },
+    "e1bafbaa6d1b6d88": {
+      "attempt": [
+        "discovery_executed",
+        "tool_not_offered"
+      ],
+      "changed": [
+        [
+          "chat_messages.added",
+          2,
+          6
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          1,
+          2
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
+          0,
+          1
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "stored_files"
+      ],
+      "information": [
+        [],
+        []
+      ]
     }
   },
   "case_id": "omitted",
@@ -340,7 +340,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "93049d6e790f23c6"
+            "$block": "e1bafbaa6d1b6d88"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -372,7 +372,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "93049d6e790f23c6"
+            "$block": "e1bafbaa6d1b6d88"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -404,7 +404,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "65a6cad6dd5d52c1"
+            "$block": "4beb050b41578f4c"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"
@@ -436,7 +436,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "65a6cad6dd5d52c1"
+            "$block": "4beb050b41578f4c"
           },
           "state": {
             "$block": "57cc8e42d4f07d69"

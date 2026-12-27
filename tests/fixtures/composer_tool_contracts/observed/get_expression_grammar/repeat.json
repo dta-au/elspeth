@@ -7,84 +7,6 @@
         "$block": "f5f36c03d16d9ede"
       }
     },
-    "04dd2a3b60373349": {
-      "attempt": [
-        "discovery_executed"
-      ],
-      "changed": [
-        [
-          "chat_messages",
-          6,
-          10
-        ],
-        [
-          "quota_provider_attempts",
-          2,
-          3
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          1,
-          2
-        ]
-      ],
-      "held": {
-        "$block": "f714a410c549615b"
-      },
-      "information": [
-        [
-          "expression.grammar"
-        ],
-        []
-      ]
-    },
-    "064db3ebf282b6ac": {
-      "attempt": "absent",
-      "changed": [
-        [
-          "chat_messages",
-          2,
-          8
-        ],
-        [
-          "quota_provider_attempts",
-          1,
-          2
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          0,
-          1
-        ]
-      ],
-      "held": [
-        "approvals",
-        "blobs",
-        "chat_messages",
-        "composition_proposals",
-        "composition_states",
-        "elspeth_schema_identity",
-        "identities",
-        "identity_roles",
-        "interpretation_events",
-        "quota_provider_attempts",
-        "session_operation_fences",
-        "sessions",
-        "skill_markdown_history",
-        "stored_files"
-      ],
-      "information": "absent"
-    },
     "075f475e0eab48cf": {
       "errors": [
         {
@@ -252,6 +174,44 @@
         "severity": "medium"
       }
     ],
+    "238c9c881631bf06": {
+      "attempt": [
+        "discovery_executed"
+      ],
+      "changed": [
+        [
+          "chat_messages.added",
+          14,
+          18
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          4,
+          5
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
+          3,
+          4
+        ]
+      ],
+      "held": {
+        "$block": "f714a410c549615b"
+      },
+      "information": [
+        [
+          "expression.grammar"
+        ],
+        [
+          "expression.grammar"
+        ]
+      ]
+    },
     "2784e6d5874ff117": {
       "availability": "present",
       "blocks": {
@@ -394,28 +354,86 @@
       },
       "python_type": "elspeth.web.composer.tools._common.ToolResult"
     },
-    "474d4fa7e4f0daeb": {
-      "attempt": [
-        "discovery_executed"
-      ],
+    "48772d9a92de81cd": {
+      "call_id": "call_0",
+      "role": "tool",
+      "text": {
+        "$block": "f5f36c03d16d9ede"
+      }
+    },
+    "538f3b4798a30f74": {
+      "availability": "present",
+      "blocks": {
+        "$block": "2b42ab1a3986e144"
+      },
+      "next_provider_request_count": 1,
+      "sdk_is_error": null,
+      "strict_stamp": null,
+      "wire_conformant": true
+    },
+    "5dadb70bd4139e70": {
+      "attempt": "absent",
       "changed": [
         [
-          "chat_messages",
+          "chat_messages.added",
+          8,
+          14
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
           2,
-          6
+          3
         ],
         [
-          "quota_provider_attempts",
-          1,
-          2
-        ],
-        [
-          "sessions",
+          "sessions.updated_at",
           1,
           1
         ],
         [
-          "token_usage_ledger",
+          "token_usage_ledger.added",
+          1,
+          2
+        ]
+      ],
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "skill_markdown_history",
+        "token_usage_ledger",
+        "stored_files"
+      ],
+      "information": "absent"
+    },
+    "6fb5750328867306": {
+      "attempt": "absent",
+      "changed": [
+        [
+          "chat_messages.added",
+          2,
+          8
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          1,
+          2
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
           0,
           1
         ]
@@ -433,33 +451,10 @@
         "quota_provider_attempts",
         "session_operation_fences",
         "sessions",
+        "skill_markdown_history",
         "stored_files"
       ],
-      "information": [
-        [
-          "expression.grammar"
-        ],
-        [
-          "expression.grammar"
-        ]
-      ]
-    },
-    "48772d9a92de81cd": {
-      "call_id": "call_0",
-      "role": "tool",
-      "text": {
-        "$block": "f5f36c03d16d9ede"
-      }
-    },
-    "538f3b4798a30f74": {
-      "availability": "present",
-      "blocks": {
-        "$block": "2b42ab1a3986e144"
-      },
-      "next_provider_request_count": 1,
-      "sdk_is_error": null,
-      "strict_stamp": null,
-      "wire_conformant": true
+      "information": "absent"
     },
     "776be4928a87e4d6": {
       "$json": {
@@ -494,30 +489,30 @@
         "$block": "18ef6faca39c5cc8"
       }
     },
-    "7cabfe5fb0ed1786": {
+    "7af055534885af3a": {
       "attempt": [
         "discovery_executed"
       ],
       "changed": [
         [
-          "chat_messages",
-          14,
-          18
+          "chat_messages.added",
+          18,
+          22
         ],
         [
-          "quota_provider_attempts",
-          4,
-          5
+          "quota_provider_attempts.reserved_or_settled",
+          5,
+          6
         ],
         [
-          "sessions",
+          "sessions.updated_at",
           1,
           1
         ],
         [
-          "token_usage_ledger",
-          3,
-          4
+          "token_usage_ledger.added",
+          4,
+          5
         ]
       ],
       "held": {
@@ -527,9 +522,7 @@
         [
           "expression.grammar"
         ],
-        [
-          "expression.grammar"
-        ]
+        []
       ]
     },
     "7e2141ddd79c8693": {
@@ -870,40 +863,54 @@
       "strict_stamp": true,
       "wire_conformant": true
     },
-    "b22348c82b7ff52c": {
+    "b09ec436ce0d0a7a": {
       "attempt": [
         "discovery_executed"
       ],
       "changed": [
         [
-          "chat_messages",
-          18,
-          22
-        ],
-        [
-          "quota_provider_attempts",
-          5,
+          "chat_messages.added",
+          2,
           6
         ],
         [
-          "sessions",
+          "quota_provider_attempts.reserved_or_settled",
+          1,
+          2
+        ],
+        [
+          "sessions.updated_at",
           1,
           1
         ],
         [
-          "token_usage_ledger",
-          4,
-          5
+          "token_usage_ledger.added",
+          0,
+          1
         ]
       ],
-      "held": {
-        "$block": "f714a410c549615b"
-      },
+      "held": [
+        "approvals",
+        "blobs",
+        "chat_messages",
+        "composition_proposals",
+        "composition_states",
+        "elspeth_schema_identity",
+        "identities",
+        "identity_roles",
+        "interpretation_events",
+        "quota_provider_attempts",
+        "session_operation_fences",
+        "sessions",
+        "stored_files"
+      ],
       "information": [
         [
           "expression.grammar"
         ],
-        []
+        [
+          "expression.grammar"
+        ]
       ]
     },
     "b5bea679c3b0c9ac": {
@@ -943,6 +950,42 @@
         "version_before": 1,
         "wire_conformant": true
       }
+    },
+    "bdd4858cf4a9b6b7": {
+      "attempt": [
+        "discovery_executed"
+      ],
+      "changed": [
+        [
+          "chat_messages.added",
+          6,
+          10
+        ],
+        [
+          "quota_provider_attempts.reserved_or_settled",
+          2,
+          3
+        ],
+        [
+          "sessions.updated_at",
+          1,
+          1
+        ],
+        [
+          "token_usage_ledger.added",
+          1,
+          2
+        ]
+      ],
+      "held": {
+        "$block": "f714a410c549615b"
+      },
+      "information": [
+        [
+          "expression.grammar"
+        ],
+        []
+      ]
     },
     "c1757e6f93b0e348": {
       "$json": {
@@ -994,49 +1037,6 @@
         "status": "success",
         "tool": "get_expression_grammar"
       }
-    },
-    "cb31b2168f99820e": {
-      "attempt": "absent",
-      "changed": [
-        [
-          "chat_messages",
-          8,
-          14
-        ],
-        [
-          "quota_provider_attempts",
-          2,
-          3
-        ],
-        [
-          "sessions",
-          1,
-          1
-        ],
-        [
-          "token_usage_ledger",
-          1,
-          2
-        ]
-      ],
-      "held": [
-        "approvals",
-        "blobs",
-        "chat_messages",
-        "composition_proposals",
-        "composition_states",
-        "elspeth_schema_identity",
-        "identities",
-        "identity_roles",
-        "interpretation_events",
-        "quota_provider_attempts",
-        "session_operation_fences",
-        "sessions",
-        "skill_markdown_history",
-        "token_usage_ledger",
-        "stored_files"
-      ],
-      "information": "absent"
     },
     "cdd341769d7b8b6d": {
       "received": {
@@ -1689,7 +1689,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "064db3ebf282b6ac"
+            "$block": "6fb5750328867306"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1740,7 +1740,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "cb31b2168f99820e"
+            "$block": "5dadb70bd4139e70"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1802,7 +1802,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "064db3ebf282b6ac"
+            "$block": "6fb5750328867306"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1853,7 +1853,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "cb31b2168f99820e"
+            "$block": "5dadb70bd4139e70"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1892,7 +1892,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "474d4fa7e4f0daeb"
+            "$block": "b09ec436ce0d0a7a"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1913,7 +1913,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "04dd2a3b60373349"
+            "$block": "bdd4858cf4a9b6b7"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1945,7 +1945,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "474d4fa7e4f0daeb"
+            "$block": "b09ec436ce0d0a7a"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1966,7 +1966,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "04dd2a3b60373349"
+            "$block": "bdd4858cf4a9b6b7"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -1998,7 +1998,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "7cabfe5fb0ed1786"
+            "$block": "238c9c881631bf06"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -2019,7 +2019,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{}",
           "resources": {
-            "$block": "b22348c82b7ff52c"
+            "$block": "7af055534885af3a"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -2051,7 +2051,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "7cabfe5fb0ed1786"
+            "$block": "238c9c881631bf06"
           },
           "state": {
             "$block": "78259fedafc97d20"
@@ -2072,7 +2072,7 @@
           "meaningful_fields": [],
           "received_arguments_json": "{\"_elspeth_no_arguments\": true}",
           "resources": {
-            "$block": "b22348c82b7ff52c"
+            "$block": "7af055534885af3a"
           },
           "state": {
             "$block": "78259fedafc97d20"

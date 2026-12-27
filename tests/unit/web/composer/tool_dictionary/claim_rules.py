@@ -221,7 +221,7 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground, expected: Callab
             shown.add(Facet.ANSWERED)
         if not step.refused_arguments:
             continue
-        assert step.admitted is None
+        assert step.admitted is None, "an argument error after admission cannot show a refusal before the tool"
         actual = step.actual
         marker = run.strict and _wire_marker(ground)
         code, category = ("invalid_wire_envelope", "wire_envelope") if marker else expected(step)
@@ -250,10 +250,10 @@ WITH_STORE = frozenset({EntryPath.WEB, EntryPath.PLANNER})
 # What a turn writes whatever its calls do. The recording has these too, and no claim has to name them.
 EVERY_TURN: Mapping[str, str] = MappingProxyType(
     {
-        "chat_messages": "the turn keeps its messages and the records of its calls here",
-        "sessions": "the session keeps the time of its last change",
-        "token_usage_ledger": "each request to a model is entered with its cost",
-        "quota_provider_attempts": "each request to a model is reserved before it goes out",
+        "chat_messages.added": "the turn appends its messages and the records of its calls",
+        "sessions.updated_at": "the session keeps the time of its last change",
+        "token_usage_ledger.added": "each request to a model adds an entry with its cost",
+        "quota_provider_attempts.reserved_or_settled": "each request adds a reservation and settles it against its ledger entry",
     }
 )
 DRAFTS = "composition_states"
@@ -261,7 +261,7 @@ PROPOSALS = "composition_proposals"
 APPROVALS = "approvals"
 REFUSED_CALLS = "composition_rejection_events"
 # Each run starts with a row of these, so that it can show that a call left them alone.
-COMPARED = frozenset({DRAFTS, PROPOSALS, APPROVALS, "blobs", "interpretation_events", "stored_files"})
+COMPARED = frozenset({DRAFTS, PROPOSALS, APPROVALS, "sessions", "blobs", "interpretation_events", "stored_files"})
 type Writes = Callable[[Run, Step], Mapping[str, int]]
 
 
@@ -419,7 +419,9 @@ def _failed_result(run: Run, step: Step) -> dict[str, Any]:
 
 
 def fails_cleanly(run: Run) -> None:
-    """A failed call returns nothing and changes nothing. The tool's own error comes first, then those of the draft.
+    """An unsuccessful result, including a refusal before admission, returns no data and changes nothing.
+
+    Argument errors have their own answer. For other results the call's error comes first, then those of the draft.
 
     This does not hold for a tool whose declaration names data for a failed call: some failed editing calls return what
     is needed to repair them. The judge accepts no such claim for it. It needs an assertion of its own.
@@ -428,7 +430,7 @@ def fails_cleanly(run: Run) -> None:
     are the ones that the draft had before the call, or none at all if the tool judges a draft of its own.
     """
     for step in run.steps:
-        if not isinstance(step.outcome, Failed):
+        if not step.executed or step.succeeded:
             continue
         members = step.actual["members"]
         errors = _told(members)
@@ -465,7 +467,7 @@ def failed_as_stated(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
 
 
 def _wherever_called(surface: SurfaceKey) -> tuple[str, ...]:
-    """A claim that no call can fail on a path has to say so, and why."""
+    """Each callable surface owes a failed call unless the handler test covers the whole tool."""
     return (FAILED,)
 
 
