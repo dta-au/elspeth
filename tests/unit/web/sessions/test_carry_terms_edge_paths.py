@@ -334,15 +334,11 @@ async def test_a_wording_edit_sent_with_a_query_template_that_bypasses_the_slots
 
 
 @pytest.mark.asyncio
-async def test_parts_re_split_without_a_text_change_carry_the_terms_behind_a_reopened_prompt_card(
+async def test_parts_re_split_without_a_text_change_keep_every_approval(
     service: SessionServiceImpl,
     tmp_path: Path,
 ) -> None:
-    """Splitting one text part in two changes the parts skeleton and no text.
-
-    On a multi-query node too, the prompt review reopens for the changed
-    skeleton, so the terms are carried behind that card like any wording edit.
-    """
+    """Splitting one text part in two changes no text, on a multi-query node too, so no review opens again."""
     session = await _approved_session(service, tmp_path, extra_options=MULTI_QUERY)
     original_rows = _rows(session.state)
     original_prompt = _prompt(session.state)
@@ -352,8 +348,15 @@ async def test_parts_re_split_without_a_text_change_carry_the_terms_behind_a_reo
     assert edited.success, _errors(edited)
     opened = await session.commit(edited.updated_state)
 
-    assert _cards(opened) == [PROMPT_CARD]
+    assert _cards(opened) == []
+    assert _rows(session.state) == original_rows
+    assert _prompt(session.state) == original_prompt
+    assert not isinstance(materialize_state_for_execution(session.state), InterpretationReviewPending)
+
+    # One changed word opens the prompt review and keeps the terms.
+    reworded = _patch(session.state, {"prompt_template_parts": _with_first_text(TWO_TERM_PARTS, "Sort {{ row.text }} into ")})
+    assert reworded.success, _errors(reworded)
+    assert _cards(await session.commit(reworded.updated_state)) == [PROMPT_CARD]
     assert _rows(session.state)[CATEGORY] == original_rows[CATEGORY]
     assert _rows(session.state)[AUDIENCE] == original_rows[AUDIENCE]
-    assert _prompt(session.state) == original_prompt
     assert isinstance(materialize_state_for_execution(session.state), InterpretationReviewPending)

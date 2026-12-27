@@ -2014,16 +2014,21 @@ class SinkEffectCoordinator:
 
         next_warning: float | None = None
         stop_deadline: float | None = None
+        next_authority_check: float | None = None
 
         def check_wait(acquired: bool) -> None:
-            nonlocal next_warning, stop_deadline
+            nonlocal next_warning, stop_deadline, next_authority_check
             heartbeat.check_and_raise()
-            self._guard_external_effect()
             if acquired:
+                self._guard_external_effect()
                 heartbeat.refresh_and_check(coordination_token=coordination_token)
                 self._guard_external_effect()
                 return
             now = self._clock.monotonic()
+            # The check writes to the session store in a Web run, and the lock is polled every 10 ms.
+            if next_authority_check is None or now >= next_authority_check:
+                self._guard_external_effect()
+                next_authority_check = now + 1.0
             if stop_deadline is None:
                 stop_deadline = now + _FILE_LOCK_GRACE_SECONDS if shutdown_requested(self._shutdown_event) else None
             elif now >= stop_deadline:

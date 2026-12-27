@@ -1466,9 +1466,10 @@ first person.
 
 An existing pool crossing a schema boundary is outside the current deployment
 policy. Stop candidate deployment and preserve its existing Sessions and
-Landscape stores. The [identity workflow cutover handoff](identity-workflow-cutover.md)
-is historical context, not permission to drop, recreate, restamp or restore
-those stores under this policy.
+Landscape stores. For a separate fresh deployment, the
+[identity workflow cutover handoff](identity-workflow-cutover.md) describes how
+to admit the same people again. It is not permission to drop, recreate, restamp
+or restore those stores under this policy.
 
 The legacy browser-client settings (`oidc_*`), the browser-origin allowlist
 and the Cognito access-token audience-claim mode are deleted; a task
@@ -2973,11 +2974,10 @@ this doctor step.
 ### 3. Apply the schema compatibility gate
 
 `--init-schema` may initialize a session or Landscape schema only when it is
-MISSING and belongs to a genuinely fresh/new deployment; a partially present
-or predecessor schema is STALE. Read-only and `create_tables=False` inspection
-opens report incompatibility without mutation. Aurora detection is
-structural-only: a semantics-only schema-epoch change can still appear CURRENT,
-so structural inspection alone does not authorize an existing-store transition.
+MISSING and belongs to a genuinely fresh/new deployment. The doctor reports
+a partial Landscape schema as PARTIAL and a predecessor schema as STALE.
+Read-only and `create_tables=False` inspection opens report incompatibility
+without mutation. Aurora checks include the schema epoch.
 
 Attach the approved release/schema compatibility record before deployment.
 AWS ECS validate-only startup must fail closed before uvicorn binds for

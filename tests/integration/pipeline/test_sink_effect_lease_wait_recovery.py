@@ -223,13 +223,16 @@ def test_stop_during_unanswered_renewal_after_publication_keeps_the_commit_inten
 ) -> None:
     stop = Event()
     config, graph = _pipeline(tmp_path / "output.jsonl")
-    renew = Mock(side_effect=[SQLiteBeginBusy("busy renewing the lease"), AssertionError("retried after stop")])
+    renew = Mock(
+        spec=SinkEffectRepository.heartbeat_lease,
+        side_effect=[SQLiteBeginBusy("busy renewing the lease"), AssertionError("retried after stop")],
+    )
 
     def cancel(_delay: float) -> bool:
         stop.set()
         return True
 
-    wait = Mock(side_effect=cancel)
+    wait = Mock(spec=stop.wait, side_effect=cancel)
 
     def stop_after_write(coordinator: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
         if seam is not SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN:

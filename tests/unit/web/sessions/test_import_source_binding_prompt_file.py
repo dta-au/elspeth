@@ -407,14 +407,19 @@ async def test_runtime_yaml_drops_the_source_binding_either_way(tmp_path: Path) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("node_extra", "sink_extra", "malformed_path"),
+    ("node_extra", "sink_extra", "refusal"),
     [
-        pytest.param("    system_prompt:\n      blob_ref: BLOB\n      path: /data/prompt.txt\n", "", SYSTEM_SLOT, id="prompt-slot"),
+        pytest.param(
+            "    system_prompt:\n      blob_ref: BLOB\n      path: /data/prompt.txt\n",
+            "",
+            "Step 'rate_step' needs text or a prompt file for system_prompt.",
+            id="prompt-slot",
+        ),
         pytest.param(INLINE_SYSTEM, "      blob_ref: BLOB\n      path: outputs/x.json\n", "output:main.options", id="sink-options"),
     ],
 )
 async def test_import_refuses_an_unmoded_blob_ref_outside_source_options(
-    tmp_path: Path, node_extra: str, sink_extra: str, malformed_path: str
+    tmp_path: Path, node_extra: str, sink_extra: str, refusal: str
 ) -> None:
     """``blob_ref`` + ``path`` with no ``mode`` is a source binding ONLY on a source's own options.
 
@@ -440,11 +445,13 @@ async def test_import_refuses_an_unmoded_blob_ref_outside_source_options(
     assert _SINK_PLUGIN_MODE in _yaml()
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
-    assert detail["error_code"] == "malformed_inline_blob_content"
-    assert malformed_path in detail["message"]
-    assert "source:source.options" not in detail["message"]
-    assert PROMPT_FILE_CHANGED_MESSAGE not in detail["message"]
-    assert str(stray.id) not in detail["message"]
+    if sink_extra:
+        assert detail["error_code"] == "malformed_inline_blob_content"
+        detail = detail["message"]
+    assert refusal in detail
+    assert "source:source.options" not in detail
+    assert PROMPT_FILE_CHANGED_MESSAGE not in detail
+    assert str(stray.id) not in detail
     assert await env.service.get_current_state(session_id) is None
     assert await env.pending(session_id) == []
 
