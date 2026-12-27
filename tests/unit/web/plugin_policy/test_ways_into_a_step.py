@@ -940,3 +940,18 @@ def test_an_edit_that_adds_such_a_source_is_refused_with_both_names() -> None:
     assert refusal is not None
     assert "source 'direct' into queue 'q'" in refusal.message
     assert required_control_refusal(before, replace(before, version=2), snapshot, view) is None
+
+
+@JOINS
+def test_a_branch_that_is_no_text_has_an_unknown_producer(kind: JoinKind) -> None:
+    first, second = _shield("left", "a", "a_out"), _shield("right", "b", "7")
+    join = _join(kind, {"a": "a_out", "b": "7"}, "a")
+    state = _draft({"source": "rows"}, _gate("rows", fork_to=("a", "b")), first, second, join, _llm("joined"))
+    assert _shield_findings(state) == ()
+    malformed: Any = {"a": "a_out", "b": 7}
+
+    draft = state.with_node(replace(join, branches=malformed))
+
+    assert producers_into(draft.nodes[3], build_output_stream_graph(draft.nodes, draft.sources)) == (first, None)
+    assert [finding.component_id for finding in _shield_findings(draft)] == ["model"]
+    assert not draft.validate().is_valid
