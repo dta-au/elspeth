@@ -1888,7 +1888,7 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
 
         header = public_export_redaction_header(state)
 
-        assert f"{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}lookup stripped=blob-linkage" in header
+        assert f'{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}lookup stripped=blob-linkage options=["tables.t.reference_content"]\n' in header
         assert _NODE_MARKER_BLOB_ID not in header
         assert _NODE_MARKER_SHA256 not in header
 

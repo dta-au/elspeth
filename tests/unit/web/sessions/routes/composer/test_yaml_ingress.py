@@ -76,7 +76,7 @@ async def test_public_ordinary_yaml_failure_choice_refuses_without_save(tmp_path
     response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": _ordinary_failure_yaml(kind, route)})
     assert response.status_code == 400
     assert "explicit non-empty" in response.text
-    assert "PRIVATE_" not in response.text
+    assert "private_" not in response.text.casefold()
     assert await service.get_current_state(session.id) is None
     with app.state.session_engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 0

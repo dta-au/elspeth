@@ -329,6 +329,32 @@ async def test_a_store_away_longer_than_the_lease_at_a_runs_output_storage_leave
 
 @pytest.mark.integration
 @_bounded
+async def test_a_failed_run_is_logged_with_its_own_error_when_its_last_look_at_its_storage_gets_no_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SessionServiceImpl, "session_operation_lease_seconds", property(lambda _self: 6))
+    store = _StoreHeldAt(monkeypatch, "exit", tmp_path / "data" / "sessions.db", seconds=None)
+    reserve = _local_file_effects._admit_local_file_storage
+
+    def fail_after_the_reservation(target: Path, *, size_bytes: int | None = None) -> None:
+        reserve(target, size_bytes=size_bytes)
+        raise TypeError("the fault of the run itself")
+
+    monkeypatch.setattr(_local_file_effects, "_admit_local_file_storage", fail_after_the_reservation)
+    with structlog.testing.capture_logs() as logs:
+        async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+            run.release.set()
+            await run.until(run.thread_has_left_the_run)
+            assert store.held.is_set()
+            store.let_go()
+            audit_status = run.audit_status()
+    assert audit_status == "failed"
+    told = [entry["exc_message"] for entry in logs if entry["event"] == "run_pipeline_failed"]
+    assert told and all("the fault of the run itself" in message for message in told)
+
+
+@pytest.mark.integration
+@_bounded
 async def test_a_run_whose_storage_is_used_up_still_fails_at_once_and_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A store that answers no is not a store that gives no answer."""
     with structlog.testing.capture_logs() as logs:

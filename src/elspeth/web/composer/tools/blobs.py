@@ -92,6 +92,7 @@ from elspeth.web.composer.redaction import (
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import (
     CompositionState,
+    NodeSpec,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
@@ -134,6 +135,8 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
     VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
+    _requirements_by_id,
+    prompt_review_anchor_hash_from_options,
     reconcile_authoritative_reviews,
     serialize_authoring_review_options,
     vague_term_wiring_count,
@@ -1361,6 +1364,18 @@ PROMPT_UNCHANGED_NODE_IDS_KEY: Final = "prompt_unchanged_node_ids"
 PROMPT_UNCHANGED_NOTE_KEY: Final = "prompt_unchanged_note"
 
 
+def _prompt_and_reviews_unchanged(before: NodeSpec, after: NodeSpec) -> bool:
+    """Check the receipt against the reconciled node, including drafts in pending slots."""
+    keys = ("prompt_template", "approved_prompt_artifact_hash")
+    previous = {key: before.options[key] for key in keys if key in before.options}
+    current = {key: after.options[key] for key in keys if key in after.options}
+    return (
+        previous == current
+        and _requirements_by_id(before.options) == _requirements_by_id(after.options)
+        and prompt_review_anchor_hash_from_options(before.options) == prompt_review_anchor_hash_from_options(after.options)
+    )
+
+
 def _texts_of_the_stored_prompt(stored_options: Mapping[str, JsonValue]) -> frozenset[str]:
     """The two renderings the server hands out for a node's stored prompt.
 
@@ -1394,10 +1409,9 @@ def _written_options_keeping_an_unchanged_prompt(
     """The write with the stored structured prompt kept, when it re-sends that prompt's own text.
 
     Text equal to a rendering the server hands out for the stored prompt (see
-    ``_texts_of_the_stored_prompt``) never changes the prompt's structure or
-    reviews, whatever the write says about ``prompt_template_parts`` (null, or
-    no key at all): identical text replaces nothing. Equal means the same
-    string; a re-typed prompt that differs by one space is a change.
+    ``_texts_of_the_stored_prompt``) keeps the prompt's structure when
+    ``prompt_template_parts`` is null or absent. A single space counts as a
+    change. The receipt depends on the reviews after reconciliation.
 
     A merge patch loses its ``prompt_template`` and its null parts key, so the
     stored prompt is not touched and the export's placeholder words are never
@@ -2336,6 +2350,16 @@ def _blob_update_bytes(validated: UpdateBlobArgumentsModel) -> bytes:
         ) from exc
 
 
+def _blob_update_type_refusal(state: CompositionState, record: BlobRecord) -> ToolResult | None:
+    if record.mime_type in ALLOWED_MIME_TYPES:
+        return None
+    return _failure_result(
+        state,
+        f"update_blob changes text files only, so nothing was changed for blob '{record.id}' ({record.mime_type}). "
+        "Use create_blob to create a new text file.",
+    )
+
+
 def _blob_replacement_record(
     expected: BlobRecord, content_bytes: bytes, provenance: _BlobCreationProvenance, context: ToolContext
 ) -> BlobRecord:
@@ -2435,6 +2459,10 @@ def admit_blob_mutation(
             return _failure_result(state, f"Blob '{blob_id}' not found.")
         if expected.status != "ready":
             return _failure_result(state, f"Blob '{blob_id}' is not ready and cannot be proposed for mutation.")
+        if not deleting:
+            refusal = _blob_update_type_refusal(state, expected)
+            if refusal is not None:
+                return refusal
         if _state_references_blob(state, blob_id, expected.storage_path):
             return _failure_result(
                 state,
@@ -2503,6 +2531,9 @@ def _execute_update_blob(
             operation,
             lambda transaction: transaction.blobs.read_blob(blob_id=UUID(blob_id)),
         )
+        refusal = _blob_update_type_refusal(state, expected)
+        if refusal is not None:
+            return refusal
         if _state_references_blob(state, blob_id, expected.storage_path):
             return _failure_result(
                 state,
@@ -2546,9 +2577,9 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
-        "Update the content of an existing blob (file). Keeps the filename and MIME type; content you write makes the file yours, "
-        "not the user's, so binding it as a source then needs the user's review. "
-        "Returns `blob_id`, `filename`, `mime_type`, and the new `content_hash` and `size_bytes`."
+        "Replace a text file's content; for a PDF or image, create a new text file. Keeps name and MIME type; content you write "
+        "makes the file yours, not the user's, so binding it as a source needs the user's review. "
+        "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
     ),
     json_schema={
         "type": "object",

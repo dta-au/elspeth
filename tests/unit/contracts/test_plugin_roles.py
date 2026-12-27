@@ -10,6 +10,7 @@ import pytest
 from elspeth.contracts import Determinism, PluginSchema, SinkContext, SourceContext
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.plugin_roles import (
+    require_author_promised_output_fields,
     require_declared_input_fields_plugin,
     require_declared_output_fields_plugin,
     require_output_declaring_plugin,
@@ -311,6 +312,25 @@ class _OutputDeclaringPlugin(_DeclaredOutputPlugin):
 
     def output_field_declared_by(self) -> Any:
         return self.declared_by
+
+
+class _AuthorPromisingPlugin:
+    node_id = "node-1"
+
+    def __init__(self, name: object, promised: object) -> None:
+        self.name = name
+        self.promised = promised
+
+    def author_promised_output_fields(self) -> object:
+        return self.promised
+
+
+def test_the_authors_promise_is_read_from_a_plugin_of_the_contract_surface() -> None:
+    assert require_author_promised_output_fields(_AuthorPromisingPlugin("step", frozenset({"amount"}))) == {"amount"}
+    with pytest.raises(TypeError, match="name must be a non-empty str"):
+        require_author_promised_output_fields(_AuthorPromisingPlugin("", frozenset({"amount"})))
+    with pytest.raises(TypeError, match="author_promised_output_fields"):
+        require_author_promised_output_fields(_AuthorPromisingPlugin("step", {"amount"}))
 
 
 def test_require_output_declaring_plugin_accepts_an_operator_or_plugin_declarer() -> None:

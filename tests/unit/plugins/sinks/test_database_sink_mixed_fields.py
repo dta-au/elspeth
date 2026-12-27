@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import Column, Engine, Integer, MetaData, Table, Text, create_engine, event, select
+from sqlalchemy.exc import DataError
 
 from elspeth.contracts.sink_effects import (
     SinkEffectCommitResult,
@@ -160,6 +161,28 @@ def test_only_the_row_with_a_field_the_table_does_not_have_is_refused(engine: En
     reasons = {diversion.row_index: diversion.reason for diversion in sink._get_diversions()}
     assert sorted(reasons) == refused
     assert reasons[position] == "Row contains fields the database table does not have: colour, shape"
+    kinds = {diversion.row_index: diversion.kind.value for diversion in sink._get_diversions()}
+    assert kinds[position] == "output_schema_mismatch"
+    if duplicate:
+        assert kinds[3] == "output_constraint_failed"
+
+
+def test_a_driver_data_error_is_a_target_refusal(engine: Engine) -> None:
+    sink = _sink(engine)
+
+    def reject_value(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if statement.startswith("INSERT INTO output "):
+            raise DataError(statement, {}, ValueError("out of range"))
+
+    effect_input = _effect_input([{"id": 1}])
+    inspection = sink.inspect_effect(SinkEffectInspectionRequest(effect_id="a" * 64, target="{}", predecessor_descriptor=None), _CTX)
+    plan = sink.prepare_effect(SinkEffectPrepareRequest(effect_id="a" * 64, effect_input=effect_input, inspection=inspection), _CTX)
+    assert sink._engine is not None
+    event.listen(sink._engine, "before_cursor_execute", reject_value)
+    result = sink.commit_effect(plan, _CTX)
+    assert result.diverted_ordinals == (0,)
+    [refusal] = sink._get_diversions()
+    assert refusal.kind.value == "output_rejected"
 
 
 def test_a_write_whose_rows_all_have_unknown_fields_stores_nothing(engine: Engine) -> None:

@@ -27,7 +27,7 @@ from elspeth.web.composer.context_budget import (
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory, MeasuredDensity, MeasuredRate
 from tests.unit.web.composer.test_context_budget_history import _COMPOSER, _audit_row, _call
 
-# A recorded 0.8.17 session (one model, sizes and audit budget fields only). Its first shed:
+# A recorded session (one model, sizes and audit budget fields only). Its first shed:
 # a 518,623 B request whose live anchor was 108,710 tokens for 481,960 B (4.43 B/token), with
 # 307,443 B shared; leaving out the earlier turns saved at least 8,625 B. The provider later
 # counted that request at 115,258 tokens, 58% of the 200,000 setting.
@@ -80,6 +80,31 @@ def test_the_recorded_first_shed_keeps_the_earlier_turns_at_the_measured_rate() 
     assert measured.estimated_tokens_before > 115_258
     assert measured.pricing.authored_refuted is True
     assert measured.bytes_per_token_used == _RECORDED_DENSITY * CONTEXT_BUDGET_MEASURED_MARGIN
+
+
+@pytest.mark.parametrize(
+    ("anchor_bytes", "request_bytes", "expected_tokens"),
+    [(146_064, 163_726, 49_819), (146_191, 163_853, 49_814)],
+)
+def test_planner_schema_lookup_prices_the_whole_request_at_the_measured_rate(
+    anchor_bytes: int, request_bytes: int, expected_tokens: int
+) -> None:
+    # Both lookups add the same number of bytes. A longer shared prompt changes
+    # the measured density, so the byte estimate changes even with identical growth.
+    decision = decide_context_budget(
+        policy=_RECORDED_POLICY,
+        request_bytes=request_bytes,
+        segments=(),
+        previously_shed=frozenset(),
+        anchor_tokens=40_000,
+        anchor_wire_bytes=anchor_bytes,
+        anchor_shared_bytes=anchor_bytes - 26,  # Only the messages and tools count as shared, excluding the JSON framing.
+        anchor_status="anchored",
+        measured_bytes_per_token=anchor_bytes / 40_000,
+    )
+
+    assert decision.pricing.mode == "authored_prefix"
+    assert decision.estimated_tokens_after == expected_tokens
 
 
 def test_release_at_a_turn_boundary_is_the_same_as_on_the_call_after_it() -> None:

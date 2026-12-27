@@ -1212,7 +1212,7 @@ def diff_states(
         }
 
     # Metadata
-    if baseline.metadata != current.metadata:
+    if (baseline.metadata.name, baseline.metadata.description) != (current.metadata.name, current.metadata.description):
         changes["metadata_changed"] = True
 
     # Only identity leaves are needed here. Use the same text proof as the

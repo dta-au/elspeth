@@ -655,6 +655,7 @@ describe("MessageBubble", () => {
         blobId: "blob-1",
         provenance: "llm-generated" as const,
         contentPreview: "row 1\nrow 2",
+        previewCut: null,
         ...overrides,
       };
     }

@@ -41,6 +41,7 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tool_result_envelope import ValidationGuidance
 from elspeth.web.composer.tools._common import AppliedComponentEcho, ToolResult, _serialize_output
+from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
 
 type _Path = tuple[str, ...]
 
@@ -75,7 +76,7 @@ def filled_state() -> CompositionState:
         nodes=(node,),
         edges=(EdgeSpec("edge", "main", "step", "on_success", "rows"),),
         outputs=(OutputSpec("done", "csv", {"path": "done.csv"}, "failed", "Finished rows."),),
-        metadata=PipelineMetadata("Sample", "A filled sample."),
+        metadata=PipelineMetadata("Sample", "A filled sample.", owed_decisions={GATE_CONDITION_AUTHORED_USER_TERM: ("step",)}),
         version=3,
     )
 

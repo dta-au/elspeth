@@ -722,10 +722,10 @@ class TestContentSafetyBatchProcessing:
             transform.close()
 
     def test_all_mode_ignores_non_string_fields(self, mock_httpx_client: _RecordingHTTPXClient) -> None:
-        """When fields='all', non-string fields are correctly ignored.
+        """When fields='all', top-level values without text are not sent.
 
-        In 'all' mode, _get_fields_to_scan pre-filters to string-valued fields,
-        so non-string fields never reach the type check. This is by design.
+        Plain data such as numbers and booleans supplies no text. Objects and
+        lists are covered separately by the shared all-fields tests.
         """
         from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
 
@@ -767,7 +767,7 @@ class TestContentSafetyBatchProcessing:
             _, result, _ = collector.results[0]
             assert isinstance(result, TransformResult)
             assert result.status == "success"
-            # Only "content" is a string — one API call
+            # Only "content" supplies text — one API call.
             assert mock_httpx_client.post.call_count == 1
         finally:
             transform.close()

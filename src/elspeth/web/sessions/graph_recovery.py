@@ -103,6 +103,7 @@ class GraphRecoverySettlement:
     empty_fallback: bool
     failure_reason: str | None = None
     receipt_id: UUID | None = None
+    parked_version: int | None = None
 
 
 def empty_recovery_state() -> CompositionState:

@@ -159,19 +159,21 @@ async def _create_contract_event(
     state: CompositionStateRecord,
     llm_draft: str,
 ):
-    return await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="source",
-        tool_call_id="call_data_contract",
-        user_term=SOURCE_DATA_CONTRACT_USER_TERM,
-        kind=InterpretationKind.SOURCE_DATA_CONTRACT,
-        llm_draft=llm_draft,
-        model_identifier="anthropic/test-model",
-        model_version="1",
-        provider="anthropic",
-        composer_skill_hash="0" * 64,
-    )
+    return (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="source",
+            tool_call_id="call_data_contract",
+            user_term=SOURCE_DATA_CONTRACT_USER_TERM,
+            kind=InterpretationKind.SOURCE_DATA_CONTRACT,
+            llm_draft=llm_draft,
+            model_identifier="anthropic/test-model",
+            model_version="1",
+            provider="anthropic",
+            composer_skill_hash="0" * 64,
+        )
+    ).event
 
 
 @pytest.mark.asyncio

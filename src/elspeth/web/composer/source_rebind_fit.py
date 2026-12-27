@@ -1,20 +1,25 @@
-"""Whether the options a source rebind keeps can read the new file.
+"""Whether the options of a source can read the file it is bound to.
 
 ``set_source_from_blob`` keeps a source's stored options when the call omits
 them. This module reads the new file's bounded sample the way those options
-would and names the settings that do not fit. It reports; it never proposes a
-value. No column name or cell leaves this module.
+would and names the settings that do not fit. For a JSON ``format``, kept or
+given, it also names the one that does. No column name or cell leaves this
+module.
 """
 
 from __future__ import annotations
 
 import codecs
+import io
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Final, Literal, final
 
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.plugins.infrastructure.config_base import declared_source_schema_field_names
-from elspeth.plugins.infrastructure.text_decoding import BYTE_ESCAPE_ERRORS, contains_escaped_bytes
+from elspeth.plugins.infrastructure.config_content import reject_nonfinite_constant
+from elspeth.plugins.infrastructure.text_decoding import BYTE_ESCAPE_ERRORS, contains_escaped_bytes, decoding_codec
 from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import FieldMappingCollisionError, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
@@ -191,3 +196,98 @@ def json_rebind_fit(config: JSONSourceConfig, sample: FileSample) -> RebindFit:
     if not _schema_fits(config.schema_config, records):
         return RebindFit(checked=True, misfits=("schema",))
     return _FITS if _encoding_shown(config.encoding, sample) else _UNCHECKED
+
+
+_RECORD: Final = object()
+_LEADING_LINES: Final = 20
+JsonFormatMisfit = Literal["not_one_document", "one_document", "one_object", "one_object_line"]
+
+
+def _json_value(text: str) -> object:
+    """The value of the text with ``_RECORD`` for each object in it, or ``None`` when it is not one JSON value."""
+    try:
+        return json.loads(text, parse_constant=reject_nonfinite_constant, object_pairs_hook=lambda _pairs: _RECORD)
+    except (ValueError, RecursionError):
+        return None
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class DamagedDocument:
+    """A file that is laid out as one JSON document and cannot be read as one."""
+
+    fault: str
+
+
+def _json_document(content: bytes, codec: str) -> tuple[object, str, int]:
+    """``_json_value`` of the whole file; for a file that is no document, why, and where the reading stopped."""
+    try:
+        text, fault = content.decode(codec), ""
+    except UnicodeError:
+        text, fault = content.decode(codec, errors=BYTE_ESCAPE_ERRORS), "holds bytes that are not text in its encoding"
+    constants: list[str] = []
+    try:
+        value = json.loads(text, parse_constant=constants.append, object_pairs_hook=lambda _pairs: _RECORD)
+    except json.JSONDecodeError as exc:
+        return None, fault or f"has a mistake at line {exc.lineno}, column {exc.colno}", exc.pos
+    except (ValueError, RecursionError):
+        return None, "is nested too deeply or holds too long a number", len(text)
+    if constants:
+        fault = fault or "holds NaN or Infinity, which JSON does not allow"
+    return None if fault else value, fault, len(text)
+
+
+def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMisfit | DamagedDocument | None:
+    """What the whole file is, when the JSON format its source will use reads no row of it, or only a part.
+
+    The source goes by the file name when ``config.format`` is not set. JSON
+    reads one document and nothing else, so it does not fit a file that is none
+    but has a JSON Lines record, nor one object without ``data_key``. JSON Lines
+    does not fit one document with a list of records; a damaged line costs only
+    itself. The lines are the ones the JSON Lines source takes. The whole file
+    is parsed only when its leading lines leave the answer open. A file whose
+    first record comes after them is not recognised.
+
+    A document with a mistake also has records on lines of their own. It opens
+    with a bracket alone, or can be read as one document into its third line;
+    a damaged line in front of JSON Lines cannot.
+    """
+    codec = decoding_codec(config.encoding)
+    head: list[str] = []
+    offset = third_line = 0
+    try:
+        with io.TextIOWrapper(io.BytesIO(content), encoding=codec, errors=BYTE_ESCAPE_ERRORS, newline="") as text:
+            for line in text:
+                if stripped := line.strip():
+                    head.append(stripped)
+                    if len(head) == 3:
+                        third_line = offset + line.index(stripped)
+                    if len(head) == _LEADING_LINES:
+                        break
+                offset += len(line)
+    except (LookupError, UnicodeError):
+        # Not a text encoding, or not the one of this file: neither format reads it.
+        return None
+    if not head:
+        return None
+    several = len(head) > 1
+    if config.format == "jsonl" or (config.format is None and config.path.endswith(".jsonl")):
+        if not head[0].startswith("[") or (several and _json_value(head[0]) is not None):
+            return None
+        document, _, _ = _json_document(content, codec)
+        return "one_document" if type(document) is list and _RECORD in document else None
+
+    has_record = several and any(line.startswith("{") and _json_value(line) is _RECORD for line in head)
+    if not has_record and (config.data_key is not None or not head[0].startswith("{")):
+        return None
+    # After a first line that is a value of its own nothing can follow in a document.
+    if several and _json_value(head[0]) is not None:
+        return "not_one_document" if has_record else None
+    document, fault, stop = _json_document(content, codec)
+    if fault:
+        if not has_record:
+            return None
+        return DamagedDocument(fault) if head[0] == "[" or 0 < third_line < stop else "not_one_document"
+    if document is _RECORD and config.data_key is None:
+        return "one_object" if several else "one_object_line"
+    return None

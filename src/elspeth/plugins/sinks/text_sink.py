@@ -11,7 +11,7 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
@@ -31,6 +31,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
 )
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import LocalFileSinkConfig, OutputCollisionPolicy
 from elspeth.plugins.infrastructure.output_paths import (
@@ -49,6 +50,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
+    target_was_present,
 )
 
 
@@ -88,7 +90,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d94387c80c0aff59"
+    source_file_hash: str | None = "sha256:b8163ba9c162daa8"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -170,7 +172,8 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate that an existing target is canonical for safe append."""
-        if not self._path.exists() or self._path.stat().st_size == 0:
+        present = stat_if_present(self._path)
+        if present is None or present.st_size == 0:
             return OutputValidationResult.success()
         try:
             saw_content = False
@@ -228,7 +231,7 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
         diversion_attribution: list[DiversionAttribution] = []
 
         def chunks() -> Iterator[bytes]:
-            if include_baseline and target.exists():
+            if include_baseline and target_was_present(request.inspection):
                 validation = self.validate_output_target()
                 if not validation.valid:
                     raise ValueError(f"Existing text output is incompatible: {validation.error_message}")
@@ -244,18 +247,27 @@ class TextSink(BaseSink, ReplanningSinkEffectCapability):
                 reason: str | None = None
                 encoded: bytes | None = None
                 if type(value) is not str:
+                    kind = OutputRefusalKind.MISSING_FIELD if value is missing else OutputRefusalKind.WRONG_TYPE
                     reason = f"Text field {self._field!r} must be a string"
                 elif "\r" in value or "\n" in value:
+                    kind = OutputRefusalKind.SCHEMA
                     reason = "Text values cannot contain CR or LF record separators"
                 else:
                     try:
                         encoded = (value + "\n").encode(self._encoding)
                     except UnicodeEncodeError:
+                        kind = OutputRefusalKind.ENCODING
                         reason = f"Text value is not representable in configured codec {self._encoding}"
                 if reason is not None:
                     if current_member is None:
                         raise ValueError(f"Predecessor text snapshot is incompatible: {reason}")
-                    self._divert_row(row, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(
+                        row,
+                        row_index=current_member.ordinal,
+                        reason=reason,
+                        kind=kind,
+                        type_fields=(self._field,) if kind is OutputRefusalKind.WRONG_TYPE else (),
+                    )
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue

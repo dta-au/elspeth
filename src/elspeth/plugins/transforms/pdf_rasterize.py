@@ -467,9 +467,10 @@ class PDFRasterize(BaseTransform, TimeBoundedCall):
         }
     )
     name = "pdf_rasterize"
+    declares_all_new_fields = True
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:9e3cd6462c299e70"
+    source_file_hash: str | None = "sha256:fd81ffd4ee93a040"
     config_model = PDFRasterizeConfig
     usage_when_to_use: str = (
         "Use when each row carries a payload-store content hash for a PDF (from the blob_rows source or blob_fetch) "

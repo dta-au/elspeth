@@ -3674,7 +3674,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="_RepositoryInterpretationMutations._create_pending",
         table="composition_states",
         operation="insert",
-        fingerprint="41c9e2e9e0ed6283",
+        fingerprint="82438e8d33460440",
         ordinal=1,
         authority="SessionInterpretationAuthority",
         connection_escape=False,
@@ -4740,7 +4740,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="ffc3d9f7c34f3839",
+        fingerprint="59afbf11a67167be",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4750,7 +4750,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="ffc3d9f7c34f3839",
+        fingerprint="59afbf11a67167be",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -5053,7 +5053,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.prepare_graph_recovery._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "c337ab531b20144e",
+        "0161b46d00652075",
         1,
         None,
     ),
@@ -5694,7 +5694,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunProgressReader.read_after",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="d304d1b4ac26d164",
+        fingerprint="87c09611c62e96a3",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5734,8 +5734,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="create_session_engine",
         table="<sessions-write-connection>",
         operation="write_connection",
-        # Filename checks precede startup. The connection still stays in its with block for PRAGMA readback.
-        fingerprint="fc903e5e5f9e32b5",
+        # PostgreSQL installs keepalives. SQLite uses the typed pool callback and contained PRAGMA probe.
+        fingerprint="e4216f4ceeb51dc2",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6001,12 +6001,15 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     # event, its stored prompt_review_snapshots row and two composition_states
     # node rows with select() only; 16e9add9d added the prompt-text liveness
     # comparison (computed in Python). The connection stays in the closure.
+    # That comparison also covers what is sent beside the prompt. No statement
+    # was added, it follows the last read on the same connection, and every
+    # refusal is unchanged.
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
         symbol="SessionServiceImpl.get_prompt_review_snapshot._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1fcac72cea1872de",
+        fingerprint="95f97086d6514613",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6126,6 +6129,41 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         connection_escape=True,
     ),
+    # Who waits for a lock of the audit database. The watcher of a run and the
+    # page each have an engine of their own on the audit database's address. Each
+    # connection goes to one function of server_lock_waits.py, which reads the
+    # server's lists of sessions and locks and keeps nothing of it. The watcher
+    # of a stopped run also cancels the waiting statements of its own process.
+    WriterIdentity(
+        "src/elspeth/core/landscape/held_locks.py",
+        "_ServerWatch._tell_of_a_wait",
+        "<sessions-write-connection>",
+        "write_connection",
+        "af000739b0bb8ff2",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/held_locks.py",
+        "_ServerWatch._watch",
+        "<sessions-write-connection>",
+        "write_connection",
+        "3f7db3984e5f8844",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/web/execution/audit_waits.py",
+        "AuditWaits._seconds_waited",
+        "<sessions-write-connection>",
+        "write_connection",
+        "decec77049027286",
+        1,
+        None,
+        connection_escape=True,
+    ),
     # Export acquires distinct snapshot and heartbeat capacity from the run
     # database. Resume checks the same database for rows already ingested.
     WriterIdentity(
@@ -6152,7 +6190,9 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "pending_source_snapshot_rows",
         "<non-session-write-connection>",
         "write_connection",
-        "1b88581d903d77c9",
+        # The snapshot now also says how the source ended, compared with the
+        # recorded state between the two reads. Both are the same SELECTs.
+        "bff0dbc5d22834e0",
         1,
         None,
     ),
@@ -6161,7 +6201,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "pending_source_snapshot_rows",
         "<non-session-write-connection>",
         "write_connection",
-        "a7bb7df0354d182a",
+        "465bd6836488a920",
         1,
         None,
     ),
@@ -6529,12 +6569,13 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "check_source_lifecycle_resumable",
         "<non-session-write-connection>",
         "write_connection",
-        "6ecbf04c54666c79",
+        "466e38e6800dd974",
         1,
         None,
         # A shared canonical-version resume check was added above. The states
         # it reads are judged by source_lifecycle.incomplete_sources; the
-        # connection and its one SELECT are as reviewed.
+        # connection and its one SELECT are as reviewed. Only the docstring
+        # changed when a source that was cut short joined those states.
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the
@@ -10985,7 +11026,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     # beside it and a parameter of _attempt got another name.
                     # _require_local itself is unchanged.
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "574e1f749a99e01fa1b8db3694b4718de0da27d65d8278ca5388b0d4865d6b42"
+                    == "fab748ae06623eaa5ad42ef6afb7f7ae37914ea7971246641ee0ce3a11c5dc76"
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -13498,7 +13539,7 @@ def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> No
             "src/elspeth/web/sessions/service.py",
             "publish_import_on",
             "SessionServiceImpl.save_composition_state_with_interpretations._sync",
-            "6b02beeba512f390",
+            "35c7e7225b9f7703",
             "90eff3d378f51fa8",
             "_verify_seed_on",
         ),
@@ -18519,9 +18560,9 @@ def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp
         (opened, "with durable_transaction(db, confirm=committed, transaction=None) as conn:\n        keep(transaction)", (1, 0)),
         (forwarded, "return _attempt(other, transaction, body, confirm)", (1, 0)),
         (forwarded, "return _attempt(db, other, body, confirm)", (1, 0)),
-        (forwarded, "keep(transaction)\n            return _attempt(db, transaction, body, confirm)", (1, 0)),
+        (forwarded, "keep(transaction)\n                return _attempt(db, transaction, body, confirm)", (1, 0)),
         (forwarded, "return _attempt(db, transaction, other, confirm)", (0, 1)),
-        (forwarded, "keep(body)\n            return _attempt(db, transaction, body, confirm)", (0, 1)),
+        (forwarded, "keep(body)\n                return _attempt(db, transaction, body, confirm)", (0, 1)),
         ("done.append(ledger_step(conn))", "done.append(ledger_step(other))", (0, 1)),
         ("done.append(ledger_step(conn))", "done.append(ledger_step(conn))\n        keep.append(ledger_step)", (0, 1)),
     ):
@@ -22307,7 +22348,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 70
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 73
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

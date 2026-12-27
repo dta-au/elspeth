@@ -814,16 +814,87 @@ The `csv`, `azure_blob` and `aws_s3` sources accept up to 1,000,000
 decoded characters in one CSV field. A doubled quote counts as one field
 character. The local and Azure record limit is 10,000,000 decoded
 characters including delimiters, quotes and embedded line breaks. The
-final record terminator is excluded. S3 uses its own `max_record_chars`
-and stops reading the object if a record exceeds that setting.
+final record terminator is excluded. S3 uses its own `max_record_chars`.
 
-For an oversized field, the source drains the complete data record,
-applies `on_validation_failure` and continues at the next record.
-Local and Azure sources also do this for oversized records. Split
-oversized fields or records before retrying.
-An oversize header or a quotation error that makes the next boundary
-uncertain stops the reader. Local `skip_rows` counts a complete preamble
+For an oversized field or record, the source drains the complete data
+record, applies `on_validation_failure` and continues at the next record.
+Split oversized fields or records before retrying.
+After an oversize header or a quotation error the source cannot tell where
+the next record begins, so it [stops there and says
+so](#when-a-source-is-not-read-to-its-end). Local `skip_rows` counts a complete preamble
 record as one skip even if it exceeds the size limits.
+
+### Bytes that do not fit the encoding
+
+With `hz`, `iso2022_*` or `utf-7`, a damaged shift sequence can hide line
+ends. The source [stops at the first record it cannot decode](#when-a-source-is-not-read-to-its-end)
+and names the line. It cannot reliably reconstruct the bytes of that record.
+
+For other encodings, if a CSV record, a JSON line or a text line holds bytes
+that are not valid in the configured `encoding`, the source normally refuses
+that record alone, applies `on_validation_failure` and continues at the next
+one. The reason names the
+line and the encoding. The rejected row holds the bytes of the record in
+`__raw_bytes_hex__`. A header with such bytes gives no column names, so no row
+of the file is read, and [the run says
+so](#when-a-source-is-not-read-to-its-end).
+
+- With `big5`, `big5hkscs`, `cp932`, `cp950` and `johab`, `__raw_bytes_hex__`
+  can show another valid spelling of a character that stands beside the
+  invalid bytes.
+- In a UTF-16 or UTF-32 file, two stray bytes at different places turn all rows
+  between them into one rejected record, and nothing shows that it was several.
+
+### When a source is not read to its end
+
+Some faults cost more than one record. The `csv`, `json`, `text`, `aws_s3` and
+`azure_blob` sources stop where the rest of the input cannot be read:
+
+- a quoted CSV field that is never closed, or text after a closing quote;
+- a CSV header that cannot be read, or that gives two columns the same name;
+- a JSON document that is not valid, that lacks the `data_key`, or that holds no
+  array. A JSON document is one whole, so usually none of its rows is read;
+- a file that the encoding refuses as a whole, such as `utf-16` without a
+  byte-order mark (`azure_blob` reads a CSV file or JSON document without the
+  mark as little-endian);
+- a UTF-16 or UTF-32 file that ends in half a character, if that half belongs to
+  a record. A byte is missing or one too many somewhere in the last record, and
+  that record then holds everything after the place. A half character alone
+  after the last line end is one rejected record, and the file was read to its
+  end;
+- a CSV file in which no line end is found, because the `encoding` does not fit
+  the file or its lines end with another character than a line feed or carriage
+  return. The header then takes in the whole file. It is recognised by control
+  characters, line separators or unassigned characters in the column names. The
+  configured delimiter does not count;
+- a UTF-16 or UTF-32 file with a last CSV record or JSON line that was rejected,
+  has no line end after it, and holds the byte of a line end in another
+  character. Ordinary characters such as `上` hold that byte too, so a rejected
+  last record with one of them is also reported as a stop. To avoid that, end
+  the file with a line end.
+
+The rows that were read before the stop are processed and written. The run does
+not end as completed, also with `on_validation_failure: discard`:
+
+| Rows that succeeded | Status | Exit code |
+|---------------------|--------|-----------|
+| at least one | `completed_with_failures` (`Run PARTIAL`) | 1 |
+| none | `failed` (`Run FAILED`) | 2 |
+
+With several sources, one that stopped early is enough; the others are read. The
+closing line, the JSON events (`sources_cut_short`) and the run page name the
+source, the reason, the line where the format has lines, and say that the rest
+was not read. The audit database records the source as `cut_short` and names the
+validation error that holds the reason. A pipeline that names such a run in
+[`depends_on`](#pipeline-dependencies) does not start.
+
+A valid file with no rows gives an `empty` run, exit code 0. An empty JSON
+array (`[]`) is valid. A zero-byte `.json` document is invalid and the run fails.
+
+If a CSV or text file is cut in the middle of its last value and the shorter
+value still forms a valid row, the source accepts it. It cannot detect the cut.
+It also cannot distinguish a header-only CSV file from a misread header made
+up of ordinary characters or ending with a real line end.
 
 ### Multi-Source Pipelines
 
@@ -943,7 +1014,11 @@ schema:
 
 A source rejects a row that lacks a guaranteed field: the row follows the source's `on_validation_failure`, and the run goes on. A field that is present with an empty or null value counts as present. A service that leaves null fields out of its records does not deliver them, so such a record lacks the field. A source with a fixed set of fields (`text`, `blob_rows`, `llm`) refuses a guarantee of any other field before a run.
 
-The DAG validates at construction time that upstream `guaranteed_fields` satisfy downstream `required_fields`. For explicit schemas (`mode: fixed` or `flexible`), declared fields are implicitly guaranteed.
+A step that passes its rows on treats its own `schema` the same way. A row that arrives without a field that the step's `guaranteed_fields` promises, and that the step does not write itself, fails at that step and follows `on_error`; the run goes on. The reason is `missing_field`, or `contract_violation` if the step's `schema` also declares the field as required, because the row then does not fit the step's input. A step that makes several rows from one releases none of them. In an aggregation the whole batch follows `on_error`, and in a collector the whole group fails. Promise only what every row carries.
+
+When the step declares every field it can add, the engine checks the remaining promises before calling the step. For example, `llm` makes no provider request for a row missing such a field. Its startup check still runs. A step such as `blob_csv_expand` can get a promised column from the document header, so the engine checks its output.
+
+The DAG validates at construction time that upstream `guaranteed_fields` satisfy downstream `required_fields`. For explicit schemas (`mode: fixed` or `flexible`), declared fields are implicitly guaranteed, except optional ones (`amount: int?`).
 
 ### Field names in declarations
 
@@ -2415,23 +2490,25 @@ When a control mode is `required`, the web surface checks that the control
 *dominates* (for `prompt_shield`) or *post-dominates* (for `content_safety`)
 every `llm` node. The check treats **each stream a node emits as an independent
 path**: `on_success`, `on_error`, every gate route, and every fork branch.
-There is one exemption — the virtual `discard` target, which produces no
-stream.
+Two targets produce no stream. One is the virtual `discard` target. The other
+is the `coalesce` or `row_union` that closes the branch a step stands on: the
+step's `on_error` may also name it, and the failed row ends there as with
+`discard`.
 
-**With `content_safety: required`, an `llm` node's `on_error` must be
-`discard`.** Two independent rules combine to leave exactly one option:
+**With `content_safety: required`, an `llm` node's `on_error` may not name a
+sink.** Two independent rules combine:
 
-- A transform's `on_error` is a **sink name or `discard`** — never a connection
-  name. Naming a stream there fails graph construction with
-  `No producer for connection '<name>'`, because only `on_success` publishes a
-  connection. So no transform, including a control, can be interposed on an
-  error path.
+- A transform's `on_error` is a sink name, `discard` or, on a branch, the join
+  that closes it — never a **connection name**. Naming a stream there fails
+  graph construction with `No producer for connection '<name>'`, because only
+  `on_success` publishes a connection. So no transform, including a control, can
+  be interposed on an error path.
 - Any sink target on that path fails the coverage check with
   `output_error_route_not_post_dominated`, because the row reaches a sink
   without passing the control.
 
-`discard` is therefore the only conforming value, and it is what the check
-accepts:
+`discard` therefore always conforms, and so does the join that closes the
+node's own branch:
 
 ```yaml
 transforms:
@@ -2439,7 +2516,7 @@ transforms:
     plugin: llm
     input: summarize_in
     on_success: screen_summary_in
-    on_error: discard                 # the only value that satisfies the check
+    on_error: discard                 # a sink here fails the check
     options:
       provider: bedrock
       model: bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0
@@ -2485,10 +2562,16 @@ CLI/batch runtime, where the web plugin policy does not apply.
 
 On the success path, intermediate transforms between the `llm` node and the
 control are allowed — the check keeps walking downstream until it finds one —
-but every stream that intermediate node emits must itself reach a control or
-`discard`, and a `field_mapper` that renames a protected field is followed
+but every stream that intermediate node emits must itself reach a control,
+`discard` or, for `on_error`, the join that closes its branch, and a `field_mapper` that renames a protected field is followed
 through while one that drops it (`select_only: true` without that field) fails
 the check.
+
+On the input side, every way into the `llm` node counts: each branch of a
+`row_union`, and each source and step that publishes to a queue. Send each
+source of a queue through the control first, or put one control behind the
+queue. For a source that publishes straight to a queue, the refusal names the
+queue and the source.
 
 The input side has the mirror-image trap: a node between the prompt shield and
 the `llm` node that writes a shielded field replaces scanned content with
@@ -2836,7 +2919,7 @@ depends_on:
 | `name` | string | **Yes** | Unique label for this dependency |
 | `settings` | string | **Yes** | Path to the dependency pipeline settings file |
 
-Dependencies are executed in order before the main pipeline starts. Each dependency produces a `DependencyRunResult` recorded in the audit trail.
+Dependencies are executed in order before the main pipeline starts. The main pipeline starts only if each one ended `completed`. Each dependency produces a `DependencyRunResult` recorded in the audit trail.
 
 ---
 
@@ -2977,6 +3060,20 @@ table. For `bad_port`, check that the port is a number.
   `file:` path with `uri=true`, such as
   `sqlite:///file:out.db?uri=true&cache=shared`.
 
+While a run uses a PostgreSQL audit database, its sessions have the
+`application_name` `elspeth:<run id>:<process>`. The last part is eight
+hexadecimal digits that differ between the processes of a run, for example
+between `elspeth run` and an `elspeth join`. A run ID longer than 46
+characters, or with characters other than letters, digits, `.`, `_` and `-`,
+is given by its beginning and a short digest. The name replaces an
+`application_name` in the URL. Find the sessions of a run with
+`SELECT * FROM pg_stat_activity WHERE application_name LIKE 'elspeth:<run id>:%'`.
+ELSPETH uses the name to say that a run waits for a lock, and to end the wait
+of a run that you stop. It looks for such waits over one connection of its
+own, beside those that the run uses. Behind a connection proxy that does not pass the name
+on, nothing is said of such a wait, and a second Ctrl-C takes effect only when
+the lock is released.
+
 Audit records derive the URL from the driver's connection arguments. They
 omit passwords and retain only public parameters. PostgreSQL uses libpq's
 public connection keywords. SQLite records URI parameters such as `mode`
@@ -2988,7 +3085,13 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 55
+### Landscape schema epoch 56
+
+Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
+source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
+and the column `run_sources.cut_short_error_id`, which names the validation
+error that says why.
+It replaces `loaded`, which no run recorded.
 
 Epoch 55 has these changes:
 
@@ -3025,12 +3128,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epochs 51, 52, 53 and 54.
+This release refuses earlier Landscape stores, including epochs 51 to 55.
 Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-55 store. PostgreSQL schema-owner and
+older application back over an epoch-56 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3181,7 +3284,7 @@ compatibility record rather than relying on a structural probe alone.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `false` | Enable audit trail export after run |
+| `enabled` | bool | `false` | Enable audit trail export after a run that ends `completed`, `completed_with_failures` or `empty`. A `failed` run is not exported, because it can still be resumed |
 | `sink` | string | - | Sink name to export to (required when enabled) |
 | `format` | string | `csv` | Export format: `csv`, `json` |
 | `signing_mode` | string | required when enabled | `unsigned` or `hmac_sha256`; disabled export settings retain the `unsigned` model default, while every enabled export must state the decision |
@@ -3211,7 +3314,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-55). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-56). The `sink_effect_stream` record has no
 `role` field; the `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
@@ -3496,7 +3599,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-55) for the complete policy.
+See [Landscape](#landscape-schema-epoch-56) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -3955,7 +4058,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 Configure storage for large binary payloads. When upgrading to 0.8.21,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-55). Preserve the old pair together.
+database](#landscape-schema-epoch-56). Preserve the old pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.
@@ -4052,6 +4155,29 @@ recovered. Invalid operands produce expression evaluation errors.
 
 These scalar helpers expose no arbitrary string methods, splitting operation,
 regex, slice syntax or type-coercion functions.
+
+#### Length of a computed value
+
+A value that an expression makes may be at most 4,194,304 characters or items
+longer than the longest value it is made from. The sum over one evaluation
+counts, so each `value_transform` operation has its own allowance. A product of
+whole numbers may have at most 4,300 digits.
+
+- Reading, comparing and copying a field is allowed at any length, and so is
+  putting a long text into a short one: `'Title: %s' % row['text']`.
+- Repeating (`*`), joining (`+`), `%` formatting and list, tuple, set and
+  mapping literals count. Joining two texts that are both longer than
+  4,194,304 characters is therefore refused. A list literal on the right of
+  `in` also counts by the size of its contents.
+- In `'%s-%s' % (row['a'], row['b'])` only the formatting counts. A mapping
+  literal that fills a template counts as well.
+- A float in `%` formatting counts as at least 340 characters, unless `%s`,
+  `%r` or `%a` writes it.
+
+A value whose length is not known beforehand is refused too, for example with a
+template of bytes. The value is not made. The evaluation fails, and the row goes
+where the `on_error` of the gate or step says. If you need a longer text, write
+the parts to separate fields.
 
 ### Forbidden Constructs
 

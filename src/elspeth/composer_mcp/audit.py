@@ -124,9 +124,28 @@ class _ResultVariantTags(TypedDict):
     result_variant: NotRequired[str]
 
 
+def _check_ordered_arguments(tool_name: JsonValue, status: ComposerToolStatus, canonical: JsonValue, digest: JsonValue) -> None:
+    """Check the arguments in their declared order, which only a ``set_pipeline`` call has.
+
+    A refused argument leaves no ordered form beside its value-free record.
+    """
+    if canonical is None and digest is None:
+        if tool_name == "set_pipeline" and status is ComposerToolStatus.SUCCESS:
+            raise AuditIntegrityError("successful set_pipeline record has no ordered arguments")
+        return
+    if type(canonical) is not str or type(digest) is not str:
+        raise AuditIntegrityError("ordered arguments digest pair must contain two strings or be absent")
+    if tool_name != "set_pipeline" or status is ComposerToolStatus.ARG_ERROR:
+        raise AuditIntegrityError("record must not carry ordered arguments")
+    _check_digest("authority_arguments", canonical, digest)
+
+
 def _sidecar_line(invocation: ComposerToolInvocation) -> str:
     variants = _sidecar_variants(
         invocation.status, invocation.arguments_canonical, invocation.arguments_hash, invocation.result_canonical, invocation.result_hash
+    )
+    _check_ordered_arguments(
+        invocation.tool_name, invocation.status, invocation.authority_arguments_canonical, invocation.authority_arguments_hash
     )
     tags: _ResultVariantTags = {"display_result_variant": variants.display.value}
     if variants.canonical is not None:
@@ -298,6 +317,12 @@ def _verify_sidecar_line(line: bytes) -> None:
         record["result_hash"],
     )
     variants.require_tags(record)
+    _check_ordered_arguments(
+        record["tool_name"],
+        ComposerToolStatus(status),
+        record["authority_arguments_canonical"] if "authority_arguments_canonical" in record else None,
+        record["authority_arguments_hash"] if "authority_arguments_hash" in record else None,
+    )
 
 
 def verify_events_sidecar_integrity(path: Path) -> None:

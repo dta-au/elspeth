@@ -142,13 +142,21 @@ files:
     dict[str, Any]: 13
   src/elspeth/core/canonical.py:
     dict[str, Any]: 1
+  src/elspeth/core/checkpoint/changed_options.py:
+    Mapping[str, object]: 3
+    dict[str, object]: 2
+  src/elspeth/core/checkpoint/compatibility.py:
+    Mapping[str, object]: 2
+  src/elspeth/core/checkpoint/recovery.py:
+    dict[str, object]: 2
   src/elspeth/core/checkpoint/serialization.py:
     dict[str, object]: 2
   src/elspeth/core/config.py:
-    Mapping[str, object]: 4
+    Mapping[str, Any]: 1
+    Mapping[str, object]: 10
     boundary: 3
     dict[str, Any]: 17
-    dict[str, object]: 3
+    dict[str, object]: 9
   src/elspeth/core/dag/builder.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 5
@@ -294,6 +302,8 @@ files:
     Mapping[str, object]: 1
   src/elspeth/engine/executors/sink_effects.py:
     Mapping[str, object]: 1
+  src/elspeth/engine/executors/sink_refusal.py:
+    mapping[str, JsonValue]: 1
   src/elspeth/engine/executors/state_guard.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 2
@@ -459,7 +469,7 @@ files:
     dict[str, Any]: 7
     mapping[str, JsonValue]: 3
   src/elspeth/plugins/sources/json_source.py:
-    Mapping[str, object]: 2
+    Mapping[str, object]: 1
     dict[str, Any]: 2
     mapping[str, JsonValue]: 2
   src/elspeth/plugins/sources/llm/config.py:
@@ -810,6 +820,7 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/composer/audit.py:
     Mapping[str, Any]: 5
+    UnparsedObject: 1
   src/elspeth/web/composer/audit_storage.py:
     Mapping[str, Any]: 2
     dict[str, Any]: 1
@@ -911,8 +922,9 @@ files:
     dict[str, Any]: 4
   src/elspeth/web/composer/state.py:
     Mapping[str, Any]: 14
+    PluginOptions: 3
     UnparsedObject: 3
-    dict[str, object]: 2
+    dict[str, object]: 3
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/stored_tool_invocation.py:
     mapping[str, JsonValue]: 7
@@ -967,6 +979,8 @@ files:
     mapping[str, JsonValue]: 5
   src/elspeth/web/composer/tools/sources.py:
     Mapping[str, Any]: 31
+    PluginOptions: 3
+    UnparsedObject: 1
     dict[str, Any]: 2
   src/elspeth/web/composer/tools/state_inspection.py:
     mapping[str, JsonValue]: 3
@@ -980,7 +994,6 @@ files:
     Mapping[str, Any]: 7
     dict[str, Any]: 3
     dict[str, object]: 2
-    mapping[str, JsonValue]: 2
   src/elspeth/web/composer/tools/wire_projection.py:
     JsonSchemaNode: 1
     Mapping[str, Any]: 2
@@ -1060,7 +1073,8 @@ files:
     dict[str, Any]: 5
   src/elspeth/web/interpretation_state.py:
     Mapping[str, Any]: 19
-    boundary: 9
+    PluginOptions: 1
+    boundary: 10
     dict[str, Any]: 6
   src/elspeth/web/plugin_policy/coverage.py:
     Mapping[str, object]: 3
@@ -1115,9 +1129,11 @@ files:
     Mapping[str, Any]: 1
   src/elspeth/web/sessions/prompt_file_approval.py:
     Mapping[str, Any]: 3
+    PluginOptions: 1
   src/elspeth/web/sessions/prompt_file_review.py:
     Mapping[str, Any]: 5
     MutableMapping[str, Any]: 1
+    PluginOptions: 1
   src/elspeth/web/sessions/proposal_authority.py:
     Mapping[str, Any]: 4
   src/elspeth/web/sessions/proposal_blob_refs.py:
@@ -1158,14 +1174,14 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 631
-  Mapping[str, object]: 346
+  Mapping[str, Any]: 632
+  Mapping[str, object]: 356
   MutableMapping[str, Any]: 9
-  PluginOptions: 2
-  UnparsedObject: 8
-  boundary: 68
+  PluginOptions: 11
+  UnparsedObject: 10
+  boundary: 69
   dict[str, Any]: 790
-  dict[str, object]: 376
-  mapping[str, JsonValue]: 211
+  dict[str, object]: 387
+  mapping[str, JsonValue]: 210
   mapping[str, wider Any]: 18
-  soft: 2185
+  soft: 2218

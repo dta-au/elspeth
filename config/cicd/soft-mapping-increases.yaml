@@ -39,11 +39,46 @@ scope:
   - src/elspeth/web/plugin_policy/
   - src/elspeth/web/preferences/
 open_types:
+  - file: src/elspeth/web/composer/state.py
+    type: PluginOptions
+    count: 3
+    data: The common prompt and query templates in a step's options.
+    reason: The LLM plugin owns the options. The draft and review checks need only prompt presence and query paths.
+  - file: src/elspeth/web/composer/tools/sources.py
+    type: UnparsedObject
+    count: 1
+    data: Source options supplied by a tool caller before admission by the plugin.
+    reason: File defaults depend on which keys the caller supplied and which values are null.
+  - file: src/elspeth/web/composer/tools/sources.py
+    type: PluginOptions
+    count: 3
+    data: The merged options of a bound or patched source.
+    reason: The source plugin owns the schema. The format checks use JSONSourceConfig and explain a data_key conflict.
+  - file: src/elspeth/web/interpretation_state.py
+    type: PluginOptions
+    count: 2
+    data: The options of the step whose prompts need review.
+    reason: The LLM plugin defines the fields. The review checks prompt availability and produces typed PromptRequestItem values.
+  - file: src/elspeth/web/sessions/prompt_file_approval.py
+    type: PluginOptions
+    count: 1
+    data: Stored LLM step options checked by the file editor.
+    reason: The plugin defines the options. Only prompt slots and review rows determine what the editor can approve.
+  - file: src/elspeth/web/sessions/prompt_file_review.py
+    type: PluginOptions
+    count: 1
+    data: Stored LLM step options used for the prompt review.
+    reason: The plugin defines the options. The review surface returns typed PromptRequestPayload entries.
   - file: src/elspeth/web/composer/batch_dependencies.py
     type: UnparsedObject
     count: 5
     data: The arguments of a tool call as the model sent them, and the objects inside them.
     reason: The model wrote them, and no schema has checked them yet. The scan reads the names of resources and takes any other shape as nothing.
+  - file: src/elspeth/web/composer/audit.py
+    type: UnparsedObject
+    count: 1
+    data: The wire arguments of a Web or MCP call before tool admission.
+    reason: Canonical recording precedes schema validation and must retain the author's key order for set_pipeline.
   - file: src/elspeth/web/composer/state.py
     type: UnparsedObject
     count: 3
@@ -238,11 +273,6 @@ owed:
     closes_with: The typing of source, output and node edits.
     sites:
       - {file: src/elspeth/web/composer/tools/_common.py, context: 'build_plugin_schemas_for_failure', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-  - data: The result data of a node edit.
-    closes_with: The typing of source, output and node edits.
-    sites:
-      - {file: src/elspeth/web/composer/tools/transforms.py, context: '_apply_guarded_node_option_patch', position: 'annassign:data', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/transforms.py, context: '_execute_upsert_node', position: 'annassign:data', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The shared fields of the planner's plugin contract.
     closes_with: The typing of the planner texts.
     sites:
@@ -1000,6 +1030,71 @@ owed:
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
 reasons:
+  - reason: The sidecar verifier reads JSON values before it can check the tool name and the ordered canonical and digest pair.
+    sites:
+      - {file: src/elspeth/composer_mcp/audit.py, context: '_check_ordered_arguments', position: 'param:canonical', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/composer_mcp/audit.py, context: '_check_ordered_arguments', position: 'param:digest', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/composer_mcp/audit.py, context: '_check_ordered_arguments', position: 'param:tool_name', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: Either a JSON value from the uploaded file or a marker for an object. The format check distinguishes records, arrays and malformed documents.
+    sites:
+      - {file: src/elspeth/web/composer/source_rebind_fit.py, context: '_json_value', position: 'return', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The first tuple item is the JSON value of a whole file, including the record marker used while parsing objects.
+    sites:
+      - {file: src/elspeth/web/composer/source_rebind_fit.py, context: '_json_document', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
+  - reason: The metadata reader checks the stored object before restoring its decision terms and lists of node ids.
+    sites:
+      - {file: src/elspeth/web/composer/state.py, context: '_restore_owed_decisions', position: 'param:stored', form: 'dict[str, object]', boundary: false, count: 1}
+  - reason: The WebSocket writer consumes the coroutine for its completion only. The two open slots are the coroutine yield and send types.
+    sites:
+      - {file: src/elspeth/web/execution/routes.py, context: '_until_either_side_ends', position: 'param:events', form: 'erasure:nested Any', boundary: false, count: 2}
+  - reason: An image entry as authored, before ImageInputConfig parses it. Only the text of the review leaves.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_image_input_text', position: 'param:entry', form: 'erasure:object', boundary: false, count: 1}
+  - reason: A lookup can be a mapping, a file reference or malformed input. The review shows the applicable description.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_lookup_line', position: 'param:lookup', form: 'erasure:object', boundary: false, count: 1}
+  - reason: An arbitrary lookup value shown as JSON or counted without assuming its keys.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_lookup_value_text', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+  - reason: An authored output field before OutputFieldConfig parses it. A refused entry is identified on the review.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_output_field_text', position: 'param:entry', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The template may be text or a file marker. A non-text value does not establish which fields it reads.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_template_can_read_unnamed_fields', position: 'param:text', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The template may be text or a file marker. Only text can establish the set of fields.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_template_row_fields', position: 'param:text', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The authored plugin option values are held verbatim for review, including values the plugin would refuse.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_AskedAnswer', position: 'annassign:output_fields', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/interpretation_state.py, context: '_AskedAnswer', position: 'annassign:response_format', form: 'erasure:object', boundary: false, count: 1}
+  - reason: Ordered pairs retain the exact authored output fields and formats for the review hash, including invalid option values.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_answer_items', position: 'annassign:fields', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/interpretation_state.py, context: '_answer_items', position: 'annassign:formats', form: 'erasure:nested Any', boundary: false, count: 1}
+  - reason: Template values, declarations and column names come from unvalidated plugin options. The review counts only text as a name.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: '_row_fields_item', position: 'param:columns', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/interpretation_state.py, context: '_row_fields_item', position: 'param:declared', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/interpretation_state.py, context: '_row_fields_item', position: 'param:texts', form: 'erasure:nested Any', boundary: false, count: 1}
+  - reason: The review collects template values and query columns before checking which ones are text.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: 'prompt_request_items_from_options', position: 'annassign:columns', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/interpretation_state.py, context: 'prompt_request_items_from_options', position: 'annassign:texts', form: 'erasure:nested Any', boundary: false, count: 1}
+  - reason: A draft connection is checked for text before using its trimmed name. Values of other types identify no producer.
+    sites:
+      - {file: src/elspeth/web/plugin_policy/coverage.py, context: '_connection_name', position: 'param:authored', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The stored graph preview sends each differently shaped column through the JSON codec. The state reader checks the decoded values.
+    sites:
+      - {file: src/elspeth/web/sessions/converters.py, context: 'preview_stored_graph.round_trip', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/converters.py, context: 'preview_stored_graph.round_trip', position: 'return', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The stored JSON value must be checked for a list of complete prompt entries before its fields can be read.
+    sites:
+      - {file: src/elspeth/web/sessions/prompt_file_review.py, context: '_verify_prompt_request', position: 'param:entries', form: 'erasure:object', boundary: false, count: 1}
+  - reason: Each segment of a plugin option path can lead to a mapping, a list or a scalar. Only presence is returned.
+    sites:
+      - {file: src/elspeth/web/sessions/routes/composer/state.py, context: '_has_option_at', position: 'annassign:value', form: 'erasure:object', boundary: false, count: 1}
   - reason: 'Checker: one caller passes raw fields of a sidecar line just parsed from JSON; anything but text is refused.'
     sites:
       - {file: src/elspeth/composer_mcp/audit.py, context: '_sidecar_variants', position: 'param:arguments_canonical', form: 'erasure:JsonValue', boundary: false, count: 1}

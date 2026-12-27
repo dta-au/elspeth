@@ -7,10 +7,9 @@ For CSV, only fixed and flexible schemas declare types to coerce into;
 observed schemas preserve parsed cells as strings.
 """
 
-import codecs
 import csv
 from collections.abc import Iterator, Mapping
-from typing import Any, BinaryIO
+from typing import Any
 
 from pydantic import Field, ValidationError
 
@@ -21,47 +20,35 @@ from elspeth.contracts import (
     PluginSchema,
     SourceRow,
 )
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSourceDataConfig, TextEncoding
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
-from elspeth.plugins.infrastructure.text_decoding import decoding_codec
+from elspeth.plugins.infrastructure.text_decoding import EscapedTextPieces, escaped_line_to_bytes, is_misread_to_the_end
 from elspeth.plugins.sources._csv_records import CSVRecordReader, CSVSizeError
+from elspeth.plugins.sources._early_end import (
+    LoadedRows,
+    StopEvidence,
+    csv_header_names_reason,
+    csv_stop_reason,
+    end_early,
+    header_is_the_whole_file,
+    misread_reason,
+    no_line_end_reason,
+    record_fault,
+    refuse_record,
+    rest_in_last_record,
+    shift_damage_reason,
+)
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
-
-_DECODE_CHUNK_BYTES = 64 * 1024
-
-
-def _iter_decoded_text(raw: BinaryIO, encoding: str) -> Iterator[str]:
-    """Strictly decode ``raw`` and raise only once the text before the bad byte is out.
-
-    A text-mode ``open()`` decodes ~8 KB chunks and raises when the first line
-    of the failing chunk is requested, so the error lands on an earlier, clean
-    line and the rows in between are lost. Here a failing chunk is replayed one
-    byte at a time from the decoder state before it, so every character ahead
-    of the bad byte is yielded before the ``UnicodeDecodeError`` propagates.
-    """
-    decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
-    while True:
-        chunk = raw.read(_DECODE_CHUNK_BYTES)
-        final = chunk == b""
-        state = decoder.getstate()
-        try:
-            text = decoder.decode(chunk, final=final)
-        except UnicodeDecodeError:
-            decoder.setstate(state)
-            for index in range(len(chunk)):
-                yield decoder.decode(chunk[index : index + 1])
-            yield decoder.decode(b"", final=final)
-            raise
-        yield text
-        if final:
-            return
 
 
 class CSVSourceConfig(TabularSourceDataConfig):
@@ -122,7 +109,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d4cd4b36e1c026bb"
+    source_file_hash: str | None = "sha256:222738f943ab83fd"
     # Structural observed-cell fact (elspeth-e6e552ce34): CSVRecordReader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -208,6 +195,7 @@ class CSVSource(BaseSource):
         # Create initial schema contract (may be updated after first row)
         # Contract creation deferred until load() when field_resolution is known
         self._contract_builder: ContractBuilder | None = None
+        self._first_valid_row_processed = False
 
     def load(self, ctx: SourceContext) -> Iterator[SourceRow]:
         """Load rows from CSV file with mandatory field normalization.
@@ -228,51 +216,79 @@ class CSVSource(BaseSource):
 
         Raises:
             FileNotFoundError: If CSV file does not exist.
-            ValueError: If field collision detected after normalization,
-                       or column count mismatch in headerless mode.
+            SourceNotReadToEndError: After the last row, if the rest of the
+                       file cannot be read.
+            ValueError: If field_mapping does not fit the columns.
         """
         if not self._path.exists():
             raise FileNotFoundError(f"CSV file not found: {self._path}")
 
-        # The file is opened in binary and decoded by _iter_decoded_text so a
-        # decode failure is attributed to the physical line holding the bad
-        # byte (a text-mode open() decodes ~8 KB chunks and raises early).
-        # Keep the decoder's bounded pieces, even for a single very long line.
+        self._first_valid_row_processed = False
+
+        stop = yield from self._load_path(ctx)
+
+        # If no valid row was processed, the contract is still unlocked. Lock it
+        # now so downstream consumers have a consistent contract state. Without
+        # a readable header there is no builder: a resume needs a contract then
+        # as well, and it comes from the configuration.
+        if not self._first_valid_row_processed and self._contract_builder is not None:
+            self.set_schema_contract(self._contract_builder.contract.with_locked())
+        elif self.get_schema_contract() is None:
+            self.set_schema_contract(create_contract_from_config(self._schema_config).with_locked())
+        if stop is not None:
+            raise stop
+
+    def _load_path(self, ctx: SourceContext) -> LoadedRows:
+        # The file is decoded in bounded pieces, even for a single very long
+        # line. An undecodable byte stays escaped in the record that holds it.
         with open(self._path, "rb") as f:
             try:
-                yield from self._load_from_file(_iter_decoded_text(f, decoding_codec(self._encoding)), ctx)
+                return (yield from self._load_from_file(EscapedTextPieces(f, self._encoding), ctx))
             except UnicodeDecodeError as e:
-                # A decode failure that escapes _load_from_file happened before
-                # any data row was read (skip_rows or the header line itself);
-                # data-row failures are recorded there with their exact line.
-                # Record a file-level parse error and stop.
-                raw_row = {
-                    "file_path": str(self._path),
-                    "__encoding__": self._encoding,
-                }
-                error_msg = f"CSV decode error (encoding '{self._encoding}'): {e}"
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
-                )
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=0,
-                    )
+                # The codec refuses the file as a whole, and did so before any
+                # data row was read.
+                reason = f"CSV decode error (encoding '{self._encoding}'): {e.reason}"
+                return self._end_early(ctx, {"__encoding__": self._encoding}, reason)
 
-    def _load_from_file(self, f: Iterator[str], ctx: SourceContext) -> Iterator[SourceRow]:
+    def _end_early(self, ctx: SourceContext, evidence: StopEvidence, reason: str, *, source_row_index: int = 0) -> SourceNotReadToEndError:
+        return end_early(
+            ctx,
+            row={"file_path": str(self._path), **evidence},
+            reason=reason,
+            destination=self._on_validation_failure,
+            source_row_index=source_row_index,
+        )
+
+    def _refuse(
+        self,
+        ctx: SourceContext,
+        row: Any,
+        error: str,
+        *,
+        source_row_index: int,
+        rest: str | None,
+        schema_mode: ValidationErrorSchemaMode = "parse",
+        header_contract: SchemaContract | None = None,
+    ) -> LoadedRows:
+        return refuse_record(
+            ctx,
+            row=row,
+            error=error,
+            destination=self._on_validation_failure,
+            source_row_index=source_row_index,
+            rest=rest,
+            schema_mode=schema_mode,
+            header_contract=header_contract,
+        )
+
+    def _load_from_file(self, f: EscapedTextPieces, ctx: SourceContext) -> LoadedRows:
         """Load rows from an iterator of decoded CSV chunks.
 
-        Extracted from load() to allow UnicodeDecodeError handling at the
+        Extracted from _load_path() to allow UnicodeDecodeError handling at the
         file-reading boundary (Tier 3 external data). All csv.Error and
         StopIteration handling remains here.
 
-        The caller (load()) is responsible for closing the underlying file.
+        The caller (_load_path()) is responsible for closing the underlying file.
 
         Args:
             f: Decoded chunks of the CSV file, terminators included
@@ -288,8 +304,8 @@ class CSVSource(BaseSource):
         # that may contain unmatched quotes or other RFC 4180 violations.
         #
         # CRITICAL: csv.Error during skip means the parser consumed an unknown amount
-        # of data (e.g., an unmatched quote swallowed subsequent lines). We record the
-        # error and stop processing to avoid silent data loss from corrupted parser state.
+        # of data (e.g., an unmatched quote swallowed subsequent lines), so the
+        # source ends there and says so.
         for skip_idx in range(self._skip_rows):
             try:
                 if not reader.skip_record():
@@ -303,7 +319,7 @@ class CSVSource(BaseSource):
                         f"only had {skip_count} row(s) to skip "
                         f"(no header or data rows remain)"
                     )
-                    raw_row = {
+                    raw_row: dict[str, str | int] = {
                         "file_path": str(self._path),
                         "skip_rows": self._skip_rows,
                         "rows_skipped": skip_count,
@@ -314,32 +330,19 @@ class CSVSource(BaseSource):
                         schema_mode="parse",
                         destination=self._on_validation_failure,
                     )
-                    return
+                    return None
+                if reader.record_is_undecodable and (reason := shift_damage_reason(self._encoding, reader.start_line)):
+                    return self._end_early(ctx, {"__line_number__": reader.start_line}, reason, source_row_index=skip_idx)
+                if reader.skipped_the_whole_file:
+                    reason = no_line_end_reason(self._encoding, reader.start_line)
+                    return self._end_early(ctx, {"__line_number__": reader.start_line}, reason, source_row_index=skip_idx)
             except csv.Error as e:
-                # Parser error during skip — the csv reader state may be corrupted
-                # (e.g., unmatched quote consumed subsequent lines). Record the error
-                # and stop processing to prevent silent data loss.
-                physical_line = reader.line_num if reader.line_num > 0 else skip_idx + 1
-                raw_row = {
-                    "file_path": str(self._path),
-                    "__line_number__": physical_line,
-                    "__raw_line__": f"(csv.Error during skip_rows at row {skip_idx + 1})",
-                }
-                error_msg = f"CSV parse error during skip_rows at row {skip_idx + 1} (line {physical_line}): {e}"
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
+                return self._end_early(
+                    ctx,
+                    {"__line_number__": reader.start_line, "__raw_line__": f"(csv.Error during skip_rows at row {skip_idx + 1})"},
+                    f"{csv_stop_reason(reader, e)} (skip_rows leaves this record out, but has to find its end)",
+                    source_row_index=skip_idx,
                 )
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=skip_idx,
-                    )
-                return  # Don't continue with corrupted parser state
 
         def next_nonblank_record() -> list[str] | None:
             """Return the next nonblank CSV record, or None at end of file.
@@ -372,30 +375,12 @@ class CSVSource(BaseSource):
             try:
                 raw_headers = next_nonblank_record()
             except csv.Error as e:
-                # Header parse failure at source boundary (Tier 3): record and quarantine/discard
-                physical_line = reader.line_num if reader.line_num > 0 else self._skip_rows + 1
-                raw_row = {
-                    "file_path": str(self._path),
-                    "__line_number__": physical_line,
-                    "__raw_line__": "(unparseable CSV header)",
-                }
-                error_msg = f"CSV parse error at line {physical_line}: {e}"
-
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
+                # Without column names no row can be read.
+                return self._end_early(
+                    ctx,
+                    {"__line_number__": reader.start_line, "__raw_line__": "(unparseable CSV header)"},
+                    csv_stop_reason(reader, e),
                 )
-
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=0,
-                    )
-                return
 
             if raw_headers is None:
                 # File exhausted after skip_rows — no header row remains.
@@ -417,11 +402,28 @@ class CSVSource(BaseSource):
                         schema_mode="parse",
                         destination=self._on_validation_failure,
                     )
-                return
+                return None
+
+            if reader.record_is_undecodable:
+                # A column name that cannot be read leaves no names for the rows.
+                if reason := shift_damage_reason(self._encoding, reader.start_line):
+                    return self._end_early(ctx, {"__line_number__": reader.start_line}, reason)
+                raw_bytes = escaped_line_to_bytes(reader.raw_record, f.line_codec, line_number=reader.start_line)
+                return self._end_early(
+                    ctx,
+                    {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": reader.line_num},
+                    f"CSV decode error at {reader.record_lines}: the header holds bytes that are not valid {self._encoding}",
+                )
+            if header_is_the_whole_file(reader, raw_headers):
+                return self._end_early(
+                    ctx,
+                    {"__line_number__": reader.start_line, "__raw_header_preview__": reader.raw_record[:200]},
+                    no_line_end_reason(self._encoding, reader.start_line),
+                )
         # Resolve field names (normalization + mapping).
         # External-header faults (normalization collision, empty/duplicate headers) are
-        # Tier 3 (the source's own header bytes are bad): record + quarantine/discard
-        # like a malformed data row — a collision means no rows are parseable. Config
+        # Tier 3 (the source's own header bytes are bad): the source ends there, since
+        # without usable column names no row can be read. Config
         # faults (a bad field_mapping) raise plain ValueError and crash; they are ours.
         try:
             self._field_resolution = resolve_field_names(
@@ -436,25 +438,12 @@ class CSVSource(BaseSource):
             # ExternalHeaderError is only raised on the normalization path, which
             # resolve_field_names takes exclusively when raw_headers is not None.
             assert raw_headers is not None, "ExternalHeaderError implies raw_headers was present"
-            raw_row = {
-                "file_path": str(self._path),
-                "__raw_line__": self._delimiter.join(raw_headers),
-            }
-            error_msg = f"CSV header could not be resolved: {e}"
-            ctx.record_validation_error(
-                row=raw_row,
-                error=error_msg,
-                schema_mode="parse",
-                destination=self._on_validation_failure,
+            # The error text holds column names: evidence, not a reason to print.
+            return self._end_early(
+                ctx,
+                {"__raw_line__": self._delimiter.join(raw_headers), "__header_error__": str(e)},
+                csv_header_names_reason(reader),
             )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=raw_row,
-                    error=error_msg,
-                    destination=self._on_validation_failure,
-                    source_row_index=0,
-                )
-            return
         headers = self._field_resolution.final_headers
         expected_count = len(headers)
 
@@ -472,9 +461,6 @@ class CSVSource(BaseSource):
             subject="CSV header" if raw_headers is not None else "CSV columns",
         )
 
-        # Track whether first valid row has been processed (for type inference)
-        first_valid_row_processed = False
-
         # Process data rows with manual iteration to catch csv.Error per row
         row_num = 0  # Logical row number (data rows only)
         while True:
@@ -484,36 +470,20 @@ class CSVSource(BaseSource):
                 # signal, not a Tier-3 data error); csv.Error still propagates.
                 values = next_nonblank_record()
             except UnicodeDecodeError as e:
-                # Decode failure while reading the next data row. At this point
-                # row_num counts data rows already emitted/quarantined, so it is
-                # also the correct zero-based SourceRow identity for this failed
-                # next row.
+                # A codec that takes no error handler (punycode) refuses the
+                # stream here. row_num counts the data rows already emitted or
+                # quarantined, so it is also the zero-based SourceRow identity
+                # of the row that could not be read.
                 source_row_index = row_num
                 physical_line = reader.line_num + 1 if reader.line_num > 0 else self._skip_rows + 1
-                raw_row = {
-                    "file_path": str(self._path),
-                    "__encoding__": self._encoding,
-                    "__line_number__": physical_line,
-                    "__row_number__": source_row_index + 1,
-                }
-                error_msg = f"CSV decode error (encoding '{self._encoding}') at line {physical_line}: {e}"
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
+                return self._end_early(
+                    ctx,
+                    {"__encoding__": self._encoding, "__line_number__": physical_line, "__row_number__": source_row_index + 1},
+                    f"CSV decode error (encoding '{self._encoding}') at line {physical_line}: {e.reason}",
+                    source_row_index=source_row_index,
                 )
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=source_row_index,
-                    )
-                return
-            except csv.Error as e:
-                # Only a size refusal certifies a complete logical record.
-                drained = isinstance(e, CSVSizeError)
+            except CSVSizeError as e:
+                # The reader found the end of this record, so the next one can be read.
                 row_num += 1
                 physical_line = reader.line_num
                 raw_row = {
@@ -521,34 +491,53 @@ class CSVSource(BaseSource):
                     "__line_number__": physical_line,
                     "__row_number__": row_num,
                 }
+                if reader.at_end and f.ends_in_half_a_character:
+                    return self._end_early(ctx, raw_row, misread_reason(self._encoding, reader.start_line), source_row_index=row_num - 1)
+                rest = rest_in_last_record(reader, codec=f.line_codec.codec, encoding=self._encoding)
                 error_msg = f"CSV parse error at line {physical_line}: {e}."
-                if not drained:
-                    error_msg += " Stopping file processing — csv.Error can corrupt parser state, making subsequent rows untrustworthy."
 
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
+                stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=row_num - 1, rest=rest)
+                if stop is not None:
+                    return stop
+                continue
+            except csv.Error as e:
+                # The parser cannot say where this record ends.
+                row_num += 1
+                return self._end_early(
+                    ctx,
+                    {
+                        "__raw_line__": "(unparseable due to csv.Error)",
+                        "__line_number__": reader.start_line,
+                        "__row_number__": row_num,
+                    },
+                    csv_stop_reason(reader, e),
+                    source_row_index=row_num - 1,
                 )
 
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=row_num - 1,
-                    )
-                if drained:
-                    continue
-                return
-
             if values is None:
-                break  # End of file
+                return None  # End of file
 
             row_num += 1
+            rest = rest_in_last_record(reader, codec=f.line_codec.codec, encoding=self._encoding)
             # reader.line_num tracks physical file line position (including multiline fields)
             physical_line = reader.line_num
+
+            if reader.record_is_undecodable:
+                if reason := shift_damage_reason(self._encoding, reader.start_line):
+                    return self._end_early(ctx, {"__line_number__": reader.start_line}, reason, source_row_index=row_num - 1)
+                raw_bytes = escaped_line_to_bytes(reader.raw_record, f.line_codec, line_number=reader.start_line)
+                raw_row = {
+                    "__raw_bytes_hex__": raw_bytes.hex(),
+                    "__line_number__": physical_line,
+                    "__row_number__": row_num,
+                }
+                if is_misread_to_the_end(raw_bytes, f.line_codec.codec):
+                    return self._end_early(ctx, raw_row, misread_reason(self._encoding, reader.start_line), source_row_index=row_num - 1)
+                error_msg = f"CSV decode error at {reader.record_lines}: the record holds bytes that are not valid {self._encoding}"
+                stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=row_num - 1, rest=rest)
+                if stop is not None:
+                    return stop
+                continue
 
             # Column count validation - quarantine malformed rows in both header and headerless modes
             # Per Three-Tier Trust Model: source data is Tier 3 (zero trust), quarantine bad rows
@@ -560,20 +549,9 @@ class CSVSource(BaseSource):
                 }
                 error_msg = f"CSV parse error at line {physical_line}: expected {expected_count} fields, got {len(values)}"
 
-                ctx.record_validation_error(
-                    row=raw_row,
-                    error=error_msg,
-                    schema_mode="parse",
-                    destination=self._on_validation_failure,
-                )
-
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=raw_row,
-                        error=error_msg,
-                        destination=self._on_validation_failure,
-                        source_row_index=row_num - 1,
-                    )
+                stop = yield from self._refuse(ctx, raw_row, error_msg, source_row_index=row_num - 1, rest=rest)
+                if stop is not None:
+                    return stop
                 continue
 
             # Build row dict
@@ -600,51 +578,38 @@ class CSVSource(BaseSource):
                     )
                 except ContractRowRejected as exc:
                     validated_row = validated.to_row()
-                    ctx.record_validation_error(
-                        row=validated_row,
-                        error=str(exc),
+                    stop = yield from self._refuse(
+                        ctx,
+                        validated_row,
+                        record_fault(exc, rest=rest),
+                        source_row_index=row_num - 1,
+                        rest=rest,
                         schema_mode=self._schema_config.mode,
-                        destination=self._on_validation_failure,
+                        header_contract=self._field_resolution.quarantine_headers(validated_row),
                     )
-                    if self._on_validation_failure != "discard":
-                        yield SourceRow.quarantined(
-                            row=validated_row,
-                            header_contract=self._field_resolution.quarantine_headers(validated_row),
-                            error=str(exc),
-                            destination=self._on_validation_failure,
-                            source_row_index=row_num - 1,
-                        )
+                    if stop is not None:
+                        return stop
                     continue
                 self._contract_builder = admitted.builder
                 self.set_schema_contract(admitted.contract)
-                first_valid_row_processed = True
+                self._first_valid_row_processed = True
 
                 yield admitted.source_row
             except ValidationError as e:
                 # Input-free text: str(e) echoes the offending Tier-3 value
                 # into audit surfaces (elspeth-a300402c58).
                 error_text = safe_validation_error_text(e, self._schema_class)
-                ctx.record_validation_error(
-                    row=row,
-                    error=error_text,
+                stop = yield from self._refuse(
+                    ctx,
+                    row,
+                    error_text,
+                    source_row_index=row_num - 1,
+                    rest=rest,
                     schema_mode=self._schema_config.mode,
-                    destination=self._on_validation_failure,
+                    header_contract=self._field_resolution.quarantine_headers(row),
                 )
-
-                if self._on_validation_failure != "discard":
-                    yield SourceRow.quarantined(
-                        row=row,
-                        error=error_text,
-                        header_contract=self._field_resolution.quarantine_headers(row),
-                        destination=self._on_validation_failure,
-                        source_row_index=row_num - 1,
-                    )
-
-        # CRITICAL: Handle empty source case (all rows quarantined or no rows)
-        # If no valid rows were processed, the contract is still unlocked.
-        # Lock it now so downstream consumers have a consistent contract state.
-        if not first_valid_row_processed and self._contract_builder is not None:
-            self.set_schema_contract(self._contract_builder.contract.with_locked())
+                if stop is not None:
+                    return stop
 
     def close(self) -> None:
         """Release resources (no-op for CSV source)."""

@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from random import uniform
 from threading import local
 from time import monotonic, sleep
+from types import TracebackType
 from typing import Literal
 
 from opentelemetry import metrics
@@ -27,7 +28,14 @@ from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerErro
 from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline, RunPayloadPolicy, deadline_end
 from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy, _shared_connection_lock, sqlite_busy_timeout, sqlite_result_code
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.held_locks import HeldLockWait, LockWaitStopped, bound_server_waits, run_is_registered, stop_is_asked
+from elspeth.core.landscape.held_locks import (
+    HeldLockWait,
+    LockWaitStopped,
+    bound_server_waits,
+    run_is_registered,
+    stop_is_asked,
+    wait_was_ended_in_server,
+)
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.refused_sessions import session_refused
 from elspeth.core.landscape.schema import payload_purge_intents_table as intents
@@ -227,6 +235,8 @@ def transient_reason(exc: DBAPIError, engine: Engine) -> _Reason | None:
         return "serialization"
     if isinstance(cause, errors.IdleInTransactionSessionTimeout):
         return "idle_timeout"
+    if isinstance(cause, errors.QueryCanceled) and wait_was_ended_in_server(engine):
+        return "lock"
     # 57014 is also a cancellation by a user. It is the statement limit that
     # this thread's attempt set only when that limit has run out since it was
     # set; an earlier cancellation stays the original error.
@@ -287,6 +297,12 @@ class PhaseWaits:
 
     def __post_init__(self) -> None:
         self._held = HeldLockWait(self.db.engine, _HELD)
+
+    def __enter__(self) -> PhaseWaits:
+        return self
+
+    def __exit__(self, _type: type[BaseException] | None, _exc: BaseException | None, _traceback: TracebackType | None) -> None:
+        self._held.over()
 
     def _exhausted(self, exc: PayloadDeadlineError | PayloadContentionError | DBAPIError) -> None:
         _PHASE_EXHAUSTED.add(1, {"phase": self.phase, "reason": self._reason})
@@ -380,6 +396,10 @@ class PhaseWaits:
             self._attempt_since = now
             _PHASE_RETRIES.add(1, labels)
             return
+        if self._reason == "lock" and self._held.asks_once:
+            # As in ``begin_write``: a stopped run that gave up waiting writes its end soon or not at all.
+            self._exhausted(exc)
+            raise exc
         self._tell()
         now = monotonic()
         remaining = deadline_end(self.deadline) - now
@@ -404,18 +424,18 @@ def repeat_while_held[T](db: LandscapeDB, step: Callable[[], T], *, policy: RunP
     nothing. A commit without an answer is not repeated: it ends as
     PayloadCommitUnknown. Outside a run the policy's time bounds the waits.
     """
-    waits = PhaseWaits(db, policy.deadline(), "start")
-    while True:
-        try:
-            return step()
-        except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+    with PhaseWaits(db, policy.deadline(), "start") as waits:
+        while True:
             try:
-                waits.absorb(exc)
-            except (PayloadDeadlineError, PayloadContentionError, DBAPIError):
-                # A step that began after the stop has only its own limit.
-                if stop_is_asked(db.engine):
-                    raise LockWaitStopped("Stopped while the start of the run waited for a held lock") from exc
-                raise
+                return step()
+            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                try:
+                    waits.absorb(exc)
+                except (PayloadDeadlineError, PayloadContentionError, DBAPIError):
+                    # A step that began after the stop has only its own limit.
+                    if stop_is_asked(db.engine):
+                        raise LockWaitStopped("Stopped while the start of the run waited for a held lock") from exc
+                    raise
 
 
 def is_repeated(engine: Engine, exc: DBAPIError) -> bool:

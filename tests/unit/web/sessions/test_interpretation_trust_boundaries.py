@@ -19,6 +19,7 @@ import pytest
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
 from elspeth.web.sessions.pending_interpretation import (
+    StoredDraft,
     _has_matching_vague_term_requirement,
     _matching_pending_requirement_index,
     _patch_llm_transform_prompt,
@@ -188,7 +189,7 @@ def test_reviewed_content_identity_rejects_malformed_requirements() -> None:
     )
     with pytest.raises(InterpretationPlaceholderConsumedError):
         _reviewed_content_identity(
-            state_record,
+            StoredDraft(state_record),
             kind=InterpretationKind.VAGUE_TERM,
             affected_node_id="n1",
             user_term="recent",
@@ -222,8 +223,14 @@ def test_reviewed_content_identity_changes_with_the_reviewed_row(kind: Interpret
 
     def identity(changed: dict[str, str]) -> str:
         return _reviewed_content_identity(
-            _state_record(
-                [_llm_node({"prompt_template": "Rate {{ row.colour }}", **content, INTERPRETATION_REQUIREMENTS_KEY: [{**row, **changed}]})]
+            StoredDraft(
+                _state_record(
+                    [
+                        _llm_node(
+                            {"prompt_template": "Rate {{ row.colour }}", **content, INTERPRETATION_REQUIREMENTS_KEY: [{**row, **changed}]}
+                        )
+                    ]
+                )
             ),
             kind=kind,
             affected_node_id="n1",

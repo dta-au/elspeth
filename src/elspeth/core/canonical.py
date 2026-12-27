@@ -223,6 +223,8 @@ def compute_full_topology_hash(graph: ExecutionGraph) -> str:
     Returns:
         SHA-256 hash of canonical full topology representation.
     """
+    from elspeth.core.config import node_identity_config
+
     nx_graph = graph.get_nx_graph()
 
     topology_data = {
@@ -232,7 +234,9 @@ def compute_full_topology_hash(graph: ExecutionGraph) -> str:
                     "node_id": n,
                     "plugin_name": graph.get_node_info(n).plugin_name,
                     "node_type": graph.get_node_info(n).node_type.value,
-                    "config_hash": stable_hash(graph.get_node_info(n).config),
+                    "config_hash": stable_hash(
+                        node_identity_config(graph.get_node_info(n).config, plugin_name=graph.get_node_info(n).plugin_name)
+                    ),
                 }
                 for n in nx_graph.nodes()
             ],

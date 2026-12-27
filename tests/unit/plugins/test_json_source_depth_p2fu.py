@@ -9,21 +9,23 @@ the Python-level audit walkers then cannot traverse, so the run crashed.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from elspeth.plugins.sources.json_source import JSONSource
+from tests.helpers.source_rows import rows_until_cut_short
 from tests.unit.plugins.test_json_csv_p2_sweep import _landscape_ctx
 
 _DEPTH = 1500
 _DEEP = '{"a": ' * _DEPTH + "1" + "}" * _DEPTH
 
 
-def _load(path: Path, fmt: str) -> list:
+def _load(path: Path, fmt: str, read: Callable[..., list] = list) -> list:
     config = {"path": str(path), "format": fmt, "on_validation_failure": "quarantine", "schema": {"mode": "observed"}}
     try:
-        return list(JSONSource(config).load(_landscape_ctx()))
+        return read(JSONSource(config).load(_landscape_ctx()))
     except RecursionError as exc:
         pytest.fail(f"over-deep {fmt} input crashed the source with RecursionError instead of quarantining: {exc}")
 
@@ -44,7 +46,7 @@ def test_json_array_over_deep_file_is_quarantined(tmp_path: Path) -> None:
     path = tmp_path / "data.json"
     path.write_text('[{"id": 1}, {"x": ' + _DEEP + "}]")
 
-    rows = _load(path, "json")
+    rows = _load(path, "json", rows_until_cut_short)
 
     assert len(rows) == 1
     assert rows[0].is_quarantined

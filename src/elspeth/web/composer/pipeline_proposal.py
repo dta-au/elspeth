@@ -24,6 +24,7 @@ from elspeth.contracts.composer_state import (
     CompositionContentPayload,
     CompositionGraphPayload,
     CompositionJsonObject,
+    CompositionMetadataPayload,
     CompositionNodePayload,
     CompositionObjectPayload,
     CompositionOutputPayload,
@@ -108,6 +109,7 @@ class _OwnedCompositionExecutionOutput(TypedDict):
 class OwnedCompositionStateSetPipelineArguments(CompositionGraphPayload):
     """Internal lossless set_pipeline execution/review projection."""
 
+    metadata: CompositionMetadataPayload
     outputs: list[_OwnedCompositionExecutionOutput]
 
 
@@ -379,8 +381,7 @@ def restore_owned_composition_state_authority(
     which default was in force when it was authored: accepting it would let a
     later change to the runtime default silently re-interpret already-reviewed
     bytes with every hash binding still green. The bytes are hash-bound and must
-    never be rewritten, so an authority that predates a normalisation is
-    quarantined, not migrated (elspeth-da00e1c1cb).
+    never be rewritten. Refuse any authority that needs normalisation.
     """
     from elspeth.web.composer.state import (
         CompositionNormalizationMismatchError,
@@ -464,7 +465,8 @@ def _execution_arguments(
         nodes=payload["nodes"],
         edges=payload["edges"],
         outputs=[_execution_output_from_restored(output) for output in payload["outputs"]],
-        metadata=payload["metadata"],
+        # The note of owed decisions is no argument: the write derives it from the draft it is applied to.
+        metadata=CompositionMetadataPayload(name=payload["metadata"]["name"], description=payload["metadata"]["description"]),
     )
 
 

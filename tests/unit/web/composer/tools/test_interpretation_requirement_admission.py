@@ -40,6 +40,7 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
+    model_choice_artifact_hash,
     parse_interpretation_requirements,
     project_planner_context_interpretation_requirement,
 )
@@ -575,10 +576,16 @@ def test_canonical_invariant_requires_kind_appropriate_resolved_evidence(
         },
         tool_name="test_tool",
     )
+    evidence = "kind-appropriate-hash"
+    if kind == "llm_model_choice":
+        # The model identifier itself is the complete reviewed artifact.
+        mismatch = resolved | {required_hash_field: model_choice_artifact_hash("another-model")}
+        assert invariant({INTERPRETATION_REQUIREMENTS_KEY: [mismatch]}, tool_name="test_tool") is not None
+        evidence = model_choice_artifact_hash("approved")
     accepted_error = invariant(
         {
             INTERPRETATION_REQUIREMENTS_KEY: [
-                resolved | {required_hash_field: "kind-appropriate-hash"},
+                resolved | {required_hash_field: evidence},
             ]
         },
         tool_name="test_tool",

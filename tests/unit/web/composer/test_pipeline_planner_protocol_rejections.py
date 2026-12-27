@@ -42,6 +42,7 @@ from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
 from elspeth.web.composer.pipeline_planner import (
     PipelinePlannerError,
     PlannerCustodyConfig,
@@ -56,7 +57,7 @@ from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.credential_scan import CredentialScanSurface
-from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
@@ -523,8 +524,15 @@ async def test_hatch_exception_group_with_admission_leaf_keeps_its_type(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_hatch_exception_group_with_earlier_release_leaf_propagates(tmp_path: Path, tool_context: ToolContext) -> None:
-    await _assert_hatch_group_propagates(tmp_path, tool_context, EarlierReleasePlannerContractError())
+@pytest.mark.parametrize(
+    "error",
+    [
+        CorruptDiscoveryResultError("Invalid planner card"),
+        UnregisteredStoredDecisionReviewError(component_id="step", user_term="undeclared"),
+    ],
+)
+async def test_hatch_exception_group_with_stored_data_leaf_propagates(tmp_path: Path, tool_context: ToolContext, error: Exception) -> None:
+    await _assert_hatch_group_propagates(tmp_path, tool_context, error)
 
 
 async def _assert_hatch_group_propagates(tmp_path: Path, tool_context: ToolContext, refusal: Exception) -> None:
@@ -570,8 +578,15 @@ async def test_hatch_candidate_admission_refusal_keeps_its_type(tmp_path: Path, 
 
 
 @pytest.mark.asyncio
-async def test_hatch_candidate_earlier_release_error_propagates(tmp_path: Path, tool_context: ToolContext) -> None:
-    await _assert_hatch_candidate_failure_propagates(tmp_path, tool_context, EarlierReleasePlannerContractError())
+@pytest.mark.parametrize(
+    "error",
+    [
+        CorruptDiscoveryResultError("Invalid planner card"),
+        UnregisteredStoredDecisionReviewError(component_id="step", user_term="undeclared"),
+    ],
+)
+async def test_hatch_candidate_stored_data_error_propagates(tmp_path: Path, tool_context: ToolContext, error: Exception) -> None:
+    await _assert_hatch_candidate_failure_propagates(tmp_path, tool_context, error)
 
 
 async def _assert_hatch_candidate_failure_propagates(tmp_path: Path, tool_context: ToolContext, refusal: Exception) -> None:

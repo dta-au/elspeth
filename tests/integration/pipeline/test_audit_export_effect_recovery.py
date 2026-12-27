@@ -1138,7 +1138,7 @@ def test_csv_sink_recovers_exact_bundle_without_republication(
 def _resume_settings_bundle(sink_options: dict[str, object], config: LandscapeExportSettings) -> SimpleNamespace:
     """Settings view carrying the exact export authority resume_audit_export reads."""
     return SimpleNamespace(
-        sinks={"output": SimpleNamespace(options=dict(sink_options))},
+        sinks={"output": SimpleNamespace(plugin="json", options=dict(sink_options))},
         landscape=SimpleNamespace(export=config),
     )
 

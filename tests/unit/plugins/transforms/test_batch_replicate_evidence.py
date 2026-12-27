@@ -9,6 +9,7 @@ import pytest
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.engine import validated_quarantine_metadata
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.secret_scrub import scrub_transform_error_reason
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.engine.aggregation_result import aggregation_parent_dispositions, validated_quarantined_indices
@@ -62,6 +63,29 @@ def test_mixed_diagnostics_fit_the_scrubber_and_count_every_quarantine(count: in
         assert metadata["quarantined_omitted"] == count - _WIDTH
     else:
         assert "quarantined_omitted" not in metadata
+
+
+@pytest.mark.parametrize(
+    ("metadata", "problem"),
+    [
+        ([0], "success_reason.metadata=[0]; expected dict when quarantine metadata is present"),
+        ({"quarantined_indices": "0"}, "quarantined_indices='0'; expected list[int]"),
+        ({"quarantined_indices": [0, "1"]}, "quarantined_indices[1]='1'; expected int"),
+        ({"quarantined_indices": [True]}, "quarantined_indices[0]=True; expected int"),
+        ({"quarantined_indices": [0, 2]}, "quarantined_indices[1]=2; valid index range is 0..1"),
+        ({"quarantined_indices": [-1]}, "quarantined_indices[0]=-1; valid index range is 0..1"),
+    ],
+)
+def test_a_quarantine_record_that_cannot_be_read_stops_the_run(metadata: object, problem: str) -> None:
+    with pytest.raises(OrchestrationInvariantError) as caught:
+        validated_quarantine_metadata(metadata, buffered_token_count=2, aggregation_name="batch")
+    assert str(caught.value) == f"Aggregation 'batch' returned {problem}"
+
+
+@pytest.mark.parametrize("metadata", [{}, {"quarantined_indices": []}, {"quarantined_indices": [1, 0]}])
+def test_a_readable_quarantine_record_gives_its_positions(metadata: dict[str, list[int]]) -> None:
+    expected = set(metadata["quarantined_indices"]) if metadata else set()
+    assert validated_quarantine_metadata(metadata, buffered_token_count=2, aggregation_name="batch") == expected
 
 
 @pytest.mark.parametrize("count", [_INVALID, 4097])

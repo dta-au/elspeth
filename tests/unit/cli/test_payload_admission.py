@@ -1,6 +1,7 @@
 """Cold CLI admission checks are advisory. The engine owns the write-side fence."""
 
 import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -11,11 +12,12 @@ from pydantic import ValidationError
 from sqlalchemy import select, update
 from typer.testing import CliRunner
 
+from elspeth import cli, managed
 from elspeth.cli import app, bootstrap_and_run
 from elspeth.cli_payload import payload_policy
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.payload_identity import PayloadLedgerError
-from elspeth.core.config import PayloadStoreSettings
+from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import runs_table
@@ -206,6 +208,106 @@ def test_marked_resume_refuses_before_loading_secrets(tmp_path: Path, flags: lis
     assert result.exit_code == 1, result.output
     assert json.loads(result.stderr)["reason"] == "payloads_purged"
     secrets.assert_not_called()
+
+
+@pytest.mark.parametrize("named_by", ["variable", "capitals"])
+@pytest.mark.parametrize("marked", ["used", "other"])
+def test_the_early_check_of_a_resume_reads_the_database_that_the_resume_uses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named_by: str, marked: str
+) -> None:
+    """The run is recorded in two databases, and its payloads were purged according to one of them."""
+    settings = _make_jsonl_settings(tmp_path)
+    run_id = bootstrap_and_run(settings).run_id
+    used = tmp_path / "landscape.db"
+    other = tmp_path / "other.db"
+    with sqlite3.connect(used) as recorded, sqlite3.connect(other) as copy:
+        recorded.backup(copy)
+    config = yaml.safe_load(settings.read_text())
+    if named_by == "variable":
+        config["landscape"]["url"] = f"sqlite:///{other}"
+        monkeypatch.setenv("ELSPETH_LANDSCAPE__URL", f"sqlite:///{used}")
+    else:
+        monkeypatch.chdir(tmp_path)  # A file without a section names the database in ./data.
+        (tmp_path / "data").mkdir()
+        other = other.rename(tmp_path / "data" / "audit.db")
+        config["LANDSCAPE"] = config.pop("landscape")
+    settings.write_text(yaml.dump(config))
+    path = used if marked == "used" else other
+    with LandscapeDB.from_url(f"sqlite:///{path}", create_tables=False) as db, db.engine.begin() as conn:
+        conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(payloads_purged_at=datetime.now(UTC)))
+    with patch("elspeth.cli.load_secrets_from_config", return_value=[]) as secrets:
+        result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
+    assert result.exit_code == 1, result.output
+    assert secrets.called == (marked == "other")
+    assert ("payloads_purged" in result.stderr) == (marked == "used")
+
+
+def test_the_early_check_of_a_resume_leaves_a_database_that_a_secret_names_to_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    run_id = bootstrap_and_run(settings).run_id
+    config = yaml.safe_load(settings.read_text())
+    url = config["landscape"]["url"]
+    with sqlite3.connect(tmp_path / "landscape.db") as recorded, sqlite3.connect(tmp_path / "other.db") as copy:
+        recorded.backup(copy)
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'other.db'}", create_tables=False) as db, db.engine.begin() as conn:
+        conn.execute(update(runs_table).values(payloads_purged_at=datetime.now(UTC)))
+    config["landscape"]["url"] = f"sqlite:///{tmp_path / 'other.db'}"
+    config["secrets"] = {
+        "source": "keyvault",
+        "vault_url": "https://example.vault.azure.net",
+        "mapping": {"ELSPETH_LANDSCAPE__URL": "audit-url"},
+    }
+    settings.write_text(yaml.dump(config))
+    monkeypatch.setenv("ELSPETH_LANDSCAPE__URL", "")
+    monkeypatch.delenv("ELSPETH_LANDSCAPE__URL")
+
+    def load(_config: object) -> list[object]:
+        monkeypatch.setenv("ELSPETH_LANDSCAPE__URL", url)
+        return []
+
+    with patch("elspeth.cli.load_secrets_from_config", side_effect=load) as secrets:
+        result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
+    secrets.assert_called_once()
+    assert result.exit_code == 1, result.output
+    assert "payloads_purged" not in result.stderr
+
+
+def test_the_early_check_of_a_resume_leaves_a_payload_folder_that_a_secret_names_to_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A managed deployment has one payload folder. The settings file names another one until the secret is loaded."""
+    settings = _make_jsonl_settings(tmp_path)
+    run_id = bootstrap_and_run(settings).run_id
+    config = yaml.safe_load(settings.read_text())
+    folder = config["payload_store"]["base_path"]
+    config["payload_store"]["base_path"] = str(tmp_path / "another")
+    config["secrets"] = {
+        "source": "keyvault",
+        "vault_url": "https://example.vault.azure.net",
+        "mapping": {"ELSPETH_PAYLOAD_STORE__BASE_PATH": "payload-folder"},
+    }
+    settings.write_text(yaml.dump(config))
+    monkeypatch.setenv("ELSPETH_PAYLOAD_STORE__BASE_PATH", "")
+    monkeypatch.delenv("ELSPETH_PAYLOAD_STORE__BASE_PATH")
+
+    def load(_config: object) -> list[object]:
+        monkeypatch.setenv("ELSPETH_PAYLOAD_STORE__BASE_PATH", folder)
+        return []
+
+    admitted: list[str] = []
+
+    def admit(_landscape: LandscapeSettings, payloads: PayloadStoreSettings) -> None:
+        admitted.append(str(payloads.base_path))
+
+    monkeypatch.setattr(cli, "admit_pipeline_stores", admit)
+    monkeypatch.setattr(managed, "admit_pipeline_stores", admit)
+    with patch("elspeth.cli.load_secrets_from_config", side_effect=load) as secrets:
+        result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
+    secrets.assert_called_once()
+    assert result.exit_code == 1, result.output
+    assert set(admitted) == {folder}
 
 
 @pytest.mark.parametrize("flags", [[], ["--execute"]])

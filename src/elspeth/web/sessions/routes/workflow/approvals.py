@@ -43,6 +43,7 @@ from elspeth.web.execution.errors import (
     PipelineValidationError,
     SemanticContractViolationError,
     UnresolvedInterpretationPlaceholderError,
+    interpretation_review_http_detail,
 )
 from elspeth.web.execution.http_errors import pipeline_validation_http_exception
 from elspeth.web.execution.protocol import StateAccessError
@@ -251,11 +252,7 @@ def create_approvals_router() -> APIRouter:
             except UnresolvedInterpretationPlaceholderError as exc:
                 raise HTTPException(
                     status_code=422,
-                    detail={
-                        "error_type": "interpretation_placeholder_unresolved",
-                        "detail": str(exc),
-                        "placeholders": [{"node_id": node_id, "term": term} for node_id, term in exc.placeholders],
-                    },
+                    detail=interpretation_review_http_detail(exc.sites, retry="execute"),
                 ) from exc
             except PipelineValidationError as exc:
                 raise pipeline_validation_http_exception(exc) from exc

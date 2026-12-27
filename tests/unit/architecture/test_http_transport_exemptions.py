@@ -496,6 +496,7 @@ _NON_HTTP_TEXT = {
     "elspeth/web/composer/tools/sources.py": {"caution": 1},
     "elspeth/web/coordination/identity_authority.py": {"self": 4, "query": 2},
     "elspeth/web/execution/_rendered_pipeline_yaml.py": {"self._source": 1, "self": 2},
+    "elspeth/web/sessions/prompt_file_approval.py": {"selected": 1},  # A reviewed file binding from the prompt snapshot.
     "elspeth/web/sessions/prompt_file_review.py": {"self": 1, "binding": 1},
 }
 

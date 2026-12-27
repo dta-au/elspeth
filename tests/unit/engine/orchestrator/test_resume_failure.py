@@ -182,7 +182,7 @@ def _insert_run_source(
     *,
     source_node_id: str = "source-node",
     source_name: str = "source",
-    lifecycle_state: str = "loaded",
+    lifecycle_state: str = "exhausted",
 ) -> None:
     """Persist the ``run_sources`` row the shared source-lifecycle gate reads.
 
@@ -293,7 +293,7 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
         run_id=run_id,
         worker_id="resume-restore-worker",
         source_names_by_source={NodeID(setup.source_node_id): "source"},
-        source_lifecycle_by_source={NodeID(setup.source_node_id): "loaded"},
+        source_lifecycle_by_source={NodeID(setup.source_node_id): "exhausted"},
     )
 
     with (
@@ -560,7 +560,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_lifecycle.get_run_source_resume_records.return_value = {
             NodeID("source-node"): SimpleNamespace(
                 source_name="source",
-                lifecycle_state="loaded",
+                lifecycle_state="exhausted",
                 source_schema_json='{"properties": {}, "required": []}',
                 schema_contract=MagicMock(spec=SchemaContract, name="contract"),
             ),
@@ -576,6 +576,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_failed_rows.return_value = RefusedFailedRows(on_fallback=0, rejected_by_source=0)
         mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+        mock_factory.run_status_projection.sources_cut_short.return_value = ()
         prepare_for_run()
         mock_factory.run_lifecycle.get_runtime_val_manifest.return_value = canonical_json(build_runtime_val_manifest())
 
@@ -703,6 +704,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_failed_rows.return_value = RefusedFailedRows(on_fallback=0, rejected_by_source=0)
         mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+        mock_factory.run_status_projection.sources_cut_short.return_value = ()
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -816,6 +818,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_failed_rows.return_value = RefusedFailedRows(on_fallback=0, rejected_by_source=0)
         mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+        mock_factory.run_status_projection.sources_cut_short.return_value = ()
 
         admit_guard = _admit_resume_point(orch, resume_point)
         with (
@@ -1861,13 +1864,13 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_lifecycle.get_run_source_resume_records.return_value = {
             NodeID("source-orders"): SimpleNamespace(
                 source_name="orders",
-                lifecycle_state="loaded",
+                lifecycle_state="exhausted",
                 source_schema_json='{"title":"Orders"}',
                 schema_contract=orders_contract,
             ),
             NodeID("source-refunds"): SimpleNamespace(
                 source_name="refunds",
-                lifecycle_state="loaded",
+                lifecycle_state="exhausted",
                 source_schema_json='{"title":"Refunds"}',
                 schema_contract=refunds_contract,
             ),
@@ -1886,8 +1889,8 @@ class TestResumeFinalizesAsFailed:
             NodeID("source-refunds"): "refunds",
         }
         assert state.source_lifecycle_by_source == {
-            NodeID("source-orders"): "loaded",
-            NodeID("source-refunds"): "loaded",
+            NodeID("source-orders"): "exhausted",
+            NodeID("source-refunds"): "exhausted",
         }
 
     def test_reconstruct_resume_state_accepts_exhausted_source_lifecycle(self) -> None:
@@ -1956,6 +1959,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory = _covered_factory()
         mock_factory.scheduler.count_active_work.return_value = 0
         mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+        mock_factory.run_status_projection.sources_cut_short.return_value = ()
         mock_factory.barrier_restore.pending_empty_expansion_groups.return_value = ()
         mock_factory.barrier_restore.collector_groups_awaiting_verdict.return_value = ()
         mock_factory.scheduler.list_unadopted_group_losses.return_value = []
@@ -1982,7 +1986,7 @@ class TestResumeFinalizesAsFailed:
             factory=mock_factory,
             run_id=run_id,
             source_names_by_source={NodeID("source"): "source"},
-            source_lifecycle_by_source={NodeID("source"): "loaded"},
+            source_lifecycle_by_source={NodeID("source"): "exhausted"},
             has_restored_barrier_work=False,
             coordination_token=coordination_token,
         )
@@ -2042,6 +2046,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_failed_rows.return_value = RefusedFailedRows(on_fallback=0, rejected_by_source=0)
         mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+        mock_factory.run_status_projection.sources_cut_short.return_value = ()
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         scalars = BarrierScalars(
@@ -2138,6 +2143,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_failed_rows.return_value = RefusedFailedRows(on_fallback=0, rejected_by_source=0)
         mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+        mock_factory.run_status_projection.sources_cut_short.return_value = ()
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
         mock_factory.query.get_all_token_outcomes_for_run.return_value = [
@@ -2256,6 +2262,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory.run_status_projection.count_failed_collector_groups.return_value = 0
         mock_factory.run_status_projection.count_refused_failed_rows.return_value = RefusedFailedRows(on_fallback=0, rejected_by_source=0)
         mock_factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+        mock_factory.run_status_projection.sources_cut_short.return_value = ()
         # ADR-030 §A.3 (slice 4): provide a valid token + healthy heartbeat snapshot.
         coordination_token = _make_heartbeat_safe_token(run_id, mock_factory)
 

@@ -55,7 +55,7 @@
   "semantic_expectations": {
     "source": {"plugin": "csv", "on_success": "gate_in"},
     "nodes": [
-      {"id": "fork_gate", "node_type": "gate", "input": "gate_in", "fork_to": ["path_a", "path_b"]},
+      {"id": "fork_gate", "node_type": "gate", "input": "gate_in", "fork_to": ["path_a", "path_b"], "on_error": "discard"},
       {"id": "merge_results", "node_type": "coalesce", "branches": {"path_a": "path_a", "path_b": "path_b"}, "policy": "require_all", "merge": "union"},
       {"id": "finalize", "node_type": "transform", "plugin": "passthrough", "input": "merge_results", "on_success": "merged"}
     ],

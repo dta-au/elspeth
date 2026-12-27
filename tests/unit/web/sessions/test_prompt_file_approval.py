@@ -52,6 +52,7 @@ async def _pending_file_review(
     *,
     user_upload: bool = False,
     file_only: bool = False,
+    lookup: bool = False,
     pending_vague_term: bool = False,
     structured_system_file: bool = False,
     sibling_file: bool = False,
@@ -120,6 +121,8 @@ async def _pending_file_review(
         options["prompt_template"] = marker
     if file_only:
         del options["system_prompt"]
+    if lookup:
+        options["lookup"] = {"rating": "low"}
     if sibling_file:
         # A second prompt file on the same node, backing the system prompt.
         sibling = blob_tools._create_blob(env, filename="system.txt", content="You classify rows.\n")
@@ -168,20 +171,22 @@ async def _pending_file_review(
     )
     draft = prompt_review_draft_from_options(node["options"])
     assert draft is not None
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=saved.id,
-        affected_node_id="classify",
-        tool_call_id="prompt-file-test",
-        user_term="llm_prompt_template:classify",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=draft,
-        model_identifier="test-model",
-        model_version="1",
-        provider="test-provider",
-        composer_skill_hash="a" * 64,
-        session_operation_context=env["operation"],
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=saved.id,
+            affected_node_id="classify",
+            tool_call_id="prompt-file-test",
+            user_term="llm_prompt_template:classify",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=draft,
+            model_identifier="test-model",
+            model_version="1",
+            provider="test-provider",
+            composer_skill_hash="a" * 64,
+            session_operation_context=env["operation"],
+        )
+    ).event
     return service, session_id, event.id, blob_id
 
 
@@ -436,9 +441,10 @@ async def test_editor_save_refuses_pending_card_with_pending_vague_term(blob_env
 
 
 @pytest.mark.asyncio
-async def test_editor_save_refuses_pending_card_over_unseen_inline_text(blob_env: dict[str, Any]) -> None:
-    """The writer itself refuses, whatever its caller checked: the card also covers an inline system prompt."""
-    _service, session_id, event_id, blob_id = await _pending_file_review(blob_env)
+@pytest.mark.parametrize("lookup", [False, True], ids=["system-prompt", "lookup"])
+async def test_editor_save_refuses_pending_card_over_unseen_inline_text(blob_env: dict[str, Any], lookup: bool) -> None:
+    """The writer requires the card for both inline instructions and lookup data."""
+    _service, session_id, event_id, blob_id = await _pending_file_review(blob_env, file_only=lookup, lookup=lookup)
     record = blob_env["authority"].mutate(blob_env["operation"], lambda tx: tx.blobs.read_blob(blob_id=blob_id))
     with pytest.raises(PromptFileApprovalStale), blob_env["engine"].begin() as conn:
         record_prompt_file_approval(

@@ -566,7 +566,7 @@ def _require_str(entry: Mapping[str, Any], key: str, path: str) -> str:
     suppresses=("R1", "R5"),
     invariant="raises RuntimeYamlImportError on missing/null/non-string/blank failure choices and returns a trimmed explicit route without echoing values",
     test_ref="tests/unit/web/composer/test_explicit_failure_choices.py::test_ordinary_yaml_failure_choice_is_nonblank_private_safe",
-    test_fingerprint="11eba1c364fa902f9556504b3ef5974113acab6b852119df1b2a330513305f49",
+    test_fingerprint="20e3814a5e27953ca786324614f3b1e80d2aed326e8e79a3dd1e726b2b0d6d42",
 )
 def _require_ordinary_failure_choice(
     entry: Mapping[str, Any],

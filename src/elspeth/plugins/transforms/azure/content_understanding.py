@@ -243,6 +243,7 @@ class AzureContentUnderstanding(AzureAnalyzeTransform):
     # the row fields the analysis result is WRITTEN to.
     output_naming_config_keys = frozenset({"content_field", "fields_field", "page_count_field", "metadata_field", "result_field"})
     name = "azure_content_understanding"
+    declares_all_new_fields = True
     service_label = "Azure Content Understanding"
     _POLL_STATUSES = _STATUS_MAP
     _RESULT_KEY = "result"
@@ -250,7 +251,7 @@ class AzureContentUnderstanding(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:aea180a5f87b7541"
+    source_file_hash: str | None = "sha256:d341adb8188b6f29"
     config_model = AzureContentUnderstandingConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED

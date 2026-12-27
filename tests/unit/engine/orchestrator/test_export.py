@@ -207,7 +207,7 @@ def export_landscape(*args: Any, **kwargs: Any) -> None:
 
 def _make_settings(*, fmt: str = "json", sign: bool = False, sink: str = "output", include_raw_error_rows: bool = False) -> Any:
     return SimpleNamespace(
-        sinks={sink: SimpleNamespace(options={})},
+        sinks={sink: SimpleNamespace(plugin="json", options={})},
         landscape=SimpleNamespace(
             export=SimpleNamespace(
                 enabled=True,

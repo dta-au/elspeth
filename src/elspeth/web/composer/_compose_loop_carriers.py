@@ -429,6 +429,10 @@ class _DispatchOutcome:
     # State identity at the start of this dispatch turn.
     pre_state_id: str | None
 
+    # The session head the batch ended on: ``pre_state_id``, unless a review
+    # was decided at once. P4 stores the batch on this head.
+    current_state_id: str | None
+
     def __post_init__(self) -> None:
         # The records in decoded_args_by_call_id hold their own content frozen;
         # only the mapping itself is a plain dict at construction time.

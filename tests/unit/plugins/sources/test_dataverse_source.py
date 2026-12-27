@@ -15,6 +15,7 @@ import pytest
 import respx
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallType, RunMode
@@ -29,7 +30,6 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClientError,
     DataversePageResponse,
 )
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 

@@ -1357,3 +1357,36 @@ class TestExtractJinja2FieldsWithDetails:
 
         result = extract_jinja2_fields_with_details('{% set k = "ssn" %}{{ row[k] }}')
         assert result == {DYNAMIC_ROW_FIELD: ["item_dynamic"]}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Plain text.", False),
+        ("{{ row.a }}{{ row['b'] }}{{ row.get('c', 'none') }}{% if row.d %}x{% endif %}", False),
+        ("{{ row | tojson }}", True),
+        ("{{ dict(row) }}", True),
+        ("{{ row[key] }}", True),
+        ("{{ row.get(key) }}", True),
+        ("{% set whole = row %}{{ whole.a }}", True),
+        ("{% for name in row %}{{ name }}{% endfor %}", True),
+    ],
+)
+def test_whole_row_use_is_any_use_that_names_no_field(text: str, expected: bool) -> None:
+    from elspeth.core.templates import template_uses_whole_row
+
+    assert template_uses_whole_row(text) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("{{ row.text }}{{ row.source_row.a }}{{ row['source_row']['b'] }}{{ row.source_row.get('c') }}", False),
+        ("{{ row.source_row | tojson }}", True),
+        ("{{ row | tojson }}", True),
+    ],
+)
+def test_whole_row_use_counts_the_nested_row(text: str, expected: bool) -> None:
+    from elspeth.core.templates import template_uses_whole_row
+
+    assert template_uses_whole_row(text, row_attribute="source_row") is expected

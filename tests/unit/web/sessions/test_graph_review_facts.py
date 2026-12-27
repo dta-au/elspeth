@@ -692,20 +692,22 @@ async def test_interpretation_resolution_preserves_effective_blocker_on_new_auth
             provenance="session_seed",
             session_operation_context=context,
         )
-        event = await store[3].create_pending_interpretation_event(
-            session_id=store[4],
-            composition_state_id=base.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="call_review",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="concise",
-            model_identifier="synthetic/model",
-            model_version="synthetic-v1",
-            provider="synthetic",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await store[3].create_pending_interpretation_event(
+                session_id=store[4],
+                composition_state_id=base.id,
+                affected_node_id="llm_transform_1",
+                tool_call_id="call_review",
+                user_term="cool",
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft="concise",
+                model_identifier="synthetic/model",
+                model_version="synthetic-v1",
+                provider="synthetic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     finally:
         store[1].release(context)
     _record, running = await begin(store, base)

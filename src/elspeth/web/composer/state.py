@@ -31,6 +31,8 @@ from elspeth.contracts.composer_state import (
     CompositionOutputPayload,
     CompositionSourcePayload,
     CompositionStatePayload,
+    StandingDecisionTerm,
+    StoredCompositionMetadataPayload,
 )
 from elspeth.contracts.composer_state import EdgeType as EdgeType
 from elspeth.contracts.composer_state import NodeType as NodeType
@@ -51,7 +53,7 @@ from elspeth.contracts.field_spelling import (
 )
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.contracts.guarantee_propagation import compose_propagation
-from elspeth.contracts.open_mappings import UnparsedObject
+from elspeth.contracts.open_mappings import PluginOptions, UnparsedObject
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.plugin_protocols import SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
@@ -347,7 +349,7 @@ def _composer_node_id_validation_message(node_id: str, node_type: str) -> str | 
         return f"{label} '{node_id}' must be lowercase. Suggested fix: '{node_id.lower()}'."
     if len(node_id) > _MAX_NODE_NAME_LENGTH:
         return f"{label} exceeds max length {_MAX_NODE_NAME_LENGTH} (got {len(node_id)})"
-    if not _VALID_NODE_NAME_RE.match(node_id):
+    if not _VALID_NODE_NAME_RE.fullmatch(node_id):
         return (
             f"{label} '{node_id}' contains invalid characters. "
             "Node names must start with a letter and contain only letters, digits, underscores, and hyphens."
@@ -643,7 +645,7 @@ def _composer_source_name_validation_message(source_name: str) -> str | None:
         return f"Source name '{source_name}' must be lowercase. Suggested fix: '{source_name.lower()}'."
     if len(source_name) > _MAX_NODE_NAME_LENGTH:
         return f"Source name exceeds max length {_MAX_NODE_NAME_LENGTH} (got {len(source_name)})"
-    if not _VALID_NODE_NAME_RE.match(source_name):
+    if not _VALID_NODE_NAME_RE.fullmatch(source_name):
         return (
             f"Source name '{source_name}' contains invalid characters. "
             "Node names must start with a letter and contain only letters, digits, underscores, and hyphens."
@@ -655,27 +657,47 @@ def _composer_source_name_validation_message(source_name: str) -> str | None:
     return None
 
 
+STANDING_DECISION_TERMS: Final[tuple[StandingDecisionTerm, ...]] = get_args(StandingDecisionTerm)
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineMetadata:
     """Pipeline-level metadata.
 
-    All fields are scalars or None. frozen=True is sufficient.
+    ``owed_decisions`` is the server's own note, never an author's: for each
+    kind of decision whose step went without being replaced by a decided one,
+    the ids of the steps of that kind that stood then and have stood ever
+    since. Every other step of the kind owes the decision. Only
+    ``reconcile_authoritative_reviews``, the user's decision on such a step
+    and a draft the user picks change it.
     """
 
     name: str = "Untitled Pipeline"
     description: str = ""
+    owed_decisions: Mapping[StandingDecisionTerm, tuple[str, ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _restore_metadata_name(self.name)
         _restore_text(self.description, "metadata.description")
+        freeze_fields(self, "owed_decisions")
+        for term, node_ids in self.owed_decisions.items():
+            if term not in STANDING_DECISION_TERMS:
+                raise CompositionRestoreError("metadata.owed_decisions names an unknown decision")
+            if node_ids != tuple(sorted({_restore_text(node_id, "metadata.owed_decisions") for node_id in node_ids})):
+                raise CompositionRestoreError("metadata.owed_decisions must list each step once, in order")
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
         """Admit both required text fields before constructing owned metadata."""
-        d = _restore_object(data, "metadata", allowed_fields={"name", "description"})
+        d = _restore_object(data, "metadata", allowed_fields={"name", "description", "owed_decisions"})
         return cls(
             name=_restore_metadata_name(d["name"]),
             description=_restore_text(d["description"], "metadata.description"),
+            owed_decisions=_restore_owed_decisions(
+                _restore_object(d["owed_decisions"], "metadata.owed_decisions", allowed_fields=set(STANDING_DECISION_TERMS))
+            )
+            if "owed_decisions" in d
+            else {},
         )
 
 
@@ -700,6 +722,19 @@ class CompositionNormalizationMismatchError(CompositionRestoreError):
 
 class CompositionMetadataNameError(CompositionRestoreError):
     """A saved pipeline name is not text."""
+
+
+def _restore_owed_decisions(stored: CompositionObjectPayload) -> dict[StandingDecisionTerm, tuple[str, ...]]:
+    """Restore the note; the writer leaves the key out when there is nothing to note."""
+    if not stored:
+        raise CompositionRestoreError("metadata.owed_decisions must name a decision")
+    return {
+        term: tuple(
+            _restore_text(node_id, "metadata.owed_decisions") for node_id in _restore_array(stored[term], "metadata.owed_decisions")
+        )
+        for term in STANDING_DECISION_TERMS
+        if term in stored
+    }
 
 
 def _restore_metadata_name(value: object) -> str:
@@ -4348,16 +4383,10 @@ def _validate_llm_prompt_roles_present(node: NodeSpec) -> tuple[ValidationEntry,
             )
         )
 
-    node_template_unsupplied = _prompt_role_is_unsupplied(node.options.get("prompt_template"))
-    queries = node.options.get("queries")
-    if queries is None:
-        missing_user_prompt = "options.prompt_template" if node_template_unsupplied else None
+    if node.options.get("queries") is None:
+        missing_user_prompt = "options.prompt_template" if not llm_common_prompt_supplied(node.options) else None
     else:
-        unprompted = sorted(
-            label
-            for label, entry in _well_formed_query_entries(queries)
-            if node_template_unsupplied and _prompt_role_is_unsupplied(entry.get("template"))
-        )
+        unprompted = sorted(llm_queries_without_prompt(node.options))
         missing_user_prompt = (
             "a template for "
             + ", ".join(f"'{label}'" for label in unprompted)
@@ -4572,6 +4601,86 @@ def _well_formed_query_entries(queries: Any) -> tuple[tuple[str, Mapping[str, An
             entries.append((name if isinstance(name, str) and name else f"#{index}", item))
         return tuple(entries)
     return ()
+
+
+@observation_boundary(
+    tier=3,
+    source="web-authored llm node options mapping (untrusted prompt_template value)",
+    source_param="options",
+    suppresses=("R1",),
+    invariant="returns whether the node-level prompt_template is neither absent, None nor blank; never raises",
+)
+def llm_common_prompt_supplied(options: PluginOptions) -> bool:
+    """Whether an ``llm`` node has a node-level prompt, the one its queries fall back to."""
+    return not _prompt_role_is_unsupplied(options.get("prompt_template"))
+
+
+@observation_boundary(
+    tier=3,
+    source="web-authored llm node options mapping (untrusted queries value)",
+    source_param="options",
+    suppresses=("R1", "R5"),
+    invariant=(
+        "returns (field path below options, label) for each well-formed query entry whose own template is absent, "
+        "None or blank, in authoring order; malformed queries or entries yield nothing; never raises"
+    ),
+)
+def llm_queries_without_own_prompt(options: PluginOptions) -> tuple[tuple[str, str], ...]:
+    """The queries that hold no prompt of their own, with the field path a prompt file binds to.
+
+    The path uses the mapping key, or the list position in the list form, as
+    ``sessions/prompt_file_review.py`` does. The label is the one every
+    diagnostic uses (:func:`_well_formed_query_entries`).
+    """
+    queries = options.get("queries")
+    entries = _well_formed_query_entries(queries)
+    selectors = (
+        [str(index) for index, entry in enumerate(queries) if isinstance(entry, Mapping)]
+        if isinstance(queries, Sequence) and not isinstance(queries, (str, bytes))
+        else [label for label, _entry in entries]
+    )
+    return tuple(
+        (f"queries.{selector}.template", label)
+        for selector, (label, entry) in zip(selectors, entries, strict=True)
+        if _prompt_role_is_unsupplied(entry.get("template"))
+    )
+
+
+@observation_boundary(
+    tier=3,
+    source="NodeSpec carrying a web-authored system_prompt value",
+    source_param="node",
+    suppresses=("R1",),
+    invariant="returns whether system_prompt is neither absent, None nor blank; never raises",
+)
+def llm_system_prompt_supplied(node: NodeSpec) -> bool:
+    """Whether an ``llm`` node has a system prompt."""
+    return not _prompt_role_is_unsupplied(node.options.get("system_prompt"))
+
+
+@observation_boundary(
+    tier=3,
+    source="NodeSpec carrying web-authored prompt_template and queries values",
+    source_param="node",
+    suppresses=("R1",),
+    invariant="returns whether the step, or one of its well-formed queries, has no prompt to send; never raises",
+)
+def llm_prompt_missing(node: NodeSpec) -> bool:
+    """Whether a prompt is still to be written: no common one, and no query or a query without its own."""
+    if llm_common_prompt_supplied(node.options):
+        return False
+    return not _well_formed_query_entries(node.options.get("queries")) or bool(llm_queries_without_own_prompt(node.options))
+
+
+def llm_queries_without_prompt(options: PluginOptions) -> tuple[str, ...]:
+    """The queries for which nothing could be sent to the model: no prompt of their own and none to fall back on.
+
+    The one answer for the draft check and for every writer of a prompt review:
+    a step with such a query has no complete prompt that anybody could approve.
+    """
+    if llm_common_prompt_supplied(options):
+        return ()
+    return tuple(label for _path, label in llm_queries_without_own_prompt(options))
 
 
 @observation_boundary(
@@ -8899,10 +9008,19 @@ def _deferred_sink_notice(output: OutputSpec) -> ValidationEntry:
 
 
 def _serialize_composition_metadata(metadata: PipelineMetadata) -> CompositionMetadataPayload:
+    """The metadata as its author wrote it: what a tool answer shows and ``set_pipeline`` accepts."""
     return {
         "name": _restore_metadata_name(metadata.name),
         "description": _restore_text(metadata.description, "metadata.description"),
     }
+
+
+def serialize_stored_metadata(metadata: PipelineMetadata) -> StoredCompositionMetadataPayload:
+    authored = _serialize_composition_metadata(metadata)
+    stored: StoredCompositionMetadataPayload = {"name": authored["name"], "description": authored["description"]}
+    if metadata.owed_decisions:
+        stored["owed_decisions"] = {term: list(node_ids) for term, node_ids in metadata.owed_decisions.items()}
+    return stored
 
 
 def _serialize_composition_source(source: SourceSpec) -> CompositionSourcePayload:
@@ -9132,11 +9250,7 @@ class CompositionState:
         current = self.metadata
         name = patch["name"] if "name" in patch else current.name
         description = patch["description"] if "description" in patch else current.description
-        new_meta = PipelineMetadata(
-            name=name,
-            description=description,
-        )
-        return replace(self, metadata=new_meta, version=self.version + 1)
+        return replace(self, metadata=replace(current, name=name, description=description), version=self.version + 1)
 
     # --- Serialization ---
 
@@ -9149,7 +9263,7 @@ class CompositionState:
 
         return {
             "version": self.version,
-            "metadata": _serialize_composition_metadata(self.metadata),
+            "metadata": serialize_stored_metadata(self.metadata),
             "sources": {name: _serialize_composition_source(source) for name, source in self.sources.items()},
             "nodes": [_serialize_composition_node(node) for node in self.nodes],
             "edges": [_serialize_composition_edge(edge) for edge in self.edges],

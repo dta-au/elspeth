@@ -11,7 +11,12 @@ import pytest
 from pydantic import ValidationError
 
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.graph_recovery import _NODE_SHAPE, GraphRecoveryIntent, qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import (
+    _NODE_SHAPE,
+    GraphRecoveryIntent,
+    checkpoint_identity_problems,
+    qualify_editable_checkpoint,
+)
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -346,3 +351,27 @@ class _RecoveryString(str):
 def test_recovery_intent_refuses_unknown_or_non_exact_action(action) -> None:
     with pytest.raises(ValueError, match="Graph recovery action is invalid"):
         GraphRecoveryIntent(action=action, message="Recover draft", park_id=None, tool_call_id="call_1")
+
+
+def test_the_sentences_and_the_check_know_the_same_problems() -> None:
+    source = SourceSpec(plugin="csv", on_success="main", options={}, on_validation_failure="discard")
+    output = OutputSpec(name="MAIN", plugin="json", options={}, on_write_failure="discard")
+    state = CompositionState(
+        sources={"Orders": source, "twice": source},
+        nodes=(),
+        edges=(),
+        outputs=(output, output, OutputSpec(name="twice", plugin="json", options={}, on_write_failure="discard")),
+        metadata=PipelineMetadata(name="Names"),
+        version=1,
+    )
+    problems = checkpoint_identity_problems(state)
+    assert tuple(sorted({code for code, _ in problems})) == qualify_editable_checkpoint(state).reason_codes
+    assert [code for code, _ in problems] == [
+        "duplicate_output_name",
+        "graph_namespace_collision",
+        "source_name_invalid",
+        "output_name_invalid",
+        "output_name_invalid",
+    ]
+    assert problems[0][1] == "More than one output has the name 'MAIN'."
+    assert problems[1][1] == "The name 'twice' is used by a source and an output."

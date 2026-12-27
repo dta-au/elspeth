@@ -58,7 +58,6 @@ from elspeth.web.composer.tools._generation_schema_response import (
     read_plugin_schema_wire,
 )
 from elspeth.web.dependencies import create_catalog_service
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.web.composer._helpers import _empty_state, _make_llm_response, _make_settings, with_loop_offer
 
@@ -1088,7 +1087,7 @@ def test_planner_contract_wire_accepts_valid_aggregation_modes(
     assert read_planner_plugin_contract_wire(planner_contract_wire).aggregation_output_modes == tuple(modes)
 
 
-def _earlier_planner_card() -> dict[str, Any]:
+def _incomplete_planner_card() -> dict[str, JsonValue]:
     return {
         "plugin_id": "source/csv",
         "schema_hash": "a" * 64,
@@ -1099,14 +1098,12 @@ def _earlier_planner_card() -> dict[str, Any]:
     }
 
 
-def test_planner_contract_wire_classifies_the_previous_shape_exactly() -> None:
-    from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
-
-    previous = _earlier_planner_card()
-    with pytest.raises(EarlierReleasePlannerContractError):
-        read_planner_plugin_contract_wire(previous)
-    with pytest.raises(CorruptDiscoveryResultError):
-        read_planner_plugin_contract_wire(previous | {"usage_when_not_to_use": None})
+def test_planner_contract_wire_rejects_incomplete_fields() -> None:
+    incomplete = _incomplete_planner_card()
+    with pytest.raises(CorruptDiscoveryResultError, match="invalid wire shape"):
+        read_planner_plugin_contract_wire(incomplete)
+    with pytest.raises(CorruptDiscoveryResultError, match="invalid wire shape"):
+        read_planner_plugin_contract_wire(incomplete | {"usage_when_not_to_use": None})
 
 
 @pytest.mark.parametrize(
@@ -1123,17 +1120,20 @@ def test_planner_contract_wire_classifies_the_previous_shape_exactly() -> None:
         pytest.param("aggregation_output_modes", ["passthrough"], id="invalid-mode-combination"),
     ],
 )
-def test_planner_contract_wire_rejects_invalid_previous_shape_values(field: str, value: JsonValue) -> None:
-    previous = _earlier_planner_card()
-    previous[field] = value
+@pytest.mark.parametrize("complete", [False, True])
+def test_planner_contract_wire_rejects_invalid_field_values(
+    planner_contract_wire: dict[str, JsonValue], field: str, value: JsonValue, complete: bool
+) -> None:
+    card = planner_contract_wire if complete else _incomplete_planner_card()
+    card[field] = value
     with pytest.raises(CorruptDiscoveryResultError) as caught:
-        read_planner_plugin_contract_wire(previous)
+        read_planner_plugin_contract_wire(card)
     assert type(caught.value) is CorruptDiscoveryResultError
 
 
 @pytest.mark.parametrize("representation", ["selected", "canonical"])
-def test_advisor_request_refuses_earlier_planner_schema_in_stored_transcript(representation: str) -> None:
-    result = _completed(success=True, data=_earlier_planner_card())
+def test_advisor_request_refuses_incomplete_planner_schema_in_stored_transcript(representation: str) -> None:
+    result = _completed(success=True, data=_incomplete_planner_card())
     transcript = _transcript("get_plugin_schema", result, ToolResultVariant.PLANNER_SCHEMA)
     (event,) = json.loads(transcript.provider_json)["events"]
     event["source"] = "persisted_session"
@@ -1153,19 +1153,17 @@ def test_advisor_request_refuses_earlier_planner_schema_in_stored_transcript(rep
         attempted_actions=(),
         advisor_transcript=transcript,
     )
-    with pytest.raises(EarlierReleaseStoredDataError) as caught:
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
         build_advisor_user_message(arguments)
-    from elspeth.web.interpretation_state import EarlierReleasePlannerContractError
-
-    assert type(caught.value) is EarlierReleasePlannerContractError
+    assert type(caught.value) is CorruptDiscoveryResultError
 
 
-def test_legacy_abandonment_request_refuses_an_attributed_earlier_planner_schema() -> None:
+def test_legacy_abandonment_request_refuses_an_attributed_incomplete_planner_schema() -> None:
     from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
 
-    row = _message("get_plugin_schema", _completed(success=True, data=_earlier_planner_card()), ToolResultVariant.PLANNER_SCHEMA)
+    row = _message("get_plugin_schema", _completed(success=True, data=_incomplete_planner_card()), ToolResultVariant.PLANNER_SCHEMA)
     catalog = create_catalog_service()
-    with pytest.raises(EarlierReleaseStoredDataError) as caught:
+    with pytest.raises(CorruptDiscoveryResultError) as caught:
         build_abandonment_review(
             request="Continue",
             state=_empty_state(),
@@ -1176,8 +1174,8 @@ def test_legacy_abandonment_request_refuses_an_attributed_earlier_planner_schema
             registration_revision=0,
         )
     outcome = project_composer_operation_error(caught.value, request_id="request")
-    assert outcome.http_status == 409
-    assert outcome.error_type == "session_conversation_earlier_release"
+    assert outcome.http_status == 500
+    assert outcome.error_type == "audit_integrity_error"
 
 
 def test_planner_schema_and_terminal_feedback_project_contract_hints() -> None:

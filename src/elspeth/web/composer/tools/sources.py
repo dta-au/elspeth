@@ -9,6 +9,7 @@ import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Literal, TypedDict
 from uuid import UUID
 
@@ -20,6 +21,7 @@ from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_m
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.open_mappings import PluginOptions, UnparsedObject
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.sources.blob_rows import _ROW_FIELDS as _BLOB_ROWS_ROW_FIELDS
@@ -44,7 +46,14 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
 )
-from elspeth.web.composer.source_rebind_fit import FileSample, csv_rebind_fit, json_rebind_fit
+from elspeth.web.composer.source_rebind_fit import (
+    DamagedDocument,
+    FileSample,
+    JsonFormatMisfit,
+    csv_rebind_fit,
+    json_format_misfit,
+    json_rebind_fit,
+)
 from elspeth.web.composer.state import (
     CompositionState,
     SourceSpec,
@@ -305,6 +314,35 @@ def _delimiter_extra_for_csv_blob(
         return {}
     delimiter = delimiter_for_filename(filename)
     return {"delimiter": delimiter} if delimiter is not None else {}
+
+
+def _type_implied_options(plugin: str, mime_type: str) -> dict[str, str]:
+    """Options the stored type of a file states for the plugin that reads it."""
+    if mime_type not in _MIME_TO_SOURCE:
+        return {}
+    mime_plugin, mime_options = _MIME_TO_SOURCE[mime_type]
+    return mime_options if mime_plugin == plugin else {}
+
+
+def _file_implied_options(
+    plugin: str,
+    *,
+    mime_type: str,
+    filename: str,
+    caller_options: UnparsedObject,
+) -> dict[str, str]:
+    """Options the stored file implies for the plugin that reads it, however the plugin was chosen.
+
+    JSON Lines under a name such as ``orders.json`` needs ``format: jsonl``:
+    without it the source goes by the name and reads one JSON document. A
+    value the caller gave stands; ``None`` is no value.
+    """
+    implied = {
+        key: value
+        for key, value in _type_implied_options(plugin, mime_type).items()
+        if key not in caller_options or caller_options[key] is None
+    }
+    return {**implied, **_delimiter_extra_for_csv_blob(plugin, filename, caller_options)}
 
 
 class SourceBlobPayload(TypedDict):
@@ -860,7 +898,6 @@ def _resolve_source_blob(
     if blob["status"] != "ready":
         return _failure_result(state, f"Blob is not ready (status: {blob['status']}).", error_code="source_blob_unavailable")
 
-    mime_extra: dict[str, str] = {}
     if explicit_plugin:
         plugin = explicit_plugin
     elif blob["mime_type"] not in _MIME_TO_SOURCE:
@@ -870,7 +907,7 @@ def _resolve_source_blob(
             error_code="source_blob_plugin_required",
         )
     else:
-        plugin, mime_extra = _MIME_TO_SOURCE[blob["mime_type"]]
+        plugin, _mime_options = _MIME_TO_SOURCE[blob["mime_type"]]
 
     creation_modality = CreationModality(blob["creation_modality"])
     guarantee_stamp_error = _planner_guarantee_stamp_error(
@@ -883,14 +920,14 @@ def _resolve_source_blob(
         return _failure_result(state, guarantee_stamp_error, error_code="source_data_contract_required")
     merged_options: Mapping[str, Any] = {
         **caller_options,
-        **mime_extra,
-        **_delimiter_extra_for_csv_blob(plugin, blob["filename"], caller_options),
+        **_file_implied_options(plugin, mime_type=blob["mime_type"], filename=blob["filename"], caller_options=caller_options),
         "path": blob["storage_path"],
         _SOURCE_BLOB_REF_OPTION_KEY: blob["id"],
         "mode": "bind_source",
         **_source_authoring_options(creation_modality, blob["content_hash"]),
     }
-    if SOURCE_AUTHORING_KEY in merged_options:
+    bound_content: bytes | None = None
+    if SOURCE_AUTHORING_KEY in merged_options or plugin == "json":
         # Row + bytes must be observed as ONE version under the session
         # custody lock: an unlocked read racing update_blob's in-transaction
         # file swap pairs the stale committed hash with the new bytes and
@@ -919,26 +956,28 @@ def _resolve_source_blob(
                 f"Blob '{blob_id}' content changed while binding the source; retry the tool call.",
                 error_code="source_blob_changed",
             )
-        try:
-            content = data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            return _failure_result(
-                state,
-                f"Blob '{blob_id}' is not valid UTF-8 text ({exc.reason} at byte offset {exc.start}).",
-                error_code="source_blob_encoding_invalid",
+        bound_content = data
+        if SOURCE_AUTHORING_KEY in merged_options:
+            try:
+                content = data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return _failure_result(
+                    state,
+                    f"Blob '{blob_id}' is not valid UTF-8 text ({exc.reason} at byte offset {exc.start}).",
+                    error_code="source_blob_encoding_invalid",
+                )
+            merged_options = _options_with_source_blob_review(
+                merged_options,
+                mime_type=blob["mime_type"],
+                content=content,
+                existing_options=existing_options,
             )
-        merged_options = _options_with_source_blob_review(
-            merged_options,
-            mime_type=blob["mime_type"],
-            content=content,
-            existing_options=existing_options,
-        )
-        merged_options = _options_with_derived_guarantees(
-            merged_options,
-            plugin=plugin,
-            mime_type=blob["mime_type"],
-            content=content,
-        )
+            merged_options = _options_with_derived_guarantees(
+                merged_options,
+                plugin=plugin,
+                mime_type=blob["mime_type"],
+                content=content,
+            )
     canonical_error = _canonical_interpretation_requirement_error(
         merged_options,
         tool_name=tool_name,
@@ -963,10 +1002,20 @@ def _resolve_source_blob(
     if prevalidation_error is not None:
         return _failure_result(
             state,
-            prevalidation_error[0],
+            prevalidation_error[0] + _data_key_advice(plugin, merged_options, mime_type=blob["mime_type"]),
             error_code=prevalidation_error[1],
             plugin_identity=("source", plugin),
         )
+
+    if plugin == "json" and bound_content is not None:
+        format_error = _json_format_error(
+            merged_options,
+            bound_content,
+            on_validation_failure=on_validation_failure,
+            reading=f"Source '{source_name}' would read blob '{blob_id}'",
+        )
+        if format_error is not None:
+            return _failure_result(state, format_error, error_code="source_options_file_mismatch")
 
     return _ResolvedSourceBlob(
         plugin=plugin,
@@ -974,6 +1023,60 @@ def _resolve_source_blob(
         payload=_source_blob_payload(blob),
         creation_modality=creation_modality,
     )
+
+
+def _data_key_advice(plugin: str, options: PluginOptions, *, mime_type: str) -> str:
+    """The two ways out when ``data_key`` meets a file stored as JSON Lines, whoever set the format."""
+    if plugin != "json" or _type_implied_options(plugin, mime_type) != {"format": "jsonl"}:
+        return ""
+    if "data_key" not in options or options["data_key"] is None or options["format"] != "jsonl":
+        return ""
+    return " The file is stored as JSON Lines. If it is one JSON document, send format 'json'; otherwise leave data_key out."
+
+
+_JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = MappingProxyType(
+    {
+        "not_one_document": (
+            "json",
+            "the file is not one JSON document",
+            "Send format 'jsonl'{without} to read it line by line. If it is meant to be one document, it is damaged: tell the user instead",
+        ),
+        "one_document": ("jsonl", "the file is one JSON document", "Send format 'json'"),
+        "one_object": (
+            "json",
+            "the file is one JSON object and not a list",
+            "Send data_key with the name of the list that holds the rows. If it holds none, this source cannot read it as rows",
+        ),
+        "one_object_line": (
+            "json",
+            "the file is one JSON object and not a list",
+            "Send format 'jsonl' if the object is one row, or data_key with the name of the list that holds the rows",
+        ),
+    }
+)
+
+
+def _json_format_error(options: PluginOptions, content: bytes, *, on_validation_failure: str, reading: str) -> str | None:
+    """Why the format the source will use cannot read the file, with the way out.
+
+    It does not matter whether the call, the stored type, the earlier options
+    or the file name decided the format. The caller corrects it, never the server.
+    ``reading`` begins the message: which source would read which file.
+    """
+    config = JSONSourceConfig.from_dict(
+        {**deep_thaw(_source_options_for_prevalidation(options)), "on_validation_failure": on_validation_failure}
+    )
+    misfit = json_format_misfit(config, content)
+    if misfit is None:
+        return None
+    if type(misfit) is DamagedDocument:
+        return (
+            f"{reading} with format 'json', but the file looks like one JSON document and {misfit.fault}. Nothing was changed. "
+            "Format 'jsonl' would lose rows. Have the file corrected; if it is the user's, tell them."
+        )
+    used, holds, way_out = _JSON_MISFIT_TEXTS[misfit]
+    without = "" if config.data_key is None else " without data_key"
+    return f"{reading} with format '{used}', but {holds}. Nothing was changed. {way_out.format(without=without)}."
 
 
 def _manual_source_blob_ref_error(*, tool_name: str, inline_blob_supported: bool = False) -> str:
@@ -1229,10 +1332,14 @@ def _source_kept_by_single_blob_rebind(
     if earlier_id != selector:
         earlier = _sync_get_blob(context.session_engine, earlier_id, context.session_id) if type(earlier_id) is str else None
         if earlier is not None:
-            _earlier_plugin, derived = _MIME_TO_SOURCE[earlier["mime_type"]] if earlier["mime_type"] in _MIME_TO_SOURCE else (plugin, {})
-            for key, value in {**derived, **_delimiter_extra_for_csv_blob(plugin, earlier["filename"], {})}.items():
+            implied = _file_implied_options(plugin, mime_type=earlier["mime_type"], filename=earlier["filename"], caller_options={})
+            for key, value in implied.items():
                 if key in kept and kept[key] == value:
                     del kept[key]
+        # A layout given for the earlier file yields to the one the new file's type states.
+        for key in _type_implied_options(plugin, blob["mime_type"]):
+            if key in kept:
+                del kept[key]
     # An observed-mode guarantee is a promise about one file's columns.
     if (
         earlier_id != selector
@@ -2201,6 +2308,29 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
 )
 
 
+def _patched_json_format_error(options: PluginOptions, source: SourceSpec, *, source_name: str, context: ToolContext) -> str | None:
+    """``_json_format_error`` for the file a source is bound to; without the file there is nothing to say."""
+    if context.session_engine is None or context.session_id is None:
+        return None
+    blob_id = options[_SOURCE_BLOB_REF_OPTION_KEY]
+    blob, data = _locked_read_ready_blob(
+        context.session_engine,
+        context.session_id,
+        blob_id,
+        data_dir=context.data_dir,
+        session_operation_context=context.session_operation_context,
+        session_operation_authority=context.session_operation_authority,
+    )
+    if blob is None or data is None:
+        return None
+    return _json_format_error(
+        options,
+        data,
+        on_validation_failure=source.on_validation_failure,
+        reading=f"Source '{source_name}' would read blob '{blob_id}'",
+    )
+
+
 def _execute_patch_source_options(
     validated: PatchSourceOptionsArgumentsModel,
     state: CompositionState,
@@ -2380,6 +2510,12 @@ def _execute_patch_source_options(
             rejected_component=_source_component_id(source_name),
             plugin_identity=("source", current_source.plugin),
         )
+    if current_source.plugin == "json" and _SOURCE_BLOB_REF_OPTION_KEY in new_options and {"format", "data_key"} & patch.keys():
+        format_error = _patched_json_format_error(new_options, current_source, source_name=source_name, context=context)
+        if format_error is not None:
+            return _saved_graph_rejection_result(
+                state, format_error, error_code="source_options_file_mismatch", rejected_component=_source_component_id(source_name)
+            )
 
     new_source = replace(current_source, options=new_options)
     proposed_state = state.with_named_source(source_name, new_source)

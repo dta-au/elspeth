@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 
 from elspeth.plugins.sources.field_normalization import normalize_field_name
 from tests.fixtures.factories import make_operation_context
+from tests.helpers.source_rows import rows_until_cut_short
 from tests.strategies.settings import SLOW_SETTINGS
 
 # ---------------------------------------------------------------------------
@@ -261,9 +262,11 @@ class TestAzureBlobSourceQuarantineProperties:
         ctx = make_operation_context(plugin_name="azure_blob")
         mock_create.return_value = _mock_blob_download(garbage)
 
-        rows = list(source.load(ctx))
-
-        if not is_valid_json_array:
+        if is_valid_json_array:
+            for _ in source.load(ctx):
+                pass
+        else:
+            rows = rows_until_cut_short(source.load(ctx))
             # Every returned row must be quarantined -- nothing silently dropped
             assert len(rows) > 0, "Garbage input must produce at least one quarantine row"
             assert all(r.is_quarantined for r in rows), "Non-array garbage must quarantine all rows"

@@ -85,15 +85,16 @@ export function promptQueryTemplatePath(selector: string): string {
   return `queries.${selector}.template`;
 }
 
-/** Prompt slots understood by the file editor and the server's prompt binding check. */
+/**
+ * Prompt slots understood by the file editor and the server's prompt binding check.
+ * A query always has its slot, with `value` undefined while it has no prompt of its own.
+ */
 export function promptFileSlots(options: Record<string, unknown>): Array<{ fieldPath: string; value: unknown; queryName?: string }> {
   const slots: Array<{ fieldPath: string; value: unknown; queryName?: string }> = ["prompt_template", "system_prompt"]
     .filter((key) => Object.prototype.hasOwnProperty.call(options, key))
     .map((fieldPath) => ({ fieldPath, value: options[fieldPath] }));
   for (const { selector, name, entry } of promptQueryEntries(options.queries)) {
-    if (Object.prototype.hasOwnProperty.call(entry, "template")) {
-      slots.push({ fieldPath: promptQueryTemplatePath(selector), value: entry.template, queryName: name });
-    }
+    slots.push({ fieldPath: promptQueryTemplatePath(selector), value: entry.template, queryName: name });
   }
   return slots;
 }

@@ -11,6 +11,7 @@ Security model:
 - Plugins are system code (trusted), but config expressions could come from
   config files that might be misconfigured or tampered with
 - This parser is defense-in-depth - restricting what expressions can do
+- A value that an expression makes has a bounded length (``core.expression_growth``)
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
+from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from types import MappingProxyType
@@ -25,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.expression_growth import GrowthBudget, growing_literals
 
 if TYPE_CHECKING:
     from elspeth.contracts import PipelineRow
@@ -46,6 +49,7 @@ ExpressionEvaluationKind = Literal[
     "arithmetic_overflow",
     "invalid_value",
     "non_finite_result",
+    "result_too_large",
     "unexpected_error",
 ]
 
@@ -99,6 +103,16 @@ _BINARY_OPS: MappingProxyType[type[ast.operator], Any] = MappingProxyType(
         ast.Div: operator.truediv,
         ast.FloorDiv: operator.floordiv,
         ast.Mod: operator.mod,
+    }
+)
+
+# The operators that can make a value longer than their operands, and the check
+# that runs before each: the value must not exist before it is allowed.
+_GROWING_OPS: MappingProxyType[type[ast.operator], Callable[[GrowthBudget, Any, Any], str | None]] = MappingProxyType(
+    {
+        ast.Add: GrowthBudget.add,
+        ast.Mult: GrowthBudget.multiply,
+        ast.Mod: GrowthBudget.format,
     }
 )
 
@@ -646,14 +660,19 @@ class _AllowedNameReadFinder(ast.NodeVisitor):
 class _ExpressionEvaluator(ast.NodeVisitor):
     """AST visitor that evaluates validated expressions."""
 
+    # Made at the first operation that can make a longer value; reading and comparing never need it.
+    _growth: GrowthBudget | None = None
+
     def __init__(
         self,
         context: dict[str, Any] | PipelineRow,
         *,
         allowed_names: frozenset[str] = frozenset({"row"}),
         single_name_mode: bool = True,
+        growing_literals: frozenset[ast.AST],
     ) -> None:
         self._context = context
+        self._growing_literals = growing_literals
         self._allowed_names = allowed_names
         # In single-name mode the context IS the value (e.g. row={"x": 5}).
         # In multi-name mode the context is a namespace dict where each
@@ -666,6 +685,17 @@ class _ExpressionEvaluator(ast.NodeVisitor):
             # repr is one of inf / -inf / nan: a closed category, not a row value.
             raise ExpressionEvaluationError(f"{context} produced non-finite float: {value!r}", kind="non_finite_result")
         return value
+
+    def _budget(self) -> GrowthBudget:
+        if self._growth is None:
+            self._growth = GrowthBudget()
+        return self._growth
+
+    def _refuse_growth(self, node: ast.expr, parts: list[Any]) -> None:
+        """Refuse a container literal whose computed parts add up to more than one evaluation may add."""
+        refusal = self._budget().join(parts)
+        if refusal is not None:
+            raise ExpressionEvaluationError(f"the {type(node).__name__} literal {refusal}", kind="result_too_large")
 
     def visit_Expression(self, node: ast.Expression) -> Any:
         """Evaluate the top-level expression."""
@@ -816,6 +846,11 @@ class _ExpressionEvaluator(ast.NodeVisitor):
         right = self.visit(node.right)
         op_name = type(node.op).__name__
         op_func = _BINARY_OPS[type(node.op)]
+        # A number on the left stays a number, except for a whole number times a text or a list.
+        if type(node.op) in _GROWING_OPS and type(left) is not float and (type(left) is not int or type(node.op) is ast.Mult):
+            refusal = _GROWING_OPS[type(node.op)](self._budget(), left, right)
+            if refusal is not None:
+                raise ExpressionEvaluationError(f"the result of {op_name} {refusal}", kind="result_too_large")
         try:
             result = op_func(left, right)
         except ZeroDivisionError:
@@ -847,7 +882,10 @@ class _ExpressionEvaluator(ast.NodeVisitor):
 
     def visit_List(self, node: ast.List) -> Any:
         """Evaluate list literals."""
-        return [self.visit(elt) for elt in node.elts]
+        items = [self.visit(elt) for elt in node.elts]
+        if node in self._growing_literals:
+            self._refuse_growth(node, items)
+        return items
 
     def visit_Dict(self, node: ast.Dict) -> Any:
         """Evaluate dict literals."""
@@ -857,22 +895,31 @@ class _ExpressionEvaluator(ast.NodeVisitor):
                 if k is None:
                     raise ExpressionSecurityError("Dict spread (**) reached evaluator — validation bypass detected")
                 keys.append(k)
-            return {self.visit(k): self.visit(v) for k, v in zip(keys, node.values, strict=True)}
+            result = {self.visit(k): self.visit(v) for k, v in zip(keys, node.values, strict=True)}
         except TypeError:
             # Unhashable key type in dict literal
             raise ExpressionEvaluationError("cannot create dict literal: a key is unhashable", kind="incompatible_types") from None
+        if node in self._growing_literals:
+            self._refuse_growth(node, [part for pair in result.items() for part in pair])
+        return result
 
     def visit_Tuple(self, node: ast.Tuple) -> Any:
         """Evaluate tuple literals."""
-        return tuple(self.visit(elt) for elt in node.elts)
+        items = [self.visit(elt) for elt in node.elts]
+        if node in self._growing_literals:
+            self._refuse_growth(node, items)
+        return tuple(items)
 
     def visit_Set(self, node: ast.Set) -> Any:
         """Evaluate set literals."""
         try:
-            return {self.visit(elt) for elt in node.elts}
+            result = {self.visit(elt) for elt in node.elts}
         except TypeError:
             # Unhashable type in set literal (e.g., {[1]})
             raise ExpressionEvaluationError("cannot create set literal: an element is unhashable", kind="incompatible_types") from None
+        if node in self._growing_literals:
+            self._refuse_growth(node, list(result))
+        return result
 
     def visit_IfExp(self, node: ast.IfExp) -> Any:
         """Evaluate ternary expressions."""
@@ -1016,6 +1063,7 @@ class ExpressionParser:
         if validator.errors:
             msg = "; ".join(validator.errors)
             raise ExpressionSecurityError(msg)
+        self._growing_literals = growing_literals(self._ast)
 
     @property
     def expression(self) -> str:
@@ -1318,6 +1366,7 @@ class ExpressionParser:
             context,
             allowed_names=self._allowed_names,
             single_name_mode=self._single_name_mode,
+            growing_literals=self._growing_literals,
         )
         try:
             return evaluator.visit(self._ast)

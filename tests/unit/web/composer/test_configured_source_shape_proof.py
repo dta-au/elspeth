@@ -22,11 +22,13 @@ from elspeth.web.composer.tools import generation as generation_module
 from elspeth.web.composer.tools._common import _source_options_for_prevalidation
 from elspeth.web.composer.tools.generation import (
     ProofDiagnosticPayload,
+    ProofEvaluated,
     ResolvedProofBlob,
-    _compute_proof_diagnostics_for_source,
-    _DeclaredInputTypeProofBudget,
-    _ProofWalks,
+    _AuthoritativeProofContext,
 )
+from tests.helpers.source_proof import checked_source_proof
+
+_BLOB_ID = "11111111-1111-4111-8111-111111111111"
 
 
 def _proof_and_runtime(
@@ -42,13 +44,13 @@ def _proof_and_runtime(
 ) -> tuple[list[Any], list[Any]]:
     path = tmp_path / (filename or ("source.csv" if plugin == "csv" else "source.json"))
     path.write_bytes(content)
-    source_options = {"path": str(path), "schema": schema, **(options or {})}
+    source_options = {"path": str(path), "blob_ref": _BLOB_ID, "schema": schema, **(options or {})}
     source = SourceSpec(plugin=plugin, on_success="output", options=source_options, on_validation_failure="discard")
     state = CompositionState(source=source, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
     digest = hashlib.sha256(content).hexdigest()
     blob = ResolvedProofBlob(
         metadata={
-            "id": "synthetic",
+            "id": _BLOB_ID,
             "status": "ready",
             "filename": path.name,
             "mime_type": "text/csv" if plugin == "csv" else "application/json",
@@ -60,21 +62,14 @@ def _proof_and_runtime(
         verified_content_hash=digest,
         total_size_bytes=len(content),
     )
-    diagnostics = _compute_proof_diagnostics_for_source(
-        state,
-        walks=_ProofWalks(state),
-        source_name="source",
-        source=source,
-        blob_id="synthetic",
-        blob_resolver=lambda _: blob,
-        declared_input_type_budget=_DeclaredInputTypeProofBudget(),
-    )
+    proof = checked_source_proof(state, context=_AuthoritativeProofContext(resolve=lambda _: blob))
+    assert isinstance(proof, ProofEvaluated)
     source_type = CSVSource if plugin == "csv" else JSONSource
     rows = []
     if load_runtime:
         instance = source_type({**deep_thaw(_source_options_for_prevalidation(source_options)), "on_validation_failure": "discard"})
         rows = list(instance.load(Mock(spec=SourceContext)))
-    return diagnostics, rows
+    return list(proof.diagnostics), rows
 
 
 @pytest.mark.parametrize(
@@ -274,7 +269,7 @@ def test_json_proof_consumes_uploaded_source_authoring_metadata(tmp_path: Path) 
         content=b'[{"External ID":3}]',
         plugin="json",
         schema={"mode": "fixed", "fields": ["id: int"]},
-        options={"blob_ref": "synthetic", "source_authoring": {"origin": "uploaded"}, "field_mapping": {"external_id": "id"}},
+        options={"source_authoring": {"origin": "uploaded"}, "field_mapping": {"external_id": "id"}},
     )
     assert [row.row for row in rows] == [{"id": 3}]
     assert not any(item["severity"] == "blocking" for item in diagnostics)

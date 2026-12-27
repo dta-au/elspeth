@@ -107,16 +107,16 @@ def _authority_ended(store: LedgerStore) -> bool:
 
 def _look(store: LedgerStore, keys: tuple[str, ...], deadline: float) -> _Removal | None:
     """Read the removals. A long wait meets short database outages, so a read that failed on one is repeated until the deadline."""
-    waits = arbitration.PhaseWaits(store.db, deadline, "claim")
-    while True:
-        try:
-            # Whoever lost the authority has nothing to wait for. The next acquisition names the refusal.
-            if _authority_ended(store):
-                return None
-            with store.db.read_only_connection() as conn:
-                return _removal_on(conn, store.binding, keys)
-        except DBAPIError as exc:
-            waits.absorb(exc)
+    with arbitration.PhaseWaits(store.db, deadline, "claim") as waits:
+        while True:
+            try:
+                # Whoever lost the authority has nothing to wait for. The next acquisition names the refusal.
+                if _authority_ended(store):
+                    return None
+                with store.db.read_only_connection() as conn:
+                    return _removal_on(conn, store.binding, keys)
+            except DBAPIError as exc:
+                waits.absorb(exc)
 
 
 def _window_held(binding: PayloadBinding) -> bool:
@@ -143,26 +143,26 @@ def wait_for_removal(store: LedgerStore, keys: tuple[str, ...], *, period: float
     delay = 0.05
     seen: _Removal | None = None
     sign = monotonic()
-    wait = HeldLockWait(store.db.engine, "the removal of content that this run stores")
-    while True:
-        # Nothing is held here, so a stop request ends the wait as it ends one for a lock.
-        wait.may_repeat()
-        found = _look(store, keys, OperationDeadline(monotonic() + period))
-        if found is None:
-            return
-        if seen is None:
-            arbitration._PHASE_WAITS.add(1, _WAIT_LABELS)
-            # Once for this wait. It names no run, operation or payload.
-            logger.warning(
-                "Content that this run stores is being removed by `purge` or `reconcile-payloads`. The run waits for the removal and then "
-                "stores the content again. It goes on waiting while that command works."
-            )
-        if (seen is not None and found.records != seen.records) or _goes_on(store.binding, found):
-            sign = monotonic()
-        seen = found
-        remaining = sign + period - monotonic()
-        if remaining <= 0:
-            arbitration._PHASE_EXHAUSTED.add(1, _WAIT_LABELS)
-            raise _stopped(found) from None
-        sleep(min(remaining, delay * uniform(0.5, 1.0)))
-        delay = min(delay * 2, 1.0)
+    with HeldLockWait(store.db.engine, "the removal of content that this run stores") as wait:
+        while True:
+            # Nothing is held here, so a stop request ends the wait as it ends one for a lock.
+            wait.may_repeat()
+            found = _look(store, keys, OperationDeadline(monotonic() + period))
+            if found is None:
+                return
+            if seen is None:
+                arbitration._PHASE_WAITS.add(1, _WAIT_LABELS)
+                # Once for this wait. It names no run, operation or payload.
+                logger.warning(
+                    "Content that this run stores is being removed by `purge` or `reconcile-payloads`. The run waits for the removal and then "
+                    "stores the content again. It goes on waiting while that command works."
+                )
+            if (seen is not None and found.records != seen.records) or _goes_on(store.binding, found):
+                sign = monotonic()
+            seen = found
+            remaining = sign + period - monotonic()
+            if remaining <= 0:
+                arbitration._PHASE_EXHAUSTED.add(1, _WAIT_LABELS)
+                raise _stopped(found) from None
+            sleep(min(remaining, delay * uniform(0.5, 1.0)))
+            delay = min(delay * 2, 1.0)

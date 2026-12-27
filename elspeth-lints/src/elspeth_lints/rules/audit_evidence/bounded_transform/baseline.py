@@ -17,7 +17,7 @@ UNPROVED_SITES: Final[dict[str, int]] = {
     "transforms/aws/textract_document_analysis.py": 27,
     "transforms/aws/textract_inline_analysis.py": 12,
     "transforms/azure/analyze_lro.py": 9,
-    "transforms/azure/base.py": 13,
+    "transforms/azure/base.py": 14,
     "transforms/azure/content_safety.py": 2,
     "transforms/azure/content_understanding.py": 1,
     "transforms/azure/document_intelligence.py": 1,

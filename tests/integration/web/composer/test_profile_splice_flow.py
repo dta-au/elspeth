@@ -36,6 +36,7 @@ from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.composer_graphs import state_of
 from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _fake_llm_response,
@@ -197,14 +198,14 @@ def _reviewed_state() -> CompositionState:
         kind=InterpretationKind.PIPELINE_DECISION,
         user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         draft="Approve the web scrape HTTP identity.",
-        accepted_hash=pipeline_decision_artifact_hash(scrape, (scrape, llm), user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM),
+        accepted_hash=pipeline_decision_artifact_hash(scrape, state_of(scrape, llm), user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM),
     )
     shield_review = _resolved_requirement(
         requirement_id="prompt-shield:llm",
         kind=InterpretationKind.PIPELINE_DECISION,
         user_term=PROMPT_SHIELD_USER_TERM,
         draft="Insert a prompt shield.",
-        accepted_hash=pipeline_decision_artifact_hash(llm, (scrape, llm), user_term=PROMPT_SHIELD_USER_TERM),
+        accepted_hash=pipeline_decision_artifact_hash(llm, state_of(scrape, llm), user_term=PROMPT_SHIELD_USER_TERM),
     )
     # A node carrying both prompt roles anchors its review on the pair, not on
     # prompt_template alone.

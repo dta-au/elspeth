@@ -117,7 +117,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("SessionManager._atomic_write", "filesystem", "tmp_path.replace(path)"),
         ("SessionManager._atomic_write", "filesystem", "tmp_path.unlink(missing_ok=True)"),
     ),
-    "config_loading.py": (("load_settings", "filesystem", "open(config_path, encoding='utf-8')"),),
+    "config_loading.py": (("_merge_file_and_variables", "filesystem", "open(config_path, encoding='utf-8')"),),
     "contracts/plugin_context.py": (
         ("PluginContext", "bind", "payload_store: PayloadStore | None = None"),
         ("PluginContext.__init__", "capability", "PayloadStore | None"),
@@ -1656,7 +1656,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("rasterize_document", "filesystem", "page.png_path.unlink(missing_ok=True)"),
         ("_render_page", "filesystem", "png_path.write_bytes(png)"),
     ),
-    "plugins/infrastructure/text_decoding.py": (("line_byte_codec", "filesystem", "path.open('rb')"),),
     "plugins/sinks/_audit_export_bundle_effects.py": (
         (
             "_open_owned_output",
@@ -1729,9 +1728,13 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     "plugins/sinks/csv_sink.py": (
         # Opened for reading only: the output file whose text gets further columns in the staging file. Nothing is removed.
-        ("_widened_records", "filesystem", "target.open(encoding=encoding, newline='')"),
+        ("_widened_records", "filesystem", "target.open(encoding=decoding_codec(encoding), newline='')"),
         # Opened for reading only: the header of the output file. Nothing is removed.
-        ("_header_in_file", "filesystem", "target.open(encoding=encoding, newline='')"),
+        ("_header_in_file", "filesystem", "target.open(encoding=decoding_codec(encoding), newline='')"),
+        # Opened for reading only: the end of the output file, before rows follow it. Nothing is removed.
+        ("_append_needs_ending", "filesystem", "target.open(encoding=decoding_codec(encoding), errors='replace', newline='')"),
+        # Opened for reading only: the byte-order mark of the output file. Nothing is removed.
+        ("CSVSink.prepare_effect.chunks", "filesystem", "target.open('rb')"),
     ),
     "plugins/sinks/json_sink.py": (
         ("JSONSink._scan_existing_jsonl", "filesystem", "open(self._path, encoding=self._encoding, newline='')"),
@@ -1745,13 +1748,13 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("BlobRowsSource.load", "alias", "store = self._payload_store"),
         ("BlobRowsSource.load", "exists", "store.exists(entry.payload_ref)"),
     ),
-    "plugins/sources/csv_source.py": (("CSVSource.load", "filesystem", "open(self._path, 'rb')"),),
+    "plugins/sources/csv_source.py": (("CSVSource._load_path", "filesystem", "open(self._path, 'rb')"),),
     "plugins/sources/json_source.py": (
         ("JSONSource._load_jsonl", "filesystem", "open(self._path, encoding=self._read_encoding, errors=BYTE_ESCAPE_ERRORS, newline='')"),
         ("JSONSource._load_json_array", "filesystem", "open(self._path, encoding=self._read_encoding)"),
     ),
     "plugins/sources/text_source.py": (
-        ("TextSource.load", "filesystem", "open(self._path, encoding=read_encoding, errors=BYTE_ESCAPE_ERRORS, newline='')"),
+        ("TextSource._load_lines", "filesystem", "open(self._path, encoding=read_encoding, errors=BYTE_ESCAPE_ERRORS, newline='')"),
     ),
     "plugins/transforms/aws/textract_inline_analysis.py": (
         ("AWSTextractInlineAnalysis.__init__", "bind", "self._payload_store: PayloadStore | None = None"),
@@ -2711,6 +2714,7 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "source_name",
         "plugin_name",
         "lifecycle_state",
+        "cut_short_error_id",
         "config_hash",
         "schema_json",
         "schema_contract_json",

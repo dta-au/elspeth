@@ -1319,14 +1319,14 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
 
 
 @pytest.mark.parametrize("reader", ["hatch-transcript", "hatch-request-build", "advisor", "loop-request-build"])
-def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_code(
+def test_stored_incomplete_planner_schema_fails_the_turn_with_integrity_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
     from elspeth.contracts.composer_result_origin import ToolResultOrigin
     from elspeth.contracts.prompt_guard import PromptGuardContentPart
     from elspeth.web.composer import service as composer_service
     from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
-    from tests.unit.web.composer.test_discovery_only_hint_projection import _earlier_planner_card
+    from tests.unit.web.composer.test_discovery_only_hint_projection import _incomplete_planner_card
 
     requests: list[dict[str, Any]] = []
     empty = _malformed_completion()
@@ -1346,7 +1346,7 @@ def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_c
         content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
         selected = json.loads(serialize_admitted_discovery_result(admit_discovery_result("get_plugin_schema", result)))
         assert selected["success"] is True
-        selected["data"] = _earlier_planner_card()
+        selected["data"] = _incomplete_planner_card()
         with fenced_operation_context(engine, session_id) as context:
             event = VisibleToolEvent.capture(
                 context=context,
@@ -1425,10 +1425,10 @@ def test_stored_earlier_planner_schema_fails_the_turn_with_the_earlier_release_c
     )
     terminal = settled.final.json()
     assert terminal["status"] == "failed", settled.final.text
-    assert terminal["error"]["http_status"] == 409
-    detail = terminal["error"]["body"]["detail"]
-    assert detail["code"] == "session_conversation_earlier_release"
-    assert detail["message"] == "This session was recorded by an earlier release. Start a new session to continue in this release."
+    assert terminal["error"]["http_status"] == 500
+    body = terminal["error"]["body"]
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
     expected_requests = {"advisor": 1, "loop-request-build": 0}
     assert len(requests) == expected_requests.get(reader, _RESPONSE_REREQUEST_BUDGET + 1)
     if reader in {"hatch-request-build", "loop-request-build"}:

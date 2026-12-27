@@ -479,8 +479,8 @@ async def test_malformed_legacy_invocation_still_fails_closed_with_a_state_id(te
 
 
 @pytest.mark.asyncio
-async def test_tool_row_listing_refuses_an_earlier_stored_planner_schema(test_client: TestClient, tmp_path: Path) -> None:
-    from tests.unit.web.composer.test_discovery_only_hint_projection import _completed, _earlier_planner_card, _stored_csv_schema
+async def test_tool_row_listing_refuses_an_incomplete_stored_planner_schema(test_client: TestClient, tmp_path: Path) -> None:
+    from tests.unit.web.composer.test_discovery_only_hint_projection import _completed, _incomplete_planner_card, _stored_csv_schema
 
     assert isinstance(test_client.app, FastAPI)
     _install_stored_review_handlers(test_client.app, tmp_path)
@@ -489,13 +489,13 @@ async def test_tool_row_listing_refuses_an_earlier_stored_planner_schema(test_cl
         stored_contents={"call_read": _completed(success=True, data=_stored_csv_schema())},
         read_tool_name="get_plugin_schema",
         with_visible_companions=True,
-        read_selected=(json.dumps(_completed(success=True, data=_earlier_planner_card())), ToolResultVariant.PLANNER_SCHEMA),
+        read_selected=(json.dumps(_completed(success=True, data=_incomplete_planner_card())), ToolResultVariant.PLANNER_SCHEMA),
     )
     path = f"/api/sessions/{seeded['session_id']}/messages"
     assert (await _get(test_client, path)).status_code == 200
     response = await _get(test_client, f"{path}?include_tool_rows=true")
-    assert response.status_code == 409, response.text
-    assert response.json()["detail"]["code"] == "session_conversation_earlier_release"
+    assert response.status_code == 500, response.text
+    assert response.json()["error_type"] == "audit_integrity_error"
 
 
 @pytest.mark.asyncio

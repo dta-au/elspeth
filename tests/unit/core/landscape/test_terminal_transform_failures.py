@@ -33,6 +33,7 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import TransformErrorCategory, TransformErrorReason
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.transform_failures import TransformFailureRow
+from elspeth.core.landscape.completion_failures import read_completion_failures
 from elspeth.core.landscape.data_flow import errors as data_flow_errors
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import node_states_table, rows_table, token_outcomes_table, tokens_table, transform_errors_table
@@ -190,6 +191,16 @@ def _counts(setup: RecorderSetup) -> _Counts:
 
 
 _NOTHING_FAILED = _Counts(discarded={}, categories=[], run_summary_transform=0, analysis_total=0, analysis_by_plugin={})
+
+
+def test_quarantine_alone_does_not_identify_a_source_or_step() -> None:
+    setup = _setup("unattributed-quarantine")
+    _terminal(setup, _token(setup, 0), TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE)
+    with setup.db.connection() as conn:
+        report = read_completion_failures(conn, setup.run_id)
+    assert report.counts == {("unknown", "step_omitted_row"): 1}
+    [row] = report.rows
+    assert row.node_id == "unknown"
 
 
 def test_every_transform_category_has_its_own_explanation() -> None:

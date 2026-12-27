@@ -50,14 +50,32 @@ Commands run with `--managed` load no `.env` file. The LiteLLM library has a
 
 ### ELSPETH_FINGERPRINT_KEY
 
-Used to HMAC-hash API keys and passwords before storing them in the audit trail. This ensures secrets are never stored in plain text while still allowing verification of which credentials were used.
+Used to HMAC-hash API keys and passwords before storing them in the audit trail. Secrets are not stored in plain text unless `ELSPETH_ALLOW_RAW_SECRETS=true`, which is for development only. In that mode, credential-named options are stored as written, while a database URL records only that a password is present.
 
 Without this key, ELSPETH will refuse to run if your config contains API keys. This prevents accidental secret leakage to audit databases.
+The same holds for a fixed web address with a credential in its query, such as `?api_key=...`, `?sig=...`, `?jwt=...` or the `?code=...` of an Azure function, in the `url` of `web_scrape` or `blob_fetch`.
 
 ```bash
 # Generate and set a secure key, then persist it in the deployment secret store
 export ELSPETH_FINGERPRINT_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 ```
+
+With a fingerprint key, the id of a step and the configuration hashes of a run
+are made from the options of the step, with a fingerprint in the place of each
+credential. A fingerprinted run is therefore resumed with the options, the
+passwords and the fingerprint key that it started with. With another password
+or key, or with a key for a run that started without one, the resume is refused
+before anything is written. The message names the steps and options concerned;
+put the old values back and the run goes on. Before you change the key, let
+interrupted runs finish. Replay and verify of a finished fingerprinted run need
+the same passwords and the same key too: with another one they end with exit
+code 4 and "Replay execution settings differ", and with the old values they run.
+A run does not depend on the key if its options hold no text under a
+credential-like name, such as `api_key` or `customer_key`, no database URL with a
+password and no web address with a credential in its query. Without a key, in
+developer mode, the id reads credential-named options as the audit record holds
+them. In developer mode without a fingerprint key, a changed password in a
+database URL is not noticed during resume.
 
 ### ELSPETH_SIGNING_KEY
 
@@ -1283,6 +1301,9 @@ The fingerprint key affects how secrets appear in audit trails. Changing it mid-
 ### 4. Rotate API keys, not fingerprint keys
 
 When you rotate an LLM provider API key, the new key gets a new fingerprint automatically. The `ELSPETH_FINGERPRINT_KEY` should remain stable to maintain audit consistency.
+
+Finish or abandon interrupted fingerprinted runs before you change either: such
+a run is resumed with the password and the key that it started with.
 
 ---
 

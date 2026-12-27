@@ -11,14 +11,16 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from elspeth.contracts import RunMode
+from elspeth.contracts import RunMode, SourceRow
 from elspeth.contracts.aws_s3 import (
     S3_PRIVATE_BINDING_OPTION_NAMES,
     S3ProfiledAuditIdentity,
     s3_profiled_binding_fingerprint,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_context import ValidationErrorToken
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from tests.helpers.source_rows import rows_until_cut_short
 
 if TYPE_CHECKING:
     from elspeth.plugins.sources.aws_s3_source import AWSS3SourceConfig
@@ -563,8 +565,9 @@ class _SourceContext:
             return SimpleNamespace(call_id=f"call-{len(self.calls)}", call_index=len(self.calls) - 1)
         return None
 
-    def record_validation_error(self, **kwargs: Any) -> None:
+    def record_validation_error(self, **kwargs: Any) -> ValidationErrorToken:
         self.validation_errors.append(kwargs)
+        return ValidationErrorToken(row_id="row", node_id="source", error_id=f"error-{len(self.validation_errors)}")
 
 
 @dataclass
@@ -903,10 +906,11 @@ class TestAWSS3SourceRegistrationAndParsing:
         assert row["decimal"] == 1.25
         assert row["scientific"] == 100.0
 
-    @pytest.mark.parametrize("source_format,data", [("csv", b""), ("json", b"")])
-    def test_empty_structural_formats_quarantine(self, source_format: str, data: bytes) -> None:
-        source, _, ctx = _source_for(data, format=source_format)
-        rows = list(source.load(ctx))
+    @pytest.mark.parametrize("source_format,read", [("csv", list), ("json", rows_until_cut_short)])
+    def test_empty_structural_formats_quarantine(self, source_format: str, read: Callable[..., list[SourceRow]]) -> None:
+        """An empty CSV object was read to its end; an empty JSON object is a document that cannot be read."""
+        source, _, ctx = _source_for(b"", format=source_format)
+        rows = read(source.load(ctx))
         assert len(rows) == 1 and rows[0].is_quarantined
         assert ctx.calls[0]["response_data"]["content_hash"] == hashlib.sha256(b"").hexdigest()
 
@@ -929,24 +933,26 @@ class TestAWSS3SourceRegistrationAndParsing:
         if source_format == "json" and data.startswith(b"{"):
             options["json_options"] = {"data_key": "rows"}
         source, _, ctx = _source_for(data, **options)
-        rows = list(source.load(ctx))
+        # A record of its own costs itself; inside one JSON document the rest cannot be read.
+        read = rows_until_cut_short if source_format == "json" else list
+        rows = read(source.load(ctx))
         assert rows and rows[0].is_quarantined
 
     def test_json_aggregate_cap_rejects_many_small_fields(self) -> None:
         payload = json.dumps([{f"k{i}": "x" for i in range(20)}]).encode()
         source, _, ctx = _source_for(payload, format="json", max_record_chars=40)
-        rows = list(source.load(ctx))
+        rows = rows_until_cut_short(source.load(ctx))
         assert len(rows) == 1 and rows[0].is_quarantined
 
     def test_json_nonfinite_after_decimal_conversion_quarantines(self) -> None:
         source, _, ctx = _source_for(b'[{"value":1e9999}]', format="json")
-        rows = list(source.load(ctx))
+        rows = rows_until_cut_short(source.load(ctx))
         assert len(rows) == 1 and rows[0].is_quarantined
 
     @pytest.mark.parametrize("max_chars,quarantined", [(7, True), (8, False), (9, False)])
     def test_json_final_aggregate_cap_exact_boundary(self, max_chars: int, quarantined: bool) -> None:
         source, _, ctx = _source_for(b'[{"x":""}]', format="json", max_record_chars=max_chars)
-        rows = list(source.load(ctx))
+        rows = (rows_until_cut_short if quarantined else list)(source.load(ctx))
         assert bool(rows and rows[0].is_quarantined) is quarantined
 
     def test_json_budget_rejects_two_empty_fields_before_retention(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1027,7 +1033,7 @@ class TestAWSS3SourceRegistrationAndParsing:
             json_options={"data_key": "r"},
             max_record_chars=max_chars,
         )
-        rows = list(source.load(ctx))
+        rows = (rows_until_cut_short if quarantined else list)(source.load(ctx))
         assert bool(rows and rows[0].is_quarantined) is quarantined
 
     def test_ignored_json_excessive_depth_is_rejected(self) -> None:
@@ -1037,7 +1043,7 @@ class TestAWSS3SourceRegistrationAndParsing:
             format="json",
             json_options={"data_key": "r"},
         )
-        rows = list(source.load(ctx))
+        rows = rows_until_cut_short(source.load(ctx))
         assert len(rows) == 1 and rows[0].is_quarantined
 
     @pytest.mark.parametrize("source_format", ["json", "jsonl"])

@@ -27,7 +27,7 @@ from tests.unit.web.execution.test_validation import (
 _PROMPT = "Rate {{ row.text }}"
 
 
-def _drifted_prompt_review_state() -> CompositionState:
+def _prompt_review_state(evidence: str) -> CompositionState:
     return _make_state(
         nodes=(
             _make_node(
@@ -44,7 +44,7 @@ def _drifted_prompt_review_state() -> CompositionState:
                             "event_id": "event-1",
                             "accepted_value": _PROMPT,
                             "accepted_artifact_hash": None,
-                            "resolved_prompt_template_hash": stable_hash("a prompt the user never saw"),
+                            "resolved_prompt_template_hash": evidence,
                         }
                     ],
                 },
@@ -53,10 +53,22 @@ def _drifted_prompt_review_state() -> CompositionState:
     )
 
 
-def test_resolved_prompt_review_drift_is_a_readiness_blocker_not_an_exception() -> None:
+def test_an_approval_of_another_prompt_is_reported_as_an_open_review() -> None:
+    mock_yaml_gen = MagicMock(spec=YamlGenerator)
+    state = _prompt_review_state(stable_hash("a prompt the user never saw"))
+
+    result = validate_pipeline_for_trained_operator(state, _make_settings(), mock_yaml_gen)
+
+    assert result.is_valid is False
+    assert [(error.error_code, error.component_id) for error in result.errors] == [("interpretation_review_pending", "test_node")]
+    assert result.readiness.execution_ready is False
+    mock_yaml_gen.generate_yaml.assert_not_called()
+
+
+def test_a_prompt_review_without_a_hash_is_a_readiness_blocker_not_an_exception() -> None:
     mock_yaml_gen = MagicMock(spec=YamlGenerator)
 
-    result = validate_pipeline_for_trained_operator(_drifted_prompt_review_state(), _make_settings(), mock_yaml_gen)
+    result = validate_pipeline_for_trained_operator(_prompt_review_state("no hash"), _make_settings(), mock_yaml_gen)
 
     assert result.is_valid is False
     expected_detail = "The approved llm_prompt_template review for transform 'test_node' no longer matches the current pipeline."
@@ -70,6 +82,9 @@ def test_resolved_prompt_review_drift_is_a_readiness_blocker_not_an_exception() 
     assert error.component_id == "test_node"
     assert error.component_type == "transform"
     assert error.message == expected_detail
+    assert error.suggestion == (
+        "Answer the open review card of this step before running. If no card is open, go back to an earlier version of the pipeline."
+    )
     assert result.readiness.execution_ready is False
     assert [(b.code, b.component_id, b.component_type, b.detail) for b in result.readiness.blockers] == [
         ("interpretation_review_drift", "test_node", "transform", expected_detail)

@@ -179,35 +179,33 @@ class CommittedCollectorResidual:
     children: tuple[CommittedCollectorChild, ...]
 
 
-def validated_quarantine_metadata(metadata: object, *, buffered_token_count: int, aggregation_name: str) -> set[int]:
-    """Validate quarantine positions against the ordered inputs seen by the plugin."""
+def read_quarantine_metadata(metadata: object, *, buffered_token_count: int) -> tuple[set[int], str | None]:
+    """The quarantine positions among the ordered inputs seen by the plugin, and what makes the record unreadable, if anything."""
     if type(metadata) is not dict:
-        raise OrchestrationInvariantError(
-            f"Aggregation {aggregation_name!r} returned success_reason.metadata={metadata!r}; "
-            "expected dict when quarantine metadata is present"
-        )
+        return set(), f"success_reason.metadata={metadata!r}; expected dict when quarantine metadata is present"
     if "quarantined_indices" not in metadata:
-        return set()
+        return set(), None
 
     raw_indices = metadata["quarantined_indices"]
     if type(raw_indices) is not list:
-        raise OrchestrationInvariantError(
-            f"Aggregation {aggregation_name!r} returned quarantined_indices={raw_indices!r}; expected list[int]"
-        )
+        return set(), f"quarantined_indices={raw_indices!r}; expected list[int]"
 
     quarantined_index_set: set[int] = set()
     for position, raw_index in enumerate(raw_indices):
         if type(raw_index) is not int:
-            raise OrchestrationInvariantError(
-                f"Aggregation {aggregation_name!r} returned quarantined_indices[{position}]={raw_index!r}; expected int"
-            )
+            return set(), f"quarantined_indices[{position}]={raw_index!r}; expected int"
         if raw_index < 0 or raw_index >= buffered_token_count:
-            raise OrchestrationInvariantError(
-                f"Aggregation {aggregation_name!r} returned quarantined_indices[{position}]={raw_index}; "
-                f"valid index range is 0..{buffered_token_count - 1}"
-            )
+            return set(), f"quarantined_indices[{position}]={raw_index}; valid index range is 0..{buffered_token_count - 1}"
         quarantined_index_set.add(raw_index)
-    return quarantined_index_set
+    return quarantined_index_set, None
+
+
+def validated_quarantine_metadata(metadata: object, *, buffered_token_count: int, aggregation_name: str) -> set[int]:
+    """The quarantine positions; a record that cannot be read ends the run."""
+    positions, problem = read_quarantine_metadata(metadata, buffered_token_count=buffered_token_count)
+    if problem is not None:
+        raise OrchestrationInvariantError(f"Aggregation {aggregation_name!r} returned {problem}")
+    return positions
 
 
 @dataclass(frozen=True, slots=True)

@@ -38,9 +38,9 @@ For the repository-specific Caddy/systemd development install, follow
 
 Before a commit, run the checks your change can reach (the tests for the
 code you touched, ruff and mypy on the changed files, and every whole-tree
-gate whose inputs it could change; see AGENTS.md § Gotchas) and let the
-pre-commit hooks pass. The full checks below run on the release branch
-before a release:
+gate whose inputs it could change; see AGENTS.md § Test Verification Policy)
+and let the pre-commit hooks pass. The full checks below run on the release
+branch before a release:
 
 ```bash
 # Tests
@@ -128,8 +128,9 @@ ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
 
 ## Whole-tree gates and conventions you will hit
 
-Read this section before writing code to identify which whole-tree checks
-apply to your change.
+The table in [AGENTS.md § Test Verification Policy](AGENTS.md#test-verification-policy)
+maps each kind of change to its gate. Use it to find the gates your change can
+reach, then read those gates' sections here before you change a pin.
 
 ### Whole-tree gates
 

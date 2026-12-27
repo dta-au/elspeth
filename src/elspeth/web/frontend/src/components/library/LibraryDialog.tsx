@@ -3,6 +3,7 @@ import { Button, Input } from "@/components/ui";
 import * as library from "@/api/library";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { useAuthStore } from "@/stores/authStore";
+import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { useMailboxStore } from "@/stores/mailboxStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import type { LibraryCuratorAction, LibraryEntry, LibraryView } from "@/types/library";
@@ -135,6 +136,9 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
       setReload((value) => value + 1);
     } catch (failure) {
       setError(failureDetail(failure));
+      if (errorType(failure) === "interpretation_placeholder_unresolved") {
+        useInterpretationEventsStore.getState().refreshInBackground(activeSessionId);
+      }
     } finally {
       setBusy(false);
     }

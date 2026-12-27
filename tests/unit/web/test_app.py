@@ -5324,6 +5324,8 @@ class TestAwsEcsValidateOnlyStartup:
             )
         ]
         assert app.state.session_engine is engine
+        # The reader of lock waits closes its own connections and does not hold the app.
+        assert finalizers.pop(1)[0] is app.state.audit_waits
         assert len(finalizers) == 3
         assert finalizers[0][0] is app
         assert finalizers[0][1] is app_module._dispose_session_engine

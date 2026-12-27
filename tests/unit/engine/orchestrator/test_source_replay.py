@@ -29,12 +29,18 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.source_end import SourceReading
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash, canonical_or_recorded_json
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
-from elspeth.engine.orchestrator.source_replay import _verified_rows, prepare_audited_sources, prepare_verified_sources, replay_source_rows
+from elspeth.engine.orchestrator.source_replay import (
+    _verified_reading,
+    prepare_audited_sources,
+    prepare_verified_sources,
+    replay_source_rows,
+)
 from tests.fixtures.stores import MockPayloadStore
 
 
@@ -471,7 +477,7 @@ def test_verify_detects_source_row_drift_before_returning_snapshot() -> None:
     ctx = PluginContext(run_id="verify-run", config={})
 
     with pytest.raises(VerificationMismatchError, match="differs from audited run"):
-        _verified_rows(source, ctx, audited)
+        _verified_reading(source, ctx, audited)
 
     source.load.assert_called_once_with(ctx)
     assert stream_closed
@@ -483,11 +489,11 @@ def test_verify_accepts_empty_and_quarantined_streams() -> None:
     ctx = PluginContext(run_id="verify-run", config={})
     source.load = MagicMock(spec=_bound_source_load, return_value=iter(()))
 
-    assert _verified_rows(source, ctx, replace(audited, rows=())) == ()
+    assert _verified_reading(source, ctx, replace(audited, rows=())) == SourceReading((), None)
 
     quarantined = SourceRow.quarantined({"value": "bad"}, "invalid", "quarantine", source_row_index=3)
     source.load = MagicMock(spec=_bound_source_load, return_value=iter([quarantined]))
-    assert _verified_rows(source, ctx, replace(audited, rows=(quarantined,))) == (quarantined,)
+    assert _verified_reading(source, ctx, replace(audited, rows=(quarantined,))) == SourceReading((quarantined,), None)
 
 
 def test_verify_snapshots_mutable_rows_before_source_reuses_buffer() -> None:
@@ -503,9 +509,9 @@ def test_verify_snapshots_mutable_rows_before_source_reuses_buffer() -> None:
     source.load = MagicMock(spec=_bound_source_load, side_effect=load_with_reused_buffer)
     ctx = PluginContext(run_id="verify-run", config={})
 
-    verified = _verified_rows(source, ctx, audited)
+    verified = _verified_reading(source, ctx, audited)
 
-    assert verified[0].row == {"value": 7}
+    assert verified.rows[0].row == {"value": 7}
     assert buffer == {"value": 999}
 
 
@@ -588,8 +594,8 @@ def test_verify_materializes_all_sources_once_with_source_operation_identity() -
         )
 
     assert list(verified) == ["primary", "secondary"]
-    assert verified["primary"] == audited_first.rows
-    assert verified["secondary"] == audited_first.rows
+    assert verified["primary"] == SourceReading(audited_first.rows, None)
+    assert verified["secondary"] == SourceReading(audited_first.rows, None)
     assert observed_operations == ["operation-source-1", "operation-source-2"]
     assert tracked.call_count == 2
     first.load.assert_called_once_with(ctx)
@@ -657,7 +663,7 @@ def test_verify_binds_identical_validation_decisions_to_their_source(move_discar
 def test_idle_timeout_context_preserves_verify_call_mode() -> None:
     session = SimpleNamespace(mode=RunMode.VERIFY)
     audited_sources: dict[str, object] = {}
-    verified_sources: dict[str, tuple[SourceRow, ...]] = {}
+    verified_sources: dict[str, SourceReading] = {}
     source_ctx = PluginContext(
         run_id="verify-run",
         config={},

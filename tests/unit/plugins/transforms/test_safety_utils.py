@@ -1,6 +1,6 @@
-"""Tests for safety_utils.validate_fields_not_empty().
+"""Tests for shared safety-transform configuration helpers.
 
-get_fields_to_scan() is covered by property tests in
+value_text() is covered by property tests in
 tests/property/plugins/transforms/azure/test_azure_safety_properties.py.
 These tests cover the Pydantic validator helper.
 """

@@ -700,7 +700,7 @@ def test_lease_expiry_mid_transform_peer_reclaim_bumps_attempt_and_fences_stale_
             source_name=name,
             plugin_name=config.sources[name].name,
             config_hash=stable_hash({}),
-            lifecycle_state="loaded",
+            lifecycle_state="exhausted",
             coordination_token=leader,
         )
     member = factory.run_coordination.admit_follower(
@@ -992,7 +992,7 @@ def test_source_plugin_exception_mid_stream_aborts_run_as_failed(tmp_path: Path)
     assert _run_status(db, run_id) == RunStatus.FAILED.value
     assert sink.results == []
 
-    # The surviving source finished its iteration ('loaded'); the exploding
+    # The surviving source finished its iteration ('exhausted'); the exploding
     # source died mid-load and its lifecycle never advanced past 'loading'.
     with db.connection() as conn:
         lifecycle = {
@@ -1029,7 +1029,7 @@ def test_source_data_errors_mid_stream_quarantine_and_surviving_source_completes
     that is asserted here as the run's terminal status, durably in the runs
     table and on the public RunResult.
 
-    Durable isolation invariants: both sources reach lifecycle 'loaded'; the
+    Durable isolation invariants: both sources reach lifecycle 'exhausted'; the
     quarantined row lands in the quarantine sink with QUARANTINED_AT_SOURCE
     provenance attributed to refunds only; every surviving row delivers; the
     scheduler journal ends with zero non-terminal work.

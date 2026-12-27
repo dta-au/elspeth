@@ -84,20 +84,22 @@ async def test_repair_gate_gives_the_fallback_instead_of_re_asking_a_rate_capped
     # A review of another day at an older state: no cap counts it, and the turn does not read it.
     older = replace(state, nodes=(_llm_node_spec_with_id("rate_node_of_then", term="cool"),))
     session_id, older_state_id = await _seed_session_and_state(sessions_service, state=older)
-    old = await sessions_service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=older_state_id,
-        affected_node_id="rate_node_of_then",
-        tool_call_id="call_of_another_day",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Visually appealing.",
-        created_at=datetime.now(UTC) - timedelta(days=2),
-        model_identifier="m",
-        model_version="1",
-        provider="p",
-        composer_skill_hash="a" * 64,
-    )
+    old = (
+        await sessions_service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=older_state_id,
+            affected_node_id="rate_node_of_then",
+            tool_call_id="call_of_another_day",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Visually appealing.",
+            created_at=datetime.now(UTC) - timedelta(days=2),
+            model_identifier="m",
+            model_version="1",
+            provider="p",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     current = await sessions_service.save_composition_state(
         session_id, CompositionStateData(nodes=state.to_dict()["nodes"], is_valid=True), provenance="tool_call"
     )

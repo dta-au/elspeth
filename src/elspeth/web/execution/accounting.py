@@ -13,8 +13,10 @@ from sqlalchemy import and_, case, func, or_, select
 from elspeth.contracts.audit import _TERMINAL_PAIR_FIELD_CONSTRAINTS, DISCARD_SINK_NAME
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, _NON_TERMINAL_PATHS, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.rejected_rows import discarded_by_source, refused_failed_rows
+from elspeth.core.landscape.run_status_projection import cut_short_sources
 from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
@@ -358,6 +360,13 @@ def load_run_accounting_map_from_db(
             else:
                 rejected_rows_by_source[str(run_id)][str(rejected_source)] = int(count)
 
+        sources_cut_short: dict[str, list[str]] = {run_id: [] for run_id in present_run_ids}
+        for run_id, name, reason in conn.execute(cut_short_sources(present_run_ids)):
+            if not reason:
+                violations_by_run[run_id].append("a source was cut short without a recorded reason")
+                continue
+            sources_cut_short[run_id].append(SourceCutShort(source_name=name, reason=reason).sentence)
+
         emitted_stmt = (
             select(tokens_table.c.run_id, func.count().label("count"))
             .where(tokens_table.c.run_id.in_(present_run_ids))
@@ -577,6 +586,7 @@ def load_run_accounting_map_from_db(
                     discarded=discarded[run_id],
                 ),
                 collector_groups_failed=collector_groups_failed[run_id],
+                sources_cut_short=sources_cut_short[run_id],
                 integrity=RunAccountingIntegrity(
                     closure=closure,
                     missing_terminal_outcomes=missing_terminal_outcomes[run_id],

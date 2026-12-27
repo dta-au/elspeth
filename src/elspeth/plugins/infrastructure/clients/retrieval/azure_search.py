@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol, Self, Type
 import httpx
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallRequest, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplaySSRFRequest, SourceRequestNotSentError
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
@@ -31,7 +32,7 @@ from elspeth.core.security.web import (
     validate_url_for_ssrf,
 )
 from elspeth.core.url_validation import parse_credential_url_components
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_url, safe_http_error_text
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import HTTPResponseBodyRefused, ResponseParse
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError, RetrievalNotSentError

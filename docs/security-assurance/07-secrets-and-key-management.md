@@ -611,7 +611,7 @@ The effect on existing state, measured from the code and pinned by
 | `shareable_link_signing_key` | Every outstanding review link stops working; there is no overlap window. Links can be re-issued ([sharing guide § A signing key has been leaked](../guides/sharing-pipelines.md#a-signing-key-has-been-leaked)) [EV-117] |
 | `operator_metrics_bearer_token` | Scrapers must be given the new token |
 | Composer endpoint keys, provider keys | New calls use the new key after restart. A long-running CLI process keeps a Key Vault value it has already read until it exits |
-| Fingerprint key | Fingerprints recorded before and after no longer match for the same value, so cross-run comparison of "same credential used" works only within one key period. Nothing already stored becomes unreadable |
+| Fingerprint key | Fingerprints recorded before and after no longer match for the same value, so cross-run comparison of "same credential used" works only within one key period. Nothing already stored becomes unreadable. An interrupted run whose options hold a credential needs the old key to be resumed ([environment variables](../reference/environment-variables.md#elspeth_fingerprint_key)) |
 | Audit export signing key | A fresh export can use the replacement key with a new `signer_key_id` when the rotation policy permits it. `multi_version` (default) permits the new signer identity; `single_export` refuses a different signer identity within the same export lineage. Existing delivered bundles are unchanged [EV-226] [EV-316] |
 | Landscape SQLCipher passphrase | No in-product re-key. Deployment risk decision: § 7.1 |
 | Database credentials | Change at the database and in the secret store; restart |

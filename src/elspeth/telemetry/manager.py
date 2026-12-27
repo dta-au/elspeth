@@ -28,10 +28,12 @@ import queue
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from typing import Literal, TypedDict
 
 import structlog
 
+import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.config import RuntimeTelemetryProtocol
 from elspeth.contracts.config.defaults import INTERNAL_DEFAULTS
 from elspeth.contracts.enums import BackpressureMode
@@ -116,6 +118,11 @@ class TelemetryManager:
     Failure handling:
     - Individual exporter failures are logged but don't crash the pipeline
     - Aggregate logging every _LOG_INTERVAL failures prevents Warning Fatigue
+    - An exporter that fails with an error of its own (no transport failure) ends
+      the export for this process. The error is logged once and every event from
+      then on is counted as dropped. The run is not told: telemetry never decides
+      about it. Only an error that names a fault of the framework itself
+      (TIER_1_ERRORS) is raised, by the next flush() or close()
     - If ALL exporters fail _max_consecutive_failures times in a row:
       - fail_on_total_exporter_failure=True: Raise TelemetryExporterError
       - fail_on_total_exporter_failure=False: Log CRITICAL and continue
@@ -188,6 +195,10 @@ class TelemetryManager:
         # Track whether we've already disabled telemetry
         self._disabled = False
 
+        # Set by the first exporter error that is no transport failure. The
+        # export thread then only empties the queue, so that nobody waits for it.
+        self._export_ended = False
+
         # Store exception for fail_on_total=True to re-raise on flush().
         # Typed BaseException (not just TelemetryExporterError) to also capture
         # FrameworkBugError/AuditIntegrityError raised in the background thread,
@@ -216,7 +227,8 @@ class TelemetryManager:
     def _export_loop(self) -> None:
         """Background thread: consume queue and export.
 
-        Runs until shutdown sentinel (None) is received. Each event is
+        Runs until shutdown sentinel (None) is received, whatever an exporter
+        raises: flush() and a full queue wait for this thread. Each event is
         dispatched to all exporters with failure isolation.
 
         Thread Safety:
@@ -231,32 +243,52 @@ class TelemetryManager:
             try:
                 if event is None:  # Shutdown sentinel
                     break
-                self._dispatch_to_exporters(event)
-            except TelemetryExporterError as e:
-                # Store for re-raise on flush() when fail_on_total=True
-                logger.error("Export loop failed unexpectedly", error_type=type(e).__name__)
-                self._stored_exception = e
-            except TELEMETRY_TRANSPORT_ERRORS as e:
-                # Transport failure escaping per-exporter isolation: the event
-                # is lost, so record it in the declared drop accounting
-                # (health_metrics events_dropped) — never a silent discard — and
-                # keep consuming; the loop itself is healthy.
-                with self._dropped_lock:
-                    self._events_dropped += 1
-                logger.error(
-                    "Telemetry export transport failure — event dropped",
-                    error_type=type(e).__name__,
-                    dropped_total=self._events_dropped,
-                )
-            except Exception as e:
-                # Programming error — store for re-raise on flush()/close().
-                # Background thread can't raise to main thread directly.
-                self._stored_exception = e
-                break  # Stop processing — system integrity compromised
+                self._export_one(event)
+            except BaseException as e:
+                self._count_dropped()
+                if self._end_export(e):
+                    # Background thread can't raise to main thread directly.
+                    self._stored_exception = e
             finally:
                 # ALWAYS call task_done() to prevent join() hangs
                 # This runs for ALL cases including sentinel (break still executes finally)
                 self._queue.task_done()
+
+    def _export_one(self, event: TelemetryEvent) -> None:
+        """Export one event, or count it as dropped once the export has ended."""
+        if self._export_ended:
+            self._count_dropped()
+            return
+        try:
+            self._dispatch_to_exporters(event)
+        except TELEMETRY_TRANSPORT_ERRORS as e:
+            # Transport failure escaping per-exporter isolation: the event
+            # is lost, so record it in the declared drop accounting
+            # (health_metrics events_dropped) — never a silent discard — and
+            # keep consuming; the loop itself is healthy.
+            self._count_dropped()
+            logger.error(
+                "Telemetry export transport failure — event dropped",
+                error_type=type(e).__name__,
+                dropped_total=self._events_dropped,
+            )
+
+    def _count_dropped(self) -> None:
+        with self._dropped_lock:
+            self._events_dropped += 1
+
+    def _end_export(self, error: BaseException) -> bool:
+        """Take note of an exporter error that is no transport failure. True: it is one that the run must hear of."""
+        told, self._export_ended = self._export_ended, True
+        if not told:
+            # The log is the last place to say it. If the log fails too, the run still ends.
+            with suppress(Exception):
+                logger.error(
+                    "A telemetry exporter failed with an error of its own. "
+                    "No more telemetry is exported by this process; the events are counted as dropped",
+                    error_type=type(error).__name__,
+                )
+        return isinstance(error, contract_errors.TIER_1_ERRORS)
 
     def _dispatch_to_exporters(self, event: TelemetryEvent) -> None:
         """Export to all exporters with failure isolation via circuit breakers.
@@ -390,9 +422,14 @@ class TelemetryManager:
             # Check if we should crash or disable
             if self._consecutive_total_failures >= self._max_consecutive_failures:
                 if self._config.fail_on_total_exporter_failure:
-                    raise TelemetryExporterError(
+                    # For flush() to raise. Not raised here, where an exporter's own error of this type arrives too.
+                    self._stored_exception = TelemetryExporterError(
                         "all",
                         f"All {len(self._exporters)} exporters failed {self._max_consecutive_failures} consecutive times.",
+                    )
+                    logger.error(
+                        "All telemetry exporters failed too often, and the settings make that an error of the command",
+                        consecutive_failures=self._consecutive_total_failures,
                     )
                 else:
                     logger.critical(
@@ -465,6 +502,10 @@ class TelemetryManager:
             return
 
         self._events_attempted += 1
+
+        if self._export_ended:
+            self._count_dropped()
+            return
 
         # Check thread readiness and liveness
         if not self._export_thread_ready.is_set():
@@ -678,6 +719,8 @@ class TelemetryManager:
         Raises:
             TelemetryExporterError: If fail_on_total_exporter_failure=True
                 and all exporters failed repeatedly during processing.
+            One of TIER_1_ERRORS: If an exporter raised it. Any other error of
+                an exporter is logged and counted, and is not raised.
         """
         if not self._shutdown_event.is_set():
             self._queue.join()  # Wait for all queued events to be processed
@@ -714,13 +757,15 @@ class TelemetryManager:
                 elif delivered_delta:
                     self._circuit_breakers[id(exporter)].record_success()
             except TELEMETRY_TRANSPORT_ERRORS as e:
-                # Transport/IO failure — log, don't crash. Other exceptions
-                # are programming errors and propagate.
+                # Transport/IO failure — log, don't crash.
                 logger.warning(
                     "Exporter flush failed",
                     exporter=exporter.name,
                     error_type=type(e).__name__,
                 )
+            except Exception as e:
+                if self._end_export(e):
+                    raise
 
         self._reconcile_deferred_delivery(delivered=delivered_on_flush, failed=failed_on_flush, dropped=dropped_on_flush)
         if delivered_on_flush:
@@ -740,9 +785,9 @@ class TelemetryManager:
         creates a race condition where the thread may block on get() after
         join() completes but before sentinel arrives.
 
-        Should be called at pipeline shutdown. Logs final health metrics
-        and releases exporter resources. Close failures are logged but
-        don't raise.
+        Should be called at pipeline shutdown. Releases exporter resources, and
+        logs the number of lost events if an exporter error ended the export.
+        Close failures are logged but don't raise, except TIER_1_ERRORS.
         """
         # 1. Signal shutdown - prevents new events from being queued
         self._shutdown_event.set()
@@ -801,15 +846,20 @@ class TelemetryManager:
                     breaker.record_failure()
                     self._exporter_failures[exporter.name] += lifecycle_failures
             except TELEMETRY_TRANSPORT_ERRORS as e:
-                # Transport/IO failure — log, don't crash. Other exceptions
-                # are programming errors and propagate.
+                # Transport/IO failure — log, don't crash.
                 logger.warning(
                     "Exporter close failed",
                     exporter=exporter.name,
                     error_type=type(e).__name__,
                 )
+            except Exception as e:
+                if self._end_export(e):
+                    raise
 
         self._reconcile_deferred_delivery(delivered=delivered_on_close, failed=failed_on_close, dropped=dropped_on_close)
+        if self._export_ended and self._events_dropped:
+            with suppress(Exception):
+                logger.warning("Telemetry events were lost in this process", events_dropped=self._events_dropped)
 
 
 _DELIVERY_METRICS_ABSENT = object()
@@ -833,9 +883,8 @@ def _exporter_delivery_metrics(exporter: ExporterProtocol) -> ExporterDeliveryMe
     Absence stays a legitimate answer: this is an OPTIONAL capability and
     ``None`` means "this exporter does not report delivery metrics", which
     every caller already handles. Malformed metrics that ARE present remain a
-    hard raise, so a broken exporter is loud rather than silently ignored: in
-    the export thread ``_export_loop`` stores such an exception and re-raises
-    it from ``flush()``.
+    hard raise here, so a broken exporter is loud rather than silently ignored:
+    the manager then ends the export and says so in the log.
 
     ``getattr`` absorbs only ``AttributeError``. An exporter whose
     ``delivery_metrics`` raises anything else propagates that exception rather

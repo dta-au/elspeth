@@ -707,7 +707,7 @@ def test_run_lifecycle_records_per_source_contract_and_resolution() -> None:
         schema_contract=contract,
         field_resolution_mapping={"Order ID": "id"},
         normalization_version="v1",
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=leader_coordination_token(factory, run.run_id),
     )
     factory.run_lifecycle.record_run_source(
@@ -718,7 +718,7 @@ def test_run_lifecycle_records_per_source_contract_and_resolution() -> None:
         source_schema_json='{"title":"Refunds"}',
         field_resolution_mapping={"Refund ID": "id"},
         normalization_version="v1",
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=leader_coordination_token(factory, run.run_id),
     )
 

@@ -370,9 +370,10 @@ class TypeCoerce(BaseTransform):
     """
 
     name = "type_coerce"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:17399b73abf16931"
+    source_file_hash: str | None = "sha256:4d9a12175435a240"
     config_model = TypeCoerceConfig
     usage_when_to_use: str = (
         "Use for explicit field-by-field type normalization when values such as CSV strings must become "

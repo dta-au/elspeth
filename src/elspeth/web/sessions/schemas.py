@@ -574,6 +574,7 @@ class DecisionFactResponse(_StrictResponse):
     name: DecisionFactName
     value: str
     label: str | None = None
+    feeds: tuple[str, ...]
 
 
 class DecisionMatterResponse(_StrictResponse):
@@ -591,6 +592,7 @@ class DecisionMatterResponse(_StrictResponse):
     shown_by_value: bool
     facts: tuple[DecisionFactResponse, ...]
     llm_gave_text: bool
+    refusal: str | None = None
 
 
 class InterpretationEventResponse(_StrictResponse):

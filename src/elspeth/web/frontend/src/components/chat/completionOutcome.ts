@@ -10,8 +10,7 @@ export type CompletionOutcome =
 
 export function deriveCompletionOutcome(input: {
   pipelineMutated: boolean;
-  /** Pending interpretation rows block the run gate (opt-out complement
-   *  already applied). */
+  /** Pending interpretation rows block the run gate. */
   reviewPending: boolean;
   /** Backend execution admission for the CURRENT composition version. */
   executionReady: boolean;
@@ -36,13 +35,8 @@ export function useCompletionOutcome(
   const pendingBySession = useInterpretationEventsStore(
     (s) => s.pendingBySession,
   );
-  const optedOutBySession = useInterpretationEventsStore(
-    (s) => s.optedOutBySession,
-  );
   const validationResult = useExecutionStore((s) => s.validationResult);
 
-  const optedOut =
-    sessionId !== null ? optedOutBySession[sessionId] ?? false : false;
   const pendingCount =
     sessionId !== null
       ? Object.keys(pendingBySession[sessionId] ?? {}).length
@@ -50,7 +44,7 @@ export function useCompletionOutcome(
 
   return deriveCompletionOutcome({
     pipelineMutated,
-    reviewPending: !optedOut && pendingCount > 0,
+    reviewPending: pendingCount > 0,
     executionReady: validationResult?.readiness?.execution_ready === true,
   });
 }

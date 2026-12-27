@@ -46,16 +46,16 @@ def recovery_tool_definitions(dialect: ToolContractDialect) -> list[FunctionTool
         (
             "handoff_to_user",
             HandoffArguments,
-            "End authoring immediately and talk to the user. Park keeps the visible draft; reset_to_turn_start restores "
-            "the exact starting snapshot; reset_to_safe_checkpoint restores an editable checkpoint or an empty authoring "
-            "state if none exists. Reset does not require saving the broken draft. Use alone, never in a batch. "
-            "The server reports the actual outcome; do not claim success before its receipt.",
+            "Use alone to end this turn and talk to the user. Park keeps the visible draft. "
+            "reset_to_turn_start restores the starting graph. reset_to_safe_checkpoint opens an editable checkpoint "
+            "or an empty draft if none exists. Resets keep decisions owed without saving the broken draft. "
+            "Wait for the server receipt before claiming success.",
         ),
         (
             "restore_parked_graph",
             RestoreArguments,
-            "Restore the exact advertised parked graph and end this turn with your message. Use alone. "
-            "Restoration grants no execution readiness and does not undo external effects.",
+            "Use alone to restore the advertised draft and end this turn with your message. "
+            "Both drafts must have matching questions and answers. This neither approves a run nor undoes external effects.",
         ),
     ):
         schema = model.model_json_schema()

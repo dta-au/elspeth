@@ -106,7 +106,7 @@ from elspeth.core.landscape.database import (
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.fenced_proofs import open_fenced_proofs, proofs_on
-from elspeth.core.landscape.held_locks import LockStillHeld, bound_server_waits
+from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped, bound_server_waits
 from elspeth.core.landscape.lease_deadlines import (
     DeadlineKey,
     DeadlineKind,
@@ -558,7 +558,8 @@ def _record_best_effort_event(
     before it latches coordination-lost. So every DB-layer write fault is recorded
     (logged) and surfaced as the declared ``LOST_TO_DB_FAULT`` result instead of
     raising. Transient write contention ("database is locked", or
-    ``SQLiteBeginBusy`` from a SQLCipher Landscape) logs at WARNING;
+    ``SQLiteBeginBusy`` from a SQLCipher Landscape) logs at WARNING, and so does
+    a wait for a held lock that the stop of the run ended (``LockWaitStopped``);
     any other DB fault (FK miss on a vanished run, ``event_id`` dedup collision,
     real corruption) logs at ERROR so it stays visible and alarmable without
     crashing the leader. Non-DB faults (e.g. a ``canonical_json`` ``TypeError``)
@@ -581,8 +582,8 @@ def _record_best_effort_event(
                 recorded_at=recorded_at,
                 context=context,
             )
-    except (SQLAlchemyError, SQLiteBeginBusy, PayloadContentionError, PayloadDeadlineError) as exc:
-        busy = isinstance(exc, (SQLiteBeginBusy, PayloadContentionError, PayloadDeadlineError)) or _is_database_locked(exc)
+    except (SQLAlchemyError, SQLiteBeginBusy, LockWaitStopped, PayloadContentionError, PayloadDeadlineError) as exc:
+        busy = isinstance(exc, (SQLiteBeginBusy, LockWaitStopped, PayloadContentionError, PayloadDeadlineError)) or _is_database_locked(exc)
         level = logging.WARNING if busy else logging.ERROR
         logger.log(
             level,
@@ -907,10 +908,12 @@ def fenced_member_transaction(
             context={"verb": verb, "fence": "membership"},
         )
         raise
-    except (DBAPIError, SQLiteBeginBusy, LandscapeRecordError) as exc:
+    except (DBAPIError, SQLiteBeginBusy, LockWaitStopped, LandscapeRecordError) as exc:
         # A repository names the statement's error as the cause of its own.
         failed = exc.__cause__ if isinstance(exc, LandscapeRecordError) else exc
-        held = isinstance(failed, SQLiteBeginBusy) or (isinstance(failed, DBAPIError) and transient_reason(failed, engine) == "lock")
+        held = isinstance(failed, (SQLiteBeginBusy, LockWaitStopped)) or (
+            isinstance(failed, DBAPIError) and transient_reason(failed, engine) == "lock"
+        )
         if one_try and held:
             raise LockStillHeld(f"Another session still holds a lock that {verb} needs. Nothing was written.") from exc
         raise
@@ -2090,7 +2093,7 @@ class RunCoordinationRepository:
                 context={"verb": "worker_heartbeat", "fence": "membership"},
             )
             return WorkerMembershipLost(member_token=member_token)
-        except SQLiteBeginBusy as exc:
+        except (SQLiteBeginBusy, LockWaitStopped) as exc:
             raise HeartbeatUnansweredError("lock") from exc
         except DBAPIError as exc:
             reason = transient_reason(exc, self._engine)

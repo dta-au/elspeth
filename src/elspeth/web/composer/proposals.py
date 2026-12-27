@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import Final
 
-from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
+from elspeth.web.interpretation_state import strip_authoring_options
+
+# The sentence of these tools already says that options change.
+_OPTION_TOOLS: Final = frozenset({"patch_source_options", "patch_node_options", "patch_output_options", "change_substring"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,13 +27,148 @@ class ToolProposalSummary:
     rationale: str
     affects: tuple[str, ...]
     redacted_arguments: RedactedToolArguments
+    # One line per setting that the draft would get or lose. For the reader of
+    # the proposal only: the model gets ``summary``, which has a fixed length.
+    changes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "affects")
+        freeze_fields(self, "affects", "changes")
+
+    @property
+    def shown_text(self) -> str:
+        """The stored text of the proposal: the sentence, then one change per line."""
+        return "\n".join((self.summary, *self.changes))
 
     def with_notes(self, notes: tuple[str, ...]) -> ToolProposalSummary:
         """State what the preview left unchecked, for the planner and whoever approves the call."""
         return replace(self, summary=" ".join((self.summary, *notes))) if notes else self
+
+    def with_changes(self, tool_name: str, before: CompositionState, after: CompositionState) -> ToolProposalSummary:
+        """Name what differs between the draft and the draft that accepting would save."""
+        return replace(self, changes=tuple(_draft_changes(before, after, name_options=tool_name not in _OPTION_TOOLS)))
+
+
+type _Setting = str | int | float | Sequence[str] | Mapping[str, str] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Component:
+    """One part of a draft as a proposal shows it: its settings as text, its options only as a hash to compare."""
+
+    title: str
+    settings: Mapping[str, str]
+    options_hash: str
+    has_options: bool
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "settings")
+
+
+def _component(title: str, part: SourceSpec | NodeSpec | OutputSpec, settings: Iterable[tuple[str, _Setting]]) -> _Component:
+    options = strip_authoring_options(part.options)
+    return _Component(
+        title=title,
+        settings={name: _shown(value) for name, value in settings if value is not None},
+        options_hash=stable_hash(options),
+        has_options=bool(options),
+    )
+
+
+def _source_component(name: str, source: SourceSpec) -> _Component:
+    return _component(
+        f"Source {_shown(name)}",
+        source,
+        (
+            ("plugin", source.plugin),
+            ("on_success", source.on_success),
+            ("on_validation_failure", source.on_validation_failure),
+            ("description", source.description),
+        ),
+    )
+
+
+def _node_component(node: NodeSpec) -> _Component:
+    return _component(
+        f"Node {_shown(node.id)}",
+        node,
+        (
+            ("node_type", node.node_type),
+            ("plugin", node.plugin),
+            ("input", node.input),
+            ("condition", node.condition),
+            *((f"route {_shown(label)}", target) for label, target in (node.routes or {}).items()),
+            ("fork_to", node.fork_to),
+            ("on_success", node.on_success),
+            ("on_error", node.on_error),
+            *((f"trigger {name}", value) for name, value in (node.trigger or {}).items()),
+            ("branches", node.branches),
+            ("policy", node.policy),
+            ("merge", node.merge),
+            ("output_mode", node.output_mode),
+            ("expected_output_count", node.expected_output_count),
+            ("timeout_seconds", node.timeout_seconds),
+            ("scope_name", node.scope_name),
+            ("scope_opener", node.scope_opener),
+            ("scope_policy", node.scope_policy),
+            ("description", node.description),
+        ),
+    )
+
+
+def _output_component(output: OutputSpec) -> _Component:
+    return _component(
+        f"Output {_shown(output.name)}",
+        output,
+        (("plugin", output.plugin), ("on_write_failure", output.on_write_failure), ("description", output.description)),
+    )
+
+
+def _components(state: CompositionState) -> dict[tuple[str, str], _Component]:
+    return {
+        **{("source", name): _source_component(name, source) for name, source in state.sources.items()},
+        **{("node", node.id): _node_component(node) for node in state.nodes},
+        **{("output", output.name): _output_component(output) for output in state.outputs},
+    }
+
+
+def _shown(value: _Setting) -> str:
+    """A setting on one line. JSON quoting keeps a line break or a quote inside the value it belongs to."""
+    if type(value) is float and value.is_integer():
+        value = int(value)  # 5 and 5.0 are one setting
+    return json.dumps(deep_thaw(value), ensure_ascii=False)
+
+
+def _all_settings(component: _Component) -> str:
+    settings = [f"{name} {value}" for name, value in component.settings.items()]
+    if component.has_options:
+        settings.append("options (values not shown)")
+    return ", ".join(settings)
+
+
+def _draft_changes(before: CompositionState, after: CompositionState, *, name_options: bool) -> Iterator[str]:
+    old, new = _components(before), _components(after)
+    for key, component in old.items():
+        if key not in new:
+            yield f"{component.title} is removed. It had: {_all_settings(component)}."
+    for key, component in new.items():
+        if key not in old:
+            yield f"{component.title} is added: {_all_settings(component)}."
+            continue
+        earlier = old[key]
+        for name in dict.fromkeys((*earlier.settings, *component.settings)):
+            was = earlier.settings[name] if name in earlier.settings else "not set"
+            now = component.settings[name] if name in component.settings else "not set"
+            if was != now:
+                yield f"{component.title}, {name}: {was} becomes {now}."
+        if name_options and earlier.options_hash != component.options_hash:
+            yield f"{component.title}: options change (values not shown)."
+    # The order of the sources is the order in which a run reads them.
+    kept_before = tuple(name for name in before.sources if name in after.sources)
+    kept_after = tuple(name for name in after.sources if name in before.sources)
+    if kept_before != kept_after:
+        yield f"Order of the sources: {_shown(kept_before)} becomes {_shown(kept_after)}."
+    if before.metadata.name != after.metadata.name or before.metadata.description != after.metadata.description:
+        yield "The name or description of the pipeline changes (values not shown)."
 
 
 def _plural(count: int, singular: str) -> str:

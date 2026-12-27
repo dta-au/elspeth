@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Final, Literal, NotRequired, Protocol, TypedDict, final
+from typing import Final, Literal, NamedTuple, NotRequired, Protocol, TypedDict, final
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -363,6 +363,20 @@ class ToolInvocationRecord(TypedDict):
     strict_sent: bool | None
     wire_conformant: bool | None
     staged_proposal_id: NotRequired[str]
+
+
+class CanonicalArguments(NamedTuple):
+    """The arguments of one call as its record keeps them, replaced only as a whole.
+
+    ``arguments`` sorts its keys. The authority pair keeps the declared order
+    of sources and merge branches, which is part of a pipeline; only
+    ``set_pipeline`` has it.
+    """
+
+    arguments_canonical: str
+    arguments_hash: str
+    authority_arguments_canonical: str | None = None
+    authority_arguments_hash: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

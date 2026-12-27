@@ -90,3 +90,4 @@ def test_an_empty_value_does_not_count_as_filled() -> None:
     filled = filled_paths("result")
     assert ("validation", "errors", "*", "contract", "producer") in filled and ("runtime_preflight",) not in filled
     assert ("state", "nodes", "*", "trigger") in filled_paths("mcp") and ("state",) not in filled
+    assert ("state", "metadata", "owed_decisions") in filled_paths("mcp")

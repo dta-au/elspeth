@@ -190,7 +190,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("sessions/routes/_helpers.py", "_composer_persisted_validation", "error.error_code"): (_ENTRY, _PIPELINE_VALIDATION_ERRORS),
     ("sessions/routes/_helpers.py", "_validation_entry_responses", "e.error_code"): (_ENTRY,),
     ("sessions/routes/composer/proposals.py", "accept_composition_proposal", "entry.error_code"): (_ENTRY,),
-    ("sessions/routes/composer/state.py", "seed_state_from_runtime_yaml", "exc.error_code"): (
+    ("sessions/routes/composer/state.py", "_runtime_yaml_import_error", "exc.error_code"): (
         CodeSlot("composer/yaml_importer.py", "RuntimeYamlImportError"),
     ),
     ("sessions/service.py", "_sync", "error.error_code"): (_ENTRY,),
@@ -1779,6 +1779,7 @@ def _persisted_first_error(tool_name: str, error_code: str) -> dict[str, object]
         ("set_pipeline", "source_blob_changed"),
         ("set_pipeline", "source_blob_encoding_invalid"),
         ("set_source_from_blob", "source_options_file_mismatch"),
+        ("set_pipeline", "source_options_file_mismatch"),
         ("set_source_from_blobs", "source_blob_duplicate"),
         ("set_source_from_blobs", "source_blob_review_required"),
         ("patch_source_options", "source_binding_locked"),

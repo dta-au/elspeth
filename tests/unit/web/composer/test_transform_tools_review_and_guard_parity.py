@@ -96,7 +96,7 @@ def _reviewed_shield_state() -> CompositionState:
         )
     )
     llm = _node(base, "classify")
-    artifact_hash = pipeline_decision_artifact_hash(llm, base.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(llm, base, user_term=PROMPT_SHIELD_USER_TERM)
     options = dict(llm.options)
     prompt_template = options["prompt_template"]
     options[INTERPRETATION_REQUIREMENTS_KEY] = [
@@ -134,7 +134,7 @@ def _gate_outputs() -> tuple[OutputSpec, ...]:
 
 def _with_resolved_gate_review(state: CompositionState, gate_id: str) -> CompositionState:
     gate = _node(state, gate_id)
-    artifact_hash = pipeline_decision_artifact_hash(gate, state.nodes, user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(gate, state, user_term=GATE_CONDITION_AUTHORED_USER_TERM)
     options = dict(gate.options)
     options[INTERPRETATION_REQUIREMENTS_KEY] = [
         {

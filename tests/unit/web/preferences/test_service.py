@@ -1128,8 +1128,8 @@ def test_prior_read_is_serialised_only_on_sqlite():
     """The dialect arm of ``PriorPreferencesSnapshot.serialised``.
 
     PostgreSQL's ``engine.begin()`` is a plain READ COMMITTED ``BEGIN``
-    (``create_session_engine`` returns non-SQLite engines unmodified), so
-    the prior read there is a snapshot a concurrent PATCH can invalidate.
+    (``create_session_engine`` sets no isolation level there), so the prior
+    read there is a snapshot a concurrent PATCH can invalidate.
     """
     assert prior_read_is_serialised("sqlite") is True
     assert prior_read_is_serialised("postgresql") is False

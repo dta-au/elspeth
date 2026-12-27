@@ -140,13 +140,13 @@ from elspeth.web.execution.schemas import RunAccounting, RunStatusResponse, Vali
 from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.interpretation_state import (
     NO_LLM_TEXT_DRAFT,
-    STANDING_PIPELINE_DECISION_USER_TERMS,
     DecisionValuesMissingError,
     EarlierReleaseStoredDataError,
     is_registered_decision_term,
     pipeline_decision_facts,
 )
 from elspeth.web.middleware.rate_limit import WebRateLimiter, get_rate_limiter
+from elspeth.web.plugin_policy.coverage import OutputStreamGraph, build_output_stream_graph
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import validate_authored_composition_state
@@ -157,6 +157,7 @@ from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.audit_story_models import RunAuditStoryResponse
 from elspeth.web.sessions.audit_story_service import AuditStoryIntegrityError, AuditStoryService
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerRequiredRecoveryFailure
+from elspeth.web.sessions.converters import composition_save_columns
 from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
@@ -1086,6 +1087,10 @@ def _state_response(
         sources_data = redacted["sources"]
 
     composer_meta_data = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
+    # The page shows what an author writes; the note of owed decisions stays with the stored draft.
+    metadata = deep_thaw(state.metadata_)
+    if type(metadata) is dict and "owed_decisions" in metadata:
+        del metadata["owed_decisions"]
 
     return CompositionStateResponse(
         id=str(state.id),
@@ -1095,7 +1100,7 @@ def _state_response(
         nodes=deep_thaw(state.nodes),
         edges=deep_thaw(state.edges),
         outputs=deep_thaw(state.outputs),
-        metadata=deep_thaw(state.metadata_),
+        metadata=metadata,
         is_valid=state.is_valid,
         validation_errors=composition_validation_error_responses(state.validation_errors),
         validation_warnings=_validation_entry_responses(live_validation.warnings) if live_validation is not None else None,
@@ -1240,19 +1245,25 @@ def _recovery_partial_state_response(state: CompositionStateRecord) -> Compositi
     return _state_response(state)
 
 
-def _open_decision_matter(event: InterpretationEventRecord, state: CompositionState) -> DecisionMatterResponse:
+def _open_decision_matter(
+    event: InterpretationEventRecord,
+    state: CompositionState,
+    *,
+    graph: OutputStreamGraph,
+) -> DecisionMatterResponse:
     """The values one open decision card is about, from the draft the card belongs to."""
     node = next((candidate for candidate in state.nodes if candidate.id == event.affected_node_id), None)
     if node is None or event.user_term is None:
         raise AuditIntegrityError(f"Open decision event {event.id} names no step of its own composition state")
+    llm_gave_text = event.llm_draft != NO_LLM_TEXT_DRAFT
     try:
-        facts = pipeline_decision_facts(node, state.nodes, user_term=event.user_term)
-    except DecisionValuesMissingError:
-        facts = ()
+        facts = pipeline_decision_facts(node, state, user_term=event.user_term, graph=graph)
+    except DecisionValuesMissingError as exc:
+        return DecisionMatterResponse(shown_by_value=True, facts=(), llm_gave_text=llm_gave_text, refusal=exc.refusal)
     return DecisionMatterResponse(
         shown_by_value=True,
-        facts=tuple(DecisionFactResponse(name=fact.name, value=fact.value, label=fact.label) for fact in facts),
-        llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT,
+        facts=tuple(DecisionFactResponse(name=fact.name, value=fact.value, label=fact.label, feeds=fact.feeds) for fact in facts),
+        llm_gave_text=llm_gave_text,
     )
 
 
@@ -1267,6 +1278,7 @@ async def _open_decision_matters(
     the page offers no Acknowledge for it.
     """
     states: dict[UUID, CompositionState] = {}
+    graphs: dict[UUID, OutputStreamGraph] = {}
     matters: dict[UUID, DecisionMatterResponse] = {}
     for event in events:
         if (
@@ -1277,13 +1289,11 @@ async def _open_decision_matters(
             or event.composition_state_id is None
         ):
             continue
-        if event.user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
-            matters[event.id] = DecisionMatterResponse(shown_by_value=False, facts=(), llm_gave_text=event.llm_draft != NO_LLM_TEXT_DRAFT)
-            continue
         state_id = event.composition_state_id
         if state_id not in states:
             states[state_id] = _state_from_record(await service.get_state_in_session(state_id, session_id))
-        matters[event.id] = _open_decision_matter(event, states[state_id])
+            graphs[state_id] = build_output_stream_graph(states[state_id].nodes, states[state_id].sources)
+        matters[event.id] = _open_decision_matter(event, states[state_id], graph=graphs[state_id])
     return matters
 
 
@@ -1797,13 +1807,7 @@ def _composer_history_content(message: ChatMessageRecord) -> str:
             raise AuditIntegrityError(
                 "Tier 1: composer chat row violates augmentation prefix "
                 "invariant on the read path. content does not start with "
-                "raw_content. All synthesis shapes are augmentations "
-                "post-elspeth-9cfbad6901; a row reaching this discriminator "
-                "that breaks the contract is an audit-integrity violation. "
-                "Fix the producer (service._finalize_no_tool_response) "
-                "or the row (drop the audit DB if the row predates the "
-                "augmentation-only migration; per project_db_migration_policy, "
-                "operator deletes the old DB on schema-shape changes)."
+                "raw_content. Check the producer (service._finalize_no_tool_response)."
             )
         # Augmentation (incl. equality and empty raw_content): emit
         # unmodified model prose. The operator-facing suffix stays
@@ -3059,7 +3063,7 @@ async def _state_data_from_composer_state(
         authoring,
         runtime,
     )
-    state_d = state.to_dict()
+    columns = composition_save_columns(state)
     surface_meta = dict(deep_thaw(composer_meta)) if composer_meta is not None else {}
     # Which predicate produced this row's ``is_valid``: this writer always
     # derives it through the strict authoring+runtime pipeline above
@@ -3081,11 +3085,7 @@ async def _state_data_from_composer_state(
     }
     return (
         CompositionStateData(
-            sources=state_d["sources"],
-            nodes=state_d["nodes"],
-            edges=state_d["edges"],
-            outputs=state_d["outputs"],
-            metadata_=state_d["metadata"],
+            **columns,
             is_valid=persisted_is_valid,
             validation_errors=persisted_errors,
             composer_meta=persisted_composer_meta,

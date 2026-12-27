@@ -1223,7 +1223,7 @@ class ToolRedactionPolicy:
     ``argument_model`` set) is preferred for any tool that has, or would
     benefit from, a redaction-bearing Pydantic argument model.
 
-    Five invariants are enforced at construction time:
+    Six invariants are enforced at construction time:
 
     1. **No orphan summarizers** — every key in ``argument_summarizers`` must
        also appear in ``sensitive_argument_keys``. A summarizer for a key that
@@ -1247,6 +1247,11 @@ class ToolRedactionPolicy:
        allowlist is opt-in for legacy compatibility, but once a policy uses it
        to fail-close unknown arguments, every sensitive argument key must also
        be known.
+
+    6. **``shown_argument_model`` names sensitive keys only** — each field of
+       the model is a sensitive argument key with a summarizer. A value that
+       validates as its field is shown through the schema walker, as the same
+       field of a type-driven tool is; every other value is summarized.
 
     **Response-walker fail-closed behavior for declarative entries:**
 
@@ -1287,6 +1292,7 @@ class ToolRedactionPolicy:
     known_argument_keys: tuple[str, ...] = ()
     known_response_keys: tuple[str, ...] = ()
     argument_summarizers: Mapping[str, Callable[[Any], str]] = field(default_factory=dict)
+    shown_argument_model: type[BaseModel] | None = None
     handles_no_sensitive_data: bool = False
     handles_no_sensitive_data_reason_struct: HandlesNoSensitiveDataReason | None = None
     redact_unknown_argument_keys: bool = False
@@ -1302,6 +1308,14 @@ class ToolRedactionPolicy:
                 f"argument_summarizers keys {sorted(orphan_summarizers)} are not declared in "
                 f"sensitive_argument_keys; orphan summarizers indicate a policy bug."
             )
+
+        if self.shown_argument_model is not None:
+            unsummarized = set(self.shown_argument_model.model_fields) - set(self.argument_summarizers)
+            if unsummarized:
+                raise ValueError(
+                    f"shown_argument_model fields {sorted(unsummarized)} have no argument summarizer; "
+                    "a value that does not match its declared type must still be summarized."
+                )
 
         orphan_sensitive_arguments = set(self.sensitive_argument_keys) - set(self.known_argument_keys)
         if (self.known_argument_keys or self.redact_unknown_argument_keys) and orphan_sensitive_arguments:
@@ -1989,6 +2003,19 @@ class _NodeTriggerModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class _NodeWiringModel(BaseModel):
+    """``routes`` and ``trigger`` of one node, typed as in :class:`_PipelineNodeModel`.
+
+    ``upsert_node`` shows both through these types, so one step reads the same
+    whether it was written alone or inside ``set_pipeline``.
+    """
+
+    routes: dict[str, str] | None = None
+    trigger: _NodeTriggerModel | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class _PipelineNodeModel(BaseModel):
     """Nested model for ``set_pipeline.nodes[*]``.
 
@@ -2559,7 +2586,8 @@ def _redact_via_policy(
       * Argument summarizer key declared but argument key absent in input →
         no-op (key absence is not a fault; Tier-3 input may omit any key).
       * Argument summarizer key declared AND present in input AND a summarizer
-        is registered for it → summarizer output substitutes the value.
+        is registered for it → summarizer output substitutes the value, unless
+        ``policy.shown_argument_model`` types the key and the value validates.
       * Argument summarizer key declared AND present in input AND no summarizer
         is registered → REDACTED_SENSITIVE_NO_SUMMARIZER substitutes the value
         (spec §4.3 line 1073: "Plain sensitive key → value replaced by literal
@@ -2611,6 +2639,16 @@ def _redact_via_policy(
             continue
         summarizer = summarizers[key]
         raw_value = arguments[key]
+        shown_model = policy.shown_argument_model
+        if shown_model is not None and key in shown_model.model_fields:
+            # Each key on its own, so a malformed one does not hide the other.
+            try:
+                shown = shown_model.model_validate({key: raw_value})
+            except ValidationError:
+                pass
+            else:
+                redacted[key] = _redact_via_schema(tool_name, shown, shown_model, telemetry=telemetry, exclude_unset=True)[key]
+                continue
         try:
             summary = summarizer(raw_value)
         except Exception as exc:
@@ -4015,6 +4053,7 @@ MANIFEST: Mapping[str, ToolRedaction] = MappingProxyType(
                     "routes": _summarize_set_source_options,
                     "trigger": _summarize_set_source_options,
                 },
+                shown_argument_model=_NodeWiringModel,
                 redact_unknown_argument_keys=True,
                 handles_no_sensitive_data=False,
                 # Shared ToolResult.to_dict() envelope plus the data key emitted

@@ -92,7 +92,6 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
     AuthoredReviewRow,
-    EarlierReleasePlannerContractError,
     PromptInterpretationRefPart,
     PromptTextPart,
 )
@@ -1051,8 +1050,10 @@ def required_control_authoring_instruction(catalog: PolicyCatalogView, capabilit
     match capability:
         case PluginCapability.PROMPT_SHIELD:
             placement = (
-                "input control before every LLM transform input. Cover every protected prompt field; "
-                "only fields: 'all' covers a step whose required_input_fields is empty or missing."
+                "input control before every LLM transform input. Before a queue, every source and step that feeds it needs the "
+                "control; one control behind the queue covers them all. Cover every protected prompt field; "
+                "only fields: 'all' covers a step whose required_input_fields is empty or missing. "
+                "Where the control has no 'all', declare every field the prompt reads and name those fields in the control."
             )
         case PluginCapability.CONTENT_SAFETY:
             placement = (
@@ -1226,9 +1227,6 @@ class PlannerPluginContract:
         }
 
 
-_PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(
-    {"plugin_id", "schema_hash", "json_schema", "knob_schema", "composer_hints", "aggregation_output_modes"}
-)
 _PLANNER_PLUGIN_CONTRACT_FIELDS: Final = frozenset(("plugin_id", "schema_hash", *PLUGIN_SCHEMA_PROMISED_FIELDS))
 
 
@@ -1273,11 +1271,7 @@ def read_planner_plugin_contract_wire(value: JsonValue) -> PlannerPluginContract
     """Read exactly the JSON form emitted by PlannerPluginContract."""
     if type(value) is not dict:
         raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
-    keys = set(value)
-    if keys == _PREVIOUS_PLANNER_PLUGIN_CONTRACT_FIELDS:
-        _read_shared_planner_contract_fields(value)
-        raise EarlierReleasePlannerContractError("Stored planner plugin contract uses the earlier release's wire shape")
-    if keys != _PLANNER_PLUGIN_CONTRACT_FIELDS:
+    if set(value) != _PLANNER_PLUGIN_CONTRACT_FIELDS:
         raise CorruptDiscoveryResultError("planner plugin contract has an invalid wire shape")
     usage = value["usage_when_not_to_use"]
     authority = value["web_config_authority"]
