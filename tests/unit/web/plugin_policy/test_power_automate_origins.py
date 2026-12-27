@@ -95,8 +95,21 @@ def _snapshot(origins: tuple[str, ...], *, policy_hash: str = "a" * 64) -> Plugi
     )
 
 
-def _state(origin: object) -> CompositionState:
-    options = {"allowed_origin": origin, "auth": {"method": "sas", "trigger_url_secret": {"secret_ref": "FLOW_URL"}}}
+def _state(origin: object, *, method: str = "sas_url") -> CompositionState:
+    if method == "service_principal":
+        auth = {
+            "method": method,
+            "tenant_id": "tenant",
+            "client_id": "client",
+            "client_secret": {"secret_ref": "FLOW_SECRET"},
+        }
+    elif method == "managed_identity":
+        auth = {"method": method, "client_id": "client"}
+    else:
+        auth = {"method": method, "trigger_url_secret": {"secret_ref": "FLOW_URL"}}
+    options = {"allowed_origin": origin, "auth": auth}
+    if method != "sas_url" and type(origin) is str:
+        options["trigger_url"] = f"{origin}/workflows/example/triggers/manual/paths/invoke"
     return CompositionState(
         source=SourceSpec(plugin="power_automate", options=options, on_success="out", on_validation_failure="discard"),
         nodes=(),
@@ -105,6 +118,50 @@ def _state(origin: object) -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+@pytest.mark.parametrize("method", ["managed_identity", "service_principal"])
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://LOGIC.AZURE.COM.",
+        "https://Region.LOGIC.AZURE.COM.",
+    ],
+)
+def test_web_identity_flows_require_current_address(method: str, origin: str) -> None:
+    result = validate_plugin_policy(
+        _state(origin, method=method),
+        snapshot=_snapshot(("https://api.powerplatform.com",)),
+        profile_registry=None,
+        catalog=_NoCatalogRead(),
+    )
+    denied = [finding for finding in result.findings if finding.error_code == "power_automate_origin_not_allowed"]
+    assert [(finding.component_type, finding.component_id) for finding in denied] == [("source", "source"), ("sink", "out")]
+    assert {finding.message for finding in denied} == {
+        "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+    }
+
+
+def test_signed_address_keeps_existing_web_admission() -> None:
+    origin = "https://logic.azure.com"
+    result = validate_plugin_policy(_state(origin), snapshot=_snapshot((origin,)), profile_registry=None, catalog=_SchemaCatalog())
+    assert result.findings == ()
+
+
+@pytest.mark.parametrize("method", ["managed_identity", "service_principal"])
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://api.powerplatform.com",
+        "https://logic.azure.com.example.test",
+        "https://notlogic.azure.com",
+    ],
+)
+def test_identity_flow_host_scope(method: str, origin: str) -> None:
+    result = validate_plugin_policy(
+        _state(origin, method=method), snapshot=_snapshot((origin,)), profile_registry=None, catalog=_SchemaCatalog()
+    )
+    assert result.findings == ()
 
 
 @pytest.mark.parametrize("origin", ["https://flow.example", "https://attacker.example", None, {"secret_ref": "FLOW_URL"}])

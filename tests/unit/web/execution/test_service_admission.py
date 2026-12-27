@@ -38,8 +38,9 @@ from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.secret_guard import ExecutionSecretApprovalRequired
 from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged
 from elspeth.web.execution.service import ExecutionServiceImpl
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from elspeth.web.sessions.converters import state_from_committed_record
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.web.execution import test_service as _service_tests
@@ -985,6 +986,105 @@ class TestFanoutGuardProducerIndexDerivesPublication:
             owner = index.by_connection.get("q")
             assert owner is not None and owner.node is not None and owner.node.id == "q", label
             assert sorted(p.node.id for p in index.queue_predecessors.get("q", ()) if p.node) == ["a", "b"], label
+
+
+class TestPowerAutomateCurrentAddress:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("component_type", ["source", "sink"])
+    @pytest.mark.parametrize("method", ["managed_identity", "service_principal"])
+    async def test_launch_refuses_identity_flow_without_current_address(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+        component_type: str,
+        method: str,
+    ) -> None:
+        origin = "https://logic.azure.com"
+        auth = {"method": method, "client_id": "client"}
+        if method == "service_principal":
+            auth.update({"tenant_id": "tenant", "client_secret": {"secret_ref": "FLOW_SECRET"}})
+        options = {
+            "schema": {"mode": "observed"},
+            "auth": auth,
+            "trigger_url": f"{origin}/workflows/example/triggers/manual/paths/invoke",
+            "allowed_origin": origin,
+        }
+        session_id = uuid4()
+        record = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "blobs" / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+        )
+        if component_type == "source":
+            record = replace(
+                record,
+                sources={
+                    "source": {
+                        "plugin": "power_automate",
+                        "on_success": "out",
+                        "on_validation_failure": "discard",
+                        "options": options,
+                    }
+                },
+            )
+        else:
+            record = replace(
+                record,
+                outputs=[
+                    {
+                        "name": "out",
+                        "plugin": "power_automate",
+                        "options": {**options, "fields": ["record_id"]},
+                        "on_write_failure": "discard",
+                    }
+                ],
+            )
+        mock_settings.data_dir = tmp_path
+        mock_session_service.get_current_state.return_value = record
+        service._plugin_snapshot_factory = lambda _user_id: PluginAvailabilitySnapshot.create(
+            policy_hash="a" * 64,
+            principal_scope="user:test",
+            available=frozenset(
+                {
+                    PluginId("source", "text"),
+                    PluginId("source", "power_automate"),
+                    PluginId("sink", "json"),
+                    PluginId("sink", "power_automate"),
+                }
+            ),
+            unavailable=(),
+            selected=(),
+            usable_profile_aliases=(),
+            selected_profile_aliases=(),
+            binding_generation_fingerprint="b" * 64,
+            power_automate_allowed_origins=("https://api.powerplatform.com",),
+        )
+
+        with (
+            patch("elspeth.web.execution.validation.validate_pipeline", side_effect=_service_tests._real_validate_pipeline),
+            patch.object(service, "_run_pipeline"),
+        ):
+            validation = await service.validate_state(
+                state_from_committed_record(record),
+                session_operation_context=make_blob_read_context(session_id),
+                user_id="alice",
+                session_id=session_id,
+                fresh=True,
+            )
+            with pytest.raises(PipelineValidationError) as raised:
+                await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture)
+
+        assert [error.message for error in validation.errors] == [
+            "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        ]
+        assert [error.message for error in raised.value.errors] == [
+            "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        ]
+        mock_session_service.create_run.assert_not_awaited()
 
 
 class TestExecutionFanoutGuard:

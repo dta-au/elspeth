@@ -312,15 +312,26 @@ def _power_automate_origin_finding(component: _Component, approved_origins: tupl
             normalized_origin = normalize_allowed_origin(authored_origin)
         except PowerAutomateProtocolError:
             normalized_origin = None
-    if normalized_origin in approved_origins:
+    message = "Power Automate requires an operator-approved HTTPS443 destination origin."
+    suggestion = "Set allowed_origin to an operator-approved origin and authorize credential wiring separately."
+    auth = component.options["auth"] if "auth" in component.options else None
+    identity_method = auth["method"] if type(auth) is type(component.options) and "method" in auth else None
+    host = normalized_origin.removeprefix("https://").removesuffix(".") if normalized_origin is not None else None
+    current_address_required = identity_method in ("managed_identity", "service_principal") and (
+        host == "logic.azure.com" or (host is not None and host.endswith(".logic.azure.com"))
+    )
+    if current_address_required:
+        message = "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        suggestion = message
+    elif normalized_origin in approved_origins:
         return None
     return PluginPolicyFinding(
         stage="operator_profile_options",
         component_id=component.component_id,
         component_type=component.component_type,
         error_code="power_automate_origin_not_allowed",
-        message="Power Automate requires an operator-approved HTTPS443 destination origin.",
-        suggestion="Set allowed_origin to an operator-approved origin and authorize credential wiring separately.",
+        message=message,
+        suggestion=suggestion,
     )
 
 
