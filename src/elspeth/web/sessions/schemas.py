@@ -574,6 +574,7 @@ class DecisionFactResponse(_StrictResponse):
     name: DecisionFactName
     value: str
     label: str | None = None
+    feeds: tuple[str, ...]
 
 
 class DecisionMatterResponse(_StrictResponse):

@@ -22,6 +22,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.config import WebSettings
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, prompt_review_draft_from_options
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
@@ -209,11 +210,13 @@ class _Session:
 
 
 @asynccontextmanager
-async def _app(work_dir: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[tuple[Any, AsyncClient, dict[str, str]]]:
+async def _app(
+    work_dir: Path, monkeypatch: pytest.MonkeyPatch, *, settings: WebSettings | None = None
+) -> AsyncIterator[tuple[Any, AsyncClient, dict[str, str]]]:
     monkeypatch.setattr(web_app, "_boot_prime_openrouter_catalog", _skip_catalog_prime)
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "reopened-review-fingerprint")
     monkeypatch.setenv(_PROFILE_SECRET, "fixture-provider-material")
-    app = web_app.create_app(settings=_settings(work_dir))
+    app = web_app.create_app(settings=_settings(work_dir) if settings is None else settings)
     app.state.auth_provider.create_user("alice", "alicepass123", display_name="Alice")
     wire_test_pipeline_user_authority(app, identity_id="alice", engine=app.state.session_engine)
     async with (

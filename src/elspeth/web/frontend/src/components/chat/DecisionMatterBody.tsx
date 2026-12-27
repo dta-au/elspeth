@@ -10,6 +10,11 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   allowed_hosts: "Allowed hosts",
   llm_step: "Runs without a prompt shield",
   step_before: "Step before it",
+  shield_before: "Prompt shield before it",
+  shield_field: "Field checked by the prompt shield",
+  shield_scope: "Top-level text fields for prompt shield",
+  source_before: "Source before it",
+  branch_order: "Order of merged branches",
   select_only: "Keep only the mapped fields",
   mapping: "Save field as",
   removed_field: "Remove scraped field",
@@ -18,12 +23,25 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
 function factName(fact: DecisionFact): string {
   if (fact.name === "mapping" && fact.label !== null) return `Save ${fact.label} as`;
   if (fact.name === "route") return `When ${fact.label ?? "(unnamed)"}, rows go to`;
+  if (fact.name === "shield_field" && fact.label !== null) return `Field checked by prompt shield ${JSON.stringify(fact.label)}`;
+  if (fact.name === "shield_scope") return `${FACT_NAMES.shield_scope} ${JSON.stringify(fact.label)}`;
+  if (fact.name === "branch_order" && fact.label !== null) return `Order of merged branches in ${JSON.stringify(fact.label)}`;
   return FACT_NAMES[fact.name];
 }
 
 function factValue(fact: DecisionFact): string {
   if (fact.name === "on_error" && fact.value === "discard") return "no output (discard)";
-  return fact.name === "step_before" && fact.label !== null ? `${fact.value} (${fact.label})` : fact.value;
+  if (fact.name === "llm_step" || fact.name === "shield_field") return JSON.stringify(fact.value);
+  if (fact.name === "step_before" || fact.name === "shield_before") {
+    const step = JSON.stringify(fact.value);
+    const plugin = fact.label === null ? "" : ` (${JSON.stringify(fact.label)})`;
+    const feeds = fact.feeds.map((name) => JSON.stringify(name)).join(", ");
+    return `${step}${plugin} (feeds ${feeds})`;
+  }
+  if (fact.name === "source_before" && fact.label !== null) {
+    return `${JSON.stringify(fact.value)} (feeds ${JSON.stringify(fact.label)})`;
+  }
+  return fact.value;
 }
 
 /**
@@ -43,6 +61,9 @@ export function DecisionMatterBody({ matter, llmText }: { matter: DecisionMatter
           </div>
         ))}
       </dl>
+      {matter.facts.some((fact) => fact.name === "llm_step") && (
+        <p className="ack-card-decision-scope">This decision covers these steps and links, not their options.</p>
+      )}
       <p className="ack-card-decision">
         {matter.llm_gave_text ? <>The LLM wrote: {llmText}</> : "The LLM gave no reason for this decision."}
       </p>

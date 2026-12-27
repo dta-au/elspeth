@@ -561,6 +561,9 @@ or an image.
   sends beside its prompt text. An earlier acceptance no longer counts for a step with `queries`, lookup data, image
   columns, answer fields or a prompt that reads the whole row, nor for a prompt held in a file when the step declares
   `required_input_fields`. The run waits until the user has answered the new card.
+- **Accepted prompt-shield decisions open again after the upgrade.** The warning and decision follow every way into an
+  LLM step. The card names the upstream steps, prompt shields and fields they check, direct sources, and merged branch
+  order. The decision covers these steps and links, not their options. Answer each open card before starting the run.
 - If a pipeline in an admitted Sessions store contains a review of a control that an earlier Composer version added automatically, operations on that pipeline return HTTP 409 (`session_conversation_earlier_release`). This affects messages, review decisions, proposal acceptance, validation, execution, approval requests, prompt file saves, YAML export, library publication, marking the session ready for review and the audit-readiness view. Forking, reverting and attesting a review return HTTP 409 when the selected version holds such a review. Sending a message and reverting are also refused while such a review awaits a decision. Start a new session to continue. This release does not migrate those reviews.
 - SQLite databases ELSPETH writes now use full synchronous commits, so SQLite writes may be slower on slow disks. A sessions database that cannot be set to full sync refuses to start, naming the setting. The Azure Container Apps acceptance checks accept PostgreSQL database URLs only. Full sync changes no stored data.
 - This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.

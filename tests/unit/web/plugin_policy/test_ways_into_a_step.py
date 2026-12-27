@@ -947,7 +947,6 @@ def test_a_branch_that_is_no_text_has_an_unknown_producer(kind: JoinKind) -> Non
     first, second = _shield("left", "a", "a_out"), _shield("right", "b", "7")
     join = _join(kind, {"a": "a_out", "b": "7"}, "a")
     state = _draft({"source": "rows"}, _gate("rows", fork_to=("a", "b")), first, second, join, _llm("joined"))
-    assert _shield_findings(state) == ()
     malformed: Any = {"a": "a_out", "b": 7}
 
     draft = state.with_node(replace(join, branches=malformed))

@@ -7590,7 +7590,11 @@ class SessionServiceImpl:
                     try:
                         row = conn.execute(select(table).where(table.c.session_id == sid, table.c.id == str(expected_id))).one()
                         current = state_from_committed_record(self._row_to_state_record(row))
-                        left = _decisions_left_out((current,), state, build_output_stream_graph(state.nodes, state.sources))
+                        left = _decisions_left_out(
+                            ((current, build_output_stream_graph(current.nodes, current.sources)),),
+                            state,
+                            build_output_stream_graph(state.nodes, state.sources),
+                        )
                         displaced = _answers_displaced_by_reset(current, state)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                         data = self._with_owed_decisions_of_head(conn, sid, data)

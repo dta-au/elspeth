@@ -558,6 +558,20 @@ def producers_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[NodeSpec |
     return tuple(ways) or (None,)
 
 
+def sources_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[str, ...]:
+    """Name direct sources at their first step, counting a queue's sources only at the queue."""
+    streams = (node.id,) if node.node_type == "queue" else tuple(s for s in _node_input_streams(node) if s not in graph.queue_predecessors)
+    return tuple(sorted({name for stream in streams if stream in graph.sources_by_stream for name in graph.sources_by_stream[stream]}))
+
+
+def declared_control_scan_scopes(node: NodeSpec) -> Literal["all"] | tuple[str, ...]:
+    """For display only, distinguish all fields from a list containing the name 'all'."""
+    if "fields" in node.options and node.options["fields"] == "all":
+        return "all"
+    fields = _declared_scan_scopes(node.options)
+    return tuple(sorted(fields)) if all(field.strip() for field in fields) else ()
+
+
 def _ways_past_the_control(
     node: NodeSpec, graph: OutputStreamGraph, capability: PluginCapability
 ) -> tuple[tuple[tuple[str, str], ...], bool]:
