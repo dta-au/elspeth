@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.errors import FrameworkBugError, SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode
@@ -140,7 +140,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:fc41bcb3b259cf7f"
+    source_file_hash: str | None = "sha256:faa4035bafc15b56"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -476,7 +476,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
                     reason = f"JSON encoding ({self._encoding}) failed: UnicodeEncodeError"
                     if current_member is None:
                         raise ValueError(f"Predecessor JSON snapshot is incompatible: {reason}") from None
-                    self._divert_row(original, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(original, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
@@ -486,7 +486,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
                     reason = f"JSON serialization failed: {type(exc).__name__}"
                     if current_member is None:
                         raise ValueError(f"Predecessor JSON snapshot is incompatible: {reason}") from None
-                    self._divert_row(original, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(original, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue

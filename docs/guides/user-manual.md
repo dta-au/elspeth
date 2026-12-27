@@ -194,6 +194,33 @@ that were not read to their end, with `source_name` and `reason`. The result of 
 `rows_quarantined` and `rows_sent_to_fallback` too, and the discarded records as
 `rows_discarded_by_source`.
 
+The **Rows not completed** section groups failed results by step or output and
+reason, then lists the first five in source order. For example, if output
+`checked_numbers` discards a row because it needs an integer, the report says
+`at output checked_numbers — A value had the wrong type.`
+When a batch or collector leaves a row out of its result, the report uses
+`step_omitted_row` and names the step, or shows `unknown` if the audit record
+cannot identify it. The row still counts as quarantined.
+
+In JSON, `execution_result` and the `result` of `resume` report the same
+`rows_failed` and `rows_not_completed_total`. The counts in
+`rows_not_completed_by_reason` cover the whole run. Each entry in
+`rows_not_completed` identifies a row by `row_id`, zero-based
+`source_row_index` and `token_id`. Both lists include `node_id` and a
+`reason` code. For output failures they also include the settings name in
+`output_name` and an explanation in `reason_text`. If only a digest of the
+refusal survives an interruption, recovery records `output_rejected`.
+Neither list includes row values or exception text.
+Outputs record `output_type_mismatch`, `output_missing_field` or
+`output_schema_mismatch` in that order of priority for schema errors, and
+`output_encoding_failed`, `output_constraint_failed` or `output_rejected`
+for encoding failures, database constraints or other refusals.
+
+Retries and resume count each failed result once. The `interrupted` event
+lists failures recorded so far and counts unfinished work separately in
+`rows_waiting_for_resume`. If failure details cannot be read, check
+`rows_not_completed_error` before interpreting an empty or absent list.
+
 Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
 events both carry `run_id` — or query the most recent run with

@@ -32,6 +32,7 @@ import elspeth.contracts.errors as contract_errors
 from elspeth.cli import _close_orchestrator_resources, app, bootstrap_and_run
 from elspeth.contracts import RunStatus
 from elspeth.contracts.run_result import RunResult
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from tests.unit.cli.test_signed_export_fresh_preflight import _export_settings
 
@@ -194,7 +195,7 @@ def test_interactive_pipeline_failure_is_not_masked_by_db_close_failure():
     with _patched_interactive_execution(db, ValueError("pipeline failed")), pytest.raises(ValueError, match="pipeline failed"):
         _execute_pipeline_with_instances(
             _interactive_config(),
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -208,7 +209,7 @@ def test_interactive_success_propagates_db_close_failure():
     with _patched_interactive_execution(db, run_result), pytest.raises(RuntimeError, match="close failed"):
         _execute_pipeline_with_instances(
             _interactive_config(),
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -231,7 +232,7 @@ def test_cli_runtime_threads_audit_export_store_resources_to_orchestrator() -> N
     ):
         _execute_pipeline_with_instances(
             config,
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -250,7 +251,7 @@ def test_cli_runtime_requires_the_landscape_export_contract() -> None:
     with _patched_interactive_execution(db, run_result), pytest.raises(AttributeError, match="export"):
         _execute_pipeline_with_instances(
             config,
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 

@@ -46,10 +46,8 @@ _REVIEWED = {
     _ERROR_REPO + "get_transform_errors_for_run": (_ERRORS,),
     "core/landscape/model_loaders.py:NodeStateLoader.load": ("row.error_json", "row.error_json"),
     "core/landscape/model_loaders.py:TransformErrorLoader.load": ("row.error_details_json",),
-    "core/landscape/terminal_transform_failures.py:deciding_transform_errors": (
-        "errors.c.error_details_json",
-        "ranked.c.error_details_json",
-    ),
+    "core/landscape/terminal_transform_failures.py:_ranked_errors": ("errors.c.error_details_json",),
+    "core/landscape/terminal_transform_failures.py:deciding_transform_errors": ("ranked.c.error_details_json",),
     _STATE_REPO + "record_failed_source_quarantine_state_on": (_STATES,),
     _STATE_REPO + "validate_existing_source_completed_node_state_on": (_STATES,),
     # Compares the exact recorded bytes with the work item's own message.
@@ -62,6 +60,7 @@ _REVIEWED = {
     # Collector holds compare exact expected bytes. Failure holds use a separate parser.
     "core/landscape/collector_success.py:validate_collector_on": (_STATES, "row.error_json"),
     "core/landscape/scheduler/collector_residual.py:_member_evidence": (_STATES, _STATES, "hold.error_json"),
+    "core/landscape/completion_failures.py:_doubtful_reason": ("read_node_error(text)",),
     "core/landscape/terminal_transform_failures.py:deciding_collector_group_failures": (_NODE, "row.error_json"),
     _RESTORE + "get_recorded_collector_group_failures": (_NODE, "row.error_json"),
     "core/landscape/collector_group_failure_holds.py:parse_collector_group_failure_hold": ("read_node_error(error_json)",),
@@ -193,6 +192,9 @@ _REVIEWED = {
         "record.error_details_json",
         "read_transform_verdict(record.error_details_json)",
     ),
+    # CLI completion groups terminal failures by validated transform verdict or closed output refusal kind.
+    "core/landscape/completion_failures.py:_transform_reason": ("read_transform_verdict(text)",),
+    "core/landscape/completion_failures.py:_failures": ("deciding.c.error_details_json", "states.c.error_json"),
     "web/execution/diagnostics.py:load_run_diagnostics_from_db": (
         _NODE,
         _NODE,

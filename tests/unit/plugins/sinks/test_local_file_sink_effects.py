@@ -132,6 +132,11 @@ def test_local_effect_plans_persist_exact_diversion_attribution(tmp_path: Path, 
     assert plan.safe_evidence["accepted_ordinals"] == (0,)
     assert plan.safe_evidence["diverted_ordinals"] == (1,)
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(configured)
+    [refused] = configured._get_diversions()
+    if isinstance(configured, TextSink):
+        assert (refused.kind.value, refused.type_fields) == ("output_type_mismatch", ("message",))
+    else:
+        assert refused.kind.value == "output_schema_mismatch"
 
     configured.commit_effect(plan, _CTX)
     recovered = configured.reconcile_effect(plan, _CTX)
@@ -165,6 +170,7 @@ def test_multiline_value_diverts_every_row_into_a_virtual_zero_byte_descriptor(t
 
     diversion = sink._get_diversions()[0]
     assert diversion.reason == "Text values cannot contain CR or LF record separators"
+    assert diversion.kind.value == "output_schema_mismatch"
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
 
 
@@ -190,6 +196,7 @@ def test_json_effect_plan_persists_exact_diversion_attribution(
     assert plan.safe_evidence["accepted_ordinals"] == (0,)
     assert plan.safe_evidence["diverted_ordinals"] == (1,)
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
+    assert sink._get_diversions()[0].kind.value == "output_encoding_failed"
 
 
 def test_json_effect_diverts_a_row_that_cannot_be_encoded(
@@ -224,6 +231,7 @@ def test_json_effect_diverts_a_row_that_cannot_be_encoded(
     assert _stage_path(plan).read_bytes() == b'{"id": 1}\n'
     # Value-free: the codec's own text quotes the character it could not encode.
     assert sink._get_diversions()[0].reason == "JSON encoding (utf-8) failed: UnicodeEncodeError"
+    assert sink._get_diversions()[0].kind.value == "output_encoding_failed"
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
 
 

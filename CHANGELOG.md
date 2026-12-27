@@ -880,6 +880,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - A failed run with the audit export enabled exits with code 2, as other failed runs do. It exited with code 4 and named the
   export as the fault. A failed run is not exported, because it can still be resumed.
 - With PostgreSQL, a source row whose field names cannot be normalized goes to quarantine or discard and the run continues.
+- The CLI now names the output that refused a row and explains why. The failure report counts every failed result once and distinguishes rows omitted by a batch or collector from source validation failures. Outputs record a reason code so changing the message cannot change the report.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

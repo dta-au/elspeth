@@ -192,11 +192,25 @@ def test_each_refusal_is_recorded_once_and_the_resumed_run_can_be_repeated(
     settings_of_uncut = _prepare(uncut, kind)
     expected = runner.invoke(app, ["run", "--settings", str(settings_of_uncut), "--execute", "--format", "json"])
     uncut_id = json.loads(expected.output.strip().splitlines()[-1])["run_id"]
-    words = {str(error["exception"]) for _status_, error, _routes in _refusals(uncut, uncut_id)}
+    live = _refusals(uncut, uncut_id)
+    words = {str(error["exception"]) for _status_, error, _routes in live}
+    kinds: dict[str, str] = {}
+    for _, error, _ in live:
+        context = error["context"]
+        assert isinstance(context, dict)
+        kinds[context["diversion_reason_hash"]] = context["diversion_kind"]
+    assert set(kinds.values()) == {"output_encoding_failed", "output_schema_mismatch"}
     assert len(words) == 2
     root = tmp_path / "cut"
     settings = _prepare(root, kind)
     run_id = _die(root, settings, point=point, nth=_FALLBACK_WRITE[kind] if nth is None else nth)
+    closed: set[str] = set()
+    for status, error, _ in _refusals(root, run_id):
+        if status == "failed":
+            context = error["context"]
+            assert isinstance(context, dict)
+            closed.add(context["diversion_reason_hash"])
+    assert len(closed) == with_words
 
     resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
 
@@ -209,8 +223,14 @@ def test_each_refusal_is_recorded_once_and_the_resumed_run_can_be_repeated(
     # What the dead process had not recorded yet is known by its hash alone.
     assert sum(text in words for text in recorded) == with_words
     hashes = {stable_hash({"diversion_reason": text}) for text in words}
-    assert {error["context"]["diversion_reason_hash"] for _status_, error, _routes in refusals} == hashes
+    assert set(kinds) == hashes
     assert set(recorded) <= words | {f"effect-diversion:{digest}" for digest in hashes}
+    resumed_kinds: dict[str, str] = {}
+    for _, error, _ in refusals:
+        context = error["context"]
+        assert isinstance(context, dict)
+        resumed_kinds[context["diversion_reason_hash"]] = context["diversion_kind"]
+    assert resumed_kinds == {digest: kinds[digest] if digest in closed else "output_rejected" for digest in hashes}
 
     written = {path.name: path.read_bytes() for path in root.iterdir() if path.suffix in (".csv", ".jsonl")}
     config = yaml.safe_load(settings.read_text(encoding="utf-8"))
@@ -280,7 +300,8 @@ def test_a_recorded_reason_that_contradicts_the_write_is_refused_on_resume(tmp_p
             state_id, text = conn.execute(
                 select(states.state_id, states.error_json).where(states.node_id.like("sink_bad_%"), states.status == "failed").limit(1)
             ).one()
-            error = json.loads(text) | {"context": {"diversion_reason_hash": "0" * 64}}
+            error = json.loads(text)
+            error["context"]["diversion_reason_hash"] = "0" * 64
             conn.execute(update(node_states_table).where(states.state_id == state_id).values(error_json=json.dumps(error)))
     finally:
         db.close()

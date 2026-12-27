@@ -47,7 +47,7 @@ from elspeth.contracts import (
     PluginSchema,
     SourceRow,
 )
-from elspeth.contracts.diversion import RowDiversion, SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, RowDiversion, SinkWriteResult
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.field_spelling import FieldMappingKeys, SourceFieldRenames, normalized_field_name_or_empty
 from elspeth.contracts.plugin_capabilities import (
@@ -2499,7 +2499,15 @@ class BaseSink(ABC, SinkEffectContract):
 
     # === Diversion Infrastructure ===
 
-    def _divert_row(self, row_data: dict[str, Any], *, row_index: int, reason: str) -> None:
+    def _divert_row(
+        self,
+        row_data: dict[str, Any],
+        *,
+        row_index: int,
+        reason: str,
+        kind: OutputRefusalKind = OutputRefusalKind.REJECTED,
+        type_fields: tuple[str, ...] = (),
+    ) -> None:
         """Record a row diversion during write().
 
         Called by concrete sinks when an individual row fails at the
@@ -2512,6 +2520,8 @@ class BaseSink(ABC, SinkEffectContract):
             row_data: The row dict that couldn't be written.
             row_index: Index in the original batch (for token correlation).
             reason: Human-readable reason for the diversion.
+            kind: Closed category for the completion report.
+            type_fields: Normalized names of fields with type errors.
 
         Raises:
             FrameworkBugError: If _on_write_failure has not been set
@@ -2523,12 +2533,18 @@ class BaseSink(ABC, SinkEffectContract):
                 f"is not set. Configure on_write_failure in pipeline YAML or "
                 f"re-raise the exception to crash the pipeline."
             )
-        self._diversion_log.append(RowDiversion(row_index=row_index, reason=reason, row_data=row_data))
+        self._diversion_log.append(RowDiversion(row_index=row_index, reason=reason, row_data=row_data, kind=kind, type_fields=type_fields))
 
     def _log_diversions(self, diversions: Sequence[RowDiversion]) -> None:
         """Log rows refused before the sink saw them, each as if the sink refused it itself."""
         for diversion in diversions:
-            self._divert_row(dict(diversion.row_data), row_index=diversion.row_index, reason=diversion.reason)
+            self._divert_row(
+                dict(diversion.row_data),
+                row_index=diversion.row_index,
+                reason=diversion.reason,
+                kind=diversion.kind,
+                type_fields=diversion.type_fields,
+            )
 
     def _reset_diversion_log(self) -> None:
         """Clear the diversion log. Called by SinkExecutor before each write()."""

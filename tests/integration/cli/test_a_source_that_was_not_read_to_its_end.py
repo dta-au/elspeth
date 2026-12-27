@@ -358,7 +358,7 @@ def test_a_repeated_run_stops_at_the_same_place(tmp_path: Path, mode: str, rejec
     repeated = _run(_settings(tmp_path, sources, run_mode=mode, replay_from=run_id, concurrency={"max_workers": 1}))
 
     assert (first.exit_code, repeated.exit_code) == (1, 1), repeated.output
-    sentence = _closing_lines(first).split("  source ")[1]
+    sentence = _closing_lines(first).split("  source ")[1].splitlines()[0]
     assert sentence in _closing_lines(repeated)
     assert _query(tmp_path, "SELECT lifecycle_state FROM run_sources") == [("cut_short",)] * 2
 
