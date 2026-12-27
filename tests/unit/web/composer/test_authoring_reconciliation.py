@@ -808,7 +808,7 @@ def test_stale_source_contract_round_trip_remains_blocked_for_review() -> None:
 
 def test_prompt_shield_recommendation_is_removed_when_effective_shield_is_inserted() -> None:
     llm = _node(
-        options={"prompt_template": "Summarise {{ row.text }}", "schema": {"mode": "observed"}},
+        options={"prompt_template": "Summarise {{ row.text }}", "required_input_fields": ["text"], "schema": {"mode": "observed"}},
         input_name="llm_in",
     )
     artifact_hash = pipeline_decision_artifact_hash(llm, state_of(llm), user_term=PROMPT_SHIELD_USER_TERM)

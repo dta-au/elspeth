@@ -882,6 +882,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - To change a structured prompt, edit its parts or replace the whole prompt. Composer refuses a text edit that unchanged parts would overwrite.
 - When you attach a file to an unknown query, Composer lists the available queries and leaves the step unchanged.
 - Composer checks a term definition before showing its review card. Keep template expressions in the prompt.
+- The Composer’s optional prompt-shield recommendation names unchecked prompt fields or the step that changes them.
 - A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
   names the open reviews.
 - The card for a term closes when an edit takes the term out of the prompt.

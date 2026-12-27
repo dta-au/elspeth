@@ -444,28 +444,9 @@ def control_coverage_findings(
             continue
         if capability is PluginCapability.PROMPT_SHIELD:
             input_fields = _llm_input_fields(node)
-            covered = _inputs_prove_control(
-                node,
-                graph,
-                visited=frozenset(),
-                protected_fields=input_fields,
-                enforce_field_scope=True,
-            )
-            if not covered:
-                # Diagnosis is decided HERE, where both field sets are in
-                # hand — never threaded through the recursion, which stays a
-                # pure predicate over coverage. The probe re-asks the SAME
-                # predicate with the field-scope rule switched off, so a
-                # scope-only failure is distinguished from a broken topology
-                # by the credit walk itself rather than by a second, weaker
-                # traversal that could disagree with it.
-                structurally_covered = _inputs_prove_control(
-                    node,
-                    graph,
-                    visited=frozenset(),
-                    protected_fields=input_fields,
-                    enforce_field_scope=False,
-                )
+            if _input_control_gap(node, graph, protected_fields=input_fields, enforce_field_scope=True) is not None:
+                # Only the diagnosis probe ignores the control's field scope.
+                structurally_covered = _input_control_gap(node, graph, protected_fields=input_fields, enforce_field_scope=False) is None
                 # Field sets are named only when a control provably dominates:
                 # every control the scan then finds is a real dominator, so the
                 # message cannot point at an irrelevant one.
@@ -626,7 +607,7 @@ def _upstream_control_scan_scopes(
 ) -> tuple[str, ...] | None:
     """Return the field scopes of the nearest upstream blocking controls.
 
-    DIAGNOSIS ONLY. This never decides coverage — ``_inputs_prove_control``
+    DIAGNOSIS ONLY. This never decides coverage — ``_input_control_gap``
     is the sole credit authority and this walk deliberately ignores the
     field-scope, mapper-translation and overwrite rules that make coverage
     sound. It answers exactly one question for the message: is there a blocking
@@ -876,112 +857,101 @@ def _deterministic_written_fields(node: NodeSpec) -> frozenset[str] | None:
     return frozenset(targets)
 
 
-def _inputs_prove_control(
+@dataclass(frozen=True, slots=True)
+class InputControlGap:
+    """The first input the policy could not prove covered, in the field names at that step."""
+
+    step_id: str | None
+    unchecked_fields: tuple[str, ...] = ()
+    written_fields: tuple[str, ...] = ()
+
+
+def prompt_shield_input_gap(node: NodeSpec, graph: OutputStreamGraph) -> InputControlGap | None:
+    """Use the required control's proof for an advisory without applying enforcement."""
+    return _input_control_gap(node, graph, protected_fields=_llm_input_fields(node), enforce_field_scope=True)
+
+
+def _input_control_gap(
     node: NodeSpec,
     graph: OutputStreamGraph,
     *,
-    visited: frozenset[str],
     protected_fields: _ProtectedFields,
     enforce_field_scope: bool,
-) -> bool:
-    """Prove a blocking input control dominates every way into ``node``.
+) -> InputControlGap | None:
+    """Return None only when a blocking control dominates every way into the step.
 
-    Rows no step has handled are untrusted, so a way without a step proves nothing.
-
-    ``enforce_field_scope=False`` is the DIAGNOSIS PROBE: it asks the same
-    question with the field-scope rule switched off — "does a blocking control
-    dominate this input at all, whatever it scans?" Every
-    structural refusal (external calls, unprovable write sets, unprovable
-    mapper config, cycles, unknown producers) still applies, so a probe answer
-    of True means the topology really is right and only the control's scope is
-    at fault. The probe is never a credit decision: coverage is decided by the
-    call with the real protected set.
+    The diagnosis probe switches off field scope alone. Keep the walk iterative
+    for long drafts. Two branches can reach the same step through different
+    renames, so only reuse a proof for the same fields.
     """
-    return all(
-        way is not None
-        and _producer_proves_input_control(
-            way,
-            graph,
-            visited=visited,
-            protected_fields=protected_fields,
-            enforce_field_scope=enforce_field_scope,
-        )
-        for way in producers_into(node, graph)
-    )
+    active: set[str] = set()
+    proven: set[tuple[int, _ProtectedFields]] = set()
+    stack: list[tuple[NodeSpec | None, _ProtectedFields, bool]] = [
+        (way, protected_fields, False) for way in reversed(producers_into(node, graph))
+    ]
+    while stack:
+        producer, fields, leaving = stack.pop()
+        if producer is None:
+            return InputControlGap(None)
+        # An unfinished draft can contain distinct producers with the same authored id.
+        key = (id(producer), fields)
+        if leaving:
+            active.remove(producer.id)
+            proven.add(key)
+            continue
+        if producer.id in active:
+            return InputControlGap(producer.id)
+        if key in proven:
+            continue
+        match _input_control_step(producer, fields, enforce_field_scope=enforce_field_scope):
+            case InputControlGap() as gap:
+                return gap
+            case None:
+                proven.add(key)
+            case _ProtectedFields() as upstream:
+                active.add(producer.id)
+                stack.append((producer, fields, True))
+                stack.extend((way, upstream, False) for way in reversed(producers_into(producer, graph)))
+    return None
 
 
-def _producer_proves_input_control(
+def _input_control_step(
     producer: NodeSpec,
-    graph: OutputStreamGraph,
-    *,
-    visited: frozenset[str],
     protected_fields: _ProtectedFields,
+    *,
     enforce_field_scope: bool,
-) -> bool:
-    if producer.id in visited:
-        return False
-    visited = visited | {producer.id}
+) -> _ProtectedFields | InputControlGap | None:
+    """Stop at a covering shield (None), report a gap or follow the fields upstream."""
+    fields = protected_fields.fields if protected_fields.provable else frozenset()
     if node_has_blocking_control(
-        producer,
-        PluginCapability.PROMPT_SHIELD,
-        ControlRole.INPUT,
-        protected_fields=(protected_fields.fields if protected_fields.provable else frozenset()) if enforce_field_scope else None,
+        producer, PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, protected_fields=fields if enforce_field_scope else None
     ):
-        return True
-    if producer.node_type in ("queue", "row_union"):
-        return _inputs_prove_control(
-            producer,
-            graph,
-            visited=visited,
-            protected_fields=protected_fields,
-            enforce_field_scope=enforce_field_scope,
-        )
-    if producer.node_type == "gate" and producer.plugin is None:
-        # Config gates route and fork rows without modifying them (GateExecutor
-        # emits output_hash == input_hash and forks children with the parent's
-        # row data verbatim), so a control dominating the gate's single input
-        # dominates every route and fork branch it emits.
-        return _inputs_prove_control(
-            producer,
-            graph,
-            visited=visited,
-            protected_fields=protected_fields,
-            enforce_field_scope=enforce_field_scope,
-        )
+        return None
+    if producer.node_type in ("queue", "row_union") or (producer.node_type == "gate" and producer.plugin is None):
+        # Queues, row unions and config gates route rows without changing them.
+        return protected_fields
     if producer.plugin is None:
-        return False
+        return InputControlGap(producer.id)
     try:
         plugin_cls = get_shared_plugin_manager().get_transform_by_name(producer.plugin)
     except PluginNotFoundError:
-        return False
+        return InputControlGap(producer.id)
     if plugin_cls.determinism is Determinism.EXTERNAL_CALL:
-        return False
+        if node_has_blocking_control(producer, PluginCapability.PROMPT_SHIELD, ControlRole.INPUT):
+            return InputControlGap(producer.id, unchecked_fields=tuple(sorted(fields - _declared_scan_scopes(producer.options))))
+        return InputControlGap(producer.id)
     if producer.plugin != "field_mapper":
         written_fields = _deterministic_written_fields(producer)
-        if (
-            written_fields is None
-            or (not protected_fields.provable and bool(written_fields))
-            or bool(written_fields & protected_fields.fields)
-        ):
-            # A write below the nearest shield replaces scanned content with
-            # unscanned data, so upstream shielding cannot cover it. Unknown
-            # write sets fail closed — including under the diagnosis probe,
-            # which switches off the field-scope rule only.
-            return False
-    translated_fields = _translate_protected_fields_through_mapper(
-        producer,
-        protected_fields.fields,
-        direction="upstream",
-    )
+        if written_fields is None:
+            return InputControlGap(producer.id)
+        changed = written_fields & protected_fields.fields if protected_fields.provable else written_fields
+        if changed:
+            return InputControlGap(producer.id, written_fields=tuple(sorted(changed)))
+        return protected_fields
+    translated_fields = _translate_protected_fields_through_mapper(producer, protected_fields.fields, direction="upstream")
     if translated_fields is None:
-        return False
-    return _inputs_prove_control(
-        producer,
-        graph,
-        visited=visited,
-        protected_fields=_ProtectedFields(translated_fields, protected_fields.provable),
-        enforce_field_scope=enforce_field_scope,
-    )
+        return InputControlGap(producer.id)
+    return _ProtectedFields(translated_fields, protected_fields.provable)
 
 
 def _gate_route_drops(node: NodeSpec, stream: str, graph: OutputStreamGraph, sink_streams: frozenset[str]) -> bool:
