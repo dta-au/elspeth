@@ -911,6 +911,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a later message and under another name. The same holds when it removes a
   prompt shield that had settled the decision.
 - CSV preview reads IDNA files and skips the header check when the sample is too short to decode the column names.
+- CSV preview reports when a gate condition returns a result that matches no configured route.
+- CSV preview checks the selected arm of a constant conditional even when the other arm reads a field of unknown type.
+- Source inspection no longer calls a file binary because the sample ends partway through a character.
+- JSON preview lets a later record use a mapped field name from a rejected record.
 - A CSV file with a batch step that needs numbers is refused only when no row can get through the pipeline. Before, one
   path to the step was enough, also when no row took it.
 - The same holds for a step or output that declares a number for a column that arrives as text.

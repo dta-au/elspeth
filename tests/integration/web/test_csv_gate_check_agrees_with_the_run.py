@@ -87,6 +87,7 @@ async def test_a_correct_gate_runs_whatever_the_form_of_the_file(
 
 
 _ONE_ROW_FAILS = [
+    pytest.param("row['status'] if row['id'] == '3' else row['status'] == 'ok'", b"3,unmatched\n", id="no matching route"),
     pytest.param("row['status'][0] == 'o'", b"3,\n", id="index out of range"),
     pytest.param("1 / len(row['status']) > 0 and row['status'] == 'ok'", b"3,\n", id="division by zero"),
     pytest.param("row['status'] == 'ok' or (row['status'] == 'odd' and row['id'] > 2)", b"3,odd\n", id="text against number"),
@@ -111,6 +112,9 @@ async def test_one_failing_row_does_not_stop_a_gate_that_says_where_such_rows_go
     assert outcome.values("matched", "id") == ["1"]
     assert outcome.values("other", "id") == ["2"]
     assert outcome.values("failed_rows", "id") == ["3"]
+    (warning,) = [item for item in outcome.validation["warnings"] if item["warning_code"] == _MISMATCH]
+    assert warning["component_id"] == "the_gate"
+    assert "on_error" in warning["message"]
 
 
 @pytest.mark.integration

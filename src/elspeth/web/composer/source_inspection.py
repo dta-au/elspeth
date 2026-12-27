@@ -42,10 +42,10 @@ from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.infrastructure.config_base import validate_text_encoding
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
-from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
-from elspeth.plugins.sources.json_source import JSONSourceConfig
+from elspeth.plugins.sources.field_normalization import ExternalHeaderError, resolve_field_names
+from elspeth.plugins.sources.json_source import JSONSource, JSONSourceConfig
 from elspeth.web.blobs.sniff import json_layout
-from elspeth.web.composer.csv_source_sample import can_read_csv_prefix
+from elspeth.web.composer.csv_source_sample import _SampleContext, can_read_csv_prefix
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 
@@ -161,11 +161,11 @@ def inspect_blob_content(
         delimiter = delimiter_for_filename(filename) or ","
         return _inspect_csv(inspected, redacted_identity, byte_range, delimiter=delimiter, sample_truncated=truncated)
     if kind == "jsonl":
-        return _inspect_jsonl(inspected, redacted_identity, byte_range)
+        return _inspect_jsonl(inspected, redacted_identity, byte_range, truncated=truncated)
     if kind == "json":
         return _inspect_json(inspected, redacted_identity, byte_range, truncated=truncated)
     if kind == "text":
-        return _inspect_text(inspected, redacted_identity, byte_range)
+        return _inspect_text(inspected, redacted_identity, byte_range, truncated=truncated)
 
     return SourceInspectionFacts(
         source_kind="unknown",
@@ -174,7 +174,7 @@ def inspect_blob_content(
         sample_row_count=0,
         observed_headers=None,
         inferred_types=None,
-        url_candidates=_url_candidates_from_text(_safe_decode(inspected)),
+        url_candidates=_url_candidates_from_text(_decode_sample(inspected, truncated=truncated)[0]),
         warnings=(
             _JSON_KIND_UNDECIDED
             if _is_named_json(filename, mime_type)
@@ -247,7 +247,7 @@ def inspect_text_source_content(
     identity = _redacted_identity(
         filename=filename, mime_type=mime_type, byte_size=total_size_bytes, blob_id=None, content_hash=content_hash
     )
-    return _inspect_text(inspected, identity, (0, len(inspected)))
+    return _inspect_text(inspected, identity, (0, len(inspected)), truncated=total_size_bytes > len(inspected))
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,28 +400,29 @@ def inspect_json_source_content(
             complete = False
             warnings.append("configured_json_document_parse_failed: bounded sample cannot establish the selected array")
 
-    resolution = None
+    # Let the source publish names only after schema and contract admission.
+    # Read the sampled records directly, without opening the configured path.
+    reader = JSONSource({**config.model_dump(by_alias=True, exclude={"schema_config"}), "schema": config.schema_config})
+    context = _SampleContext(run_id="preview", config={}, node_id="source")
     objects: list[dict[str, Any]] = []
     row_fields: list[tuple[str, ...] | None] = []
-    for record in records:
+    for index, record in enumerate(records):
         if not isinstance(record, dict):
             row_fields.append(None)
             continue
+        row = next(reader._validate_and_yield(record, context, source_row_index=index), None)
+        # Even rejected records supply key evidence for fixed schemas and rebind.
+        # This lookup does not publish any new names.
         try:
-            if resolution is None:
-                resolution = resolve_field_names(
-                    raw_headers=list(record), field_mapping=config.field_mapping, columns=None, require_all_mapping_keys=False
-                )
-            else:
-                new_keys = [key for key in record if key not in resolution.resolution_mapping]
-                if new_keys:
-                    resolution = extend_field_resolution(resolution, raw_headers=new_keys, field_mapping=config.field_mapping)
-            normalized = {resolution.resolution_mapping[key]: value for key, value in record.items()}
+            normalized = reader._normalize_row_keys(record)
         except ExternalHeaderError:
             row_fields.append(None)
             warnings.append("configured_json_field_resolution_failed: sampled record keys cannot be resolved")
             continue
-        objects.append(normalized)
+        if row is not None and not row.is_quarantined:
+            objects.append(normalized)
+        else:
+            warnings.append("The JSON source rejected a sampled record. Check the field names and types against the source schema.")
         row_fields.append(tuple(normalized))
     facts = _facts_from_objects(
         objects=objects,
@@ -476,16 +477,11 @@ def _detect_kind(filename: str, mime_type: str, sample: bytes, *, truncated: boo
     if mime in ("application/x-jsonlines", "application/jsonl") or name.endswith((".jsonl", ".ndjson")):
         return "jsonl"
     if _is_named_json(filename, mime_type):
-        layout = json_layout(_decode_csv_sample(sample)[0], truncated=truncated)
+        layout = json_layout(_decode_sample(sample, truncated=truncated)[0], truncated=truncated)
         return "unknown" if layout is None else "jsonl" if layout == "lines" else "json"
     if mime.startswith("text/") or name.endswith((".txt", ".log", ".md")):
         return "text"
     return "unknown"
-
-
-def _safe_decode(content: bytes) -> str:
-    """Decode bytes as utf-8 with replacement, without a leading byte-order mark, which no source reads as data."""
-    return content.decode("utf-8-sig", errors="replace")
 
 
 # Ordered longest-BOM-first, mirroring ``elspeth.web.blobs.sniff._BOM_CODECS``
@@ -504,25 +500,13 @@ _BOM_CODECS: Final[tuple[tuple[bytes, str], ...]] = (
 )
 
 
-def _decode_csv_sample(sample: bytes) -> tuple[str, str | None]:
-    """Decode CSV sample bytes, honouring a leading byte-order mark.
-
-    The upload sniffer accepts UTF-16/UTF-32/UTF-8-BOM CSV as text/csv via
-    its BOM dispatch table; inspection must decode with the same codec so the
-    observed headers are readable rather than corrupted by the BOM-blind UTF-8
-    path. Returns ``(text, detected_encoding)`` where ``detected_encoding`` is
-    the BOM-declared codec name, or ``None`` when no BOM is present (plain
-    UTF-8 path, unchanged). ``errors="replace"`` preserves the never-raise
-    contract even on a sample truncated mid-codepoint at the 8 KiB boundary.
-    """
+def _decode_sample(sample: bytes, *, truncated: bool) -> tuple[str, str | None]:
+    """Report malformed bytes but leave an unfinished character pending until EOF."""
     for bom, codec in _BOM_CODECS:
         if sample.startswith(bom):
-            # ``utf-8-sig`` consumes its own BOM; the multi-byte codecs do not
-            # see the BOM at all because we strip it off the slice.
-            if codec == "utf-8-sig":
-                return sample.decode("utf-8-sig", errors="replace"), codec
-            return sample[len(bom) :].decode(codec, errors="replace"), codec
-    return _safe_decode(sample), None
+            payload = sample if codec == "utf-8-sig" else sample[len(bom) :]
+            return decode_leading_text(payload, codec, complete=not truncated, errors="replace"), codec
+    return decode_leading_text(sample, "utf-8", complete=not truncated, errors="replace"), None
 
 
 def _redact_url_candidate(raw_url: str) -> str:
@@ -539,7 +523,7 @@ def _redact_url_candidate(raw_url: str) -> str:
     as the prior implementation did — left credentials intact.
 
     Never-raise contract (this runs over arbitrary blob cell content, same as
-    ``_decode_csv_sample``): ``parts.port`` RAISES ``ValueError`` on a
+    ``_decode_sample``): ``parts.port`` RAISES ``ValueError`` on a
     malformed or out-of-range port (``h:99999``, ``h:abc``) — and ``_URL_PATTERN``
     matches those — so the port access is guarded and a bad port is simply
     dropped (host hint preserved) rather than propagated up through inspection.
@@ -633,7 +617,7 @@ def _inspect_csv(
     if skip_rows < 0:
         raise ValueError(f"skip_rows must be non-negative for CSV inspection; got {skip_rows}")
     if encoding is None:
-        text, bom_encoding = _decode_csv_sample(sample)
+        text, bom_encoding = _decode_sample(sample, truncated=sample_truncated)
     else:
         codec = validate_text_encoding(encoding)
         if not can_read_csv_prefix(codec, cut=sample_truncated):
@@ -924,8 +908,10 @@ def _inspect_jsonl(
     sample: bytes,
     redacted_identity: dict[str, str],
     byte_range: tuple[int, int],
+    *,
+    truncated: bool,
 ) -> SourceInspectionFacts:
-    text = _safe_decode(sample)
+    text, _ = _decode_sample(sample, truncated=truncated)
     objects: list[dict[str, Any]] = []
     warnings: list[str] = []
     decode_replacements = _count_replacement_chars(text)
@@ -934,9 +920,11 @@ def _inspect_jsonl(
             f"binary_or_non_utf8_content: {decode_replacements} replacement char(s) introduced while decoding sample bytes — declare encoding explicitly or treat as binary"
         )
     parse_failures = 0
-    for i, raw_line in enumerate(text.splitlines()):
+    for i, raw_line in enumerate(text.splitlines(keepends=True)):
         if i >= _MAX_ROWS:
             break
+        if truncated and not raw_line.endswith(("\n", "\r")):
+            continue
         line = raw_line.strip()
         if not line:
             continue
@@ -969,7 +957,7 @@ def _inspect_json(
     *,
     truncated: bool,
 ) -> SourceInspectionFacts:
-    text = _safe_decode(sample)
+    text, _ = _decode_sample(sample, truncated=truncated)
     warnings: list[str] = []
     decode_replacements = _count_replacement_chars(text)
     if decode_replacements:
@@ -1128,8 +1116,10 @@ def _inspect_text(
     sample: bytes,
     redacted_identity: dict[str, str],
     byte_range: tuple[int, int],
+    *,
+    truncated: bool,
 ) -> SourceInspectionFacts:
-    text = _safe_decode(sample)
+    text, _ = _decode_sample(sample, truncated=truncated)
     raw_lines = text.splitlines()
     non_blank_lines = [line for line in raw_lines if line.strip()]
     blank_dropped = len(raw_lines) - len(non_blank_lines)

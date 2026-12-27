@@ -253,6 +253,9 @@ class ProofEvidence(_ResponseRecord):
         elif self.blob_id is None or self.source_name is None:
             raise FrameworkBugError("Missing blob proof attribution")
         for name in self.model_fields_set - {"field", "plugin"}:
+            if name == "sample_row_index" and self.node_id is not None and self.fields is not None:
+                # A gate warning can follow from the expression alone, without a sampled row.
+                continue
             if self.__dict__[name] is None:
                 raise FrameworkBugError("Unexpected null proof evidence")
         return self

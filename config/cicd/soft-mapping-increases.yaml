@@ -14,6 +14,24 @@ scope:
   - src/elspeth/web/shareable_reviews/
   - src/elspeth/contracts/composer
 reasons:
+  - file: src/elspeth/web/composer/state_comparison.py
+    context: same_value
+    position: param:old
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The previous draft value can be any JSON scalar or container at any depth.
+      The comparison checks concrete types to distinguish booleans from numbers.
+  - file: src/elspeth/web/composer/state_comparison.py
+    context: same_value
+    position: param:new
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The replacement draft value can have a different JSON type from the previous
+      value. The comparison descends only into pairs of dictionaries or lists.
   - file: src/elspeth/web/composer/state.py
     context: llm_common_prompt_supplied
     position: param:options

@@ -15,6 +15,7 @@ from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.composer.csv_source_sample import sample_csv_source
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import generation
+from elspeth.web.composer.tools._generation_responses import ProofDiagnostic
 
 _BLOB_ID = "11111111-1111-4111-8111-111111111111"
 _MISMATCH = "gate_expression_type_mismatch_against_source_schema"
@@ -404,6 +405,40 @@ def test_a_condition_that_holds_for_every_row_gives_no_finding() -> None:
     assert _found(_ONE_BAD_ROW, _gate("row['status'] == 'ok'")) == []
 
 
+@pytest.mark.parametrize(
+    ("condition", "severity", "index"),
+    [
+        ("row.get('typo')", "blocking", 0),
+        ("row['status'] if False else None", "blocking", 0),
+        ("'other'", "blocking", 0),
+        ("'other' if True else 'true'", "blocking", 0),
+        ("row['status'] + '!'", "blocking", 0),
+        ("'!' + row['status']", "blocking", 0),
+        ("row['status'] + 'e'", "warning", 0),
+        ("len(row['status'])", "warning", 0),
+        ("row['status']", "warning", 1),
+    ],
+)
+def test_gate_result_must_name_a_configured_route(condition: str, severity: str, index: int) -> None:
+    content = b"id,status\n1,true\n2,unlisted_value\n"
+    (found,) = _diagnostics(content, _gate(condition))
+    assert (found["severity"], found["evidence_locator"]["sample_row_index"]) == (severity, index)
+    assert "no configured route" in found["message"]
+    assert ("on_error" in found["message"]) is (severity == "warning")
+    assert "routes" in found["suggested_repair"]
+    assert "unlisted_value" not in str(found)
+    named = replace(_gate("row['status']"), routes={"true": "out", "unlisted_value": "out"})
+    assert _found(content, named) == []
+
+
+def test_a_label_outside_the_sample_could_still_match() -> None:
+    content = _LONGER_THAN_THE_SAMPLE + b"2,true\n"
+    (found,) = _diagnostics(content, _gate("row['status']"))
+    assert found["severity"] == "warning"
+    assert "every sampled row" in found["message"]
+    assert "does not stop the run" in found["message"]
+
+
 @pytest.mark.parametrize("content", [b"id,status\n1,ok\n2,ok\n", _LONGER_THAN_THE_SAMPLE])
 def test_division_by_zero_on_every_sampled_row_is_a_warning(content: bytes) -> None:
     assert _found(content, _gate("1 / (len(row['status']) - 2) > 0")) == [("the_gate", "warning")]
@@ -585,6 +620,23 @@ def test_rewriting_another_operand_keeps_a_proven_type_failure_as_a_warning(guar
     assert verdict("id", "int") == []
     assert verdict("status", "str") == [("the_gate", "warning")]
     assert verdict("status2", "str") == [("the_gate", "blocking")]
+
+
+@pytest.mark.parametrize("test", ["True", "False"])
+def test_a_constant_conditional_checks_only_the_selected_arm(test: str) -> None:
+    step = _transform(
+        "value_transform", {"schema": {"mode": "observed"}, "operations": [{"target": "size", "expression": "len(row['id'])"}]}
+    )
+    bad, other = "row['amount'] > 10", "row['size'] > 0"
+    left, right = (bad, other) if test == "True" else (other, bad)
+    content = b"id,amount\na,foo\nb,bar\n"
+    selected = _gate(f"{left} if {test} else {right}", reads="after")
+    (finding,) = [item for item in _request(*_source_and_blob(content, step, selected)) if item["code"] == _MISMATCH]
+    diagnostic = ProofDiagnostic.model_validate(finding)
+    assert diagnostic.severity == "warning"
+    assert diagnostic.evidence_locator.field == "amount"
+    assert diagnostic.evidence_locator.sample_row_index is None
+    assert _found(content, step, _gate(f"{right} if {test} else {left}", reads="after")) == []
 
 
 def test_a_step_that_cannot_be_built_proves_nothing() -> None:

@@ -3206,6 +3206,9 @@ def _always_evaluated(node: ast.AST) -> Iterator[ast.AST]:
     match node:
         case ast.BoolOp(values=[first, *_]):
             yield from _always_evaluated(first)
+        case ast.IfExp(test=ast.Constant(value=value) as test, body=body, orelse=otherwise):
+            yield from _always_evaluated(test)
+            yield from _always_evaluated(body if value else otherwise)
         case ast.IfExp(test=test):
             yield from _always_evaluated(test)
         case ast.Compare(left=left, comparators=[right, *_]):
@@ -3255,12 +3258,15 @@ def _is_number(node: ast.expr) -> bool:
             return False
 
 
+type _GateFailureKind = ExpressionEvaluationKind | Literal["no_route"]
+
+
 @dataclass(frozen=True, slots=True)
 class _GateSampleFailure:
-    """A sampled row on which a gate's condition could not be evaluated."""
+    """A sampled row whose condition failed to produce a route."""
 
     row_index: int
-    kind: ExpressionEvaluationKind
+    kind: _GateFailureKind
 
 
 class _GateProbe:
@@ -3287,6 +3293,27 @@ class _GateProbe:
         return self.results[row]
 
 
+def _route_failure_is_certain(result: ast.expr, gate: NodeSpec, row: PipelineRow, walks: _ProofWalks, source_name: str) -> bool:
+    """Prove that a sampled route miss must recur for every row at this gate."""
+    match result:
+        case ast.IfExp(test=ast.Constant(value=value), body=body, orelse=otherwise):
+            return _route_failure_is_certain(body if value else otherwise, gate, row, walks, source_name)
+        case ast.Constant():
+            return True
+        case ast.Call() if (key := _row_field_name(result)) is not None and key not in row:
+            return _source_field_reaches_connection_without_type_change(
+                walks, gate.input, source_name=source_name, field_name=key, proof="absent"
+            )
+        case ast.BinOp(op=ast.Add(), left=ast.Constant(value=str() as prefix)):
+            walks.budget.visit(len(gate.routes or ()))
+            return not any(label.startswith(prefix) for label in gate.routes or ())
+        case ast.BinOp(op=ast.Add(), right=ast.Constant(value=str() as suffix)):
+            walks.budget.visit(len(gate.routes or ()))
+            return not any(label.endswith(suffix) for label in gate.routes or ())
+        case _:
+            return False
+
+
 def _gate_expression_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
@@ -3295,7 +3322,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
     blob_id: str,
     rows: tuple[PipelineRow, ...],
 ) -> list[Mapping[str, Any]]:
-    """Block only conditions that cannot be evaluated for any row at the gate."""
+    """Block only conditions that cannot route any row at the gate."""
     diagnostics: list[Mapping[str, Any]] = []
     for node in state.nodes:
         condition = node.condition
@@ -3348,11 +3375,17 @@ def _gate_expression_type_diagnostics_for_observed_csv(
             )
             continue
         failures: list[_GateSampleFailure] = []
-        for row_index, row in enumerate(rows if can_sample else ()):
+        # An empty field list may also mean a computed lookup. Only a complete
+        # enumeration proves the result independent of the row.
+        independent = not fields and not probe.amplifies and probe.parser.static_field_reads().complete
+        sample = rows if can_sample else rows[:1] if independent else ()
+        for row_index, row in enumerate(sample):
             try:
-                _, failure = probe.evaluate(row)
+                label, failure = probe.evaluate(row)
                 if failure is not None:
                     failures.append(_GateSampleFailure(row_index=row_index, kind=failure))
+                elif _configured_gate_target(node, label) is None:
+                    failures.append(_GateSampleFailure(row_index=row_index, kind="no_route"))
             except MemoryError:
                 # Belt-and-braces behind the amplification predicate: a
                 # resource event must not receive the schema-typing repair.
@@ -3383,12 +3416,13 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 )
                 break
         else:
-            if can_sample and not failures:
+            if sample and not failures:
                 continue
+            tree = ast.parse(condition, mode="eval")
             blocker = next(
                 (
                     (name, kind)
-                    for name, kind in _fields_that_prevent_evaluation(ast.parse(condition, mode="eval"), rows[0])
+                    for name, kind in _fields_that_prevent_evaluation(tree, rows[0])
                     if name is None
                     or all(
                         _source_field_reaches_connection_without_type_change(
@@ -3404,6 +3438,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 None,
             )
             reported_fields: tuple[str, ...]
+            kind: _GateFailureKind
             if blocker is not None:
                 # A finding explains the field that proves it, not the first error of the sample.
                 name, kind = blocker
@@ -3413,6 +3448,8 @@ def _gate_expression_type_diagnostics_for_observed_csv(
             else:
                 continue
             blocking = can_sample and blocker is not None
+            if kind == "no_route":
+                blocking = independent or _route_failure_is_certain(tree.body, node, rows[0], walks, source_name)
             failed_index = failures[0].row_index if failures else None
             row = rows[failed_index] if failed_index is not None else rows[0]
             message, suggested_repair = _gate_failure_text_with_verdict(
@@ -3446,7 +3483,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
 
 
 def _gate_failure_text_with_verdict(
-    kind: ExpressionEvaluationKind,
+    kind: _GateFailureKind,
     *,
     node_id: str,
     condition: str,
@@ -3455,6 +3492,18 @@ def _gate_failure_text_with_verdict(
     blocking: bool,
     every_sampled_row_fails: bool,
 ) -> tuple[str, str]:
+    if kind == "no_route":
+        if blocking:
+            message = f"Gate '{node_id}' can match no configured route. No row gets through the gate."
+        else:
+            message = f"Gate '{node_id}' matched no configured route for a sampled row. "
+            if every_sampled_row_fails:
+                message += "The condition failed on every sampled row. Other rows may still match. "
+            message += "A row that reaches the gate with an unmatched result leaves through on_error. This does not stop the run."
+        return (
+            message,
+            "Check the field names and make the condition return a label in routes, or a boolean with matching true and false routes. Then preview again.",
+        )
     message, repair = _gate_evaluation_failure_text(kind, node_id=node_id, condition=condition, field=field, absent_fields=absent_fields)
     if blocking:
         message += " This condition cannot be evaluated for any row of the source, so no row gets through the gate."
@@ -3994,6 +4043,11 @@ def _all_gate_targets(gate: NodeSpec) -> tuple[str, ...]:
     return tuple(target for target in routes if target != "fork") + (tuple(gate.fork_to or ()) if "fork" in routes else ())
 
 
+def _configured_gate_target(gate: NodeSpec, label: str | None) -> str | None:
+    routes = gate.routes
+    return routes[label] if routes is not None and label is not None and label in routes else None
+
+
 def _gate_targets(gate: NodeSpec, row: PipelineRow, probe: _GateProbe) -> tuple[str, ...] | None:
     """The connections the gate sends the row to, none when the row fails its condition, and None when that is not known."""
     if probe.amplifies:
@@ -4004,11 +4058,11 @@ def _gate_targets(gate: NodeSpec, row: PipelineRow, probe: _GateProbe) -> tuple[
         return None
     if failure == "unexpected_error":
         return None
-    routes = gate.routes or {}
-    if type(label) is not str or label not in routes:
+    target = _configured_gate_target(gate, label)
+    if target is None:
         # The gate counts a result that names no route as a failed condition.
         return ()
-    return tuple(gate.fork_to or ()) if routes[label] == "fork" else (routes[label],)
+    return tuple(gate.fork_to or ()) if target == "fork" else (target,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -4208,7 +4262,7 @@ def _compute_proof_diagnostics_for_source(
         # Parse the persisted options inside the same error boundary as the header.
         # Key by the exact options so different readings of one blob stay separate.
         try:
-            csv_key = blob_id, json.dumps(deep_thaw(source.options))
+            csv_key = blob_id, json.dumps(deep_thaw(source.options), sort_keys=True)
             if csv_key not in walks.inspections:
                 walks.inspections[csv_key] = inspect_csv_source_content(
                     content=content,

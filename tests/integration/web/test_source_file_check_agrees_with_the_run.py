@@ -16,6 +16,22 @@ _FILE = b"id,Order Status\n1,ok\n2,late\n"
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_a_rejected_json_record_reserves_no_mapped_name(tmp_path: Path) -> None:
+    outcome = await validate_and_run(
+        tmp_path,
+        b'\xef\xbb\xbf[{"code":1},{"id":2,"colour":"blue"}]',
+        plugin="json",
+        filename="items.json",
+        mime_type="application/json",
+        options={"field_mapping": {"code": "id"}, "schema": {"mode": "observed", "guaranteed_fields": ["colour"]}},
+    )
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202)
+    assert outcome.run is not None and outcome.run["accounting"]["source"]["rows_rejected"] == 1
+    assert outcome.values("rows", "id") == ["2"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("content", "options"),
     [
