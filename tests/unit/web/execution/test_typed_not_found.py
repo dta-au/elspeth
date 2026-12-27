@@ -91,8 +91,8 @@ _REVIEWED_VALUE_ERROR_HANDLERS: tuple[tuple[str, str], ...] = (
     # Ownership read fault -> log, close 1011, re-raise.
     ("create_execution_router.websocket_run_progress", "ValueError"),
     # Seed and idle status projection faults -> log, close 1011, re-raise.
-    ("create_execution_router.websocket_run_progress", "(ValueError, _RunStatusIntegrityError)"),
-    ("create_execution_router.websocket_run_progress", "(ValueError, _RunStatusIntegrityError)"),
+    ("_relay_live_run_progress", "(ValueError, _RunStatusIntegrityError)"),
+    ("_relay_live_run_progress", "(ValueError, _RunStatusIntegrityError)"),
     # Client run id parse only (the try holds nothing else) -> 4004.
     ("_poll_durable_run_progress", "ValueError"),
     # Durable poll internal faults -> log, close 1011, re-raise.

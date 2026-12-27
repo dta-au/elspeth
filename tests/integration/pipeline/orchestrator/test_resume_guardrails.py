@@ -181,7 +181,7 @@ def _create_failed_run(
                     source_node_id=source_node_id,
                     source_name="primary",
                     plugin_name="list_source",
-                    lifecycle_state="loaded",
+                    lifecycle_state="exhausted",
                     config_hash=fake_sha256("resume-guardrails"),
                     schema_json=json.dumps(_ResumeSourceSchema.model_json_schema()),
                     schema_contract_json=audit_record.to_json(),

@@ -26,10 +26,11 @@ import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
 from elspeth.cli_output import machine_document, reserve_stdout
 from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
-from elspeth.config_loading import load_settings
+from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import (
@@ -48,14 +49,14 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadLedgerError, RunTakenOverError
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
-from elspeth.contracts.transform_failures import TransformFailureSummary
+from elspeth.contracts.transform_failures import CompletionReason, CompletionSummary, RowFailure, TransformFailureSummary
 from elspeth.contracts.types import AggregationName
 from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
 from elspeth.core.checkpoint.recovery import NonResumableRunError, check_run_open_to_command_line_resume
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.ids import generate_id
-from elspeth.core.landscape.transform_failure_summary import TRANSFORM_REASON_TEXT, read_transform_failures
+from elspeth.core.landscape.completion_failures import read_completion_failures, reason_text
 from elspeth.core.logging import route_elspeth_logs_to_stderr
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
@@ -857,7 +858,6 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
     from elspeth.core.payload_ledger.inspection import run_is_marked
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
@@ -866,8 +866,12 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     mode = _raw_run_mode_before_secrets(raw_config)
     if mode is not RunMode.LIVE:
         raise ValueError("Replay/verify runs cannot be resumed until mode-aware resume is implemented")
-    raw_landscape = raw_config.get("landscape", {})
-    landscape = LandscapeSettings.model_validate(raw_landscape)
+    if any(
+        name.upper().startswith(("ELSPETH_LANDSCAPE", "ELSPETH_PAYLOAD_STORE")) for name in _parse_raw_secrets_config(raw_config).mapping
+    ):
+        return  # A secret names one of the stores. The resume checks both and the run there, once it is loaded.
+    # The resume itself opens the stores that the variables and the file name together.
+    landscape, payloads = load_store_settings(settings_path)
     if database is not None:
         database_path = Path(database).expanduser().resolve()
         if not database_path.exists():
@@ -877,7 +881,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
         if "${" in landscape.url:
             raise ValueError("Resume requires a literal Landscape URL before secret resolution")
         db_url = landscape.url
-    admit_pipeline_stores(landscape, PayloadStoreSettings.model_validate(raw_config.get("payload_store", {})))
+    admit_pipeline_stores(landscape, payloads)
     try:
         db = LandscapeDB.from_url(
             db_url,
@@ -1512,7 +1516,7 @@ def run(
         raise typer.Exit(1) from None
     except GracefulShutdownError as e:
         _emit_interrupted_from_url(
-            config.landscape.url, passphrase, e, output_format, outputs_without_resume=_outputs_without_resume(execution_sinks)
+            config.landscape.url, passphrase, e, output_format, graph=graph, outputs_without_resume=_outputs_without_resume(execution_sinks)
         )
         raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
     except RunWorkerEvictedError as e:
@@ -2121,28 +2125,41 @@ class _RunCompletion(ExecutionResult, _FailureFields):
     """CLI completion event fields, assembled before the run closes its audit database."""
 
 
-def _completion_failures(db: LandscapeDB, run_id: str, status: RunStatus) -> TransformFailureSummary:
+def _completion_failures(db: LandscapeDB, run_id: str, status: RunStatus) -> CompletionSummary:
     if status not in (RunStatus.COMPLETED_WITH_FAILURES, RunStatus.FAILED, RunStatus.INTERRUPTED):
         return TransformFailureSummary(0, {}, ())
     with db.read_only_connection() as conn:
-        return read_transform_failures(conn, (run_id,), include_routed=True)[run_id]
+        return read_completion_failures(conn, run_id)
 
 
-def _failure_fields(summary: TransformFailureSummary) -> _FailureFields:
+def _output_names(graph: ExecutionGraph | None) -> dict[str, str]:
+    """Use settings names even when several outputs use the same plugin."""
+    return {} if graph is None else {node: name for name, node in graph.get_sink_id_map().items()}
+
+
+def _failure_fields(summary: CompletionSummary, graph: ExecutionGraph | None) -> _FailureFields:
+    outputs = _output_names(graph)
+
+    def cause(node: str, reason: CompletionReason) -> dict[str, str]:
+        fields = {"node_id": node, "reason": reason}
+        if node in outputs:
+            fields["output_name"] = outputs[node]
+            fields["reason_text"] = reason_text(reason)
+        return fields
+
     rows: list[dict[str, str | int]] = [
         {
             "row_id": row.row_id,
             "source_row_index": row.source_row_index,
             "token_id": row.token_id,
-            "node_id": row.node_id,
-            "reason": row.reason,
+            **cause(row.node_id, row.reason),
         }
         for row in summary.rows
     ]
     fields: _FailureFields = {
         "rows_not_completed_total": summary.total,
         "rows_not_completed_by_reason": [
-            {"node_id": node_id, "reason": reason, "count": count} for (node_id, reason), count in sorted(summary.counts.items())
+            {**cause(node_id, reason), "count": count} for (node_id, reason), count in sorted(summary.counts.items())
         ],
         "rows_not_completed": rows,
     }
@@ -2151,19 +2168,27 @@ def _failure_fields(summary: TransformFailureSummary) -> _FailureFields:
     return fields
 
 
-def _echo_incomplete_rows(summary: TransformFailureSummary) -> None:
+def _echo_incomplete_rows(summary: CompletionSummary, graph: ExecutionGraph | None) -> None:
     if summary.error is not None:
         typer.echo(f"\nRows not completed: cannot be listed — {summary.error.message}")
         return
     if not summary.total:
         return
-    unit = "transform failure" if summary.total == 1 else "transform failures"
-    typer.echo(f"\nRows not completed (showing {len(summary.rows)} of {summary.total} {unit})")
+    outputs = _output_names(graph)
+
+    def describe(node: str, reason: CompletionReason) -> str:
+        where = f"output {outputs[node]}" if node in outputs else node
+        return f"at {where} — {reason_text(reason)}"
+
+    unit = ""
+    if all(not isinstance(reason, RowFailure) for _, reason in summary.counts):
+        unit = " transform failure" if summary.total == 1 else " transform failures"
+    typer.echo(f"\nRows not completed (showing {len(summary.rows)} of {summary.total}{unit})")
     for (node_id, reason), count in sorted(summary.counts.items()):
-        typer.echo(f"  {count} at {node_id} — {TRANSFORM_REASON_TEXT[reason]}")
+        typer.echo(f"  {count} {describe(node_id, reason)}")
     typer.echo("  First rows:")
     for row in summary.rows:
-        typer.echo(f"    Source row index {row.source_row_index} ({row.row_id}) at {row.node_id} — {TRANSFORM_REASON_TEXT[row.reason]}")
+        typer.echo(f"    Source row index {row.source_row_index} ({row.row_id}) {describe(row.node_id, row.reason)}")
 
 
 def _emit_interrupted(
@@ -2172,9 +2197,10 @@ def _emit_interrupted(
     output_format: Literal["console", "json"],
     *,
     command: Literal["Pipeline", "Resume"],
+    graph: ExecutionGraph | None = None,
     outputs_without_resume: str | None = None,
 ) -> None:
-    """Report an interrupted run: the rows whose transform failed, and how many rows in work wait for a resume.
+    """Report terminal failures separately from rows waiting for resume.
 
     ``outputs_without_resume`` names the run's outputs that ``elspeth resume``
     refuses. A resume was refused for them before it started, so only a new
@@ -2186,7 +2212,7 @@ def _emit_interrupted(
     from elspeth.core.landscape.scheduler import SchedulerReadModel
 
     # Two reads, each on its own: one that fails does not take the other's answer with it.
-    failures: TransformFailureSummary | Exception
+    failures: CompletionSummary | Exception
     try:
         failures = _completion_failures(db, exc.run_id, RunStatus.INTERRUPTED)
     except Exception as read_error:  # the report must not mask the interrupted exit
@@ -2196,7 +2222,7 @@ def _emit_interrupted(
         _items, rows_waiting = SchedulerReadModel(db.engine).count_work_awaiting_resume(run_id=exc.run_id)
     except Exception:  # as above: the line is left out, the exit code stays
         rows_waiting = None
-    _write_interrupted(exc, output_format, failures, command=command, rows_waiting=rows_waiting)
+    _write_interrupted(exc, output_format, failures, command=command, graph=graph, rows_waiting=rows_waiting)
     # A takeover that a stop ended changed nothing, so what the user knew about this run still holds.
     if output_format == "console" and not (isinstance(exc, RunStartStoppedError) and exc.stage == "takeover"):
         _emit_interrupted_resume_guidance(db, exc.run_id, rows_in_work=rows_waiting, outputs_without_resume=outputs_without_resume)
@@ -2208,6 +2234,7 @@ def _emit_interrupted_from_url(
     exc: GracefulShutdownError,
     output_format: Literal["console", "json"],
     *,
+    graph: ExecutionGraph | None = None,
     outputs_without_resume: str | None = None,
 ) -> None:
     """Report an interrupted ``run``, whose shutdown handler has no open audit database. Never raises."""
@@ -2226,7 +2253,7 @@ def _emit_interrupted_from_url(
             typer.echo(f"Resumability check failed ({type(open_error).__name__}: {open_error}); probe with: elspeth resume {exc.run_id}")
         return
     try:
-        _emit_interrupted(db, exc, output_format, command="Pipeline", outputs_without_resume=outputs_without_resume)
+        _emit_interrupted(db, exc, output_format, command="Pipeline", graph=graph, outputs_without_resume=outputs_without_resume)
     finally:
         _close_landscape_db(db, pending_exc=None)
 
@@ -2234,9 +2261,10 @@ def _emit_interrupted_from_url(
 def _write_interrupted(
     exc: GracefulShutdownError,
     output_format: Literal["console", "json"],
-    failures: TransformFailureSummary | Exception,
+    failures: CompletionSummary | Exception,
     *,
     command: Literal["Pipeline", "Resume"],
+    graph: ExecutionGraph | None = None,
     rows_waiting: int | None = None,
 ) -> None:
     """Write the report. ``rows_waiting`` is None when the count could not be read: it is then left out.
@@ -2252,7 +2280,7 @@ def _write_interrupted(
         if isinstance(failures, Exception):
             fields = {"rows_not_completed_error": {"error_type": type(failures).__name__, "message": unreadable}}
         else:
-            fields = _failure_fields(failures)
+            fields = _failure_fields(failures, graph)
         waiting = {} if rows_waiting is None else {"rows_waiting_for_resume": rows_waiting}
         machine_document().write(
             json.dumps(
@@ -2260,6 +2288,7 @@ def _write_interrupted(
                     "event": "interrupted",
                     "run_id": exc.run_id,
                     "rows_processed": exc.rows_processed,
+                    "rows_failed": exc.rows_failed if isinstance(failures, Exception) else failures.total,
                     **waiting,
                     "message": str(exc),
                     **fields,
@@ -2271,7 +2300,7 @@ def _write_interrupted(
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
-        _echo_incomplete_rows(failures)
+        _echo_incomplete_rows(failures, graph)
 
 
 def _execute_pipeline_with_instances(
@@ -2358,13 +2387,15 @@ def _execute_pipeline_with_instances(
 
             failures = _completion_failures(db, result.run_id, result.status)
             if output_format == "console":
-                _echo_incomplete_rows(failures)
+                _echo_incomplete_rows(failures, graph)
             execution: ExecutionResult = {
                 "run_id": result.run_id,
                 "status": result.status,  # RunStatus enum (str subclass)
                 "rows_processed": result.rows_processed,
+                "rows_failed": result.rows_failed,
+                "sources_cut_short": result.to_dict()["sources_cut_short"],
             }
-            return {**execution, **_failure_fields(failures)}
+            return {**execution, **_failure_fields(failures, graph)}
     finally:
         import sys
 
@@ -3650,7 +3681,9 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_withou
     try:
         gate = check_source_lifecycle_resumable(db, run_id)
         _status, check = check_run_status_resumable(db, run_id)
-        if not check.can_resume:
+        # The process that led this run is the one that asks here.
+        end_not_recorded = check.cause is ResumeRefusalCause.LEADER_LIVE
+        if not check.can_resume and not end_not_recorded:
             return False, f"This run cannot be resumed: {check.reason}"
         version_check = check_run_canonical_version_resumable(db, run_id)
         if not version_check.can_resume:
@@ -3672,6 +3705,11 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_withou
             )
     except Exception as exc:  # guidance must not mask the interrupted exit (see docstring)
         return False, f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}"
+    if end_not_recorded:
+        return True, (
+            "The end of this run could not be recorded. A resume is refused until this process no longer counts as working on the run, "
+            f"at most {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds from now. Then resume with: elspeth resume {run_id} --execute"
+        )
     return True, f"Resume with: elspeth resume {run_id} --execute"
 
 
@@ -4275,7 +4313,7 @@ def resume(
         except PayloadLedgerError:
             raise
         except GracefulShutdownError as e:
-            _emit_interrupted(db, e, output_format, command="Resume")
+            _emit_interrupted(db, e, output_format, command="Resume", graph=execution_graph)
             raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
         except (EmptyResumeStateError, IncompleteSourceResumeError, NonResumableRunError) as e:
             # ADR-025 §3: this catch MUST precede the TIER_1_ERRORS
@@ -4368,9 +4406,10 @@ def resume(
                             "rows_sent_to_fallback": result.rows_sent_to_fallback,
                             "rows_discarded_by_source": discarded_by_source,
                             "collector_groups_failed": result.collector_groups_failed,
+                            "sources_cut_short": result.to_dict()["sources_cut_short"],
                             "status": result.status.value,
                             "exit_code": resume_exit_code,
-                            **_failure_fields(failures),
+                            **_failure_fields(failures, execution_graph),
                         },
                     },
                     indent=2,
@@ -4386,7 +4425,9 @@ def resume(
             typer.echo(f"  Records discarded by the source (not processed): {discarded_by_source}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
-            _echo_incomplete_rows(failures)
+            for cut in result.sources_cut_short:
+                typer.echo(f"  {cut.sentence}")
+            _echo_incomplete_rows(failures, execution_graph)
 
         if resume_exit_code != 0:
             raise typer.Exit(resume_exit_code)

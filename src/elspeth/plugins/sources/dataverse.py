@@ -21,6 +21,7 @@ from pydantic import Field, JsonValue, ValidationError, field_validator, model_v
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import Call, CallStatus, CallType, Determinism, PluginSchema, SourceRow
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
@@ -47,7 +48,6 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     dataverse_request_headers,
     validate_additional_domain,
 )
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.config_base import (
     DataPluginConfig,
     NormalizedFieldMappingOption,
@@ -317,7 +317,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:21d526724ddda9c3"
+    source_file_hash: str | None = "sha256:2f16adb6bcda2aef"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 

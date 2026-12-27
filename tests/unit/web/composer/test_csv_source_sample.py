@@ -9,6 +9,7 @@ only when the blob was actually cut.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from encodings.aliases import aliases
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
 from elspeth.web.composer.state import SourceSpec
@@ -189,6 +191,12 @@ def test_a_rejected_row_that_goes_to_an_output_is_a_row_beyond_the_sample() -> N
     assert not sample.is_every_row
 
 
+def test_a_stop_that_sends_its_last_row_to_an_output_is_beyond_the_sample() -> None:
+    sample = _read(b'id,status\n1,ok\n2,"open\n3,late\n', on_validation_failure="rejected")
+    assert [row["id"] for row in sample.rows] == ["1"]
+    assert not sample.is_every_row
+
+
 def test_max_rows_bound_still_holds() -> None:
     body = "".join(f"O-{i},n,9\n" for i in range(300))
     sample = _read((_HEADER + body).encode(), max_rows=100)
@@ -236,7 +244,7 @@ def test_rows_answer_to_the_runtime_name_and_to_the_header() -> None:
         pytest.param("id,status\n1,ok\n".encode("utf-16"), {"encoding": "utf-16"}, id="utf-16"),
         pytest.param("id,status\n1,café\n".encode("latin-1"), {"encoding": "latin-1"}, id="latin-1"),
         pytest.param(b"id,Order Status\n1,ok\n", {"field_mapping": {"order_status": "state"}}, id="field_mapping"),
-        pytest.param(b"id,status\n1,ok\n2,\xff\n3,late\n", {}, id="undecodable byte ends the file"),
+        pytest.param(b"id,status\n1,ok\n2,\xff\n3,late\n", {}, id="undecodable byte costs its row"),
         pytest.param(b'id,status\n1,ok\n2,"open\n3,late\n', {}, id="unclosed quote ends the file"),
         pytest.param(b"\n\nid,status\n\n1,ok\n\n", {}, id="blank lines"),
         pytest.param(b"", {}, id="empty file"),
@@ -249,11 +257,27 @@ def test_the_sample_of_a_whole_file_is_what_the_source_loads(tmp_path: Path, con
     source = CSVSource({"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": "discard", **options})
     context = make_context(node_id="source")
 
-    loaded = [row.to_pipeline_row() for row in source.load(context) if not row.is_quarantined]
+    loaded: list[PipelineRow] = []
+    with suppress(SourceNotReadToEndError):
+        for row in source.load(context):
+            if not row.is_quarantined:
+                loaded.append(row.to_pipeline_row())
 
     sample = _read(content, options=options)
     assert [(row.to_dict(), row.contract) for row in sample.rows] == [(row.to_dict(), row.contract) for row in loaded]
     assert sample.is_every_row
+
+
+def test_a_codec_that_refuses_the_file_gives_no_sample(tmp_path: Path) -> None:
+    path = tmp_path / "orders.csv"
+    content = "id,status\n1,ok\n".encode("utf-16-le")
+    path.write_bytes(content)
+    options = {"encoding": "utf-16"}
+    source = CSVSource({"path": str(path), "schema": {"mode": "observed"}, "on_validation_failure": "discard", **options})
+    with pytest.raises(SourceNotReadToEndError) as stop:
+        next(source.load(make_context(node_id="source")))
+    assert stop.value.last_row is None
+    assert _read(content, options=options) == CSVSourceSample(rows=(), is_every_row=False)
 
 
 @pytest.mark.parametrize(

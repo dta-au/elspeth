@@ -306,19 +306,43 @@ class PhaseRetryCases:
         store = _store(ledger_db, tmp_path)
         deadline = OperationDeadline(monotonic() + 1.0)
         release = Event()
-        with RunLockWaits(ledger_db.engine, stop=Event()).at_work(), hold_database(ledger_db, release), ThreadPoolExecutor(1) as pool:
+        with (
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=Event()).at_work(),
+            hold_database(ledger_db, release),
+            ThreadPoolExecutor(1) as pool,
+        ):
             pool.submit(lambda: (sleep(2.5), release.set()))
             sealed = store.acquire(_DATA, deadline=deadline)
         # The seal after the wait still had time of its own, and the wait was added to the budget once.
         assert store.read_held(sealed, _KEY) == _DATA
         assert attempt_states(ledger_db) == [PayloadAttemptState.SEALED]
-        assert deadline.end - float(deadline) == pytest.approx(2.5, abs=1.0)
+        # The lock is held for 2.5 s. The last pause before it is seen free is up to 1 s, and the attempt itself
+        # takes its time. A wait counted twice would be 5 s or more.
+        assert 2.4 <= deadline.end - float(deadline) < 4.5
         assert counts.exhausted.added == []
+
+    @pytest.mark.parametrize("way", ["saved", "stop", "limit"])
+    def test_a_step_that_no_longer_waits_is_no_wait_of_the_run(self, ledger_db: LandscapeDB, tmp_path: Path, way: str) -> None:
+        """However the wait ended, and while somebody still has its error."""
+        store = _store(ledger_db, tmp_path)
+        release, stop = Event(), Event()
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop)
+        with waits.at_work(), hold_database(ledger_db, release), ThreadPoolExecutor(1) as pool:
+            if way == "limit":
+                waits.limit()
+            else:
+                pool.submit(lambda: (sleep(1.5), (release if way == "saved" else stop).set()))
+            expected = {"stop": LockWaitStopped, "limit": (PayloadContentionError, PayloadDeadlineError)}.get(way)
+            with nullcontext() if expected is None else pytest.raises(expected):
+                store.acquire(_DATA, deadline=OperationDeadline(monotonic() + 0.5))
+            assert not waits.waiting
+            assert waits.held_since is None
 
     def test_a_stop_ends_the_wait_for_a_held_lock(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _store(ledger_db, tmp_path)
         stop = Event()
-        with RunLockWaits(ledger_db.engine, stop=stop).at_work():
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop)
+        with waits.at_work():
             with hold_database(ledger_db, Event()), ThreadPoolExecutor(1) as pool:
                 pool.submit(lambda: (sleep(1.5), stop.set()))
                 start = monotonic()
@@ -326,12 +350,15 @@ class PhaseRetryCases:
                     store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
                 assert 1.5 <= monotonic() - start < 4
             assert attempt_states(ledger_db) == []
-            # What is written after the stop has its ordinary limit.
-            with hold_database(ledger_db, Event()):
-                start = monotonic()
-                with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
-                    store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
-                assert monotonic() - start < 4
+            # A step that begins after the stop ends the same way. What records the end has its ordinary limit.
+            for ends_as in (LockWaitStopped, (PayloadContentionError, PayloadDeadlineError)):
+                with hold_database(ledger_db, Event()):
+                    start = monotonic()
+                    with pytest.raises(ends_as):
+                        store.acquire(_DATA, deadline=OperationDeadline(start + 0.5))
+                    assert monotonic() - start < 4
+                assert attempt_states(ledger_db) == []
+                waits.limit()
 
     @pytest.mark.parametrize("signals", [1, 2, 3])
     def test_an_interrupt_in_the_pause_ends_the_wait_and_the_next_one_the_process(
@@ -340,7 +367,7 @@ class PhaseRetryCases:
         """The first signal is the stop and raises nothing. Without a stop an interrupt goes on as it came."""
         store = _store(ledger_db, tmp_path)
         stop = Event()
-        waits = RunLockWaits(ledger_db.engine, stop=None)
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=None)
 
         def interrupted(_seconds: float) -> None:
             raise KeyboardInterrupt
@@ -361,14 +388,29 @@ class PhaseRetryCases:
             assert waits.gave_up
             with pytest.raises(LockWaitStopped if signals == 2 else KeyboardInterrupt):
                 if signals == 3:
-                    # It comes in the pause of a write that ends the run.
-                    arbitration.PhaseWaits(ledger_db, OperationDeadline(start + 9), "claim").absorb(PayloadContentionError("held"))
+                    waits.limit()
+                    ending = arbitration.PhaseWaits(ledger_db, OperationDeadline(start + 9), "claim")
+                    # A write that ends the run asks once now, and does not pause.
+                    with pytest.raises(PayloadContentionError, match="held"):
+                        ending.absorb(PayloadContentionError("held"))
+                    # It comes in a pause for another reason.
+                    ending._sleep(0.1)
                 pause.absorb(PayloadContentionError("held"))
         assert monotonic() - start < 20
 
+    def test_a_step_that_begins_after_the_run_gave_up_waiting_ends_as_stopped(self, ledger_db: LandscapeDB) -> None:
+        """An error of its own there would record the stopped run as failed."""
+        stop = Event()
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=None)
+        with waits.at_work(), waits.stopped_by(stop), hold_database(ledger_db, Event()):
+            stop.set()
+            waits.give_up()
+            with pytest.raises(LockWaitStopped):
+                arbitration.PhaseWaits(ledger_db, OperationDeadline(monotonic() + 9), "claim").absorb(PayloadContentionError("held"))
+
     @pytest.mark.parametrize("asked", [True, False], ids=["stopped", "no-stop"])
     def test_a_step_of_the_start_that_begins_after_the_stop_ends_as_stopped(self, ledger_db: LandscapeDB, asked: bool) -> None:
-        """It has its own limit only. Without a stop the same failure keeps its own error."""
+        """Without a stop the same failure keeps its own error."""
         refused: list[OperationalError] = []
 
         def step() -> None:
@@ -376,18 +418,19 @@ class PhaseRetryCases:
             raise refused[-1]
 
         stop = Event()
-        waits = RunLockWaits(ledger_db.engine, stop=stop)
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop)
         with waits.at_work():
             stop.set() if asked else waits.limit()
             with pytest.raises(LockWaitStopped if asked else (PayloadContentionError, OperationalError)) as ended:
                 arbitration.repeat_while_held(ledger_db, step, policy=RunPayloadPolicy(operation_seconds=1.0))
         assert refused
         if asked:
-            assert ended.value.__cause__ is not None
+            # The answer of the database stays with it.
+            assert refused[-1] in (ended.value.__cause__, ended.value.__context__)
 
     def test_a_fixed_deadline_ends_the_wait_beside_a_run_at_work(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store = _store(ledger_db, tmp_path)
-        with RunLockWaits(ledger_db.engine, stop=Event()).at_work(), hold_database(ledger_db, Event()):
+        with RunLockWaits(ledger_db.engine, run_id="a-run", stop=Event()).at_work(), hold_database(ledger_db, Event()):
             start = monotonic()
             with pytest.raises((PayloadContentionError, PayloadDeadlineError)):
                 store.acquire(_DATA, deadline=start + 0.5)
@@ -395,7 +438,7 @@ class PhaseRetryCases:
 
     def test_a_wait_has_its_ordinary_limit_again_when_the_run_ends(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         store = _store(ledger_db, tmp_path)
-        waits = RunLockWaits(ledger_db.engine, stop=Event())
+        waits = RunLockWaits(ledger_db.engine, run_id="a-run", stop=Event())
         with waits.at_work(), hold_database(ledger_db, Event()), ThreadPoolExecutor(1) as pool:
             pool.submit(lambda: (sleep(1.5), waits.limit()))
             start = monotonic()
@@ -412,7 +455,7 @@ class PhaseRetryCases:
             raise PayloadAttemptError("authority lost")
 
         with (
-            RunLockWaits(ledger_db.engine, stop=stop, check_authority=lost).at_work(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop, check_authority=lost).at_work(),
             hold_database(ledger_db, Event()),
             pytest.raises(PayloadAttemptError, match="authority lost"),
         ):
@@ -432,7 +475,7 @@ class PhaseRetryCases:
             raise OperationalError("SELECT 1", None, ConnectionResetError("reply lost"))
 
         with (
-            RunLockWaits(ledger_db.engine, stop=None).at_work() if at_work else nullcontext(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=None).at_work() if at_work else nullcontext(),
             patch.object(arbitration, "transient_reason", return_value=reason),
             patch.object(module, "claim_on", side_effect=always),
             pytest.raises(DBAPIError),
@@ -462,7 +505,7 @@ class PhaseRetryCases:
             raise OperationalError("SELECT 1", None, ConnectionResetError("lost"))
 
         with (
-            RunLockWaits(ledger_db.engine, stop=None).at_work(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=None).at_work(),
             patch.object(arbitration, "transient_reason", return_value=reason),
             patch.object(module, "claim_on", side_effect=loses),
         ):

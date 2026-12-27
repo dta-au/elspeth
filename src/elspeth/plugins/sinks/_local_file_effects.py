@@ -278,7 +278,7 @@ def _snapshot(path: Path) -> _FileSnapshot:
         before = path.stat()
     except FileNotFoundError:
         return _FileSnapshot(False, None, None, None)
-    if not path.is_file():
+    if not stat.S_ISREG(before.st_mode):
         raise LocalFilePreconditionError(f"local effect target is not a regular file: {path}")
     file_id = _stable_file_id(before)
     digest = hashlib.sha256()
@@ -337,6 +337,12 @@ def inspect_local_effect(*, target_path: Path, request: SinkEffectInspectionRequ
     )
 
 
+def target_was_present(inspection: SinkEffectInspection) -> bool:
+    """Whether the inspection found a file at the target. The disk is not asked again."""
+    observed = cast("Mapping[str, object]", inspection.evidence["observed"])
+    return _exact_bool(observed["exists"], "observed.exists")
+
+
 def predecessor_local_path(request: SinkEffectInspectionRequest) -> Path | None:
     """Recover the exact selected path from a prior local-file descriptor."""
     descriptor = request.predecessor_descriptor
@@ -358,7 +364,7 @@ def _inspection_snapshot(inspection: SinkEffectInspection, *, effect_id: str) ->
         raise LocalFilePreconditionError("inspection evidence is bound to a different effect")
     target = _normalize_path(Path(_exact_string(evidence["target_path"], "target_path")))
     observed = cast("Mapping[str, object]", evidence["observed"])
-    exists = _exact_bool(observed["exists"], "observed.exists")
+    exists = target_was_present(inspection)
     snapshot = _FileSnapshot(
         exists=exists,
         content_hash=_optional_string(observed["hash"], "observed.hash"),

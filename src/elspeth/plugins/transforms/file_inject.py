@@ -657,9 +657,10 @@ class FileInject(BaseTransform):
     # ``is_column_naming_config_option`` and so needs no classification here.
     output_naming_config_keys: frozenset[str] = frozenset({"output_field"})
     name = "file_inject"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9b8cbd6ad88d73e1"
+    source_file_hash: str | None = "sha256:21ca83bbae554cb3"
     config_model = FileInjectConfig
     passes_through_input = True
     usage_when_to_use: str = (

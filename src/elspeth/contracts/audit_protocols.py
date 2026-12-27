@@ -23,7 +23,7 @@ from elspeth.contracts import (
     RoutingReason,
     RoutingSpec,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
 from elspeth.contracts.call_data import CallPayload
 from elspeth.contracts.errors import ContractViolation, RecordedReason, TransformErrorReason
 from elspeth.contracts.schema_contract import SchemaContract
@@ -193,7 +193,7 @@ class PluginAuditWriter(Protocol):
         node_id: str | None,
         row_data: Any,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
         contract_violation: ContractViolation | None = None,

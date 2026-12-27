@@ -21,7 +21,7 @@ from elspeth.contracts import (
     ValidationErrorRecord,
     ValidationErrorWithContract,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.safe_validation_errors import escape_validation_error_text
@@ -148,7 +148,7 @@ class ErrorAuditRepository:
         node_id: str | None,
         row_data: Any,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
         coordination_token: CoordinationToken,
@@ -166,7 +166,7 @@ class ErrorAuditRepository:
             node_id: Node where validation failed
             row_data: The row that failed validation (may be non-dict or contain non-finite values)
             error: Error description
-            schema_mode: Schema mode that caught the error ("fixed", "flexible", "observed")
+            schema_mode: Schema mode or source processing stage that rejected the row.
             destination: Where row was routed ("discard" or sink name)
             contract_violation: Optional contract violation details for structured auditing
 

@@ -13,9 +13,10 @@ from sqlalchemy import select
 
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import node_states_table, nodes_table
-from elspeth.web.composer.state import NodeSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec
 from elspeth.web.composer.tools import generation
 from tests.helpers.source_check_run import SourceRunOutcome, validate_and_run
+from tests.helpers.source_proof import checked_source_proof
 
 _MISMATCH = "gate_expression_type_mismatch_against_source_schema"
 _LONG = b"id,status\n" + b"".join(b"%d,ok\n" % number for number in range(120))
@@ -351,11 +352,12 @@ async def test_admitted_conditions_report_only_sample_failures_and_route_the_rig
     gate = _gate(condition, reads="copied" if case == "created" else "rows")
     nodes = (_QUEUE, gate) if second else (_ADD, gate) if case == "created" else (gate,)
     outputs = ("matched", "other") + (("rejected",) if destination == "rejected" else ())
-    original = generation.compute_proof_diagnostics
     findings: list[list[str]] = []
 
-    def observe(*args: Any, **kwargs: Any) -> Any:
-        proof = original(*args, **kwargs)
+    def observe(
+        state: CompositionState, *, context: generation.ComposerProofContext | generation._AuthoritativeProofContext | None
+    ) -> generation.ProofEvaluated:
+        proof = checked_source_proof(state, context=context)
         assert isinstance(proof, generation.ProofEvaluated)
         findings.append([entry["severity"] for entry in proof.diagnostics if entry["code"] == _MISMATCH])
         return proof

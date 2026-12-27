@@ -23,6 +23,7 @@ from elspeth.web.execution.schemas import ValidationCheck, ValidationError, Vali
 from elspeth.web.sessions.models import blobs_table
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.source_proof import checked_source_proof
 from tests.unit.web.composer.test_tools import (
     _PREVIEW_DATA_KEYS,
     _blob_operation,
@@ -3061,8 +3062,6 @@ class TestPreviewProofStep:
         """Lifecycle status is checked before touching concurrent blob bytes."""
         from sqlalchemy import update
 
-        from elspeth.web.composer.tools import generation as generation_module
-
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             state = self._state_with_csv_source(
                 session_operation_authority=blob_authority, session_operation_context=blob_operation_context, schema_mode="observed"
@@ -3088,7 +3087,7 @@ class TestPreviewProofStep:
                 side_effect=AssertionError("non-ready proof blob must not verify content"),
             ) as verify,
         ):
-            proof = generation_module.compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), blob_operation_context, blob_authority),
             )
@@ -4824,15 +4823,13 @@ class TestPreviewProofStep:
 
         does not crash the tool.
         """
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # schema.mode is not a recognised mode → get_raw_schema_config raises
         # ValueError. blob_ref must survive so the proof step inspects the blob.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(
                 authority, context, {"blob_ref": self.csv_blob_id, "schema": {"mode": "not_a_real_mode"}}
             )
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )
@@ -4848,15 +4845,13 @@ class TestPreviewProofStep:
 
     def test_proof_malformed_columns_option_yields_blocking_diagnostic(self) -> None:
         """A malformed ``columns`` option (inspect wrap raises) blocks, no crash."""
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # columns must be a sequence of str; an int member raises ValueError
         # inside _csv_source_columns, surfaced by the inspect-call wrap.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(
                 authority, context, {"blob_ref": self.csv_blob_id, "columns": ["order_id", 123]}
             )
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )
@@ -4867,13 +4862,11 @@ class TestPreviewProofStep:
 
     def test_proof_malformed_delimiter_option_yields_blocking_diagnostic(self) -> None:
         """A malformed ``delimiter`` option (inspect wrap raises) blocks, no crash."""
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # delimiter must be a single character; a multi-char string raises
         # ValueError inside _csv_source_delimiter, surfaced by the inspect wrap.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(authority, context, {"blob_ref": self.csv_blob_id, "delimiter": "||"})
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )

@@ -1458,6 +1458,7 @@ describe("ChatPanel inline-source projection", () => {
       filename: "old.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://old.gov.au",
+      previewCut: null,
       rowCount: 2,
       contentHash: twoRowInlineSourceHash,
       provenance: "llm-generated",

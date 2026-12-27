@@ -139,6 +139,9 @@ async def test_a_repeated_name_that_the_check_reads_whole_ends_the_run(
         assert (outcome.validation["is_valid"], outcome.execute_status) == (False, 422)
         assert "csv_duplicate_headers" in outcome.blocking_codes
     else:
-        assert outcome.run is not None and outcome.run["status"] == "empty", outcome.run
+        assert outcome.run is not None and outcome.run["status"] == "failed", outcome.run
+        (stop,) = outcome.run["accounting"]["sources_cut_short"]
+        assert "the CSV header at line 2 gives two columns the same name" in stop
+        assert outcome.run["accounting"]["source"]["rows_processed"] == 0
         assert outcome.run["accounting"]["source"]["rows_rejected"] == 1
         assert not any(outcome.outputs.values())

@@ -76,18 +76,15 @@ async def test_open_stream_rechecks_after_event_read_before_delivery(tmp_path, o
         event_type="error",
         data={"message": "private row detail", "node_id": None, "row_id": None},
     )
-    if durable:
-        app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None))
+    app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None), runs_in_this_process=not durable)
 
-        def read_then_revoke(*args, **kwargs):
-            _revoke(provider, token, operation)
-            return (event,)
+    def read_then_revoke(*args, **kwargs):
+        _revoke(provider, token, operation)
+        return (event,)
 
-        with patch.object(RepositoryRunProgressReader, "read_after", side_effect=read_then_revoke):
-            websocket = await _call_websocket(app, run_id, ticket=ticket)
-    else:
-        # The seed status loads before replay. Refuse its first persisted
-        # event after revocation committed while the replay read was pending.
+    if not durable:
+        # The seed status loads before the stored events. Refuse the first of
+        # them after revocation committed while their read was pending.
         from elspeth.web.execution.schemas import RunStatusResponse
 
         app.state.execution_service.statuses = [
@@ -100,12 +97,7 @@ async def test_open_stream_rechecks_after_event_read_before_delivery(tmp_path, o
                 landscape_run_id=None,
             )
         ]
-
-        async def list_then_revoke(_run_id):
-            _revoke(provider, token, operation)
-            return [event]
-
-        app.state.session_service.list_run_events = list_then_revoke
+    with patch.object(RepositoryRunProgressReader, "read_after", side_effect=read_then_revoke):
         websocket = await _call_websocket(app, run_id, ticket=ticket)
     assert websocket.accepted
     assert websocket.close_code == 4001

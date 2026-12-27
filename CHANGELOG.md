@@ -18,7 +18,7 @@ cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
 Payload purge requires explicit enrollment. The session epoch moves to 85
-and the Landscape epoch moves to 55. Preserve both old stores with the
+and the Landscape epoch moves to 56. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -27,6 +27,12 @@ or an image.
 
 ### Upgrade notes
 
+- **Expect exit code 1 or 2 from a file that cannot be read to its end.** Scripts that took exit code 0 for such a run
+  now see the failure, and a pipeline that names the run in `depends_on` does not start any more. A daily file that always
+  had one bad quote fails like this for the first time after the upgrade. Correct the file at the place that the closing
+  line names and start a new run. A custom source that cannot read the rest of its input raises `SourceNotReadToEndError`; see the
+  [plugin protocol](docs/contracts/plugin-protocol.md).
+- Make a one-time check of CSV files you appended to. Without a final line ending, the first appended row could have joined the last record.
 - **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
   before anything runs. Search for `^gates:` across settings files, then run
   `elspeth validate --settings <file>` to name each gate missing the field.
@@ -56,6 +62,18 @@ or an image.
   a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
   place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
   library itself, such as `@jinja {{ this.current_env }}`, is no longer filled in.
+- **On PostgreSQL, the audit database sessions of a run have a name of their own.** It is
+  `elspeth:<run id>:<process>`, for example `elspeth:4f0c…:9ab31c07`, and replaces an
+  `application_name` in the database URL while the run uses the session. Change a filter or
+  an alert that looks for your own name. See
+  [Database URLs](docs/reference/configuration.md#database-urls).
+- **A command no longer fails because a telemetry exporter failed with an error
+  of its own.** `elspeth run` could end with that error after a complete run. It
+  now ends with the run's own result. If you noticed broken telemetry by the exit
+  code, watch the log instead: "A telemetry exporter failed with an error of its
+  own", and at the end `events_dropped` with the number of lost events. Failed
+  connections are not affected: `fail_on_total_exporter_failure` keeps its
+  meaning. See [Telemetry](docs/guides/telemetry.md#an-exporter-failed-with-an-error-of-its-own).
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by
@@ -107,6 +125,10 @@ or an image.
   refused otherwise.
 - **`keyword_filter` with `fields: all` also scans inside objects and lists, including the keys inside them.** The names
   of the fields themselves are not searched. Name the fields if you want to scan only some.
+- **ELSPETH refuses every text over 10,000 characters in `azure_content_safety` and `azure_prompt_shield` before any
+  call.** This includes plain texts and fields you name, and the row goes to its error route.
+- **With `fields: all`, these two also send the text inside objects and lists to Azure, including the keys.** Each such
+  field is one text and one call per row. A finding there, or more than 10,000 characters, fails the row.
 - **Give each output its own path.** Settings in which two outputs write to one
   file or object are refused before the run starts. Local outputs may share a
   path if each uses `append_or_create` or `auto_increment`; appending needs one
@@ -179,6 +201,23 @@ or an image.
   The JSON preview reports the number of new abandonment records in
   `forecast_abandoned_tokens`. A null value means no sweep would run.
   After execution, `abandoned_tokens` counts the entire run.
+- **Keep the passwords and `ELSPETH_FINGERPRINT_KEY` of a fingerprinted run until it has ended.** The ids of steps and the
+  configuration hashes of a run are made from the options, with a fingerprint in the place of each credential. A resume
+  with another password for which a fingerprint was recorded is refused. A resume with another key is refused too if a
+  step, source or output has an option under a
+  credential-like name, such as `api_key` or `customer_key`, a database URL with a password, or a web address with a
+  credential in its query. Setting a key for a run that started without one counts as another key. The refusal names the
+  steps and options, and with the old values `elspeth resume` finishes the run. A Web run that the server would continue
+  with another password for which a fingerprint was recorded, or another key, ends and has to be run again. Before you
+  change the key, let interrupted runs finish. In developer mode without a fingerprint key, a changed password in a
+  database URL is not noticed during resume.
+- **Set `ELSPETH_FINGERPRINT_KEY` for a fixed address with a credential in its query.** The run settings and the step
+  configuration record the `url` of `web_scrape` and `blob_fetch`, the `endpoint` of an Azure `llm` step and the
+  `environment_url` of Dataverse as the steps record their requests: the host and the path stay readable, and a
+  fingerprint stands in the place of a value such as `api_key`, `sig`, `jwt` or the `code` of an Azure function. Without
+  the key, such a run is refused before it starts. An address without a credential needs no key and is recorded without its `#` part.
+- **Move a function key or `jwt` from the `query` options of `web_scrape` into its fixed `url`.** The options `query` and
+  `query_fields` refuse them, like every other credential name. An ordinary `code`, such as `code: US`, is accepted.
 - **Check provider text blocks used by the Composer planner.** Each text
   block must contain `type: text` and a string `text`. The optional
   `cache_control` may be null or use `type: ephemeral` with an optional
@@ -288,7 +327,7 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 85 and Landscape epoch 55.** Sessions epoch 85 records the
+- **Sessions epoch 85 and Landscape epoch 56.** Sessions epoch 85 records the
   version of the credential check as 3 and stores advisor checkpoint records
   without `email_redactions`. Epoch 84 records
   the operation that every completed web Composer tool call was admitted as.
@@ -345,6 +384,8 @@ or an image.
   The Web API still exchanges JSON.
 - **Start new standalone Composer MCP sessions in a fresh scratch directory.**
   Keep earlier `*.events.jsonl` files with the release that recorded them.
+  The integrity check refuses an earlier file that has a successful
+  `set_pipeline` call, because its record has no ordered arguments.
   The [sidecar verifier](docs/guides/composer-mcp-lifecycle.md#tool-call-records)
   requires the result form on each record. It refuses an earlier or mixed
   history. The Web Sessions database is separate from these files.
@@ -353,7 +394,13 @@ or an image.
   messages API, capture a fresh response with tool rows included. A listed
   result may contain rendered hints. Its stored hash identifies the original
   result in Sessions.
-- **Preserve the old Landscape store and provision a new epoch-55 Landscape store.**
+- **Preserve the old Landscape store and provision a new epoch-56 Landscape store.**
+  Epoch 56 records a source that was not read to its end as `cut_short` in
+  `run_sources.lifecycle_state`, and the validation error that says why in
+  `run_sources.cut_short_error_id`. The state `loaded`, which no run recorded, is
+  gone. The stored copy of a source's rows (`snapshot_for_resume`) also records
+  whether the source was read to its end.
+
   Epoch 55 has these changes:
   - A run that is being prepared keeps its hold on stored payloads for as long as it makes progress.
   - Each attempt of a row at a node records the attempt at which that piece of work began. The audit export carries it
@@ -365,7 +412,7 @@ or an image.
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53, epoch-54 and epoch-55 stores from earlier 0.8.21 builds. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -621,6 +668,13 @@ or an image.
   where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
   output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
   output that takes the rejected rows.
+- A row without a field that a step's own `guaranteed_fields` promises no longer ends `elspeth run` with exit code 4. The
+  row goes where the step's `on_error` says, and the run ends with exit code 1. If no row got through and `on_error` names an
+  output, it ends with exit code 2. Set `on_error` to an output if such rows must be kept. A collector that released such a
+  group, with exit code 0, now fails the group: exit code 1, or 2 if no other row got through.
+- A value that an expression makes may be at most 4,194,304 characters or items longer than the longest value it is made from,
+  and a product of whole numbers may have at most 4,300 digits. Otherwise the row goes where `on_error` says. This includes
+  joining two texts that are both longer than that. Keep such parts in separate fields.
 - A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
   refused by `elspeth validate` and before a run. Remove the field from the schema.
 - The plugin hash of every source except `null` changed. Runs admitted before the change refuse to resume.
@@ -781,13 +835,21 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   (`snapshot_for_resume: true`); a run that stopped in the middle of a source
   without one cannot be resumed, and the report then says how many rows were
   in work and why a fresh run is needed. A second signal still ends the
-  process at once, except while another program holds the database. With a
-  SQLite database, a second Ctrl-C then ends the wait, the writes that end the
-  run ask once each, and the command ends after about half a minute at most. A
-  third Ctrl-C ends the process. With PostgreSQL, most writes wait inside the
-  server, and a Ctrl-C takes effect only when the lock is released; after a
-  second one the run is then recorded as `failed`. A follower started with `elspeth join` leaves its row to
-  the run, as before. A cancel in the Web interface stays final.
+  process at once, except while another program holds the database. A second
+  Ctrl-C then ends the wait, on SQLite and on PostgreSQL, and the command
+  usually ends within five seconds. The run is recorded as `interrupted` if the
+  lock is free by then. Otherwise its record stays `running`, as after a lost
+  process, and a resume is accepted once the ended process no longer counts as
+  working on the run, at most 80 seconds later. The command says so.
+  It is not recorded as `failed`. A third Ctrl-C ends the process. The same
+  holds until the run has recorded its end: a stop that finds the finished run
+  waiting for its last writes leaves them their time, and the run then ends as
+  complete. This holds for a cancel in the Web interface too. The export of
+  the audit record comes after that: one Ctrl-C ends it, and
+  `elspeth export-resume` finishes it. A follower
+  started with `elspeth join` leaves its row to the run, as before, and one
+  Ctrl-C ends it also while it waits for the database. A cancel in the Web
+  interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
@@ -890,6 +952,42 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - When you attach a file to an unknown query, Composer lists the available queries and leaves the step unchanged.
 - Composer checks a term definition before showing its review card. Keep template expressions in the prompt.
 - The Composer’s optional prompt-shield recommendation names unchecked prompt fields or the step that changes them.
+- A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
+  source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
+  holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or
+  `utf-7`, CSV, JSON Lines and text sources stop at the first undecodable record because line ends may be lost.
+- A run whose source could not be read to its end no longer ends `completed` with exit code 0. With
+  `on_validation_failure: discard`, a quote that was never closed, or a header or JSON document that could not be read,
+  ended the source without a message. A CSV file read with an encoding that does not fit it could count as an empty file.
+  The rows before that place are still written. The run ends `PARTIAL` with exit code 1, or
+  `FAILED` with exit code 2 if no row succeeded. The closing line, the JSON events (`sources_cut_short`), the run page and
+  the stored error name the source, the reason and the place, and say that the rest was not read. This holds for the
+  `csv`, `json`, `text`, `aws_s3` and `azure_blob` sources. After an output write fails, `resume` can finish the rows
+  from other sources even if one CSV file was empty or had an unreadable header. See
+  [When a source is not read to its end](docs/reference/configuration.md#when-a-source-is-not-read-to-its-end).
+- After an output write fails, `resume` can finish rows from other sources even if the `llm` source refused its only answer.
+- The `json` source with JSON Lines and the `text` source read a pipe or `/dev/stdin` completely. They lost its rows and the run
+  ended without an error.
+- A failed run with the audit export enabled exits with code 2, as other failed runs do. It exited with code 4 and named the
+  export as the fault. A failed run is not exported, because it can still be resumed.
+- With PostgreSQL, a source row whose field names cannot be normalized goes to quarantine or discard and the run continues.
+- The CLI now names the output that refused a row and explains why. The failure report counts every failed result once and distinguishes rows omitted by a batch or collector from source validation failures. Outputs record a reason code so changing the message cannot change the report.
+- Appending to a CSV file keeps its byte order and works with files that have a UTF-8 mark.
+- CSV output starts the first appended row on a new line even if the file lacks a final line ending.
+  If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
+- A Dataverse read without a response body now fails instead of silently dropping rows or treating a record as missing.
+- A file stored as JSON Lines is read by line, also under a name such as `orders.json`. If the file shows that the
+  `format` in use loses its rows, the call is refused and says what to do. Before, such a run could end without rows.
+- The Composer MCP server's record of a `set_pipeline` call keeps the order of the sources and of the branches of a merge,
+  as the Web record does. Before, two calls that differ only in that order had the same record.
+- "Edit the list" tells the model when its message holds only the beginning of the file, how to read the rest, and to
+  save the changed list as a new file. Before, the message did not tell the model that the rest was missing.
+- `elspeth resume` makes its first check of a run in the database that the resume itself uses, also when
+  `ELSPETH_LANDSCAPE__URL` names it or the settings file writes `LANDSCAPE` in capitals. It read another database then, so
+  a run whose payloads were purged was refused later, or a run that can be resumed was refused.
+- Composer changes the contents of text files only. For a PDF or an image, it tells the model to create a new
+  text file and leaves the upload unchanged.
+- The Web run page shows the final status and counts, lists discards by stage and labels recent errors separately.
 - A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
   names the open reviews.
 - The card for a term closes when an edit takes the term out of the prompt.
@@ -968,11 +1066,26 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a batch and that its `on_error` output refused. They still leave out a row that failed at a gate.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
+- A row that reaches a step without a field that the step's own `schema` promises (`guaranteed_fields`) no longer ends the
+  run. It fails at that step with reason `missing_field` and goes where `on_error` says. If the step declares all the fields
+  it can add and cannot supply the missing field, it makes no service call for that row. The same routing applies to a document whose
+  header names a column that the `mode: fixed` schema of `blob_csv_expand` does not name (reason `contract_violation`). In an
+  aggregation the whole batch goes to `on_error`, as for a value of a wrong type. A collector used to release such a group;
+  now the group fails. A step that loses a field it received, or does not write its own, still ends the run; so does an
+  aggregation.
 - With PostgreSQL and the `psycopg2` driver (an audit database URL that begins with `postgresql://` or `postgresql+psycopg2://`),
   a run no longer fails when one output takes more than 1,000 rows in one write. It ended with exit code 4 before that write
   reached the output, and so did its resume. The `psycopg` driver was not affected.
 - An output whose options hold a list or mapping of more than 512 entries, such as a schema that declares every column of a
   wide table, takes its rows. The run ended with exit code 4 at the first write, after every earlier step had run.
+- An output whose own options hold a credential, such as a database URL with a password or an Azure connection string, takes
+  its rows. So does an output with a column title for a name like `customer_key`. The run ended with exit code 4 at the first write.
+- A Web run writes to a database output whose `url` names a secret. It failed at its start, before a row was read.
+- A failed query of the disk is no longer taken for "there is no file". An appending text, CSV or JSONL output could replace
+  its file without the earlier rows, and `collision_policy` could take a used name for a free one. A JSON source called its
+  file missing. The run now ends with the error of the disk.
+- A run whose source has an option under a credential-like name, such as a renamed column `customer_key`, can be replayed and
+  verified with the same `ELSPETH_FINGERPRINT_KEY`. The replay said that the configuration differs.
 - The closing line of `elspeth run` and `elspeth resume`, and their JSON output, count the records that a source discarded.
 - A `.json` file with one record per line inside an object is no longer stored on upload, or reported to the model, as JSON Lines.
   A pipeline built on that report lost records.
@@ -1295,9 +1408,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Ctrl-C, a termination signal or a stop of the web server that finds a run in
   such a wait leaves the lock up to 80 seconds more, so that the finished rows
   are written if it is released by then. After that the writes that end the run
-  ask once each, about 5 seconds long. On SQLite a stop can thus take about
-  two minutes while another program holds the database. A run whose end could
+  ask once each, for half a second or a little more. A write that waits inside
+  a PostgreSQL server follows the same rule. A stop can thus take about a minute
+  and a half while another program holds the database. A run whose end could
   not be written stays `running` in its record until it is resumed.
+- After an interrupt, the summary shows how many rows the run took.
 - A cancel in the Web interface does not end that wait. The run stays at
   "cancelling" until the lock is released; then it decides the row in work,
   writes its finished rows and ends as cancelled. If the web server dies before
@@ -1311,6 +1426,30 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   came and exits with code 3. A cancelled web run is recorded as cancelled by
   the next recovery pass. What a stopped start had reserved does not affect
   the next one; the first purge after 10 minutes removes it.
+- The page of a run says when the run waits for the audit database because
+  another program or run is using it, and since when. While a cancel is
+  pending, it says that the cancel takes effect when the database is free. The
+  notice appears after five seconds and goes away by itself. On PostgreSQL the
+  command line now gives its warning also for a wait inside the server.
+- A page that shows a run no longer holds a stop of the web server. With a
+  SQLite sessions database the server waited for the run's next event, also
+  when the page had been closed, and so for as long as a row was in work.
+- The page of a run shows its present state at once, however long the run has
+  been going. It was sent every earlier step first, on each connection.
+- A run in the Web interface that failed keeps its own error when the session
+  database gives no answer at the run's end. The error of that wait used to
+  take its place, also in the server log.
+- A Composer turn whose session has a damaged lease record no longer makes the
+  web server stop itself. That one turn stays as it is stored and is reported
+  in the server log; the other sessions go on.
+- A web server that is stopped just after the session database gave no answer
+  asks once more for the release of a run's lease, and then stops in order. It
+  used to end with an error, and the session stayed held for up to 30 seconds.
+- A telemetry exporter that fails with an error of its own, not with a failed
+  connection, no longer holds the end of a run. A finished run could wait for
+  ever if more events were queued. The export now ends for that process, the log
+  names the type of the error once and at the end the number of lost events. The
+  run keeps its own result.
 - A stop that ends a lock wait inside a row gives the row back to the queue,
   and a resume begins it again at once. The attempt that was cut off is
   recorded like that of any row a stop hands back: status `failed` with the
@@ -1320,6 +1459,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Both ends of a PostgreSQL connection to the Landscape database notice after
   about a minute that the machine at the other end is gone. Keepalive values in
   the database URL win.
+- PostgreSQL connections to the session database use the same keepalives as Landscape.
 - A follower no longer leaves its run while a transaction holds the leader's
   seat, and a leader no longer evicts a follower for beats that could not be
   answered while the leader's own were not answered either. A follower that is

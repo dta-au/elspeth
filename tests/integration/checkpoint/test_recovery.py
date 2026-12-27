@@ -310,7 +310,7 @@ class TestCheckpointRecoveryIntegration:
                     source_node_id=source_node_id,
                     source_name="primary",
                     plugin_name="test_source",
-                    lifecycle_state="loaded",
+                    lifecycle_state="exhausted",
                     config_hash=fake_sha256("src_x"),
                     schema_json="{}",
                     schema_contract_json=contract_json,

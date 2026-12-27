@@ -1497,6 +1497,9 @@ class BatchStatusUpdate(TypedDict, total=False):
     aggregation_state_id: str
 
 
+ValidationErrorSchemaMode = Literal["fixed", "flexible", "observed", "parse", "field_normalization", "odata_strip", "validation"]
+
+
 @dataclass(frozen=True, slots=True)
 class ValidationErrorRecord:
     """A validation error recorded in the audit trail.
@@ -1510,7 +1513,7 @@ class ValidationErrorRecord:
     node_id: str | None
     row_hash: str
     error: str
-    schema_mode: str  # "fixed", "flexible", "observed", "parse"
+    schema_mode: ValidationErrorSchemaMode
     destination: str
     created_at: datetime
     row_id: str | None = None

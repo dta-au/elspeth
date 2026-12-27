@@ -482,7 +482,13 @@ def project_terminal(
     if stored_failure_detail and run.status == "failed":
         error = run.error
     else:
-        error = "Recovered authoritative failed Landscape run" if status == "failed" else None
+        # What was not read is in no count, so the run says it, as an uninterrupted one does.
+        cut_short = " ".join(accounting.sources_cut_short)
+        recovered = "Recovered authoritative failed Landscape run"
+        if status == "failed":
+            error = f"{recovered}: {cut_short}" if cut_short else recovered
+        else:
+            error = cut_short or None
     counters = {
         "rows_processed": accounting.source.rows_processed,
         "rows_succeeded": accounting.tokens.succeeded,

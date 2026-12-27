@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import _thread
 import json
+import signal
 import sqlite3
 import threading
 import time
@@ -46,6 +47,14 @@ _STEPS: dict[str, tuple[object, str]] = {
 }
 # An exit that waits for nothing. The lock stays held until the command has ended.
 _AT_ONCE = 5.0
+
+
+@pytest.fixture(autouse=True)
+def _ctrl_c_as_in_a_terminal() -> Iterator[None]:
+    """A test run in the background of a shell ignores SIGINT, and hands that down. A command in a terminal does not."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, before)
 
 
 @pytest.fixture
@@ -109,7 +118,7 @@ def _interrupted(settings: Path, recorded: Callable[[], dict[str, str]], monkeyp
         raise LockWaitStopped("a stop ended the wait")
 
     @contextmanager
-    def stoppable(*_callers: None) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
+    def stoppable(*_callers: None, ends_waits: Callable[[], bool]) -> Iterator[tuple[threading.Event, Callable[[], StopCause]]]:
         # As a signal to the process does it.
         yield stop, lambda: StopCause.HOST
 

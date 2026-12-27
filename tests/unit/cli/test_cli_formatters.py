@@ -12,6 +12,7 @@ from elspeth.cli_formatters import create_console_formatters, create_json_format
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.events import RateLimitSummary, RunCompletionStatus, RunStarted, RunSummary
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.config import RateLimitSettings, ServiceRateLimit
 from elspeth.core.events import EventBus, NullEventBus
 from elspeth.core.rate_limit import RateLimitRegistry
@@ -215,6 +216,27 @@ class TestConsoleFormatters:
 
         assert mock_echo.call_args.args[0] == "\n" + line
 
+    def test_a_source_that_was_not_read_to_its_end_has_its_own_line_after_the_counts(self) -> None:
+        cut = SourceCutShort(source_name="orders", reason="a quote is open")
+        event = RunSummary(
+            run_id="run-cut",
+            status=RunCompletionStatus.PARTIAL,
+            total_rows=3,
+            succeeded=3,
+            failed=0,
+            quarantined=0,
+            duration_seconds=1.0,
+            exit_code=1,
+            sources_cut_short=(cut,),
+        )
+
+        with patch("elspeth.cli_formatters.typer.echo") as mock_echo:
+            create_console_formatters(prefix="Run")[RunSummary](event)
+
+        counts, line = (call.args[0] for call in mock_echo.call_args_list)
+        assert "Run PARTIAL: 3 rows processed" in counts
+        assert line == f"  {cut.sentence}"
+
     def test_unknown_outcome_counts_render_as_unknown_not_zero(self) -> None:
         summary_handler = create_console_formatters(prefix="Run")[RunSummary]
         event = RunSummary(
@@ -345,6 +367,7 @@ class TestJsonFormatters:
             "quarantined": 0,
             "sent_to_fallback": 0,
             "discarded_by_source": 0,
+            "sources_cut_short": [],
             "rows_split_or_combined": False,
             "collector_groups_failed": 0,
             "routed_success": 1,
@@ -404,6 +427,7 @@ class TestJsonFormatters:
             "quarantined": None,
             "sent_to_fallback": None,
             "discarded_by_source": None,
+            "sources_cut_short": None,
             "rows_split_or_combined": None,
             "collector_groups_failed": None,
             "routed_success": None,

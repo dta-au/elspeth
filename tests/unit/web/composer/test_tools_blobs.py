@@ -395,25 +395,52 @@ class TestBlobTools:
         ("mime_type", "expected_format"),
         [("application/json", None), ("application/x-jsonlines", "jsonl"), ("application/jsonl", "jsonl"), ("text/jsonl", "jsonl")],
     )
-    def test_set_source_from_json_blob_uses_json_plugin_with_format(self, mime_type: str, expected_format: str | None) -> None:
+    def test_set_source_from_json_blob_uses_json_plugin_with_format(
+        self, tmp_path: Path, mime_type: str, expected_format: str | None
+    ) -> None:
         """JSONL MIME types must resolve to 'json' with format='jsonl'."""
+        from elspeth.web.blobs.service import content_hash
         from elspeth.web.sessions.models import blobs_table
 
         state = _empty_state()
         catalog = _mock_catalog()
 
+        # Binding a JSON source reads the stored file, so the record needs a real one.
+        content = b'[{"id": 1}, {"id": 2}]' if expected_format is None else b'{"id": 1}\n{"id": 2}\n'
+        storage_path = tmp_path / "blobs" / self.session_id / f"{self.blob_id}_orders.json"
+        storage_path.parent.mkdir(parents=True)
+        storage_path.write_bytes(content)
         with self.engine.begin() as conn:
-            conn.execute(blobs_table.update().where(blobs_table.c.id == self.blob_id).values(mime_type=mime_type))
+            conn.execute(
+                blobs_table.update()
+                .where(blobs_table.c.id == self.blob_id)
+                .values(
+                    mime_type=mime_type,
+                    filename="orders.json",
+                    storage_path=str(storage_path),
+                    size_bytes=len(content),
+                    content_hash=content_hash(content),
+                )
+            )
 
-        result = execute_tool(
-            "set_source_from_blob",
-            {"blob_id": self.blob_id, "on_success": "out", "on_validation_failure": "discard", "options": {"schema": {"mode": "observed"}}},
-            state,
-            catalog,
-            session_engine=self.engine,
-            session_id=self.session_id,
-            **_verbatim_blob_context(self.engine, self.session_id, "new"),
-        )
+        with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
+            result = execute_tool(
+                "set_source_from_blob",
+                {
+                    "blob_id": self.blob_id,
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {"schema": {"mode": "observed"}},
+                },
+                state,
+                catalog,
+                data_dir=str(tmp_path),
+                session_engine=self.engine,
+                session_id=self.session_id,
+                session_operation_authority=blob_authority,
+                session_operation_context=blob_operation_context,
+                **_verbatim_blob_context(self.engine, self.session_id, "new"),
+            )
 
         assert result.success is True
         assert _default_source(result.updated_state) is not None

@@ -275,6 +275,7 @@ def derive_terminal_status_from_audit(
             counters.routed_destinations[_require_routed_sink_name(outcome_record, pair)] += 1
     # Counted as failed above, so not a second time here.
     counters.rows_sent_to_fallback -= refused.on_fallback
+    counters.sources_cut_short = factory.run_status_projection.sources_cut_short(run_id)
     terminal_status = derive_terminal_run_status(
         rows_processed=counters.rows_processed,
         rows_succeeded=counters.rows_succeeded,
@@ -284,6 +285,7 @@ def derive_terminal_status_from_audit(
         rows_quarantined=counters.rows_quarantined,
         rows_coalesce_failed=counters.rows_coalesce_failed,
         collector_groups_failed=counters.collector_groups_failed,
+        source_cut_short=bool(counters.sources_cut_short),
     )
     return terminal_status, counters
 
@@ -323,9 +325,13 @@ derive_resume_terminal_status_from_audit = derive_terminal_status_from_audit
 #
 # collector_groups_failed is audit-only: live row accumulation has no
 # group-verdict unit, and failed groups may have no terminal member tokens.
+# sources_cut_short is audit-only as well: the loop records the end of a source
+# and never counts it.
 # routed_destinations is compared separately as a plain dict below because
 # RunResult stores a frozen Mapping while ExecutionCounters stores a Counter.
-_PARITY_EXCLUDED_FIELDS: frozenset[str] = frozenset({"rows_coalesce_failed", "collector_groups_failed", "routed_destinations"})
+_PARITY_EXCLUDED_FIELDS: frozenset[str] = frozenset(
+    {"rows_coalesce_failed", "collector_groups_failed", "routed_destinations", "sources_cut_short"}
+)
 _PARITY_STRICT_FIELDS: tuple[str, ...] = (
     "rows_processed",
     "rows_succeeded",

@@ -49,7 +49,6 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
-    RunSourceLifecycleState,
     aggregation_result_members_table,
     aggregation_result_outputs_table,
     aggregation_results_table,
@@ -622,17 +621,14 @@ def around_the_end_of_input(
     monkeypatch: pytest.MonkeyPatch, *, before: Callable[[], None] = lambda: None, after: Callable[[], None] = lambda: None
 ) -> None:
     """Act right before or right after the write that says the source was read to its end."""
-    record = SourceLifecycleRecorder.record_run_source_lifecycle
+    record = SourceLifecycleRecorder.record_source_end
 
-    def record_run_source_lifecycle(self: SourceLifecycleRecorder, *args: Any, **arguments: Any) -> None:
-        at_the_end = RunSourceLifecycleState.EXHAUSTED in args
-        if at_the_end:
-            before()
+    def record_source_end(self: SourceLifecycleRecorder, *args: Any, **arguments: Any) -> None:
+        before()
         record(self, *args, **arguments)
-        if at_the_end:
-            after()
+        after()
 
-    monkeypatch.setattr(SourceLifecycleRecorder, "record_run_source_lifecycle", record_run_source_lifecycle)
+    monkeypatch.setattr(SourceLifecycleRecorder, "record_source_end", record_source_end)
 
 
 def test_a_blip_after_a_fresh_run_has_read_its_input_leaves_the_run_for_a_successor(

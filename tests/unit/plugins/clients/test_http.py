@@ -24,6 +24,7 @@ import pytest
 import respx
 
 from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse
 from elspeth.contracts.call_mode import ReplayCallEvidence, VerificationDecision
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
@@ -48,7 +49,6 @@ from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, DeadlineHTTPTransport, GuardedClient
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, ResponseParse, _is_same_address
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import make_recorder_with_run, register_test_node

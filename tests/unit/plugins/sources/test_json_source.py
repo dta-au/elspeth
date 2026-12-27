@@ -1,6 +1,5 @@
 """Tests for JSON source plugin."""
 
-import io
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +10,7 @@ import pytest
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.plugin_context import PluginContext
 from tests.fixtures.factories import make_context, make_source_context
+from tests.helpers.source_rows import rows_until_cut_short
 
 # Dynamic schema config for tests - SourceDataConfig requires schema
 DYNAMIC_SCHEMA = {"mode": "observed"}
@@ -210,7 +210,7 @@ class TestJSONSource:
             }
         )
         # Should NOT raise - should quarantine instead
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         assert results[0].is_quarantined is True
@@ -626,30 +626,13 @@ class TestJSONSourceParseErrors:
         assert "__raw_bytes_hex__" in quarantined.row
         assert quarantined.row["__line_number__"] == 2
 
-    def test_jsonl_utf16_surrogateescape_line_quarantined_not_crash(
-        self,
-        tmp_path: Path,
-        ctx: PluginContext,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """UTF-16 surrogateescape lines are quarantined without crashing."""
+    def test_jsonl_utf16_surrogateescape_line_quarantined_not_crash(self, tmp_path: Path, ctx: PluginContext) -> None:
+        """A code unit that is no character costs its UTF-16 line, never the lines after it."""
         from elspeth.plugins.sources.json_source import JSONSource
 
         jsonl_file = tmp_path / "data.jsonl"
-        jsonl_file.write_text("{}", encoding="utf-8")
-
-        # Simulate text-decoder output containing surrogateescape bytes for a
-        # UTF-16 source line. Re-encoding with utf-16 used to crash here.
-        fake_file = io.StringIO('{"id": 1}\n\udcff\n{"id": 3}\n')
-        real_open = open
-
-        def fake_open(file: str | Path, *args: Any, **kwargs: Any) -> object:
-            if Path(file) == jsonl_file and kwargs.get("encoding") == "utf-16":
-                fake_file.seek(0)
-                return fake_file
-            return real_open(file, *args, **kwargs)
-
-        monkeypatch.setattr("builtins.open", fake_open)
+        lone_surrogate = b"\xff\xdc"
+        jsonl_file.write_bytes('{"id": 1}\n'.encode("utf-16") + lone_surrogate + '\n{"id": 3}\n'.encode("utf-16-le"))
 
         source = JSONSource(
             {
@@ -674,7 +657,7 @@ class TestJSONSourceParseErrors:
         assert quarantined.quarantine_error is not None
         assert "line 2" in quarantined.quarantine_error
         assert "utf-16" in quarantined.quarantine_error.lower()
-        assert "__raw_bytes_hex__" in quarantined.row
+        assert quarantined.row["__raw_bytes_hex__"].startswith(lone_surrogate.hex())
         assert quarantined.row["__line_number__"] == 2
 
     def test_jsonl_invalid_encoding_line_with_discard_mode(self, tmp_path: Path, ctx: PluginContext) -> None:
@@ -767,7 +750,7 @@ class TestJSONSourceParseErrors:
         )
 
         # Should not crash - should yield quarantined row
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # Should get exactly 1 quarantined row (file-level failure)
         assert len(results) == 1
@@ -795,7 +778,7 @@ class TestJSONSourceParseErrors:
         )
 
         # Should not crash, should yield nothing
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
         assert len(results) == 0
 
 
@@ -914,7 +897,7 @@ class TestJSONSourceNonFiniteConstants:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # File-level quarantine since NaN is in the whole array parse
         assert len(results) == 1
@@ -1012,7 +995,7 @@ class TestJSONSourceDataKeyStructuralErrors:
         )
 
         # Should NOT raise TypeError - should quarantine
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # Should yield 1 quarantined row for the structural error
         assert len(results) == 1
@@ -1046,7 +1029,7 @@ class TestJSONSourceDataKeyStructuralErrors:
         )
 
         # Should NOT raise KeyError - should quarantine
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # Should yield 1 quarantined row for the missing key
         assert len(results) == 1
@@ -1080,7 +1063,7 @@ class TestJSONSourceDataKeyStructuralErrors:
         )
 
         # Should NOT raise ValueError - should quarantine
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # Should yield 1 quarantined row for wrong type
         assert len(results) == 1
@@ -1108,7 +1091,7 @@ class TestJSONSourceDataKeyStructuralErrors:
         )
 
         # Should NOT raise - should discard silently
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # No rows yielded - structural error discarded
         assert len(results) == 0
@@ -1145,7 +1128,7 @@ class TestJSONSourceDataKeyStructuralErrors:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # Structural error yields a quarantined SourceRow
         assert len(results) == 1
@@ -1183,7 +1166,7 @@ class TestJSONSourceDataKeyStructuralErrors:
             }
         )
 
-        list(source.load(ctx))
+        rows_until_cut_short(source.load(ctx))
 
         call_kwargs = landscape.only_validation_error_call
         assert call_kwargs["schema_mode"] == "parse"
@@ -1223,7 +1206,7 @@ class TestJSONSourceArrayModeUnicodeDecodeError:
         )
 
         # Should NOT crash with UnicodeDecodeError — should quarantine
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         quarantined = results[0]
@@ -1250,7 +1233,7 @@ class TestJSONSourceArrayModeUnicodeDecodeError:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
         assert len(results) == 0
 
     def test_truncated_utf16_file_quarantined_not_crash(self, tmp_path: Path, ctx: PluginContext) -> None:
@@ -1272,7 +1255,7 @@ class TestJSONSourceArrayModeUnicodeDecodeError:
         )
 
         # Should NOT crash — should quarantine
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         # Either UnicodeDecodeError or JSONDecodeError depending on decoder —
         # both should be quarantined, not crash
@@ -1304,7 +1287,7 @@ class TestJSONSourceArrayModeUnicodeDecodeError:
             }
         )
 
-        list(source.load(ctx))
+        rows_until_cut_short(source.load(ctx))
 
         # Verify validation error was recorded via landscape
         call_kwargs = landscape.only_validation_error_call
@@ -1329,7 +1312,7 @@ class TestJSONSourceArrayModeUnicodeDecodeError:
         )
 
         # Should quarantine the decode error, not crash
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         assert results[0].is_quarantined is True

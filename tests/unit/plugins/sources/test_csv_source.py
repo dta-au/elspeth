@@ -9,9 +9,12 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.sources._csv_records import CSVRecordReader
 from tests.fixtures.factories import make_context, make_source_context
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run
+from tests.helpers.source_rows import rows_until_cut_short
 
 # Dynamic schema config for tests - SourceDataConfig requires schema
 DYNAMIC_SCHEMA = {"mode": "observed"}
+
+HEADER_NAMES_REASON = "the CSV header at line 1 gives two columns the same name, or a column no usable name"
 
 # Standard quarantine routing for tests
 QUARANTINE_SINK = "quarantine"
@@ -404,14 +407,15 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         quarantined = results[0]
         assert quarantined.is_quarantined is True
         assert quarantined.quarantine_destination == "quarantine"
-        assert quarantined.quarantine_error is not None
-        assert "collision" in quarantined.quarantine_error.lower()
+        # The reason is shown to the user, so it holds no column name; the evidence does.
+        assert quarantined.quarantine_error == HEADER_NAMES_REASON
+        assert "collision" in quarantined.row["__header_error__"].lower()
 
     def test_header_normalization_collision_discard_mode_yields_nothing(self, tmp_path: Path, ctx: PluginContext) -> None:
         """Header collision under discard mode records the error and yields nothing (no crash)."""
@@ -428,7 +432,7 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert results == []
 
@@ -519,14 +523,15 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         quarantined = results[0]
         assert quarantined.is_quarantined is True
         assert quarantined.quarantine_error is not None
         assert "CSV parse error" in quarantined.quarantine_error
-        assert quarantined.row["__line_number__"] == 4
+        # The line to look at is where the quote was opened, not the last line of the file.
+        assert quarantined.row["__line_number__"] == 2
 
     def test_csv_error_in_data_rows_stops_processing(self, tmp_path: Path, ctx: PluginContext) -> None:
         """csv.Error in the main row loop stops processing — no silent continuation.
@@ -573,10 +578,26 @@ class TestCSVSourceQuarantineYielding:
                 def line_num(self):
                     return real_reader.line_num
 
+                @property
+                def record_is_undecodable(self):
+                    return real_reader.record_is_undecodable
+
+                @property
+                def start_line(self):
+                    return real_reader.start_line
+
+                @property
+                def record_lines(self):
+                    return real_reader.record_lines
+
+                @property
+                def at_end(self):
+                    return real_reader.at_end
+
             return ErrorInjectingReader()
 
         with patch("elspeth.plugins.sources.csv_source.CSVRecordReader", side_effect=patched_reader):
-            results = list(source.load(ctx))
+            results = rows_until_cut_short(source.load(ctx))
 
         # Should get: 1 valid row (alice) + 1 quarantined row (bob's csv.Error)
         # carol should NOT appear — processing stops after csv.Error
@@ -687,7 +708,7 @@ class TestCSVSourceQuarantineYielding:
         )
 
         with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: unmatched quote in preamble")):
-            results = list(source.load(ctx))
+            results = rows_until_cut_short(source.load(ctx))
 
         # csv.Error during skip now quarantines and stops (no data rows)
         assert len(results) == 1
@@ -714,7 +735,7 @@ class TestCSVSourceQuarantineYielding:
         )
 
         with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: preamble row 1")):
-            results = list(source.load(ctx))
+            results = rows_until_cut_short(source.load(ctx))
 
         # Stops on first csv.Error, yields quarantine row
         assert len(results) == 1
@@ -815,7 +836,7 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         quarantined = results[0]
@@ -842,7 +863,7 @@ class TestCSVSourceQuarantineYielding:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert results == []
 
@@ -958,12 +979,12 @@ class TestCSVSourceFieldNormalization:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         assert results[0].is_quarantined is True
-        assert results[0].quarantine_error is not None
-        assert "collision" in results[0].quarantine_error.lower()
+        assert results[0].quarantine_error == HEADER_NAMES_REASON
+        assert "collision" in results[0].row["__header_error__"].lower()
 
     def test_duplicate_raw_headers_quarantined_at_load(self, tmp_path: Path, ctx: PluginContext) -> None:
         """Duplicate raw headers that normalize to the same value are Tier-3 bad data: quarantined.
@@ -984,12 +1005,12 @@ class TestCSVSourceFieldNormalization:
             }
         )
 
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         assert results[0].is_quarantined is True
-        assert results[0].quarantine_error is not None
-        assert "collision" in results[0].quarantine_error.lower()
+        assert results[0].quarantine_error == HEADER_NAMES_REASON
+        assert "collision" in results[0].row["__header_error__"].lower()
 
     def test_unicode_unit_number_headers_normalize_at_load(self, tmp_path: Path, ctx: PluginContext) -> None:
         """Common unit headers with superscript number symbols do not crash the source."""
@@ -1245,7 +1266,7 @@ class TestCSVSourceSkipRowsAudit:
         )
 
         with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: unmatched quote corrupted state")):
-            results = list(source.load(ctx))
+            results = rows_until_cut_short(source.load(ctx))
 
         # Should yield exactly 1 quarantined row and STOP (no data rows)
         assert len(results) == 1
@@ -1275,7 +1296,7 @@ class TestCSVSourceSkipRowsAudit:
         )
 
         with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected: corrupted state")):
-            results = list(source.load(ctx))
+            results = rows_until_cut_short(source.load(ctx))
 
         # Discard mode: no quarantined rows yielded, but processing stopped
         assert len(results) == 0
@@ -1301,7 +1322,7 @@ class TestCSVSourceSkipRowsAudit:
         )
 
         with patch.object(CSVRecordReader, "skip_record", side_effect=csv.Error("injected")):
-            list(source.load(ctx))
+            rows_until_cut_short(source.load(ctx))
 
         errors = setup.factory.data_flow.get_validation_errors_for_run(ctx.run_id)
         assert len(errors) == 1

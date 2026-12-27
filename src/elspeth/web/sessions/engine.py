@@ -32,6 +32,7 @@ from sqlalchemy.engine.interfaces import DBAPIConnection
 
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.url import require_sqlite_filename
+from elspeth.core.landscape.connection_keepalive import keep_connections_alive
 from elspeth.core.sqlite_inspection import static_sqlite_read
 
 _SESSION_WRITE_INTENT_OPTION = "elspeth_session_write_intent"
@@ -82,9 +83,8 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
     PRAGMA (SQLite silently ignores it), so the production behaviour is
     identical; only the assertion is skipped for in-memory test DBs.
 
-    Non-SQLite dialects are returned unmodified; their concurrency
-    settings and FK enforcement are the database's responsibility, not
-    ours.
+    PostgreSQL connections use the same TCP keepalives as Landscape.
+    Values in the URL or connect arguments take precedence.
 
     Parameters
     ----------
@@ -129,6 +129,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
 
     try:
         if engine.dialect.name != "sqlite":
+            keep_connections_alive(engine)
             return engine
 
         @event.listens_for(engine, "connect")

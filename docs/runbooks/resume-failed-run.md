@@ -46,9 +46,11 @@ The flag defaults to `false`. It is supported by the `csv` and `json` source
 plugins, including the JSON plugin's JSONL format, for normal live execution.
 A pipeline with multiple sources refuses this option.
 
-Snapshot mode parses and validates the entire finite source and seals its
-emitted rows in the payload store before any row reaches a downstream
-transform or sink. The serialized snapshot is limited to **64 MiB**; this is
+Snapshot mode reads up to the end of the file or the [first fault that stops
+the source](../reference/configuration.md#when-a-source-is-not-read-to-its-end).
+It seals the emitted rows and the reason for any stop in the payload store
+before any row reaches a downstream transform or sink. The serialized snapshot
+is limited to **64 MiB**. This is
 a spool-size limit, not a RAM limit or an input-file-size limit. Parsing and
 holding the snapshot can use more memory, and downstream processing starts
 only after sealing completes. An oversized snapshot fails before downstream
@@ -219,12 +221,37 @@ The resume command validates the checkpoint against the settings it loads for
 the resume attempt. If you need different settings, start a new run instead of
 resuming the old one.
 
+The message names the steps and options that differ. It names
+`ELSPETH_FINGERPRINT_KEY` if the run started with another key, and also if a
+password is another one, because the audit trail cannot tell the two apart. The
+refused resume writes nothing: put the old key or password back and resume
+again. Before you change the key, let interrupted runs finish.
+
 ### "Duplicate row_id"
 
 The checkpoint was corrupted or source data changed. Options:
 1. Start a fresh run.
 2. Preserve the failed run's audit database and checkpoint files if they are
    needed for incident evidence.
+
+### A source was not read to its end
+
+The closing line says `was not read to its end` and names the place. The rows
+before it were processed. Such a run has ended, so a resume cannot read the
+rest. Correct the file and start a new run. If an output write failed after
+all sources finished or stopped, `elspeth resume` can finish writing the rows
+already read. It still reports any source that stopped early.
+
+### A CSV output refused to append
+
+If the file ends inside a quoted cell, the CSV output leaves it unchanged.
+Close the quoted cell, ask an operator to repair the file, or choose a new
+destination in Composer or your settings.
+
+After a repair, a resume that passes the initial checks and reuses the
+recorded file inspection ends with `UNKNOWN`. Check which rows each output
+already received and [avoid writing them twice](sink-effect-recovery.md#finish-the-work-after-unknown)
+before you start a new run.
 
 ### A row raised an unexpected error
 
@@ -434,19 +461,35 @@ If the holder does not finish, find it as in step 1. To end the wait, stop
 the process: Ctrl-C, or a stop of the web server. The run then waits for up to
 80 seconds more, so that its finished rows are written if the lock is released
 by then. After that nothing of the waiting write has run, and each write that
-ends the run asks once, for about 5 seconds. A second Ctrl-C skips the rest of
-the 80 seconds. The run is recorded as interrupted if the database can be
-written by then. Otherwise its record keeps the status `running`, and you resume
-the run when the lock is released.
+ends the run asks once, for half a second or a little more. A second Ctrl-C
+skips the rest of the 80 seconds, and the command usually ends within five
+seconds. A third one ends the process within a few seconds. The run is recorded as
+interrupted if the database can be written by then, or as complete if only its
+last writes were missing. Otherwise its record keeps the status `running`. You
+resume the run when the lock is released and the ended process no longer counts
+as working on the run, at most 80 seconds after it ended. A resume before that
+is refused with `Run is in progress under live leader`. An export of the audit
+record comes after the run's end: one Ctrl-C ends it, and
+`elspeth export-resume` finishes it.
 
 The cancel action of the web service does not end the wait of a run that has
 begun to read its rows. The run stays at "cancelling" until the lock is
 released. Then it decides the row in work, writes its finished rows and ends
-as cancelled.
+as cancelled. If every row was finished before, it ends as complete.
 
-On PostgreSQL only a payload step and the start, takeover and join of a run
-report the wait and see a stop. Every other write of a run waits inside the
-server without a message, and a stop takes effect when the server answers.
+On PostgreSQL most writes of a run wait inside the server. A command line run
+looks for such a wait every five seconds and logs the same warning, which then
+names `a lock in the Landscape database`. A stop ends such a wait too, by the
+same rules: ELSPETH finds the session of the run by its name in
+`pg_stat_activity` and cancels the waiting statement. See
+[Database URLs](../reference/configuration.md#database-urls) for the name.
+
+The page of a run in the Web interface says that the run waits for the audit
+database, and since when, once the wait has lasted for five seconds. The notice
+goes away when the run goes on. With PostgreSQL every server process can tell
+it, whichever of them works the run. If the page says nothing, that does not
+prove that the run does not wait: behind a connection proxy that does not pass
+the name on, or while the database does not answer, ELSPETH cannot know.
 
 The start of a run, a resume and a join wait in the same way. If you stop
 one of these, the command does not wait for the lock. It says how far the

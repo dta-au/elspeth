@@ -15,9 +15,9 @@ from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import BaseModel, Field, StrictInt, StrictStr, field_validator, model_validator
 
+from elspeth.contracts.audited_url import is_sensitive_query_param
 from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.plugin_capabilities import ContentTrust
-from elspeth.plugins.infrastructure.clients.fingerprinting import is_sensitive_query_param
 from elspeth.plugins.infrastructure.clients.response_text import parse_response_json
 from elspeth.plugins.transforms.web_scrape_response import RecordLimitError, ResponseContentError
 

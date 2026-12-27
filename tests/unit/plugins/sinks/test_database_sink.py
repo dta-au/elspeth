@@ -99,6 +99,30 @@ class TestDatabaseSinkEffectCapability:
                 purpose=SinkEffectExecutionPurpose.FRESH,
             )
 
+    @pytest.mark.parametrize("purpose", [SinkEffectExecutionPurpose.FRESH, SinkEffectExecutionPurpose.RESUME])
+    @pytest.mark.parametrize("marker", [{"secret_ref": "OUTPUT_URL"}, {"secret_ref": "OUTPUT_URL", "secret_scope": "server"}])
+    def test_raw_mode_resolution_takes_a_url_that_names_a_secret(self, purpose: SinkEffectExecutionPurpose, marker: dict[str, str]) -> None:
+        options = {"url": marker, "table": "output", "schema": STRICT_SCHEMA, "effect_ledger": EFFECT_LEDGER}
+        assert DatabaseSink._resolve_sink_effect_mode(options, purpose=purpose) == ResolvedSinkEffectMode("append")
+        assert options["url"] == marker
+
+    @pytest.mark.parametrize(
+        ("changed", "refusal"),
+        [
+            ({"url": {"secret_ref": "OUTPUT_URL", "other": "x"}}, "url: Input should be a valid string"),
+            ({"url": {"secret_ref": 3}}, "url: Input should be a valid string"),
+            ({"url": ["OUTPUT_URL"]}, "url: Input should be a valid string"),
+            ({"if_exists": "replace"}, "if_exists"),
+            ({"table": " "}, "table name must not be empty"),
+            ({"effect_ledger": None}, "target-side effect ledger"),
+        ],
+        ids=["more_than_a_marker", "no_name", "list", "mode", "table", "ledger"],
+    )
+    def test_raw_mode_resolution_still_reads_the_rest(self, changed: dict[str, object], refusal: str) -> None:
+        options = {"url": {"secret_ref": "OUTPUT_URL"}, "table": "output", "schema": STRICT_SCHEMA, "effect_ledger": EFFECT_LEDGER}
+        with pytest.raises((PluginConfigError, SinkEffectCapabilityError), match=refusal):
+            DatabaseSink._resolve_sink_effect_mode({**options, **changed}, purpose=SinkEffectExecutionPurpose.FRESH)
+
     def test_raw_mode_resolution_accepts_declared_append_contract(self, tmp_path: Path) -> None:
         mode = DatabaseSink._resolve_sink_effect_mode(
             {

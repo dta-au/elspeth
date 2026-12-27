@@ -28,6 +28,8 @@ import structlog
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import validate_call_admission_outcome
+from elspeth.contracts.audited_url import audited_url
+from elspeth.contracts.audited_url import fingerprint_url as _fingerprint_url
 from elspeth.contracts.call_data import (
     CallPayload,
     HTTPCallError,
@@ -86,7 +88,6 @@ from elspeth.plugins.infrastructure.clients.deadline import (
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     AuditedHeaders,
     audited_response_headers,
-    audited_url,
     names_second_address,
     safe_http_error_text,
 )
@@ -95,9 +96,6 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     fingerprint_params as _fingerprint_params,
-)
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    fingerprint_url as _fingerprint_url,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
     is_sensitive_header as _is_sensitive_header_fn,
@@ -2050,7 +2048,7 @@ class AuditedHTTPClient(AuditedClientBase):
             url=_fingerprint_url(full_url),
             headers=self._filter_request_headers(merged_headers),
             json=json if audit_json is None else audit_json,
-            params=_fingerprint_params(params),
+            params=_fingerprint_params(params, request_url=full_url),
             audit_metadata=audit_request_metadata,
         )
         request_data = request_dto.to_dict()
@@ -2456,7 +2454,11 @@ class AuditedHTTPClient(AuditedClientBase):
             json=json,
             form=form,
             multipart=multipart_metadata,
-            params=_fingerprint_params(params, honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC),
+            params=_fingerprint_params(
+                params,
+                request_url=request.original_url,
+                honor_development_mode=self._audit_policy is HTTPAuditPolicy.GENERIC,
+            ),
             resolved_ip=request.resolved_ip,
         )
         request_data = request_dto.to_dict()

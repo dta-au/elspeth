@@ -175,11 +175,51 @@ fallback output` name every row that ended once, and `quarantined` is a part of
 ⚠ Run EMPTY: 0 rows processed, no row was taken | 2 discarded by the source | 0.10s total
 ```
 
+If a source could not be read to its end, the next line names it, the reason and
+the place. The rows before that place are written. The run ends `PARTIAL` with
+exit code 1, or `FAILED` with exit code 2 if no row succeeded:
+
+```
+source 'orders' was not read to its end: CSV parse error: the quoted field in the record that starts at line 12 is never closed. Reading stopped there; the rest was not read.
+```
+
+Correct the file and start a new run. A resume cannot read the rest. See [When a
+source is not read to its
+end](../reference/configuration.md#when-a-source-is-not-read-to-its-end).
+
 In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
 `quarantined`, `sent_to_fallback` and `rows_split_or_combined`, and the
-discarded records as `discarded_by_source`. The result of `elspeth resume` names
+discarded records as `discarded_by_source`. `sources_cut_short` lists the sources
+that were not read to their end, with `source_name` and `reason`. The result of `elspeth resume` names
 `rows_quarantined` and `rows_sent_to_fallback` too, and the discarded records as
 `rows_discarded_by_source`.
+
+The **Rows not completed** section groups failed results by step or output and
+reason, then lists the first five in source order. For example, if output
+`checked_numbers` discards a row because it needs an integer, the report says
+`at output checked_numbers — A value had the wrong type.`
+When a batch or collector leaves a row out of its result, the report uses
+`step_omitted_row` and names the step, or shows `unknown` if the audit record
+cannot identify it. The row still counts as quarantined.
+
+In JSON, `execution_result` and the `result` of `resume` report the same
+`rows_failed` and `rows_not_completed_total`. The counts in
+`rows_not_completed_by_reason` cover the whole run. Each entry in
+`rows_not_completed` identifies a row by `row_id`, zero-based
+`source_row_index` and `token_id`. Both lists include `node_id` and a
+`reason` code. For output failures they also include the settings name in
+`output_name` and an explanation in `reason_text`. If only a digest of the
+refusal survives an interruption, recovery records `output_rejected`.
+Neither list includes row values or exception text.
+Outputs record `output_type_mismatch`, `output_missing_field` or
+`output_schema_mismatch` in that order of priority for schema errors, and
+`output_encoding_failed`, `output_constraint_failed` or `output_rejected`
+for encoding failures, database constraints or other refusals.
+
+Retries and resume count each failed result once. The `interrupted` event
+lists failures recorded so far and counts unfinished work separately in
+`rows_waiting_for_resume`. If failure details cannot be read, check
+`rows_not_completed_error` before interpreting an empty or absent list.
 
 Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
@@ -489,6 +529,10 @@ Resume mode:
   an earlier run's file; with `mode: append` they are
 - Continues from last successful checkpoint
 - Exits with the same [exit codes](#exit-codes) as `elspeth run --execute`
+- Refuses a run that is already complete with `Run already completed
+  successfully` and exit code 1, and changes nothing. This is also the answer
+  when the process ended just after the run's last row was recorded: nothing is
+  missing then
 
 A run that a web server started and that is still `running` belongs to the web
 service: a web server continues it, also after a restart. `elspeth resume

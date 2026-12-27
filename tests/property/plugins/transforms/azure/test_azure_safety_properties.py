@@ -12,7 +12,7 @@ Properties tested:
 1. ContentSafetyThresholds: Pydantic validation enforces 0-6 range
 2. _check_thresholds: threshold comparison correctness and completeness
 3. _AZURE_CATEGORY_MAP: structural alignment with thresholds model
-4. get_fields_to_scan: field selection modes ("all", single, list)
+4. value_text: scalar and nested text collection
 5. _analyze_content: fail-CLOSED on unknown/missing categories
 6. _analyze_prompt: strict bool type validation on attackDetected
 """
@@ -22,7 +22,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from elspeth.plugins.transforms.azure.content_safety import (
@@ -30,7 +30,7 @@ from elspeth.plugins.transforms.azure.content_safety import (
     AzureContentSafety,
     ContentSafetyThresholds,
 )
-from elspeth.plugins.transforms.safety_utils import get_fields_to_scan
+from elspeth.plugins.transforms.safety_utils import value_text
 from elspeth.testing import make_pipeline_row
 
 # =============================================================================
@@ -279,69 +279,51 @@ class TestAzureCategoryMapProperties:
 
 
 # =============================================================================
-# get_fields_to_scan Properties
+# value_text Properties
 # =============================================================================
 
 
-class TestFieldScanSelectionProperties:
-    """Field selection must correctly handle 'all', single string, and list modes."""
+class TestValueTextProperties:
+    """The shared collector preserves text and names unread scalar types."""
+
+    @given(
+        value=st.one_of(
+            st.text(min_size=0, max_size=20),
+            st.integers(min_value=-100, max_value=100),
+            st.floats(allow_nan=False, allow_infinity=False),
+            st.booleans(),
+            st.none(),
+        )
+    )
+    @settings(max_examples=200)
+    def test_scalar_text_is_collected_and_other_scalars_are_named(self, value: object) -> None:
+        result = value_text(value)
+
+        if isinstance(value, str):
+            assert result.texts == (value,)
+            assert result.unread_type is None
+        else:
+            assert result.texts == ()
+            assert result.unread_type == type(value).__name__
+        assert result.nested is False
 
     @given(
         row=st.dictionaries(
-            keys=st.text(min_size=1, max_size=10, alphabet="abcdefghijklmnopqrstuvwxyz"),
-            values=st.one_of(
-                st.text(min_size=0, max_size=20),
-                st.integers(min_value=-100, max_value=100),
-                st.floats(allow_nan=False, allow_infinity=False),
-                st.none(),
-            ),
-            min_size=1,
+            keys=st.text(min_size=0, max_size=10, alphabet="abcdefghijklmnopqrstuvwxyz"),
+            values=st.text(min_size=0, max_size=20),
+            min_size=0,
             max_size=8,
-        ),
+        )
     )
     @settings(max_examples=200)
-    def test_all_mode_selects_only_string_fields(self, row: dict[str, Any]) -> None:
-        """Property: 'all' mode returns only keys with string values."""
-        result = get_fields_to_scan("all", make_pipeline_row(row))
+    def test_object_keys_and_values_are_collected_in_order(self, row: dict[str, str]) -> None:
+        frozen = make_pipeline_row({"value": row})["value"]
+        result = value_text(frozen)
+        expected = tuple(item for pair in row.items() for item in pair)
 
-        expected = [k for k, v in row.items() if isinstance(v, str)]
-        assert result == expected
-
-    @given(
-        field_name=st.text(min_size=1, max_size=10, alphabet="abcdefghijklmnopqrstuvwxyz"),
-    )
-    @settings(max_examples=100)
-    def test_single_string_mode_returns_singleton_list(self, field_name: str) -> None:
-        """Property: Single string field name returns [field_name].
-
-        'all' is a reserved keyword that triggers a different code path;
-        exclude it from this property.
-        """
-        assume(field_name != "all")
-        result = get_fields_to_scan(field_name, make_pipeline_row({}))
-        assert result == [field_name]
-
-    @given(
-        fields=st.lists(
-            st.text(min_size=1, max_size=10, alphabet="abcdefghijklmnopqrstuvwxyz"),
-            min_size=1,
-            max_size=5,
-            unique=True,
-        ),
-    )
-    @settings(max_examples=100)
-    def test_list_mode_returns_exact_list(self, fields: list[str]) -> None:
-        """Property: List of field names is returned as-is."""
-        result = get_fields_to_scan(fields, make_pipeline_row({}))
-        assert result == fields
-
-    def test_all_mode_empty_row_returns_empty(self) -> None:
-        """Property: 'all' mode on empty row returns empty list."""
-        assert get_fields_to_scan("all", make_pipeline_row({})) == []
-
-    def test_all_mode_no_strings_returns_empty(self) -> None:
-        """Property: 'all' mode with only non-string values returns empty list."""
-        assert get_fields_to_scan("all", make_pipeline_row({"a": 1, "b": 3.14, "c": None})) == []
+        assert result.texts == expected
+        assert result.nested is True
+        assert result.unread_type is None
 
 
 # =============================================================================

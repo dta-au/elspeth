@@ -23,6 +23,7 @@ from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import SourceDataConfig, TextEncoding
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -31,8 +32,10 @@ from elspeth.plugins.infrastructure.text_decoding import (
     contains_escaped_bytes,
     decoding_codec,
     escaped_line_to_bytes,
+    is_misread_to_the_end,
     line_byte_codec,
 )
+from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, end_early, misread_reason, shift_damage_reason
 from elspeth.plugins.sources._schema_admission import admit_source_row, refuse_unmeetable_guarantees
 
 
@@ -68,7 +71,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1ef17cbd674868e9"
+    source_file_hash: str | None = "sha256:ccdf4eed149924a9"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -148,20 +151,34 @@ class TextSource(BaseSource):
             raise FileNotFoundError(f"Text file not found: {self._path}")
 
         self._first_valid_row_processed = False
+        stop = yield from self._load_lines(ctx)
+
+        if not self._first_valid_row_processed and self._contract_builder is not None:
+            self.set_schema_contract(self._contract_builder.contract.with_locked())
+        if stop is not None:
+            raise stop
+
+    def _load_lines(self, ctx: SourceContext) -> LoadedRows:
         line_num = 0
         skipped_blank_lines = 0
-
         try:
             # BYTE_ESCAPE_ERRORS keeps an undecodable code unit on its own line
             # for every codec; surrogateescape cannot for UTF-16/UTF-32, where
             # the decode error aborted the whole read-ahead chunk. A leading
             # UTF-8 BOM is consumed, never emitted as row data.
             read_encoding = decoding_codec(self._encoding)
-            line_codec = line_byte_codec(self._path, read_encoding)
             with open(self._path, encoding=read_encoding, errors=BYTE_ESCAPE_ERRORS, newline="") as f:
+                line_codec = line_byte_codec(f, read_encoding)
                 for line_num, raw_line in enumerate(f, start=1):
                     if contains_escaped_bytes(raw_line):
+                        if reason := shift_damage_reason(self._encoding, line_num):
+                            self._record_skipped_blank_lines(ctx, skipped_blank_lines)
+                            return self._end_early(ctx, {"__line_number__": line_num}, reason, line_number=line_num)
                         raw_bytes = escaped_line_to_bytes(raw_line, line_codec, line_number=line_num)
+                        if is_misread_to_the_end(raw_bytes, line_codec.codec):
+                            evidence: StopEvidence = {"__line_number__": line_num, "__raw_bytes_hex__": raw_bytes.hex()}
+                            self._record_skipped_blank_lines(ctx, skipped_blank_lines)
+                            return self._end_early(ctx, evidence, misread_reason(self._encoding, line_num), line_number=line_num)
                         quarantined = self._record_parse_error(
                             ctx=ctx,
                             row={
@@ -198,16 +215,15 @@ class TextSource(BaseSource):
             # Reached only when a codec refuses the stream outright, bypassing
             # the error handler (utf-16/utf-32 without a BOM raise at the start
             # of the stream, before any line is read).
-            error_line = line_num + 1 if line_num > 0 else 1
-            quarantined = self._record_parse_error(
-                ctx=ctx,
-                row={"file_path": str(self._path), "__line_number__": error_line},
-                error_msg=f"Text parse error at line {error_line}: invalid {self._encoding} encoding ({exc})",
-                source_row_index=error_line - 1,
-            )
-            if quarantined is not None:
-                yield quarantined
+            error_line = line_num + 1
+            reason = f"Text parse error at line {error_line}: invalid {self._encoding} encoding ({exc.reason})"
+            self._record_skipped_blank_lines(ctx, skipped_blank_lines)
+            return self._end_early(ctx, {"__line_number__": error_line}, reason, line_number=error_line)
 
+        self._record_skipped_blank_lines(ctx, skipped_blank_lines)
+        return None
+
+    def _record_skipped_blank_lines(self, ctx: SourceContext, skipped_blank_lines: int) -> None:
         if skipped_blank_lines > 0:
             # Audit the source-boundary filtering decision without inventing
             # synthetic quarantine rows for intentionally skipped blanks.
@@ -221,8 +237,15 @@ class TextSource(BaseSource):
                 destination="discard",
             )
 
-        if not self._first_valid_row_processed and self._contract_builder is not None:
-            self.set_schema_contract(self._contract_builder.contract.with_locked())
+    def _end_early(self, ctx: SourceContext, evidence: StopEvidence, reason: str, *, line_number: int) -> SourceNotReadToEndError:
+        """Record why the rest cannot be read. It is the last record of the source, after the skipped blank lines."""
+        return end_early(
+            ctx,
+            row={"file_path": str(self._path), **evidence},
+            reason=reason,
+            destination=self._on_validation_failure,
+            source_row_index=line_number - 1,
+        )
 
     @classmethod
     def get_agent_assistance(cls, *, issue_code: str | None = None) -> PluginAssistance | None:

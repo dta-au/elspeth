@@ -47,7 +47,7 @@ from elspeth.contracts import (
     PluginSchema,
     SourceRow,
 )
-from elspeth.contracts.diversion import RowDiversion, SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, RowDiversion, SinkWriteResult
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.field_spelling import FieldMappingKeys, SourceFieldRenames, normalized_field_name_or_empty
 from elspeth.contracts.plugin_capabilities import (
@@ -664,6 +664,12 @@ class BaseTransform(ABC):
     # the transform. Empty frozenset = no fields added = no check needed.
     declared_output_fields: frozenset[str] = frozenset()
 
+    # Opt in on the concrete class only when every name absent from the
+    # input that the step can emit is covered by declared_created_fields
+    # or carried_output_fields(). Leave this unset when the data supplies
+    # new names, as a CSV header can.
+    declares_all_new_fields: ClassVar[bool] = False
+
     # Input-field declaration for ADR-013.
     # Normalized from TransformDataConfig.required_input_fields at construction
     # time via _initialize_declared_input_fields(). Empty frozenset means the
@@ -1082,6 +1088,21 @@ class BaseTransform(ABC):
         arm, the union-coalesce refusal). The default carries nothing.
         """
         return {}
+
+    def author_promised_output_fields(self) -> frozenset[str]:
+        """Names that only the author's ``schema`` options promise on every emitted row.
+
+        ``_output_schema_config`` holds two promises in one list: what the
+        author wrote (``guaranteed_fields``, required ``fields``) and what the
+        plugin says it writes. This is the first without the second. A row
+        that arrives without such a field is that row's data; a missing field
+        of any other name is a fault of the transform (ADR-014).
+        """
+        if self._schema_config is None:
+            return frozenset()
+        written = self.declared_output_fields | self.carried_output_fields()
+        written |= frozenset(definition.name for definition in self.created_output_fields())
+        return self._schema_config.get_effective_guaranteed_fields() - written
 
     def _stamped_output_field_contracts(self) -> dict[str, FieldContract]:
         """The declared contract of every field this transform stamps on emission.
@@ -2499,7 +2520,15 @@ class BaseSink(ABC, SinkEffectContract):
 
     # === Diversion Infrastructure ===
 
-    def _divert_row(self, row_data: dict[str, Any], *, row_index: int, reason: str) -> None:
+    def _divert_row(
+        self,
+        row_data: dict[str, Any],
+        *,
+        row_index: int,
+        reason: str,
+        kind: OutputRefusalKind = OutputRefusalKind.REJECTED,
+        type_fields: tuple[str, ...] = (),
+    ) -> None:
         """Record a row diversion during write().
 
         Called by concrete sinks when an individual row fails at the
@@ -2512,6 +2541,8 @@ class BaseSink(ABC, SinkEffectContract):
             row_data: The row dict that couldn't be written.
             row_index: Index in the original batch (for token correlation).
             reason: Human-readable reason for the diversion.
+            kind: Closed category for the completion report.
+            type_fields: Normalized names of fields with type errors.
 
         Raises:
             FrameworkBugError: If _on_write_failure has not been set
@@ -2523,12 +2554,18 @@ class BaseSink(ABC, SinkEffectContract):
                 f"is not set. Configure on_write_failure in pipeline YAML or "
                 f"re-raise the exception to crash the pipeline."
             )
-        self._diversion_log.append(RowDiversion(row_index=row_index, reason=reason, row_data=row_data))
+        self._diversion_log.append(RowDiversion(row_index=row_index, reason=reason, row_data=row_data, kind=kind, type_fields=type_fields))
 
     def _log_diversions(self, diversions: Sequence[RowDiversion]) -> None:
         """Log rows refused before the sink saw them, each as if the sink refused it itself."""
         for diversion in diversions:
-            self._divert_row(dict(diversion.row_data), row_index=diversion.row_index, reason=diversion.reason)
+            self._divert_row(
+                dict(diversion.row_data),
+                row_index=diversion.row_index,
+                reason=diversion.reason,
+                kind=diversion.kind,
+                type_fields=diversion.type_fields,
+            )
 
     def _reset_diversion_log(self) -> None:
         """Clear the diversion log. Called by SinkExecutor before each write()."""

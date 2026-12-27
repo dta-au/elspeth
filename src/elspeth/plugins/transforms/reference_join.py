@@ -890,9 +890,10 @@ class ReferenceJoin(BaseTransform):
     # ``is_column_naming_config_option``, so it needs no classification here.
     output_naming_config_keys: frozenset[str] = frozenset()
     name = "reference_join"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2ce978d316ec3edc"
+    source_file_hash: str | None = "sha256:e5e5c7d588fd7365"
     config_model = ReferenceJoinConfig
     passes_through_input = True
     usage_when_to_use: str = (

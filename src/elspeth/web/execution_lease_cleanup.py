@@ -229,9 +229,10 @@ class ExecutionLeaseSQLSubmission:
 
         Only a statement that got no answer is sent again, and only while the
         lease it is about still lasts. It stays the one submission: its worker
-        waits here. A stopping server wakes the wait at once and then nothing
-        more is sent; an acquisition also stops when other work waits for a
-        worker, since it holds one.
+        waits here. A server that begins to stop ends the pause, and the
+        statement is sent once more at once; while it stops, one without an
+        answer is not sent again. An acquisition also ends when other work
+        waits for a worker, since it holds one.
         """
         from elspeth.web.async_workers import MAX_WORKERS, outstanding_admissions
         from elspeth.web.coordination.lifecycle import _UNANSWERED_STATEMENT_PAUSE_SECONDS, leaves_the_lease_unproved
@@ -240,12 +241,11 @@ class ExecutionLeaseSQLSubmission:
             return False
         stopping = self.obligation.registry.recovery.instance_draining
         left = ends_at - time.monotonic()
-        if left <= 0.0:
+        if left <= 0.0 or stopping.is_set():
             return False
         if self.arm is _ExecutionSQLArm.ACQUIRE and outstanding_admissions() > MAX_WORKERS:
             return False
-        if stopping.wait(min(_UNANSWERED_STATEMENT_PAUSE_SECONDS, left)):
-            return False
+        stopping.wait(min(_UNANSWERED_STATEMENT_PAUSE_SECONDS, left))
         if ends_at - time.monotonic() <= 0.0:
             return False
         self.tries_without_answer += 1

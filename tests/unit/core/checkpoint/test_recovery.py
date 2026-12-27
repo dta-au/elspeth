@@ -40,6 +40,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_work_items_table,
     tokens_table,
+    validation_errors_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import insert_crashed_leader_seat, make_landscape_db
@@ -170,7 +171,7 @@ def _insert_run(
                 source_node_id="source-node",
                 source_name="primary",
                 plugin_name="test_source",
-                lifecycle_state="loaded",
+                lifecycle_state="exhausted",
                 config_hash=fake_sha256("src_cfg"),
                 schema_json="{}",
                 schema_contract_json=schema_contract_json,
@@ -619,7 +620,7 @@ def test_can_resume_rejects_incomplete_source_lifecycle(
     """elspeth-1f5b83cd28: the advisory gate must refuse what resume() refuses.
 
     ``resume()`` raises ``IncompleteSourceResumeError`` for any source whose
-    lifecycle never reached ``SOURCE_COMPLETE_LIFECYCLE_STATES`` — resume
+    lifecycle never reached ``SOURCE_DELIVERS_NO_MORE_STATES`` — resume
     replays only persisted row payloads, so unread source rows would be
     silently lost. ``can_resume`` answering True for such a run is a false
     green: the operator is told the run is recoverable, then every resume
@@ -643,7 +644,7 @@ def test_can_resume_rejects_incomplete_source_lifecycle(
     assert exc_info.value.reason == check.reason
 
 
-@pytest.mark.parametrize("lifecycle_state", ["exhausted", "loaded"])
+@pytest.mark.parametrize("lifecycle_state", ["exhausted", "cut_short"])
 def test_can_resume_accepts_complete_source_lifecycle(
     db: LandscapeDB,
     checkpoint_manager: CheckpointManager,
@@ -653,8 +654,25 @@ def test_can_resume_accepts_complete_source_lifecycle(
     """Both ADR-038 complete states pass the source-lifecycle gate."""
     run_id = f"run-complete-source-{lifecycle_state}"
     graph = _create_failed_run_with_checkpoint(db, checkpoint_manager, run_id)
+    refusal = "verr_stop" if lifecycle_state == "cut_short" else None
     with db.engine.begin() as conn:
-        conn.execute(update(run_sources_table).where(run_sources_table.c.run_id == run_id).values(lifecycle_state=lifecycle_state))
+        if refusal is not None:
+            conn.execute(
+                validation_errors_table.insert().values(
+                    error_id=refusal,
+                    run_id=run_id,
+                    row_hash="0" * 64,
+                    error="a quote is open",
+                    schema_mode="parse",
+                    destination="discard",
+                    created_at=datetime.now(UTC),
+                )
+            )
+        conn.execute(
+            update(run_sources_table)
+            .where(run_sources_table.c.run_id == run_id)
+            .values(lifecycle_state=lifecycle_state, cut_short_error_id=refusal)
+        )
 
     check = recovery_manager.can_resume(run_id, graph)
     assert check.can_resume is True

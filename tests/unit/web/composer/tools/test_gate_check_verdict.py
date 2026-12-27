@@ -16,6 +16,7 @@ from elspeth.web.composer.csv_source_sample import sample_csv_source
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._generation_responses import ProofDiagnostic
+from tests.helpers.source_proof import checked_source_proof
 
 _BLOB_ID = "11111111-1111-4111-8111-111111111111"
 _MISMATCH = "gate_expression_type_mismatch_against_source_schema"
@@ -110,15 +111,7 @@ def _diagnostics(
         other_sources=other_sources,
         on_validation_failure=on_validation_failure,
     )
-    diagnostics = generation._compute_proof_diagnostics_for_source(
-        state,
-        walks=generation._ProofWalks(state),
-        source_name="main",
-        source=state.sources["main"],
-        blob_id=_BLOB_ID,
-        blob_resolver=lambda _blob_id: blob,
-        declared_input_type_budget=generation._DeclaredInputTypeProofBudget(),
-    )
+    diagnostics = _request(state, blob)
     assert tuple(found["code"] for found in diagnostics if found["severity"] == "blocking" and found["code"] != _MISMATCH) == also_blocks
     return [found for found in diagnostics if found["code"] == _MISMATCH]
 
@@ -162,7 +155,7 @@ def _source_and_blob(
 
 
 def _request(state: CompositionState, blob: generation.ResolvedProofBlob) -> tuple[Mapping[str, Any], ...]:
-    result = generation.compute_proof_diagnostics(state, context=generation._AuthoritativeProofContext(resolve=lambda _: blob))
+    result = checked_source_proof(state, context=generation._AuthoritativeProofContext(resolve=lambda _: blob))
     assert isinstance(result, generation.ProofEvaluated)
     return result.diagnostics
 
@@ -215,7 +208,7 @@ def test_rewritten_text_failure_warns_without_sampling() -> None:
     with patch.object(ExpressionParser, "evaluate", autospec=True) as evaluate:
         (found,) = _diagnostics(b"amount\n5\n", step, _gate("row['amount'] + 1 > 0", reads="after"))
     evaluate.assert_not_called()
-    assert found["severity"] == "warning" and found["evidence_locator"]["sample_row_index"] is None
+    assert found["severity"] == "warning" and "sample_row_index" not in found["evidence_locator"]
     assert "does not stop the run" in found["message"]
 
 
@@ -584,6 +577,15 @@ def test_the_locator_names_the_first_failing_sample_even_when_routed_elsewhere()
     earlier = _gate("row['id'] != '1'", node_id="earlier", on_true="checked")
     (found,) = _diagnostics(content, earlier, _gate(_FIRST_LETTER, reads="checked"))
     assert (found["severity"], found["evidence_locator"]["sample_row_index"]) == ("warning", 0)
+
+
+@pytest.mark.parametrize(
+    ("content", "condition", "severity", "row"),
+    [(b"id,status\n1,ok\n2,\n", _FIRST_LETTER, "warning", 1), (b"id,status\n1,ok\n2,ok\n", "row['id'] > 1", "blocking", 0)],
+)
+def test_the_locator_counts_the_failing_row_from_the_first(content: bytes, condition: str, severity: str, row: int) -> None:
+    (found,) = _diagnostics(content, _gate(condition))
+    assert (found["severity"], found["evidence_locator"]["sample_row_index"]) == (severity, row)
 
 
 def test_a_gate_before_that_could_grow_a_string_is_never_evaluated() -> None:

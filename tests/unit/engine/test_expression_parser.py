@@ -1683,7 +1683,7 @@ class TestEvaluatorFailClosed:
         fake_node.end_lineno = 1
         fake_node.end_col_offset = 1
 
-        evaluator = _ExpressionEvaluator({"x": 42})
+        evaluator = _ExpressionEvaluator({"x": 42}, growing_literals=frozenset())
         with pytest.raises(ExpressionSecurityError, match="FakeExpr"):
             evaluator.visit(fake_node)
 
@@ -1710,7 +1710,7 @@ class TestEvaluatorFailClosed:
         from elspeth.core.expression_parser import _ExpressionEvaluator
 
         tree = _ast.parse("row['x'] == 1", mode="eval")
-        evaluator = _ExpressionEvaluator({"x": 1})
+        evaluator = _ExpressionEvaluator({"x": 1}, growing_literals=frozenset())
         assert evaluator.visit(tree) is True
 
     def test_structural_node_rejected(self) -> None:
@@ -1727,7 +1727,7 @@ class TestEvaluatorFailClosed:
 
         from elspeth.core.expression_parser import _ExpressionEvaluator
 
-        evaluator = _ExpressionEvaluator({"x": 1})
+        evaluator = _ExpressionEvaluator({"x": 1}, growing_literals=frozenset())
         with pytest.raises(ExpressionSecurityError, match="Load"):
             evaluator.visit(_ast.Load())
 

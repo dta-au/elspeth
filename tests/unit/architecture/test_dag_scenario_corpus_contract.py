@@ -1146,7 +1146,27 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # recorded gate settings. The gate node keys, the settings digest of the run and
 # the projection digests derived from them move; with those mapped back, every
 # case equals its previous run. Previous registry pin 696da74e...
-EXPECTED_CASE_REGISTRY_SHA256 = "593f72f8cb5f29e5ac97b1a96cf74c36669d8606b5a526b7697d86ea4437dadd"
+# The CSV source loses one row to a bad byte, not the file: its digest moves in
+# fifteen node records and in the reopen-resume full history (7d9f0d6c... ->
+# 1aa8f764..., measured by the production harness). With the former digest put
+# back, the manifest differs in that history pin only. Previous registry pin
+# 083880a0...
+# The CSV and JSON sources say where they stopped reading: the CSV digest moves
+# in fifteen node records, the JSON digest in one, and both in the reopen-resume
+# full history (1aa8f764... -> f3067668..., measured by the production harness;
+# with both former digests put back the former history holds). Nothing else in
+# the registry changes. Previous registry pin fee1f86b...
+# An output records the kind of its refusal: "output_rejected" joins the three
+# failed states of the case whose one terminal fails. Four plugin digests move
+# (JSON output, passthrough, value_transform, json_explode), and with them the
+# reopen-resume full history (500cae10... -> 4d20c7a8..., measured by the
+# production harness; with the four former digests put back the former history
+# holds). Previous registry pin 7af53403...
+# The repairs of the CSV and JSON sources and outputs move plugin digests only.
+# With every plugin digest as before put back, the former reopen-resume history
+# holds (4d20c7a8... -> 796537cf..., measured by the production harness).
+# Previous registry pin 30e631c0...
+EXPECTED_CASE_REGISTRY_SHA256 = "ead3205da64067aa181a7642e2abdaeadec6ea675be9fbb5ecff5b5b75d0d12c"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

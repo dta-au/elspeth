@@ -108,6 +108,9 @@ interrupted = False
 try:
     with shutdown_handler_context() as (event, cause):
         watched.append(event)
+        # A worker of the run that pauses until the stop. The process does not end before it does.
+        threading.Thread(target=event.wait).start()
+        time.sleep(0.2)
         sys.setprofile(at_return)
         event.wait(timeout=20)
 except KeyboardInterrupt:
@@ -139,6 +142,20 @@ with shutdown_handler_context() as (event, cause):
 )
 
 
+_WITH_MANY_FILES_OPEN = (
+    _PREAMBLE
+    + """
+import os, resource
+
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+kept = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
+with shutdown_handler_context() as (event, cause):
+    signal.raise_signal(signal.Signals[sys.argv[1]])
+    print(f"highest={max(kept) > 1024} stopped={event.wait(timeout=20)} cause={cause().name}", flush=True)
+"""
+)
+
+
 def _in_a_process_of_its_own(script: str, *names: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(script), *names],
@@ -165,8 +182,8 @@ def test_a_second_interrupt_while_the_event_is_being_set_interrupts_the_process(
 
 
 @pytest.mark.parametrize("first", ["SIGTERM", "SIGINT"])
-def test_a_second_interrupt_that_leaves_the_events_lock_held_still_ends_the_run(first: str) -> None:
-    """Nobody can set the event any more, so the end of the run must not wait for the thread that tries to."""
+def test_a_second_interrupt_while_the_main_thread_takes_the_events_lock_still_ends_the_process(first: str) -> None:
+    """It must not leave the lock taken: a worker that waits on the event would then never end, nor would the process."""
     ended = _in_a_process_of_its_own(_INTERRUPTED_WITH_THE_LOCK_OF_THE_EVENT_HELD, first)
 
     assert (ended.returncode, ended.stdout.strip()) == (0, "sent=True interrupted=True"), ended.stderr[-3000:]
@@ -178,6 +195,13 @@ def test_a_second_termination_signal_while_the_event_is_being_set_ends_the_proce
     ended = _in_a_process_of_its_own(_INSIDE_THE_SETTING_OF_THE_EVENT, first, "SIGTERM")
 
     assert ended.returncode == -signal.SIGTERM, (ended.returncode, ended.stdout, ended.stderr[-3000:])
+
+
+@pytest.mark.parametrize("received", ["SIGTERM", "SIGINT"])
+def test_a_signal_stops_a_run_with_more_than_a_thousand_open_files(received: str) -> None:
+    ended = _in_a_process_of_its_own(_WITH_MANY_FILES_OPEN, received)
+
+    assert (ended.returncode, ended.stdout.strip()) == (0, "highest=True stopped=True cause=HOST"), ended.stderr[-3000:]
 
 
 @pytest.mark.parametrize(("first", "second"), [("SIGTERM", "SIGINT"), ("SIGINT", "SIGTERM"), ("SIGINT", "SIGINT"), ("SIGTERM", "SIGTERM")])

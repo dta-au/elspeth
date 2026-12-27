@@ -89,6 +89,7 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
     tokens_table,
+    validation_errors_table,
 )
 from elspeth.core.landscape.source_lifecycle import incomplete_sources as _incomplete_sources
 from elspeth.core.payload_ledger.admission import CheckedManifest, admit_run_on, matches_admission_on, run_header_publication_keys
@@ -123,6 +124,8 @@ class RunSourceLifecycleRecord:
     lifecycle_state: str
     source_schema_json: str | None = None
     normalization_version: str | None = None
+    # The refusal that ended the source before the end of its input.
+    cut_short_error_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1299,7 +1302,7 @@ class RunLifecycleRepository:
         - non-live run mode             → no mode-aware resume exists;
         - no checkpoint rows            → no resume point exists;
         - no ``run_sources`` records    → ``EmptyResumeStateError``;
-        - any source lifecycle outside ``SOURCE_COMPLETE_LIFECYCLE_STATES``
+        - any source lifecycle outside ``SOURCE_DELIVERS_NO_MORE_STATES``
                                         → ``IncompleteSourceResumeError``.
 
         When the run IS resumable, undecided tokens keep their BUFFERED
@@ -1506,6 +1509,7 @@ class RunLifecycleRepository:
         plugin_name: str,
         config_hash: str,
         lifecycle_state: str | RunSourceLifecycleState,
+        cut_short_error_id: str | None = None,
         source_schema_json: str | None = None,
         schema_contract: SchemaContract | None = None,
         field_resolution_mapping: Mapping[str, str] | None = None,
@@ -1517,14 +1521,21 @@ class RunLifecycleRepository:
         Multi-source runs cannot honestly store schema, field resolution, or
         lifecycle as run-level singleton columns. This table preserves the
         configuration source name and source node identity for audit queries.
-        The node existence check, the upsert decision and the write share one
-        leader-fenced transaction (ADR-048).
+        ``cut_short_error_id`` names the validation error of this source that
+        says why it stopped early; it is required for ``cut_short`` and refused
+        for every other state. The node and refusal existence checks, the upsert
+        decision and the write share one leader-fenced transaction (ADR-048).
         """
         try:
             lifecycle = RunSourceLifecycleState(lifecycle_state)
         except ValueError as exc:
             allowed = ", ".join(state.value for state in RunSourceLifecycleState)
             raise AuditIntegrityError(f"Invalid run source lifecycle_state={lifecycle_state!r}; expected one of: {allowed}.") from exc
+        if (lifecycle is RunSourceLifecycleState.CUT_SHORT) is not (cut_short_error_id is not None):
+            raise AuditIntegrityError(
+                f"run source {source_name!r} lifecycle_state={lifecycle.value!r}: only a source that was cut short, and every such source, "
+                "names the validation error that says why."
+            )
 
         schema_contract_json: str | None = None
         schema_contract_hash: str | None = None
@@ -1551,6 +1562,7 @@ class RunLifecycleRepository:
             "schema_contract_hash": schema_contract_hash,
             "field_resolution_json": field_resolution_json,
             "lifecycle_state": lifecycle.value,
+            "cut_short_error_id": cut_short_error_id,
             "recorded_at": now(),
         }
         try:
@@ -1574,6 +1586,20 @@ class RunLifecycleRepository:
                     raise AuditIntegrityError(
                         f"run_sources source_node_id={source_node_id!r} for run_id={coordination_token.run_id!r} references "
                         f"node_type={source_node.node_type!r}; expected {NodeType.SOURCE.value!r}."
+                    )
+                if (
+                    cut_short_error_id is not None
+                    and conn.execute(
+                        select(validation_errors_table.c.error_id)
+                        .where(validation_errors_table.c.error_id == cut_short_error_id)
+                        .where(validation_errors_table.c.run_id == coordination_token.run_id)
+                        .where(validation_errors_table.c.node_id == source_node_id)
+                    ).fetchone()
+                    is None
+                ):
+                    raise AuditIntegrityError(
+                        f"run_sources cut_short_error_id={cut_short_error_id!r} is no validation error of source "
+                        f"{source_node_id!r} in run_id={coordination_token.run_id!r}."
                     )
                 existing = conn.execute(
                     select(run_sources_table.c.source_node_id)
@@ -1756,6 +1782,7 @@ class RunLifecycleRepository:
                 run_sources_table.c.source_node_id,
                 run_sources_table.c.source_name,
                 run_sources_table.c.lifecycle_state,
+                run_sources_table.c.cut_short_error_id,
                 run_sources_table.c.schema_json,
                 run_sources_table.c.field_resolution_json,
             ).where(run_sources_table.c.run_id == run_id)
@@ -1771,6 +1798,7 @@ class RunLifecycleRepository:
                     if row.field_resolution_json is not None
                     else None
                 ),
+                cut_short_error_id=row.cut_short_error_id,
             )
             for row in rows
         }

@@ -2012,10 +2012,10 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     ),
     DirectValidationGuidance(
         "source_options_file_mismatch",
-        "The call kept the source's stored options, and the settings named in the message do not fit the new file's header. "
-        "Nothing was changed.",
-        "Look at the new file, then make the call again and send options that describe it. Options you send replace all the "
-        "stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
+        "The settings named in the message do not fit the source's file. The call sent them, it kept the source's stored "
+        "options, or they follow from the file's stored type or name. Nothing was changed.",
+        "Look at the file, then make the call again and send options that describe it. Except in a patch, options you send "
+        "replace all the stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
     ),
     DirectValidationGuidance(
         "source_blob_encoding_invalid",
@@ -3475,7 +3475,8 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                         "node_id": node.id,
                         "field": reported_fields[0] if reported_fields else None,
                         "fields": list(fields),
-                        "sample_row_index": failed_index,
+                        # Without a failed row in the sample there is no row to name.
+                        **({} if failed_index is None else {"sample_row_index": failed_index}),
                         "source_schema_mode": "observed",
                     },
                 )
@@ -3635,6 +3636,15 @@ def _gate_evaluation_failure_text(
                 f"{subject} produced a non-finite result (NaN or infinity) for a sampled row. This is "
                 f"not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
                 "Rework the arithmetic so it cannot yield NaN or infinity (guard the operands), then re-run preview_pipeline.",
+            )
+        case "result_too_large":
+            return (
+                f"{subject} makes a value that is too long for a sampled row, or whose length is not known before it is made: "
+                "repeated, joined or %-formatted text or lists may be at most 4,194,304 characters or items longer than the longest "
+                f"value they are made from, and a product of whole numbers may have 4,300 digits. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                "Compare the fields themselves instead of a repeated or combined copy, and use only text as a %-template. A step "
+                "before the gate has the same limit for each operation, so keep long parts in separate fields. Then re-run "
+                "preview_pipeline.",
             )
         case "unexpected_error":
             return (

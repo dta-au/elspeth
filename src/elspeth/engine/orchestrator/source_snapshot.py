@@ -4,6 +4,9 @@ The source plugin parses and validates the entire input before any downstream
 effect. The snapshot stores valid emissions and the same storable quarantine
 values and substitution evidence used in streaming intake. A resumed worker never
 reopens the mutable input path or reruns source validation.
+
+The last line says how the source ended: at the end of its input, or before it,
+why, and which validation error records that. A snapshot without that line is not complete.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from typing import TYPE_CHECKING
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, QuarantineSubstitution
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.source_end import SourceNotReadToEndError, SourceReading, SourceStop
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.landscape.execution.operation_payloads import SOURCE_SNAPSHOT_VERSION, source_snapshot_ref
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -38,7 +42,7 @@ def load_committed_source_snapshot(
     run_id: str,
     source_id: str,
     source_name: str,
-) -> tuple[SourceRow, ...]:
+) -> SourceReading:
     """Load the sole completed source-load snapshot admitted by Landscape."""
     operations = [
         operation
@@ -92,20 +96,28 @@ def capture_source_snapshot_rows(
             if admit_work(ctx.shutdown_event) is None:
                 raise WorkAdmissionRefused("shutdown requested at source snapshot exhaustion") from None
             return
+        except SourceNotReadToEndError as end:
+            if end.last_row is None:
+                raise
+            last_row = _with_its_refusal(end.last_row, ctx)
+            raise SourceNotReadToEndError(end.stop.reason, error_id=end.stop.error_id, last_row=last_row) from None
         if type(source_row) is not SourceRow:
             raise TypeError("source snapshot requires SourceRow values")
-        if source_row.is_quarantined:
-            if source_row.quarantine_substitutions:
-                raise OrchestrationInvariantError("Source plugins cannot supply snapshot substitutions")
-            error_id = ctx.pop_pending_quarantine_validation_error_id(source_row.row)
-            if error_id is None:
-                raise OrchestrationInvariantError("quarantined source snapshot emission has no recorded validation error")
-            source_row = replace(source_row, validation_error_id=error_id)
-        yield source_row
+        yield _with_its_refusal(source_row, ctx) if source_row.is_quarantined else source_row
+
+
+def _with_its_refusal(source_row: SourceRow, ctx: PluginContext) -> SourceRow:
+    """Name the recorded validation error in a quarantined row that a source just gave."""
+    if source_row.quarantine_substitutions:
+        raise OrchestrationInvariantError("Source plugins cannot supply snapshot substitutions")
+    error_id = ctx.pop_pending_quarantine_validation_error_id(source_row.row)
+    if error_id is None:
+        raise OrchestrationInvariantError("quarantined source snapshot emission has no recorded validation error")
+    return replace(source_row, validation_error_id=error_id)
 
 
 def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_bytes: int) -> bytes:
-    """Serialize one finite source stream with a strict byte cap."""
+    """Serialize one finite source stream, and how it ended, with a strict byte cap."""
     if not source_name or max_bytes <= 0:
         raise ValueError("source snapshot requires a source name and positive byte cap")
     content = bytearray((json.dumps({"version": SOURCE_SNAPSHOT_VERSION, "source_name": source_name}) + "\n").encode("utf-8"))
@@ -113,7 +125,8 @@ def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_b
         raise ValueError("source snapshot exceeds the configured byte cap")
     seen_indexes: set[int] = set()
     seen_error_ids: set[str] = set()
-    for source_row in rows:
+    stops: list[SourceStop] = []
+    for source_row in _rows_until_stop(rows, stops):
         if type(source_row) is not SourceRow or source_row.source_row_index is None:
             raise TypeError("source snapshot requires indexed SourceRow values")
         if source_row.source_row_index in seen_indexes:
@@ -148,7 +161,21 @@ def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_b
         if len(content) + len(encoded) > max_bytes:
             raise ValueError("source snapshot exceeds the configured byte cap")
         content.extend(encoded)
+    end = (json.dumps({"cut_short": asdict(stops[0]) if stops else None}) + "\n").encode("utf-8")
+    if len(content) + len(end) > max_bytes:
+        raise ValueError("source snapshot exceeds the configured byte cap")
+    content.extend(end)
     return bytes(content)
+
+
+def _rows_until_stop(rows: Iterable[SourceRow], stops: list[SourceStop]) -> Iterator[SourceRow]:
+    """Give every row; put the stop into ``stops`` if the source stopped before the end of its input."""
+    try:
+        yield from rows
+    except SourceNotReadToEndError as end:
+        if end.last_row is not None:
+            yield end.last_row
+        stops.append(end.stop)
 
 
 def _points_to_null(row: object, path: str) -> bool:
@@ -190,7 +217,26 @@ def _snapshot_substitutions(row: object, raw: object) -> tuple[QuarantineSubstit
     return tuple(items)
 
 
-def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceRow, ...]:
+def _snapshot_end(line: str) -> SourceStop | None:
+    """Read the last line: the stop if the source stopped before the end of its input."""
+    try:
+        end = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise AuditIntegrityError("source snapshot does not say how the source ended") from exc
+    if type(end) is not dict or set(end) != {"cut_short"}:
+        raise AuditIntegrityError("source snapshot does not say how the source ended")
+    stop = end["cut_short"]
+    if stop is None:
+        return None
+    if type(stop) is not dict or set(stop) != {"reason", "error_id"} or any(type(value) is not str for value in stop.values()):
+        raise AuditIntegrityError("source snapshot gives no valid stop for a source that was cut short")
+    try:
+        return SourceStop(**stop)
+    except ValueError as exc:
+        raise AuditIntegrityError("source snapshot gives no valid stop for a source that was cut short") from exc
+
+
+def decode_source_snapshot(content: bytes, *, source_name: str) -> SourceReading:
     """Restore an admitted snapshot; malformed retained bytes are audit faults."""
     try:
         lines = content.decode("utf-8").splitlines()
@@ -205,10 +251,13 @@ def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceR
         or header["source_name"] != source_name
     ):
         raise AuditIntegrityError("source snapshot identity or version differs from the admitted source")
+    if len(lines) < 2:
+        raise AuditIntegrityError("source snapshot does not say how the source ended")
+    stop = _snapshot_end(lines[-1])
     restored: list[SourceRow] = []
     seen_indexes: set[int] = set()
     seen_error_ids: set[str] = set()
-    for line in lines[1:]:
+    for line in lines[1:-1]:
         try:
             record = checkpoint_loads(line)
             if type(record) is not dict or set(record) != {
@@ -266,4 +315,4 @@ def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceR
         except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
             raise AuditIntegrityError("source snapshot row is invalid") from exc
         restored.append(source_row)
-    return tuple(restored)
+    return SourceReading(tuple(restored), stop)

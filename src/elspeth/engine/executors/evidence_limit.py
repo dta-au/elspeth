@@ -28,7 +28,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 
 _FIELD_LISTS = ("fields_added", "fields_modified", "fields_removed")
-# One warning of safety_utils.unscanned_field_warnings: field 'name' not scanned: <fixed text and type name>
+# One warning from safety_utils.unscanned_value_warning: field 'name' not scanned: <fixed text and type name>
 _WARNING_SEPARATOR = " not scanned: "
 _MAX_WARNING_TAIL = 200
 

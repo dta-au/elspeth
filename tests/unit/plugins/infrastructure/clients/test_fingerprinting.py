@@ -18,15 +18,14 @@ from unittest.mock import patch
 import httpx
 import pytest
 
+from elspeth.contracts import audited_url as address_cleaner
+from elspeth.contracts.audited_url import SENSITIVE_HEADER_WORDS, SENSITIVE_HEADERS_EXACT, fingerprint_url
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.plugins.infrastructure.clients import fingerprinting
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    SENSITIVE_HEADER_WORDS,
-    SENSITIVE_HEADERS_EXACT,
     filter_response_headers,
     fingerprint_headers,
     fingerprint_params,
-    fingerprint_url,
     is_sensitive_header,
 )
 
@@ -129,7 +128,7 @@ def test_link_development_mode(monkeypatch: pytest.MonkeyPatch, allow_raw: str, 
 def test_link_uses_already_parsed_fields_and_preserves_audit_spelling(target: str) -> None:
     raw = f"<{target}>; rel=next"
     assert fingerprint_url(target, honor_development_mode=False) == target
-    with patch.object(fingerprinting, "parse_qsl", wraps=urllib.parse.parse_qsl) as reparse:
+    with patch.object(address_cleaner, "parse_qsl", wraps=urllib.parse.parse_qsl) as reparse:
         assert fingerprinting.assess_links(raw).exact
         reparse.assert_not_called()
 
@@ -418,7 +417,7 @@ class TestFingerprintQueryBounds:
             patch.dict(os.environ, env, clear=True),
             patch("elspeth.core.security.secret_fingerprint", side_effect=AssertionError("per-value fingerprint should be skipped")) as fp,
         ):
-            result = fingerprint_params(params)
+            result = fingerprint_params(params, request_url="https://api.example.com/search")
 
         assert result == {"__elspeth_query_redacted": "too_many_fields"}
         fp.assert_not_called()

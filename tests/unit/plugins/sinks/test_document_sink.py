@@ -336,6 +336,7 @@ def test_multi_row_diversion_reason_names_the_remedy(tmp_path: Path) -> None:
     _prepare(sink, effect_id="b2" * 32, rows=[{"announcement_text": "a"}, {"announcement_text": "b"}])
 
     reasons = {diversion.reason for diversion in sink._get_diversions()}
+    assert [diversion.kind.value for diversion in sink._get_diversions()] == ["output_rejected", "output_rejected"]
     assert len(reasons) == 1
     reason = reasons.pop()
     assert "exactly one value" in reason
@@ -525,6 +526,7 @@ def test_non_string_value_is_diverted_not_coerced(tmp_path: Path, value: object,
     assert plan.safe_evidence["accepted_ordinals"] == ()
     assert plan.safe_evidence["diverted_ordinals"] == (0,)
     assert expected_reason_fragment in sink._get_diversions()[0].reason
+    assert sink._get_diversions()[0].kind.value == "output_type_mismatch"
     assert not target.exists()
 
 
@@ -536,6 +538,7 @@ def test_unrepresentable_value_is_diverted_without_leaking_content(tmp_path: Pat
 
     assert plan.safe_evidence["diverted_ordinals"] == (0,)
     reason = sink._get_diversions()[0].reason
+    assert sink._get_diversions()[0].kind.value == "output_encoding_failed"
     assert "ascii" in reason
     assert "secret" not in reason
     assert not target.exists()
@@ -557,6 +560,7 @@ def test_an_empty_value_is_diverted_rather_than_accepted_for_a_file_never_writte
     assert plan.safe_evidence["accepted_ordinals"] == ()
     assert plan.safe_evidence["diverted_ordinals"] == (0,)
     assert "is empty" in sink._get_diversions()[0].reason
+    assert sink._get_diversions()[0].kind.value == "output_schema_mismatch"
     assert not target.exists()
 
 
@@ -585,6 +589,7 @@ def test_missing_field_is_diverted(tmp_path: Path) -> None:
 
     assert plan.safe_evidence["diverted_ordinals"] == (0,)
     assert "must be a string" in sink._get_diversions()[0].reason
+    assert sink._get_diversions()[0].kind.value == "output_missing_field"
 
 
 # ── protocol conformance ─────────────────────────────────────────────────────

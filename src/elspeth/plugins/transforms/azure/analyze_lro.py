@@ -43,6 +43,7 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.audit_protocols import PluginAuditWriter
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason, is_capacity_error
@@ -61,7 +62,7 @@ from elspeth.contracts.malformed_response import (
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url, names_second_address, safe_http_error_text
+from elspeth.plugins.infrastructure.clients.fingerprinting import names_second_address, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
     HTTPResponseBodyRefused,

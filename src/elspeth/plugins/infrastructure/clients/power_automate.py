@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from elspeth.contracts.audit_protocols import CallRecorder
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.contexts import RateLimitRegistryProtocol
@@ -44,7 +45,6 @@ from elspeth.contracts.sink_effect_timing import record_member_call_timing
 from elspeth.core.canonical import stable_hash
 from elspeth.core.security.web import NetworkError, SSRFBlockedError, validate_url_for_ssrf
 from elspeth.plugins.infrastructure.clients.base import CallTiming
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPPolicyError, ResponseParse
 from elspeth.plugins.infrastructure.clients.response_text import decode_representation, response_media_type
 from elspeth.plugins.infrastructure.clients.vendor_logging import power_automate_auth_diagnostics

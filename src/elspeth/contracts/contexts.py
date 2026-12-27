@@ -28,6 +28,7 @@ from elspeth.contracts.events import TelemetryEvent
 
 if TYPE_CHECKING:
     from elspeth.contracts import Call, CallStatus, CallType
+    from elspeth.contracts.audit import ValidationErrorSchemaMode
     from elspeth.contracts.audit_protocols import PluginAuditWriter
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.call_governance import LLMCallGovernance
@@ -124,7 +125,7 @@ class SourceContext(Protocol):
         self,
         row: Any,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
         contract_violation: Any | None = None,

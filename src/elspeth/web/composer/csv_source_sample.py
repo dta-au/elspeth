@@ -7,13 +7,15 @@ import io
 from dataclasses import dataclass
 from typing import override
 
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.errors import ContractViolation
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_context import PluginContext, ValidationErrorToken
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
-from elspeth.plugins.infrastructure.text_decoding import decoding_codec
-from elspeth.plugins.sources.csv_source import CSVSource, _iter_decoded_text
+from elspeth.plugins.infrastructure.text_decoding import EscapedTextPieces
+from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.web.composer.state import SourceSpec
 
 # Its last bytes decide the characters of the first record, so a cut file says nothing certain about any row.
@@ -53,12 +55,12 @@ class _SampleContext(PluginContext):
         self,
         row: object,
         error: str,
-        schema_mode: str,
+        schema_mode: ValidationErrorSchemaMode,
         destination: str,
         *,
         contract_violation: ContractViolation | None = None,
     ) -> ValidationErrorToken:
-        return ValidationErrorToken(row_id="sample", node_id="source", destination=destination)
+        return ValidationErrorToken(row_id="sample", node_id="source", error_id="sample", destination=destination)
 
 
 def sample_csv_source(source: SourceSpec, *, content: bytes, total_size_bytes: int, max_rows: int = 100) -> CSVSourceSample:
@@ -88,7 +90,16 @@ def sample_csv_source(source: SourceSpec, *, content: bytes, total_size_bytes: i
     try:
         # load() opens the path itself, but only the verified prefix is available here.
         with _CutPrefix(prefix) if cut else io.BytesIO(prefix) as raw:
-            for row in reader._load_from_file(_iter_decoded_text(raw, decoding_codec(reader._encoding)), ctx):
+            loaded = reader._load_from_file(EscapedTextPieces(raw, reader._encoding), ctx)
+            while True:
+                try:
+                    row = next(loaded)
+                except StopIteration as end:
+                    # A stop carries its quarantined row instead of yielding it.
+                    stop: SourceNotReadToEndError | None = end.value
+                    if stop is not None and (reader.get_field_resolution() is None or stop.last_row is not None):
+                        is_every_row = False
+                    break
                 if row.is_quarantined:
                     is_every_row = False
                 elif len(rows) >= max_rows:
@@ -99,7 +110,7 @@ def sample_csv_source(source: SourceSpec, *, content: bytes, total_size_bytes: i
     except _PrefixExhausted:
         return CSVSourceSample(rows=tuple(rows), is_every_row=False)
     except ValueError:
-        # Raised at the header, before any row: a bad byte there, a refused width or a mapping of no column.
+        # Raised at the header, before any row: a refused encoding, a refused width or a mapping of no column.
         return refused
     finally:
         reader.close()

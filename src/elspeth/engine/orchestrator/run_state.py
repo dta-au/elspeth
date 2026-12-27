@@ -37,7 +37,7 @@ class _RunFailedWithPartialResultError(Exception):
     ``...orchestrator.core`` import path.
     """
 
-    def __init__(self, original_error: Exception, partial_result: RunResult) -> None:
+    def __init__(self, original_error: Exception | KeyboardInterrupt, partial_result: RunResult) -> None:
         super().__init__(str(original_error))
         self.original_error = original_error
         self.partial_result = partial_result

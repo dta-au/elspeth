@@ -12,6 +12,7 @@ from botocore.response import StreamingBody
 from botocore.stub import Stubber
 
 from elspeth.contracts.enums import RunMode
+from elspeth.contracts.plugin_context import ValidationErrorToken
 from elspeth.plugins.aws_s3_common import build_s3_client
 from elspeth.plugins.sources.aws_s3_source import AWSS3Source
 
@@ -26,8 +27,9 @@ class _Context:
     def record_call(self, **kwargs: Any) -> None:
         self.calls.append(kwargs)
 
-    def record_validation_error(self, **kwargs: Any) -> None:
+    def record_validation_error(self, **kwargs: Any) -> ValidationErrorToken:
         self.validation_errors.append(kwargs)
+        return ValidationErrorToken(row_id="row", node_id="source", error_id=f"error-{len(self.validation_errors)}")
 
 
 @pytest.mark.parametrize(

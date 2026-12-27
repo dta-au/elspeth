@@ -28,6 +28,7 @@ from elspeth.contracts.enums import (
 from elspeth.contracts.freeze import freeze_fields, require_bool, require_int
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.contracts.token_usage import TokenUsage
 
 _PHASE_ERROR_MESSAGE_MAX_CHARS = 500
@@ -235,6 +236,7 @@ class RunSummary:
     discarded_by_source: int = 0  # Rows a source rejected and discarded, over the whole run: in none of the other counts
     outcome_counts_known: bool = True  # False: outcome counts unavailable, not zero
     total_rows_known: bool = True  # False: rows processed unavailable, not zero
+    sources_cut_short: tuple[SourceCutShort, ...] = ()  # Sources that stopped before the end of their input
 
     def __post_init__(self) -> None:
         require_int(self.total_rows, "total_rows", min_value=0)

@@ -38,7 +38,7 @@ from elspeth.contracts import ArtifactDescriptor, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.database_dialect import DATABASE_DRIVERS
 from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
@@ -65,7 +65,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SanitizedDatabaseUrl, SQLiteFilenameError, require_sqlite_filename
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
-from elspeth.core.secrets import is_deferred_secret_value
+from elspeth.core.secrets import SECRET_REF_VALIDATION_PLACEHOLDER, is_deferred_secret_value, is_secret_ref_marker
 from elspeth.core.sqlite import install_sqlite_full_sync
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, PluginConfigError
@@ -307,7 +307,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2cf60c65dbcf3df6"
+    source_file_hash: str | None = "sha256:48d214212eedaa79"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -362,15 +362,20 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         purpose: SinkEffectExecutionPurpose,
     ) -> ResolvedSinkEffectMode | None:
         del purpose
-        cfg = DatabaseSinkConfig.from_dict(dict(config), plugin_name=cls.name)
-        cls._validate_effect_config(cfg)
+        options = dict(config)
+        # A Web run asks before it resolves its secrets. The built sink is asked again, with the URL.
+        url_is_known = "url" not in options or not is_secret_ref_marker(options["url"])
+        if not url_is_known:
+            options["url"] = SECRET_REF_VALIDATION_PLACEHOLDER
+        cfg = DatabaseSinkConfig.from_dict(options, plugin_name=cls.name)
+        cls._validate_effect_config(cfg, url_is_known=url_is_known)
         return ResolvedSinkEffectMode(cfg.if_exists)
 
     @classmethod
-    def _validate_effect_config(cls, cfg: DatabaseSinkConfig) -> None:
+    def _validate_effect_config(cls, cfg: DatabaseSinkConfig, *, url_is_known: bool = True) -> None:
         if cfg.effect_ledger is None:
             raise SinkEffectCapabilityError("Database sink recoverable publication requires an operator-declared target-side effect ledger")
-        if is_deferred_secret_value(cfg.url):
+        if not url_is_known or is_deferred_secret_value(cfg.url):
             return
         dialect = cls._parse_target_url(cfg.url).get_backend_name()
         if dialect not in _DATABASE_EFFECT_SUPPORTED_DIALECTS:
@@ -853,6 +858,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
                 except (IntegrityError, DataError) as exc:
                     row_savepoint.rollback()
                     reason = _constraint_failure_reason(exc)
+                    kind = OutputRefusalKind.REJECTED if isinstance(exc, DataError) else OutputRefusalKind.CONSTRAINT
             if reason is None:
                 accepted_rows.append(row)
                 accepted_ordinals.append(ordinal)
@@ -862,7 +868,9 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             # If no on_write_failure policy is configured this raises inside
             # the outer transaction, rolling everything back (fail closed) —
             # exactly mirroring the streaming write path.
-            self._divert_row(row, row_index=ordinal, reason=reason)
+            if refusal is not None:
+                kind = OutputRefusalKind.SCHEMA
+            self._divert_row(row, row_index=ordinal, reason=reason, kind=kind)
             diverted_ordinals.append(ordinal)
             diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=reason))
         return accepted_rows, tuple(accepted_ordinals), tuple(diverted_ordinals), tuple(diversion_attribution)

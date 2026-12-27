@@ -822,6 +822,8 @@ export interface RunAccounting {
   routing: RunAccountingRouting;
   /** Failed collector groups; counts groups, not rows or tokens. */
   collector_groups_failed: number;
+  /** One sentence for each source that was not read to its end. */
+  sources_cut_short?: string[];
   integrity: RunAccountingIntegrity;
 }
 
@@ -895,6 +897,17 @@ export interface RunEvent {
   data: RunEventProgress | RunEventError | RunEventCompleted | RunEventCancelled | RunEventFailed;
 }
 
+/**
+ * Sent on the run's stream beside its events, and not one of them: it is not
+ * stored and has no sequence number. ``since`` is null when the run no longer
+ * waits for the audit database.
+ */
+export interface RunWaitingFrame {
+  run_id: string;
+  event_type: "waiting";
+  since: string | null;
+}
+
 export interface RunEventProgress {
   source_rows_processed: number;
   tokens_succeeded: number;
@@ -940,24 +953,17 @@ export interface RunEventFailed {
   node_id: string | null;
 }
 
-/** Live progress state derived from RunEvents.
- *
- * Mirrors the explicit source/token counters from ``RunEventProgress`` plus
- * the recent-error ring buffer. Completed events additionally attach the
- * closed Landscape accounting projection.
+/** The six counters arrive together. Before a measurement, and after a
+ * terminal transition without final accounting, none is known.
  */
-export interface RunProgress {
-  source_rows_processed: number;
-  tokens_succeeded: number;
-  tokens_failed: number;
-  tokens_quarantined: number;
-  tokens_routed_success: number;
-  tokens_routed_failure: number;
+export type RunCounters = RunEventProgress | Record<keyof RunEventProgress, null>;
+
+export type RunProgress = RunCounters & {
   cancel_requested?: boolean;
   accounting: RunAccounting | null;
   recent_errors: RunEventError[];
   status: RunStatus;
-}
+};
 
 export interface RunDiagnosticNodeState {
   state_id: string;
@@ -1555,6 +1561,16 @@ export interface AuditReadinessExplain {
 }
 
 /**
+ * How much of an inline source its preview shows. Both numbers count whole
+ * characters of the stored text, a leading byte order mark included, as
+ * `total_chars` of the Composer tool `get_blob_content` does.
+ */
+export interface InlineSourcePreviewCut {
+  shownChars: number;
+  totalChars: number;
+}
+
+/**
  * Frontend-derived projection of an inline-blob source attached to the
  * current composition state. Computed from compositionState.sources +
  * blob metadata. Never persisted; recomputed on each composition mutation.
@@ -1563,8 +1579,10 @@ export interface InlineSourceSummary {
   blobId: string;
   filename: string;
   mimeType: string;
-  /** Truncated content excerpt for display; never the full payload. */
+  /** The first 1,024 characters of the content at most; `previewCut` says whether more follows. */
   contentPreview: string;
+  /** Null when `contentPreview` is the whole content. */
+  previewCut: InlineSourcePreviewCut | null;
   /** Best-effort row count from the parsed source; null if unparseable. */
   rowCount: number | null;
   /**
