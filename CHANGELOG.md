@@ -955,6 +955,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - The comparisons that the model reads also report another order of sources or branches, and a change between `1` and `true`.
 - A message in a fork of a conversation with a refused plugin option no longer ends with an error; a fork that failed this way can continue.
   The tool rows of a conversation can be listed after such a refusal and in a draft with more than 64 findings.
+- A forked session asks for its own reviews of prompts read from files and the terms in those prompts.
 - On shared network storage, a file named in row data that shows late fails only
   the row that reads it. Once the file shows, it can be read and stored normally.
   If one row was split into several that read the same file, and only some of
