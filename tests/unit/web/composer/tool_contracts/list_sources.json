@@ -1,0 +1,525 @@
+{
+  "teaching": [
+    [
+      "List available source plugins.",
+      "check_inventory",
+      "registry order, policy snapshot and plugin classes"
+    ],
+    [
+      "Each entry summarizes its options in `config_fields` (name, type, required, description, default per option), usage guidance, and `secret_requirements`.",
+      "check_inventory",
+      "option schema and summary field names"
+    ],
+    [
+      "The result's `prohibited` array names any source categorically banned from the web authoring surface by security policy, with its closed reason and explanation — cite it when a user asks why a specific plugin is unavailable.",
+      "check_disclosure",
+      "injected policy reasons and discovery digest"
+    ],
+    [
+      "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing only for a fact it lacks.",
+      "check_inventory",
+      "digest entries compared with visible registry classes"
+    ],
+    [
+      "Call get_plugin_schema for a chosen plugin's option contract and hints.",
+      "check_details",
+      "plugin schema, hints and assistance tools"
+    ],
+    [
+      "This tool takes no semantic arguments.",
+      "check_rules",
+      "closed argument model and wire decoder"
+    ],
+    [
+      "Call it with {\"_elspeth_no_arguments\": true} exactly.",
+      "check_rules",
+      "closed argument model and wire decoder"
+    ],
+    [
+      "When a user names a specific plugin and asks why it cannot be used, check the supplied discovery digest's `plugins.prohibited` entries first, or the relevant discovery tool's `prohibited` array if that tool is offered and the fact is missing.",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "A plugin listed there is closed by standing security policy, not by anything an operator can configure — state its `reason` and `explanation` verbatim rather than guessing, retrying, or silently dropping the question.",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "A plugin absent from both `available` and `prohibited` has some other cause (not installed, not authorized, missing credential, no operator profile); name that distinction instead of collapsing every unavailability into \"policy-denied.\"",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "An absent policy-visible plugin is different from an unsupported pipeline shape.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "Say that a plugin is unavailable or policy-denied only when live discovery proves it — use the supplied discovery digest's `prohibited` entries first, an offered `list_sources` / `list_transforms` / `list_sinks` tool when that fact is missing, or an attempt failure (e.g. a rejected `set_source`), never a bare assertion.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "Do not turn a stage timing question or an unloaded schema into a capability denial.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "- **Discovery:** `list_sources`, `get_plugin_schema`, `get_expression_grammar`, `get_plugin_assistance`, `get_audit_info`, `list_models`, `list_transforms`, `list_sinks`, `inspect_prompt_targets`",
+      "check_discovery",
+      "discovery tool registry"
+    ],
+    [
+      "This tool takes no arguments.",
+      "check_rules",
+      "closed semantic model and successful empty call"
+    ],
+    [
+      "Call it with {}.",
+      "check_rules",
+      "closed semantic model and successful empty call"
+    ]
+  ],
+  "recorded, not proved": [
+    "validation details and message wording",
+    "refusal wording",
+    "guidance beyond the checked examples, hints and secret requirements",
+    "option metadata and defaults"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "list_sources",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "f15e9c042c7cfba3"
+            }
+          },
+          {
+            "tool": "list_sources",
+            "arguments": {},
+            "answer": {
+              "affected_nodes": [],
+              "data": {
+                "$block": "091c547e5f78c5b4"
+              },
+              "success": true,
+              "validation": {
+                "errors": [],
+                "graph_repair_suggestions": [],
+                "is_valid": true,
+                "semantic_contracts": [],
+                "suggestions": [
+                  {
+                    "component": "pipeline",
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "severity": "low"
+                  }
+                ],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
+                    "severity": "medium"
+                  }
+                ]
+              },
+              "version": 1
+            }
+          }
+        ]
+      },
+      {
+        "start": "empty",
+        "steps": [
+          {
+            "tool": "list_sources",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "f15e9c042c7cfba3"
+            }
+          },
+          {
+            "tool": "list_sources",
+            "arguments": {},
+            "answer": {
+              "affected_nodes": [],
+              "data": {
+                "$block": "091c547e5f78c5b4"
+              },
+              "success": true,
+              "validation": {
+                "errors": [
+                  {
+                    "component": "source",
+                    "error_code": "no_source_configured",
+                    "message": "No source configured.",
+                    "severity": "high"
+                  },
+                  {
+                    "component": "pipeline",
+                    "error_code": "no_sinks_configured",
+                    "message": "No sinks configured.",
+                    "severity": "high"
+                  }
+                ],
+                "graph_repair_suggestions": [],
+                "is_valid": false,
+                "semantic_contracts": [],
+                "suggestions": [],
+                "warnings": []
+              },
+              "version": 1
+            }
+          }
+        ]
+      },
+      {
+        "start": "policy",
+        "steps": [
+          {
+            "tool": "list_sources",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "f15e9c042c7cfba3"
+            }
+          },
+          {
+            "tool": "list_sources",
+            "arguments": {},
+            "answer": {
+              "affected_nodes": [],
+              "data": {
+                "available": [
+                  {
+                    "$block": "86cdb76e0c5f6f7b"
+                  },
+                  {
+                    "$block": "c3d150b2e99678f8"
+                  },
+                  {
+                    "$block": "97fe90f4bf78ee36"
+                  },
+                  {
+                    "aggregation_output_modes": [],
+                    "audit_characteristics": [
+                      "non_deterministic"
+                    ],
+                    "capability_tags": [
+                      "llm",
+                      "generation",
+                      "single-row"
+                    ],
+                    "config_fields": [
+                      {
+                        "default": null,
+                        "description": "Operator-approved LLM profile alias",
+                        "name": "profile",
+                        "required": true,
+                        "type": "string"
+                      },
+                      {
+                        "$block": "d325b1ca561d7315"
+                      },
+                      {
+                        "default": null,
+                        "description": "Static Jinja2 prompt template",
+                        "name": "prompt_template",
+                        "required": true,
+                        "type": "string"
+                      },
+                      {
+                        "default": null,
+                        "description": "Optional system prompt",
+                        "name": "system_prompt",
+                        "required": false,
+                        "type": "string"
+                      },
+                      {
+                        "default": "llm_response",
+                        "description": "Field name for LLM response in output",
+                        "name": "response_field",
+                        "required": false,
+                        "type": "string"
+                      },
+                      {
+                        "default": "standard",
+                        "description": "Response format mode (standard JSON object vs. enforced json_schema)",
+                        "name": "response_format",
+                        "required": false,
+                        "type": "object"
+                      },
+                      {
+                        "default": null,
+                        "description": "Typed structured-output field definitions (None = unstructured response)",
+                        "name": "output_fields",
+                        "required": false,
+                        "type": "array"
+                      },
+                      {
+                        "default": null,
+                        "description": "Sink name for non-conformant output, or 'discard' for explicit drop",
+                        "name": "on_validation_failure",
+                        "required": true,
+                        "type": "string"
+                      },
+                      {
+                        "default": null,
+                        "description": "Lookup data loaded from YAML file",
+                        "name": "lookup",
+                        "required": false,
+                        "type": "object"
+                      }
+                    ],
+                    "description": "Issue one authored prompt and emit at most one validated source row.",
+                    "example_use": "sources:\n  generated_brief:\n    plugin: llm\n    on_success: output\n    options:\n      profile: \"house\"\n      prompt_template: 'Write a concise audit briefing.'\n      response_field: briefing\n      schema: {mode: observed}\n      on_validation_failure: discard",
+                    "name": "llm",
+                    "plugin_type": "source",
+                    "policy_capabilities": [
+                      {
+                        "blocks_positive_detection": false,
+                        "capability": "llm",
+                        "control_role": null
+                      }
+                    ],
+                    "secret_requirements": [],
+                    "usage_when_not_to_use": "Do not use this source for row-by-row enrichment, streaming generation, or deterministic replay. Use the LLM transform when prompts depend on incoming rows.",
+                    "usage_when_to_use": "Use an operator-approved LLM profile when a pipeline should begin with one authored prompt and one generated row, with the served model and reported token usage available to downstream nodes.",
+                    "web_config_authority": "operator_profiled"
+                  }
+                ],
+                "prohibited": []
+              },
+              "success": true,
+              "validation": {
+                "errors": [],
+                "graph_repair_suggestions": [],
+                "is_valid": true,
+                "semantic_contracts": [],
+                "suggestions": [],
+                "warnings": []
+              },
+              "version": 1
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {
+      "f15e9c042c7cfba3": {
+        "error": "Tool 'list_sources' arguments do not match the declared schema.",
+        "error_code": "schema_validation",
+        "repair_instruction": "This tool takes no arguments. Call it with {}.",
+        "success": false,
+        "validation_errors": [
+          {
+            "loc": [],
+            "msg": "Unexpected value",
+            "type": "unexpected"
+          }
+        ]
+      },
+      "d325b1ca561d7315": {
+        "default": null,
+        "description": "Schema configuration for data validation. Use 'schema: {mode: observed}' to infer types from data, or provide explicit field definitions with mode (fixed/flexible).",
+        "name": "schema",
+        "required": true,
+        "type": "object"
+      },
+      "86cdb76e0c5f6f7b": {
+        "aggregation_output_modes": [],
+        "audit_characteristics": [
+          "coerce",
+          "quarantine"
+        ],
+        "capability_tags": [
+          "csv",
+          "file",
+          "batch",
+          "tabular"
+        ],
+        "config_fields": [
+          {
+            "$block": "d325b1ca561d7315"
+          },
+          {
+            "default": null,
+            "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
+            "name": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "default": null,
+            "description": "Sink name for non-conformant rows, or 'discard' for explicit drop",
+            "name": "on_validation_failure",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "default": null,
+            "description": "Column names for headerless tabular input, in order, carried as written.",
+            "name": "columns",
+            "required": false,
+            "type": "array"
+          },
+          {
+            "default": null,
+            "description": "Optional mapping from normalized source names (or headerless columns as written) to the names rows carry downstream.",
+            "name": "field_mapping",
+            "required": false,
+            "type": "object"
+          },
+          {
+            "default": false,
+            "description": "For a single-source pipeline, materialize at most 64 MiB of immutable rows before processing so a failed run can resume unread rows.",
+            "name": "snapshot_for_resume",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "default": ",",
+            "description": "Single-character delimiter used to split CSV fields.",
+            "name": "delimiter",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "default": "utf-8",
+            "description": "Text encoding used to decode the CSV file.",
+            "name": "encoding",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "default": 0,
+            "description": "Number of leading physical rows to skip before reading headers or data.",
+            "name": "skip_rows",
+            "required": false,
+            "type": "integer"
+          }
+        ],
+        "description": "Load rows from a CSV file.",
+        "example_use": "sources:\n  primary:\n    plugin: csv\n    on_success: output\n    options:\n      path: data/input.csv\n      schema:\n        mode: observed\n      on_validation_failure: discard\n",
+        "name": "csv",
+        "plugin_type": "source",
+        "policy_capabilities": [],
+        "secret_requirements": [],
+        "usage_when_not_to_use": "Do not use for inline records, live or unbounded streams, or direct HTTP input; materialize a bounded CSV file first.",
+        "usage_when_to_use": "Use for a finite tabular file that should be read incrementally. Observed schemas preserve CSV cells as strings; fixed and flexible schemas can coerce declared columns at the source boundary. Invalid records can be quarantined.",
+        "web_config_authority": "user_configurable"
+      },
+      "c3d150b2e99678f8": {
+        "aggregation_output_modes": [],
+        "audit_characteristics": [
+          "deterministic"
+        ],
+        "capability_tags": [
+          "internal",
+          "resume",
+          "placeholder"
+        ],
+        "config_fields": [],
+        "description": "A source that yields no rows.",
+        "example_use": "sources:\n  resume_placeholder:\n    plugin: \"null\"\n    on_success: output\n",
+        "name": "null",
+        "plugin_type": "source",
+        "policy_capabilities": [],
+        "secret_requirements": [],
+        "usage_when_not_to_use": "This source emits no rows. Use it only for resume.",
+        "usage_when_to_use": "Use only while reconstructing a graph for resume: this placeholder emits zero rows, while the original run's audit trail supplies the schema and stored payloads supply row data.",
+        "web_config_authority": "user_configurable"
+      },
+      "97fe90f4bf78ee36": {
+        "aggregation_output_modes": [],
+        "audit_characteristics": [],
+        "capability_tags": [
+          "text",
+          "file",
+          "line-oriented",
+          "batch"
+        ],
+        "config_fields": [
+          {
+            "$block": "d325b1ca561d7315"
+          },
+          {
+            "default": null,
+            "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
+            "name": "path",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "default": null,
+            "description": "Sink name for non-conformant rows, or 'discard' for explicit drop",
+            "name": "on_validation_failure",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "default": null,
+            "description": "Pipeline field name that receives each emitted text line.",
+            "name": "column",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "default": "utf-8",
+            "description": "Text encoding used to decode the input file.",
+            "name": "encoding",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "default": true,
+            "description": "Whether to trim leading and trailing whitespace from each line.",
+            "name": "strip_whitespace",
+            "required": false,
+            "type": "boolean"
+          },
+          {
+            "default": true,
+            "description": "Whether to drop blank lines after optional whitespace trimming.",
+            "name": "skip_blank_lines",
+            "required": false,
+            "type": "boolean"
+          }
+        ],
+        "description": "Load one output row per text line into a configured column.",
+        "example_use": "sources:\n  url_lines:\n    plugin: text\n    on_success: output\n    options:\n      path: data/urls.txt\n      column: url\n      schema:\n        mode: observed\n      on_validation_failure: discard\n",
+        "name": "text",
+        "plugin_type": "source",
+        "policy_capabilities": [],
+        "secret_requirements": [],
+        "usage_when_not_to_use": "Do not use for structured or multi-field records, or when preserving the whole document as one value is required.",
+        "usage_when_to_use": "Use for a bounded plain-text or Markdown file when each retained line should become one row in a named field.",
+        "web_config_authority": "user_configurable"
+      },
+      "091c547e5f78c5b4": {
+        "available": [
+          {
+            "$block": "86cdb76e0c5f6f7b"
+          },
+          {
+            "$block": "c3d150b2e99678f8"
+          },
+          {
+            "$block": "97fe90f4bf78ee36"
+          }
+        ],
+        "prohibited": []
+      }
+    }
+  }
+}

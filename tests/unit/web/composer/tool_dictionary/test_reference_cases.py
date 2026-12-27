@@ -7,14 +7,12 @@ from dataclasses import replace
 import pytest
 
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tools._common import ToolResult
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import AdmissionMode, Carrier, RegistrarSnapshot, ToolId
 
 
 @pytest.fixture(scope="module")

@@ -290,7 +290,7 @@ _LIST_TRANSFORMS_DECLARATION = ToolDeclaration(
         "The result's `prohibited` array names any transform categorically banned from "
         "the web authoring surface by security policy, with its closed `reason` and "
         "`explanation` — cite it when a user asks why a specific plugin is unavailable. "
-        "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+        "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
         "only for a fact it lacks."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -318,13 +318,13 @@ _LIST_SINKS_DECLARATION = ToolDeclaration(
     binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_sinks, label="list_sinks arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "List available sink plugins. Each entry carries its full `config_fields` "
+        "List available sink plugins. Each entry summarizes its options in `config_fields` "
         "(name, type, required, description, default per option), usage guidance, "
         "and `secret_requirements`. "
         "The result's `prohibited` array names any sink categorically banned from "
         "the web authoring surface by security policy, with its closed reason and "
         "explanation — cite it when a user asks why a specific plugin is unavailable. "
-        "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+        "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
         "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},

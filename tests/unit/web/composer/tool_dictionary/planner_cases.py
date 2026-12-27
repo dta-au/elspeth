@@ -26,18 +26,6 @@ from elspeth.web.composer.planning_application import PlanningApplication
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import (
-    Carrier,
-    EntryPath,
-    OfferProfile,
-    Reach,
-    SurfaceCapability,
-    SurfaceKey,
-    eligibility_for,
-)
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools import get_expression_grammar
 from elspeth.web.composer.tools._common import ToolResult
@@ -78,6 +66,18 @@ from tests.unit.web.composer.tool_dictionary.observations import (
 )
 from tests.unit.web.composer.tool_dictionary.session_store import Holdings, counted, fill, held, stored_draft
 from tests.unit.web.composer.tool_dictionary.snapshot import _provider_names
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    Carrier,
+    EntryPath,
+    ObservationRef,
+    OfferProfile,
+    Reach,
+    RegistrarSnapshot,
+    SurfaceCapability,
+    SurfaceKey,
+    ToolId,
+    eligibility_for,
+)
 from tests.unit.web.composer.tool_dictionary.web_cases import _MARKERS, _feedback, _instruction
 
 _STRICT = ToolContractDialect.OPENAI_STRICT

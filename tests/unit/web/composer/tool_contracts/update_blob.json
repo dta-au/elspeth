@@ -1,0 +1,307 @@
+{
+  "teaching": [
+    ["Replace a text file's content; for a PDF or image, create a new text file.", "test_prompt", "PDF and image refusals and new text file"],
+    ["Keeps name and MIME type; content you write makes the file yours, not the user's, so binding it as a source needs the user's review.", "effect", "Stored author, type and name plus source review"],
+    ["Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`.", "answer", "Ready file type and digest of requested UTF-8"],
+    ["- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`", "test_teaching", "Registered file tools"],
+    ["An agent cannot change a bound prompt file's bytes (`update_blob` is refused, and in-file substring edits are unsupported); create a new text file and re-point it for a fresh review, or ask the user to edit it in the node inspector.", "test_prompt", "Bound prompt bytes, substring targets, new review and test_prompt_editor.test_owner_save_records_its_binding_inside_metadata_transaction"],
+    ["ID of the blob to update.", "effect", "Requested row and untouched second row"],
+    ["New file content.", "effect", "Requested UTF-8 compared with disk"]
+  ],
+  "web": {
+    "variants": [
+      {
+        "steps": [
+          {
+            "case": "extra",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000b",
+              "content": "text\ncafé\n",
+              "extra": true
+            },
+            "answer": {
+              "$block": "29c4e1dcbe5d1465"
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "6555af10b8a71d80"
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_rejection_events": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "arg_error",
+              "args": {
+                "blob_id": "00000000-0000-4000-8000-00000000000b",
+                "content": "text\ncafé\n",
+                "extra": true
+              },
+              "result": {
+                "$block": "29c4e1dcbe5d1465"
+              },
+              "hit": false,
+              "conform": false,
+              "strict": null
+            }
+          },
+          {
+            "case": "unknown",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-000000000016",
+              "content": "text\ncafé\n"
+            },
+            "answer": {
+              "$block": "f846bf03ec820a9c"
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "6555af10b8a71d80"
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_rejection_events": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "failed",
+              "args": {
+                "blob_id": "00000000-0000-4000-8000-000000000016",
+                "content": "text\ncafé\n"
+              },
+              "result": {
+                "$block": "f846bf03ec820a9c"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
+            }
+          },
+          {
+            "case": "bound",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000f",
+              "content": "text\ncafé\n"
+            },
+            "answer": {
+              "$block": "696edf7e75cded02"
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "6555af10b8a71d80"
+            },
+            "changes": {
+              "chat_messages.added": 7,
+              "composition_rejection_events": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "failed",
+              "args": {
+                "blob_id": "00000000-0000-4000-8000-00000000000f",
+                "content": "text\ncafé\n"
+              },
+              "result": {
+                "$block": "696edf7e75cded02"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
+            }
+          },
+          {
+            "case": "edit",
+            "arguments": {
+              "blob_id": "00000000-0000-4000-8000-00000000000b",
+              "content": "text\ncafé\n"
+            },
+            "answer": {
+              "$block": "4ff51e630bcba4e7"
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "6555af10b8a71d80"
+            },
+            "changes": {
+              "blobs": 0,
+              "chat_messages.added": 6,
+              "composer_tool_effect_receipts": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1,
+              "stored_files": 0
+            },
+            "receipt": {
+              "status": "success",
+              "args": {
+                "blob_id": "00000000-0000-4000-8000-00000000000b",
+                "content": "text\ncafé\n"
+              },
+              "result": {
+                "$block": "4ff51e630bcba4e7"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {
+      "29c4e1dcbe5d1465": {
+        "success": false,
+        "error_code": "schema_validation",
+        "error": "Tool 'update_blob' arguments do not match the declared schema.",
+        "validation_errors": [
+          {
+            "loc": [],
+            "msg": "Unexpected value",
+            "type": "unexpected"
+          }
+        ]
+      },
+      "6555af10b8a71d80": {
+        "version": 1,
+        "metadata": {
+          "name": "Orders",
+          "description": "Keep"
+        },
+        "sources": {
+          "source": {
+            "plugin": "csv",
+            "on_success": "main",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "blob_id": "00000000-0000-4000-8000-00000000000f"
+            },
+            "on_validation_failure": "discard"
+          }
+        },
+        "nodes": [],
+        "edges": [],
+        "outputs": [
+          {
+            "name": "main",
+            "plugin": "csv",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "mode": "write",
+              "collision_policy": "fail_if_exists"
+            },
+            "on_write_failure": "discard"
+          }
+        ]
+      },
+      "f846bf03ec820a9c": {
+        "success": false,
+        "validation": {
+          "is_valid": false,
+          "errors": [
+            {
+              "component": "rejected_mutation",
+              "message": "Blob '00000000-0000-4000-8000-000000000016' not found.",
+              "severity": "high"
+            }
+          ],
+          "warnings": [
+            {
+              "component": "output:main",
+              "message": "Output 'main' (csv) has no path configured — cannot write to file.",
+              "severity": "medium"
+            }
+          ],
+          "suggestions": [],
+          "semantic_contracts": [],
+          "graph_repair_suggestions": []
+        },
+        "affected_nodes": [],
+        "version": 1,
+        "validation_guidance": {
+          "codes": {}
+        }
+      },
+      "696edf7e75cded02": {
+        "success": false,
+        "validation": {
+          "is_valid": false,
+          "errors": [
+            {
+              "component": "rejected_mutation",
+              "message": "Blob '00000000-0000-4000-8000-00000000000f' is referenced by the current composition and cannot be updated; unbind it first.",
+              "severity": "high",
+              "error_code": "blob_bound_update"
+            }
+          ],
+          "warnings": [
+            {
+              "component": "output:main",
+              "message": "Output 'main' (csv) has no path configured — cannot write to file.",
+              "severity": "medium"
+            }
+          ],
+          "suggestions": [],
+          "semantic_contracts": [],
+          "graph_repair_suggestions": []
+        },
+        "affected_nodes": [],
+        "version": 1,
+        "validation_guidance": {
+          "codes": {},
+          "explain_tool": "To expand an entry not listed under 'validation_guidance.codes', pass its exact error_code as error_text to explain_validation_error."
+        }
+      },
+      "4ff51e630bcba4e7": {
+        "success": true,
+        "validation": {
+          "is_valid": true,
+          "errors": [],
+          "warnings": [
+            {
+              "component": "output:main",
+              "message": "Output 'main' (csv) has no path configured — cannot write to file.",
+              "severity": "medium"
+            }
+          ],
+          "suggestions": [],
+          "semantic_contracts": [],
+          "graph_repair_suggestions": []
+        },
+        "affected_nodes": [],
+        "version": 1,
+        "data": {
+          "blob_id": "00000000-0000-4000-8000-00000000000b",
+          "filename": "orders.csv",
+          "mime_type": "text/csv",
+          "size_bytes": 11,
+          "content_hash": "e1376b4acbd4b8ee19403026ab12d18053a1ca256ab2b824f158c8b2dd851058"
+        },
+        "validation_delta": {
+          "new_errors": [],
+          "resolved_errors": [],
+          "new_warnings": [],
+          "resolved_warnings": []
+        }
+      }
+    }
+  }
+}

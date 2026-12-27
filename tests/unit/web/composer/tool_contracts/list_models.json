@@ -1,0 +1,25 @@
+{
+  "teaching": [
+    ["List available LLM model identifiers.", "check_read", "catalogue fixtures, default limit and strict decoding"],
+    ["Without a provider filter, returns provider names and counts.", "check_read", "catalogue fixtures, default limit and strict decoding"],
+    ["With a provider filter, returns matching model IDs (capped at limit).", "check_read", "catalogue fixtures, default limit and strict decoding"],
+    ["For provider='openrouter/' the returned slugs are normalised to OpenRouter's HTTP API form (without the litellm-internal 'openrouter/' routing prefix) — these are the values to put directly in `model:`.", "open", "recorded, not proved"],
+    ["Result `data` carries `providers` (provider name → model count) with `total_models` and a `hint` on narrowing the query when no filter is given, or `models` with `count` (matches found) and `truncated` (true when the limit cut the list) with a filter.", "check_read", "catalogue fixtures, default limit and strict decoding"],
+    ["- How is the model bound? Prefer the operator profile: author `options.profile` with the alias the authoring aids deliver for this deployment and OMIT model/provider/credential options — operator policy supplies the concrete model and a profile-bound node carries NO `llm_model_choice` card.", "open", "recorded, not proved"],
+    ["Author `options.model` ONLY from the supplied `model_catalog` or `list_models` this session; discover a missing provider's models.", "open", "recorded, not proved"],
+    ["Never invent or recall slugs.", "open", "recorded, not proved"],
+    ["Picking a default, the cheapest, the latest, or any served slug counts as authored — the auto-stager creates the `llm_model_choice` requirement when `options.model` is set, and YOU must surface it.", "open", "recorded, not proved"],
+    ["Omitting the model binding entirely is not compliance: an `llm` node needs either `options.profile` or a catalog/discovery-served `options.model`.", "open", "recorded, not proved"],
+    ["Model identifiers come from the supplied model catalog where the request provides one, and otherwise only from `list_models`.", "open", "recorded, not proved"],
+    ["- **Discovery:** `list_sources`, `get_plugin_schema`, `get_expression_grammar`, `get_plugin_assistance`, `get_audit_info`, `list_models`, `list_transforms`, `list_sinks`, `inspect_prompt_targets`", "check_discovery", "tool registry"],
+    ["Provider prefix to filter by (e.g. 'openrouter/', 'azure/').", "check_read", "catalogue fixtures, default limit and strict decoding"],
+    ["Omit to get a provider summary instead of individual models.", "check_read", "catalogue fixtures, default limit and strict decoding"],
+    ["Max models to return (default 50).", "check_rules", "catalogue fixtures, default limit and strict decoding"],
+    ["Pass null to get a provider summary instead of individual models.", "check_rules", "catalogue fixtures, default limit and strict decoding"],
+    ["Pass null to use the default (50).", "check_rules", "catalogue fixtures, default limit and strict decoding"],
+    ["Remove unsupported root properties.", "check_read", "literal repair instruction"],
+    ["Allowed properties: limit, provider.", "check_read", "literal repair instruction"]
+  ],
+  "recorded, not proved": ["wording and standing diagnostics"],
+  "web": {"variants": [{"start": "ordinary", "steps": [{"tool": "list_models", "arguments": {"extra": true, "limit": 1, "provider": "openrouter/"}, "answer": {"success": false, "error_code": "schema_validation", "error": "Tool 'list_models' arguments do not match the declared schema.", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], "repair_instruction": "Remove unsupported root properties. Allowed properties: limit, provider."}}, {"tool": "list_models", "arguments": {"limit": 1, "provider": "openrouter/"}, "answer": {"success": true, "validation": "a01e34b4cf832b1ef1353d38f8cd0eb5e75ae7f25b438a2486a3b74569ed13f9", "affected_nodes": [], "version": 1, "data": {"models": ["maker/a"], "count": 2, "truncated": true}}}]}], "blocks": {}}
+}

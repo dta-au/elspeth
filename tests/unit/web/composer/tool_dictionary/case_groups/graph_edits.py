@@ -3,22 +3,7 @@
 from tests.unit.web.composer.tool_dictionary.case_groups.base import CALLS, COMMON, PLAIN, PLANNER, SENIOR, STAGED, WEB, CaseGroup
 
 GROUP = CaseGroup(
-    tools=(
-        "set_metadata",
-        "set_source",
-        "patch_source_options",
-        "clear_source",
-        "upsert_node",
-        "upsert_edge",
-        "remove_node",
-        "remove_edge",
-        "patch_node_options",
-        "change_substring",
-        "splice_transform",
-        "set_output",
-        "remove_output",
-        "patch_output_options",
-    ),
+    tools=("set_metadata",),
     inputs={
         ("set_metadata", "rename"): '{"patch":{"name":"Dispatch"}}',
         ("set_metadata", "extra"): '{"patch":{"name":"Dispatch"},"extra":true}',

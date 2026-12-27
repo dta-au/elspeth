@@ -896,6 +896,13 @@ def _make_app(
             from tests.helpers.fenced_session import seed_token_policies
 
             seed_token_policies(conn, identity_id=user_id)
+    return _session_app(tmp_path, engine, user_id, max_upload_bytes, quota_enabled)
+
+
+def _session_app(
+    tmp_path: Path, engine: Engine, user_id: str, max_upload_bytes: int, quota_enabled: bool
+) -> tuple[FastAPI, SessionServiceImpl]:
+    """Build fresh services without seeding a second identity or role."""
     telemetry = build_sessions_telemetry()
     chargeable_admission_policy = None
     if quota_enabled:

@@ -1,0 +1,183 @@
+{
+ "teaching": [
+  [
+   "Generate ELSPETH pipeline YAML from the current composition state.",
+   "check_yaml",
+   "Runtime settings after an unsaved graph edit"
+  ]
+ ],
+ "mcp": {
+  "variants": [
+   {
+    "steps": [
+     {
+      "tool": "generate_yaml",
+      "case": "incomplete",
+      "arguments": {},
+      "status": "failed",
+      "versions": [
+       1,
+       1
+      ],
+      "answer": {
+       "success": false,
+       "error": "Current composition state is invalid. Fix validation errors before calling generate_yaml.",
+       "validation": {
+        "is_valid": false,
+        "errors": [
+         {
+          "component": "source",
+          "message": "No source configured.",
+          "severity": "high",
+          "error_code": "no_source_configured"
+         },
+         {
+          "component": "pipeline",
+          "message": "No sinks configured.",
+          "severity": "high",
+          "error_code": "no_sinks_configured"
+         }
+        ],
+        "warnings": [],
+        "suggestions": [],
+        "edge_contracts": [],
+        "semantic_contracts": []
+       },
+       "state": {
+        "version": 1,
+        "metadata": {
+         "name": "Untitled Pipeline",
+         "description": ""
+        },
+        "sources": {},
+        "nodes": [],
+        "edges": [],
+        "outputs": []
+       }
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {},
+       "variant": "completed"
+      }
+     },
+     {
+      "tool": "generate_yaml",
+      "case": "extra",
+      "arguments": {
+       "extra": true
+      },
+      "status": "arg_error",
+      "versions": [
+       6,
+       null
+      ],
+      "answer": {
+       "success": false,
+       "error_code": "schema_validation",
+       "error": "Tool 'generate_yaml' arguments do not match the declared schema.",
+       "validation_errors": [
+        {
+         "loc": [],
+         "msg": "Unexpected value",
+         "type": "unexpected"
+        }
+       ]
+      },
+      "receipt": {
+       "owner": "aaaaaaaaaaaa",
+       "args": {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": 1
+       },
+       "variant": "argument_error"
+      }
+     },
+     {
+      "tool": "generate_yaml",
+      "case": "unsaved",
+      "arguments": {},
+      "status": "success",
+      "versions": [
+       8,
+       8
+      ],
+      "answer": {
+       "success": true,
+       "data": "sources:\n  inbox:\n    plugin: text\n    on_success: mapper_in\n    options:\n      column: text\n      schema:\n        mode: observed\n      on_validation_failure: discard\ntransforms:\n- name: map_body\n  plugin: field_mapper\n  input: mapper_in\n  on_success: main\n  on_error: discard\n  options:\n    schema:\n      mode: observed\n      guaranteed_fields:\n      - text\n      required_fields:\n      - text\n    mapping:\n      text: body\nsinks:\n  main:\n    plugin: csv\n    on_write_failure: discard\n    options:\n      schema:\n        mode: observed\n        required_fields:\n        - body\n      mode: write\n      collision_policy: auto_increment\n",
+       "state": {
+        "version": 8,
+        "metadata": {
+         "name": "Mail",
+         "description": ""
+        },
+        "sources": {
+         "inbox": {
+          "plugin": "text",
+          "on_success": "mapper_in",
+          "options": {
+           "column": "text",
+           "schema": {
+            "mode": "observed"
+           }
+          },
+          "on_validation_failure": "discard"
+         }
+        },
+        "nodes": [
+         {
+          "id": "map_body",
+          "node_type": "transform",
+          "plugin": "field_mapper",
+          "input": "mapper_in",
+          "on_success": "main",
+          "on_error": "discard",
+          "options": {
+           "schema": {
+            "mode": "observed",
+            "guaranteed_fields": [
+             "text"
+            ],
+            "required_fields": [
+             "text"
+            ]
+           },
+           "mapping": {
+            "text": "body"
+           }
+          }
+         }
+        ],
+        "edges": [],
+        "outputs": [
+         {
+          "name": "main",
+          "plugin": "csv",
+          "options": {
+           "schema": {
+            "mode": "observed",
+            "required_fields": [
+             "body"
+            ]
+           },
+           "mode": "write",
+           "collision_policy": "auto_increment"
+          },
+          "on_write_failure": "discard"
+         }
+        ]
+       }
+      },
+      "receipt": {
+       "owner": "012345abcdef",
+       "args": {},
+       "variant": "completed"
+      }
+     }
+    ]
+   }
+  ],
+  "blocks": {}
+ }
+}

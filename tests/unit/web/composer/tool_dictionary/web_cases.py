@@ -32,10 +32,6 @@ from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import Carrier, Lifecycle, Reach, SurfaceCapability, SurfaceKey, eligibility_for
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from tests.fixtures.identities import grant_test_pipeline_user
@@ -53,7 +49,6 @@ from tests.unit.web.composer.test_private_evidence_persistence import _private_r
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.drafts import draft_of
-from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
@@ -79,6 +74,18 @@ from tests.unit.web.composer.tool_dictionary.session_store import (
     held,
     record_retired_approvals,
     stored_draft,
+)
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    Carrier,
+    Lifecycle,
+    ObservationRef,
+    Reach,
+    RegistrarSnapshot,
+    SurfaceCapability,
+    SurfaceKey,
+    ToolId,
+    eligibility_for,
+    executable_surfaces,
 )
 from tests.unit.web.conftest import _make_session
 
@@ -451,12 +458,8 @@ async def run_web_case(snapshot: RegistrarSnapshot, tool: ToolId, case_id: str) 
         return tuple(found)
     if name not in _REPAIR or case_id.startswith("approval-") or not any(variant.startswith("web.") for variant in variants):
         raise ValueError(f"unknown Web case: {name}/{case_id}")
-    record = InventoryRecord(
-        tool, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
-    )
     runs = []
-    for fact in surface_facts(snapshot, record):
-        surface = fact.surface
+    for surface in executable_surfaces(snapshot, name):
         if surface.carrier is Carrier.WEB_TURN and surface.lifecycle is Lifecycle.CALL:
             assert surface.member.dialect is not None
             variant = f"web.{surface.member.dialect.value}"

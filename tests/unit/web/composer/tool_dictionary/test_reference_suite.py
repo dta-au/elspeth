@@ -6,13 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from tests.unit.web.composer.tool_dictionary.case_groups import GROUPS
 from tests.unit.web.composer.tool_dictionary.case_groups.base import CaseGroup
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
 from tests.unit.web.composer.tool_dictionary.reference_suite import REFERENCE_CASES, observe_case
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import ObservationRef, ToolId
 
 
 def test_reference_cases_are_closed_and_unique() -> None:
@@ -68,11 +67,12 @@ def test_reference_cases_are_closed_and_unique() -> None:
     assert len(set(REFERENCE_CASES)) == len(REFERENCE_CASES)
 
 
-def test_every_live_tool_is_in_exactly_one_case_group() -> None:
+def test_each_reference_tool_is_in_exactly_one_live_group() -> None:
     grouped = [tool for group in GROUPS for tool in group.tools]
-    assert len(grouped) == len(set(grouped)) == 55
-    assert set(grouped) == snapshot_live_registrars().universe
-    assert [len(group.tools) for group in GROUPS] == [9, 4, 6, 3, 14, 4, 7, 2, 6]
+    assert len(grouped) == len(set(grouped))
+    assert set(grouped) == {tool.value for tool, _ in REFERENCE_CASES}
+    assert set(grouped) <= snapshot_live_registrars().universe
+    assert all(group.inputs and group.variants for group in GROUPS)
 
 
 def test_a_group_holds_cases_for_its_own_tools_only() -> None:

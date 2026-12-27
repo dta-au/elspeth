@@ -10,18 +10,8 @@ import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.tool_dictionary.eligibility import (
-    AdmissionMode,
-    Carrier,
-    EntryMember,
-    EntryPath,
-    Lifecycle,
-    OfferProfile,
-    SurfaceKey,
-)
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tools._common import ToolResult
 from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_audit import _make_invocation
@@ -47,6 +37,17 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     assert_observed,
     capture_step,
     case_bytes,
+)
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    AdmissionMode,
+    Carrier,
+    EntryMember,
+    EntryPath,
+    Lifecycle,
+    ObservationRef,
+    OfferProfile,
+    SurfaceKey,
+    ToolId,
 )
 
 _DIRECT = SurfaceKey(EntryMember(EntryPath.DIRECT, None), AdmissionMode.DEFAULT, Lifecycle.CALL, OfferProfile.DIRECT, Carrier.DIRECT)
@@ -105,6 +106,14 @@ def test_concrete_result_and_full_states_survive_capture(name: str, arguments: d
         assert "data" in members
     with pytest.raises(TypeError):
         _step(result.to_dict())
+
+
+@pytest.mark.parametrize("name", ["list_sources", "list_sinks"])
+def test_inventory_capture_keeps_the_admitted_wire_fields(name: str) -> None:
+    result = _dispatch(name, {})
+    expected = json.loads(serialize_admitted_discovery_result(admit_discovery_result(name, result)))["data"]
+    assert expected["available"]
+    assert json.loads(ReturnedObservation(result).members_json)["data"] == expected
 
 
 def test_capture_keeps_optional_members_and_absent_versus_explicit_null() -> None:

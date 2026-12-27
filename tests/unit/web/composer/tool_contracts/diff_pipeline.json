@@ -1,0 +1,23 @@
+{
+  "teaching": [
+    ["Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` or `request_start` if none is used.", "known", "recorded, not proved"],
+    ["In-request edits can compare with request start; planner: `request_start`.", "check_read", "request-start baseline and working version"],
+    ["With no edits yet this turn, `last_validated` compares with the validated version before the current one.", "open", "recorded, not proved"],
+    ["When available, a broken pipeline compares with its last validated version; a valid one with the previous validated version.", "known", "recorded, not proved"],
+    ["Name `from_version` and envelope `version`: `version` is the working pipeline's number at this call.", "check_read", "request-start baseline and working version"],
+    ["Give it as the compared version, not the user's final version.", "open", "recorded, not proved"],
+    ["For `last_validated`, `from_version` is a validated milestone selectable in the version menu, which marks milestones; older history may be missing from the menu.", "open", "recorded, not proved"],
+    ["If `total_changes` is 0 and `baseline_kind` is `last_validated`, say nothing has changed since the compared validated version `from_version`.", "known", "recorded, not proved"],
+    ["If `total_changes` is 0 and `baseline_kind` is `request_start`, say nothing has changed in this turn. `data`: `from_version` (baseline), `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and per-collection `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`.", "known", "recorded, not proved"],
+    ["Without a baseline it fails with `error` and `error_code` only.", "known", "recorded, not proved"],
+    ["This tool takes no semantic arguments.", "check_rules", "closed schema, decoder and retry"],
+    ["Call it with {\"_elspeth_no_arguments\": true} exactly.", "check_rules", "closed schema, decoder and retry"],
+    ["- **State / preview:** `get_pipeline_state` (for full state, omit the component argument or use full, all, pipeline, or the empty string), `preview_pipeline`, `diff_pipeline`", "known", "recorded, not proved"],
+    ["`diff_pipeline` compares against the newest state that cleared strict validation, excluding the current working state (`baseline_kind`: `last_validated`).", "known", "recorded, not proved"],
+    ["If `diff_pipeline` refuses with `diff_baseline_unavailable`, this surface gave it no usable baseline: do not retry it, describe the change from this turn's own results, and never tell the user that earlier versions do not exist.", "open", "recorded, not proved"],
+    ["This tool takes no arguments.", "check_read", "literal repair instruction"],
+    ["Call it with {}.", "check_read", "literal repair instruction"]
+  ],
+  "recorded, not proved": ["wording and standing diagnostics"],
+  "web": {"variants": [{"start": "ordinary", "steps": [{"tool": "diff_pipeline", "arguments": {"extra": true}, "answer": {"success": false, "error_code": "schema_validation", "error": "Tool 'diff_pipeline' arguments do not match the declared schema.", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], "repair_instruction": "This tool takes no arguments. Call it with {}."}}, {"tool": "diff_pipeline", "arguments": {}, "answer": {"success": true, "validation": "a01e34b4cf832b1ef1353d38f8cd0eb5e75ae7f25b438a2486a3b74569ed13f9", "affected_nodes": [], "version": 1, "data": {"from_version": 1, "sources_changed": false, "metadata_changed": false, "nodes": {"added": [], "removed": [], "modified": []}, "edges": {"added": [], "removed": [], "modified": []}, "outputs": {"added": [], "removed": [], "modified": []}, "baseline_kind": "request_start", "warnings_introduced": [], "warnings_resolved": [], "total_changes": 0}, "post_call_hints": ["1 proposed change(s) are pending approval and are not applied, so they do not appear in this diff. The user must accept them before they take effect."]}}]}], "blocks": {}}
+}

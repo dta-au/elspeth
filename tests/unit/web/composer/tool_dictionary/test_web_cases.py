@@ -7,13 +7,14 @@ from dataclasses import replace
 
 import pytest
 
+from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.owners import ToolId
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, assert_observed, case_bytes
+from tests.unit.web.composer.tool_dictionary.session_store import call_writes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
+from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot, ToolId
 from tests.unit.web.composer.tool_dictionary.web_cases import assert_web_meaning, run_web_case
 
 
@@ -47,6 +48,18 @@ async def test_web_reference_meaning_and_wire(live: RegistrarSnapshot, name: str
     assert tuple(run.surface.member.dialect for run in runs) == dialects
     for run in runs:
         assert_web_meaning(run)
+        edits = 0
+        for step in run.steps:
+            if step.invocation.status is not ComposerToolStatus.SUCCESS:
+                assert call_writes(step.resources) == {"composition_rejection_events": 1}
+            elif name == "set_metadata":
+                expected = {"composition_states": 1}
+                if step.before.outputs and not edits:
+                    expected["approvals"] = 0
+                assert call_writes(step.resources) == expected
+                edits += 1
+            else:
+                assert call_writes(step.resources) == {}
     variants = tuple(run.observation() for run in runs)
     captured = case_bytes(tool, case, REVISION, variants)
     assert_observed(captured, tool, case, REVISION, variants)
@@ -58,6 +71,8 @@ async def test_web_marker_cases_run_only_where_the_wire_has_a_marker(live: Regis
     (run,) = await run_web_case(live, ToolId("get_expression_grammar"), case)
     assert run.surface.member.dialect is ToolContractDialect.OPENAI_STRICT
     assert_web_meaning(run)
+    (step,) = run.steps
+    assert call_writes(step.resources) == {"composition_rejection_events": 1}
 
 
 @pytest.mark.asyncio
@@ -73,6 +88,8 @@ async def test_the_marker_is_an_argument_too_many_on_the_plain_wire(
     for run in runs:
         assert_web_meaning(run)
         assert all(type(step.actual) is ToolArgumentError for step in run.steps)
+        for step in run.steps:
+            assert call_writes(step.resources) == {"composition_rejection_events": 1}
 
 
 @pytest.mark.asyncio

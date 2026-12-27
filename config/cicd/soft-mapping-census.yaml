@@ -932,8 +932,6 @@ files:
     Mapping[str, Any]: 3
     dict[str, Any]: 1
     mapping[str, JsonValue]: 6
-  src/elspeth/web/composer/tool_dictionary/yaml_contracts.py:
-    mapping[str, JsonValue]: 6
   src/elspeth/web/composer/tools/_common.py:
     Mapping[str, Any]: 37
     Mapping[str, object]: 6
@@ -1183,6 +1181,6 @@ totals:
   boundary: 69
   dict[str, Any]: 789
   dict[str, object]: 387
-  mapping[str, JsonValue]: 215
+  mapping[str, JsonValue]: 209
   mapping[str, wider Any]: 18
   soft: 2215

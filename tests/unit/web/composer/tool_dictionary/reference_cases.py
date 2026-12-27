@@ -30,10 +30,6 @@ from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_admission import AdmissionCapture
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier, EntryPath, SurfaceKey, eligibility_for
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import InventoryRecord, ObservationRef
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
@@ -43,7 +39,6 @@ from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.drafts import draft_of
-from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
@@ -55,6 +50,16 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     check_capture,
     check_invocation,
     made,
+)
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    AdmissionMode,
+    Carrier,
+    EntryPath,
+    ObservationRef,
+    RegistrarSnapshot,
+    SurfaceKey,
+    ToolId,
+    executable_surfaces,
 )
 
 _REVISION = "inspection-revision"
@@ -234,13 +239,9 @@ def run_direct_case(
     name = tool.value
     if (name, case_id) not in _INPUTS:
         raise ValueError(f"unknown direct case: {name}/{case_id}")
-    record = InventoryRecord(
-        tool, snapshot.origins()[name], dict(snapshot.declared_kinds)[name], (), eligibility_for(snapshot, name).members
-    )
     context = _context(current_state_id=_REVISION)
     runs = []
-    for fact in surface_facts(snapshot, record):
-        surface = fact.surface
+    for surface in executable_surfaces(snapshot, name):
         if surface.member.path is EntryPath.DIRECT:
             variant = "direct.audited" if surface.carrier is Carrier.AUDITED else f"direct.{surface.admission.value}"
             call_id = f"{variant}.again" if again else variant

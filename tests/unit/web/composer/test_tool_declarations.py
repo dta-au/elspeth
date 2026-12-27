@@ -23,7 +23,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
-from elspeth.contracts.composer_provider_request import FrozenToolDefinition
+from elspeth.contracts.composer_provider_request import FrozenToolDefinition, ToolDefinition
 from elspeth.web.composer.redaction import (
     CreateBlobArgumentsModel,
     SetSourceArgumentsModel,
@@ -307,20 +307,20 @@ class TestStep3DiscoveryTierMigration:
     schema.
     """
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_list_sources(self) -> None:
         assert self._get("list_sources") == {
             "name": "list_sources",
             "description": (
-                "List available source plugins. Each entry carries its full `config_fields` "
+                "List available source plugins. Each entry summarizes its options in `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
                 "and `secret_requirements`. "
                 "The result's `prohibited` array names any source categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
-                "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+                "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
                 "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -344,7 +344,7 @@ class TestStep3DiscoveryTierMigration:
                 "The result's `prohibited` array names any transform categorically banned from "
                 "the web authoring surface by security policy, with its closed `reason` and "
                 "`explanation` — cite it when a user asks why a specific plugin is unavailable. "
-                "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+                "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
                 "only for a fact it lacks."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -360,13 +360,13 @@ class TestStep3DiscoveryTierMigration:
         assert self._get("list_sinks") == {
             "name": "list_sinks",
             "description": (
-                "List available sink plugins. Each entry carries its full `config_fields` "
+                "List available sink plugins. Each entry summarizes its options in `config_fields` "
                 "(name, type, required, description, default per option), usage guidance, "
                 "and `secret_requirements`. "
                 "The result's `prohibited` array names any sink categorically banned from "
                 "the web authoring surface by security policy, with its closed reason and "
                 "explanation — cite it when a user asks why a specific plugin is unavailable. "
-                "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+                "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
                 "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
             ),
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -669,7 +669,7 @@ class TestStep3MutationTierMigration:
     LLM uses to wire pipelines, and any drift would break composer convergence.
     """
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_set_source_kind_and_model(self) -> None:
@@ -948,7 +948,7 @@ class TestStep3MutationTierMigration:
 class TestStep3BlobDiscoveryTierMigration:
     """All blob-discovery tools must carry declarations with byte-identical schemas."""
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_list_blobs(self) -> None:
@@ -1149,7 +1149,7 @@ class TestStep3BlobDiscoveryTierMigration:
 class TestStep3SecretTierMigration:
     """All 3 secret tools must carry declarations (2 discovery + 1 mutation)."""
 
-    def _get(self, name: str) -> dict[str, object]:
+    def _get(self, name: str) -> ToolDefinition:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
     def test_list_secret_refs(self) -> None:
@@ -1379,7 +1379,7 @@ class TestToolDeclarationInvariants:
         # The entry is a frozen record.
         assert type(emitted) is FrozenToolDefinition
         with pytest.raises(FrozenInstanceError):
-            emitted.parameters = {}
+            emitted.__setattr__("parameters", {})
         # Parameters subtree is frozen — caller cannot append to ``required``.
         assert isinstance(emitted.parameters, MappingProxyType)
         assert emitted.parameters["required"] == ("x",)  # tuple, not list

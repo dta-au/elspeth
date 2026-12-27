@@ -18,10 +18,6 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Reach, SurfaceCapability, SurfaceKey, eligibility_for
-from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
@@ -32,6 +28,16 @@ from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUT
 from tests.unit.web.composer.tool_dictionary.drafts import draft_of
 from tests.unit.web.composer.tool_dictionary.observations import VariantObservation, check_capture, made
 from tests.unit.web.composer.tool_dictionary.reference_cases import _REVISION, DirectExecution, assert_direct_meaning
+from tests.unit.web.composer.tool_dictionary.surfaces import (
+    EntryPath,
+    ObservationRef,
+    Reach,
+    RegistrarSnapshot,
+    SurfaceCapability,
+    SurfaceKey,
+    ToolId,
+    eligibility_for,
+)
 
 _DISCOVERY_INPUTS = {
     **_INPUTS,
