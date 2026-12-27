@@ -267,6 +267,7 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
     # name the row fields the analysis result is WRITTEN to.
     output_naming_config_keys = frozenset({"content_field", "page_count_field", "fields_field", "metadata_field", "result_field"})
     name = "azure_document_intelligence"
+    declares_all_new_fields = True
     service_label = "Azure Document Intelligence"
     _POLL_STATUSES = _STATUS_MAP
     _RESULT_KEY = "analyzeResult"
@@ -274,7 +275,7 @@ class AzureDocumentIntelligence(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:9a9eda9d8f8eeb0a"
+    source_file_hash: str | None = "sha256:bb0846d6b80c4ff4"
     config_model = AzureDocumentIntelligenceConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED

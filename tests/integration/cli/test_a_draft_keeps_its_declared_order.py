@@ -31,7 +31,16 @@ from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
-from tests.helpers.ordered_draft import DECLARED_ORDER, order_of, ordered_document, read_in_pages, stored_and_reloaded, submit
+from tests.helpers.ordered_draft import (
+    DECLARED_ORDER,
+    in_another_order,
+    order_of,
+    ordered_document,
+    read_in_pages,
+    saved_turn,
+    stored_and_reloaded,
+    submit,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -167,3 +176,22 @@ async def test_two_readings_of_a_draft_give_the_same_text(root: Path) -> None:
         engine.dispose()
     assert order_of(reloaded) == DECLARED_ORDER
     assert read_in_pages(reloaded, catalog, root)[0] == pages
+
+
+_ORDER_ONLY = [("sources", "sources_order"), ("merge", "nodes.merge.branches_order"), ("union", "nodes.union.branches_order")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("part", "field"), _ORDER_ONLY)
+async def test_a_turn_that_changes_only_an_order_is_saved_and_verified(root: Path, part: str, field: str) -> None:
+    """The saved row has the order of ``after``, which is not alphabetical; the turn before it had the other one."""
+    after = submit(ordered_document(root), create_catalog_service(), root)
+    engine = create_session_engine(f"sqlite:///{root / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        evidence = await saved_turn(in_another_order(after, part), after, engine)
+    finally:
+        engine.dispose()
+
+    assert (evidence.effects.verification, evidence.effects.changed_fields) == ("verified", (field,))
+    assert "no net authored change" not in evidence.render_saved_scope()

@@ -47,7 +47,9 @@ class AzurePromptShieldConfig(BaseAzureSafetyConfig):
     Requires:
         endpoint: Azure Content Safety endpoint URL
         api_key: Azure Content Safety API key
-        fields: Field name(s) to analyze, or 'all' for all string fields
+        fields: Field name(s) to analyze, or 'all' for all text in the row,
+            including keys and text inside objects and lists. A text over
+            10,000 characters fails its row.
         schema: Schema configuration
 
     Optional:
@@ -106,6 +108,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
     """
 
     name = "azure_prompt_shield"
+    declares_all_new_fields = True
     web_config_authority = WebConfigAuthority.USER_CONFIGURABLE_WITH_POLICY
     policy_capabilities = frozenset(
         {
@@ -138,7 +141,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:df6ff62bb95d7a8f"
+    source_file_hash: str | None = "sha256:971965c02d6008fc"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
@@ -180,7 +183,8 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "Set fields to the string fields to inspect, or 'all' only when every string field should be scanned.",
+                        "Set fields to the string fields to inspect, or 'all' to inspect all text in the row, including "
+                        "keys and text inside objects and lists. A text over 10,000 characters fails its row.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

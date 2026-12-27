@@ -182,20 +182,22 @@ async def _create_event(
         node=_review_node(options, requirement_draft=review_draft),
     )
     async with _compose_operation(service, session_id) as context:
-        event = await service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=state.id,
-            affected_node_id=_NODE_ID,
-            tool_call_id="call_prompt_review",
-            user_term=_USER_TERM,
-            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-            llm_draft=llm_draft,
-            model_identifier="anthropic/claude-opus-4-7",
-            model_version="2026-05-01",
-            provider="anthropic",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=state.id,
+                affected_node_id=_NODE_ID,
+                tool_call_id="call_prompt_review",
+                user_term=_USER_TERM,
+                kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+                llm_draft=llm_draft,
+                model_identifier="anthropic/claude-opus-4-7",
+                model_version="2026-05-01",
+                provider="anthropic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     return session_id, event
 
 

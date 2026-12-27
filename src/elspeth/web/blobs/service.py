@@ -36,9 +36,10 @@ from elspeth.contracts.composer_effect_receipts import (
     UserRequest,
 )
 from elspeth.contracts.enums import CreationModality
-from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, carries_audit_integrity_failure
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
+from elspeth.core.descriptor import close_on_error
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import (
     ALLOWED_MIME_TYPES,
@@ -74,7 +75,9 @@ from elspeth.web.blobs.protocol import (
     names_same_blob,
 )
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.database_clock import database_now
+from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
 from elspeth.web.coordination.quota_authority import (
     QuotaExceeded,
     admit_storage_bytes_on_connection,
@@ -695,6 +698,11 @@ def _fsync_parent_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
+# A store gave no answer, or none that this run may use. Any other error of a
+# measurement is an answer: a stored value that cannot be read is damage.
+_NOT_MEASURED: Final = (SessionStoreWaitEnded, SessionOperationFenceLost, SQLAlchemyError, OSError)
+
+
 class OutputStoreAway(OSError):
     """The folder of all sessions' outputs is not there, so the store gave no answer about a file in it."""
 
@@ -974,11 +982,11 @@ def _open_stable_custody_root(custody_root: Path) -> int | None:
         )
     except OSError as exc:
         raise AuditIntegrityError(f"Blob custody root is not a stable directory: {custody_root}") from exc
-    observed = os.stat(custody_root, follow_symlinks=False)
-    opened = os.fstat(descriptor)
-    if not stat.S_ISDIR(observed.st_mode) or observed.st_dev != opened.st_dev or observed.st_ino != opened.st_ino:
-        os.close(descriptor)
-        raise AuditIntegrityError(f"Blob custody root is not a stable directory: {custody_root}")
+    with close_on_error(descriptor):
+        observed = os.stat(custody_root, follow_symlinks=False)
+        opened = os.fstat(descriptor)
+        if not stat.S_ISDIR(observed.st_mode) or observed.st_dev != opened.st_dev or observed.st_ino != opened.st_ino:
+            raise AuditIntegrityError(f"Blob custody root is not a stable directory: {custody_root}")
     return descriptor
 
 
@@ -3736,6 +3744,9 @@ class BlobServiceImpl:
         ``until_answered`` is the run's own wait for a store that does not
         answer. Each statement here sets a target's size and adds nothing to
         it, so one whose reply was lost can be sent again.
+
+        A failed run leaves with its own error, also when the last measurement
+        fails. Damage to the record found by that measurement comes first.
         """
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_admission
         from elspeth.web.paths import allowed_sink_directories
@@ -3762,10 +3773,27 @@ class BlobServiceImpl:
 
         with local_file_storage_admission(roots, _admit):
             until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
+            failure: Exception | None = None
             try:
                 yield
+            except GracefulShutdownError:
+                raise
+            except Exception as error:
+                failure = error
+                raise
             finally:
-                until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
+                try:
+                    until_answered(lambda: self._reconcile_run_output_storage(run_id, context=context))
+                except _NOT_MEASURED as unmeasured:
+                    if failure is None:
+                        raise
+                    # What is reserved stays charged, and the run's end measures it again.
+                    slog.warning(
+                        "run_output_storage_not_measured",
+                        run_id=str(run_id),
+                        exc_class=type(unmeasured).__name__,
+                        run_exc_class=type(failure).__name__,
+                    )
 
     def _reconcile_run_output_storage(self, run_id: UUID, *, context: SessionOperationContext) -> None:
         from elspeth.plugins.sinks._local_file_effects import local_file_storage_bytes

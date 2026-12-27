@@ -17,13 +17,10 @@ The unbuildable roster is pinned too: a settings file that stops building
 The corpus is built under a CONTROLLED environment: every ``${VAR}`` the
 examples reference resolves to a fixed, visibly non-secret placeholder
 (:data:`_PLACEHOLDER_ENV`) and nothing else from the process environment or
-an operator's ``.env`` reaches the build. The topology hash covers each
-node's resolved config, so a pin recorded with a real key in the environment
-can only ever pass on the box that holds that key (it did: 11 hashes were
-recorded from the maintainer's key and failed in CI, elspeth-bc97e06221 B5)
-and is a secret-derived value in the repository. Whether a secret's VALUE
-should enter the topology hash at all is elspeth-fdfc6fe095; until that
-lands, the placeholders make the pin reproducible everywhere and secret-free.
+an operator's ``.env`` reaches the build. The topology hash reads the text of a
+credential only through the fingerprint key. The corpus is built without a key,
+so it reads a marker there. The placeholders keep every other option the same
+on each machine, and no secret-derived value enters the repository.
 """
 
 from __future__ import annotations

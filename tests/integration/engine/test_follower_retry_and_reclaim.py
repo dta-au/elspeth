@@ -453,7 +453,7 @@ def _begin_run(
         source_name="orders",
         plugin_name=config.sources["orders"].name,
         config_hash=stable_hash({}),
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=leader,
     )
     # The READY item targets the first transform's node, read from the graph.

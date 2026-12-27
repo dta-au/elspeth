@@ -442,7 +442,7 @@ def test_rewiring_an_upstream_step_names_the_review_it_reopens_on_another_node()
     options = deep_thaw(llm.options)
     for row in options[INTERPRETATION_REQUIREMENTS_KEY]:
         if row["user_term"] == PROMPT_SHIELD_USER_TERM:
-            row["accepted_artifact_hash"] = pipeline_decision_artifact_hash(llm, state.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+            row["accepted_artifact_hash"] = pipeline_decision_artifact_hash(llm, state, user_term=PROMPT_SHIELD_USER_TERM)
     state = state.with_node(replace(llm, options=options))
     assert _shield_status(state, "classify") == "resolved"
 
@@ -502,7 +502,7 @@ def _shielded_chain(consumers: int, *, prompt_rows: int) -> CompositionState:
                 "draft": "Public web content flows into the LLM.",
                 "event_id": f"evt-shield-{llm.id}",
                 "accepted_value": "Public web content flows into the LLM.",
-                "accepted_artifact_hash": pipeline_decision_artifact_hash(llm, state.nodes, user_term=PROMPT_SHIELD_USER_TERM),
+                "accepted_artifact_hash": pipeline_decision_artifact_hash(llm, state, user_term=PROMPT_SHIELD_USER_TERM),
                 "resolved_prompt_template_hash": None,
             }
         ]
@@ -649,20 +649,22 @@ async def _approve_through_service(
             else:
                 draft = next(row["draft"] for row in options[INTERPRETATION_REQUIREMENTS_KEY] if row["user_term"] == user_term)
             assert draft is not None
-            event = await service.create_pending_interpretation_event(
-                session_id=session_id,
-                composition_state_id=current.id,
-                affected_node_id=node_id,
-                tool_call_id=f"reapprove-{node_id}",
-                user_term=user_term,
-                kind=kind,
-                llm_draft=draft,
-                model_identifier="test/model",
-                model_version="test",
-                provider="test",
-                composer_skill_hash="a" * 64,
-                session_operation_context=running.session_operation_context,
-            )
+            event = (
+                await service.create_pending_interpretation_event(
+                    session_id=session_id,
+                    composition_state_id=current.id,
+                    affected_node_id=node_id,
+                    tool_call_id=f"reapprove-{node_id}",
+                    user_term=user_term,
+                    kind=kind,
+                    llm_draft=draft,
+                    model_identifier="test/model",
+                    model_version="test",
+                    provider="test",
+                    composer_skill_hash="a" * 64,
+                    session_operation_context=running.session_operation_context,
+                )
+            ).event
             resolved, _record = await service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event.id,

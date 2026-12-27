@@ -34,7 +34,11 @@ from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.yaml_generator import PUBLIC_EXPORT_REBIND_GUIDANCE, PUBLIC_EXPORT_REDACTION_HEADER
+from elspeth.web.composer.yaml_generator import (
+    PUBLIC_EXPORT_FILE_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REDACTION_HEADER,
+)
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.schemas import ValidationError
@@ -2326,7 +2330,7 @@ transforms:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "yaml_text",
+        ("yaml_text", "expected_detail"),
         [
             pytest.param(
                 """
@@ -2337,7 +2341,7 @@ transforms:
   on_success: main
   on_error: discard
   options:
-    prompt_template: [not, a, string]
+    prompt_template: [malformed-prompt-value, a, string]
     interpretation_requirements:
     - id: prompt:score
       kind: llm_prompt_template
@@ -2345,6 +2349,9 @@ transforms:
       status: pending
       draft: a draft
 """,
+                "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: score:llm_prompt_template. "
+                "Every prompt of such a step must be text, and a hand-written interpretation_requirements entry must fit its step. "
+                "Repair the step and import again.",
                 id="malformed-prompt-template",
             ),
             pytest.param(
@@ -2358,6 +2365,7 @@ sources:
       source_authoring:
         content_hash: abc123
 """,
+                "Imported YAML contains malformed interpretation review metadata.",
                 id="malformed-source-authoring",
             ),
         ],
@@ -2366,6 +2374,7 @@ sources:
         self,
         tmp_path: Path,
         yaml_text: str,
+        expected_detail: str,
     ) -> None:
         """Untrusted review metadata is a named 400, never an invariant 500."""
         app, service = _make_app(tmp_path)
@@ -2375,7 +2384,8 @@ sources:
         response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
 
         assert response.status_code == 400, response.text
-        assert response.json()["detail"] == "Imported YAML contains malformed interpretation review metadata."
+        assert response.json()["detail"] == expected_detail
+        assert "malformed-prompt-value" not in response.text
         assert await service.get_current_state(session.id) is None
         assert await service.list_interpretation_events(session.id, status="all") == []
 
@@ -3401,7 +3411,7 @@ sinks:
             "stripped_node_options": {"lookup": ["tables.t.reference_content"]},
             "stripped_output_options": {},
             "blob_linked_sources": [],
-            "rebind_guidance": PUBLIC_EXPORT_REBIND_GUIDANCE,
+            "rebind_guidance": PUBLIC_EXPORT_FILE_REBIND_GUIDANCE,
         }
         assert body["yaml"].startswith(PUBLIC_EXPORT_REDACTION_HEADER)
 

@@ -310,12 +310,10 @@ export function ChatInput({
     return () => window.removeEventListener(PREFILL_CHAT_INPUT_EVENT, handlePrefill);
   }, [inputRef]);
 
+  const canSend = !disabled && !composeBlocked && text.trim().length > 0 && !isMessageTooLong(text);
   const handleSend = useCallback(() => {
-    const trimmed = text.trim();
-    // awaitingComposeTimeout gates the Enter-key path too, not just the
-    // button: no send may start before a known-good abort ceiling exists.
-    if (!trimmed || disabled || composeBlocked || isMessageTooLong(trimmed)) return;
-    onSend(trimmed);
+    if (!canSend) return;
+    onSend(text);
     // Clear input after send
     if (isControlled) {
       controlledOnChange?.("");
@@ -324,8 +322,7 @@ export function ChatInput({
     }
   }, [
     text,
-    disabled,
-    composeBlocked,
+    canSend,
     onSend,
     isControlled,
     controlledOnChange,
@@ -391,10 +388,6 @@ export function ChatInput({
     }
   }
 
-  // The send takes the trimmed text, so that is the text to count.
-  const message = text.trim();
-  const canSend = !disabled && !composeBlocked && message.length > 0 && !isMessageTooLong(message);
-
   const isEmptyState = messageCount === 0 && compositionVersion === 0;
   const defaultPlaceholder = isEmptyState
     ? "Describe your pipeline, paste a URL, or type a few rows of data to start..."
@@ -418,7 +411,7 @@ export function ChatInput({
       ) : awaitingComposeTimeout && !disabled && (
         <div role="status" className="chat-input-bootstrapping">{COMPOSE_LOADING_SESSION_MESSAGE}</div>
       )}
-      <MessageLengthNotice id={lengthId} text={message} />
+      <MessageLengthNotice id={lengthId} text={text} />
       <div className="chat-input-row" role="group" aria-label="Message composition">
         <textarea
           ref={inputRef}
@@ -428,7 +421,7 @@ export function ChatInput({
           onKeyDown={handleKeyDown}
           placeholder={effectivePlaceholder}
           aria-label="Message input"
-          aria-describedby={blockedReason !== null ? blockedReasonId : messageLengthCount(message) === null ? hintId : `${hintId} ${lengthId}`}
+          aria-describedby={blockedReason !== null ? blockedReasonId : messageLengthCount(text) === null ? hintId : `${hintId} ${lengthId}`}
           disabled={earlierReleaseConversation !== null}
           rows={4}
           className="chat-input-textarea"

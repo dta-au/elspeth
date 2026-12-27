@@ -37,6 +37,7 @@ describe("InlineSourceCreatedTurn", () => {
     filename: "chat.csv",
     mimeType: "text/csv",
     contentPreview: "url\nhttps://finance.gov.au",
+    previewCut: null,
     rowCount: 1,
     contentHash: "abc123def456789",
     provenance: "verbatim",
@@ -46,6 +47,7 @@ describe("InlineSourceCreatedTurn", () => {
     ...verbatim,
     blobId: "b2",
     contentPreview: "url\n...gov.au\n...gov.au\n...gov.au\n...gov.au\n...gov.au",
+    previewCut: null,
     rowCount: 5,
     provenance: "llm-generated",
   };
@@ -108,6 +110,18 @@ describe("InlineSourceCreatedTurn", () => {
     render(<InlineSourceCreatedTurn summary={huge} onEdit={vi.fn()} />);
     const preview = screen.getByTestId("inline-source-preview");
     expect(preview.textContent?.length).toBeLessThanOrEqual(280);
+  });
+
+  it("clips between whole characters", () => {
+    const text = `${"x".repeat(278)}\u{1F600}\u{1F600}\u{1F600}`;
+    render(<InlineSourceCreatedTurn summary={{ ...verbatim, contentPreview: text }} />);
+    expect(screen.getByTestId("inline-source-preview").textContent).toBe(`${"x".repeat(278)}\u{1F600}…`);
+  });
+
+  it("does not clip a text of 280 characters that take more than 280 units", () => {
+    const text = "\u{1F600}".repeat(280);
+    render(<InlineSourceCreatedTurn summary={{ ...verbatim, contentPreview: text }} />);
+    expect(screen.getByTestId("inline-source-preview").textContent).toBe(text);
   });
 
   it("announces itself via role=region with aria-label (F-18)", () => {

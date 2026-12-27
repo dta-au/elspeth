@@ -31,6 +31,7 @@ from elspeth.contracts import RunStatus
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.run_result import RunResult as RunResult  # re-exported
 from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.engine.orchestrator.plugin_types import RowPlugin
 from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
 from elspeth.engine.orchestrator.run_state import (
@@ -237,6 +238,8 @@ class ExecutionCounters:
     rows_diverted: int = 0
     rows_sent_to_fallback: int = 0
     routed_destinations: Counter[str] = field(default_factory=Counter)
+    # Read from the audit, never counted live.
+    sources_cut_short: tuple[SourceCutShort, ...] = ()
 
     @property
     def rows_split_or_combined(self) -> bool:
@@ -312,6 +315,7 @@ class ExecutionCounters:
             rows_diverted=self.rows_diverted,
             rows_sent_to_fallback=self.rows_sent_to_fallback,
             routed_destinations=dict(self.routed_destinations),
+            sources_cut_short=self.sources_cut_short,
         )
 
 

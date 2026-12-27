@@ -8,6 +8,7 @@ an arbitrary hash as authority to read an unrelated payload in the store.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -22,7 +23,7 @@ from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.payload_dependencies import DependencyKind, DependencyManifest, PublishedRef
+from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyKind, DependencyManifest, PublishedRef
 from elspeth.contracts.payload_identity import HolderKey, PayloadHolderKind, PayloadRunMode
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError, PayloadStore
 from elspeth.contracts.pdf_render import PDF_RENDER_FORMAT, PDF_RENDER_RETIRED_FORMATS
@@ -33,7 +34,7 @@ from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.schema import payload_associations_table as associations
 from elspeth.core.landscape.schema import payload_obligations_table as obligations
 from elspeth.core.landscape.schema import payload_publications_table as publications
-from elspeth.core.landscape.schema import rows_table
+from elspeth.core.landscape.schema import rows_table, tokens_table
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.rejections import RefusedReference, refusal_for_step_on, refused_references_on
@@ -76,7 +77,7 @@ def _publications(source_run_id: str, owner_table: str, owner_key: str) -> dict[
 
 
 def _source_fields(
-    store: RunPayloadStore, source_run_id: str, owner_table: str, owner_keys: Collection[str]
+    store: RunPayloadStore, source_run_id: str, owner_table: str, owner_keys: Collection[str], *, connection: Connection | None = None
 ) -> dict[str, frozenset[tuple[str, str]]]:
     """Read each original owner's exact immutable roles, never a digest-wide allowlist. The owners are one bounded page."""
     r, p, o, a = runs.c, publications.c, obligations.c, associations.c
@@ -106,7 +107,10 @@ def _source_fields(
     if store.authority.token is None:
         evidence = evidence.where(r.payloads_purged_at.is_(None), o.retirement_id.is_(None), a.retirement_id.is_(None))
     fields: dict[str, dict[str, str]] = {owner_key: {} for owner_key in owner_keys}
-    with store.db.read_only_connection() as conn, conn.execute(evidence.execution_options(yield_per=100)) as rows:
+    with (
+        store.db.read_only_connection() if connection is None else nullcontext(connection) as conn,
+        conn.execute(evidence.execution_options(yield_per=100)) as rows,
+    ):
         for row in rows:
             if expected[row.publication_id] != (row.owner_key, row.operation_id):
                 continue
@@ -307,6 +311,28 @@ class SourceRefusals:
         self._store = store
         self._source_run_id = source_run_id
 
+    def _accepted(self, conn: Connection, row_id: str, step: str, digest: str) -> bool:
+        """Check the same immutable coordinates admitted by collect_source_payload_refs."""
+
+        def accepted(table: str, owners: Collection[str]) -> bool:
+            fields = _source_fields(self._store, self._source_run_id, table, owners, connection=conn)
+            for roles in fields.values():
+                for name, ref in roles:
+                    if ref != digest or name in {"source_data_ref", "token_data_ref"}:
+                        continue
+                    kind, node, _, _ = json.loads(name)
+                    if node == step and kind in ROW_READ_KINDS:
+                        return True
+            return False
+
+        if accepted("rows", (row_id,)):
+            return True
+        tokens = tokens_table.c
+        query = select(tokens.token_id).where(
+            tokens.run_id == self._source_run_id, tokens.row_id == row_id, tokens.token_data_ref.is_not(None)
+        )
+        return any(accepted("tokens", page) for page in batched(conn.scalars(query), SOURCE_PAGE, strict=False))
+
     def refused(self, row_ids: tuple[str, ...], content_hash: str, *, node_id: str | None) -> RefusedReference | None:
         """The refusal that this step got in the source run. A node has the same ID in both runs."""
         if not row_ids:
@@ -337,6 +363,7 @@ class SourceRefusals:
                 row_ids=tuple(source_rows),
                 sha256=content_hash,
                 step=None if plan is None else plan.reading_step(node_id),
+                accepted_before_batch=lambda row_id, step: self._accepted(conn, row_id, step, content_hash),
             )
 
 

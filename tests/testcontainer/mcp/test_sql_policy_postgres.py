@@ -270,6 +270,10 @@ def test_existing_temporary_shadow_is_refused(policy_target: PolicyTarget, drive
                 # Explicit pg_temp LAST resolves the canonical public table even
                 # in this refused session; prior temp state never gains admission.
                 assert conn.exec_driver_sql("SELECT run_id FROM runs").scalar_one() == "sql-policy-control"
+            with conn.begin():
+                # A server clears the temporary tables of a closed session a moment later,
+                # and until then the next test's admission would still see this one.
+                conn.exec_driver_sql("DROP TABLE pg_temp.runs")
     finally:
         engine.dispose()
 

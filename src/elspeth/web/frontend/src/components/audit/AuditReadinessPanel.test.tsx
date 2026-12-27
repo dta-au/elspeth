@@ -1083,6 +1083,7 @@ describe("AuditReadinessPanel", () => {
       filename: "chat.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://finance.gov.au",
+      previewCut: null,
       rowCount: 1,
       contentHash: "abc123def456789",
       provenance: "verbatim",
@@ -1113,7 +1114,7 @@ describe("AuditReadinessPanel", () => {
     // A cached previous blob must not describe the current pipeline.
     useInlineSourceStore.getState().setSummary(SESSION_ID, {
       blobId: "removed-blob", filename: "old.csv", mimeType: "text/csv",
-      contentPreview: "old", rowCount: 1, contentHash: "abc123def456789",
+      contentPreview: "old", previewCut: null, rowCount: 1, contentHash: "abc123def456789",
       provenance: "verbatim",
     });
     vi.mocked(api.fetchAuditReadiness).mockImplementationOnce(
@@ -1220,6 +1221,66 @@ describe("AuditReadinessPanel", () => {
       ),
     };
   }
+
+  it.each([
+    { status: "warning", optedOut: false },
+    { status: "ok", optedOut: false },
+    { status: "not_applicable", optedOut: true },
+    { status: "not_applicable", optedOut: false },
+  ] as const)("shows a warning until decisions load ($status, opted out $optedOut)", async ({ status, optedOut }) => {
+    if (status === "not_applicable" && !optedOut) {
+      useSessionStore.setState({
+        compositionState: makeComposition(1, {
+          nodes: [{ id: "rate", node_type: "transform", plugin: "llm", input: "source", on_success: null, on_error: null, options: {} }],
+        }),
+      });
+    }
+    useInterpretationEventsStore.setState({
+      refreshFailedBySession: { [SESSION_ID]: true },
+      optedOutBySession: { [SESSION_ID]: optedOut },
+    });
+    vi.mocked(api.fetchAuditReadiness).mockResolvedValueOnce(snapshotWithLlmRow(1, { status }));
+    render(<AuditReadinessPanel />);
+
+    const row = await screen.findByTestId("audit-readiness-row-llm-interpretations");
+    expect(row).toHaveClass("audit-readiness-row--warning");
+    expect(row.querySelector('[data-icon="status-warning"]')).toBeInTheDocument();
+    expect(row).toHaveTextContent("Warning.");
+    expect(row).toHaveTextContent("We couldn't load your open decisions.");
+    expect(row).not.toHaveTextContent(/\d|out of date/);
+
+    act(() => {
+      useInterpretationEventsStore.setState({
+        refreshFailedBySession: { [SESSION_ID]: false, [OTHER_SESSION_ID]: true },
+        resolvedCountBySession: { [SESSION_ID]: { accepted_as_drafted: 1, amended: 0, opted_out: 0 } },
+      });
+    });
+    if (status === "warning") {
+      expect(row).toHaveTextContent("0 pending review (1 resolved)");
+    } else {
+      expect(screen.getByRole("button", { name: /Audit ready/i })).toBeInTheDocument();
+    }
+  });
+
+  it.each(["pending", "resolved", "opted out"])("marks a cached %s list as possibly out of date", async (kind) => {
+    useInterpretationEventsStore.setState({
+      refreshFailedBySession: { [SESSION_ID]: true },
+      optedOutBySession: { [SESSION_ID]: kind === "opted out" },
+      pendingBySession: { [SESSION_ID]: kind === "pending" ? { evt: makeInterpretationEvent() } : {} },
+      resolvedCountBySession: {
+        [SESSION_ID]: { accepted_as_drafted: kind === "resolved" ? 1 : 0, amended: 0, opted_out: kind === "opted out" ? 1 : 0 },
+      },
+    });
+    vi.mocked(api.fetchAuditReadiness).mockResolvedValueOnce(snapshotWithLlmRow(1, {
+      status: kind === "pending" ? "warning" : "ok",
+    }));
+    render(<AuditReadinessPanel />);
+    const row = await screen.findByTestId("audit-readiness-row-llm-interpretations");
+    expect(row).toHaveClass("audit-readiness-row--warning");
+    expect(row).toHaveTextContent("We couldn't load your open decisions.");
+    expect(row).toHaveTextContent(/list may be out of date/i);
+    expect(row).not.toHaveTextContent(/\d/);
+  });
 
   it("hides the LLM-interpretations row when no LLM transform and no events (Phase 5b.18b.7 §1)", async () => {
     // Backend returns `not_applicable` because there's no LLM transform.

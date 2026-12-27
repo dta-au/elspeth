@@ -141,6 +141,23 @@ describe("MessageBubble", () => {
     expect(screen.getByText(content).closest("details")).toBeNull();
   });
 
+  it("counts and forks the complete edit, including indentation and blank lines", () => {
+    const onFork = vi.fn();
+    render(<MessageBubble message={makeMessage()} onFork={onFork} />);
+    fireEvent.click(screen.getByLabelText("Edit and fork from this message"));
+    const edit = screen.getByLabelText("Edit message");
+    const fork = screen.getByRole("button", { name: "Fork" });
+    const text = `  ${"x".repeat(9_996)}\n\n`;
+    fireEvent.change(edit, { target: { value: text + "\n" } });
+    expect(screen.getByText("10,001 of 10,000 characters")).toBeInTheDocument();
+    expect(fork).toBeDisabled();
+    fireEvent.keyDown(edit, { key: "Enter", ctrlKey: true });
+    expect(onFork).not.toHaveBeenCalled();
+    fireEvent.change(edit, { target: { value: text } });
+    fireEvent.click(fork);
+    expect(onFork).toHaveBeenCalledWith("msg-1", text);
+  });
+
   // The edit box always opens over a real message, so it sizes to that
   // content (floor 4, cap 10) — the ChatInput read-only formula. The browser
   // default it replaces (rows="2") hid all but the first lines of the very
@@ -655,6 +672,7 @@ describe("MessageBubble", () => {
         blobId: "blob-1",
         provenance: "llm-generated" as const,
         contentPreview: "row 1\nrow 2",
+        previewCut: null,
         ...overrides,
       };
     }

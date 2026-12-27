@@ -70,6 +70,19 @@ def refused_after_failing_at_a_step() -> ColumnElement[bool]:
     )
 
 
+def failed_at_own_source() -> ColumnElement[bool]:
+    """Only a failed state at the row's own source proves source rejection."""
+    return (
+        exists()
+        .where(
+            node_states_table.c.token_id == tokens_table.c.token_id,
+            node_states_table.c.node_id == rows_table.c.source_node_id,
+            node_states_table.c.status == NodeStateStatus.FAILED.value,
+        )
+        .correlate(tokens_table, rows_table)
+    )
+
+
 def refused_failed_rows(run_ids: Sequence[str]) -> Select[tuple[str, str, str, bool]]:
     """Select ``run_id``, ``token_id``, stored ``outcome`` and ``rejected_by_source`` of each failed row that its output refused.
 
@@ -77,11 +90,7 @@ def refused_failed_rows(run_ids: Sequence[str]) -> Select[tuple[str, str, str, b
     per attempt. Without a run predicate SQLite cannot choose to scan every
     state of the run for each token.
     """
-    rejected_by_its_source = exists().where(
-        node_states_table.c.token_id == tokens_table.c.token_id,
-        node_states_table.c.node_id == rows_table.c.source_node_id,
-        node_states_table.c.status == NodeStateStatus.FAILED.value,
-    )
+    rejected_by_its_source = failed_at_own_source()
     return (
         select(
             token_outcomes_table.c.run_id,

@@ -27,6 +27,7 @@ class AWSBedrockContentSafety(BedrockGuardrailTransformBase):
     """Block configured harmful-content categories through Bedrock Guardrails."""
 
     name = "aws_bedrock_content_safety"
+    declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset(
@@ -39,7 +40,7 @@ class AWSBedrockContentSafety(BedrockGuardrailTransformBase):
         }
     )
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:712d6ea65f4438cf"
+    source_file_hash: str | None = "sha256:fd36231a0a410715"
     config_model = AWSBedrockContentSafetyConfig
     _required_filters = HARMFUL_CONTENT_FILTERS
     _detected_reason = "content_safety_violation"

@@ -7,7 +7,7 @@
 // wording follows the server's stored review snapshot, and only that: the
 // prompt slots are all file bindings, and every binding is user-supplied,
 // which means the PAIR `created_by == "user"` and a creation modality that is
-// not LLM-authored. Any other loaded snapshot keeps the standing wording.
+// not LLM-authored. Mixed and uncertain instructions name no author.
 // Until the snapshot has loaded, and when it cannot be loaded, the card names
 // no author at all. The wording is presentation only: the view gate and what
 // Approve sends are pinned unchanged here.
@@ -34,9 +34,11 @@ import * as api from "@/api/client";
 
 const LLM_LINE = "The LLM wrote the instruction for this step.";
 const FILE_LINE = "The instruction for this step comes from a file supplied by a user.";
+const FILES_LINE = "The instruction for this step comes from files supplied by a user.";
 const NEUTRAL_LINE = "This step's instruction is waiting for your approval.";
 const LLM_NOTE = "View prompt shows the LLM's instruction; Approve unlocks once you have viewed it.";
 const FILE_NOTE = "View prompt shows the file's text; Approve unlocks once you have viewed it.";
+const FILES_NOTE = "View prompt shows the text of the files. Approve unlocks once you have viewed it.";
 const ANCHOR = "b".repeat(64);
 
 type Binding = PromptReviewSnapshotResponse["bindings"][number];
@@ -56,6 +58,7 @@ const EVENT: InterpretationEvent = {
   resolved_at: null,
   actor: "user:owner:u-1",
   interpretation_source: "user_approved",
+  surface_origin: "composer_llm",
   model_identifier: "anthropic/claude-opus-4-7",
   model_version: "20260518",
   provider: "anthropic",
@@ -157,6 +160,15 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
     [
       "one user-supplied file",
       snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", "user", "verbatim")]),
+      FILE_LINE, FILE_NOTE,
+    ],
+    [
+      "one user-supplied file used twice",
+      snapshot(
+        { prompt_template: marker("u1"), system_prompt: marker("u1") },
+        [binding("prompt_template", "u1", "user", "verbatim"), binding("system_prompt", "u1", "user", "verbatim")],
+      ),
+      FILE_LINE, FILE_NOTE,
     ],
     [
       "two user-supplied files",
@@ -164,6 +176,7 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
         { prompt_template: marker("u1"), system_prompt: marker("u2") },
         [binding("prompt_template", "u1", "user", "verbatim"), binding("system_prompt", "u2", "user", "verbatim")],
       ),
+      FILES_LINE, FILES_NOTE,
     ],
     [
       "user-supplied files on a mapping-form query and the system prompt",
@@ -171,6 +184,7 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
         { system_prompt: marker("u2"), queries: { q: { input_fields: {}, template: marker("u1") } } },
         [binding("queries.q.template", "u1", "user", "verbatim"), binding("system_prompt", "u2", "user", "verbatim")],
       ),
+      FILES_LINE, FILES_NOTE,
     ],
     [
       "a user-supplied file on a list-form query, system prompt not set",
@@ -178,12 +192,13 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
         { system_prompt: null, queries: [{ name: "q", input_fields: {}, template: marker("u1") }] },
         [binding("queries.0.template", "u1", "user", "verbatim")],
       ),
+      FILE_LINE, FILE_NOTE,
     ],
-  ])("says the instruction comes from a user's file: %s", async (_name, reviewed) => {
+  ])("describes the files supplying the instruction: %s", async (_name, reviewed, line, note) => {
     vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(reviewed);
     await renderSettled();
-    expect(cardLine()).toBe(FILE_LINE);
-    expect(gateNote()).toHaveTextContent(FILE_NOTE);
+    expect(cardLine()).toBe(line);
+    expect(gateNote()).toHaveTextContent(note);
     expect(document.body).not.toHaveTextContent("The LLM wrote");
     expect(document.body).not.toHaveTextContent("LLM's instruction");
   });
@@ -218,19 +233,27 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
   });
 });
 
-describe("prompt card wording — every other case keeps the standing wording", () => {
+describe("prompt card wording — only name a known author", () => {
   it.each([
     [
       "a file the assistant wrote (assistant, llm_generated)",
       snapshot({ prompt_template: marker("a1") }, [binding("prompt_template", "a1", "assistant", "llm_generated")]),
     ],
     [
-      "a file the assistant created from the user's words (assistant, verbatim)",
-      snapshot({ prompt_template: marker("a1") }, [binding("prompt_template", "a1", "assistant", "verbatim")]),
-    ],
-    [
       "a user-owned file whose content the LLM generated (user, llm_generated)",
       snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", "user", "llm_generated")]),
+    ],
+    ["inline text only", snapshot({ prompt_template: "Summarise {{ row['text'] }}" }, [])],
+  ])("keeps the LLM wording: %s", async (_name, reviewed) => {
+    vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(reviewed);
+    await renderSettled();
+    expectStandingWording();
+  });
+
+  it.each([
+    [
+      "a file the assistant created from the user's words (assistant, verbatim)",
+      snapshot({ prompt_template: marker("a1") }, [binding("prompt_template", "a1", "assistant", "verbatim")]),
     ],
     [
       "a user-owned file the LLM generated and the user amended (user, llm_generated_then_amended)",
@@ -258,7 +281,6 @@ describe("prompt card wording — every other case keeps the standing wording", 
         [binding("queries.q.template", "u1", "user", "verbatim")],
       ),
     ],
-    ["inline text only", snapshot({ prompt_template: "Summarise {{ row['text'] }}" }, [])],
     ["created_by missing", snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", undefined, "verbatim")])],
     ["created_by not a known author", snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", "importer", "verbatim")])],
     ["creation modality missing", snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", "user", undefined)])],
@@ -267,19 +289,28 @@ describe("prompt card wording — every other case keeps the standing wording", 
       "a prompt file with no binding in the snapshot",
       snapshot({ prompt_template: marker("u1"), system_prompt: marker("u2") }, [binding("prompt_template", "u1", "user", "verbatim")]),
     ],
-  ])("keeps the LLM wording: %s", async (_name, reviewed) => {
+  ])("names no author for %s", async (_name, reviewed) => {
     vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(reviewed);
     await renderSettled();
-    expectStandingWording();
+    expectNoAttribution();
+    expect(gateNote()).toHaveTextContent("Approve unlocks once you have viewed it.");
   });
 
-  it("keeps the LLM wording when the snapshot is for files that have since changed", async () => {
+  it.each(["yaml_import", "state_revert", null] as const)("keeps an inline prompt neutral for origin %s", async (origin) => {
+    vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(snapshot({ prompt_template: "Summarise" }, []));
+    await act(async () => {
+      render(<AcknowledgementCard event={{ ...EVENT, surface_origin: origin }} sessionId="sess-1" stepLabel="Summarise" showAmend={false} />);
+    });
+    expectNoAttribution();
+    expect(gateNote()).toHaveTextContent("View prompt shows the instruction");
+  });
+
+  it("names no author when the snapshot is for files that have since changed", async () => {
     vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(
       snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", "user", "verbatim")], { is_live_review: false }),
     );
     await renderSettled();
-    expect(cardLine()).toBe(LLM_LINE);
-    expect(document.body).not.toHaveTextContent("supplied by a user");
+    expectNoAttribution();
     expect(gateNote()).not.toHaveTextContent("file's text");
   });
 

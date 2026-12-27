@@ -196,11 +196,12 @@ def test_data_key_selects_the_record_array_and_upstream_fields_survive() -> None
     ]
 
 
-def test_top_level_array_is_read_when_data_key_is_omitted() -> None:
+@pytest.mark.parametrize(("encoding", "mark"), [("utf-8", ""), ("utf-32-le", "\ufeff")])
+def test_top_level_array_is_read_when_data_key_is_omitted(encoding: str, mark: str) -> None:
     """Without data_key the document's top level must itself be the array."""
-    body = json.dumps([{"document_id": "d1", "title": "First", "sections": []}]).encode()
+    body = (mark + json.dumps([{"document_id": "d1", "title": "First", "sections": []}])).encode(encoding)
 
-    result = _run_blob(body)
+    result = _run_blob(body, encoding=encoding)
 
     assert result.status == "success"
     assert result.rows is not None

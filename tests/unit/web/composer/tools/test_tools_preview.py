@@ -23,6 +23,7 @@ from elspeth.web.execution.schemas import ValidationCheck, ValidationError, Vali
 from elspeth.web.sessions.models import blobs_table
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.source_proof import checked_source_proof
 from tests.unit.web.composer.test_tools import (
     _PREVIEW_DATA_KEYS,
     _blob_operation,
@@ -3061,8 +3062,6 @@ class TestPreviewProofStep:
         """Lifecycle status is checked before touching concurrent blob bytes."""
         from sqlalchemy import update
 
-        from elspeth.web.composer.tools import generation as generation_module
-
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             state = self._state_with_csv_source(
                 session_operation_authority=blob_authority, session_operation_context=blob_operation_context, schema_mode="observed"
@@ -3088,7 +3087,7 @@ class TestPreviewProofStep:
                 side_effect=AssertionError("non-ready proof blob must not verify content"),
             ) as verify,
         ):
-            proof = generation_module.compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), blob_operation_context, blob_authority),
             )
@@ -4352,8 +4351,8 @@ class TestPreviewProofStep:
             assert mismatch[0]["evidence_locator"]["observed_type"] == "str"
             assert result.data["preview_is_valid"] is False
 
-    def test_observed_csv_declared_input_proof_is_request_bounded(self) -> None:
-        """Wide schemas stop at a request-wide work/result bound and fail closed."""
+    def test_a_wide_schema_is_refused_with_a_short_list(self) -> None:
+        """Every declared field counts for the verdict; the answer lists sixteen and says how many more there are."""
         from sqlalchemy import update
 
         from elspeth.web.blobs.service import content_hash as _content_hash
@@ -4396,18 +4395,17 @@ class TestPreviewProofStep:
 
         diagnostics = result.data["proof_diagnostics"]
         mismatches = [item for item in diagnostics if item["code"] == "declared_input_type_mismatch_against_source_schema"]
-        budget_failures = [item for item in diagnostics if item["code"] == "source_inspection_failed"]
-        assert len(mismatches) == 16
-        assert len(budget_failures) == 1
-        assert budget_failures[0]["evidence_locator"]["max_declared_input_type_checks"] == 256
-        assert budget_failures[0]["evidence_locator"]["max_declared_input_type_diagnostics"] == 16
+        assert [item["severity"] for item in mismatches] == ["blocking"] * 16
+        assert ["not listed" in item["message"] for item in mismatches] == [False] * 15 + [True]
+        assert mismatches[-1]["message"].endswith(" Further findings of this kind, not listed: 284.")
+        assert not [item for item in diagnostics if item["code"] == "source_inspection_failed"]
         assert result.data["preview_is_valid"] is False
 
         from elspeth.web.composer.discovery_response import admit_discovery_result
 
         admitted = admit_discovery_result("preview_pipeline", result).to_dict()
-        admitted_budget_failures = [item for item in admitted["data"]["proof_diagnostics"] if item["code"] == "source_inspection_failed"]
-        assert admitted_budget_failures[0]["evidence_locator"] == budget_failures[0]["evidence_locator"]
+        admitted_messages = [item["message"] for item in admitted["data"]["proof_diagnostics"]]
+        assert mismatches[-1]["message"] in admitted_messages
 
     def test_observed_csv_str_input_declaration_does_not_block(self) -> None:
         """str/any declarations match what an observed CSV actually delivers."""
@@ -4825,15 +4823,13 @@ class TestPreviewProofStep:
 
         does not crash the tool.
         """
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # schema.mode is not a recognised mode → get_raw_schema_config raises
         # ValueError. blob_ref must survive so the proof step inspects the blob.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(
                 authority, context, {"blob_ref": self.csv_blob_id, "schema": {"mode": "not_a_real_mode"}}
             )
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )
@@ -4849,15 +4845,13 @@ class TestPreviewProofStep:
 
     def test_proof_malformed_columns_option_yields_blocking_diagnostic(self) -> None:
         """A malformed ``columns`` option (inspect wrap raises) blocks, no crash."""
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # columns must be a sequence of str; an int member raises ValueError
         # inside _csv_source_columns, surfaced by the inspect-call wrap.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(
                 authority, context, {"blob_ref": self.csv_blob_id, "columns": ["order_id", 123]}
             )
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )
@@ -4868,13 +4862,11 @@ class TestPreviewProofStep:
 
     def test_proof_malformed_delimiter_option_yields_blocking_diagnostic(self) -> None:
         """A malformed ``delimiter`` option (inspect wrap raises) blocks, no crash."""
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # delimiter must be a single character; a multi-char string raises
         # ValueError inside _csv_source_delimiter, surfaced by the inspect wrap.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(authority, context, {"blob_ref": self.csv_blob_id, "delimiter": "||"})
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )

@@ -13,6 +13,7 @@ from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draf
     DECIDED_GATE,
     ROW,
     Write,
+    _decide,
     _only_source_and_output,
     _scrape,
     _turn,
@@ -115,13 +116,20 @@ async def _accept(harness: _Harness, proposal: Any) -> Any:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
 @pytest.mark.parametrize("decision", STEPS)
 @pytest.mark.parametrize("way", ["upsert_node", "set_pipeline"])
 @pytest.mark.parametrize("mode", ["auto_commit", "explicit_approve"])
 async def test_row_is_refused_on_another_kind_of_step_and_the_next_write_without_it_goes_through(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, way: str, decision: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, way: str, decision: str, accepted: bool
 ) -> None:
     harness = await _open_decision(tmp_path, monkeypatch, mode, decision)
+    if accepted:
+        [card] = await _pending_cards(harness)
+        decided = await _decide(harness, card.id)
+        assert decided.status_code == 200, decided.text
+    open_cards = [card.id for card in await _pending_cards(harness)]
+    assert len(open_cards) == (0 if accepted else 1)
     before = await _head(harness)
     node_id, kind = STEPS[decision]
 
@@ -131,9 +139,9 @@ async def test_row_is_refused_on_another_kind_of_step_and_the_next_write_without
     proposals = await harness.service.list_composition_proposals(harness.session_id, status="pending")
     assert len(proposals) == (1 if mode == "explicit_approve" else 0)
     for proposal in proposals:
-        assert decision in {card.user_term for card in await _pending_cards(harness)}, "only the accept moves the draft"
-        accepted = await _accept(harness, proposal)
-        assert accepted.status_code == 200, accepted.text
+        assert [card.id for card in await _pending_cards(harness)] == open_cards, "only the accept moves the draft"
+        applied = await _accept(harness, proposal)
+        assert applied.status_code == 200, applied.text
     step = _step(await _head(harness), node_id)
     assert step.plugin == "passthrough"
     assert "interpretation_requirements" not in step.options
@@ -146,7 +154,7 @@ async def test_row_is_refused_on_another_kind_of_step_and_the_next_write_without
 async def test_stored_proposal_with_such_a_row_is_not_applied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: str, decision: str
 ) -> None:
-    """The accept asks the same question as the tool."""
+    """The accept asks the same question as the tool. For a whole pipeline its answer names no reason, only the refused check."""
     harness = await _open_decision(tmp_path, monkeypatch, "explicit_approve", decision)
     before = await harness.service.get_current_state(harness.session_id)
     cards = [card.id for card in await _pending_cards(harness)]
@@ -158,5 +166,11 @@ async def test_stored_proposal_with_such_a_row_is_not_applied(
     refused = await _accept(harness, proposal)
 
     assert refused.status_code == 422, refused.text
+    node_id, kind = STEPS[decision]
+    reason = {
+        "upsert_node": f"is about {kind}, and node '{node_id}' is none",
+        "set_pipeline": "pipeline proposal failed current candidate validation",
+    }[way]
+    assert reason in refused.text
     assert (await harness.service.get_current_state(harness.session_id)).id == before.id
     assert [card.id for card in await _pending_cards(harness)] == cards

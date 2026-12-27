@@ -23,7 +23,8 @@
         "node_type": "gate",
         "input": "scored",
         "condition": "row['priority'] == 'high'",
-        "routes": {"true": "priority_out", "false": "standard_out"}
+        "routes": {"true": "priority_out", "false": "standard_out"},
+        "on_error": "discard"
       }
     ],
     "edges": [],
@@ -47,7 +48,7 @@
     "source": {"plugin": "csv", "on_success": "rows"},
     "nodes": [
       {"id": "score", "node_type": "transform", "plugin": "passthrough", "input": "rows", "on_success": "scored"},
-      {"id": "priority_gate", "node_type": "gate", "input": "scored", "routes": {"true": "priority_out", "false": "standard_out"}}
+      {"id": "priority_gate", "node_type": "gate", "input": "scored", "routes": {"true": "priority_out", "false": "standard_out"}, "on_error": "discard"}
     ],
     "edges": [],
     "outputs": [

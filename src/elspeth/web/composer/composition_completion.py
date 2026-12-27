@@ -59,6 +59,7 @@ from elspeth.web.composer.discovery_cache import (
 )
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
+from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import (
     ADVISOR_REPAIR_REVIEW_PUBLIC_MESSAGE as _ADVISOR_REPAIR_REVIEW_PUBLIC_MESSAGE,
 )
@@ -2211,12 +2212,17 @@ class CompositionCompletion:
         if session_id is not None and current_state_id is not None:
             if session_operation_context is None:
                 raise RuntimeError("pending interpretation surfacing requires the compose operation context")
-            await self._interpretation_surfacing.surface_pending_interpretation_reviews(
+            held = await self._interpretation_surfacing.surface_pending_interpretation_reviews(
                 state,
                 session_id=session_id,
                 current_state_id=current_state_id,
                 session_operation_context=session_operation_context,
             )
+            if held is not None and held.state_id != current_state_id:
+                # Preflight and the advisor have judged ``state`` by now. Every
+                # turn decides what it may decide before that, and the session
+                # cannot switch its reviews off while a turn holds it.
+                raise InvariantError("a review was decided after the draft of this turn was judged")
         orphaned_sites = await self._interpretation_surfacing._missing_pending_interpretation_review_sites(
             state,
             session_id=session_id,

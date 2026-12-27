@@ -16,29 +16,49 @@ from uuid import UUID
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    OPT_OUT_PIPELINE_DECISION_USER_TERMS,
     PROMPT_TEMPLATE_PARTS_KEY,
     InterpretationRequirement,
     PromptPart,
+    PromptRequestPayload,
     _prompt_parts,
     approved_prompt_artifact_hash_from_options,
+    multi_query_prompt_surface_from_options,
     parse_interpretation_requirements,
+    prompt_request_items_from_options,
 )
 
 if TYPE_CHECKING:
     # protocol imports this module at runtime; the annotation alone needs it.
     from elspeth.web.sessions.protocol import CompositionStateRecord
 
+# The kinds a session that asks for no reviews always settles without the user
+# (see ``review_follows_opt_out``). A kind that is not named here keeps its card.
+_OPT_OUT_KINDS = frozenset(
+    {
+        InterpretationKind.VAGUE_TERM,
+        InterpretationKind.INVENTED_SOURCE,
+        InterpretationKind.LLM_MODEL_CHOICE,
+        InterpretationKind.SOURCE_DATA_CONTRACT,
+    }
+)
 PROMPT_REVIEW_DOMAIN = "elspeth.file-prompt-review.v1"
 PROMPT_FILE_CHANGED_MESSAGE = "This prompt file changed since it was reviewed; review it again."
 # The prompt text a card shows.  A structured node's surface also carries the
 # frozen parts skeleton and the requirement linkage of each slot (never a slot
 # value, status, draft or accepted value); the anchor covers all of it.
-_TEXT_SURFACE_KEYS = ("prompt_template", "system_prompt", "queries")
+PROMPT_SURFACE_OPTION_KEYS = ("prompt_template", "system_prompt", "queries", "query_input_mode")
+# What the model receives beside those texts: one entry per
+# ``PromptRequestItem``, its content by hash and the line the card shows. The
+# key is absent when there is nothing beside the texts.
+PROMPT_REQUEST_KEY = "prompt_request"
+_PROMPT_REQUEST_ENTRY_KEYS = {"name", "content_hash", "line"}
 _PART_KEYS = {"text": {"kind", "text"}, "interpretation_ref": {"kind", "requirement_id"}}
 _REQUIREMENT_SKELETON_KEYS = {"id", "event_id", "user_term"}
 
@@ -171,7 +191,9 @@ def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapsh
         # A snapshot from before the skeleton existed has neither key and verifies.
         if has_parts:
             _verify_review_skeleton(surface[PROMPT_TEMPLATE_PARTS_KEY], surface[INTERPRETATION_REQUIREMENTS_KEY])
-        resolved_surface = {key: deep_thaw(slot) for key, slot in value["authored_surface"].items() if key in _TEXT_SURFACE_KEYS}
+        if PROMPT_REQUEST_KEY in surface:
+            _verify_prompt_request(surface[PROMPT_REQUEST_KEY])
+        resolved_surface = {key: deep_thaw(slot) for key, slot in value["authored_surface"].items() if key in PROMPT_SURFACE_OPTION_KEYS}
         marker_paths = {path for path, slot in _surface_slots(value["authored_surface"]) if is_widened_blob_ref(slot) is not None}
         if marker_paths != {binding.field_path for binding in bindings}:
             raise ValueError("prompt review binding set does not match authored markers")
@@ -259,6 +281,27 @@ def _verify_review_skeleton(parts: object, requirements: object) -> None:
         raise ValueError("prompt review requirement skeleton does not match the slots")
 
 
+def prompt_request_surface(options: Mapping[str, Any]) -> dict[str, list[PromptRequestPayload]]:
+    """The part of a card's surface that holds what is sent beside the texts; empty without any item."""
+    items = [item.payload() for item in prompt_request_items_from_options(options)]
+    if "query_input_mode" in options and options["query_input_mode"] == "ordered":
+        surface = multi_query_prompt_surface_from_options(options)
+        if surface is not None:
+            for (name, _), settings in zip(surface.queries, surface.query_settings, strict=True):
+                for line in settings.earlier_answer_lines(name):
+                    items.append(PromptRequestPayload(name="earlier_answer", content_hash=stable_hash(line), line=line))
+    return {PROMPT_REQUEST_KEY: items} if items else {}
+
+
+def _verify_prompt_request(entries: object) -> None:
+    """A persisted entry holds a name, a hash and the line shown on the card."""
+    if type(entries) is not list or not entries:
+        raise ValueError("prompt review request entries are not a filled list")
+    for entry in entries:
+        if type(entry) is not dict or set(entry) != _PROMPT_REQUEST_ENTRY_KEYS or any(type(value) is not str for value in entry.values()):
+            raise ValueError("prompt review request entry has an unexpected shape")
+
+
 def _surface_slots(options: Mapping[str, Any]) -> list[tuple[str, object]]:
     slots: list[tuple[str, object]] = []
     for key in ("prompt_template", "system_prompt"):
@@ -306,6 +349,21 @@ def node_binds_prompt_file(state: CompositionStateRecord, node_id: str) -> bool:
     return node is not None and bool(prompt_file_binding_paths(node["options"]))
 
 
+def review_follows_opt_out(state: CompositionStateRecord, *, node_id: str, kind: InterpretationKind, user_term: str) -> bool:
+    """Whether a session that asks for no reviews settles this review without the user.
+
+    Three reviews keep their card in every session: a prompt read from a file,
+    the identity of web requests, and an LLM step without a prompt shield. A
+    vague term on a step that reads its prompt from a file follows the opt-out.
+    The planner of a review and the writer that checks it both ask here.
+    """
+    if kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
+        return not node_binds_prompt_file(state, node_id)
+    if kind is InterpretationKind.PIPELINE_DECISION:
+        return user_term in OPT_OUT_PIPELINE_DECISION_USER_TERMS
+    return kind in _OPT_OUT_KINDS
+
+
 def resolve_prompt_review_snapshot(
     *,
     session_id: UUID,
@@ -323,7 +381,8 @@ def resolve_prompt_review_snapshot(
     with no bindings, so every prompt card has a snapshot whose anchor its
     approval must name.
     """
-    authored_surface = {key: deep_thaw(options[key]) for key in _TEXT_SURFACE_KEYS if key in options}
+    authored_surface = {key: deep_thaw(options[key]) for key in PROMPT_SURFACE_OPTION_KEYS if key in options}
+    authored_surface.update(prompt_request_surface(options))
     parts = _prompt_parts(options)
     if parts is not None:
         part_rows, requirement_rows = _review_skeleton(parts, parse_interpretation_requirements(options))

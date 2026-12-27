@@ -44,6 +44,7 @@ from elspeth.contracts.errors import (
     RunMembershipLostError,
     RunWorkerEvictedError,
     SchedulerLeaseLostError,
+    SchemaPromiseUnmetByRowViolation,
     ZeroEmissionSuccessContractViolation,
 )
 from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
@@ -51,6 +52,7 @@ from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.limiter_wait import cancel_limiter_waits_on, exclude_limiter_waits, renew_claim_during_limiter_waits
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
+from elspeth.contracts.plugin_roles import author_promised_input_fields
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import NodeID, StepResolver
@@ -78,6 +80,7 @@ from elspeth.engine.executors.declared_output_types import verify_produced_outpu
 from elspeth.engine.executors.evidence_limit import require_bounded_evidence
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
 from elspeth.engine.executors.payload_scope import payload_row_scope
+from elspeth.engine.executors.schema_config_mode import verify_schema_promises_of_row
 from elspeth.engine.executors.state_guard import NodeStateGuard
 from elspeth.engine.spans import SpanFactory
 
@@ -304,6 +307,7 @@ class TransformExecutor:
         # resolved on the node's first row (a pure function of the build).
         self._declared_input_proof = declared_input_proof
         self._declared_input_proven: dict[str, frozenset[str]] = {}
+        self._promised_input_fields: dict[str, frozenset[str]] = {}
         # OpenTelemetry counter for pass-through cross-check violations now lives
         # at module scope in engine.executors.pass_through (ADR-009 §Clause 2).
         # Both this executor and the processor's batch-flush cross-check share
@@ -622,6 +626,19 @@ class TransformExecutor:
             )
             raise input_violation from e
 
+        # Check the payload itself, as in row_side_miss. A contract entry
+        # alone cannot satisfy a promise, and a present null does satisfy it.
+        if node_id not in self._promised_input_fields:
+            self._promised_input_fields[node_id] = author_promised_input_fields(transform, static_contract=static_contract)
+        promised = self._promised_input_fields[node_id]
+        if promised and (absent := promised.difference(input_dict)):
+            raise SchemaPromiseUnmetByRowViolation(
+                component=f"Transform '{transform.name}'",
+                absent_fields=tuple(sorted(absent)),
+                unnamed_field_count=0,
+                several_inputs=False,
+            )
+
         return effective_input_fields, static_contract
 
     def _invoke_transform(
@@ -736,6 +753,10 @@ class TransformExecutor:
                 violation=violation,
             )
             raise
+
+        # ADR-014, Tier 2: a promise of the author's options that this row's data
+        # broke. After the dispatch, so any fault of the transform's code wins.
+        verify_schema_promises_of_row(transform=transform, input_row=token.row_data, emitted_rows=emitted_rows)
 
         for idx, emitted_row in enumerate(emitted_rows):
             try:

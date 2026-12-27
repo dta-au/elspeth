@@ -11,12 +11,13 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 
 import structlog
-from sqlalchemy import and_, select
+from sqlalchemy import ColumnElement, and_, select
 from sqlalchemy.engine import Row as SARow
 
 from elspeth.contracts import (
     Call,
     NodeState,
+    NodeStateStatus,
     RoutingEvent,
     Row,
     RowLineage,
@@ -62,6 +63,19 @@ from elspeth.core.landscape.schema import (
 )
 
 logger = structlog.get_logger(__name__)
+
+
+def standing_node_failure(run_id: str) -> ColumnElement[bool]:
+    """A failed attempt that no later attempt of the same token at the same node replaced."""
+    states = node_states_table.c
+    later = node_states_table.alias("later_attempt").c
+    replaced = (
+        select(later.state_id)
+        .where(later.token_id == states.token_id, later.node_id == states.node_id, later.attempt > states.attempt)
+        .correlate(node_states_table)
+        .exists()
+    )
+    return and_(states.run_id == run_id, states.status == NodeStateStatus.FAILED, ~replaced)
 
 
 class QueryRepository:

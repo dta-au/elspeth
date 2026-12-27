@@ -35,6 +35,7 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.events import RunCompletionStatus
 from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.run_result import RunResult
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.checkpoint.recovery import (
     GroupSatisfiabilityMode,
     GroupSatisfiabilityResumeGate,
@@ -98,6 +99,9 @@ class _FakeRunStatusProjection:
 
     def count_refused_failed_rows(self, run_id: str) -> RefusedFailedRows:
         return RefusedFailedRows(on_fallback=0, rejected_by_source=0)
+
+    def sources_cut_short(self, run_id: str) -> tuple[SourceCutShort, ...]:
+        return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +250,7 @@ def test_terminal_counter_parity_fields_follow_execution_counters() -> None:
     strict_fields = run_status._PARITY_STRICT_FIELDS
     excluded_fields = run_status._PARITY_EXCLUDED_FIELDS
 
-    assert excluded_fields == frozenset({"rows_coalesce_failed", "collector_groups_failed", "routed_destinations"})
+    assert excluded_fields == frozenset({"rows_coalesce_failed", "collector_groups_failed", "routed_destinations", "sources_cut_short"})
     assert set(strict_fields).isdisjoint(excluded_fields)
     assert set(execution_counter_fields) == set(strict_fields) | excluded_fields
     assert strict_fields == tuple(field for field in execution_counter_fields if field not in excluded_fields)

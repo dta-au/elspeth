@@ -24,7 +24,6 @@ from elspeth.web.composer.tools._common import _options_with_default_model_choic
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.service import ExecutionServiceImpl, _run_prompt_input_evidence
 from elspeth.web.interpretation_state import (
-    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
     materialize_state_for_execution,
     prompt_review_anchor_hash_from_options,
@@ -379,6 +378,7 @@ def _live_prompt_setup(
     two_nodes: bool = False,
     field_path: str = "prompt_template",
     inline_slot: str | None = None,
+    request_options: dict[str, Any] | None = None,
     multiple_files: bool = False,
     production_handlers: bool = False,
 ) -> tuple[Any, Any, Any, str, dict[str, Any], dict[str, Any] | None, dict[str, UUID]]:
@@ -439,6 +439,8 @@ def _live_prompt_setup(
             options["queries"] = {"q": {"input_fields": {}, "template": "inline query"}}
         elif inline_slot is not None:
             options[inline_slot] = "inline prompt text"
+        if request_options is not None:
+            options.update(request_options)
         options = _options_with_default_model_choice_review(node_id=node["id"], plugin="llm", options=options)
         node["options"] = _options_with_default_prompt_template_review(node_id=node["id"], plugin="llm", options=options)
     events: dict[str, UUID] = {}
@@ -476,7 +478,7 @@ def _live_prompt_setup(
                     composer_skill_hash="a" * 64,
                     session_operation_context=operation,
                 )
-            )
+            ).event
             events[node["id"]] = event.id
             model_event = asyncio.run(
                 service.create_pending_interpretation_event(
@@ -493,7 +495,7 @@ def _live_prompt_setup(
                     composer_skill_hash="a" * 64,
                     session_operation_context=operation,
                 )
-            )
+            ).event
             asyncio.run(
                 service.resolve_interpretation_event(
                     session_id=UUID(session_id),
@@ -700,7 +702,7 @@ def test_save_admits_then_agent_edit_requires_review(tmp_path: Path) -> None:
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
     with blob_service._engine.connect() as conn:
         pending = conn.execute(
             select(interpretation_events_table.c.choice).where(interpretation_events_table.c.id == str(new_event.id))
@@ -784,8 +786,8 @@ def test_agent_patch_of_prompt_text_on_approved_file_node_requires_review(tmp_pa
     assert refusal.value.error_code == "prompt_file_review_stale"
 
 
-def test_save_refuses_to_reanchor_a_drifted_resolved_review(tmp_path: Path) -> None:
-    """An editor save never turns drifted, unreviewed prompt text into approved text."""
+def test_save_refuses_to_reanchor_an_approval_of_another_prompt(tmp_path: Path) -> None:
+    """An editor save never turns unreviewed prompt text into approved text."""
     client, service, blob_service, session_id, first, _second, events = _live_prompt_setup(
         tmp_path, field_path="prompt_template", inline_slot="system_prompt"
     )
@@ -815,8 +817,7 @@ def test_save_refuses_to_reanchor_a_drifted_resolved_review(tmp_path: Path) -> N
         )
     drifted_head = asyncio.run(service.get_current_state(UUID(session_id)))
     assert drifted_head is not None
-    with pytest.raises(InterpretationReviewIntegrityError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(state_from_record(drifted_head))
+    assert isinstance(materialize_state_for_execution(state_from_record(drifted_head)), InterpretationReviewPending)
     with blob_service._engine.connect() as conn:
         approvals_before = conn.execute(select(prompt_file_approvals_table.c.id)).all()
 
@@ -831,7 +832,7 @@ def test_save_refuses_to_reanchor_a_drifted_resolved_review(tmp_path: Path) -> N
         assert conn.execute(select(prompt_file_approvals_table.c.id)).all() == approvals_before
         stored_hash = conn.execute(select(blobs_table.c.content_hash).where(blobs_table.c.id == first["id"])).scalar_one()
     assert stored_hash == first["content_hash"]
-    with pytest.raises(InterpretationReviewIntegrityError, match="prompt-template review hash drifted"):
+    with pytest.raises(PromptFileReviewStale):
         _admit(service, blob_service, session_id)
 
 
@@ -889,6 +890,38 @@ def test_approved_unbound_blob_can_be_deleted_with_evidence_retained(tmp_path: P
         assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.id == first["id"])).one_or_none() is None
         rows = conn.execute(select(prompt_file_approvals_table).where(prompt_file_approvals_table.c.blob_id == first["id"])).all()
     assert len(rows) == 1 and rows[0].content_sha256 == content_hash(b"approved edit")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"image_inputs": [{"field": "photo", "format": "png"}]},
+        {"lookup": {"rating": "low"}},
+        {"output_fields": [{"suffix": "score", "type": "integer"}]},
+        {"queries": {"q": {"input_fields": {"text": "note"}}}},
+        {"required_input_fields": ["note"]},
+    ],
+)
+def test_editor_save_waits_for_the_card_covering_other_request_options(tmp_path: Path, extra: dict[str, Any]) -> None:
+    client, service, blobs, session_id, file, _, events = _live_prompt_setup(tmp_path, request_options=extra)
+    before = _save_side_effects(service, blobs, session_id, file["id"])
+    response = _save(client, session_id, file["id"], "edited file", file["content_hash"])
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["error_code"] == "prompt_file_review_pending_inline"
+    assert _save_side_effects(service, blobs, session_id, file["id"]) == before
+    assert _review_state(service, session_id)[0] == {"first": "pending"}
+    _approve_card(service, blobs, session_id, events["first"])
+    saved = _save(client, session_id, file["id"], "edited file", file["content_hash"])
+    assert saved.status_code == 200, saved.text
+
+
+def test_whole_row_read_keeps_the_prompt_card_open(tmp_path: Path) -> None:
+    client, service, blobs, session_id, file, _, _events = _live_prompt_setup(tmp_path)
+    before = _save_side_effects(service, blobs, session_id, file["id"])
+    response = _save(client, session_id, file["id"], "Rate {{ row | tojson }}", file["content_hash"])
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["error_code"] == "prompt_file_review_pending_inline"
+    assert _save_side_effects(service, blobs, session_id, file["id"]) == before
 
 
 def test_editor_save_resolves_only_its_node_card(tmp_path: Path) -> None:
@@ -1037,7 +1070,7 @@ def test_same_id_replacement_refuses_until_new_card_approval(tmp_path: Path) -> 
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
     with pytest.raises(PromptFileReviewStale):
         _admit(service, blob_service, session_id)
     _approve_card(service, blob_service, session_id, event.id)
@@ -1286,7 +1319,7 @@ def _query_fallback_setup(tmp_path: Path, queries_form: str) -> tuple[Any, Any, 
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
         asyncio.run(
             service.resolve_interpretation_event(
                 session_id=UUID(session_id),
@@ -1324,7 +1357,7 @@ def _raise_prompt_card(service: Any, blob_service: Any, session_id: str, *, tool
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
     return event.id
 
 
@@ -1558,7 +1591,7 @@ def _vague_beside_file_setup(tmp_path: Path, *, file_backed: bool = True) -> tup
                     composer_skill_hash="a" * 64,
                     session_operation_context=operation,
                 )
-            ).id
+            ).event.id
         asyncio.run(
             service.resolve_interpretation_event(
                 session_id=UUID(session_id),

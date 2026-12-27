@@ -1930,6 +1930,9 @@ class SchemaConfigModeViolation(DeclarationContractViolation):
     schema semantics. If emitted contracts advertise a different mode/lock
     posture, or a FIXED schema leaks undeclared output fields, auditors query a
     fabricated contract view rather than the transform's declared one.
+
+    A fault of the transform's code. Where only the row's data breaks the
+    author's options, ``SchemaPromiseUnmetByRowViolation`` routes the row.
     """
 
     payload_schema: ClassVar[type] = SchemaConfigModePayload
@@ -2443,6 +2446,58 @@ class ZeroEmissionSuccessContractViolation(PluginContractViolation):
             "can_drop_rows": self.can_drop_rows,
             "emitted_count": self.emitted_count,
         }
+
+
+# TIER-2: The author's schema options promise a field that this row did not bring, or forbid one that its data names — a fact about that row, routed via on_error with names from the options only; never audit corruption.
+class SchemaPromiseUnmetByRowViolation(PluginContractViolation):
+    """A row does not hold what the author's ``schema`` options say about every row.
+
+    The routed half of ADR-014. ``schema.guaranteed_fields`` and required
+    ``schema.fields`` of a step are the author's statement about rows that
+    come from outside. A row that arrived without such a field, and that the
+    step did not have to complete, leaves through ``on_error``. The same holds
+    for a column that only the data names (blob_csv_expand's headers) under
+    ``mode: fixed``. A field that the step writes itself, or one that arrived
+    and is gone afterwards, stays the Tier-1 ``SchemaConfigModeViolation``.
+
+    Raised by the engine's check beside the declaration contracts, never by a
+    contract: the ADR-010 dispatcher routes nothing.
+
+    Value-free and row-invariant: the message names the step and the promised
+    names from the options. Names that come from the data are counted, not
+    shown. No row id, no value, no batch position. With ``several_inputs`` the
+    same text is the reason of every member of a batch, also of those that
+    brought the field.
+    """
+
+    def __init__(self, *, component: str, absent_fields: tuple[str, ...], unnamed_field_count: int, several_inputs: bool) -> None:
+        if not absent_fields and unnamed_field_count < 1:
+            raise ValueError("SchemaPromiseUnmetByRowViolation requires an absent field or an unnamed one")
+        self.component = component
+        self.absent_fields = absent_fields
+        self.unnamed_field_count = unnamed_field_count
+        self.several_inputs = several_inputs
+        brought = "not every input row brought them" if several_inputs else "the data brought none"
+        problems: list[str] = []
+        if absent_fields:
+            problems.append(
+                f"the schema of {component} promises field(s) {list(absent_fields)} on every row (guaranteed_fields, or fields "
+                f"without '?'), and {brought}. Where rows may lack them, take them out of guaranteed_fields or mark "
+                "them optional ('name: type?'); where every row should carry them, correct the data or the step that creates them"
+            )
+        if unnamed_field_count:
+            problems.append(
+                f"the data brought {unnamed_field_count} field(s) that the fixed schema of {component} does not name. "
+                "Name them in schema.fields, or use mode: flexible"
+            )
+        text = "; ".join(problems)
+        super().__init__(f"{text[0].upper()}{text[1:]}.")
+
+    def to_transform_error_reason(self) -> TransformErrorReason:
+        """The routed reason: the promised names from the options, never a name from the data."""
+        if self.absent_fields:
+            return {"reason": "missing_field", "error": render_exception_for_audit(self), "fields": list(self.absent_fields)}
+        return {"reason": "contract_violation", "error": render_exception_for_audit(self)}
 
 
 # TIER-2: Declared output-type violation — an emitted value breaks the type its field was declared with (ADR-050); a row-level plugin fault the engine routes through on_error, never audit corruption.

@@ -101,15 +101,16 @@ interface NarrativeResultsProps {
  *  output row that has a `summary` field; if multiple, concatenate with
  *  blank lines." The preview content is Tier-3 external data (parsed from
  *  bytes the backend serialized to disk) so this is the coerce-and-record
- *  boundary: malformed JSON lines are skipped rather than crashing.
+ *  boundary: keep readable rows and report any unreadable portion.
  *  CSV / binary / text content types carry no row-shaped `summary` field
  *  and are skipped entirely (they would require column-name discovery and
  *  full-text parsing the plan does not specify). */
 function extractSummariesFromPreviewText(
   text: string,
   contentType: string,
-): string[] {
+): { summaries: string[]; unreadable: boolean } {
   const summaries: string[] = [];
+  let unreadable = false;
   if (contentType === "jsonl") {
     for (const rawLine of text.split("\n")) {
       const line = rawLine.trim();
@@ -118,8 +119,7 @@ function extractSummariesFromPreviewText(
       try {
         parsed = JSON.parse(line);
       } catch {
-        // Tier-3 boundary: a malformed line is recorded as absence, not
-        // a crash. Skip and continue.
+        unreadable = true;
         continue;
       }
       if (typeof parsed !== "object" || parsed === null) continue;
@@ -133,7 +133,7 @@ function extractSummariesFromPreviewText(
     try {
       parsed = JSON.parse(text);
     } catch {
-      return [];
+      return { summaries, unreadable: true };
     }
     if (Array.isArray(parsed)) {
       for (const row of parsed) {
@@ -150,7 +150,22 @@ function extractSummariesFromPreviewText(
       }
     }
   }
-  return summaries;
+  return { summaries, unreadable };
+}
+
+/** Defer to a later publication in the manifest for this sink and file.
+ * Its own preview still reports any failure or truncation. */
+function isReplacedPublication(error: unknown, artifacts: readonly RunOutputArtifact[], index: number): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if (!("status" in error) || error.status !== 409) return false;
+  if (!("error_type" in error) || error.error_type !== "artifact_content_drift") return false;
+  const current = artifacts[index];
+  for (let i = index + 1; i < artifacts.length; i++) {
+    const later = artifacts[i];
+    if (later.artifact_type !== "file" || !later.publication_performed) continue;
+    if (later.sink_node_id === current.sink_node_id && later.path_or_uri === current.path_or_uri) return true;
+  }
+  return false;
 }
 
 interface LiveOutputsState {
@@ -158,9 +173,9 @@ interface LiveOutputsState {
   /** First downloadable file whose preview passed backend verification. */
   downloadArtifact: RunOutputArtifact | null;
   /** Concatenated non-empty `summary` strings extracted from the previews
-   *  of every file artifact in the manifest. ``null`` until the fetch
-   *  settles; empty-string when settled-with-no-summaries. */
-  extractedSummary: string | null;
+   *  of every file artifact in the manifest. */
+  extractedSummary: string;
+  notice: string | null;
 }
 
 function triggerBrowserDownload(data: Blob, filename: string): void {
@@ -203,24 +218,22 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
     let cancelled = false;
 
     (async () => {
-      // Tier-3 boundary: an unhealthy backend or in-flight run can return
-      // 4xx/5xx here. The narrative surface degrades to the placeholder
-      // rather than crashing the panel; the existing RunOutputsPanel
-      // remains the canonical surface for output-fetch error reporting.
       let artifacts: ReadonlyArray<RunOutputArtifact>;
       try {
         const manifest = await fetchRunOutputs(runId);
         artifacts = manifest.artifacts;
       } catch {
         if (cancelled) return;
-        setLiveOutputs({ runId, downloadArtifact: null, extractedSummary: "" });
+        setLiveOutputs({ runId, downloadArtifact: null, extractedSummary: "", notice: "Output preview unavailable." });
         return;
       }
 
       let downloadArtifact: RunOutputArtifact | null = null;
 
       const summaries: string[] = [];
-      for (const artifact of artifacts) {
+      const notices = new Set<string>();
+      let unavailable = false;
+      for (const [index, artifact] of artifacts.entries()) {
         if (artifact.artifact_type !== "file") continue;
         try {
           const preview = await fetchRunOutputPreview(runId, artifact.artifact_id);
@@ -230,24 +243,30 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
           if (downloadArtifact === null && artifact.downloadable) {
             downloadArtifact = artifact;
           }
-          summaries.push(
-            ...extractSummariesFromPreviewText(
-              preview.preview_text,
-              preview.content_type,
-            ),
-          );
-        } catch {
-          // A purge-race or content-type mismatch on one artifact must
-          // not abort summary extraction for the rest of the manifest.
-          continue;
+          const result = extractSummariesFromPreviewText(preview.preview_text, preview.content_type);
+          summaries.push(...result.summaries);
+          unavailable ||= result.unreadable && !preview.truncated;
+          const count = result.summaries.length;
+          // A byte cut can leave no complete JSON document or JSONL row to inspect.
+          const cutBeforeFirstRow = preview.content_type === "jsonl" && preview.row_count_preview === 0;
+          if (preview.truncated && (count > 0 || result.unreadable || cutBeforeFirstRow)) {
+            notices.add(count > 0 && count === preview.row_count_preview
+              ? `An output preview shows only the first ${count === 1 ? "group" : `${count} groups`}.`
+              : "An output preview was cut short.");
+          }
+        } catch (error) {
+          unavailable ||= !isReplacedPublication(error, artifacts, index);
         }
       }
 
       if (cancelled) return;
+      if (unavailable) notices.add(summaries.length ? "Part of the output preview is unavailable." : "Summary preview unavailable.");
+      const notice = [...notices].join(" ");
       setLiveOutputs({
         runId,
         downloadArtifact,
         extractedSummary: summaries.join("\n\n"),
+        notice: notice && summaries.length ? `Partial summary. ${notice}` : notice,
       });
     })();
 
@@ -258,7 +277,8 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
 
   // A new selection renders before its fetch settles. Keep both text and
   // download evidence bound to their producing run during that interval.
-  const selectedOutputs = liveOutputs?.runId === runId ? liveOutputs : null;
+  const selectedOutputs = summaryOverride === undefined && liveOutputs?.runId === runId ? liveOutputs : null;
+  const loading = summaryOverride === undefined && runId !== null && selectedOutputs === null;
 
   // Layer 1: locate the summary string. Precedence: explicit override
   // (frozen-blob inspect view) → live-extracted concatenation → null.
@@ -344,14 +364,15 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
       data-testid="narrative-results"
     >
       <h3>Pipeline summary</h3>
+      {loading && <p role="status">Loading output preview…</p>}
+      {selectedOutputs?.notice && <p role="status">{selectedOutputs.notice}</p>}
       {summary !== null && summary !== "" ? (
         <div data-testid="narrative-results-summary">
           <MarkdownRenderer content={summary} />
         </div>
-      ) : (
+      ) : !loading && !selectedOutputs?.notice && (
         <p data-testid="narrative-results-no-summary" className="narrative-results-empty">
-          No narrative summary available for this run. The tagged plugin's
-          output did not include a <code>summary</code> field.
+          No narrative summary available for this run.
         </p>
       )}
 

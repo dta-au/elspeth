@@ -36,6 +36,7 @@ from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, RejectedAttempt, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
+from elspeth.contracts.evidence_excerpt import excerpt_text
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.generation import GenerationReason
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
@@ -508,7 +509,7 @@ class SingleQueryStrategy:
                     TransformResult.error(
                         {
                             "reason": "retry_timeout",
-                            "error": str(unanswered),
+                            "error": excerpt_text(str(unanswered)),
                             "error_type": type(unanswered).__name__,
                             "attempts": wait.tries,
                             "elapsed_seconds": source.spent(),
@@ -1448,11 +1449,12 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     # ("Field name for LLM response in output"), not a column that is read.
     output_naming_config_keys = frozenset({"response_field"})
     name = "llm"
+    declares_all_new_fields = True
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:203a8b34e8178214"
+    source_file_hash: str | None = "sha256:a6806dc1a3a051a7"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True

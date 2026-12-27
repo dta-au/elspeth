@@ -17,14 +17,18 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.events import FieldResolutionApplied
+from elspeth.contracts.source_end import SourceStop
 from elspeth.contracts.types import NodeID
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycleRecorder
 from elspeth.engine.orchestrator.source_replay import AuditedSource
+from elspeth.engine.orchestrator.source_stream import SourceEnd
 
 # The recorder forwards the token BY VALUE (ADR-048 §3); it is the test's subject, so a
 # direct construction is honest here — nothing below reads a seat.
@@ -129,17 +133,24 @@ class TestRecordRunSourceLifecycle:
         source.get_field_resolution.assert_not_called()
         source.get_schema_contract.assert_not_called()
 
-    def test_records_with_field_resolution(self) -> None:
+    @pytest.mark.parametrize(
+        ("stop", "state", "error_id"),
+        [
+            (None, RunSourceLifecycleState.EXHAUSTED, None),
+            (SourceStop(reason="a quote is open", error_id="verr_1"), RunSourceLifecycleState.CUT_SHORT, "verr_1"),
+        ],
+    )
+    def test_records_the_end_with_its_refusal(self, stop: SourceStop | None, state: RunSourceLifecycleState, error_id: str | None) -> None:
         recorder = SourceLifecycleRecorder(ceremony=MagicMock(spec=RunCeremony))
         factory = MagicMock(spec=RecorderFactory)
         source = _make_source(field_resolution=({"id": "id"}, "v1"))
 
-        recorder.record_run_source_lifecycle(
+        recorder.record_source_end(
             factory,
             NodeID("source-node"),
             "rows",
             source,
-            RunSourceLifecycleState.EXHAUSTED,
+            SourceEnd(stop),
             coordination_token=_TOKEN,
         )
 
@@ -149,7 +160,8 @@ class TestRecordRunSourceLifecycle:
         assert kwargs["source_node_id"] == NodeID("source-node")
         assert kwargs["field_resolution_mapping"] == {"id": "id"}
         assert kwargs["normalization_version"] == "v1"
-        assert kwargs["lifecycle_state"] is RunSourceLifecycleState.EXHAUSTED
+        assert kwargs["lifecycle_state"] is state
+        assert kwargs["cut_short_error_id"] == error_id
 
     def test_records_without_field_resolution(self) -> None:
         recorder = SourceLifecycleRecorder(ceremony=MagicMock(spec=RunCeremony))
@@ -169,3 +181,4 @@ class TestRecordRunSourceLifecycle:
         assert kwargs["field_resolution_mapping"] is None
         assert kwargs["normalization_version"] is None
         assert kwargs["lifecycle_state"] is RunSourceLifecycleState.INTERRUPTED
+        assert kwargs["cut_short_error_id"] is None

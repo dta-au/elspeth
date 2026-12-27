@@ -81,6 +81,19 @@ def test_row_sent_along_to_another_kind_of_step_is_refused(way: str, decision: s
     assert f"the decision '{decision}' is about {kind}, and node 'g' is none; move the row to that step or remove it" in words
 
 
+@pytest.mark.parametrize("decision", DECISIONS)
+@pytest.mark.parametrize("way", ["upsert_node", "set_pipeline"])
+def test_row_on_a_new_step_of_another_kind_is_refused(way: str, decision: str) -> None:
+    before = _state()
+    assert "g" not in {node.id for node in before.nodes}
+
+    result, words = _call(before, _written(way, _plain_with_row(decision)))
+
+    assert not result.success
+    assert result.updated_state is before
+    assert f"the decision '{decision}' is about {DECIDED_STEPS[decision][1]}, and node 'g' is none" in words
+
+
 @pytest.mark.parametrize("way", ["upsert_node", "set_pipeline"])
 def test_row_sent_along_to_the_same_kind_of_step_is_taken(way: str) -> None:
     before = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
@@ -102,11 +115,12 @@ def test_cleanup_decision_is_bound_to_no_kind_of_step_here() -> None:
     assert [row["user_term"] for row in _rows(result.updated_state, "g")] == [RAW_HTML_CLEANUP_USER_TERM]
 
 
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "open"])
 @pytest.mark.parametrize("decision", DECISIONS)
 @pytest.mark.parametrize("way", ["upsert_node", "set_pipeline"])
-def test_step_becomes_another_kind_when_the_row_is_left_out(way: str, decision: str) -> None:
+def test_step_becomes_another_kind_when_the_row_is_left_out(way: str, decision: str, accepted: bool) -> None:
     """The refusal stops no replacement: the same write without the row goes through, and the decision goes with its step."""
-    before = _decided(_state(DECIDED_STEPS[decision][0]), "g", decision, accepted=False)
+    before = _decided(_state(DECIDED_STEPS[decision][0]), "g", decision, accepted=accepted)
 
     result, words = _call(before, _written(way, PLAIN))
 

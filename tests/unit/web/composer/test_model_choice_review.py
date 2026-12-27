@@ -191,7 +191,7 @@ class TestExecutionGuard:
         )
         _validate_model_choice_review(node, chosen)  # no raise
 
-    def test_hash_drift_raises(self) -> None:
+    def test_the_check_alone_refuses_another_model(self) -> None:
         from elspeth.contracts.hashing import stable_hash
 
         node = _llm_node(

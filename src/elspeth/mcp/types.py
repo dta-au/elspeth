@@ -21,6 +21,7 @@ from typing import Any, Literal, Required, TypedDict
 
 from elspeth.contracts import OPERATION_TYPE_VALUES as OPERATION_TYPE_VALUES
 from elspeth.contracts import OperationType
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.export_records import (
     SinkEffectAttemptExportRecord,
     SinkEffectExportRecord,
@@ -38,7 +39,6 @@ NodeStateStatusValue = Literal["open", "pending", "completed", "failed"]
 NodeTypeValue = Literal["source", "transform", "gate", "aggregation", "coalesce", "row_union", "collector", "queue", "sink"]
 RoutingModeValue = Literal["move", "copy", "divert"]
 DAGFlowTypeValue = Literal["normal", "divert"]
-SchemaModeValue = Literal["fixed", "flexible", "observed", "parse"]
 ContractModeValue = Literal["FIXED", "FLEXIBLE", "OBSERVED"]
 ContractViolationTypeValue = Literal["type_mismatch", "missing_field", "extra_field"]
 DiagnosticSeverityValue = Literal["CRITICAL", "WARNING", "INFO"]
@@ -442,7 +442,7 @@ class ValidationErrorGroup(TypedDict):
     """Validation error group by source plugin."""
 
     source_plugin: str
-    schema_mode: SchemaModeValue
+    schema_mode: ValidationErrorSchemaMode
     count: int
 
 
@@ -609,7 +609,7 @@ class ValidationErrorDetail(TypedDict):
     node_id: str | None
     row_hash: str
     row_data: dict[str, Any] | None
-    schema_mode: SchemaModeValue
+    schema_mode: ValidationErrorSchemaMode
     created_at: str | None
 
 
@@ -793,7 +793,7 @@ class ContractViolationRecord(TypedDict):
     expected_type: str | None
     actual_type: str | None
     error: str
-    schema_mode: SchemaModeValue
+    schema_mode: ValidationErrorSchemaMode
     destination: str
     created_at: str
 

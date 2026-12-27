@@ -347,7 +347,6 @@ EDIT_TOOL_ONLY = frozenset(
         "output_not_found",
         "source_binding_locked",
         "source_blob_review_required",
-        "source_options_file_mismatch",
     }
 )
 

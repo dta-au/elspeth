@@ -215,33 +215,52 @@ def _repeated(names: Iterable[str]) -> tuple[str, ...]:
     return tuple(name for name, count in Counter(names).items() if count > 1)
 
 
-def _checkpoint_identity_failures(state: CompositionState) -> tuple[str, ...]:
-    """Check intrinsic identities and editor references, allowing partial drafts."""
-    failures: set[str] = {clash.reason for clash in component_name_clashes(state)}
+_CLASH_SENTENCES = {
+    "duplicate_node_id": "More than one node has the ID '{name}'.",
+    "duplicate_output_name": "More than one output has the name '{name}'.",
+    "duplicate_edge_id": "More than one edge has the ID '{name}'.",
+    "graph_namespace_collision": "The name '{name}' is used by {users}.",
+}
+
+
+def checkpoint_identity_problems(state: CompositionState) -> tuple[tuple[str, str], ...]:
+    """Every intrinsic identity and editor reference the editor cannot take, as its code and a sentence for the author.
+
+    Partial drafts are allowed. The sentences hold candidate names, so only
+    the author of the candidate may receive them.
+    """
+    problems: list[tuple[str, str]] = [
+        (clash.reason, _CLASH_SENTENCES[clash.reason].format(name=clash.name, users=clash.describe_users()))
+        for clash in component_name_clashes(state)
+    ]
     for source_name in state.sources:
         try:
             validate_composer_source_name(source_name)
-        except ValueError:
-            failures.add("source_name_invalid")
+        except ValueError as exc:
+            problems.append(("source_name_invalid", str(exc)))
     for output in state.outputs:
         try:
             validate_composer_output_name(output.name)
-        except ValueError:
-            failures.add("output_name_invalid")
+        except ValueError as exc:
+            problems.append(("output_name_invalid", str(exc)))
     for node in state.nodes:
-        if _composer_node_id_validation_message(node.id, node.node_type) is not None:
-            failures.add("node_id_invalid")
+        node_id_error = _composer_node_id_validation_message(node.id, node.node_type)
+        if node_id_error is not None:
+            problems.append(("node_id_invalid", node_id_error))
         if node.id == "source" or node.id.startswith("source:"):
-            failures.add("reserved_node_id")
-        if structural_node_plugin_error(node) is not None:
-            failures.add("structural_node_plugin_forbidden")
-        if queue_node_contract_error(node) is not None:
-            failures.add("queue_shape_invalid")
+            problems.append(("reserved_node_id", f"The node ID '{node.id}' is reserved for a source."))
+        structural_error = structural_node_plugin_error(node)
+        if structural_error is not None:
+            problems.append(("structural_node_plugin_forbidden", structural_error))
+        queue_error = queue_node_contract_error(node)
+        if queue_error is not None:
+            problems.append(("queue_shape_invalid", queue_error))
     if any(not edge.id.strip() for edge in state.edges):
-        failures.add("edge_id_invalid")
-    if dangling_edge_ids(state):
-        failures.add("edge_unknown_node")
-    return tuple(sorted(failures))
+        problems.append(("edge_id_invalid", "An edge has no ID."))
+    problems += [
+        ("edge_unknown_node", f"The edge '{edge_id}' leads from or to a part that does not exist.") for edge_id in dangling_edge_ids(state)
+    ]
+    return tuple(problems)
 
 
 def qualify_editable_checkpoint(state: CompositionState) -> EditableCheckpointQualification:
@@ -264,5 +283,5 @@ def qualify_editable_checkpoint(state: CompositionState) -> EditableCheckpointQu
         return EditableCheckpointQualification(False, ("checkpoint_spec_malformed",))
     except (TypeError, ValueError, OverflowError, RecursionError):
         return EditableCheckpointQualification(False, ("checkpoint_not_representable",))
-    failures = _checkpoint_identity_failures(reconstructed)
+    failures = tuple(sorted({code for code, _ in checkpoint_identity_problems(reconstructed)}))
     return EditableCheckpointQualification(not failures, failures)

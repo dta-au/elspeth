@@ -103,6 +103,11 @@ call can contain a refusal. Read `status` to distinguish success from a
 failed operation. A cancelled call or a plugin crash has no canonical
 result and uses `substitution` for the display.
 
+The record of a `set_pipeline` call carries its arguments a second time in
+`authority_arguments_canonical`, with their hash. That form keeps the order in
+which the call declared sources and merge branches; `arguments_canonical`
+sorts them. A call refused for its arguments has neither.
+
 To check a closed history in the matching ELSPETH environment, replace
 `session.events.jsonl` with the path to the file.
 
@@ -115,8 +120,11 @@ verify_events_sidecar_integrity(Path("session.events.jsonl"))
 ```
 
 The verifier checks the stored argument and result bytes against their
-recorded hashes and checks result forms against the recorded status.
-It returns normally on success. If a record fails, keep the original
-file and investigate the reported line. Files created before result forms
-were recorded need their original reader. To avoid mixing formats, start
-new sessions in a fresh scratch directory after upgrading.
+recorded hashes and checks result forms against the recorded status. It
+refuses a successful `set_pipeline` record without ordered arguments. It
+returns normally on success. If a record fails, keep the original
+file and investigate the reported line. A file written before result forms or
+ordered arguments were recorded fails this check and is refused; this version
+has no reader for it. Check such a file with the version that wrote it. To
+avoid mixing formats, start new sessions in a fresh scratch directory after
+upgrading.

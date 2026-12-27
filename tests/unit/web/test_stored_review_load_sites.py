@@ -64,6 +64,7 @@ _HYDRATE_TARGETS = frozenset(
         "state_from_record",
         "state_from_committed_record",
         "_state_from_record",
+        "restored_draft",
         "pipeline_dict_from_record",
         "composition_payload_from_record",
     }
@@ -325,7 +326,7 @@ def _reviewed_modules(src: Path) -> Iterator[tuple[str, ast.Module]]:
     # The per-function targets below are sets. Also catch an extra raw read
     # in an already-reviewed function or a raw import behind a route alias.
     expected = {
-        "web/sessions/converters.py": 3,  # definition, committed adapter, copy check
+        "web/sessions/converters.py": 4,  # definition, committed adapter, copy check, import preview
         "web/composer/turn_effects.py": 2,  # import and guarded comparison
         "web/sessions/pending_interpretation.py": 2,  # import and unsaved candidate
         "web/sessions/service.py": 5,  # import, two fresh rows, two patch paths
@@ -553,9 +554,17 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_state_from_record"}),
         Behind((_TURN,), "hydrates the head the turn admission has already read and checked"),
     ),
+    "web/composer/held_draft.py:HeldDraft.after": (
+        frozenset({"state_from_committed_record"}),
+        Behind((_TURN,), "compares the head the turn holds with the decision just written on it"),
+    ),
     "web/sessions/converters.py:pipeline_dict_from_record": (
         frozenset({"state_from_committed_record"}),
         Producer("record-to-runtime-dict helper; its caller is the site"),
+    ),
+    "web/sessions/converters.py:preview_stored_graph": (
+        frozenset({"state_from_record"}),
+        ReadOnlyRender("previews the unsaved graph for import admission without writing it or acting on reviews"),
     ),
     "web/sessions/converters.py:require_copyable_state": (
         frozenset({"state_from_record"}),
@@ -568,6 +577,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     "web/sessions/converters.py:state_from_committed_record": (
         frozenset({"state_from_record"}),
         Producer("record hydration helper; its caller is the site"),
+    ),
+    "web/sessions/converters.py:stored_metadata_after_decision": (
+        frozenset({"state_from_committed_record"}),
+        RefusedByCaller(frozenset({_RESOLVE})),
     ),
     "web/sessions/converters.py:state_from_record": (
         frozenset({"composition_payload_from_record"}),
@@ -596,6 +609,32 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     "web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__": (
         frozenset({"state_from_record"}),
         Behind((_EVENT_WRITER,), "validates a candidate inside the event writer's transaction, refused before commit"),
+    ),
+    "web/sessions/pending_interpretation.py:StoredDraft.restored_draft": (
+        frozenset({"state_from_committed_record"}),
+        Producer("restores the draft of the one record it holds; its caller is the site"),
+    ),
+    "web/sessions/pending_interpretation.py:_rows_with_unfit_reviews_open": (
+        frozenset({"restored_draft"}),
+        Behind(
+            (
+                _EVENT_WRITER,
+                _RESOLVE,
+                "web/sessions/dead_site_supersession.py:supersede_dead_site_pending_interpretation_events",
+                "web/blobs/prompt_text_routes.py:create_prompt_text_router.save_prompt_text",
+                _PIPELINE_SETTLEMENT,
+            ),
+            "judges one step inside the event writer, the resolve, the dead-site sweep, a prompt-file save or the check of a "
+            "settled pipeline proposal, each refused before commit",
+        ),
+    ),
+    "web/sessions/pending_interpretation.py:_find_node_spec_from_state_record": (
+        frozenset({"restored_draft"}),
+        Behind(
+            (_EVENT_WRITER, _RESOLVE),
+            "reads the workflow of a decision inside the event writer, the resolve, the sweep of open reviews at a new head "
+            "or the replay of an accepted proposal, each refused before commit",
+        ),
     ),
     "web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record": (
         frozenset({"state_from_committed_record"}),
@@ -700,6 +739,14 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_row_to_state_record"}),
         Behind((_TURN,), _IN_TURN),
     ),
+    "web/sessions/service.py:SessionServiceImpl._effective_gates_meta_of_head": (
+        frozenset({"_effective_state_record_on_connection"}),
+        Behind(
+            (_TURN,),
+            "reads the gates of the head persist_compose_turn has just compared under its write lock, inside the admitted turn; "
+            "an unreadable row is an integrity failure",
+        ),
+    ),
     "web/sessions/service.py:SessionServiceImpl._effective_state_record_on_connection": (
         frozenset({"_row_to_state_record"}),
         Producer("builds the effective record for its caller"),
@@ -754,6 +801,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_row_to_state_record"}),
         Refuses(),
     ),
+    "web/sessions/service.py:SessionServiceImpl.prepare_graph_recovery._sync": (
+        frozenset({"_row_to_state_record", "state_from_committed_record"}),
+        Behind((_TURN,), "a reset compares the newest draft of its own turn, after the admission of the turn"),
+    ),
     "web/sessions/service.py:SessionServiceImpl._pending_decision_reviews_on_connection": (
         frozenset({_EVENT_TARGET}),
         RefusedByCaller(frozenset({_TURN, _PENDING_PRECHECK})),
@@ -799,7 +850,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
                 _EVENT_TARGET,
                 "_effective_state_record_on_connection",
                 "state_from_record",
-                "state_from_committed_record",
+                "restored_draft",
                 "_row_to_state_record",
             }
         ),

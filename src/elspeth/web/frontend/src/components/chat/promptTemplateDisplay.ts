@@ -11,23 +11,13 @@
 // read can leave that state behind the server, and the card would show one
 // prompt while the approval recorded another.
 //
-// The snapshot is frozen when the review is surfaced. This review approves
-// the prompt skeleton; each slot value is attested by its own vague_term
-// review. A structured prompt's slots (the snapshot's frozen
-// `prompt_template_parts`) are shown by `promptSlotViews`:
-//   - a slot whose frozen `event_id` is set names a term accepted before this
-//     card was made (carried across a wording edit, or resolved before the
-//     card was issued). It shows THAT event's `accepted_value` in place,
-//     whole, marked as approved earlier: this card is the only step before a
-//     run uses the definition at its new place. The values must reproduce
-//     the snapshot's rendered `prompt_template` (the text the anchor covers);
-//     an event that is not loaded or does not match the slot, or values that
-//     do not reproduce it, leave the card with no Approve and a stated reason.
-//   - a slot with a null `event_id` was not accepted when the card was made.
-//     It says the term is reviewed in its own card, with that review's live
-//     STATUS from the interpretation events, and never a definition: a
-//     frozen card does not show live values.
-// A snapshot without parts (legacy, or no slots) renders its stored text as-is.
+// The card approves the wording around the terms. For each frozen slot,
+// promptSlotViews shows the linked vague_term event's full `accepted_value`
+// and identifies whether the user answered or stopped reviews. Every link
+// must match its term and the values together must reproduce the snapshot's
+// rendered `prompt_template` exactly. Otherwise the card explains why it
+// cannot be approved. A slot with no event link shows only live status.
+// A snapshot without parts renders its stored text as-is.
 //
 // Tier discipline: `authored_surface` is untyped JSON from the backend, so
 // parsing is lenient; any shape that does not describe a prompt yields
@@ -70,6 +60,8 @@ export interface PromptDisplayResult {
   promptTemplateFile?: string;
   /** The text shows an interpretation slot that is reviewed in its own card. */
   hasPendingSlot?: boolean;
+  /** What the model receives beside the prompt text, one line each; the approval covers it. Absent when nothing is. */
+  beside?: string[];
 }
 
 /**
@@ -111,6 +103,17 @@ function readableSurface(surface: Record<string, unknown>): Record<string, unkno
   return readable;
 }
 
+/** Match Python str.strip() on review names. Both a snapshot and a requested event can keep edge spaces. */
+function reviewTermName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const space = /[\p{White_Space}\u001c-\u001f]/u;
+  let start = 0;
+  let end = value.length;
+  while (start < end && space.test(value[start])) start++;
+  while (end > start && space.test(value[end - 1])) end--;
+  return start === end ? null : value.slice(start, end);
+}
+
 /**
  * The frozen skeleton of a structured prompt: `prompt_template_parts` (text
  * parts and `interpretation_ref` parts) plus the `interpretation_requirements`
@@ -127,7 +130,7 @@ function slotSegmentsFromSurface(surface: Record<string, unknown>): PromptSegmen
     if (!isJsonObject(requirement) || typeof requirement.id !== "string") return null;
     byId.set(requirement.id, {
       eventId: typeof requirement.event_id === "string" ? requirement.event_id : null,
-      userTerm: typeof requirement.user_term === "string" && requirement.user_term !== "" ? requirement.user_term : null,
+      userTerm: reviewTermName(requirement.user_term),
     });
   }
   const segments: PromptSegment[] = [];
@@ -161,12 +164,16 @@ interface SurfaceQuery {
   selector: string;
   /** Own template text; null = uses the node-level template; or not text. */
   override: string | null | typeof INVALID_QUERY_TEMPLATE;
+  /** Which row field stands behind each template variable; null when the value is no such mapping. */
+  inputFields: [string, string][] | null;
 }
 
 interface MultiQuerySurface {
   /** The optional shared template; null when omitted or null in the options. */
   nodePromptTemplate: string | null;
   systemPrompt: string | null;
+  /** `query_input_mode: ordered`: a field may name an earlier query's answer. */
+  ordered: boolean;
   queries: SurfaceQuery[];
 }
 
@@ -242,6 +249,28 @@ function wellFormedQueryEntries(
   return [];
 }
 
+/** Reads `input_fields` as interpretation_state.py `multi_query_prompt_surface_from_options` does: sorted pairs, none when absent. */
+function queryInputFields(entry: Record<string, unknown>): [string, string][] | null {
+  const raw = entry.input_fields;
+  if (raw === undefined) return [];
+  if (!isJsonObject(raw)) return null;
+  const pairs: [string, string][] = [];
+  for (const [variable, field] of Object.entries(raw)) {
+    if (typeof field !== "string") return null;
+    pairs.push([variable, field]);
+  }
+  return pairs.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+}
+
+/** Mirrors interpretation_state.py `QueryRequestSettings.review_lines`. */
+function querySettingLines(query: SurfaceQuery): string[] {
+  if (query.inputFields === null) {
+    return ["Reads: (input_fields does not map names to fields; plugin validation rejects this node)"];
+  }
+  if (query.inputFields.length === 0) return [];
+  return [`Reads: ${query.inputFields.map(([variable, field]) => `row.${variable} = ${JSON.stringify(field)}`).join(", ")}`];
+}
+
 /**
  * The multi-query prompt surface, mirroring interpretation_state.py
  * `multi_query_prompt_surface_from_options`: null unless a `queries` value
@@ -266,12 +295,14 @@ function multiQuerySurfaceFromOptions(
   if (entries.length === 0) return null;
   const queries = entries.map(([name, entry, selector]): SurfaceQuery => {
     const override = entry.template;
+    const inputFields = queryInputFields(entry);
     if (override === undefined || override === null) {
-      return { name, selector, override: null };
+      return { name, selector, inputFields, override: null };
     }
     return {
       name,
       selector,
+      inputFields,
       override: typeof override === "string" ? override : INVALID_QUERY_TEMPLATE,
     };
   });
@@ -279,6 +310,7 @@ function multiQuerySurfaceFromOptions(
   return {
     nodePromptTemplate: typeof promptTemplate === "string" ? promptTemplate : null,
     systemPrompt: typeof systemPrompt === "string" ? systemPrompt : null,
+    ordered: options.query_input_mode === "ordered",
     queries,
   };
 }
@@ -288,7 +320,8 @@ function multiQuerySurfaceFromOptions(
  *
  * Covers exactly what the review anchor covers
  * (`MultiQueryPromptSurface.anchor_hash`): the system prompt, every query's
- * name and template override in order, and the node-level template. Labels
+ * name, input fields and template override in order, and the node-level
+ * template. Labels
  * are the backend `render_for_review` wording, with two deliberate
  * differences: nothing is shortened or omitted (the draft is bounded to 8000
  * chars while the anchor covers every query), and the node-level template's
@@ -306,21 +339,26 @@ function renderMultiQuerySurface(
   };
   const lines: string[] = [
     "Multi-query LLM node: for every row the model receives one call per query below.",
+    ...(surface.ordered
+      ? ["The queries run in the order below, and a field a query reads can be the answer of an earlier query."]
+      : []),
     "",
     "System prompt (sent with every query):",
     ...fileLine("system_prompt"),
     surface.systemPrompt !== null ? surface.systemPrompt : "(none)",
   ];
-  for (const { name, selector, override } of surface.queries) {
+  for (const query of surface.queries) {
+    const { name, selector, override } = query;
     lines.push("");
     if (override === null) {
-      lines.push(`Query '${name}': uses the node-level prompt_template (below).`);
+      lines.push(`Query '${name}': uses the node-level prompt_template (below).`, ...querySettingLines(query));
     } else if (override === INVALID_QUERY_TEMPLATE) {
       lines.push(
         `Query '${name}': (template value is not text; plugin validation rejects this node)`,
+        ...querySettingLines(query),
       );
     } else {
-      lines.push(`Query '${name}':`, ...fileLine(`queries.${selector}.template`), override);
+      lines.push(`Query '${name}':`, ...fileLine(`queries.${selector}.template`), ...querySettingLines(query), override);
     }
   }
   lines.push("");
@@ -394,32 +432,59 @@ function fileNames(snapshot: PromptReviewSnapshotResponse): FileNames {
   };
 }
 
+/** The heading over `beside`, as interpretation_state.py PROMPT_REQUEST_HEADING words it in the draft. */
+export const PROMPT_REQUEST_HEADING = "Beside the prompt text:";
+
+/**
+ * The lines of the snapshot's `prompt_request`: what the server names as sent,
+ * or readable, beside the prompt text (lookup data, images, row fields). None
+ * when the key is absent; null when it cannot be read, so that the card
+ * offers no approval over something it does not show.
+ */
+function requestLines(surface: Record<string, unknown>): string[] | null {
+  const entries = surface.prompt_request;
+  if (entries === undefined) return [];
+  if (!Array.isArray(entries)) return null;
+  const lines: string[] = [];
+  for (const entry of entries) {
+    if (!isJsonObject(entry) || typeof entry.line !== "string") return null;
+    lines.push(entry.line);
+  }
+  return lines;
+}
+
 function unavailable(message: string): RenderedSurface {
   return { segments: [{ kind: "text", text: message }], reviewAvailable: false };
 }
 
 const UNAVAILABLE_MESSAGE = "This prompt review cannot be shown. Reload the session to see the current review.";
 
-/**
- * Whether the reviewed prompt is made only of files a user supplied.
- *
- * Decides card wording and nothing else. True only when every prompt slot of
- * the reviewed surface is one of the snapshot's file bindings and every
- * binding is user-supplied. "User-supplied" is the PAIR the server uses
- * (`is_user_uploaded_blob`): the file's author is the user AND its content
- * was not authored by the LLM. A file the assistant created is not
- * user-supplied even when it holds the user's words verbatim, so the
- * modality alone never decides. "verbatim" is the one modality that is not
- * LLM-authored; a missing or unrecognised author or modality counts as not
- * user-supplied.
- */
-export function promptReviewIsUserSuppliedFiles(snapshot: PromptReviewSnapshotResponse): boolean {
-  if (!snapshot.is_live_review || snapshot.bindings.length === 0) return false;
+/** Wording only. The stack has no prompt snapshot and cannot attribute its text. */
+export function reviewAuthor(
+  event: InterpretationEvent,
+  review?: { snapshot: PromptReviewSnapshotResponse; slotViews: PromptSlotViews },
+): "llm" | "user-file" | "user-files" | null {
+  if (event.surface_origin !== "composer_llm" || !event.llm_draft) return null;
+  if (event.kind === "pipeline_decision" && !event.decision?.llm_gave_text) return null;
+  if (event.kind === "source_data_contract" || event.kind === null) return null;
+  if (event.kind !== "llm_prompt_template") return "llm";
+  if (!review) return null;
+  const { snapshot, slotViews } = review;
+  if (!snapshot.is_live_review || snapshot.event_id !== event.id || slotViews.failure !== null) return null;
+  if (slotViews.slots.some((slot) => slot.kind === "definition" && slot.choice === "amended")) return null;
   const filled = promptFileSlots(snapshot.authored_surface).filter((slot) => slot.value !== null && slot.value !== undefined);
+  if (!filled.length) return null;
+  if (!snapshot.bindings.length) return filled.every((slot) => typeof slot.value === "string") ? "llm" : null;
   const bound = new Set(snapshot.bindings.map((binding) => binding.field_path));
-  if (bound.size !== snapshot.bindings.length || filled.length !== bound.size) return false;
-  if (!filled.every((slot) => typeof slot.value === "object" && bound.has(slot.fieldPath))) return false;
-  return snapshot.bindings.every((binding) => binding.created_by === "user" && binding.creation_modality === "verbatim");
+  if (bound.size !== snapshot.bindings.length || filled.length !== bound.size) return null;
+  if (!filled.every((slot) => typeof slot.value === "object" && bound.has(slot.fieldPath))) return null;
+  if (snapshot.bindings.every((b) => b.created_by === "user" && b.creation_modality === "verbatim")) {
+    const firstFile = snapshot.bindings[0].blob_id;
+    return snapshot.bindings.some((b) => b.blob_id !== firstFile) ? "user-files" : "user-file";
+  }
+  return snapshot.bindings.every((b) =>
+    (b.created_by === "assistant" || b.created_by === "user") && b.creation_modality === "llm_generated",
+  ) ? "llm" : null;
 }
 
 /**
@@ -438,14 +503,16 @@ export function promptReviewDisplay(
   eventId: string,
   snapshot: PromptReviewSnapshotResponse,
 ): PromptDisplayResult {
-  const result = renderSnapshot(eventId, snapshot);
+  const lines = requestLines(snapshot.authored_surface);
+  const result = lines === null ? unavailable(UNAVAILABLE_MESSAGE) : renderSnapshot(eventId, snapshot);
   const text = plainText(result.segments);
   if (!result.reviewAvailable) return { ...result, text };
+  const beside = lines !== null && lines.length > 0 ? { beside: lines } : {};
   // The pending-slot wording can appear only in stored text, never in a
   // slot span, so look at the text pieces alone.
   const storedText = result.segments.flatMap((segment) => segment.kind === "text" ? [segment.text] : []);
   const shown = [result.systemPrompt ?? "", ...storedText].join("\n");
-  return { ...result, text, hasPendingSlot: shown.includes(PENDING_INTERPRETATION_DISPLAY_TEXT) };
+  return { ...result, text, ...beside, hasPendingSlot: shown.includes(PENDING_INTERPRETATION_DISPLAY_TEXT) };
 }
 
 function renderSnapshot(
@@ -484,12 +551,25 @@ function renderSnapshot(
 }
 
 /** The live state of a slot's own review, as the card shows it. */
-export type PromptSlotStatus = "pending" | "accepted" | "unknown";
+export type PromptSlotStatus = "pending" | "accepted" | "opted_out" | "unknown";
+
+type TermDefinition = { value: string; choice: "accepted_as_drafted" | "amended" | "opted_out" };
+
+function termDefinition(event: InterpretationEvent): TermDefinition | null {
+  const { choice, accepted_value: value } = event;
+  if (event.kind !== "vague_term" || typeof value !== "string") return null;
+  if (choice === "accepted_as_drafted" || choice === "amended") return { value, choice };
+  if (choice === "opted_out" && event.interpretation_source === "auto_interpreted_opt_out") {
+    return { value, choice };
+  }
+  return null;
+}
 
 /**
  * A slot's status, read from the interpretation events (never from
  * compositionState): pending while its review event is outstanding, accepted
- * once that event was accepted or amended. The card shows it for a slot with
+ * once that event was accepted or amended, or opted out when the term was
+ * used without review. The card shows it for a slot with
  * a null `event_id`; a slot naming an event shows that event's definition
  * instead (`promptSlotViews`).
  *
@@ -497,7 +577,7 @@ export type PromptSlotStatus = "pending" | "accepted" | "unknown";
  * server writes it only once the vague term resolves, so at surfacing it is
  * usually null; the review is then the ONE vague_term event on the card's
  * node with the slot's user_term. No such event, more than one, or an event
- * that ended any other way (superseded, opted out, abandoned) is "unknown",
+ * that ended any other way (superseded, abandoned) is "unknown",
  * never accepted. This is display only: the anchor is the binding control.
  */
 export function promptSlotStatus(
@@ -513,7 +593,7 @@ export function promptSlotStatus(
   } else {
     if (nodeId === null || slot.userTerm === null) return "unknown";
     const matches = [...events.values()].filter(
-      (event) => event.kind === "vague_term" && event.affected_node_id === nodeId && event.user_term === slot.userTerm,
+      (event) => event.kind === "vague_term" && event.affected_node_id === nodeId && reviewTermName(event.user_term) === slot.userTerm,
     );
     if (matches.length !== 1) return "unknown";
     review = matches[0];
@@ -521,14 +601,15 @@ export function promptSlotStatus(
   if (review === undefined) return "unknown";
   if (review.choice === "pending") return "pending";
   if (review.choice === "accepted_as_drafted" || review.choice === "amended") return "accepted";
+  if (termDefinition(review)?.choice === "opted_out") return "opted_out";
   return "unknown";
 }
 
 /** What the card shows at one slot of the displayed prompt. */
 export type PromptSlotView =
-  /** A term accepted before this card was made: its approved definition, in place. */
-  | { kind: "definition"; userTerm: string | null; value: string; choice: "accepted_as_drafted" | "amended" }
-  /** A term not accepted when this card was made: reviewed in its own card, no definition. */
+  /** A linked term shows its definition and how it was settled. */
+  | ({ kind: "definition"; userTerm: string | null } & TermDefinition)
+  /** A term unresolved when this card was made shows only its live status. */
   | { kind: "own_card"; userTerm: string | null; status: PromptSlotStatus }
   /** A slot naming an event the card cannot show; the card is not approvable. */
   | { kind: "not_shown"; userTerm: string | null };
@@ -544,31 +625,35 @@ function termName(userTerm: string | null): string {
   return userTerm === null ? "this term" : `“${userTerm}”`;
 }
 
-/** The visible wording of a slot that shows its approved definition. */
+export const USED_WITHOUT_REVIEW = "used without your review because you stopped reviews";
+
+/** The visible wording of a slot that shows its definition. */
 export function promptSlotDefinitionLabel(
   userTerm: string | null,
-  choice: "accepted_as_drafted" | "amended",
+  choice: TermDefinition["choice"],
   value: string,
 ): string {
-  const how = choice === "amended" ? "amended by you" : "accepted as drafted";
-  return userTerm === null ? `approved earlier, ${how}: ${value}` : `${termName(userTerm)}, approved earlier, ${how}: ${value}`;
+  const how = choice === "opted_out"
+    ? USED_WITHOUT_REVIEW
+    : `approved earlier, ${choice === "amended" ? "amended by you" : "accepted as drafted"}`;
+  return userTerm === null ? `${how}: ${value}` : `${termName(userTerm)}, ${how}: ${value}`;
 }
 
-/** The visible wording of a slot whose approved definition cannot be shown. */
+/** The visible wording of a slot whose definition cannot be shown. */
 export function promptSlotNotShownLabel(userTerm: string | null): string {
-  return userTerm === null ? "approved definition cannot be shown" : `${termName(userTerm)}, approved definition cannot be shown`;
+  return userTerm === null ? "definition cannot be shown" : `${termName(userTerm)}, definition cannot be shown`;
 }
 
 function definitionNotLoaded(userTerm: string | null): string {
-  return `The approved definition of ${termName(userTerm)} is not loaded, so this prompt cannot be approved. Reload the session to load it.`;
+  return `The definition of ${termName(userTerm)} is not loaded, so this prompt cannot be approved. Reload the session to load it. If this stays, ask Composer to write this prompt again.`;
 }
 
 function definitionMismatch(userTerm: string | null): string {
-  return `The approved definition of ${termName(userTerm)} does not match this prompt review, so it cannot be approved. Reload the session to see the current review.`;
+  return `The definition of ${termName(userTerm)} does not match this prompt review, so it cannot be approved. Reload the session to see the current review.`;
 }
 
 const RENDERED_PROMPT_MISMATCH =
-  "The approved definitions do not reproduce the reviewed prompt, so it cannot be approved. Reload the session to see the current review.";
+  "The definitions do not match the wording of this prompt, so it cannot be approved. Reload the session to see the current review.";
 
 /** Pending and resolved events by id; resolution is terminal, so a resolved row wins. */
 function eventsById(
@@ -617,12 +702,12 @@ function reproducesRenderedPrompt(
  * event's bounded `llm_draft`, never from live requirement rows, and never
  * from the rendered `prompt_template` alone (it is the check, not the source).
  *
- * A slot naming an event shows the event's `accepted_value` when the event is
- * loaded, is the vague_term review of the slot's term, and was accepted as
- * drafted or amended with an accepted value, and when the values together
- * reproduce the snapshot's rendered prompt. Anything else fails closed: every
- * slot naming an event is "not shown" and `failure` says why. A slot with a
- * null event is reviewed in its own card and carries its live status.
+ * Each link must name a loaded vague_term event for that term with a text
+ * `accepted_value`. The user either accepted or amended the definition, or
+ * the server recorded opted_out with source auto_interpreted_opt_out.
+ * Show how each definition was settled only if all values together reproduce
+ * the rendered prompt. Otherwise every linked slot is "not shown" and
+ * `failure` says why. Unlinked slots carry only live status.
  */
 export function promptSlotViews(
   display: PromptDisplayResult,
@@ -633,26 +718,21 @@ export function promptSlotViews(
 ): PromptSlotViews {
   const slots = display.segments.flatMap((segment) => segment.kind === "slot" ? [segment] : []);
   const events = eventsById(pending, resolved);
-  const definitions = new Map<string, { value: string; choice: "accepted_as_drafted" | "amended" }>();
+  const definitions = new Map<string, TermDefinition>();
   let failure: string | null = null;
   for (const slot of slots) {
-    if (slot.eventId === null || definitions.has(slot.eventId)) continue;
+    if (slot.eventId === null) continue;
     const event = events.get(slot.eventId);
     if (event === undefined) {
       failure = definitionNotLoaded(slot.userTerm);
       break;
     }
-    const { choice, accepted_value: value } = event;
-    if (
-      event.kind !== "vague_term" ||
-      event.user_term !== slot.userTerm ||
-      (choice !== "accepted_as_drafted" && choice !== "amended") ||
-      typeof value !== "string"
-    ) {
+    const definition = termDefinition(event);
+    if (definition === null || slot.userTerm === null || reviewTermName(event.user_term) !== slot.userTerm) {
       failure = definitionMismatch(slot.userTerm);
       break;
     }
-    definitions.set(slot.eventId, { value, choice });
+    definitions.set(slot.eventId, definition);
   }
   if (failure === null && definitions.size > 0) {
     const values = new Map([...definitions].map(([eventId, definition]) => [eventId, definition.value]));

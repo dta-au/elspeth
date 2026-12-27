@@ -58,6 +58,7 @@ from pydantic import BaseModel, ValidationError
 
 from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_audit import (
+    CanonicalArguments,
     CanonicalValidationCode,
     CanonicalValidationDiagnostic,
     ComposerToolInvocation,
@@ -782,6 +783,14 @@ class DispatchAudit:
         return self.authority_arguments_hash or self.arguments_hash
 
 
+def canonical_arguments(tool_name: str, arguments: Mapping[str, Any]) -> CanonicalArguments:
+    """Canonicalize received arguments for the record of a Web or an MCP call."""
+    received = canonical_json_and_hash(arguments)
+    if tool_name != "set_pipeline":
+        return CanonicalArguments(*received)
+    return CanonicalArguments(*received, *canonical_json_and_hash(project_composer_authority_payload(arguments)))
+
+
 def begin_dispatch(
     tool_call_id: str,
     tool_name: str,
@@ -813,25 +822,17 @@ def begin_dispatch(
         # rows. The full string is recoverable from upstream LiteLLM
         # tracing if needed; the audit row records intent, not bytes.
         truncated = arguments[:4096]
-        canon, h = canonical_json_and_hash({"_unparseable_arguments": truncated, "_truncated": len(arguments) > 4096})
-        authority_canon = None
-        authority_hash = None
+        recorded = CanonicalArguments(*canonical_json_and_hash({"_unparseable_arguments": truncated, "_truncated": len(arguments) > 4096}))
     else:
-        canon, h = canonical_json_and_hash(arguments)
-        authority_canon, authority_hash = (
-            canonical_json_and_hash(project_composer_authority_payload(arguments)) if tool_name == "set_pipeline" else (None, None)
-        )
+        recorded = canonical_arguments(tool_name, arguments)
     return DispatchAudit(
         tool_call_id=tool_call_id,
         tool_name=tool_name,
-        arguments_canonical=canon,
-        arguments_hash=h,
+        **recorded._asdict(),
         version_before=version_before,
         started_at=datetime.now(UTC),
         started_ns=time.monotonic_ns(),
         actor=actor,
-        authority_arguments_canonical=authority_canon,
-        authority_arguments_hash=authority_hash,
         admission=admission,
         strict_sent=strict_sent,
         wire_conformant=wire_conformant,
@@ -910,17 +911,7 @@ def rebind_dispatch_arguments(
     before validation.  Only the authority-bearing argument canonicalization
     changes, before custody I/O or any durable proposal write occurs.
     """
-    arguments_canonical, arguments_hash = canonical_json_and_hash(arguments)
-    authority_canonical, authority_hash = (
-        canonical_json_and_hash(project_composer_authority_payload(arguments)) if audit.tool_name == "set_pipeline" else (None, None)
-    )
-    return replace(
-        audit,
-        arguments_canonical=arguments_canonical,
-        arguments_hash=arguments_hash,
-        authority_arguments_canonical=authority_canonical,
-        authority_arguments_hash=authority_hash,
-    )
+    return replace(audit, **canonical_arguments(audit.tool_name, arguments)._asdict())
 
 
 def finish_success(

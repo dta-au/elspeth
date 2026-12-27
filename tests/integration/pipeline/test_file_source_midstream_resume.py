@@ -16,10 +16,11 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts import Determinism, PipelineRow, ResumePoint, SourceRow
+from elspeth.contracts import Determinism, PipelineRow, ResumePoint
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import GracefulShutdownError, IncompleteSourceResumeError, OrchestrationInvariantError
+from elspeth.contracts.source_end import SourceReading
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
@@ -183,7 +184,7 @@ def test_snapshot_file_source_resumes_remaining_rows_without_reopening_input(
     original_decode = source_iteration.decode_source_snapshot
     snapshot_published = False
 
-    def decode_after_operation_commit(content: bytes, *, source_name: str) -> tuple[SourceRow, ...]:
+    def decode_after_operation_commit(content: bytes, *, source_name: str) -> SourceReading:
         nonlocal snapshot_published
         assert not snapshot_published
         operation, declaration = operations_table.c, payload_declarations_table.c

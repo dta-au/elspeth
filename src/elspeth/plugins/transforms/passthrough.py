@@ -39,9 +39,10 @@ class PassThrough(BaseTransform):
     """
 
     name = "passthrough"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2f8642d518624927"
+    source_file_hash: str | None = "sha256:19e098745500b0d8"
     config_model = PassThroughConfig
     usage_when_to_use: str = (
         "Use as an explicit wiring, schema, or debugging boundary when a pipeline stage should emit an unchanged copy of every input row."

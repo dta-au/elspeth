@@ -203,6 +203,7 @@ from elspeth.web.sessions.protocol import (
     SessionRecord,
     SessionRunEventType,
     SessionRunStatus,
+    StaleComposeStateError,
     decode_stored_composition_validation_errors,
     serialize_composition_validation_errors,
 )
@@ -1062,6 +1063,16 @@ class _RepositoryCompositionStateMutations:
             raise SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH)
 
         connection = _resolve_mutation_connection(state._connection_token)
+        if creation.expected_head is not None:
+            head = connection.execute(
+                select(composition_states_table.c.id)
+                .where(composition_states_table.c.session_id == state._session_id)
+                .order_by(composition_states_table.c.version.desc())
+                .limit(1)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if (UUID(head) if head is not None else None) != creation.expected_head.state_id:
+                raise StaleComposeStateError("The session head changed before this composition state was saved")
         derived_from_state_id = creation.derived_from_state_id
         if derived_from_state_id is not None:
             predecessor = connection.execute(
@@ -1261,8 +1272,8 @@ class _RepositoryInterpretationMutations:
         self,
         command: SessionPendingInterpretationCommand,
         validator: SessionPendingInterpretationValidator,
-    ) -> InterpretationEventRecord:
-        return self._create_pending(command, validator, policy=PendingInterpretationPolicy.RECONCILE).event
+    ) -> PendingInterpretationCreationResult:
+        return self._create_pending(command, validator, policy=PendingInterpretationPolicy.RECONCILE)
 
     def create_pipeline_candidate_pending(
         self,
@@ -1478,6 +1489,7 @@ class _RepositoryInterpretationMutations:
             pending_sites=tuple(pending_sites),
             review_disabled=review_disabled,
             opt_out_marker_exists=marker_exists,
+            reviewed_live_state=validator.read_reviewed_state(connection, live_state) if review_disabled else None,
             superseded_events=tuple(self._event_record(row) for row in superseded_rows),
         )
         if policy is PendingInterpretationPolicy.PIPELINE_CANDIDATE:
@@ -1562,14 +1574,14 @@ class _RepositoryInterpretationMutations:
         if decision.choice is None or decision.interpretation_source is None:
             raise SessionDerivedCustodyError
         appended_state = decision.appended_state
-        from elspeth.web.sessions.prompt_file_review import node_binds_prompt_file
+        from elspeth.web.sessions.prompt_file_review import node_binds_prompt_file, review_follows_opt_out
 
-        # Re-derived here, not trusted from the planner: a file-backed prompt
-        # card ignores the opt-out and must stay pending for a person, while
-        # a vague term on that node still follows the opt-out.
+        # Re-derived here, not trusted from the planner: a review that keeps
+        # its card in every session must stay pending for a person.
         node_reads_file = node_binds_prompt_file(snapshot.live_state, command.affected_node_id)
-        file_card = command.kind is InterpretationKind.LLM_PROMPT_TEMPLATE and node_reads_file
-        opt_out_applies = snapshot.review_disabled and not file_card
+        opt_out_applies = snapshot.review_disabled and review_follows_opt_out(
+            snapshot.live_state, node_id=command.affected_node_id, kind=command.kind, user_term=command.user_term
+        )
         if decision.choice is InterpretationChoice.PENDING:
             if opt_out_applies or decision.interpretation_source is not InterpretationSource.USER_APPROVED:
                 raise SessionDerivedCustodyError
@@ -1593,6 +1605,7 @@ class _RepositoryInterpretationMutations:
                 or decision.hash_domain_version != "v2"
                 or not decision.ensure_opt_out_marker
                 or appended_state is None
+                or snapshot.reviewed_live_state is None
             ):
                 raise SessionDerivedCustodyError
             if command.kind is InterpretationKind.VAGUE_TERM and node_reads_file:
@@ -1612,7 +1625,7 @@ class _RepositoryInterpretationMutations:
                 or appended_state.data.edges != snapshot.live_state.edges
                 or appended_state.data.outputs != snapshot.live_state.outputs
                 or appended_state.data.metadata_ != snapshot.live_state.metadata_
-                or appended_state.data.composer_meta != snapshot.live_state.composer_meta
+                or appended_state.data.composer_meta != snapshot.reviewed_live_state.composer_meta
             ):
                 raise SessionDerivedCustodyError
         else:
@@ -1719,6 +1732,7 @@ class _RepositoryInterpretationMutations:
                     is_valid=data.is_valid,
                     validation_errors=serialize_composition_validation_errors(data.validation_errors),
                     composer_meta=_composition_state_column(data.composer_meta),
+                    creator_operation_id=state._operation_context.fence.operation_id if state._operation_context is not None else None,
                     derived_from_state_id=str(appended_state.derived_from_state_id),
                     provenance=appended_state.provenance,
                     created_at=appended_state.created_at,
@@ -1755,7 +1769,11 @@ class _RepositoryInterpretationMutations:
                 record=state._approval_supersession_recorder,
             )
         row = connection.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(command.event_id))).one()
-        return PendingInterpretationCreationResult(event=self._event_record(row), produced_state=appended_record)
+        return PendingInterpretationCreationResult(
+            event=self._event_record(row),
+            produced_state=appended_record,
+            decided_on=live_state if appended_record is not None else None,
+        )
 
     def record_session_opt_out(
         self,

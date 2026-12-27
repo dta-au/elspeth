@@ -304,9 +304,10 @@ class JSONExplode(BaseTransform, TimeBoundedCall):
     # array_field is the INPUT column being exploded; output_field and index_field are emitted.
     output_naming_config_keys = frozenset({"output_field", "index_field"})
     name = "json_explode"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:69d94364e692bdc8"
+    source_file_hash: str | None = "sha256:7174be43108cffad"
     config_model = JSONExplodeConfig
     usage_when_to_use: str = (
         "Use when one JSON array field in each row must become multiple rows, with the surrounding "

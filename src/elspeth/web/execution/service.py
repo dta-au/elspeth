@@ -45,6 +45,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from elspeth.config_loading import load_settings_from_config_dict, load_settings_from_yaml_string
 from elspeth.contracts import hashing
 from elspeth.contracts.audit import SecretResolutionInput
+from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
@@ -54,7 +55,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.coordination import StopCause, StoreUnansweredPolicy
 from elspeth.contracts.database_url import InvalidDatabaseURL
-from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
+from elspeth.contracts.enums import CallType, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     GracefulShutdownError,
@@ -75,6 +76,7 @@ from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.blobs_inline import (
     BLOB_INLINE_AGGREGATE_BYTE_CAP,
@@ -89,6 +91,7 @@ from elspeth.core.config import load_bounded_pipeline_yaml
 from elspeth.core.events import EventBus
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
+from elspeth.core.landscape.query_repository import standing_node_failure
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
@@ -853,7 +856,7 @@ def _waits_of_a_start(
 ) -> Iterator[None]:
     """Wait for a lock that is held as long as the start is wanted. The orchestrator does the same from its first step on."""
     try:
-        with RunLockWaits(db.engine, stop=stop, check_authority=check_authority).at_work():
+        with RunLockWaits(db.engine, run_id=run_id, stop=stop, check_authority=check_authority).at_work():
             yield
     except LockWaitStopped as stopped:
         raise RunStartStoppedError(run_id, stage="activation" if prepared else "start") from stopped
@@ -1443,7 +1446,18 @@ def _session_status_from_run_result_status(status: RunStatus) -> SessionRunStatu
         ) from exc
 
 
-def _structural_failure_message(*, rows_processed: int, collector_groups_failed: int = 0, failure_samples: str = "") -> str:
+def _cut_short_sentences(sources: Sequence[SourceCutShort]) -> str:
+    """What was not read comes first: the counts after it say nothing about those rows."""
+    return "".join(f"{source.sentence[0].upper()}{source.sentence[1:]} " for source in sources)
+
+
+def _structural_failure_message(
+    *,
+    rows_processed: int,
+    collector_groups_failed: int = 0,
+    failure_samples: str = "",
+    sources_cut_short: Sequence[SourceCutShort] = (),
+) -> str:
     """elspeth-0de989c56d / elspeth-5069612f3c — synthetic structural error
     for FAILED-from-row-shape after the rows_routed split.
 
@@ -1470,10 +1484,13 @@ def _structural_failure_message(*, rows_processed: int, collector_groups_failed:
     drill-down, including the free text.
     """
     base = (
+        f"{_cut_short_sentences(sources_cut_short)}"
         f"No row reached a success path (rows_processed={rows_processed}, "
         f"rows_succeeded=0, rows_routed_success=0, "
         f"collector_groups_failed={collector_groups_failed})."
     )
+    if sources_cut_short and rows_processed == 0 and not collector_groups_failed:
+        return base
     if collector_groups_failed:
         base += " Structural collector-group failures occurred."
     else:
@@ -1493,6 +1510,7 @@ def _partial_completion_message(
     rows_quarantined: int,
     collector_groups_failed: int = 0,
     failure_samples: str = "",
+    sources_cut_short: Sequence[SourceCutShort] = (),
 ) -> str:
     """Operator-readable summary for COMPLETED_WITH_FAILURES runs.
 
@@ -1511,6 +1529,7 @@ def _partial_completion_message(
     ``_structural_failure_message`` — see its docstring.
     """
     base = (
+        f"{_cut_short_sentences(sources_cut_short)}"
         f"Run completed with failures (rows_succeeded={rows_succeeded}, "
         f"rows_failed={rows_failed}, rows_routed_failure={rows_routed_failure}, "
         f"rows_quarantined={rows_quarantined}, "
@@ -1533,23 +1552,9 @@ def _load_most_recent_failed_node_id(landscape_db: LandscapeDB, *, run_id: str) 
     effect analysis. Session and blob mutations remain direct, inspected
     class calls carrying the exact transferred operation context.
     """
-    later_attempt = node_states_table.alias("later_attempt")
-    replaced = (
-        select(later_attempt.c.state_id)
-        .where(
-            later_attempt.c.token_id == node_states_table.c.token_id,
-            later_attempt.c.node_id == node_states_table.c.node_id,
-            later_attempt.c.attempt > node_states_table.c.attempt,
-        )
-        .exists()
-    )
     stmt = (
         select(node_states_table.c.node_id)
-        .where(
-            node_states_table.c.run_id == run_id,
-            node_states_table.c.status == NodeStateStatus.FAILED,
-            ~replaced,
-        )
+        .where(standing_node_failure(run_id))
         .order_by(
             # ``completed_at`` newest-first is the temporal signal; the
             # ``state_id`` tiebreak is NOT temporal (ids are not ordered by
@@ -3319,15 +3324,10 @@ class ExecutionServiceImpl:
                                 f"{node.node_type.capitalize()} '{node.id}' {key}='{value}' resolves outside allowed output directories"
                             )
 
-        # Fail-closed pre-run validation gate (notes/composer-advisor-surface-map-2026-06-08.md).
-        # Previously execute() created a run and let an invalid pipeline fail OPAQUELY
-        # at run-init (status=failed, rows_processed=0, error="Pipeline execution failed
-        # (GraphValidationError)"); the tutorial path bypassed validation entirely. Run
-        # the SAME authoritative state preflight the /validate endpoint uses, BEFORE create_run,
-        # and reject with a structured PipelineValidationError when invalid. This catches
-        # the Mechanism-A classes (Graph/ValueSource/generic plugin-config) at the server
-        # boundary and closes the tutorial bypass; SchemaConfigModeViolation (a post-emission
-        # row check) remains runtime-only by design.
+        # Every execution request, the tutorial's included, passes the same authoritative
+        # preflight as /validate before a run is created, and an invalid pipeline is
+        # rejected with a structured PipelineValidationError. Whether a step's output holds
+        # what its schema promises is known only per row and stays a check of the run.
 
         plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="execution")
 
@@ -5399,6 +5399,17 @@ class ExecutionServiceImpl:
             session_operation_lease.guard_external_effect()
             root = self._settings.get_payload_store_path()
             payload_policy = _web_payload_policy(self._settings)
+            if user_id is None or auth_provider_type is None:
+                raise AuditIntegrityError("Web payload identity requires its user and authentication provider")
+            content_hashes = self._call_async(
+                self._session_service.list_user_blob_content_hashes(user_id, cast(AuthProviderType, auth_provider_type))
+            )
+            payload_policy = replace(
+                payload_policy,
+                read_user_id=user_id,
+                read_auth_provider_type=auth_provider_type,
+                read_content_hashes=content_hashes,
+            )
             payload_store: PayloadStore
             blob_roles = tuple(PayloadAssociation(f"web_blob:{blob_id}", digest, True) for blob_id, digest in admitted_blob_rows)
             if resume_existing:
@@ -5689,6 +5700,7 @@ class ExecutionServiceImpl:
                         rows_processed=result.rows_processed,
                         collector_groups_failed=result.collector_groups_failed,
                         failure_samples=samples_text,
+                        sources_cut_short=result.sources_cut_short,
                     )
                 else:
                     # RunRecord invariant (sessions/protocol.py:237-238) permits
@@ -5700,6 +5712,7 @@ class ExecutionServiceImpl:
                         rows_quarantined=result.rows_quarantined,
                         collector_groups_failed=result.collector_groups_failed,
                         failure_samples=samples_text,
+                        sources_cut_short=result.sources_cut_short,
                     )
             # R14 (Task I1): charge the run's LLM calls before its terminal status.
             self._record_run_token_usage(run_uuid, session_operation_lease, landscape_db=landscape_db, landscape_run_id=result.run_id)

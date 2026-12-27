@@ -351,19 +351,21 @@ async def _seed_session_with_pending_event(
         ),
         provenance="tool_call",
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state.id,
-        affected_node_id=node["id"],
-        tool_call_id="call_42",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=llm_draft,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state.id,
+            affected_node_id=node["id"],
+            tool_call_id="call_42",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=llm_draft,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     return {"session_id": sid, "state": state, "event": event}
 
 
@@ -383,19 +385,21 @@ async def _seed_session_with_source_pending_event(test_client: TestClient, *, dr
         ),
         provenance="tool_call",
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state.id,
-        affected_node_id=SOURCE_COMPONENT_ID,
-        tool_call_id="call_source_review",
-        user_term="inline_source_url_list",
-        kind=InterpretationKind.INVENTED_SOURCE,
-        llm_draft=draft,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state.id,
+            affected_node_id=SOURCE_COMPONENT_ID,
+            tool_call_id="call_source_review",
+            user_term="inline_source_url_list",
+            kind=InterpretationKind.INVENTED_SOURCE,
+            llm_draft=draft,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     return {"session_id": sid, "state": state, "event": event}
 
 
@@ -721,12 +725,25 @@ async def test_prompt_snapshot_route_refuses_non_owner_before_read(test_client: 
 @pytest.mark.asyncio
 async def test_08b_resolve_existing_event_with_consumed_placeholder_returns_422(
     test_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A real patch failure must not be laundered as "event not found"."""
-    seeded = await _seed_session_with_pending_event(
-        test_client,
-        node=_llm_node(user_term="cool") | {"options": {"prompt_template": "No interpretation placeholder remains."}},
-    )
+    """Resolution rejects a pending card whose placeholder is missing from the current prompt."""
+    from elspeth.web.sessions import pending_interpretation
+
+    seeded = await _seed_session_with_pending_event(test_client)
+    service: SessionServiceImpl = test_client.app.state.session_service
+    session_id = seeded["session_id"]
+    node = _llm_node()
+    node["options"]["prompt_template"] = "No interpretation placeholder remains."
+    draft = CompositionStateData(nodes=[node], metadata_=seeded["state"].metadata_, is_valid=True)
+    # Keep the card open for resolution when this save removes its placeholder.
+    with monkeypatch.context() as save:
+        save.setattr(pending_interpretation, "_vague_term_placeholders", lambda *_args, **_kwargs: [object()])
+        await _save_composition_state(service, session_id, draft, provenance="tool_call")
+
+    (event,) = await service.list_interpretation_events(session_id, status="all")
+    assert event.id == seeded["event"].id
+    assert event.choice is InterpretationChoice.PENDING
 
     response = await _post(
         test_client,
@@ -772,19 +789,21 @@ async def test_resolve_source_data_contract_drift_names_source_and_field_change(
         ),
         provenance="tool_call",
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=surfaced_state.id,
-        affected_node_id="source",
-        tool_call_id="call_data_contract",
-        user_term=SOURCE_DATA_CONTRACT_USER_TERM,
-        kind=InterpretationKind.SOURCE_DATA_CONTRACT,
-        llm_draft=build_source_data_contract_draft(reviewed_fields, ("colour", "size")),
-        model_identifier="anthropic/test-model",
-        model_version="1",
-        provider="anthropic",
-        composer_skill_hash="0" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=surfaced_state.id,
+            affected_node_id="source",
+            tool_call_id="call_data_contract",
+            user_term=SOURCE_DATA_CONTRACT_USER_TERM,
+            kind=InterpretationKind.SOURCE_DATA_CONTRACT,
+            llm_draft=build_source_data_contract_draft(reviewed_fields, ("colour", "size")),
+            model_identifier="anthropic/test-model",
+            model_version="1",
+            provider="anthropic",
+            composer_skill_hash="0" * 64,
+        )
+    ).event
 
     drifted = _uploaded_source_contract_state(str(csv_path), required_fields=current_fields)
     await service.save_composition_state(
@@ -854,19 +873,21 @@ async def test_resolve_after_site_death_says_the_pipeline_changed_not_eternal_dr
         ),
         provenance="tool_call",
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=surfaced_state.id,
-        affected_node_id="source",
-        tool_call_id="call_data_contract",
-        user_term=SOURCE_DATA_CONTRACT_USER_TERM,
-        kind=InterpretationKind.SOURCE_DATA_CONTRACT,
-        llm_draft=build_source_data_contract_draft(["colour"], ("colour", "size")),
-        model_identifier="anthropic/test-model",
-        model_version="1",
-        provider="anthropic",
-        composer_skill_hash="0" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=surfaced_state.id,
+            affected_node_id="source",
+            tool_call_id="call_data_contract",
+            user_term=SOURCE_DATA_CONTRACT_USER_TERM,
+            kind=InterpretationKind.SOURCE_DATA_CONTRACT,
+            llm_draft=build_source_data_contract_draft(["colour"], ("colour", "size")),
+            model_identifier="anthropic/test-model",
+            model_version="1",
+            provider="anthropic",
+            composer_skill_hash="0" * 64,
+        )
+    ).event
 
     killed = _uploaded_source_contract_state(str(csv_path), required_fields=current_fields)
     await service.save_composition_state(
@@ -1038,19 +1059,21 @@ async def _resurface_with_system_prompt(test_client: TestClient, session_id: UUI
         ),
         provenance="tool_call",
     )
-    return await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id=node["id"],
-        tool_call_id="call_43",
-        user_term="llm_prompt_template:identify_colour",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=_review_draft(node),
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    return (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id=node["id"],
+            tool_call_id="call_43",
+            user_term="llm_prompt_template:identify_colour",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=_review_draft(node),
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
 
 async def _snapshot(test_client: TestClient, session_id: UUID, event_id: UUID) -> dict[str, Any]:
@@ -1272,19 +1295,21 @@ async def test_09_list_status_pending_returns_only_pending_events(
         ),
         provenance="tool_call",
     )
-    second = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_with_second_site.id,
-        affected_node_id="llm_transform_2",
-        tool_call_id="call_43",
-        user_term="warm",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Second draft",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    second = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_with_second_site.id,
+            affected_node_id="llm_transform_2",
+            tool_call_id="call_43",
+            user_term="warm",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Second draft",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     await _post(
         test_client,
         f"/api/sessions/{session_id}/interpretations/{seeded['event'].id}/resolve",

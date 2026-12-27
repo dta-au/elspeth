@@ -914,8 +914,20 @@ class PendingInterpretationPolicy(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class PendingInterpretationCreationResult:
+    """What one request for a review wrote.
+
+    In a session that asks for no reviews the review is decided at once.
+    ``produced_state`` is then the new session head and ``decided_on`` the head
+    the decision was made on; a caller that holds a draft goes on from them.
+    """
+
     event: InterpretationEventRecord
     produced_state: CompositionStateRecord | None
+    decided_on: CompositionStateRecord | None = None
+
+    def __post_init__(self) -> None:
+        if (self.produced_state is None) != (self.decided_on is None):
+            raise AuditIntegrityError("A produced composition state and the state it was decided on come together")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1133,6 +1145,14 @@ class CompositionStateData:
 
 @final
 @dataclass(frozen=True, slots=True)
+class ExpectedStateHead:
+    """The session head a writer stands on; ``None`` is a session without a state."""
+
+    state_id: UUID | None
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class SessionCompositionStateCreation:
     """One ordinary COMPOSE checkpoint with repository-owned versioning."""
 
@@ -1141,6 +1161,7 @@ class SessionCompositionStateCreation:
     provenance: CompositionStateProvenance
     created_at: datetime
     derived_from_state_id: UUID | None = None
+    expected_head: ExpectedStateHead | None = None
 
     def __post_init__(self) -> None:
         if type(self.id) is not UUID:
@@ -1290,6 +1311,11 @@ class SessionPendingInterpretationSnapshot:
     pending_sites: tuple[SessionPendingInterpretationSiteSnapshot, ...]
     review_disabled: bool
     opt_out_marker_exists: bool
+    #: ``live_state`` with the graph review committed for it, read under the
+    #: same lock. A state decided in this transaction takes its
+    #: ``composer_meta`` from here: only a review may lift what a review
+    #: withholds. Present exactly where the session asks for no reviews.
+    reviewed_live_state: CompositionStateRecord | None = None
     #: The newest already-SUPERSEDED user-approved row for the same site and term, if any.
     #: The state-commit sweep (``dead_site_supersession``) can retire this
     #: site's card in the commit that extinguished it, and a delayed surfacer
@@ -1303,6 +1329,12 @@ class SessionPendingInterpretationSnapshot:
             raise AuditIntegrityError("pending interpretation state snapshots must be exact")
         if self.anchor_state.session_id != self.live_state.session_id:
             raise AuditIntegrityError("pending interpretation state snapshots must belong to one session")
+        if (self.reviewed_live_state is not None) is not self.review_disabled:
+            raise AuditIntegrityError("pending interpretation needs the reviewed session head exactly where reviews are off")
+        if self.reviewed_live_state is not None and (
+            type(self.reviewed_live_state) is not CompositionStateRecord or self.reviewed_live_state.id != self.live_state.id
+        ):
+            raise AuditIntegrityError("pending interpretation reviewed state must be the locked session head")
         if type(self.pending_sites) is not tuple or any(
             type(site) is not SessionPendingInterpretationSiteSnapshot for site in self.pending_sites
         ):
@@ -1432,6 +1464,17 @@ SessionPendingInterpretationValidator = Callable[
     [SessionPendingInterpretationValidationCandidate],
     SessionPendingInterpretationValidationResult,
 ]
+
+
+class ReviewedStateReader(Protocol):
+    """Reads a stored state together with the graph review committed for it.
+
+    It reads on the caller's connection, so a writer sees the review of the
+    head it has locked. A review that does not belong to that state, or has
+    lost its evidence, is an integrity failure.
+    """
+
+    def __call__(self, conn: Connection, stored: CompositionStateRecord) -> CompositionStateRecord: ...
 
 
 @final
@@ -1981,9 +2024,11 @@ class InterpretationPlaceholderConsumedError(InterpretationResolveError):
 class InterpretationDecisionValuesMissingError(InterpretationResolveError):
     """The step of an open decision does not state the values the user would accept."""
 
-    def __init__(self, *, component_id: str, missing: str) -> None:
+    def __init__(self, *, component_id: str, missing: str, refusal: str | None = None) -> None:
         super().__init__(
-            f"Step {component_id!r} has no {missing}, so there is nothing to accept yet. "
+            refusal
+            if refusal is not None
+            else f"Step {component_id!r} has no {missing}, so there is nothing to accept yet. "
             "Ask the composer to complete the step; the decision stays open until then."
         )
 
@@ -2214,7 +2259,7 @@ class SessionOperationInterpretationMutations(Protocol):
         self,
         command: SessionPendingInterpretationCommand,
         validator: SessionPendingInterpretationValidator,
-    ) -> InterpretationEventRecord: ...
+    ) -> PendingInterpretationCreationResult: ...
 
     # Settlement creates fresh candidate-bound evidence and returns any opt-out-produced state.
     def create_pipeline_candidate_pending(
@@ -2872,6 +2917,8 @@ class SessionServiceProtocol(Protocol):
         include_archived: bool = False,
     ) -> list[SessionRecord]: ...
 
+    async def list_user_blob_content_hashes(self, user_id: str, auth_provider_type: AuthProviderType) -> frozenset[str]: ...
+
     async def archive_session(self, session_id: UUID) -> None: ...
 
     async def get_composer_preferences(
@@ -3108,8 +3155,12 @@ class SessionServiceProtocol(Protocol):
         session_operation_context: SessionOperationContext,
         created_at: datetime | None = None,
         surface_origin: InterpretationSurfaceOrigin = InterpretationSurfaceOrigin.COMPOSER_LLM,
-    ) -> InterpretationEventRecord:
-        """Insert a PENDING interpretation event.
+    ) -> PendingInterpretationCreationResult:
+        """Insert a PENDING interpretation event, or decide it where the session asks for no reviews.
+
+        A decision writes a new session head. It is returned with the event,
+        so a caller that holds a draft goes on from the head it caused and
+        never has to read the newest one.
 
         ``surface_origin`` defaults to the composer LLM because that default
         cannot mis-state provenance: the writer rejects ``composer_llm``
@@ -3488,8 +3539,12 @@ class SessionServiceProtocol(Protocol):
         provenance: CompositionStateProvenance,
         session_operation_context: SessionOperationContext,
         required_work: RequiredWorkTicket | None = None,
+        expected_head: ExpectedStateHead | None = None,
     ) -> CompositionStateRecord:
         """Save a new immutable composition state snapshot.
+
+        With ``expected_head`` the snapshot is saved only on that session head;
+        any other head raises :class:`StaleComposeStateError` and stays.
 
         Callers supply admitted current-format graph sections, normally
         serialized by ``CompositionState.to_dict()``. Storage owns version

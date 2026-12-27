@@ -146,7 +146,7 @@ _INVALID_POSITION = TransformFailureDetailsError("Missing or invalid source posi
 def read_transform_failures(
     conn: Connection, run_ids: Sequence[str], *, include_routed: bool = False
 ) -> dict[str, TransformFailureSummary]:
-    """Read deciding discards, plus named error routes when reporting all CLI failures.
+    """Read transform discards, optionally including named error routes.
 
     The two outer joins target unique keys, so each deciding token contributes
     once even if its position is missing. Count before reading details. A bad

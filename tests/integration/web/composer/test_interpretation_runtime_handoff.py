@@ -242,19 +242,21 @@ async def test_runtime_handoff_cross_db_hash_anchored() -> None:
         provenance="tool_call",
     )
 
-    pending = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state.id,
-        affected_node_id="llm_rate",
-        tool_call_id="tcall_handoff_1",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="modern and clear",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    pending = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state.id,
+            affected_node_id="llm_rate",
+            tool_call_id="tcall_handoff_1",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="modern and clear",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     resolved, latest_state = await service.resolve_interpretation_event(
         session_id=sid,
         event_id=pending.id,
@@ -645,19 +647,21 @@ async def test_session_db_records_match_runtime_landscape_join() -> None:
         ),
         provenance="tool_call",
     )
-    pending = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state.id,
-        affected_node_id="llm_eval",
-        tool_call_id="tcall_reverse_1",
-        user_term="elegant",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="clean and minimal",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="b" * 64,
-    )
+    pending = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state.id,
+            affected_node_id="llm_eval",
+            tool_call_id="tcall_reverse_1",
+            user_term="elegant",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="clean and minimal",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="b" * 64,
+        )
+    ).event
     resolved, _ = await service.resolve_interpretation_event(
         session_id=sid,
         event_id=pending.id,

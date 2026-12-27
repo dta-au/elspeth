@@ -5038,7 +5038,7 @@ def worker_heartbeat(self, *, member_token, window_seconds):
         _record_best_effort_event(self._engine, run_id=member_token.run_id, event_type="fence_refusal", worker_id=member_token.worker_id,
                                   leader_epoch=None, recorded_at=datetime.now(UTC), context={"verb": "worker_heartbeat", "fence": "membership"})
         return WorkerMembershipLost(member_token=member_token)
-    except SQLiteBeginBusy as exc:
+    except (SQLiteBeginBusy, LockWaitStopped) as exc:
         raise HeartbeatUnansweredError("lock") from exc
     except DBAPIError as exc:
         reason = transient_reason(exc, self._engine)

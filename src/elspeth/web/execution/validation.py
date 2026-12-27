@@ -202,8 +202,11 @@ def _interpretation_review_drift_failure(
     interpretation-review check's failure so /validate reports a blocker
     instead of letting the exception escape as a 500. Fixed copy naming the
     component and review kind: the raw integrity message (hash domains) is
-    not carried. The review is deliberately NOT reopened — re-approving over
-    drifted evidence is an operator ruling, not a validation side effect.
+    not carried. An approval of other content is an open review and never
+    arrives here (``interpretation_state.with_unfit_reviews_open``); what does
+    is a record that cannot be judged. A write that keeps the step is refused
+    over such a record, so the way on is an earlier version. Nothing is
+    approved again here: the user decides, on the card.
     """
     detail = f"The approved {exc.kind.value} review for {exc.component_type} {exc.component_id!r} no longer matches the current pipeline."
     return PhaseFailure(
@@ -220,7 +223,10 @@ def _interpretation_review_drift_failure(
                 component_id=exc.component_id,
                 component_type=exc.component_type,
                 message=detail,
-                suggestion=("Restore the reviewed value, or replace this component so its review is staged again, before running."),
+                suggestion=(
+                    "Answer the open review card of this step before running. "
+                    "If no card is open, go back to an earlier version of the pipeline."
+                ),
                 error_code=INTERPRETATION_REVIEW_DRIFT_CODE,
             ),
         ),

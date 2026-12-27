@@ -555,7 +555,7 @@ class TestRunExitCodes:
     ) -> None:
         from elspeth import cli
         from elspeth.contracts.enums import RunStatus
-        from elspeth.contracts.transform_failures import TransformFailureSummary
+        from elspeth.contracts.transform_failures import CompletionSummary
         from elspeth.core.landscape import LandscapeDB
         from elspeth.core.landscape.schema import runs_table, transform_errors_table
 
@@ -567,7 +567,7 @@ class TestRunExitCodes:
         config_file = self._write_config(tmp_path, config)
         read_completion = cli._completion_failures
 
-        def corrupt_last_record(db: LandscapeDB, run_id: str, status: RunStatus) -> TransformFailureSummary:
+        def corrupt_last_record(db: LandscapeDB, run_id: str, status: RunStatus) -> CompletionSummary:
             with db.write_connection() as conn:
                 last = conn.execute(transform_errors_table.select().order_by(transform_errors_table.c.created_at)).all()[-1]
                 conn.execute(

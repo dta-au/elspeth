@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import pytest
+import structlog.testing
 import yaml
 from sqlalchemy import func, select
 
@@ -298,9 +299,10 @@ def test_a_stop_gives_a_lock_that_nobody_releases_the_time_of_one_write(
     assert undecided(env)[0] == 1
 
 
+@pytest.mark.parametrize("before", [False, True], ids=["stop during", "stop before"])
 @pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
-def test_a_stop_in_the_wait_of_the_terminal_write_interrupts_the_run_and_does_not_fail_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
+def test_a_stop_ends_the_wait_of_a_terminal_write_that_gets_no_lock_and_does_not_fail_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any], before: bool
 ) -> None:
     """Every row is decided then, so the row loop does not see this stop. The run's own end records it."""
     holder = _Holder(tmp_path / "audit.db")
@@ -312,12 +314,17 @@ def test_a_stop_in_the_wait_of_the_terminal_write_interrupts_the_run_and_does_no
     orchestrator, finalize = env["orchestrator"], RunFinalization.finalize
     entry = orchestrator.run if execute is run_pipeline else orchestrator.resume
     recorded: list[RunStatus] = []
+    monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", _WINDOW)
+    monkeypatch.setattr(held_locks, "_AFTER_A_STOP_SECONDS", _AFTER_THE_STOP)
 
     def finalizing(finalization: RunFinalization, factory: Any, status: RunStatus, **kwargs: Any) -> Any:
         recorded.append(status)
         if len(recorded) == 1:
             holder.take(None)
-            threading.Timer(0.5, stop.set).start()
+            if before:
+                stop.set()
+            else:
+                threading.Timer(0.5, stop.set).start()
         else:
             holder.end()
         return finalize(finalization, factory, status, **kwargs)
@@ -360,46 +367,345 @@ app()
 """
 
 
-@pytest.mark.parametrize(("at_most", "ends"), [(2, {3}), (60, {130, -signal.SIGINT})], ids=["twice", "every-second"])
-def test_a_second_ctrl_c_ends_the_wait_of_a_command_and_a_further_one_the_command(tmp_path: Path, at_most: int, ends: set[int]) -> None:
-    """In a real process, with the shipped limits and a lock that nobody releases. No signal records the run as failed."""
-    config = yaml.safe_load(waits.write_settings(tmp_path).read_text())
-    config["sources"]["rows"]["on_success"] = "buffered"
-    config["transforms"] = yaml.safe_load(_LIFT.replace("{{", "{").replace("}}", "}"))["transforms"]
-    (tmp_path / "settings.yaml").write_text(yaml.dump(config))
-    said = tmp_path / "said.txt"
-    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+#: The payload of a row is installed then, and the write that registers it waits.
+_STOPPED_WITH_A_STAGED_PAYLOAD = """
+import sys, time
+from pathlib import Path
 
-    def until(reached: Callable[[], bool], seconds: float) -> None:
+from elspeth.cli import app
+from elspeth.core.payload_ledger import inline
+
+folder, stage, begun = Path(sys.argv[1]), inline.stage, 0
+
+
+def staged(*args, **kwargs):
+    global begun
+    result = stage(*args, **kwargs)
+    begun += 1
+    if begun == 3:
+        (folder / "reached").touch()
+        while not (folder / "go").exists():
+            time.sleep(0.01)
+    return result
+
+
+inline.stage = staged
+sys.argv = ["elspeth", "run", "--settings", str(folder / "settings.yaml"), "--execute"]
+app()
+"""
+
+
+#: A test run in the background of a shell ignores SIGINT, and hands that down. A command in a terminal does not.
+_AS_IN_A_TERMINAL = "import signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
+
+#: On SQLite a beat asks for five seconds, every fifteen, and says nothing of it.
+SAYS_WHEN_IT_BEATS = """
+from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+
+beat = RunHeartbeatThread._beat_once
+
+
+def beating(self):
+    print("the heartbeat asks", flush=True)
+    beat(self)
+
+
+RunHeartbeatThread._beat_once = beating
+"""
+
+
+def another_beat(said: Callable[[], str]) -> Callable[[], bool]:
+    """Whether a beat has begun since the first call."""
+    before: list[int] = []
+
+    def begun() -> bool:
+        count = said().count("the heartbeat asks")
+        before.append(count)
+        return count > before[0]
+
+    return begun
+
+
+class CommandThatWaits:
+    """A real ``elspeth run`` with the shipped limits, stopped where ``script`` says, by default in its second row."""
+
+    def __init__(
+        self,
+        folder: Path,
+        holder: Holder,
+        *,
+        landscape: dict[str, Any] | None = None,
+        sinks: dict[str, Any] | None = None,
+        script: str = _STOPPED_AT_THE_SECOND_ROW,
+    ) -> None:
+        self._folder, self._holder, self._said = folder, holder, folder / "said.txt"
+        config = yaml.safe_load(waits.write_settings(folder).read_text())
+        config["sources"]["rows"]["on_success"] = "buffered"
+        config["transforms"] = yaml.safe_load(_LIFT.replace("{{", "{").replace("}}", "}"))["transforms"]
+        config["landscape"] = landscape or config["landscape"]
+        config["sinks"].update(sinks or {})
+        (folder / "settings.yaml").write_text(yaml.dump(config))
+        with self._said.open("w") as output:
+            self.process = subprocess.Popen(
+                [sys.executable, "-c", _AS_IN_A_TERMINAL + script, str(folder)],
+                stdout=output,
+                stderr=output,
+                cwd=folder,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            )
+
+    @property
+    def said(self) -> str:
+        return self._said.read_text()
+
+    def __enter__(self) -> CommandThatWaits:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(10)
+        self._holder.end()
+
+    def until(self, reached: Callable[[], bool], seconds: float) -> None:
         deadline = time.monotonic() + seconds
         while not reached():
-            assert command.poll() is None and time.monotonic() < deadline, said.read_text()
+            assert self.process.poll() is None and time.monotonic() < deadline, self.said
             time.sleep(0.05)
 
-    with said.open("w") as output:
-        command = subprocess.Popen(
-            [sys.executable, "-c", _STOPPED_AT_THE_SECOND_ROW, str(tmp_path)],
-            stdout=output,
-            stderr=output,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
-        )
-    try:
-        until((tmp_path / "reached").exists, 60)
-        holder.take(None)
-        (tmp_path / "go").touch()
-        until(lambda: "The run is waiting for the SQLite write lock" in said.read_text(), 60)
-        # Alone, the first one waits for 80 s.
-        deadline = time.monotonic() + 60
-        for _ in range(at_most):
-            command.send_signal(signal.SIGINT)
+    def until_said(self, words: str, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        # It may end at once after it said them.
+        while words not in self.said:
+            assert time.monotonic() < deadline, self.said
+            time.sleep(0.01)
+
+    def waits(self, seen: Callable[[], bool], *, in_the_step: bool = False) -> None:
+        """Take the lock before the second row and let the run come to it, or only its heartbeat."""
+        self.until((self._folder / "reached").exists, 60)
+        self._holder.take(None)
+        if not in_the_step:
+            (self._folder / "go").touch()
+        self.until(seen, 60)
+
+    def press(self, times: int, *, apart: float) -> None:
+        self.process.send_signal(signal.SIGINT)
+        for _ in range(times - 1):
             with suppress(subprocess.TimeoutExpired):
-                command.wait(2 if at_most == 2 else 1)
+                self.process.wait(apart)
                 break
-        assert command.wait(max(1.0, deadline - time.monotonic())) in ends, said.read_text()
-        assert not holder.release.is_set()
-    finally:
-        if command.poll() is None:
-            command.kill()
-            command.wait(10)
-        holder.end()
-    assert waits._status(tmp_path) == [RunStatus.RUNNING.value]
+            self.process.send_signal(signal.SIGINT)
+
+
+#: A second Ctrl-C ends the wait within this time. The first one alone leaves the lock 80 s.
+SOON = 20.0
+#: After a third one each write on the way out asks once for the lock, or not at all.
+AT_ONCE = 10.0
+
+
+def two_ctrl_c_end_the_wait(
+    command: CommandThatWaits, holder: Holder, status: Callable[[], list[str]], *, apart: float, released: bool
+) -> None:
+    """The run is recorded as interrupted if the lock is free by then. Otherwise it stays open for a resume."""
+    command.press(2, apart=apart)
+    if released:
+        holder.release.set()
+    started = time.monotonic()
+    assert command.process.wait(60) == 3, command.said
+    assert time.monotonic() - started < SOON
+    assert holder.release.is_set() == released
+    holder.end()
+    assert status() == [RunStatus.INTERRUPTED.value if released else RunStatus.RUNNING.value], command.said
+
+
+# Both within one request for the lock, and the second one after the first was noticed.
+@pytest.mark.parametrize("apart", [0.2, 6.0])
+@pytest.mark.parametrize("released", [False, True], ids=["held", "released"])
+def test_a_second_ctrl_c_ends_the_wait_of_a_command(tmp_path: Path, apart: float, released: bool) -> None:
+    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+    with CommandThatWaits(tmp_path, holder) as command:
+        command.waits(lambda: "The run is waiting for the SQLite write lock" in command.said)
+        two_ctrl_c_end_the_wait(command, holder, lambda: waits._status(tmp_path), apart=apart, released=released)
+
+
+def two_ctrl_c_end_the_step(command: CommandThatWaits, holder: Holder, status: Callable[[], list[str]]) -> None:
+    """Only the heartbeat waits, so the second Ctrl-C interrupts the step. The writes that end the run ask once for the lock."""
+    command.press(2, apart=1.0)
+    started = time.monotonic()
+    assert command.process.wait(60) == 3, command.said
+    assert time.monotonic() - started < SOON
+    assert not holder.release.is_set()
+    holder.end()
+    assert status() == [RunStatus.RUNNING.value], command.said
+
+
+@pytest.mark.timeout(180)
+def test_a_wait_of_the_heartbeat_alone_does_not_take_the_second_ctrl_c(tmp_path: Path) -> None:
+    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+    with CommandThatWaits(tmp_path, holder, script=SAYS_WHEN_IT_BEATS + _STOPPED_AT_THE_SECOND_ROW) as command:
+        command.waits(another_beat(lambda: command.said), in_the_step=True)
+        two_ctrl_c_end_the_step(command, holder, lambda: waits._status(tmp_path))
+
+
+def test_a_second_ctrl_c_in_a_step_says_how_many_rows_the_run_took(tmp_path: Path) -> None:
+    """No lock is held. The run is recorded as failed, and its second row was in hand."""
+    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db")) as command:
+        command.until((tmp_path / "reached").exists, 60)
+        command.press(2, apart=0.5)
+        assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+        assert "Run FAILED: 2 rows processed | " in command.said
+    assert waits._status(tmp_path) == [RunStatus.FAILED.value]
+
+
+_RESUMED_BEFORE_THE_WRITE = """
+import signal, sqlite3, sys, time
+from contextlib import closing
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from elspeth.cli import app
+from elspeth.engine.orchestrator import source_iteration
+from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
+from elspeth.engine.tokens import TokenManager
+
+folder = Path(sys.argv[1])
+settings = folder / "settings.yaml"
+config = yaml.safe_load(settings.read_text())
+config["sources"]["rows"]["options"]["snapshot_for_resume"] = True
+if forked:
+    branches = ["left", "right"]
+    config["gates"] = [{
+        "name": "split", "input": "buffered", "condition": "True", "on_error": "discard",
+        "routes": {"true": "fork", "false": "fork"}, "fork_to": branches,
+    }]
+    (lift,) = config["transforms"]
+    config["transforms"] = [dict(deepcopy(lift), name="lift_" + branch, input=branch) for branch in branches]
+settings.write_text(yaml.dump(config))
+options = ["--settings", str(settings), "--execute"]
+decode = source_iteration.decode_source_snapshot
+fork = TokenManager.fork_token
+
+
+def stop_before_the_first_row(*args, **kwargs):
+    signal.raise_signal(signal.SIGINT)
+    return decode(*args, **kwargs)
+
+
+def stop_after_the_first_fork(*args, **kwargs):
+    result = fork(*args, **kwargs)
+    signal.raise_signal(signal.SIGINT)
+    return result
+
+
+def before_the_write(*args, **kwargs):
+    (folder / "reached").touch()
+    while True:
+        time.sleep(0.01)
+
+
+if forked:
+    stop = patch.object(TokenManager, "fork_token", stop_after_the_first_fork)
+else:
+    stop = patch.object(source_iteration, "decode_source_snapshot", stop_before_the_first_row)
+with stop:
+    assert app(args=["--no-dotenv", "run", *options], standalone_mode=False) == 3
+with closing(sqlite3.connect(folder / "landscape.db")) as db:
+    (run_id,) = db.execute("SELECT run_id FROM runs").fetchone()
+    if forked:
+        assert db.execute("SELECT path FROM token_outcomes WHERE completed = 1").fetchall() == [("fork_parent",)]
+with patch.object(SinkFlushCoordinator, "flush_and_write_sinks", before_the_write):
+    app(args=["--no-dotenv", "resume", run_id, *options])
+"""
+
+
+def test_a_second_ctrl_c_says_how_many_rows_the_resume_took(tmp_path: Path) -> None:
+    """Only the resume took rows. None has a sink outcome to count in the audit yet."""
+    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db"), script="forked = False\n" + _RESUMED_BEFORE_THE_WRITE) as command:
+        command.until((tmp_path / "reached").exists, 60)
+        assert "Run INTERRUPTED: 0 rows processed | " in command.said
+        command.press(2, apart=0.5)
+        assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+        assert "Resume FAILED: 3 rows processed | " in command.said
+    assert waits._status(tmp_path) == [RunStatus.FAILED.value]
+
+
+def test_a_second_ctrl_c_on_resume_counts_a_fork_parent_only_once(tmp_path: Path) -> None:
+    """The resume processes the first row's children and two new rows from the snapshot."""
+    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db"), script="forked = True\n" + _RESUMED_BEFORE_THE_WRITE) as command:
+        command.until((tmp_path / "reached").exists, 60)
+        assert "Run INTERRUPTED: 1 rows processed | " in command.said
+        command.press(2, apart=0.5)
+        assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+        assert "Resume FAILED: 3 rows processed | " in command.said
+    assert waits._status(tmp_path) == [RunStatus.FAILED.value]
+
+
+@pytest.mark.parametrize("execute", [run_pipeline, resume_pipeline], ids=["run", "resume"])
+def test_a_failed_cleanup_names_the_interrupt_the_caller_receives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execute: Callable[..., Any]
+) -> None:
+    """Passing the wrapper to cleanup would log _RunFailedWithPartialResultError for a KeyboardInterrupt."""
+    env = _build_resumable(tmp_path, monkeypatch, _LIFT)
+    if execute is resume_pipeline:
+        _stop_before_the_second_row(env, monkeypatch)
+    interrupt = KeyboardInterrupt()
+
+    def interrupted(transform: ValueTransform, row: Any, ctx: Any) -> None:
+        raise interrupt
+
+    def failed_close(transform: ValueTransform) -> None:
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(ValueTransform, "process", interrupted)
+    monkeypatch.setattr(ValueTransform, "close", failed_close)
+    with structlog.testing.capture_logs() as logged, pytest.raises(KeyboardInterrupt) as raised:
+        execute(env)
+    assert raised.value is interrupt
+    assert [entry["pending_error_type"] for entry in logged if "pending_error_type" in entry] == ["KeyboardInterrupt"]
+
+
+#: The system keeps one signal of a kind that a process has not received yet. So the test sends the next one when the last has arrived.
+SAYS_WHAT_ARRIVES = """
+from elspeth.engine.orchestrator.shutdown import _ReceivedSignals
+
+decides = _ReceivedSignals._interrupts_the_process
+
+
+def telling(self, signum):
+    answer = decides(self, signum)
+    print("arrived", self._arrived, flush=True)
+    return answer
+
+
+_ReceivedSignals._interrupts_the_process = telling
+"""
+
+
+def three_ctrl_c_end_the_command(command: CommandThatWaits, holder: Holder, status: Callable[[], list[str]], *, apart: float) -> None:
+    for signals in (1, 2, 3):
+        command.press(1, apart=0)
+        command.until_said(f"arrived {signals}", 10)
+        time.sleep(apart if signals < 3 else 0)
+    assert command.process.wait(AT_ONCE) in {130, -signal.SIGINT}, command.said
+    assert not holder.release.is_set()
+    holder.end()
+    assert status() == [RunStatus.RUNNING.value], command.said
+
+
+#: All in one request for the lock, and the last one when the writes on the way out ask for it.
+APART = pytest.mark.parametrize("apart", [0.0, 0.05, 0.3, 1.0])
+#: Where the lock is taken: in a step of a row, or after the payload of a row was installed.
+WHERE = pytest.mark.parametrize("script", [_STOPPED_AT_THE_SECOND_ROW, _STOPPED_WITH_A_STAGED_PAYLOAD], ids=["step", "staged payload"])
+
+
+@APART
+@WHERE
+def test_a_third_ctrl_c_ends_the_command(tmp_path: Path, apart: float, script: str) -> None:
+    """With a lock that nobody releases. No signal records the run as failed."""
+    holder = _Holder(tmp_path / "landscape.db", at_most=200)
+    with CommandThatWaits(tmp_path, holder, script=SAYS_WHAT_ARRIVES + script) as command:
+        command.waits(lambda: "The run is waiting for the SQLite write lock" in command.said)
+        three_ctrl_c_end_the_command(command, holder, lambda: waits._status(tmp_path), apart=apart)

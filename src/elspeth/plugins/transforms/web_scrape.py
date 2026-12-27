@@ -30,6 +30,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.audited_url import QueryFieldJudge, fingerprint_url
 from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import (
     HTTPCallRequest,
@@ -74,15 +75,11 @@ from elspeth.core.security.web import (
 )
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.clients.deadline import http_deadline_scope
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    fingerprint_headers,
-    fingerprint_params,
-    fingerprint_url,
-    is_sensitive_query_param,
-)
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_params, row_url_fingerprint_refusal
 from elspeth.plugins.infrastructure.clients.http import (
     LOGICAL_URL_EXTENSION,
     AuditedHTTPClient,
+    HTTPRedirectFingerprintRefused,
     HTTPResponseBodyRefused,
     ResponseParse,
 )
@@ -419,9 +416,11 @@ class WebScrapeConfig(TransformDataConfig):
         duplicate_names = self.query.keys() & self.query_fields.keys()
         if duplicate_names:
             raise ValueError("query and query_fields repeat a parameter")
-        for name in self.query.keys() | self.query_fields.keys():
-            if not name or is_sensitive_query_param(name):
-                raise ValueError("query parameter must be nonempty and must not carry credentials")
+        judge = QueryFieldJudge.for_address(self.url or "")
+        # The row gives the value of a query_fields name, and the record of the request judges it.
+        for name, value in (*self.query.items(), *((name, "") for name in self.query_fields)):
+            if not name or judge.is_sensitive(name, value):
+                raise ValueError("query parameter must be nonempty and must not carry credentials; a fixed key belongs in url")
         for field_name in self.query_fields.values():
             if not field_name:
                 raise ValueError("query_fields row field names must not be empty")
@@ -907,9 +906,10 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     # node configuration. These two keys choose where fetched content is written.
     output_naming_config_keys = frozenset({"content_field", "fingerprint_field"})
     name = "web_scrape"
+    declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:92c01df1cc7d4dcb"
+    source_file_hash: str | None = "sha256:dd164d674b4212c3"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1415,6 +1415,10 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                         {"reason": "validation_failed", "error": f"query row field '{field_name}' must contain a string"}
                     )
                 request_params[name] = value
+        if self._url_field is not None or self._query_fields:
+            fingerprint_refusal = row_url_fingerprint_refusal(url, request_params)
+            if fingerprint_refusal is not None:
+                return TransformResult.error(fingerprint_refusal)
         if self._request_json_field is not None:
             values = row.to_dict()
             if self._request_json_field not in values:
@@ -1574,7 +1578,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                         force_fingerprint_names=audited_header_names
                         | (frozenset({self._auth_header[0].casefold()}) if self._auth_header is not None else frozenset()),
                     ),
-                    params=fingerprint_params(request_params) if request_params else None,
+                    params=fingerprint_params(request_params, request_url=url) if request_params else None,
                     json=request_json,
                     form=request_form,
                     multipart=request_multipart[1] if request_multipart is not None else None,
@@ -1607,7 +1611,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
             final_resolved_ip = _final_response_ip(response)
         except LimiterWaitExceeded as e:
             return TransformResult.error(e.to_transform_error_reason(), retryable=False)
-        except HTTPResponseBodyRefused as e:
+        except (HTTPResponseBodyRefused, HTTPRedirectFingerprintRefused) as e:
             return TransformResult.error(e.as_transform_reason())
         except WebScrapeError as e:
             if e.retryable and self._method == "GET":
@@ -1782,7 +1786,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                     final_resolved_ip = _final_response_ip(response)
             except LimiterWaitExceeded as exc:
                 return _page_error(exc.to_transform_error_reason(), pagination_pages)
-            except HTTPResponseBodyRefused as exc:
+            except (HTTPResponseBodyRefused, HTTPRedirectFingerprintRefused) as exc:
                 return _page_error(exc.as_transform_reason(), pagination_pages)
             except WebScrapeError as exc:
                 if time_limit.reached(pagination_pages):

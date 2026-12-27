@@ -1078,7 +1078,8 @@ async def test_structural_entry_selects_planner_or_ordinary_compose_loop(
         with engine.connect() as conn:
             assert conn.execute(select(composition_states_table)).all() == []
     else:
-        assert result is expected
+        assert result == expected
+        assert result.state is expected.state
         ordinary_loop.assert_awaited_once()
         assert provider_requests == []
     assert await sessions.list_composition_proposals(session.id) == []
@@ -1358,7 +1359,8 @@ async def test_planner_hatch_requires_empty_topology(
     else:
         ordinary_loop.assert_awaited_once()
         assert model_calls == []
-        assert result is ordinary_result
+        assert result == ordinary_result
+        assert result.state is ordinary_result.state
 
 
 @pytest.mark.asyncio

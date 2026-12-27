@@ -479,6 +479,8 @@ class RunAccounting(_StrictResponse):
     tokens: RunAccountingTokens
     routing: RunAccountingRouting
     collector_groups_failed: int = Field(default=0, ge=0)
+    # One sentence for each source that was not read to its end: which, why and where.
+    sources_cut_short: list[str] = Field(default_factory=list)
     integrity: RunAccountingIntegrity
 
     @model_validator(mode="after")
@@ -576,6 +578,8 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
             raise ValueError("status='completed' requires tokens.failed == 0")
         if accounting.collector_groups_failed != 0:
             raise ValueError("status='completed' requires collector_groups_failed == 0")
+        if accounting.sources_cut_short:
+            raise ValueError("status='completed' requires every source to have been read to its end")
         return
 
     if status == "completed_with_failures":
@@ -585,12 +589,17 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
         # Mirrors terminal_clean_indicator in contracts/run_result.py:
         # quarantine is a clean terminal outcome, so an all-quarantined run
         # (succeeded == 0) is legal COMPLETED_WITH_FAILURES, not FAILED.
+        if accounting.sources_cut_short and accounting.tokens.succeeded <= 0:
+            raise ValueError("status='completed_with_failures' requires tokens.succeeded > 0 if a source was not read to its end")
         if accounting.tokens.succeeded <= 0 and accounting.routing.quarantined <= 0:
             raise ValueError(
                 "status='completed_with_failures' requires a clean terminal indicator (tokens.succeeded > 0 or routing.quarantined > 0)"
             )
-        if accounting.tokens.failed <= 0 and accounting.collector_groups_failed <= 0:
-            raise ValueError("status='completed_with_failures' requires tokens.failed > 0 or collector_groups_failed > 0")
+        if accounting.tokens.failed <= 0 and accounting.collector_groups_failed <= 0 and not accounting.sources_cut_short:
+            raise ValueError(
+                "status='completed_with_failures' requires tokens.failed > 0, collector_groups_failed > 0 "
+                "or a source that was not read to its end"
+            )
         return
 
     if status == "failed":
@@ -606,6 +615,8 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
             raise ValueError(f"status='empty' requires accounting.tokens.emitted == 0, got {accounting.tokens.emitted}")
         if accounting.collector_groups_failed != 0:
             raise ValueError("status='empty' requires collector_groups_failed == 0")
+        if accounting.sources_cut_short:
+            raise ValueError("status='empty' requires every source to have been read to its end")
         return
 
     raise ValueError(f"Unknown status {status!r}")
@@ -660,6 +671,18 @@ class FailedData(_StrictResponse):
     status: Literal["failed"] = "failed"
     detail: str = Field(min_length=1)
     node_id: str | None
+
+
+class RunWaitingFrame(_StrictResponse):
+    """Says on a run's stream since when the run waits for the audit database, or with None that it does not.
+
+    No event of the run: it is not stored and has no sequence number. A new
+    listener gets the present value, so nothing is lost with a connection.
+    """
+
+    run_id: str
+    event_type: Literal["waiting"] = "waiting"
+    since: datetime | None
 
 
 class RunEvent(_StrictResponse):

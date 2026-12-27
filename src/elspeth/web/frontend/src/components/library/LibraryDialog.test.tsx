@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { parseResponse } from "@/api/client";
 import * as library from "@/api/library";
 import { useAuthStore } from "@/stores/authStore";
+import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { useMailboxStore } from "@/stores/mailboxStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import type { LibraryEntry } from "@/types/library";
@@ -112,6 +114,50 @@ describe("LibraryDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Publish for review" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Affected sources: invoices");
     expect(screen.getByRole("tab", { name: "Browse" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("shows the step and its file-backed option at the publish button", async () => {
+    roles("user");
+    useSessionStore.setState({ activeSessionId: "session-current", compositionState: {} as never });
+    const detail = "Library entries cannot include uploaded files. The prompt for query 2 in step 'rate' uses one. "
+      + "Write the content into the pipeline itself or remove the option or step, then publish again.";
+    api.publishLibraryEntry.mockImplementationOnce(() => parseResponse(new Response(JSON.stringify({ detail: {
+      error_type: "library_entry_needs_inline_text", detail, options: { "step:rate": ["queries[1].template"] },
+    } }), { status: 409, headers: { "Content-Type": "application/json" } })));
+    render(<LibraryDialog onClose={vi.fn()} />);
+    await userEvent.type(screen.getByLabelText("Title"), "Ratings");
+    const publish = screen.getByRole<HTMLButtonElement>("button", { name: "Publish for review" });
+    await userEvent.click(publish);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(detail);
+    expect(publish.form).toContainElement(alert);
+  });
+
+  it("names the open review and refreshes cards only for that refusal", async ({ onTestFinished }) => {
+    roles("user");
+    useSessionStore.setState({ activeSessionId: "session-current", compositionState: {} as never });
+    const refresh = vi.spyOn(useInterpretationEventsStore.getState(), "refreshInBackground").mockImplementation(() => {});
+    onTestFinished(() => refresh.mockRestore());
+    api.publishLibraryEntry.mockRejectedValueOnce({
+      status: 422,
+      error_type: "source_data_contract_analysis_limit_exceeded",
+      detail: "Source data-contract review analysis exceeds the bounded work limit. Nothing was published.",
+    }).mockRejectedValueOnce({
+      status: 422,
+      error_type: "interpretation_placeholder_unresolved",
+      detail: "Unresolved interpretation review(s) — source_data_contract review for source 'invoices': source_data_contract. Open the session in the composer and decide on the open cards there, then publish it again.",
+      placeholders: [],
+    });
+    render(<LibraryDialog onClose={vi.fn()} />);
+    await userEvent.type(screen.getByLabelText("Title"), "Invoice triage");
+    await userEvent.click(screen.getByRole("button", { name: "Publish for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nothing was published");
+    expect(refresh).not.toHaveBeenCalled();
+
+    await userEvent.click(screen.getByRole("button", { name: "Publish for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("source_data_contract review for source 'invoices'");
+    expect(screen.getByRole("alert")).toHaveTextContent("then publish it again");
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("session-current");
   });
 
   it("requires a reason for rejection and prevents self-curation", async () => {

@@ -53,6 +53,10 @@ _ORDERED_BRANCH_LABELS: Final[Mapping[str, str]] = MappingProxyType(
 _ORDERED_SOURCES_SCHEMA: Final = "composer.ordered-sources.v1"
 
 
+ORDERED_BRANCH_NODE_TYPES: Final = frozenset(_ORDERED_BRANCH_SCHEMAS)
+"""The node types whose branches are hashed in their declared order."""
+
+
 def _project_ordered_pairs(mapping: dict[str, JsonValue], schema: str) -> dict[str, JsonValue]:
     return {
         "schema": schema,

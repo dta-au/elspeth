@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import AsyncExitStack
 from copy import deepcopy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -25,7 +25,7 @@ from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.state import CompositionState, PipelineMetadata, serialize_stored_metadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, Lifecycle, SurfaceKey, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
@@ -73,6 +73,18 @@ class Checkpoint:
     status: str | None
     actor: str | None
     events: tuple[tuple[str, str, str], ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "head": self.head,
+            "version": self.version,
+            "metadata": serialize_stored_metadata(self.metadata),
+            "pending": self.pending,
+            "proposal_id": self.proposal_id,
+            "status": self.status,
+            "actor": self.actor,
+            "events": self.events,
+        }
 
 
 async def _checkpoint(sessions: SessionServiceImpl, sid: UUID) -> Checkpoint:
@@ -132,9 +144,9 @@ class ApprovalRun:
             {
                 "web": case_bytes(_TOOL, variant.ref.case_id, "test", (variant,)).decode(),
                 "preview": self.preview.updated_state.to_dict(),
-                "base": asdict(self.base),
-                "waiting": asdict(self.waiting),
-                "settled": asdict(self.settled),
+                "base": self.base.to_dict(),
+                "waiting": self.waiting.to_dict(),
+                "settled": self.settled.to_dict(),
                 "replay": self.replay.updated_state.to_dict() if self.replay is not None else None,
             },
             sort_keys=True,

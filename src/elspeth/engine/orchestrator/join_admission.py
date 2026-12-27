@@ -282,7 +282,7 @@ class JoinAdmissionService:
 
         factory = RecorderFactory(self._db, payload_store=None)
         # A joiner waits for a held lock as a run does. Ctrl-C ends the command, and nobody is admitted.
-        lock_waits = RunLockWaits(self._db.engine, stop=None)
+        lock_waits = RunLockWaits(self._db.engine, run_id=run_id, stop=None)
         lock_waits.start()
         try:
             token = repeat_while_held(

@@ -39,8 +39,12 @@ class TestAggregationFlushResult:
         assert combined.to_dict()["rows_coalesce_failed"] == 5
 
     def test_flush_carries_all_live_downstream_counters(self) -> None:
-        # Source iteration counts input rows. Collector verdicts are audit-only.
-        downstream = {field.name for field in fields(ExecutionCounters)} - {"rows_processed", "collector_groups_failed"}
+        # Source iteration counts input rows. Collector verdicts and the ends of the sources are audit-only.
+        downstream = {field.name for field in fields(ExecutionCounters)} - {
+            "rows_processed",
+            "collector_groups_failed",
+            "sources_cut_short",
+        }
         assert AggregationFlushResult().to_dict().keys() == downstream
 
     def test_all_fields_accessible_by_name(self) -> None:

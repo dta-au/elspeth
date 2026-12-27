@@ -6,13 +6,13 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts import TransformResult
+from elspeth.contracts import PipelineRow, TransformResult
 from elspeth.contracts.errors import TIER_1_ERRORS, PluginContractViolation
 from elspeth.contracts.evidence_excerpt import MAX_EVIDENCE_BYTES
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.engine.executors.evidence_limit import require_bounded_evidence
-from elspeth.plugins.transforms.safety_utils import unscanned_field_warnings
+from elspeth.plugins.transforms.safety_utils import unscanned_value_warning, value_text
 from elspeth.testing import make_row
 
 
@@ -26,6 +26,15 @@ class _Context:
 
 def _size(value: object) -> int:
     return len(canonical_json(value).encode())
+
+
+def _unscanned_warnings(row: PipelineRow) -> list[str]:
+    warnings: list[str] = []
+    for field_name in row:
+        warning = unscanned_value_warning(field_name, value_text(row[field_name]))
+        if warning is not None:
+            warnings.append(warning)
+    return warnings
 
 
 def _pad(value: dict[str, Any], holder: dict[str, Any], target: int, unit: str = "a") -> None:
@@ -116,7 +125,7 @@ def test_a_field_list_is_complete_only_for_fields_of_the_actual_rows(key: str) -
 
 def test_unscanned_field_warnings_are_complete_up_to_one_per_field() -> None:
     row = make_row(dict.fromkeys(_names(), 1))
-    warnings = unscanned_field_warnings("all", row)
+    warnings = _unscanned_warnings(row)
     assert len(warnings) == 1200 and _size(warnings) > MAX_EVIDENCE_BYTES
     _check(_success({"action": "validated", "validation_warnings": warnings}, row=row), row)
     with pytest.raises(PluginContractViolation):
@@ -136,7 +145,7 @@ def test_unscanned_field_warnings_are_complete_up_to_one_per_field() -> None:
 def test_a_field_name_that_contains_the_warning_text_is_still_matched() -> None:
     names = [f"{i} not scanned: ".ljust(1000, "x") for i in range(1200)]
     row = make_row(dict.fromkeys(names, 1))
-    _check(_success({"action": "validated", "validation_warnings": unscanned_field_warnings("all", row)}, row=row), row)
+    _check(_success({"action": "validated", "validation_warnings": _unscanned_warnings(row)}, row=row), row)
 
 
 def test_quarantine_positions_are_complete_only_within_the_batch() -> None:

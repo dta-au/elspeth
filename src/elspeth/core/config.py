@@ -18,8 +18,9 @@ residual mutability window is first-party in-process only.
 import ast
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Any, Literal, NewType
 from urllib.parse import urlparse
 
@@ -36,6 +37,7 @@ from elspeth.contracts.audit_export import (
     validate_content_namespace,
     validate_credential_free_identifier,
 )
+from elspeth.contracts.audited_url import NO_ADDRESS, AuditedURL, clean_url, fingerprint_of_field
 from elspeth.contracts.config.runtime import ResolvedServiceRateLimit
 from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
@@ -250,7 +252,7 @@ def _validate_node_name_chars(value: str, *, field_label: str) -> None:
     underscores, and hyphens. This prevents NUL injection, whitespace
     smuggling, unicode confusables, and SQL/shell metacharacters.
     """
-    if not _VALID_NODE_NAME_RE.match(value):
+    if not _VALID_NODE_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field_label} '{value}' contains invalid characters. "
             "Node names must start with a letter and contain only letters, digits, underscores, and hyphens."
@@ -277,7 +279,7 @@ def _validate_connection_name_chars(value: str, *, field_label: str) -> None:
     Connection names can start with a letter or digit and contain only
     letters, digits, underscores, and hyphens.
     """
-    if not _VALID_CONNECTION_NAME_RE.match(value):
+    if not _VALID_CONNECTION_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field_label} '{value}' contains invalid characters. "
             "Names must start with a letter or digit and contain only letters, digits, underscores, and hyphens."
@@ -3094,6 +3096,70 @@ def _sanitize_dsn_option_for_audit(
         options[redacted_name] = True
 
 
+# Each entry names the option that holds one web address whose query the plugin
+# accepts and records through the shared address cleaner.
+_WEB_ADDRESS_OPTIONS: Mapping[str, str] = MappingProxyType(
+    {"blob_fetch": "url", "dataverse": "environment_url", "llm": "endpoint", "web_scrape": "url"}
+)
+
+
+def _web_address(options: Mapping[str, object], plugin_name: str | None) -> tuple[str, str] | None:
+    """Return the option of a plugin that holds a web address, and the address, if it is set."""
+    if plugin_name is None or plugin_name not in _WEB_ADDRESS_OPTIONS:
+        return None
+    name = _WEB_ADDRESS_OPTIONS[plugin_name]
+    address = options[name] if name in options else None
+    return (name, address) if type(address) is str else None
+
+
+def recorded_web_address(options: Mapping[str, object], plugin_name: str) -> tuple[str, str] | None:
+    """Return the option of a recorded step that holds its web address, and the address as recorded."""
+    return _web_address(options, plugin_name)
+
+
+def recorded_credential(key: str, value: object) -> tuple[str, str | None] | None:
+    """Read one entry of a recorded step: the option whose credential it stands for, and its fingerprint if it has one.
+
+    None means that the entry stands for no credential.
+    """
+    if key == "url_password_redacted" and value is True:
+        return "url", None
+    if type(value) is not str:
+        return None
+    option = key.removesuffix("_fingerprint")
+    if option != key and is_secret_field(option):
+        return option.removesuffix("_password") if option == "url_password" else option, value
+    # Developer mode without a key records the option itself.
+    return (key, None) if is_secret_field(key) else None
+
+
+def _clean_web_address(address: str, instead: Callable[[str, str], str]) -> AuditedURL:
+    try:
+        return clean_url(address, instead, bounded=False)
+    except ValueError:
+        # Not an address that can be read. The plugin refuses it.
+        return NO_ADDRESS
+
+
+def _clean_web_address_for_audit(options: dict[str, object], *, plugin_name: str | None, fail_if_no_key: bool) -> None:
+    """Record the web address of a plugin in the form in which its requests are recorded."""
+    from elspeth.core.security import fingerprint_key_available
+
+    found = _web_address(options, plugin_name)
+    if found is None:
+        return
+    name, address = found
+    has_key = fingerprint_key_available()
+    cleaned = _clean_web_address(address, fingerprint_of_field if has_key else lambda _name, _value: "<redacted>")
+    if cleaned.withheld and not has_key and fail_if_no_key:
+        raise SecretFingerprintError(
+            f"The option '{name}' of plugin '{plugin_name}' has a part that can be a credential, but ELSPETH_FINGERPRINT_KEY "
+            "is not set. Either set the environment variable or use ELSPETH_ALLOW_RAW_SECRETS=true for development "
+            "(not recommended for production)."
+        )
+    options[name] = cleaned.value
+
+
 def sanitize_node_config_for_audit(
     config: Mapping[str, object],
     *,
@@ -3125,7 +3191,96 @@ def sanitize_node_config_for_audit(
             redacted_name="url_password_redacted",
             fail_if_no_key=not allow_raw,
         )
+    # The node of an aggregation or collector holds the options of its plugin one level down.
+    for options in (sanitized, sanitized["options"] if "options" in sanitized else None):
+        if type(options) is dict:
+            _clean_web_address_for_audit(options, plugin_name=plugin_name, fail_if_no_key=not allow_raw)
     return sanitized
+
+
+def _without_credentials(options: Mapping[str, object]) -> dict[str, object]:
+    """Replace the value of each secret field, whatever its type, by a marker that it is there."""
+
+    def cleaned(value: object) -> object:
+        if type(value) is dict:
+            return _without_credentials(value)
+        return [cleaned(item) for item in value] if type(value) is list else value
+
+    result: dict[str, object] = {}
+    for key, value in options.items():
+        if not is_secret_field(key) or value in (None, "", {}, []):
+            result[key] = cleaned(value)
+        else:
+            result[f"{key}_redacted"] = True
+    return result
+
+
+def _clean_addresses(result: dict[str, object], options: Mapping[str, object], *, plugin_name: str | None, fingerprint: bool) -> None:
+    """Clean each address in ``result`` that holds its credential.
+
+    The rest of the address stays: the host, the database and the user, or
+    the storage account.
+    """
+    from elspeth.contracts.azure_storage import storage_endpoint
+    from elspeth.contracts.database_url import DatabaseURLRejection
+    from elspeth.core.security import secret_fingerprint
+
+    if plugin_name == "database" and "url" in options:
+        url = options["url"]
+        if type(url) is str:
+            address, _password_fingerprint, had_password = _sanitize_dsn(url, fail_if_no_key=False)
+            if had_password or address in {reason.marker for reason in DatabaseURLRejection}:
+                result["url"] = address
+                if fingerprint:
+                    result["url_fingerprint"] = secret_fingerprint(url)
+                elif had_password:
+                    result["url_password_redacted"] = True
+    if plugin_name == "azure_blob" and "connection_string" in options:
+        connection_string = options["connection_string"]
+        if type(connection_string) is str:
+            result["connection_string_account"] = storage_endpoint(connection_string)
+    # The node of an aggregation or collector holds the options of its plugin one level down.
+    for place in (result, result["options"] if "options" in result else None):
+        if type(place) is dict:
+            found = _web_address(place, plugin_name)
+            if found is not None:
+                name, address = found
+                cleaned = _clean_web_address(address, lambda _name, _value: "<redacted>")
+                place[name] = cleaned.value
+                if fingerprint and cleaned.hidden:
+                    place[f"{name}_fingerprint"] = secret_fingerprint(address)
+
+
+def sink_effect_target_config(options: Mapping[str, object], *, plugin_name: str) -> dict[str, object]:
+    """Return the options of an output as the identity of its effects reads them.
+
+    The identity says which target a write belongs to. It reads neither a
+    credential nor its fingerprint, so it is the same under each fingerprint
+    key. The node of the output records the fingerprint.
+    """
+    result = _without_credentials(deep_thaw(options))
+    _clean_addresses(result, options, plugin_name=plugin_name, fingerprint=False)
+    return result
+
+
+def node_identity_config(config: Mapping[str, object], *, plugin_name: str | None) -> dict[str, object]:
+    """Return the config of a node as its id and the hashes of a run read it.
+
+    It reads each option as the node record reads it. In developer mode without
+    a fingerprint key, credential-named options remain in the identity, while a
+    database URL records only that its password is present; changing only that
+    password is therefore not noticed during resume.
+    """
+    from elspeth.core.security import fingerprint_key_available
+
+    has_key = fingerprint_key_available()
+    result = _recurse(deep_thaw(config), have_key=has_key, fail_if_no_key=False)
+    _clean_addresses(result, config, plugin_name=plugin_name, fingerprint=has_key)
+    return result
+
+
+def _plugin_of(component: Mapping[str, Any]) -> str | None:
+    return component["plugin"] if "plugin" in component else None
 
 
 def _fingerprint_config_for_audit(
@@ -3203,6 +3358,7 @@ def _fingerprint_config_for_audit(
                     source["options"],
                     fail_if_no_key=fail_if_no_key or ("plugin" in source and source["plugin"] == "power_automate"),
                 )
+                _clean_web_address_for_audit(source["options"], plugin_name=_plugin_of(source), fail_if_no_key=fail_if_no_key)
 
     # === Sink options ===
     if "sinks" in config and type(config["sinks"]) is dict:
@@ -3222,6 +3378,7 @@ def _fingerprint_config_for_audit(
                         redacted_name="url_password_redacted",
                         fail_if_no_key=fail_if_no_key,
                     )
+                _clean_web_address_for_audit(options, plugin_name=_plugin_of(sink), fail_if_no_key=fail_if_no_key)
                 sink["options"] = options
 
     # === Transform plugin options ===
@@ -3229,6 +3386,7 @@ def _fingerprint_config_for_audit(
         for plugin in config["transforms"]:
             if type(plugin) is dict and "options" in plugin and type(plugin["options"]) is dict:
                 plugin["options"] = _fingerprint_secrets(plugin["options"], fail_if_no_key=fail_if_no_key)
+                _clean_web_address_for_audit(plugin["options"], plugin_name=_plugin_of(plugin), fail_if_no_key=fail_if_no_key)
 
     # === Collector plugin options ===
     # Collectors reuse the batch-transform plugin contract, so their options
@@ -3237,12 +3395,14 @@ def _fingerprint_config_for_audit(
         for collector in config["collectors"]:
             if type(collector) is dict and "options" in collector and type(collector["options"]) is dict:
                 collector["options"] = _fingerprint_secrets(collector["options"], fail_if_no_key=fail_if_no_key)
+                _clean_web_address_for_audit(collector["options"], plugin_name=_plugin_of(collector), fail_if_no_key=fail_if_no_key)
 
     # === Aggregation options ===
     if "aggregations" in config and type(config["aggregations"]) is list:
         for agg in config["aggregations"]:
             if type(agg) is dict and "options" in agg and type(agg["options"]) is dict:
                 agg["options"] = _fingerprint_secrets(agg["options"], fail_if_no_key=fail_if_no_key)
+                _clean_web_address_for_audit(agg["options"], plugin_name=_plugin_of(agg), fail_if_no_key=fail_if_no_key)
 
     # === Telemetry exporter options ===
     if "telemetry" in config and type(config["telemetry"]) is dict:

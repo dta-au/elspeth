@@ -1,12 +1,11 @@
 // ============================================================================
-// AcknowledgementStack.tsx — decision-panel rows for LLM-authored
-// decisions awaiting acknowledgement.
+// AcknowledgementStack.tsx — decisions awaiting acknowledgement.
 //
 // Driven by the existing `pendingBySession[sessionId]`
 // projection; renders nothing when empty so the conversation is unobstructed
 // ("clear it to proceed").
 //
-//   * Header: "N decisions the LLM made — acknowledge each".
+//   * Header names the author only when known for the whole stack.
 //   * Cards ordered by pipeline step then created_at (stable).
 //   * ONE foot-of-stack session opt-out link (reuses the store's optOut
 //     action + the shared error mapping + the verbatim ConfirmDialog copy).
@@ -16,12 +15,13 @@
 // via `useInterpretationResolver` inside each AcknowledgementCard.
 // ============================================================================
 
-import { type JSX, useEffect, useMemo, useRef, useState } from "react";
+import { type JSX, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CompositionState } from "@/types/index";
 import type { InterpretationEvent } from "@/types/interpretation";
 import { Button } from "@/components/ui";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { AcknowledgementCard } from "./AcknowledgementCard";
+import { reviewAuthor } from "./promptTemplateDisplay";
 import { supportsAmendment } from "./acknowledgementLabels";
 import {
   buildStepOrder,
@@ -33,7 +33,7 @@ import {
   type DisplayedError,
 } from "@/hooks/useInterpretationResolver";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
-import { useSessionStore } from "@/stores/sessionStore";
+import { captureSessionPublicationGuard, useSessionStore } from "@/stores/sessionStore";
 
 /**
  * The single predicate that defines a "pending acknowledgement": a user-approved
@@ -111,6 +111,7 @@ export function AcknowledgementStack({
 }: AcknowledgementStackProps): JSX.Element | null {
   const compositionState = useSessionStore((s) => s.compositionState);
   const optOut = useInterpretationEventsStore((s) => s.optOut);
+  const optedOut = useInterpretationEventsStore((s) => s.optedOutBySession[sessionId] === true);
 
   const refreshPending = useInterpretationEventsStore((s) => s.refreshPending);
 
@@ -132,6 +133,19 @@ export function AcknowledgementStack({
   const [showOptOutConfirm, setShowOptOutConfirm] = useState(false);
   const [optOutInFlight, setOptOutInFlight] = useState(false);
   const [optOutError, setOptOutError] = useState<DisplayedError | null>(null);
+  const optOutRequest = useRef<symbol | null>(null);
+
+  useLayoutEffect(() => {
+    setShowOptOutConfirm(false);
+    setOptOutInFlight(false);
+    setOptOutError(null);
+  }, [sessionId, optedOut]);
+
+  // Reset on session change. Clearing the last card can unmount the stack
+  // before the successful request resumes.
+  useLayoutEffect(() => {
+    optOutRequest.current = null;
+  }, [sessionId]);
 
   // ── Focus restoration on per-card resolve ─────────────────────────────────
   //
@@ -171,16 +185,26 @@ export function AcknowledgementStack({
   }, [pending, focusTargetId]);
 
   async function handleConfirmOptOut(): Promise<void> {
+    const request = Symbol();
+    const isCurrent = captureSessionPublicationGuard(sessionId);
+    optOutRequest.current = request;
     setShowOptOutConfirm(false);
+    setOptOutError(null);
     setOptOutInFlight(true);
     try {
       await optOut(sessionId);
+      if (optOutRequest.current !== request) return;
       onResolved?.(null, null);
-      onFocusFallback?.();
+      if (isCurrent()) onFocusFallback?.();
     } catch (err) {
-      setOptOutError(describeError(err));
+      if (optOutRequest.current === request && !useInterpretationEventsStore.getState().optedOutBySession[sessionId]) {
+        setOptOutError(describeError(err));
+      }
     } finally {
-      setOptOutInFlight(false);
+      if (optOutRequest.current === request) {
+        optOutRequest.current = null;
+        setOptOutInFlight(false);
+      }
     }
   }
 
@@ -193,10 +217,11 @@ export function AcknowledgementStack({
   if (pending.length === 0) return noticeLine || null;
 
   const count = pending.length;
+  const attribution = pending.every((event) => reviewAuthor(event) === "llm") ? " the LLM made" : "";
   const headerText =
     count === 1
-      ? "1 decision the LLM made — acknowledge it"
-      : `${count} decisions the LLM made — acknowledge each`;
+      ? `1 decision${attribution} — acknowledge it`
+      : `${count} decisions${attribution} — acknowledge each`;
 
   return (
     <section
@@ -239,7 +264,8 @@ export function AcknowledgementStack({
         ))}
       </ul>
 
-      <div className="ack-stack-opt-out">
+      {!optedOut && (
+        <div className="ack-stack-opt-out">
           {optOutError !== null && (
             <div role="alert" className="ack-stack-error">
               <strong className="ack-stack-error-heading">
@@ -256,14 +282,17 @@ export function AcknowledgementStack({
           >
             Stop reviewing interpretations this session
           </Button>
-      </div>
+        </div>
+      )}
 
-      {showOptOutConfirm && (
+      {!optedOut && showOptOutConfirm && (
         <ConfirmDialog
           title="Stop reviewing interpretations"
           message={
             "For the rest of this session, I'll bake interpretations in " +
-            "automatically without asking you to review each one.  You can " +
+            "automatically without asking you to review each one.  I'll still " +
+            "ask about the identity of web requests, an LLM step without a " +
+            "prompt shield, and a prompt read from a file.  You can " +
             "audit what was baked from the session's audit-readiness panel."
           }
           confirmLabel="Stop reviewing for this session"

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from elspeth.contracts import Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
@@ -78,7 +78,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2f3095f1eb3f7b89"
+    source_file_hash: str | None = "sha256:0e2d1187e5ef3b5b"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
     idempotent = True
@@ -407,7 +407,8 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
             row = deep_thaw(member.row)
             if not isinstance(row, dict):
                 raise FrameworkBugError("power_automate_member_row_invalid")
-            self._divert_row(row, row_index=member.ordinal, reason=reason)
+            kind = OutputRefusalKind.SCHEMA if result.reason_code == "validation_failed" else OutputRefusalKind.REJECTED
+            self._divert_row(row, row_index=member.ordinal, reason=reason, kind=kind)
             evidence["diversion_attribution"] = [build_diversion_attribution(ordinal=member.ordinal, reason=reason).as_mapping()]
             return SinkEffectCommitResult(descriptor, evidence, (), (member.ordinal,))
         raise RuntimeError("power_automate_remote_outcome_unknown")

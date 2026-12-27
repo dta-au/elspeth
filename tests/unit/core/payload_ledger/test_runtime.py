@@ -533,7 +533,7 @@ class RuntimeCases:
         kinds = payload_audit_events_table.c.event_kind
         with ledger_db.connection() as conn:
             before = conn.scalars(select(kinds)).all()
-        with ExitStack() as stack, ThreadPoolExecutor(1) as pool, RunLockWaits(ledger_db.engine, stop=None).at_work():
+        with ExitStack() as stack, ThreadPoolExecutor(1) as pool, RunLockWaits(ledger_db.engine, run_id="a-run", stop=None).at_work():
             release = Event()
 
             def hold() -> None:

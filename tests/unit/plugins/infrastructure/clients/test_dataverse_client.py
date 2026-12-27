@@ -672,11 +672,40 @@ class TestSuccessfulResponses:
         assert [dict(r) for r in page.rows] == [{"id": 42, "name": "test"}]
 
     @pytest.mark.parametrize("status", [200, 204, 205])
-    def test_empty_success(self, client: DataverseClient, transport: MockTransport, status: int) -> None:
+    def test_empty_get_refused(
+        self, client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch, status: int
+    ) -> None:
+        url = f"{ENV_URL}/api/data/v9.2/accounts"
+        monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=lambda: None))
         transport.add_response(_make_empty_response(status))
-        page = client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
-        assert len(page.rows) == 0
-        assert page.more_records is None  # No body → no morerecords field
+        with member_call_timing() as measurements, pytest.raises(DataverseClientError) as raised:
+            client.get_page(url)
+
+        error = raised.value
+        assert error.retryable is False
+        assert error.error_category == "protocol_error"
+        assert error.status_code == status
+        assert f"HTTP {status}" in str(error) and "no body" in str(error)
+        assert error.request_url == url
+        assert error.request_headers == fingerprint_headers(client.get_auth_headers())
+        assert error.latency_ms is not None and error.limiter_wait_ms is not None
+        assert measurements.total == MemberCallTiming(error.latency_ms, error.limiter_wait_ms, (status,))
+        assert [request.method for request in transport.requests] == ["GET"]
+
+    @pytest.mark.parametrize("status", [204, 205])
+    def test_get_status_forbids_body_even_with_bytes(self, client: DataverseClient, transport: MockTransport, status: int) -> None:
+        transport.add_response(_make_json_response({"value": [{"name": "unread-record"}]}, status))
+        with pytest.raises(DataverseClientError) as raised:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert str(raised.value) == f"Dataverse GET returned HTTP {status} with no body"
+        assert raised.value.status_code == status and not raised.value.retryable
+
+    def test_whitespace_get_is_invalid_json(self, client: DataverseClient, transport: MockTransport) -> None:
+        transport.add_response(_make_text_response(" \t\r\n"))
+        with pytest.raises(DataverseClientError, match="Invalid JSON") as raised:
+            client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
+        assert raised.value.status_code == 200 and not raised.value.retryable
+        assert raised.value.error_category == "protocol_error"
 
     @pytest.mark.parametrize("charset", ["utf-8", "latin1"])
     @pytest.mark.parametrize("method", ["GET", "PATCH"])
@@ -946,6 +975,110 @@ def _fetchxml_paging_annotation(cookie: str) -> str:
     whose pagingcookie attribute holds the cookie URL-encoded twice."""
     twice = urllib.parse.quote(urllib.parse.quote(cookie, safe=""), safe="")
     return f'<cookie pagenumber="2" pagingcookie="{twice}" istracking="False" />'
+
+
+@pytest.mark.parametrize("status", [200, 204, 205])
+@pytest.mark.parametrize("paging", ["odata", "fetchxml", "probe"])
+def test_empty_second_get_refused(client: DataverseClient, transport: MockTransport, paging: str, status: int) -> None:
+    url = f"{ENV_URL}/api/data/v9.2/contacts"
+    first: dict[str, object] = {"value": [{"id": 1}]}
+    if paging == "odata":
+        first["@odata.nextLink"] = f"{url}?page=2"
+        pages = client.paginate_odata(url)
+    else:
+        if paging == "fetchxml":
+            first["@Microsoft.Dynamics.CRM.morerecords"] = True
+            first["@Microsoft.Dynamics.CRM.fetchxmlpagingcookie"] = _fetchxml_paging_annotation("<cookie/>")
+        pages = client.paginate_fetchxml("contacts", '<fetch count="1"><entity name="contact"/></fetch>')
+    transport.add_response(_make_json_response(first))
+    transport.add_response(_make_empty_response(status))
+
+    assert list(next(pages).rows) == [{"id": 1}]
+    with pytest.raises(DataverseClientError, match=f"HTTP {status} with no body") as raised:
+        next(pages)
+    error = raised.value
+    assert error.status_code == status and not error.retryable
+    assert error.error_category == "protocol_error" and error.latency_ms is not None
+    assert [request.method for request in transport.requests] == ["GET", "GET"]
+    second = transport.requests[1].url
+    assert error.request_url == f"{url}?{second.query.decode('ascii')}"
+    assert error.request_headers is not None and error.request_headers["Accept"] == "application/json"
+    if paging == "odata":
+        assert second.params["page"] == "2"
+    else:
+        fetch = ET.fromstring(second.params["fetchXml"])
+        assert fetch.attrib["page"] == "2"
+        assert ("paging-cookie" in fetch.attrib) == (paging == "fetchxml")
+
+
+@pytest.mark.parametrize(("paging", "number"), [("odata", 1), ("odata", 2), ("fetchxml", 1), ("fetchxml", 2), ("probe", 2)])
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param({"@odata.context": "x"}, id="context"),
+        pytest.param({"error": {"code": "0x1", "message": "busy"}}, id="error"),
+        pytest.param({"MARK-7k": 1, "error": {"code": "MARK-7e", "message": "MARK-7f"}}, id="marked"),
+    ],
+)
+def test_page_without_value(
+    client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch, paging: str, number: int, body: dict[str, object]
+) -> None:
+    url = f"{ENV_URL}/api/data/v9.2/contacts"
+    monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=lambda: None))
+    first: dict[str, object] = {"value": [{"id": 1}]}
+    if paging == "odata":
+        first["@odata.nextLink"] = f"{url}?page=2"
+        pages = client.paginate_odata(url, annotations=("OData.Community.Display.V1.FormattedValue",))
+    else:
+        if paging == "fetchxml":
+            first["@Microsoft.Dynamics.CRM.morerecords"] = True
+            first["@Microsoft.Dynamics.CRM.fetchxmlpagingcookie"] = _fetchxml_paging_annotation("<cookie/>")
+        pages = client.paginate_fetchxml("contacts", '<fetch count="1"><entity name="contact"/></fetch>')
+    if number == 2:
+        transport.add_response(_make_json_response(first))
+        assert list(next(pages).rows) == [{"id": 1}]
+    transport.add_response(_make_json_response(body))
+
+    with member_call_timing() as measurements, pytest.raises(DataverseClientError) as raised:
+        next(pages)
+    error = raised.value
+    assert error.retryable is False
+    assert error.error_category == "protocol_error"
+    assert error.status_code == 200
+    assert f"page {number} returned HTTP 200 without a 'value' array" in str(error)
+    for marker in ("MARK-7k", "MARK-7e", "MARK-7f"):
+        assert marker not in str(error) and marker not in repr(error.args)
+    assert error.latency_ms is not None and error.limiter_wait_ms is not None
+    assert measurements.total == MemberCallTiming(error.latency_ms, error.limiter_wait_ms, (200,))
+    assert [request.method for request in transport.requests] == ["GET"] * number
+    request = transport.requests[-1]
+    assert error.request_url == ENV_URL + request.url.raw_path.decode("ascii")
+    assert error.request_headers == fingerprint_headers({**client.get_auth_headers(), "Prefer": request.headers["Prefer"]})
+    if paging == "probe":
+        fetch = ET.fromstring(request.url.params["fetchXml"])
+        assert fetch.attrib["page"] == "2" and "paging-cookie" not in fetch.attrib
+
+
+def test_missing_value_stops_before_next_link(client: DataverseClient, transport: MockTransport) -> None:
+    url = f"{ENV_URL}/api/data/v9.2/contacts"
+    transport.add_response(_make_json_response({"@odata.nextLink": f"{url}?page=2"}))
+    transport.add_response(_make_json_response({"value": []}))
+    with pytest.raises(DataverseClientError, match=r"page 1.*without a 'value' array"):
+        list(client.paginate_odata(url))
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("paging", ["odata", "fetchxml"])
+@pytest.mark.parametrize("rows", [[], [{}]], ids=["empty-page", "empty-row"])
+def test_page_preserves_rows(client: DataverseClient, transport: MockTransport, paging: str, rows: list[dict[str, object]]) -> None:
+    transport.add_response(_make_json_response({"value": rows}))
+    if paging == "odata":
+        pages = client.paginate_odata(f"{ENV_URL}/api/data/v9.2/contacts")
+    else:
+        pages = client.paginate_fetchxml("contacts", '<fetch count="2"><entity name="contact"/></fetch>')
+    (page,) = pages
+    assert list(page.rows) == rows
 
 
 class TestPaginateFetchxml:
@@ -1290,14 +1423,16 @@ class TestConnectionErrors:
 class TestUpsert:
     """PATCH upsert operation."""
 
-    def test_upsert_204_no_content(self, client: DataverseClient, transport: MockTransport) -> None:
-        transport.add_response(_make_empty_response(204))
+    @pytest.mark.parametrize("status", [200, 204, 205])
+    def test_upsert_no_content(self, client: DataverseClient, transport: MockTransport, status: int) -> None:
+        transport.add_response(_make_empty_response(status))
         page = client.upsert(
             f"{ENV_URL}/api/data/v9.2/accounts(key=val)",
             {"name": "test"},
         )
         assert len(page.rows) == 0
-        assert page.status_code == 204
+        assert page.status_code == status
+        assert page.more_records is None
 
         # Verify it was a PATCH request
         assert transport.requests[0].method == "PATCH"
@@ -1530,7 +1665,7 @@ class TestBearerTokenFingerprinting:
     def test_request_headers_fingerprinted_on_204(self, transport: MockTransport, client: DataverseClient) -> None:
         """204 No Content path also fingerprints headers."""
         transport.add_response(_make_empty_response(204))
-        page = client.get_page(f"{ENV_URL}/api/data/v9.2/contacts")
+        page = client.upsert(f"{ENV_URL}/api/data/v9.2/contacts(42)", {"name": "test"})
 
         auth_value = page.request_headers.get("Authorization")
         if auth_value is not None:
@@ -1817,5 +1952,5 @@ class TestResponseHeaderFiltering:
                 headers={"Set-Cookie": "session=abc123"},
             )
         )
-        page = client.get_page(f"{ENV_URL}/api/data/v9.2/contacts")
+        page = client.upsert(f"{ENV_URL}/api/data/v9.2/contacts(42)", {"name": "test"})
         assert "set-cookie" not in {k.lower() for k in page.headers}

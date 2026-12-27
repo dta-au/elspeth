@@ -77,7 +77,12 @@ from scripts.cicd.runtime_rejection_parity import (
 # and the preview refuse them with outputs_share_write_target, but that is
 # Stage 2 coverage, not a mirror. Recorded for 0.8.22: composer Stage 1 mirror
 # of shared output targets; ratchet back to 12 when it lands.
-UNMIRRORED_CEILING = 13
+# 14: + builder.py::build_execution_graph.node_id. The collision of X and
+# X_fingerprint in a nested option (config.py::_recurse, already counted) now
+# also stops the graph build, so one gap has two sites. The web validation
+# refuses the draft and names the component; Stage 1 accepts it. One Stage 1
+# check of nested option names closes both; ratchet back to 12 when it lands.
+UNMIRRORED_CEILING = 14
 
 
 # --------------------------------------------------------------------------

@@ -38,6 +38,7 @@ from elspeth.web.sessions.converters import require_copyable_state
 from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.models import composition_states_table, interpretation_events_table
 from elspeth.web.sessions.pending_interpretation import (
+    StoredDraft,
     _refresh_resolved_prompt_template_review,
     _resolve_prompt_template_review,
     _surfacing_prompt_structure_hash,
@@ -99,8 +100,8 @@ _STALE_NOT_APPROVED = (
     "Otherwise upload the file again, ask the assistant to attach it to this step, and approve the review card that opens."
 )
 _STALE_REVIEW_DRIFTED = (
-    "This step's approved prompt review no longer matches its prompt, so the file cannot be saved here. "
-    "An administrator needs to look at this session."
+    "This step's prompt is not the one that was approved. "
+    "Reload the page so the step's review card appears, approve it, then edit the file."
 )
 
 
@@ -227,7 +228,9 @@ def create_prompt_text_router() -> APIRouter:
                 attested: dict[str, PromptReviewSnapshot | None] = {}
                 with blob_service._engine.connect() as conn:
                     for binding in bindings:
-                        if editor_save_settles_pending_card(conn, state=state, node_id=binding.node_id, field_path=binding.field_path):
+                        if editor_save_settles_pending_card(
+                            conn, state=state, node_id=binding.node_id, field_path=binding.field_path, text=body.content
+                        ):
                             attested[binding.node_id] = None
                         elif binding.node_id not in attested:
                             attested[binding.node_id] = assert_latest_prompt_file_approvals_attest_surface(
@@ -254,8 +257,8 @@ def create_prompt_text_router() -> APIRouter:
             except PromptFileReviewCardOwed as exc:
                 raise _prompt_save_refusal(409, "prompt_file_stale", _STALE_CARD_OWED) from exc
             except PromptFileApprovalStale as exc:
-                # A resolved review that drifted from its prompt is not reopened by
-                # any edit to the step: the message offers no recovery.
+                # An approval of another prompt counts as not given: its card
+                # opens on the next page load. A save never approves it.
                 drifted = not all(resolved_prompt_review_matches_anchor(state, affected_node_id=binding.node_id) for binding in bindings)
                 raise _prompt_save_refusal(409, "prompt_file_stale", _STALE_REVIEW_DRIFTED if drifted else _STALE_NOT_APPROVED) from exc
             if new_bytes == old_bytes:
@@ -314,18 +317,21 @@ def create_prompt_text_router() -> APIRouter:
                 if stored_hash != replacement.content_hash:
                     raise AuditIntegrityError("stored prompt bytes differ from replacement metadata")
                 now = datetime.now(UTC)
+                # Neither the file edit nor its review revalidates the pipeline.
+                edited = CompositionStateData(
+                    sources=state.sources,
+                    nodes=repin_prompt_bindings(state, bindings, stored_hash),
+                    edges=state.edges,
+                    outputs=state.outputs,
+                    metadata_=state.metadata_,
+                    is_valid=state.is_valid,
+                    validation_errors=state.validation_errors,
+                    composer_meta={**(state.composer_meta or {}), "validation_lane": "authoring_only"},
+                )
                 transaction.composition_states.append_state(
                     SessionCompositionStateCreation(
                         id=uuid4(),
-                        data=CompositionStateData(
-                            sources=state.sources,
-                            nodes=repin_prompt_bindings(state, bindings, stored_hash),
-                            edges=state.edges,
-                            outputs=state.outputs,
-                            metadata_=state.metadata_,
-                            is_valid=False,
-                            composer_meta=state.composer_meta,
-                        ),
+                        data=edited,
                         provenance="interpretation_resolve",
                         created_at=now,
                         derived_from_state_id=state.id,
@@ -403,7 +409,7 @@ def create_prompt_text_router() -> APIRouter:
                         if accepted_value is None:
                             raise PromptFileApprovalStale()
                         sources, nodes, _ = _resolve_prompt_template_review(
-                            latest_state,
+                            StoredDraft(latest_state),
                             event_id=pending_event.id,
                             affected_node_id=node_id,
                             user_term=pending_event.user_term,
@@ -414,15 +420,7 @@ def create_prompt_text_router() -> APIRouter:
                         transaction.composition_states.append_state(
                             SessionCompositionStateCreation(
                                 id=uuid4(),
-                                data=CompositionStateData(
-                                    sources=sources,
-                                    nodes=nodes,
-                                    edges=latest_state.edges,
-                                    outputs=latest_state.outputs,
-                                    metadata_=latest_state.metadata_,
-                                    is_valid=False,
-                                    composer_meta=latest_state.composer_meta,
-                                ),
+                                data=replace(edited, sources=sources, nodes=nodes),
                                 provenance="interpretation_resolve",
                                 created_at=now,
                                 derived_from_state_id=latest_state.id,
@@ -447,15 +445,7 @@ def create_prompt_text_router() -> APIRouter:
                             transaction.composition_states.append_state(
                                 SessionCompositionStateCreation(
                                     id=uuid4(),
-                                    data=CompositionStateData(
-                                        sources=latest_state.sources,
-                                        nodes=nodes,
-                                        edges=latest_state.edges,
-                                        outputs=latest_state.outputs,
-                                        metadata_=latest_state.metadata_,
-                                        is_valid=False,
-                                        composer_meta=latest_state.composer_meta,
-                                    ),
+                                    data=replace(edited, sources=latest_state.sources, nodes=nodes),
                                     provenance="interpretation_resolve",
                                     created_at=now,
                                     derived_from_state_id=latest_state.id,

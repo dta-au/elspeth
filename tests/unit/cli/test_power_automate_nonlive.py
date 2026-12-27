@@ -98,7 +98,7 @@ def archived_pipeline(tmp_path, monkeypatch):
         source_name="input",
         plugin_name="power_automate",
         config_hash=stable_hash(source.config),
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=token,
     )
     factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=token)

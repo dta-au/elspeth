@@ -190,6 +190,10 @@ own requirements, such as LLM `required_input_fields`. Build-time admission
 checks that upstream guarantees satisfy downstream requirements. Explicit
 fixed/flexible fields provide guarantees automatically.
 
+A row that lacks a guaranteed field costs that row, not the run: at a source it
+follows `on_validation_failure`, at a step `on_error`. An aggregation sends the
+whole batch to `on_error`.
+
 Treat `guaranteed_fields` as the complete stable field API, not a partial hint.
 For example, guaranteeing only `id` does not prove that a sink can require
 `colour`, even if the data also contains it. With no observed guarantees,

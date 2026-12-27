@@ -122,8 +122,9 @@ Preserve the old store and provision a new epoch-85 Sessions store.
 There is no migration.
 
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-It also refuses epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds.
-Preserve the old Landscape store and provision a new epoch-55 Landscape store.
+It also refuses epoch-52, epoch-53, epoch-54 and epoch-55 stores from earlier 0.8.21 builds.
+Preserve the old Landscape store and provision a new epoch-56 Landscape store.
+A source that was not read to its end is recorded as `cut_short` from epoch 56.
 Epoch 55 lets a run that is being prepared hold stored payloads while it makes progress.
 Epoch 54 records which decision routed a failed row to a sink.
 Epoch 53 introduced the payload ledger. Keep the old payload store with its

@@ -33,10 +33,14 @@ from elspeth.core import rate_limit
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape import database as landscape_database
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.files import MissingPayloadError, MissKind, PayloadObservation
+from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.web import app as app_module
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
+from elspeth.web.blobs.service import BlobServiceImpl, OutputStoreAway
+from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
 from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
@@ -487,6 +491,70 @@ async def test_a_run_that_completed_before_its_worker_failed_is_shown_completed_
         assert outputs.status_code == 200, outputs.text
         assert [Path(artifact["path_or_uri"]).name for artifact in outputs.json()["artifacts"]] == ["result.csv"]
         assert sorted(_output_ids(run)) == ["1", "2", "3"]
+
+
+@pytest.mark.integration
+@_bounded
+async def test_a_complete_run_whose_later_step_a_stop_cut_short_is_shown_completed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The server stops while a step after the recorded end waits for a lock: the next pass tells the page the run's own outcome."""
+    finished = RunCeremony.emit_run_finished
+    cut: list[str] = []
+
+    def cut_short(ceremony: RunCeremony, *, run_id: str, **options: Any) -> None:
+        finished(ceremony, run_id=run_id, **options)
+        cut.append(run_id)
+        raise LockWaitStopped("a stop ended the wait")
+
+    monkeypatch.setattr(RunCeremony, "emit_run_finished", cut_short)
+    with structlog.testing.capture_logs() as logs:
+        async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+            run.release.set()
+            await run.until(run.thread_has_left_the_run)
+            await run.until(lambda: not _lease_is_held(run))
+            assert cut == [run.run_id]
+            # The worker recorded no outcome of its own, neither cancelled nor failed.
+            assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "running", [])
+            assert run.output_finalisations == []
+
+            await _coordinator(run).recover()
+            await run.until(lambda: run.stored_terminal_events() != [])
+            assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("completed", "completed", ["completed"])
+            assert sorted(_output_ids(run)) == ["1", "2", "3"]
+    assert len(_told(logs, run, "run_stopped_while_waiting_for_a_lock")) == 1
+    assert _told(logs, run, "run_pipeline_failed") == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("last", [SessionStoreWaitEnded(), OutputStoreAway("away")], ids=lambda error: type(error).__name__)
+@_bounded
+async def test_a_cancelled_run_whose_last_look_at_its_storage_fails_is_shown_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, last: Exception
+) -> None:
+    """The measurement's error ends the worker, and the audit record says how the run ended. The page never says failed."""
+    look = BlobServiceImpl._reconcile_run_output_storage
+    async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
+        failed: list[str] = []
+
+        def last_look_fails_once(service: BlobServiceImpl, run_id: UUID, **options: Any) -> None:
+            # The first look was made before the run was held.
+            if not failed:
+                failed.append(str(run_id))
+                raise last
+            look(service, run_id, **options)
+
+        monkeypatch.setattr(BlobServiceImpl, "_reconcile_run_output_storage", last_look_fails_once)
+        requests = _early_requests(run, monkeypatch)
+        cancelled = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
+        assert cancelled.status_code == 200, cancelled.text
+        run.release.set()
+        await run.until(run.thread_has_left_the_run)
+        # No pass is driven from here: the worker asked the application's recovery task for one.
+        await run.until(lambda: run.stored_terminal_events() != [])
+
+        assert failed == [run.run_id]
+        assert run.run_id in requests
+        assert (run.audit_status(), run.stored_status(), run.stored_terminal_events()) == ("interrupted", "cancelled", ["cancelled"])
+        assert "failed" not in {status for status, _ in run.terminal_writes()}
 
 
 @pytest.mark.integration

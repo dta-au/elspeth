@@ -11,10 +11,10 @@ to a focused collaborator the driver delegates to.
 Deliberately left on the driver: ``restore_source_iteration_context`` (two-line
 node/operation identity restoration threaded through the hot loop and the
 finalizer) — moving it would only churn hot-path call sites without narrowing
-this recorder's single concern. All four run_source lifecycle records (LOADING
-at loop setup, then EXHAUSTED/INTERRUPTED/LOADED) route through
-``record_run_source_lifecycle`` so the schema-evidence argument assembly lives
-in exactly one place.
+this recorder's single concern. ``record_run_source_lifecycle`` records a source
+that is being read or was interrupted, ``record_source_end`` one that ended. The
+end takes a ``SourceEnd``, so an early stop cannot be recorded without its
+refusal. Both share the assembly of the schema evidence.
 """
 
 from __future__ import annotations
@@ -22,20 +22,23 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from elspeth.contracts.events import FieldResolutionApplied
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import stable_hash
+from elspeth.core.config import node_identity_config
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.ceremony import RunCeremony
+from elspeth.engine.orchestrator.source_stream import SourceEnd
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     from elspeth.contracts import SourceProtocol
     from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.source_end import SourceStop
     from elspeth.engine.orchestrator.source_replay import AuditedSource
 
 
@@ -152,13 +155,39 @@ class SourceLifecycleRecorder:
         source_id: NodeID,
         source_name: str,
         active_source: SourceProtocol,
-        lifecycle_state: RunSourceLifecycleState,
+        lifecycle_state: Literal[RunSourceLifecycleState.LOADING, RunSourceLifecycleState.INTERRUPTED],
         *,
         audited_source: AuditedSource | None = None,
         coordination_token: CoordinationToken,
     ) -> None:
-        """Record source lifecycle with the latest source schema evidence."""
+        """Record a source that has not ended, with the latest source schema evidence."""
+        self._record(factory, source_id, source_name, active_source, lifecycle_state, None, audited_source, coordination_token)
 
+    def record_source_end(
+        self,
+        factory: RecorderFactory,
+        source_id: NodeID,
+        source_name: str,
+        active_source: SourceProtocol,
+        end: SourceEnd,
+        *,
+        audited_source: AuditedSource | None = None,
+        coordination_token: CoordinationToken,
+    ) -> None:
+        """Record how a source ended, with the latest source schema evidence."""
+        self._record(factory, source_id, source_name, active_source, end.lifecycle_state, end.stop, audited_source, coordination_token)
+
+    def _record(
+        self,
+        factory: RecorderFactory,
+        source_id: NodeID,
+        source_name: str,
+        active_source: SourceProtocol,
+        lifecycle_state: RunSourceLifecycleState,
+        stop: SourceStop | None,
+        audited_source: AuditedSource | None,
+        coordination_token: CoordinationToken,
+    ) -> None:
         field_resolution = _source_field_resolution(active_source, audited_source)
         resolution_mapping: Mapping[str, str] | None = None
         normalization_version: str | None = None
@@ -169,7 +198,7 @@ class SourceLifecycleRecorder:
             source_node_id=source_id,
             source_name=source_name,
             plugin_name=active_source.name,
-            config_hash=stable_hash(active_source.config),
+            config_hash=stable_hash(node_identity_config(active_source.config, plugin_name=active_source.name)),
             source_schema_json=audited_source.source_schema_json
             if audited_source is not None
             else json.dumps(active_source.output_schema.model_json_schema()),
@@ -177,6 +206,7 @@ class SourceLifecycleRecorder:
             field_resolution_mapping=resolution_mapping,
             normalization_version=normalization_version,
             lifecycle_state=lifecycle_state,
+            cut_short_error_id=stop.error_id if stop is not None else None,
             coordination_token=coordination_token,
         )
         self._progress.note(coordination_token.run_id, source_name, lifecycle_state)

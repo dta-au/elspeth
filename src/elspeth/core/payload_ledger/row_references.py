@@ -85,9 +85,9 @@ class RowReferences:
         self._known.update(wanted)
 
     def _decided(self, publication_id: str) -> Mapping[str, DependencyFailure]:
-        """The refusals of this envelope. One that was published with a file keeps it when a later envelope finds the file late."""
+        """Keep a settled envelope's own associations across late files and refusals inherited from a later batch."""
         refused = {digest: refusal.failure for digest, refusal in self._refused.items()}
-        if not self._settled or DependencyFailure.NOT_YET_VISIBLE not in refused.values():
+        if not self._settled or not any(r.batch_output or r.failure is DependencyFailure.NOT_YET_VISIBLE for r in self._refused.values()):
             return refused
         with self._store.db.read_only_connection() as conn:
             published = set(conn.scalars(select(associations.c.sha256).where(associations.c.publication_id == publication_id)))
@@ -136,6 +136,13 @@ class RowReferences:
             self._known.difference_update(unreadable)
             self.load((manifest,))
 
+        def refuse_unregistered(accepted: DependencyManifest, digests: Collection[str]) -> bool:
+            unreadable = self._row_reads(accepted, dict.fromkeys(digests, DependencyFailure.UNREGISTERED_PAYLOAD))
+            if self._settled or unreadable is None:
+                return False
+            refuse(unreadable)
+            return True
+
         store.require_row_reads(manifest, owner_table=owner_table, refused=refused)
         if manifest.rejections and not self._settled:
             refuse({}, manifest.rejections)
@@ -149,6 +156,14 @@ class RowReferences:
             if not self._settled and (further := self._further_steps(manifest)):
                 refuse({}, further_steps=further)
             accepted = manifest.refuse(self._decided(publication_id))
+            if not self._settled:
+                row_digests = {
+                    digest
+                    for digest in accepted.digests
+                    if all(entry.kind in ROW_READ_KINDS for entry in accepted.entries if entry.sha256 == digest)
+                }
+                if (disallowed := store.disallowed_user_digests(row_digests)) and refuse_unregistered(accepted, disallowed):
+                    continue
             try:
                 return store.prepare(
                     tuple(sorted((*fields, *dependency_roles(accepted)), key=lambda role: (role.field_name, role.sha256))),
@@ -158,10 +173,8 @@ class RowReferences:
                     operation_id=operation_id,
                 )
             except PayloadUnregisteredError as exc:
-                unreadable = self._row_reads(accepted, dict.fromkeys(exc.digests, DependencyFailure.UNREGISTERED_PAYLOAD))
-                if self._settled or unreadable is None:
+                if not refuse_unregistered(accepted, exc.digests):
                     raise
-                refuse(unreadable)
             except PayloadUnavailableError as exc:
                 # The lookup waited as long as it may. Without an observation the storage failed, which is no fact about a row.
                 if self._settled or exc.observation is None:

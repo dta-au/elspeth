@@ -12,6 +12,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from types import MappingProxyType
@@ -32,11 +33,12 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SQLITE_CONNECT_PARAMS, SQLiteArguments, _scrub_database_query, require_sqlite_filename
 from elspeth.core.landscape.connection_keepalive import keep_connections_alive
-from elspeth.core.landscape.held_locks import HeldLockWait
+from elspeth.core.landscape.held_locks import HeldLockWait, report_ended_waits_as_stops
 from elspeth.core.landscape.journal import LandscapeJournal
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard
 from elspeth.core.landscape.refused_sessions import report_refused_sessions
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, metadata, schema_identity_table
+from elspeth.core.landscape.server_lock_waits import let_a_run_name_its_sessions
 from elspeth.core.landscape.transaction_ownership import install_transaction_ownership
 from elspeth.core.schema_identity import (
     SCHEMA_IDENTITY_TABLE_NAME,
@@ -400,6 +402,10 @@ def _held_lock_request_ms() -> int:
     return 500
 
 
+def _shorter_request_ms(own_limit_ms: Callable[[], int]) -> int:
+    return min(own_limit_ms(), _held_lock_request_ms())
+
+
 @contextmanager
 def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | None = None) -> Iterator[Connection]:
     """Drop-in replacement for ``engine.begin()`` that carries write intent.
@@ -431,12 +437,16 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
     told = False
     held = HeldLockWait(engine, "the SQLite write lock of the Landscape database")
     request_ms: Callable[[], int] | None = None
+    if held.asks_once and engine.dialect.name == "sqlite":
+        # A stopped run that gave up waiting writes its end soon or not at all.
+        request_ms = _held_lock_request_ms
+        if sqlite_busy_timeout_ms is not None:
+            sqlite_busy_timeout_ms = partial(_shorter_request_ms, sqlite_busy_timeout_ms)
     while True:
         with held.asking(), _maybe_serialize_shared_connection(engine), engine.connect() as conn:
             conn.execution_options(**{WRITE_INTENT_OPTION: True})
             if sqlite_busy_timeout_ms is not None:
-                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms):
-                    held.granted()
+                with _begin_sqlite_write(conn, sqlite_busy_timeout_ms), held.writing():
                     yield conn
                 return
             refusals = _sqlite_begin_refusals(conn)
@@ -467,8 +477,7 @@ def begin_write(engine: Engine, *, sqlite_busy_timeout_ms: Callable[[], int] | N
                     "or for storage that is slow to complete a commit, then resume the run."
                 )
                 raise
-            with transaction:
-                held.granted()
+            with transaction, held.writing():
                 yield conn
             return
 
@@ -606,6 +615,7 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("run_sources", "source_node_id"),
     ("run_sources", "source_name"),
     ("run_sources", "lifecycle_state"),
+    ("run_sources", "cut_short_error_id"),
     ("rows", "source_row_index"),
     ("rows", "ingest_sequence"),
     ("token_work_items", "work_item_id"),
@@ -806,6 +816,7 @@ _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLE
 # Use this only for exact single-column contracts. Run-scoped contracts belong in
 # _REQUIRED_COMPOSITE_FOREIGN_KEYS so stale single-column FKs cannot satisfy them.
 _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("run_sources", "cut_short_error_id", "validation_errors"),
     ("payload_namespaces", "store_id", "payload_store_identity"),
     ("payload_digests", "namespace", "payload_namespaces"),
     ("payload_adjacency", "namespace", "payload_namespaces"),
@@ -1222,6 +1233,7 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("run_web_plugin_policy", "ck_run_web_plugin_policy_schema_version"),
     ("run_web_plugin_policy", "ck_run_web_plugin_policy_admission_pair"),
     ("run_sources", "ck_run_sources_lifecycle_state"),
+    ("run_sources", "ck_run_sources_cut_short_error"),
     ("token_work_items", "ck_token_work_items_status"),
     ("token_work_items", "ck_token_work_items_lease_owner_required_when_leased"),
     ("token_work_items", "ck_token_work_items_pending_decision"),
@@ -1820,6 +1832,8 @@ class LandscapeDB:
         install_transaction_ownership(self._engine)
         report_refused_sessions(self._engine)
         keep_connections_alive(self._engine)
+        let_a_run_name_its_sessions(self._engine)
+        report_ended_waits_as_stops(self._engine)
         if self._passphrase is not None or self.connection_string.startswith("sqlite"):
             LandscapeDB._configure_sqlite(self._engine)
         if self._journal is not None:
@@ -2861,6 +2875,8 @@ class LandscapeDB:
             install_transaction_ownership(engine)
             report_refused_sessions(engine)
             keep_connections_alive(engine)
+            let_a_run_name_its_sessions(engine)
+            report_ended_waits_as_stops(engine)
             # SQLite-specific configuration
             if passphrase is not None or parsed.get_backend_name() == "sqlite":
                 cls._configure_sqlite(engine, read_only=read_only)

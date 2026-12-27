@@ -2350,6 +2350,8 @@ class TestRequiredControlAuthoringAids:
         # Each aid leads with the one instruction the refusal also renders.
         assert aids["prompt_shield"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.PROMPT_SHIELD)
         assert aids["content_safety"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.CONTENT_SAFETY)
+        # The selected shield takes a list of names only, so the aid names the way that works with one.
+        assert "declare every field the prompt reads and name those fields in the control" in aids["prompt_shield"]["rules"][0]
         assert aids["review_registry"]["registered_pipeline_decision_user_terms"] == sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS)
         assert "required_control_auto_wired" not in aids["review_registry"]["registered_pipeline_decision_user_terms"]
         # An aliased control is configured through its profile alone.
@@ -2841,6 +2843,14 @@ class TestRun2PackEdits:
         skill = load_skill("pipeline_composer")
         assert '"event_id": null' not in skill
         assert '"accepted_artifact_hash": null' not in skill
+
+    def test_skill_names_the_way_for_a_control_that_takes_a_list_of_names_only(self) -> None:
+        from elspeth.web.composer.skills import load_skill
+
+        skill = " ".join(load_skill("pipeline_composer").split())
+        assert (
+            "Where the control takes only a list of names, declare every field the prompt reads and name the same fields in the control."
+        ) in skill
 
 
 class TestRun3PackEdits:

@@ -6,12 +6,14 @@ Azure Blob sink and source, and the shared Azure auth config.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from elspeth.plugins.infrastructure.azure_auth import AzureAuthConfig
+from tests.helpers.source_rows import rows_until_cut_short
 
 _SAS_ACCOUNT_URL = "https://acct.blob.core.windows.net/?sv=2022-11-02&sig=SECRETSIG"
 
@@ -361,7 +363,7 @@ class TestFinding19AzureSourceCsvDecodesPerRecord:
     """#19: one undecodable CSV byte must quarantine its record, not the whole blob."""
 
     @staticmethod
-    def _load(blob: bytes, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    def _load(blob: bytes, monkeypatch: pytest.MonkeyPatch, read: Callable[..., list[Any]] = list) -> list[Any]:
         from elspeth.plugins.sources.azure_blob_source import AzureBlobSource
         from tests.fixtures.factories import make_operation_context
         from tests.unit.plugins.sources.test_azure_blob_source import _fake_blob_service
@@ -377,7 +379,7 @@ class TestFinding19AzureSourceCsvDecodesPerRecord:
         )
         service = _fake_blob_service(blob)
         monkeypatch.setattr(_PATCH_SERVICE_CLIENT, lambda _self: service)
-        return list(source.load(make_operation_context(plugin_name="azure_blob")))
+        return read(source.load(make_operation_context(plugin_name="azure_blob")))
 
     def test_bad_byte_quarantines_only_its_record(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rows = self._load(b"id,name\n1,a\n2,\xff\n3,c\n", monkeypatch)
@@ -389,7 +391,7 @@ class TestFinding19AzureSourceCsvDecodesPerRecord:
         assert quarantined["__raw_bytes_hex__"] == b"2,\xff".hex()
 
     def test_undecodable_header_still_quarantines_the_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        rows = self._load(b"\xff\xfe\n1,a\n", monkeypatch)
+        rows = self._load(b"\xff\xfe\n1,a\n", monkeypatch, rows_until_cut_short)
 
         assert len(rows) == 1
         assert rows[0].is_quarantined is True

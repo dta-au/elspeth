@@ -1433,8 +1433,8 @@ Six items. The lead's landing gates cover the whole tree on the merge
   [M 2026-11-22] Make sure lanes are not running the full test suite: they
   can run just the relevant tests, and then a full green run comes before
   the push.
-- A scoped set follows AGENTS.md § Gotchas (tests by reach, every whole-tree
-  gate whose inputs could change), plus ruff and mypy on changed files; the CI
+- A scoped set follows AGENTS.md § Test Verification Policy (tests by reach,
+  every whole-tree gate whose inputs could change), plus ruff and mypy on changed files; the CI
   static steps still run whole-tree, as CI runs them. State the selection and
   its exit codes in the HANDOFF.
 - [I 2026-12-14] Before its HANDOFF a lane runs its scoped tests, the
@@ -1474,7 +1474,8 @@ Six items. The lead's landing gates cover the whole tree on the merge
 - The pre-push set includes `tests/integration`, because CI's default
   selection does. When an integrator's "full run" lists its directories,
   check that it covers what CI's default selection covers.
-- No full-suite rerun on an already-gated identical tree: AGENTS.md § Gotchas.
+- No full-suite rerun on an already-gated identical tree: AGENTS.md § Test
+  Verification Policy.
 
 **Add these by name** (each was learned from a red that a green scoped run
 missed)

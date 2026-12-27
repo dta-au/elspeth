@@ -8,7 +8,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
-import { Button, Icon } from "@/components/ui";
+import { AlertBanner, Button, Icon } from "@/components/ui";
 import {
   createInterpretationResolutionHandler,
   useSessionStore,
@@ -52,7 +52,7 @@ import { ApprovalReadinessRow } from "@/components/workflow/ApprovalReadinessRow
 import { DecisionPanel, DecisionPanelLiveRegion } from "./DecisionPanel";
 import { projectDecisionRows } from "./decisionPanelRows";
 import { useExecutionStore } from "@/stores/executionStore";
-import { applySuggestionPrompt, askAboutBlockerDraft, repairGraphPrompt } from "@/lib/suggestionPrompts";
+import { applySuggestionPrompt, askAboutBlockerDraft, editInlineSourcePrompt, repairGraphPrompt } from "@/lib/suggestionPrompts";
 import { dispatchArtifactViewIntent } from "@/lib/composer-events";
 import {
   COMPOSE_LOADING_SESSION_MESSAGE,
@@ -319,6 +319,10 @@ export function ChatPanelContent({
   const reviewEventsLoaded = useInterpretationEventsStore((state) =>
     activeSessionId !== null && state.pendingBySession[activeSessionId] !== undefined,
   );
+  const decisionsFailed = useInterpretationEventsStore((state) =>
+    activeSessionId !== null && state.refreshFailedBySession[activeSessionId],
+  );
+  const retryDecisions = useInterpretationEventsStore((state) => state.refreshInBackground);
   const pendingReviewCreatedAt = useMemo(
     () => reviewEventsLoaded
       ? pendingAcknowledgementEvents.map((event) => event.created_at)
@@ -943,7 +947,9 @@ export function ChatPanelContent({
    * "Edit the list" handler (Phase 5a Task 3 v1).
    *
    * v1 emits a conversational instruction to the composer LLM, pre-loaded
-   * with the current preview so the user can amend in the chat textarea.
+   * with the current preview so the user can amend in the chat textarea. The
+   * LLM writes the whole file anew, so the message says when the preview is
+   * only a part and asks for the file to be read to its end first.
    * This is the minimal viable path: the composer's `set_pipeline` tool
    * accepts an `inline_blob.content` re-write, so an LLM-mediated edit goes
    * through the existing proposal-approval pipeline (same audit-event
@@ -963,12 +969,7 @@ export function ChatPanelContent({
         .filter(([, source]) => readSourceBlobRef(source) === summary.blobId)
         .map(([name]) => name);
       if (sourceNames.length === 0) return;
-      const prompt =
-        `I'd like to edit the inline source "${summary.filename}". ` +
-        `Pipeline source names: ${sourceNames.join(", ")}. Blob ID: ${summary.blobId}. ` +
-        `Current contents:\n\n${summary.contentPreview}\n\n` +
-        `Please update it per the changes I describe in my next message.`;
-      sendMessage(prompt);
+      sendMessage(editInlineSourcePrompt(summary, sourceNames));
     },
     [sendMessage, compositionState],
   );
@@ -1042,6 +1043,13 @@ export function ChatPanelContent({
     ) : null;
   const decisionPanel = (
     <>
+      {decisionsFailed && (
+        <AlertBanner action={
+          <Button onClick={() => retryDecisions(activeSessionId)}>Retry loading decisions</Button>
+        }>
+          We couldn't load your open decisions.
+        </AlertBanner>
+      )}
       <DecisionPanel
         rows={decisionRows.rows}
         blockedVerbs={decisionRows.blockedVerbs}

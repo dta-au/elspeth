@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   deriveInlineSourceRowCount,
@@ -96,6 +97,7 @@ describe("inlineSourceStore", () => {
       filename: "chat.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://example.com",
+      previewCut: null,
       rowCount: 1,
       contentHash: "abc123",
       provenance: "verbatim",
@@ -111,6 +113,7 @@ describe("inlineSourceStore", () => {
       filename: "clear.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://example.com",
+      previewCut: null,
       rowCount: 1,
       contentHash: "deadbeef01",
       provenance: "verbatim",
@@ -125,6 +128,7 @@ describe("inlineSourceStore", () => {
       filename: "verbatim.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://gov.au",
+      previewCut: null,
       rowCount: 1,
       contentHash: "aabbcc0011",
       provenance: "verbatim",
@@ -134,6 +138,7 @@ describe("inlineSourceStore", () => {
       filename: "llm-gen.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://a.gov\nhttps://b.gov",
+      previewCut: null,
       rowCount: 2,
       contentHash: "112233aabb",
       provenance: "llm-generated",
@@ -144,6 +149,34 @@ describe("inlineSourceStore", () => {
 });
 
 describe("projectInlineSourceSummary", () => {
+  it.each([
+    ["a whole file", "x".repeat(1024), "x".repeat(1024), null],
+    ["one character more", "x".repeat(1025), "x".repeat(1024), { shownChars: 1024, totalChars: 1025 }],
+    ["an emoji at the end of the part shown", `${"x".repeat(1023)}\u{1F600}y`, `${"x".repeat(1023)}\u{1F600}`,
+      { shownChars: 1024, totalChars: 1025 }],
+    // get_blob_content counts a leading byte order mark as a character; the page does not show it.
+    ["a whole file with a byte order mark", `\uFEFF${"x".repeat(1023)}`, "x".repeat(1023), null],
+    ["a cut file with a byte order mark", `\uFEFF${"x".repeat(1024)}`, "x".repeat(1023), { shownChars: 1024, totalChars: 1025 }],
+  ])("records what the preview leaves out: %s", async (_case, text, contentPreview, previewCut) => {
+    const bytes = new TextEncoder().encode(text);
+    const summary = await projectInlineSourceSummary({
+      metadata: makeBlobMetadata({ content_hash: createHash("sha256").update(bytes).digest("hex"), size_bytes: bytes.length }),
+      contentBytes: await new Response(bytes).arrayBuffer(),
+      toProvenance,
+    });
+    expect(summary).toMatchObject({ contentPreview, previewCut });
+  });
+
+  it("counts the rows below a quoted header with a line break after a byte order mark", async () => {
+    const bytes = new TextEncoder().encode('\uFEFF"item\nname",units\noak bench,3\n');
+    const summary = await projectInlineSourceSummary({
+      metadata: makeBlobMetadata({ content_hash: createHash("sha256").update(bytes).digest("hex"), size_bytes: bytes.length }),
+      contentBytes: await new Response(bytes).arrayBuffer(),
+      toProvenance,
+    });
+    expect(summary.rowCount).toBe(1);
+  });
+
   it("refuses malformed MIME metadata instead of storing a confident projection", async () => {
     await expect(
       projectInlineSourceSummary({

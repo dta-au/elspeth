@@ -20,8 +20,11 @@ separate, auditable setting; no such setting is implied by `verify`.
 The source run is opened read-only before any plugin lifecycle hook or
 external effect. It must exist in the selected Landscape and have status
 `completed`, `completed_with_failures`, or `empty`. A run with failures is
-admitted only when every source was exhausted and its rows, quarantine
-decisions, and required call evidence are complete. Interrupted runs are
+admitted only when every source ended, either `exhausted` or `cut_short`, and
+its rows, quarantine decisions, and required call evidence are complete. If a
+source of the recorded run was not read to its end, replay stops at the same
+place for the same reason, and verify reports a source that ends otherwise.
+Interrupted runs are
 refused. A missing or purged payload, invalid hash,
 ambiguous call, or changed graph/plugin implementation is a refusal, never a
 reason to fall through to a live call. The mode and source run ID are recorded

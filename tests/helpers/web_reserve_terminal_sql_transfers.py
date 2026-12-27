@@ -20,11 +20,18 @@ COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
     TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
-    COMPLETE: "4947b18fec56b611b18c552727355de19b281da98f24f27f207e109f27cddd0a",
+    COMPLETE: "deb4e5322cb0c8ca9370073946ea2fb9e19286676a745696773099fe32d42637",
     FAIL: "2e35cdd2fb84d6663d9a376cdb46849f9e4838c5692c7c13b0ebc7a90237e1fc",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
-NAMESPACE_GRAMMAR = "a7191d8835bc091d6cd19d4cd9f72c21cc390cb1dd438a2014a38628445386d8"
+# _effective_gates_meta_of_head: two reads on the caller's connection, under the
+# caller's lock; it writes nothing and an unreadable review ends the batch.
+# _with_owed_decisions_of_head: one read of the head's metadata on the caller's
+# connection, under the caller's lock; it writes nothing, and a head without
+# readable metadata leaves the picked draft as it is.
+# _listed_session: the condition of list_sessions as a function; it executes nothing.
+# list_user_blob_content_hashes: one read on its own connection; it writes nothing.
+NAMESPACE_GRAMMAR = "b537cec1aef9ec1c58f50ecade68d27baba5e3e83e8e3ae49ded981233430b81"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

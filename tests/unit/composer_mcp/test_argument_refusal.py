@@ -26,9 +26,17 @@ async def _capture(tmp_path: Path, name: str, arguments: dict[str, object]) -> t
     saved = session.read_bytes()
     result = await _call_handler(handlers, name, arguments)
     assert result.root.isError is True
-    (sidecar,) = tmp_path.glob("*.events.jsonl")
+    sidecar = session.with_suffix(".events.jsonl")
     verify_events_sidecar_integrity(sidecar)
-    initial, row = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+    if name in ("load_session", "new_session"):
+        initial = json.loads(sidecar.read_text())
+        unsaved = tmp_path / "sessionless.events.jsonl"
+        verify_events_sidecar_integrity(unsaved)
+        row = json.loads(unsaved.read_text())
+        assert set(tmp_path.glob("*.events.jsonl")) == {sidecar, unsaved}
+    else:
+        assert list(tmp_path.glob("*.events.jsonl")) == [sidecar]
+        initial, row = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
     assert initial["tool_name"] == "new_session" and initial["status"] == "success"
     assert row["tool_name"] == name and row["version_before"] == before["version"]
     assert list(tmp_path.glob("*.json")) == [session] and session.read_bytes() == saved

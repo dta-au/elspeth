@@ -32,7 +32,7 @@ from elspeth.contracts.declaration_contracts import (
     DispatchSite,
     registered_declaration_contracts_for_site,
 )
-from elspeth.contracts.diversion import RowDiversion
+from elspeth.contracts.diversion import OutputRefusalKind, RowDiversion
 from elspeth.contracts.enums import NodeStateStatus, NodeType, RoutingMode, RunMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -76,6 +76,7 @@ from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
 from elspeth.core.canonical import normalize_for_canonical
 from elspeth.core.clock import Clock
+from elspeth.core.config import sink_effect_target_config
 from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
@@ -95,6 +96,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectExecutionSeam,
     _SinkEffectAdapter,
 )
+from elspeth.engine.executors.sink_refusal import refusal_context, schema_refusal, verify_recorded_refusal
 from elspeth.engine.executors.sink_required_fields import _format_optional_missing_fields_context
 from elspeth.engine.spans import SpanFactory
 
@@ -208,16 +210,27 @@ class _MemberDiversion:
     reason: str
     reason_hash: str
     error_hash: str
+    kind: OutputRefusalKind
+    type_fields: tuple[str, ...] = ()
     # Set when the sink never saw the row, because a field it requires is missing.
     missing_fields: SinkRequiredFieldsViolation | None = None
 
     @classmethod
-    def before_the_sink(cls, reason: str, *, missing_fields: SinkRequiredFieldsViolation | None = None) -> _MemberDiversion:
+    def before_the_sink(
+        cls,
+        reason: str,
+        *,
+        kind: OutputRefusalKind,
+        type_fields: tuple[str, ...] = (),
+        missing_fields: SinkRequiredFieldsViolation | None = None,
+    ) -> _MemberDiversion:
         """A refusal by what the sink declares. ``reason`` names no row or token, so equal refusals have equal hashes."""
         return cls(
             reason=reason,
             reason_hash=stable_hash({"diversion_reason": reason}),
             error_hash=compute_error_hash(reason),
+            kind=kind,
+            type_fields=type_fields,
             missing_fields=missing_fields,
         )
 
@@ -763,6 +776,7 @@ class SinkExecutor:
                         return _RowCheck({}, violation)
                     refused[token.token_id] = _MemberDiversion.before_the_sink(
                         f"Output '{sink_name}' does not take this row: it lacks the required field(s) {', '.join(sorted(missing))}",
+                        kind=OutputRefusalKind.MISSING_FIELD,
                         missing_fields=violation,
                     )
                     continue
@@ -772,8 +786,11 @@ class SinkExecutor:
                 try:
                     sink.input_schema.model_validate(row)
                 except ValidationError as exc:
+                    kind, type_fields = schema_refusal(exc, sink.input_schema)
                     refused[token.token_id] = _MemberDiversion.before_the_sink(
-                        f"Output '{sink_name}' does not take this row: {safe_validation_error_text(exc, sink.input_schema)}"
+                        f"Output '{sink_name}' does not take this row: {safe_validation_error_text(exc, sink.input_schema)}",
+                        kind=kind,
+                        type_fields=type_fields,
                     )
         return _RowCheck(refused)
 
@@ -1144,7 +1161,6 @@ class SinkExecutor:
             )
         candidates = tuple(candidates_list)
         members = resolve_sink_effect_members(self._factory, candidates)  # type: ignore[arg-type]
-        target_config = dict(sink.config)
         config_hash, requested_target_hash = compute_pipeline_effect_request_hashes(
             run_id=self._run_id,
             sink_node_id=sink_node_id,
@@ -1154,7 +1170,7 @@ class SinkExecutor:
                 "sink_name": sink_name,
                 "sink_type": f"{type(sink).__module__}.{type(sink).__qualname__}",
             },
-            target_config=target_config,
+            target_config=sink_effect_target_config(sink.config, plugin_name=sink.name),
             members=members,
         )
         reservation = SinkEffectReservationRequest(
@@ -1242,11 +1258,18 @@ class SinkExecutor:
             if token.token_id not in partition.diversion_by_token:
                 continue
             diversion = partition.diversion_by_token[token.token_id]
-            reason = diversion.reason
             if refusals is not None and refusals[token.token_id].reason_hash == diversion.reason_hash:
                 # The same check gives the same words again after a cut.
-                reason = refusals[token.token_id].reason
-            diversions.append(RowDiversion(row_index=index, reason=reason, row_data=token.row_data.to_dict()))
+                diversion = refusals[token.token_id]
+            diversions.append(
+                RowDiversion(
+                    row_index=index,
+                    reason=diversion.reason,
+                    row_data=token.row_data.to_dict(),
+                    kind=diversion.kind,
+                    type_fields=diversion.type_fields,
+                )
+            )
             diversion_error_hashes[index] = diversion.error_hash
             diversion_reason_hashes[index] = diversion.reason_hash
         return _EffectPrimaryWrite(
@@ -1362,13 +1385,16 @@ class SinkExecutor:
             _effect_id, ordinal = diverted_key
             reason_hash, error_hash = attribution_by_key[diverted_key]
             if ordinal in returned_by_ordinal:
-                reason = returned_by_ordinal[ordinal].reason
+                returned = returned_by_ordinal[ordinal]
+                reason = returned.reason
+                kind, type_fields = returned.kind, returned.type_fields
                 if stable_hash({"diversion_reason": reason}) != reason_hash or compute_error_hash(reason) != error_hash:
                     raise AuditIntegrityError("live reason disagrees with durable attribution")
             else:
                 reason = f"effect-diversion:{reason_hash}"
+                kind, type_fields = OutputRefusalKind.REJECTED, ()
             diversion_by_token[durable_by_key[diverted_key].token_id] = _MemberDiversion(
-                reason=reason, reason_hash=reason_hash, error_hash=error_hash
+                reason=reason, reason_hash=reason_hash, error_hash=error_hash, kind=kind, type_fields=type_fields
             )
         return _DurablePartition(
             effect_id_by_token={member.token_id: member.effect_id for member in durable_members},
@@ -1539,9 +1565,10 @@ class SinkExecutor:
         """
         if self._factory is None:
             raise OrchestrationInvariantError("linked failsink effects require an owning factory")
-        for _token, index, primary_state in primary_divert_states:
+        for token, index, primary_state in primary_divert_states:
             current = self._execution.get_node_state(primary_state.state_id)
             reason_hash = diversion_reason_hashes[index]
+            diversion = diversion_by_index[index]
             reason: SinkDiversionReason = {"diversion_reason": f"effect-diversion:{reason_hash}"}
             if isinstance(current, NodeStateOpen):
                 # A cut can fall between the two records. The same route is not recorded twice.
@@ -1572,7 +1599,7 @@ class SinkExecutor:
                         ),
                         exception_type="SinkDiversion",
                         phase="write",
-                        context={"diversion_reason_hash": reason_hash},
+                        context=refusal_context(token, reason_hash, diversion.kind, diversion.type_fields),
                     ),
                 )
             elif isinstance(current, NodeStateFailed):
@@ -1580,8 +1607,7 @@ class SinkExecutor:
                 if len(events) != 1 or events[0].edge_id != failsink_edge_id or events[0].mode is not RoutingMode.DIVERT:
                     raise AuditIntegrityError("a refused row has divergent primary routing evidence")
                 recorded = {} if current.error_json is None else read_node_error(current.error_json)
-                if "context" not in recorded or recorded["context"] != {"diversion_reason_hash": reason_hash}:
-                    raise AuditIntegrityError("a refused row's recorded reason disagrees with the output's write result")
+                verify_recorded_refusal(recorded, reason_hash, diversion.kind)
             else:
                 raise AuditIntegrityError("a refused row's primary anchor is not OPEN or FAILED")
 
@@ -1591,7 +1617,13 @@ class SinkExecutor:
         sink._reset_diversion_log()
         sink._log_diversions(
             [
-                RowDiversion(row_index=index, reason=refused[token.token_id].reason, row_data=row)
+                RowDiversion(
+                    row_index=index,
+                    reason=refused[token.token_id].reason,
+                    row_data=row,
+                    kind=refused[token.token_id].kind,
+                    type_fields=refused[token.token_id].type_fields,
+                )
                 for index, (token, row) in enumerate(rows)
                 if token.token_id in refused
             ]
@@ -1756,7 +1788,7 @@ class SinkExecutor:
                 "sink_name": failsink_name,
                 "sink_type": f"{type(failsink).__module__}.{type(failsink).__qualname__}",
             },
-            target_config=dict(failsink.config),
+            target_config=sink_effect_target_config(failsink.config, plugin_name=failsink.name),
             members=members,
         )
         reservation = SinkEffectReservationRequest(
@@ -1876,7 +1908,7 @@ class SinkExecutor:
                 phase="write",
                 context={
                     **({} if diversion.missing_fields is None else diversion.missing_fields.to_audit_dict()),
-                    "diversion_reason_hash": diversion.reason_hash,
+                    **refusal_context(token, diversion.reason_hash, diversion.kind, diversion.type_fields),
                 },
             )
             current = self._execution.get_node_state(state.state_id)
@@ -2217,6 +2249,8 @@ class SinkExecutor:
                                 reason=diversion_by_index[index].reason,
                                 reason_hash=effect_write.diversion_reason_hashes[index],
                                 error_hash=effect_write.diversion_error_hashes[index],
+                                kind=diversion_by_index[index].kind,
+                                type_fields=diversion_by_index[index].type_fields,
                             ),
                         )
                         for token, index, state in primary_divert_states

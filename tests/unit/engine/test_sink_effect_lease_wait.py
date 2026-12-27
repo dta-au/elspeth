@@ -965,6 +965,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
         generation: int,
         ttl: timedelta,
         coordination_token: CoordinationToken,
+        retry: bool,
     ) -> SinkEffectLease:
         lease = original_heartbeat(
             effect_id,
@@ -972,6 +973,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
             generation=generation,
             ttl=ttl,
             coordination_token=coordination_token,
+            retry=retry,
         )
         if commit_entered.is_set() and owner == "lease-holder":
             heartbeat_observed.set()

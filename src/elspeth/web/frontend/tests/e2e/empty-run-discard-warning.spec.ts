@@ -136,7 +136,7 @@ test.describe("empty run discard visibility", () => {
         });
         await expect(warning).toBeVisible();
         await expect(warning).toContainText("source_csv_upload");
-        await expect(warning).toContainText("Run terminated empty");
+        await expect(warning).toContainText(/^Pipeline completed — no rows processed\./);
         // The RECORDED reason (already boundary-scrubbed server-side), not
         // the old generic "Common causes" guess with its false "view
         // diagnostics" pointer.

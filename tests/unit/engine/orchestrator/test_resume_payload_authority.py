@@ -46,7 +46,7 @@ def _interrupt(db: LandscapeDB, manager: CheckpointManager, run_id: str) -> Resu
         source_name="primary",
         plugin_name="source",
         config_hash="a" * 64,
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         source_schema_json='{"title":"Primary"}',
         schema_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
         coordination_token=token,

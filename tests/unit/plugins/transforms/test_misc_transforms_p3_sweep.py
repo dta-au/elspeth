@@ -66,19 +66,19 @@ class TestKeywordFilterSingleStringFieldDeclaration:
 class TestAllModeRecordsUnscannedFields:
     """#58: fields='all' must say in success_reason which non-string fields it did not scan."""
 
-    def test_keyword_filter_all_mode_warns_about_nested_value(self) -> None:
+    def test_keyword_filter_all_mode_warns_about_a_value_that_is_no_text(self) -> None:
         transform = KeywordFilter({"fields": "all", "blocked_patterns": ["secret"], "schema": {"mode": "observed"}})
-        row = make_pipeline_row({"name": "ok", "payload": {"text": "secret"}, "tags": ["secret"]})
+        row = make_pipeline_row({"name": "ok", "count": 73, "payload": {"blob": b"73"}})
 
         result = transform.process(row, make_context())
 
         assert result.status == "success"
         assert result.success_reason is not None
         warnings = result.success_reason.get("validation_warnings", [])
-        assert any("'payload'" in w and "dict" in w for w in warnings), warnings
-        assert any("'tags'" in w and "list" in w for w in warnings), warnings
+        assert any("'count'" in w and "int" in w for w in warnings), warnings
+        assert any("'payload'" in w and "bytes" in w for w in warnings), warnings
         # The warning names the field and its type, never the row content.
-        assert not any("secret" in w for w in warnings), warnings
+        assert not any("73" in w for w in warnings), warnings
 
     def test_keyword_filter_all_strings_row_has_no_warning(self) -> None:
         """Negative control: a fully scanned row keeps the plain success_reason."""
@@ -90,7 +90,7 @@ class TestAllModeRecordsUnscannedFields:
         assert result.success_reason == {"action": "filtered"}
 
     @pytest.mark.parametrize("plugin_name", ["content_safety", "prompt_shield"])
-    def test_azure_safety_all_mode_warns_about_nested_value(self, plugin_name: str) -> None:
+    def test_azure_safety_all_mode_warns_about_a_value_that_is_no_text(self, plugin_name: str) -> None:
         from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
@@ -106,19 +106,22 @@ class TestAllModeRecordsUnscannedFields:
             transform = AzureContentSafety(options)
         else:
             transform = AzurePromptShield(options)
-        row = make_pipeline_row({"name": "ok", "payload": {"text": "attack"}})
+        row = make_pipeline_row({"name": "ok", "count": 73, "payload": {"blob": b"73"}})
 
         try:
             with patch.object(transform, "_analyze_field_with_capacity_retry", return_value=None) as analyze:
                 result = transform._process_single_with_state(row, "state-1", ctx=make_context())
-            assert [c.args[1] for c in analyze.call_args_list] == ["name"]
+            assert [c.args[1] for c in analyze.call_args_list] == ["name", "payload"]
         finally:
             transform.close()
 
         assert result.status == "success"
         assert result.success_reason is not None
         warnings = result.success_reason.get("validation_warnings", [])
-        assert any("'payload'" in w and "dict" in w for w in warnings), warnings
+        assert any("'count'" in w and "int" in w for w in warnings), warnings
+        assert any("'payload'" in w and "bytes" in w for w in warnings), warnings
+        # The warning names the field and its type, never the row content.
+        assert not any("73" in w for w in warnings), warnings
 
 
 class TestTypeCoerceStrictNumericGrammar:

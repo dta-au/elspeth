@@ -15,11 +15,13 @@ import pytest
 import respx
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallType, RunMode
-from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, VerificationMismatchError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, VerificationMismatchError
 from elspeth.contracts.row_data import CallDataResult, CallDataState
+from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
@@ -29,7 +31,6 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClientError,
     DataversePageResponse,
 )
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
@@ -1490,7 +1491,7 @@ class TestDataverseSourceLoadStructured:
         with patch("azure.identity.ClientSecretCredential") as credential:
             source.on_start(lifecycle)
             try:
-                with pytest.raises(LimiterWaitInterrupted if interrupted else LimiterWaitExceeded) as raised:
+                with pytest.raises(SourceShutdownRequested if interrupted else LimiterWaitExceeded) as raised:
                     list(source.load(ctx))
             finally:
                 source.close()

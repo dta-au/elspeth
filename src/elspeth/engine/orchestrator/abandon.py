@@ -3,7 +3,7 @@
 ADR-030 §C.3 makes ``elspeth resume`` the recovery verb for a leaderless run:
 the run-status gate admits RUNNING + expired seat as the dead-leader takeover
 arm. Resume's source-lifecycle gate (ADR-038, elspeth-1f5b83cd28) then
-refuses whenever a source is outside ``SOURCE_COMPLETE_LIFECYCLE_STATES``,
+refuses whenever a source is outside ``SOURCE_DELIVERS_NO_MORE_STATES``,
 because resume replays only persisted row payloads. The ingest loop is
 pull-then-process, so ``EXHAUSTED`` is recorded only after the LAST row's
 traversal returns — and a leader that dies mid-run is, by construction,

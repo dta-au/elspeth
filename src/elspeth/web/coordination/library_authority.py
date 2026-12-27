@@ -8,6 +8,7 @@ commits. A failed callback rolls the Sessions mutation back.
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -24,7 +25,9 @@ from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import (
     generate_public_yaml,
+    omitted_options,
     sources_reading_uploaded_blobs,
+    uploaded_file_options,
 )
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.models import identities_table, identity_roles_table, library_entries_table
@@ -48,6 +51,41 @@ class LibraryEntryNeedsProfileBoundSource(LibraryAuthorityRefusal):
     def __init__(self, source_names: tuple[str, ...]) -> None:
         self.source_names = source_names
         super().__init__(f"source(s) {', '.join(source_names)} read an uploaded blob; publish a profile-bound source instead")
+
+
+def _option_label(path: str) -> str:
+    if path == "prompt_template":
+        return "the prompt"
+    if path == "system_prompt":
+        return "the system prompt"
+    if path.startswith("queries.") and path.endswith(".template"):
+        return f"the prompt for query {path.removeprefix('queries.').removesuffix('.template')!r}"
+    if query := re.fullmatch(r"queries\[(\d+)\]\.template", path):
+        return f"the prompt for query {int(query[1]) + 1}"
+    if path == "lookup":
+        return "the lookup table"
+    if path.startswith("lookup."):
+        return f"lookup {path.removeprefix('lookup.')!r}"
+    if path.startswith("files.") and path.endswith(".content"):
+        return f"the content of file {path.removeprefix('files.').removesuffix('.content')!r}"
+    return f"option {path!r}"
+
+
+class LibraryEntryNeedsInlineText(LibraryAuthorityRefusal):
+    def __init__(self, options: dict[tuple[str, str], list[str]], state: CompositionState) -> None:
+        self.options = {f"{kind}:{name}": paths for (kind, name), paths in options.items()}
+        labels = [f"{_option_label(path)} in {kind} {name!r}" for (kind, name), paths in options.items() for path in paths]
+        labels[0] = labels[0][0].upper() + labels[0][1:]
+        subject = labels[0] if len(labels) == 1 else f"{', '.join(labels[:-1])} and {labels[-1]}"
+        verb = "uses" if len(labels) == 1 else "use"
+        advice = "Write the content into the pipeline itself or remove the option or step, then publish again."
+        if any(node.plugin == "file_inject" and ("step", node.id) in options for node in state.nodes):
+            advice = "Remove the file_inject step, then publish again."
+        super().__init__(f"Library entries cannot include uploaded files. {subject} {verb} one. {advice}")
+
+
+class LibraryReservedOption(LibraryAuthorityRefusal):
+    """The public projection leaves out an option for a reserved name in it."""
 
 
 class LibraryPublisherNotActive(LibraryAuthorityRefusal):
@@ -368,6 +406,13 @@ class RepositoryLibraryAuthority:
         blob_backed = sources_reading_uploaded_blobs(state)
         if blob_backed:
             raise LibraryEntryNeedsProfileBoundSource(blob_backed)
+        if options := uploaded_file_options(state):
+            raise LibraryEntryNeedsInlineText(options, state)
+        if omitted := omitted_options(state):
+            raise LibraryReservedOption(
+                f"Library entries cannot include {', '.join(omitted)}, because of a reserved name. "
+                "Rename the field or correct the file reference, then publish again."
+            )
         payload_bytes = generate_public_yaml(state).encode("utf-8")
         payload_digest = hashlib.sha256(payload_bytes).hexdigest()
         entry_id = str(uuid.uuid4())

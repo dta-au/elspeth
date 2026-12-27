@@ -51,9 +51,12 @@ from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.journal_payloads import JournalHold
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import PayloadAttemptState, PayloadDigestState, PayloadHolderState, PayloadProvisioningState
+from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
 from elspeth.core.landscape.schema import payload_attempts_table as attempts
+from elspeth.core.landscape.schema import payload_claims_table as claims
 from elspeth.core.landscape.schema import payload_digests_table as digests
 from elspeth.core.landscape.schema import payload_holders_table as holders
+from elspeth.core.landscape.schema import run_attributions_table as attributions
 from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
@@ -211,12 +214,14 @@ class _Receipts:
 
     lock: RLock = field(default_factory=RLock)
     by_digest: dict[str, SealedAttempt] = field(default_factory=dict)
+    readable: set[str] = field(default_factory=set)
     roles: dict[tuple[str, str], PayloadAssociation] = field(default_factory=dict)
 
-    def remember(self, sealed: SealedAttempt) -> None:
+    def remember(self, sealed: SealedAttempt, *, supplied: Collection[str] = ()) -> None:
         with self.lock:
             for member in sealed.members:
                 self.by_digest[member.sha256] = sealed
+            self.readable.update(supplied)
 
     def associate(self, association: PayloadAssociation) -> None:
         key = association.field_name, association.sha256
@@ -459,7 +464,7 @@ class RunPayloadStore:
         key = sha256(content).hexdigest()
         association = PayloadAssociation(field_name, key, critical)
         if self.authority.active_run:
-            self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline(), deferred=True))
+            self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline(), deferred=True), supplied=(key,))
             return key
         # A staged digest can occur under multiple roles. Promotion must
         # cover every staged attempt and exactly one seal per digest.
@@ -468,7 +473,7 @@ class RunPayloadStore:
                 if self.retrieve(key) != content:
                     raise IntegrityError("Staged payload differs from the supplied bytes")
             else:
-                self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline()))
+                self._receipts.remember(self._ledger.acquire(content, deadline=self._policy.deadline()), supplied=(key,))
             self._receipts.associate(association)
         return key
 
@@ -497,13 +502,13 @@ class RunPayloadStore:
 
     def _check[T](self, deadline: float, ledger_step: Callable[[Connection], T]) -> T:
         """Take the locks of one check, and take them again in a new transaction after a wait. It writes at most a later end."""
-        waits = PhaseWaits(self.db, deadline, "check")
-        while True:
-            try:
-                with _transaction(self.db, self._policy.limits, deadline) as conn:
-                    return ledger_step(conn)
-            except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
-                waits.absorb(exc)
+        with PhaseWaits(self.db, deadline, "check") as waits:
+            while True:
+                try:
+                    with _transaction(self.db, self._policy.limits, deadline) as conn:
+                        return ledger_step(conn)
+                except (PayloadDeadlineError, PayloadContentionError, DBAPIError) as exc:
+                    waits.absorb(exc)
 
     def _check_pin(self, pin: UsePin, page: tuple[PinMember, ...], deadline: float) -> tuple[PayloadAssociation, ...]:
         """Require one page of the source pin, renew both holds, and return the roles that the source gave these members."""
@@ -702,11 +707,48 @@ class RunPayloadStore:
         self._receipts.remember(sealed)
         return sealed
 
-    def hold_registered(self, content_hash: str) -> None:
-        """Hold a digest that row data names. An unregistered digest is a miss, not a missing hold."""
+    def disallowed_user_digests(self, content_hashes: Collection[str]) -> frozenset[str]:
+        """Return digests outside the Web user's stored or run-supplied content."""
         require_no_active_transaction(self.db.engine)
         self._active_only()
-        _check_digest(content_hash)
+        requested = frozenset(content_hashes)
+        for content_hash in requested:
+            _check_digest(content_hash)
+        if self._policy.read_user_id is None or not requested:
+            return frozenset()
+        with self._receipts.lock:
+            unresolved = requested.difference(self._policy.read_content_hashes, self._receipts.readable)
+            if not unresolved:
+                return frozenset()
+            c, a, q = claims.c, attributions.c, acquisitions.c
+            with _transaction(self.db, self._policy.limits, self._policy.deadline(), read_only=True) as conn:
+                readable = set(
+                    conn.scalars(
+                        select(c.sha256)
+                        .distinct()
+                        .select_from(
+                            claims.join(attributions, a.run_id == c.holder_id).join(
+                                acquisitions,
+                                (q.namespace == c.namespace) & (q.sha256 == c.sha256) & (q.attempt_id == c.attempt_id),
+                            )
+                        )
+                        .where(
+                            c.namespace == self.binding.namespace,
+                            c.sha256.in_(unresolved),
+                            c.kind == PayloadHolderKind.RUN,
+                            a.initiated_by_user_id == self._policy.read_user_id,
+                            a.auth_provider_type == self._policy.read_auth_provider_type,
+                            q.supplied.is_(True),
+                        )
+                    )
+                )
+            self._receipts.readable.update(readable)
+            return frozenset(unresolved.difference(readable))
+
+    def hold_registered(self, content_hash: str) -> None:
+        """Hold a digest that row data names. An unregistered digest is a miss, not a missing hold."""
+        if self.disallowed_user_digests((content_hash,)):
+            raise PayloadNotFoundError(content_hash)
         with self._receipts.lock:
             if content_hash in self._receipts.by_digest:
                 return
@@ -733,9 +775,10 @@ class RunPayloadStore:
                     if keys == {member.sha256 for member in existing.members}:
                         self._ledger._check_hold(existing)
                         return JournalHold(self._ledger, existing)
-        adopted = tuple(sorted(keys.difference(sha256(payload).hexdigest() for payload in supplied)))
+        supplied_keys = frozenset(sha256(payload).hexdigest() for payload in supplied)
+        adopted = tuple(sorted(keys.difference(supplied_keys)))
         sealed = self._ledger.acquire_many(supplied=supplied, adopt=adopted, deadline=deadline, deferred=True)
-        self._receipts.remember(sealed)
+        self._receipts.remember(sealed, supplied=supplied_keys)
         return JournalHold(self._ledger, sealed)
 
     def journal_holds(self, digests: Iterable[str], content: Callable[[str], bytes]) -> dict[str, JournalHold]:
@@ -750,7 +793,7 @@ class RunPayloadStore:
         holds: dict[str, JournalHold] = {}
         for key in wanted:
             sealed = seals[key] if key in seals else self._ledger.acquire(content(key), deadline=self._policy.deadline(), deferred=True)
-            self._receipts.remember(sealed)
+            self._receipts.remember(sealed, supplied=(key,))
             holds[key] = JournalHold(self._ledger, sealed)
         return holds
 
