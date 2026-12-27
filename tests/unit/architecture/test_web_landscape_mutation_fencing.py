@@ -18601,7 +18601,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # ab7272f2… -> the value below: a statement that the stop of the run cancelled while it waited in
     # the server counts as a held lock in transient_reason. The import and that branch are the whole
     # difference; the openers and "never repeat after COMMIT was sent" are unchanged.
-    _PAYLOAD_ARBITRATION_PATH: "91eb54b0f911a8585226c154bbc15b647c4c3f4f781c736195805fb3cb5c440f",
+    # In dd2f85fa24, PhaseWaits.absorb records exhaustion and re-raises the lock error
+    # without retrying when the stopped run asks for the lock only once (asks_once).
+    _PAYLOAD_ARBITRATION_PATH: "ff6a793a98f2b4eab0d73cfaa6d5c7555b9dfeb7d67eedc048a5d2b6658606d3",
     # The rule for a session that no server judged, which the arbitration digest held until it moved
     # here. Reviewed: a connect error with no statement counts only when the failed connection reports
     # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from

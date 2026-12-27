@@ -2314,9 +2314,7 @@ def _create_app(
     # never from the main one; in-memory SQLite shares the main engine.
     lease_upkeep_bind = session_engine if lease_upkeep_engine is None else lease_upkeep_engine
     app.state.lease_upkeep_engine = lease_upkeep_engine
-    audit_waits = AuditWaits(settings.get_landscape_url())
-    weakref.finalize(app, audit_waits.close)
-    app.state.audit_waits = audit_waits
+    app.state.audit_waits = AuditWaits(settings.get_landscape_url())
 
     # Build the sessions-telemetry container ONCE per process and share it
     # across every consumer (SessionServiceImpl, ExecutionServiceImpl, and

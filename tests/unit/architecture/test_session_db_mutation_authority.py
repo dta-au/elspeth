@@ -18554,9 +18554,9 @@ def test_a_ledger_phase_proves_its_body_and_its_preflight_through_the_repeat(tmp
         (opened, "with durable_transaction(db, confirm=committed, transaction=None) as conn:\n        keep(transaction)", (1, 0)),
         (forwarded, "return _attempt(other, transaction, body, confirm)", (1, 0)),
         (forwarded, "return _attempt(db, other, body, confirm)", (1, 0)),
-        (forwarded, "keep(transaction)\n            return _attempt(db, transaction, body, confirm)", (1, 0)),
+        (forwarded, "keep(transaction)\n                return _attempt(db, transaction, body, confirm)", (1, 0)),
         (forwarded, "return _attempt(db, transaction, other, confirm)", (0, 1)),
-        (forwarded, "keep(body)\n            return _attempt(db, transaction, body, confirm)", (0, 1)),
+        (forwarded, "keep(body)\n                return _attempt(db, transaction, body, confirm)", (0, 1)),
         ("done.append(ledger_step(conn))", "done.append(ledger_step(other))", (0, 1)),
         ("done.append(ledger_step(conn))", "done.append(ledger_step(conn))\n        keep.append(ledger_step)", (0, 1)),
     ):

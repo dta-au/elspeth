@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import weakref
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from threading import Lock
@@ -61,6 +62,7 @@ class AuditWaits:
                 hide_parameters=True,
                 connect_args={"connect_timeout": 2},
             )
+            weakref.finalize(self, self._engine.dispose)
         self._seen: dict[str, _Seen] = {}
         self._guard = Lock()
 
@@ -91,10 +93,6 @@ class AuditWaits:
                 elif self._engine is None or now - seen.waiting >= _OVER_AFTER_SECONDS:
                     seen.since, seen.began, seen.long = None, None, False
         return seen.since if seen.long else None
-
-    def close(self) -> None:
-        if self._engine is not None:
-            self._engine.dispose()
 
     def _seconds_waited(self, run_id: str) -> float | None:
         if self._engine is None:

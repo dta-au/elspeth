@@ -436,7 +436,7 @@ the process: Ctrl-C, or a stop of the web server. The run then waits for up to
 by then. After that nothing of the waiting write has run, and each write that
 ends the run asks once, for half a second or a little more. A second Ctrl-C
 skips the rest of the 80 seconds, and the command usually ends within five
-seconds. A third one ends the process at once. The run is recorded as
+seconds. A third one ends the process within a few seconds. The run is recorded as
 interrupted if the database can be written by then, or as complete if only its
 last writes were missing. Otherwise its record keeps the status `running`. You
 resume the run when the lock is released and the ended process no longer counts

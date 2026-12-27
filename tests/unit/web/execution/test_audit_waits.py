@@ -87,12 +87,9 @@ def test_a_database_that_does_not_answer_says_nothing(monkeypatch: pytest.Monkey
         raise OperationalError("SELECT", {}, Exception("away"))
 
     subject = AuditWaits(_POSTGRES)
-    try:
-        assert subject.since("run") is None
-        monkeypatch.setattr(audit_waits, "longest_wait_of_run", refuse)
-        assert subject.since("other") is None
-    finally:
-        subject.close()
+    assert subject.since("run") is None
+    monkeypatch.setattr(audit_waits, "longest_wait_of_run", refuse)
+    assert subject.since("other") is None
 
 
 def test_a_run_nobody_asks_about_is_forgotten(monkeypatch: pytest.MonkeyPatch, clock: _Clock) -> None:

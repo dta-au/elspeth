@@ -27,7 +27,7 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # in its answer. The body makes the reader that says since when a run waits
 # for the audit database. Worker construction, admission and return are unchanged.
 GRAMMARS = {
-    "_create_app": "31d1101bf32480681fa37ffbfc1f0e7780b64762b4027f276fbf78aad443a36a",
+    "_create_app": "b217505e48be52d82cdae5f0d0ffe3c265a0134bf426fc0530715013caf92702",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

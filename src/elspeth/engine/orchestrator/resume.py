@@ -427,9 +427,8 @@ def _resume_failure_result_from_baseline(
     """Build the FAILED resume's live result from pre-resume audit + resume-local partials.
 
     The FAILED ceremony reads only ``rows_processed`` from this result; its
-    outcome counts come from the audit after the FAILED stamp. The sum can
-    over-count rows processed when the resume re-drives work for a row the
-    baseline already counted (e.g. a fork parent's children).
+    outcome counts come from the audit after the FAILED stamp. The processing
+    loop limits the partial count to the ingested rows left after the baseline.
 
     ``None`` when the baseline read degraded: the resume-local partial alone is
     not a cumulative count, so the ceremony gets no live result and its summary
@@ -1367,6 +1366,7 @@ class ResumeCoordinator:
                 stop_cause=active_cause,
                 source_snapshot_rows=snapshot_rows,
                 next_ingest_sequence=next_ingest_sequence,
+                baseline_rows_processed=None if resume_failure_counter_baseline is None else resume_failure_counter_baseline.rows_processed,
             )
 
             check_combined_coordination_latch()
@@ -1516,6 +1516,7 @@ class ResumeCoordinator:
         stop_cause: Callable[[], StopCause] | None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),
         next_ingest_sequence: int = 0,
+        baseline_rows_processed: int | None = None,
     ) -> RunResult:
         """Re-drive a resumed run's durable scheduler work and restored barriers.
 
@@ -1760,6 +1761,10 @@ class ResumeCoordinator:
                 cleanup_pending_exc = stopped
                 raise stopped from exc
             except (Exception, KeyboardInterrupt) as exc:
+                if baseline_rows_processed is not None:
+                    # A recovered child can share a row with an already counted fork parent.
+                    # The zero-based ingest sequence advances only for new source rows.
+                    loop_ctx.counters.rows_processed = min(loop_ctx.counters.rows_processed, next_ingest_sequence - baseline_rows_processed)
                 outgoing_exc = _RunFailedWithPartialResultError(
                     original_error=exc,
                     partial_result=loop_ctx.counters.to_run_result(run_id, status=RunStatus.FAILED),

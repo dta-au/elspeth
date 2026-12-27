@@ -560,6 +560,7 @@ def test_a_second_ctrl_c_in_a_step_says_how_many_rows_the_run_took(tmp_path: Pat
 _RESUMED_BEFORE_THE_WRITE = """
 import signal, sqlite3, sys, time
 from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -568,19 +569,35 @@ import yaml
 from elspeth.cli import app
 from elspeth.engine.orchestrator import source_iteration
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
+from elspeth.engine.tokens import TokenManager
 
 folder = Path(sys.argv[1])
 settings = folder / "settings.yaml"
 config = yaml.safe_load(settings.read_text())
 config["sources"]["rows"]["options"]["snapshot_for_resume"] = True
+if forked:
+    branches = ["left", "right"]
+    config["gates"] = [{
+        "name": "split", "input": "buffered", "condition": "True", "on_error": "discard",
+        "routes": {"true": "fork", "false": "fork"}, "fork_to": branches,
+    }]
+    (lift,) = config["transforms"]
+    config["transforms"] = [dict(deepcopy(lift), name="lift_" + branch, input=branch) for branch in branches]
 settings.write_text(yaml.dump(config))
 options = ["--settings", str(settings), "--execute"]
 decode = source_iteration.decode_source_snapshot
+fork = TokenManager.fork_token
 
 
 def stop_before_the_first_row(*args, **kwargs):
     signal.raise_signal(signal.SIGINT)
     return decode(*args, **kwargs)
+
+
+def stop_after_the_first_fork(*args, **kwargs):
+    result = fork(*args, **kwargs)
+    signal.raise_signal(signal.SIGINT)
+    return result
 
 
 def before_the_write(*args, **kwargs):
@@ -589,10 +606,16 @@ def before_the_write(*args, **kwargs):
         time.sleep(0.01)
 
 
-with patch.object(source_iteration, "decode_source_snapshot", stop_before_the_first_row):
+if forked:
+    stop = patch.object(TokenManager, "fork_token", stop_after_the_first_fork)
+else:
+    stop = patch.object(source_iteration, "decode_source_snapshot", stop_before_the_first_row)
+with stop:
     assert app(args=["--no-dotenv", "run", *options], standalone_mode=False) == 3
 with closing(sqlite3.connect(folder / "landscape.db")) as db:
     (run_id,) = db.execute("SELECT run_id FROM runs").fetchone()
+    if forked:
+        assert db.execute("SELECT path FROM token_outcomes WHERE completed = 1").fetchall() == [("fork_parent",)]
 with patch.object(SinkFlushCoordinator, "flush_and_write_sinks", before_the_write):
     app(args=["--no-dotenv", "resume", run_id, *options])
 """
@@ -600,9 +623,20 @@ with patch.object(SinkFlushCoordinator, "flush_and_write_sinks", before_the_writ
 
 def test_a_second_ctrl_c_says_how_many_rows_the_resume_took(tmp_path: Path) -> None:
     """Only the resume took rows. None has a sink outcome to count in the audit yet."""
-    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db"), script=_RESUMED_BEFORE_THE_WRITE) as command:
+    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db"), script="forked = False\n" + _RESUMED_BEFORE_THE_WRITE) as command:
         command.until((tmp_path / "reached").exists, 60)
         assert "Run INTERRUPTED: 0 rows processed | " in command.said
+        command.press(2, apart=0.5)
+        assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
+        assert "Resume FAILED: 3 rows processed | " in command.said
+    assert waits._status(tmp_path) == [RunStatus.FAILED.value]
+
+
+def test_a_second_ctrl_c_on_resume_counts_a_fork_parent_only_once(tmp_path: Path) -> None:
+    """The resume processes the first row's children and two new rows from the snapshot."""
+    with CommandThatWaits(tmp_path, _Holder(tmp_path / "landscape.db"), script="forked = True\n" + _RESUMED_BEFORE_THE_WRITE) as command:
+        command.until((tmp_path / "reached").exists, 60)
+        assert "Run INTERRUPTED: 1 rows processed | " in command.said
         command.press(2, apart=0.5)
         assert command.process.wait(SOON) in {130, -signal.SIGINT}, command.said
         assert "Resume FAILED: 3 rows processed | " in command.said
