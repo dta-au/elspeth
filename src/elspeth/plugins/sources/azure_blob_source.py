@@ -414,7 +414,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6dbdf73b8aa1eba6"
+    source_file_hash: str | None = "sha256:8e76916d89aaed95"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (

@@ -1656,7 +1656,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("rasterize_document", "filesystem", "page.png_path.unlink(missing_ok=True)"),
         ("_render_page", "filesystem", "png_path.write_bytes(png)"),
     ),
-    "plugins/infrastructure/text_decoding.py": (("line_byte_codec", "filesystem", "path.open('rb')"),),
     "plugins/sinks/_audit_export_bundle_effects.py": (
         (
             "_open_owned_output",
