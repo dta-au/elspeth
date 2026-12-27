@@ -2568,11 +2568,10 @@ through while one that drops it (`select_only: true` without that field) fails
 the check.
 
 On the input side, every way into the `llm` node counts: each branch of a
-`row_union`, and each source and step that publishes to a queue. A source whose
-`on_success` names the queue brings its rows in without a control, also when
-the other producers of that queue pass one. Send each source through the
-control first, or put one control behind the queue. For a source that publishes
-straight to a queue, the refusal names the queue and the source.
+`row_union`, and each source and step that publishes to a queue. Send each
+source of a queue through the control first, or put one control behind the
+queue. For a source that publishes straight to a queue, the refusal names the
+queue and the source.
 
 The input side has the mirror-image trap: a node between the prompt shield and
 the `llm` node that writes a shielded field replaces scanned content with
