@@ -835,7 +835,10 @@ that are not valid in the configured `encoding`, the source normally refuses
 that record alone, applies `on_validation_failure` and continues at the next
 one. The reason names the
 line and the encoding. The rejected row holds the bytes of the record in
-`__raw_bytes_hex__`. A header with such bytes gives no column names, so no row
+`__raw_bytes_hex__`. Known limit: if the input is a pipe in UTF-16 or UTF-32
+and its writer sends the byte-order mark in pieces, `__raw_bytes_hex__` can show
+the bytes of such a record in the other byte order. A header with bytes that do
+not fit the encoding gives no column names, so no row
 of the file is read, and [the run says
 so](#when-a-source-is-not-read-to-its-end).
 
