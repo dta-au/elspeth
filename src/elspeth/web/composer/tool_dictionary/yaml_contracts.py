@@ -123,6 +123,7 @@ class ClaimSelector(StrEnum):
     PLANNER_TURN = "planner_turn"
     MCP_SESSION = "mcp_session"
     EVERY_PATH = "every_path"
+    ACCEPTED_PROPOSAL = "accepted_proposal"
 
 
 # Claims about a path and not about a tool. No single call shows them, so that named tests hold them.

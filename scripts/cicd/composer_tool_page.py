@@ -151,11 +151,12 @@ def paths_out_of_reach(entries: tuple[EntryDocument, ...]) -> tuple[tuple[ToolId
     )
 
 
-# The path that a shared question is about. The two others of its selectors look at the tool.
+# The path that a shared question is about. The others of its selectors look at the tool.
 _ASKED_OF = {
     ClaimSelector.WEB_TURN: EntryPath.WEB,
     ClaimSelector.PLANNER_TURN: EntryPath.PLANNER,
     ClaimSelector.MCP_SESSION: EntryPath.MCP,
+    ClaimSelector.ACCEPTED_PROPOSAL: EntryPath.APPROVAL_REPLAY,
 }
 
 
@@ -205,6 +206,7 @@ def render_block(
     questions: Mapping[ClaimRef, FindingBasis],
     shared: tuple[SharedQuestion, ...],
     beyond: tuple[tuple[ToolId, OutOfReach], ...],
+    unsent: Mapping[ToolId, int],
 ) -> str:
     """Render every tool of the inventory. A tool without a definition, or the reverse, is an error."""
     definitions = live_tool_definitions()
@@ -238,12 +240,17 @@ def render_block(
             contract += f". {_count(about, 'open question')} about its paths"
         if unshown := sum(tool == record.tool for tool, _ in beyond):
             contract += f". One handler test supports the claim that the tool never fails across {_count(unshown, 'path')}"
+        if record.tool in unsent:
+            number = unsent[record.tool]
+            contract += f". {_count(number, 'check')} {'is' if number == 1 else 'are'} asked only where a model sends the call, not when the user accepts it."
         lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {contract} |")
     asked = [(claim, questions[claim]) for verdict in verdicts for claim in verdict.outstanding if claim in questions]
     if questions.keys() != {claim for claim, _ in asked}:
         raise ValueError("an open question belongs to no tool that owes it")
     if {tool for tool, _ in beyond} - {record.tool for record in records}:
         raise ValueError("a path out of reach belongs to no tool")
+    if unsent.keys() - {record.tool for record in records}:
+        raise ValueError("a duty that does not apply belongs to no tool")
     if beyond:
         lines += [
             "",

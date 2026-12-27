@@ -29,6 +29,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     WITNESS_ROOT,
     Admitted,
     ClaimOwner,
+    ClaimSelector,
     EntryDocument,
     FindingBasis,
     ImplementationBasis,
@@ -172,6 +173,62 @@ def test_an_approved_run_that_contradicts_a_claim_is_an_error(live: RegistrarSna
     case, variant, change = _ALTERATIONS[name]
     with pytest.raises(ValueError, match=rf"{_FAULT}: get_expression_grammar/{case}/{variant}: "):
         _assess(live, altered(runs, case, variant, change))
+
+
+def test_a_tool_with_a_stored_call_needs_the_shared_claim_that_says_why(live: RegistrarSnapshot) -> None:
+    shared = parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml")
+    unsaid = replace(shared, claims=tuple(c for c in shared.claims if c.applies is not ClaimSelector.ACCEPTED_PROPOSAL))
+    assert len(unsaid.claims) == len(shared.claims) - 1
+    entry = EntryDocument(ToolId("set_metadata"), ())
+    result = binder.assess_tool(live, sample_record(live, entry), entry, shared, ())
+    # What does not apply is listed apart. It is neither owed there nor proven.
+    assert result.unsent and not result.complete
+    for item in result.unsent:
+        assert item.duty not in result.missing and item.retained in result.missing
+        assert item.retained.surface.member.path in {EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP}
+        assert replace(item.duty, surface=item.retained.surface, capability=item.retained.capability) == item.retained
+    for scenario in (Scenario.STORED_CALL, Scenario.STORED_REFUSAL, Scenario.STORED_DAMAGE):
+        assert {c.surface for c in result.missing if c.scenario is scenario} == {item.duty.surface for item in result.unsent}
+    with pytest.raises(ValueError, match="no shared claim says why a stored call owes less: set_metadata"):
+        binder.assess_tool(live, sample_record(live, entry), entry, unsaid, ())
+
+
+def test_a_stored_call_still_has_to_match_the_claimed_schema(live: RegistrarSnapshot) -> None:
+    record = sample_record(live, EntryDocument(ToolId("set_metadata"), ()))
+    tool = binder._live_tool(live, record)
+    claim = replace(sample_claim(record.tool, "constraint", (), ()), constraints=binder.live_constraints(live, record))
+    binder._check_constraints(tool, claim, RULES["constraint"])
+    lost = next(cell for cell in tool.unsent if cell.scenario is Scenario.CONSTRAINT)
+    changed = replace(tool, exemptions=tuple(item for item in tool.exemptions if item.duty != lost))
+    with pytest.raises(ValueError, match=r"constraints differ from the claim: set_metadata/arguments\.constraint: approval-replay: lost"):
+        binder._check_constraints(changed, claim, RULES["constraint"])
+
+
+def test_an_answer_with_a_place_that_no_fact_names_is_an_error(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
+    """Such a place has no obligation, so that no claim would miss it. A path without a claim is looked at as well."""
+    changed = altered(runs, "read", "direct.default", lambda step: step["actual"]["members"]["data"].update(more=1))
+    said = "the answer has what no fact names: get_expression_grammar/read/direct.default: call 1: ['data/more']"
+    shared = parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml")
+    for entry in (_entry(runs, {}), _entry(runs, {"reference_returned": ("read",)})):
+        record = sample_record(live, entry)
+        binder.assess_tool(live, record, entry, shared, runs)
+        with pytest.raises(ValueError, match=f"^{re.escape(said)}$"):
+            binder.assess_tool(live, record, entry, shared, changed)
+
+
+@pytest.mark.parametrize(
+    ("value", "lost"),
+    [
+        ({"rows": [{"id": 1}, {"id": 2}], "by_name": {"a": {"id": 1}}, "free": {"any": [1]}}, set()),
+        ({"rows": [{"id": 1}, {"id": 2, "more": 3}]}, {("data", "rows", "*", "more")}),
+        ({"by_name": {"a": {"id": 1}, "b": {"more": 3}}}, {("data", "by_name", "*", "more")}),
+        ({"rows": [], "by_name": None, "more": None}, {("data", "more")}),
+    ],
+    ids=["all-named", "in-a-list", "in-a-keyed-map", "beside-empty-ones"],
+)
+def test_a_place_is_found_in_lists_and_keyed_maps(value: dict[str, Any], lost: set[tuple[str, ...]]) -> None:
+    paths = ((), ("rows",), ("rows", "*", "id"), ("by_name",), ("by_name", "*", "id"), ("free",))
+    assert binder._unnamed(value, frozenset(("data", *path) for path in paths), ("data",)) == lost
 
 
 def test_a_tool_that_loses_its_cache_contradicts_the_claim_that_names_the_cache(

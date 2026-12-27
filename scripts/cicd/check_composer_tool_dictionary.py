@@ -309,13 +309,14 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
         raise ValueError(f"shared claims removed without a replacement: {sorted(lost)}")
 
 
-def completeness(verified: int, tools: int, shared_questions: int, out_of_reach: int) -> str:
+def completeness(verified: int, tools: int, shared_questions: int, out_of_reach: int, not_sent: int) -> str:
     """A tool answers for its own claims. The dictionary also answers for its paths.
 
     ``out_of_reach`` counts what rests on a named test and on no recorded call: each path on which a tool is said never to fail.
+    ``not_sent`` counts duties owed elsewhere because no model sends a stored call at acceptance.
     """
     complete = verified == tools and not shared_questions
-    return f"shared_questions={shared_questions} out_of_reach={out_of_reach} complete={'yes' if complete else 'no'}"
+    return f"shared_questions={shared_questions} out_of_reach={out_of_reach} not_sent={not_sent} complete={'yes' if complete else 'no'}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -342,6 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         current = parse_backlog(current_path)
         shared = parse_shared(entries_dir / "shared.yaml")
         entries = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
+        observations = audit_observations(root, entries)
         snapshot = snapshot_live_registrars()
         assessments = assess_entries(root, snapshot, entries, shared)
         records = check_inventory(snapshot, entries, current, assessments)
@@ -353,7 +355,6 @@ def main(argv: list[str] | None = None) -> int:
             for claim in record.claims
             if claim not in verdict.outstanding
         )
-        observations = audit_observations(root, entries)
         comparison = compare_named_base(
             root, args.dictionary_base, current_path.read_bytes(), current_entries=entries, discharged=discharged
         )
@@ -374,7 +375,8 @@ def main(argv: list[str] | None = None) -> int:
             check_succession(snapshot, record, item.old, runs_of_replaced_claim(item.tool, item.old, recorded, runs), heirs, runs)
         beyond = paths_out_of_reach(entries)
         page = (root / PAGE_PATH).read_text(encoding="utf-8")
-        generated = with_block(page, render_block(records, verdicts, open_questions(entries), shared.questions, beyond))
+        unsent = {item.tool: len(item.unsent) for item in assessments if item.unsent}
+        generated = with_block(page, render_block(records, verdicts, open_questions(entries), shared.questions, beyond, unsent))
         if args.write_page:
             (root / PAGE_PATH).write_text(generated, encoding="utf-8")
         elif generated != page:
@@ -388,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         f"tools={len(verdicts)} verified={counts[InventoryVerdict.VERIFIED]} divergent={counts[InventoryVerdict.DIVERGENT]} "
         f"inventory_only={counts[InventoryVerdict.INVENTORY_ONLY]}"
     )
-    print(completeness(counts[InventoryVerdict.VERIFIED], len(verdicts), len(shared.questions), len(beyond)))
+    print(completeness(counts[InventoryVerdict.VERIFIED], len(verdicts), len(shared.questions), len(beyond), sum(unsent.values())))
     print(
         f"observations={len(observations)} bootstrap={comparison.bootstrap} "
         f"added={len(comparison.added)} removed={len(comparison.removed)} earned={len(comparison.earned)}"

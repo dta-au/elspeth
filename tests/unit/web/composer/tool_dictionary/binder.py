@@ -13,8 +13,8 @@ import ast
 import json
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
-from itertools import zip_longest
+from dataclasses import asdict, dataclass, fields
+from itertools import chain, zip_longest
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NotRequired, get_origin, get_type_hints
@@ -32,7 +32,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
     ToolEligibility,
     eligibility_for,
 )
-from elspeth.web.composer.tool_dictionary.floor import SurfaceFacts, assess_floor, compile_floor
+from elspeth.web.composer.tool_dictionary.floor import SurfaceFacts, assess_floor, partition_floor
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import (
     SHARED_EXCEPTION,
@@ -40,6 +40,7 @@ from elspeth.web.composer.tool_dictionary.records import (
     CaseRef,
     ClaimRef,
     DivergenceWitness,
+    Exemption,
     FloorAssessment,
     InventoryRecord,
     ObservationRef,
@@ -67,6 +68,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     SharedDocument,
     StatedError,
 )
+from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from tests.unit.web.composer.tool_dictionary.claim_rules import (
     FAILED,
@@ -81,7 +83,7 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
     failed_as_stated,
 )
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, decode_runs, same, wrong_form
-from tests.unit.web.composer.tool_dictionary.facts import surface_facts
+from tests.unit.web.composer.tool_dictionary.facts import PLANNER_SCHEMA_KEYS, scalar_paths, surface_facts
 from tests.unit.web.composer.tool_dictionary.grammar_rules import GRAMMAR_RULES
 from tests.unit.web.composer.tool_dictionary.metadata_rules import METADATA_RULES
 from tests.unit.web.composer.tool_dictionary.observations import Missing
@@ -196,6 +198,7 @@ def _check_receipts(run: Run) -> None:
 
 # A call that returned, one that the tool refused, and one that was no call at all. A crash is none of them.
 _OUTCOMES = frozenset({"returned", "raised", "refused-frame"})
+_RESULT_FIELDS = frozenset(field.name for field in fields(ToolResult))
 # Only these parts of a recorded call may be empty. ``_missing_parts`` says of each where it is.
 _MAY_BE_EMPTY = frozenset(
     {
@@ -534,6 +537,11 @@ class _Tool:
     eligibility: ToolEligibility
     facts: tuple[SurfaceFacts, ...]
     floor: tuple[ProofCell, ...]
+    exemptions: tuple[Exemption, ...]
+
+    @property
+    def unsent(self) -> tuple[ProofCell, ...]:
+        return tuple(item.duty for item in self.exemptions)
 
     @property
     def name(self) -> str:
@@ -551,7 +559,8 @@ class _Tool:
 
 def _live_tool(snapshot: RegistrarSnapshot, record: InventoryRecord) -> _Tool:
     eligibility, facts = eligibility_for(snapshot, record.tool.value), surface_facts(snapshot, record)
-    return _Tool(snapshot, record, eligibility, facts, compile_floor(record, eligibility, facts))
+    floor, exemptions = partition_floor(record, eligibility, facts)
+    return _Tool(snapshot, record, eligibility, facts, floor, exemptions)
 
 
 def _added(tool: _Tool, kind: RequirementKind, subjects: Callable[[SurfaceKey], tuple[str, ...]]) -> tuple[ProofCell, ...]:
@@ -576,6 +585,8 @@ def _reviewed(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule) -> tuple[Proof
 def _check_handler(tool: ToolId, claim: ReviewedClaim) -> None:
     """Only an argumentless handler in the test table can stand in for every failed call."""
     place = f"{tool.value}/{claim.id}"
+    if tool.value not in _DECLARATIONS_BY_NAME:
+        raise ValueError(f"no handler test for this tool: {place}")
     declaration = _DECLARATIONS_BY_NAME[tool.value]
     if declaration.json_schema["properties"]:
         raise ValueError(f"the tool has arguments and must show a failed call: {place}")
@@ -618,6 +629,9 @@ def _claimed(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule) -> tuple[ProofC
 
 def _shows(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, run: Run, cell: ProofCell) -> frozenset[str]:
     """The facets of one obligation that one run shows. A run that contradicts the claim is an error."""
+    stored = cell.scenario in (Scenario.STORED_CALL, Scenario.STORED_REFUSAL, Scenario.STORED_DAMAGE)
+    if rule.acceptance != ((cell.scenario, cell.subject[0]) if stored else None):
+        return frozenset()
     try:
         shown = rule.check(run, cell, tool.ground(cell.surface))
     except AssertionError as error:
@@ -631,7 +645,8 @@ def _shows(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, run: Run, cell: P
 def _constraints(tool: _Tool, surface: SurfaceKey) -> frozenset[tuple[str, str]]:
     """The constraints that the live schemas of one surface state, as (layer, place)."""
     found = set()
-    for cell in tool.floor:
+    # A stored call still has the full schema even though the caller cannot supply fresh arguments.
+    for cell in chain(tool.floor, tool.unsent):
         if cell.surface == surface and cell.scenario is Scenario.CONSTRAINT:
             layer, *path = cell.subject
             found.add((f"wire.{surface.member.dialect}" if layer == "wire" else layer, "/" + "/".join(path)))
@@ -672,6 +687,13 @@ type _Answers = dict[tuple[ObservationRef, ProofCell], frozenset[str]]
 
 def _answers(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, runs: tuple[Run, ...]) -> _Answers:
     """Every approved run is asked, so that a run which contradicts the claim cannot be left out of it."""
+    if rule.check is constraint:
+        # A stored call can contradict its schema but cannot earn credit for sending arguments.
+        for cell in tool.unsent:
+            if cell.scenario is Scenario.CONSTRAINT:
+                for run in runs:
+                    if _speaks_for(run, cell):
+                        _shows(tool, claim, rule, run, cell)
     cells = _claimed(tool, claim, rule)
     asked = {(run.ref, cell): _shows(tool, claim, rule, run, cell) for cell in cells for run in runs if _speaks_for(run, cell)}
     return {key: shown for key, shown in asked.items() if shown}
@@ -715,6 +737,48 @@ def _check_silence(tool: _Tool, claim: ReviewedClaim, answers: _Answers) -> None
                 raise ValueError(f"a run {fault}: {tool.name}/{claim.id}: {case.id}/{run.variant_id}")
 
 
+def _unnamed(
+    value: Any, named: frozenset[tuple[str, ...]], way: tuple[str, ...], scalars: frozenset[tuple[str, ...]] = frozenset()
+) -> set[tuple[str, ...]]:
+    """Only a typed collection or open JSON can hold children beyond the named keys."""
+    below = {path[len(way)] for path in named if len(path) > len(way) and path[: len(way)] == way}
+    if not below:
+        return {way} if way in scalars and isinstance(value, (dict, list)) else set()
+    if value is None:
+        return set()
+    if below == {"*"} and isinstance(value, (list, dict)):
+        members = value if isinstance(value, list) else value.values()
+        return {place for member in members for place in _unnamed(member, named, (*way, "*"), scalars)}
+    if type(value) is not dict:
+        return {way}
+    lost = {(*way, key) for key in value.keys() - below}
+    return lost.union(*(_unnamed(value[key], named, (*way, key), scalars) for key in value.keys() & below))
+
+
+def _check_positions(tool: _Tool, run: Run) -> None:
+    """The facts name all that a tool answers with. A place beyond them would have no obligation, and nobody would miss it."""
+    for fact in tool.facts:
+        if fact.surface != run.surface:
+            continue
+        for projection in {leaf.projection for leaf in fact.result_leaves} - {"approval"}:
+            scalars = scalar_paths(tool.name, projection, fact.surface.lifecycle is Lifecycle.STAGE)
+            named = frozenset(leaf.path for leaf in fact.result_leaves if leaf.projection == projection)
+            named |= {p for envelope in fact.carried if envelope.projection == projection for p in envelope.paths}
+            named |= {p for p in scalars if p[-1:] == ("*",)}
+            for number, step in enumerate(run.steps, 1):
+                product = step.product(projection) if step.succeeded else {}
+                if step.succeeded and projection == "planner" and tool.name == "get_plugin_schema":
+                    data = product.get("data")
+                    if not isinstance(data, dict) or data.keys() != PLANNER_SCHEMA_KEYS:
+                        raise ValueError(f"unknown planner schema answer: {run.ref}: call {number}")
+                lost = {p for key in ("data", "state") if key in product for p in _unnamed(product[key], named, (key,), scalars)}
+                if projection == "result" and step.succeeded:
+                    lost.update((key,) for key in step.actual["members"].keys() - _RESULT_FIELDS)
+                if lost:
+                    place = f"{run.ref.tool.value}/{run.ref.case_id}/{run.ref.variant_id}: call {number}"
+                    raise ValueError(f"the answer has what no fact names: {place}: {sorted('/'.join(path) for path in lost)}")
+
+
 def assess_tool(
     snapshot: RegistrarSnapshot,
     record: InventoryRecord,
@@ -732,6 +796,7 @@ def assess_tool(
     for run in runs:
         _check_complete(run)
         _check_form_notes(tool, run)
+        _check_positions(tool, run)
     _check_one_place(tool.name, entry)
     bindings: list[Binding] = []
     reviewed: list[ProofCell] = []
@@ -793,10 +858,9 @@ def assess_tool(
                 bindings.append(binding)
                 proofs.append(proof)
                 witnesses.extend(() if witness is None else (witness,))
-    return assess_floor(
+    assessment = assess_floor(
         record,
-        tool.eligibility,
-        tool.facts,
+        (tool.floor, tool.exemptions),
         tuple(bindings),
         tuple(proofs),
         tuple(witnesses),
@@ -804,6 +868,11 @@ def assess_tool(
         handler_claims=frozenset(handler_claims),
         shared_claims=shared_claims_of(record.members),
     )
+    if assessment.unsent and not any(
+        claim.applies is ClaimSelector.ACCEPTED_PROPOSAL and claim.id == "accepted.call_of_the_proposal" for claim in shared.claims
+    ):
+        raise ValueError(f"no shared claim says why a stored call owes less: {tool.name}")
+    return assessment
 
 
 def _held(tool: _Tool, claim: ReviewedClaim, runs: tuple[Run, ...]) -> dict[ProofCell, set[str]]:
@@ -894,7 +963,7 @@ def check_succession(
 def assess_entries(
     repo: Path, snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, ...], shared: SharedDocument
 ) -> tuple[FloorAssessment, ...]:
-    """Assess each tool that has a reviewed claim. A tool without one owes everything."""
+    """Assess reviewed tools and count proposal exemptions even when a tool still owes every claim."""
     framing = _shared_framing(shared)
     check_named_tests(repo, "the dictionary", " ".join(GUARDS))
     check_named_tests(repo, f"{SHARED_EXCEPTION.namespace.value}/{framing.id}", f"{FRAMING_TESTS}::{framing.assertion_id}")
@@ -915,5 +984,5 @@ def assess_entries(
     return tuple(
         assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace), repo=repo)
         for entry in entries
-        if any(isinstance(claim, ReviewedClaim) for claim in entry.claims)
+        if entry.namespace.value in snapshot.proposal or any(isinstance(claim, ReviewedClaim) for claim in entry.claims)
     )

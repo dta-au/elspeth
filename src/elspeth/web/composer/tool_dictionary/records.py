@@ -199,6 +199,10 @@ class Scenario(StrEnum):
     TEACHING = "teaching"
     WIDENING = "widening"
     REVIEWED = "reviewed"
+    # What a surface owes that runs a stored call.
+    STORED_CALL = "stored-call"
+    STORED_REFUSAL = "stored-refusal"
+    STORED_DAMAGE = "stored-damage"
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +215,14 @@ class ProofCell:
     kind: RequirementKind
     scenario: Scenario
     subject: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Exemption:
+    """A duty retained on a model path instead of at acceptance."""
+
+    duty: ProofCell
+    retained: ProofCell
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +242,8 @@ class WitnessAssessment:
 class FloorAssessment:
     """Coverage of the submitted evidence for one tool and exactly the claims it was computed over.
 
-    ``shared`` names the claims of all tools that the proof had to look at beside the tool's own.
+    ``shared`` names the claims of all tools that the proof had to look at beside the tool's own. ``unsent`` holds the
+    obligations that do not apply on a surface, because no model sends the call there. None of them is proven there.
     """
 
     tool: ToolId
@@ -240,6 +253,7 @@ class FloorAssessment:
     outstanding: tuple[ClaimRef, ...]
     divergent: bool
     shared_framing: bool
+    unsent: tuple[Exemption, ...] = ()
 
     @property
     def complete(self) -> bool:

@@ -32,6 +32,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 from tests.unit.web.composer.tool_dictionary.blocks import FORM, unfold
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
+    Missing,
     Receipt,
     ResourceObservation,
     StepObservation,
@@ -119,7 +120,11 @@ class Step:
 
     def receipt(self, name: str) -> Mapping[str, Any] | None:
         item = self.evidence[name]
-        return item if item["availability"] == "present" else None
+        if item["availability"] == Missing.ABSENT:
+            return None
+        if item["availability"] != "present":
+            raise ValueError(f"{self.call_id}: nobody measured evidence/{name}")
+        return item
 
     def answer(self) -> Any:
         """The JSON body that answered this call on its wire."""

@@ -10,6 +10,7 @@ import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_dictionary.eligibility import (
     AdmissionMode,
@@ -105,6 +106,14 @@ def test_concrete_result_and_full_states_survive_capture(name: str, arguments: d
         assert "data" in members
     with pytest.raises(TypeError):
         _step(result.to_dict())
+
+
+@pytest.mark.parametrize("name", ["list_sources", "list_sinks"])
+def test_inventory_capture_keeps_the_admitted_wire_fields(name: str) -> None:
+    result = _dispatch(name, {})
+    expected = json.loads(serialize_admitted_discovery_result(admit_discovery_result(name, result)))["data"]
+    assert expected["available"]
+    assert json.loads(ReturnedObservation(result).members_json)["data"] == expected
 
 
 def test_capture_keeps_optional_members_and_absent_versus_explicit_null() -> None:

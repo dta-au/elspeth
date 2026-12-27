@@ -21,12 +21,17 @@ from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.core.canonical import canonical_json
+from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract_from_snapshot
 from elspeth.web.composer.state import CompositionState, ValidationEntryDict
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
+from elspeth.web.composer.tool_dictionary.constraints import refusals
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle, OfferProfile, SurfaceCapability, SurfaceKey
 from elspeth.web.composer.tool_dictionary.floor import DECIDED_KEYS, NEVER_ABSENT, NEVER_PRESENT, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario, SchemaDocument
 from elspeth.web.composer.tool_dictionary.yaml_contracts import Failed
+from elspeth.web.composer.tools._common import ToolValidationPayload
+from elspeth.web.composer.tools._generation_schema_response import read_plugin_schema_wire
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_paths
 from tests.unit.web.composer.tool_dictionary.drafts import Finding, findings
@@ -79,6 +84,8 @@ class ClaimRule:
     # What holds for each run of the tool, whatever its surface.
     every: Callable[[Run], None] = field(default=lambda run: None)
     owed: Callable[[ProofCell], frozenset[str]] = field(default=facets_owed)
+    # Only a rule for this exact acceptance outcome may answer it.
+    acceptance: tuple[Scenario, str] | None = None
 
 
 # Arguments ------------------------------------------------------------------------------------------------------------
@@ -94,12 +101,6 @@ def broken_constraints(schema: SchemaDocument, value: Any) -> frozenset[tuple[st
         else:
             found.add(path)
     return frozenset(found)
-
-
-def _isolates(broken: frozenset[tuple[str, ...]], target: tuple[str, ...]) -> bool:
-    """Only the target is broken. A wrong type also misses the allowed values of the same position."""
-    beside = {(*target[:-1], keyword) for keyword in ("enum", "const")} if target[-1] == "type" else set()
-    return target in broken and broken - {target} <= beside
 
 
 def semantic(run: Run, value: Any, facts: SurfaceFacts | None) -> Any:
@@ -137,16 +138,16 @@ def _wire_constraint(run: Run, path: tuple[str, ...], facts: SurfaceFacts) -> Fa
     assert facts.wire_schema is not None
     shown = None
     for step in run.steps:
-        broken = broken_constraints(facts.wire_schema, step.received)
+        broken, isolated = refusals(facts.wire_schema, step.received, wire=True)
         conformant = None if step.receipt("settled") is None else _record(step)["wire_conformant"]
         if conformant is None:
             assert step.unread, "no record says whether the call kept the wire schema"
-            if _isolates(broken, path):
+            if path in isolated:
                 shown = Facet.BREACHED
             continue
-        if not broken and step.executed:
+        if not broken and step.executed and step.refusal is None:
             shown = shown or Facet.ADMITTED
-        elif _isolates(broken, path):
+        elif path in isolated:
             shown = Facet.BREACHED
     return shown
 
@@ -162,11 +163,23 @@ def constraint(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     assert schema is not None
     shown = None
     for step in run.steps:
-        broken = broken_constraints(schema, semantic(run, step.received, ground.facts))
-        if step.executed:
-            assert not broken, f"admitted a call that breaks {sorted(broken)}"
+        value = semantic(run, step.received, ground.facts)
+        invalid, isolated = refusals(schema, value)
+        if invalid and step.executed:
+            # The inline blob handler checks the UUID after its argument model admits the string.
+            outcome = step.outcome
+            assert (
+                ground.tool == "wire_blob_inline_ref"
+                and isolated == {("properties", "blob_id", "format")}
+                and same(step.admitted, value)
+                and isinstance(outcome, Failed)
+                and outcome.errors[0].code == "inline_blob_id_invalid"
+            ), f"admitted a call that breaks {sorted(isolated)}"
+            if tuple(path) in isolated:
+                shown = Facet.REFUSED
+        elif step.executed and step.refusal is None:
             shown = shown or Facet.ADMITTED
-        elif _isolates(broken, tuple(path)):
+        elif tuple(path) in isolated:
             assert step.admitted is None
             shown = Facet.REFUSED
     return shown
@@ -207,7 +220,7 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground, expected: Callab
 
     ``expected`` gives the code and category that a tool with rules beyond its schema owes for a call.
     """
-    if cell.kind is not RequirementKind.REFUSAL:
+    if cell.kind is not RequirementKind.REFUSAL or cell.scenario is not Scenario.REFUSAL:
         return None
     shown: set[str] = set()
     for step in run.steps:
@@ -330,9 +343,9 @@ def _position(product: Mapping[str, Any], path: tuple[str, ...]) -> list[Any]:
     around: list[Any] = [product]
     for part in path[:-1]:
         if part == "*":
-            around = [item for value in around for item in value]
+            around = [item for value in around if value is not None for item in (value.values() if isinstance(value, Mapping) else value)]
         else:
-            around = [value[part] for value in around if part in value]
+            around = [value[part] for value in around if isinstance(value, Mapping) and part in value]
     return [value[path[-1]] if path[-1] in value else _LOST for value in around]
 
 
@@ -574,6 +587,13 @@ def never_filled(*keys: str) -> Assertion:
     return check
 
 
+def _as_recorded(tool: str, product: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The audit writer stores whole-number schema defaults and bounds such as 90.0 as 90."""
+    if tool == "get_plugin_schema" and "data" in product:
+        return {**product, "data": json.loads(canonical_json(product["data"]))}
+    return product
+
+
 def carried_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     """The projection shows the envelope of the recorded result. One shared case fills every nested position."""
     if cell.scenario is not Scenario.CARRIED:
@@ -592,6 +612,10 @@ def carried_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | None
         settled = step.receipt("settled")
         if settled is not None:
             recorded = json.loads(settled["canonical"])
+            if "validation" in recorded:
+                assert recorded["validation"].keys() <= ToolValidationPayload.__annotations__.keys(), "unknown validation field"
+            if projection == "planner" and ground.tool == "get_plugin_schema":
+                recorded["data"] = planner_plugin_contract_from_snapshot(read_plugin_schema_wire(recorded["data"])).to_dict()
             if "post_call_hints" in recorded:
                 recorded["post_call_hints"] = [hint["text"] for hint in recorded["post_call_hints"]]
             assert ("validation_delta" in product) is ("validation_delta" in recorded), "validation_delta"
@@ -599,7 +623,7 @@ def carried_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | None
                 told, kept = _difference(product), recorded["validation_delta"]
                 assert told.keys() == kept.keys(), "validation_delta"
                 assert all([*map(_finding, told[name])] == [*map(_finding, kept[name])] for name in told), "validation_delta"
-            _compare_members(product, recorded, "the record", _BESIDE_THE_RECORD[projection])
+            _compare_members(_as_recorded(ground.tool, product), recorded, "the record", _BESIDE_THE_RECORD[projection])
         shown = Facet.SHOWN
     return shown
 
@@ -675,7 +699,7 @@ def recorded(run: Run, cell: ProofCell, ground: Ground) -> Shown:
         if step.executed:
             assert same(row["version_after"], step.after["version"]), "the record names another version of the draft"
             assert row["status"] == ("success" if step.succeeded else "failed")
-            result, members = json.loads(row["result_canonical"]), step.actual["members"]
+            result, members = json.loads(row["result_canonical"]), _as_recorded(ground.tool, step.actual["members"])
             assert ("data" in result) is ("data" in members) and ("data" not in result or same(result["data"], members["data"]))
         else:
             assert row["status"] == "arg_error" and row["version_after"] is None

@@ -18,6 +18,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.freeze import deep_thaw
@@ -26,6 +27,7 @@ from elspeth.web.composer import audit, tool_batch
 from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, serialize_stored_metadata
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
@@ -50,6 +52,7 @@ from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_ass
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
 from tests.unit.web.composer.tool_dictionary.drafts import complete, draft_of
+from tests.unit.web.composer.tool_dictionary.evidence import same
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
@@ -346,7 +349,7 @@ async def _compose(
         # What waits for the user is the call as it was admitted.
         admission = json.loads(admitted[ids.index(row.tool_call_id)])
         assert row.user_message_id == message.id and str(row.base_state_id) == base.head
-        assert row.tool_name == "set_metadata" and deep_thaw(row.arguments_json) == admission
+        assert row.tool_name == "set_metadata" and same(deep_thaw(row.arguments_json), admission)
         assert row.tool_arguments_hash == stable_hash(admission)
     return ApprovalTurn(tuple(steps), tuple(previews), tuple(snapshots[: len(sends) + 1]))
 
@@ -357,11 +360,15 @@ async def _decide(
     if decision == "equal":
         return waiting, None
     path = f"/api/sessions/{sid}/proposals/{waiting.proposal_id}"
+    (stored,) = await sessions.list_composition_proposals(sid, status="pending")
     replay: list[ToolResult] = []
     execute = proposals.execute_tool
 
-    def observe_accept(*args: Any, **kwargs: Any) -> ToolResult:
-        result = execute(*args, **kwargs)
+    def observe_accept(name: str, received: ReceivedToolArguments, *args: Any, **kwargs: Any) -> ToolResult:
+        assert name == stored.tool_name and same(received.to_wire(), deep_thaw(stored.arguments_json))
+        assert kwargs["tool_arguments_hash"] == stored.tool_arguments_hash
+        assert kwargs["effect_origin"] == ProposalAcceptance(stored.id) and kwargs["validate_arguments"] is True
+        result = execute(name, received, *args, **kwargs)
         replay.append(result)
         return result
 
