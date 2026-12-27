@@ -336,15 +336,25 @@ def _assert_nothing_published(client: SyncASGITestClient, events: list[str]) -> 
 
 
 def _assert_upload_refused(
-    client: SyncASGITestClient, events: list[str], session_id: UUID, description: str, nodes: dict[str, list[str]]
+    client: SyncASGITestClient,
+    events: list[str],
+    session_id: UUID,
+    description: str,
+    options: dict[str, list[str]],
+    *,
+    inject: bool = False,
 ) -> None:
     refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Ratings"})
     assert refused.status_code == 409, refused.text
+    advice = (
+        "Remove the file_inject step, then publish again."
+        if inject
+        else "Write the content into the pipeline itself or remove the option or step, then publish again."
+    )
     assert refused.json()["detail"] == {
         "error_type": "library_entry_needs_inline_text",
-        "detail": f"Library entries cannot include uploaded files. {description}. "
-        "Write the content into the pipeline itself or remove the option or step, then publish again.",
-        "nodes": nodes,
+        "detail": f"Library entries cannot include uploaded files. {description}. {advice}",
+        "options": options,
     }
     _assert_nothing_published(client, events)
 
@@ -389,7 +399,7 @@ def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestCli
         _persist_state(client, session_id, replace(state, nodes=(node,)))
 
     save({"blob_ref": str(uuid4()), "mode": "inline_content", "sha256": "ab" * 32, "encoding": "utf-8"})
-    _assert_upload_refused(client, events, session_id, f"{label} in step 'rate' uses one", {"rate": [path]})
+    _assert_upload_refused(client, events, session_id, f"{label} in step 'rate' uses one", {"step:rate": [path]})
 
     save("Give a score for {{ row.review }}")
     published = client.post(url, json={"title": "Ratings"})
@@ -421,7 +431,9 @@ def test_publish_names_uploaded_step_options(
     state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
     node = replace(state.nodes[0], id="rate", plugin=plugin, options=options)
     _persist_state(client, session_id, replace(state, nodes=(node,)))
-    _assert_upload_refused(client, events, session_id, f"{label} in step 'rate' uses one", {"rate": [path]})
+    _assert_upload_refused(
+        client, events, session_id, f"{label} in step 'rate' uses one", {"step:rate": [path]}, inject=plugin == "file_inject"
+    )
 
 
 @pytest.mark.parametrize(
@@ -449,7 +461,23 @@ def test_publish_names_uploaded_source_and_output_options(
         output = state.outputs[0]
         state = replace(state, outputs=(replace(output, options={**output.options, "delimiter": _UPLOAD}),))
     _persist_state(client, session_id, state)
-    _assert_upload_refused(client, events, session_id, description, {})
+    expected = {"source:source": ["system_prompt" if source_plugin == "llm" else "delimiter"]} if source_plugin else {}
+    if output_file:
+        expected["output:out"] = ["delimiter"]
+    _assert_upload_refused(client, events, session_id, description, expected)
+
+
+def test_publish_names_a_reserved_field_without_claiming_an_upload(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    node = replace(state.nodes[0], id="rate", plugin="field_mapper", options={"mapping": {"blob_ref": "document"}})
+    _persist_state(client, session_id, replace(state, nodes=(node,)))
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Ratings"})
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]["detail"]
+    assert "blob_ref" in detail and "mapping" in detail and "rate" in detail and "uploaded" not in detail
+    _assert_nothing_published(client, events)
 
 
 def test_publish_review_drift_refuses_without_writing(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:

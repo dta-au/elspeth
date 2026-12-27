@@ -122,7 +122,7 @@ describe("LibraryDialog", () => {
     const detail = "Library entries cannot include uploaded files. The prompt for query 2 in step 'rate' uses one. "
       + "Write the content into the pipeline itself or remove the option or step, then publish again.";
     api.publishLibraryEntry.mockImplementationOnce(() => parseResponse(new Response(JSON.stringify({ detail: {
-      error_type: "library_entry_needs_inline_text", detail, nodes: { rate: ["queries[1].template"] },
+      error_type: "library_entry_needs_inline_text", detail, options: { "step:rate": ["queries[1].template"] },
     } }), { status: 409, headers: { "Content-Type": "application/json" } })));
     render(<LibraryDialog onClose={vi.fn()} />);
     await userEvent.type(screen.getByLabelText("Title"), "Ratings");

@@ -36,6 +36,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, TypedDict
 
+from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_state import (
     CompositionJsonObject,
     CompositionNodePayload,
@@ -602,18 +603,11 @@ def _recursive_public_option_projection(
     strip_storage_here: bool = False,
     custody_subtree: bool = False,
     strip_bind_source_mode: bool = False,
-    path: str = "",
-    removed_blob_markers: list[str] | None = None,
 ) -> Any:
     """Project options without treating arbitrary plugin data as custody.
 
-    A nested mapping carrying ``blob_ref`` is a widened blob marker (plugin
-    configs are ``extra="forbid"``, so the key is web-side linkage). It is
-    removed WHOLE: dropping only its ``blob_ref`` would leave a headless
-    ``{mode, sha256, encoding}`` fragment that names no file yet still
-    carries the file's digest. Each removed marker's option path is appended
-    to ``removed_blob_markers`` when a list is supplied, so the redaction
-    account is produced by the scrub itself and cannot drift from it.
+    Remove the whole mapping containing a reserved ``blob_ref`` key.
+    Dropping just the key would leave the rest of a file marker behind.
     """
     if isinstance(value, Mapping):
         projected: dict[str, Any] = {}
@@ -626,27 +620,19 @@ def _recursive_public_option_projection(
                 continue
             if strip_bind_source_mode and key in _PUBLIC_SOURCE_BLOB_ENTRY_KEYS:
                 continue
-            child_path = f"{path}.{key}" if path else str(key)
             if isinstance(nested, Mapping) and "blob_ref" in nested:
-                if removed_blob_markers is not None:
-                    removed_blob_markers.append(child_path)
                 continue
             child_custody_subtree = custody_subtree or key in _PUBLIC_CUSTODY_SUBTREE_KEYS
             projected[key] = _recursive_public_option_projection(
                 nested,
                 custody_subtree=child_custody_subtree,
                 strip_bind_source_mode=False,
-                path=child_path,
-                removed_blob_markers=removed_blob_markers,
             )
         return projected
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         items: list[Any] = []
-        for index, item in enumerate(value):
-            item_path = f"{path}[{index}]"
+        for item in value:
             if isinstance(item, Mapping) and "blob_ref" in item:
-                if removed_blob_markers is not None:
-                    removed_blob_markers.append(item_path)
                 continue
             items.append(
                 _recursive_public_option_projection(
@@ -654,8 +640,6 @@ def _recursive_public_option_projection(
                     strip_storage_here=strip_storage_here,
                     custody_subtree=custody_subtree,
                     strip_bind_source_mode=strip_bind_source_mode,
-                    path=item_path,
-                    removed_blob_markers=removed_blob_markers,
                 )
             )
         return items
@@ -725,13 +709,8 @@ def generate_yaml(state: CompositionState) -> str:
 class PublicExportRedaction(TypedDict):
     """What the public projection stripped, per component.
 
-    Keys are component names (node ids for ``nodes``). For sources and
-    outputs, values are the sorted top-level option keys the projection
-    removed (storage path carriers and blob linkage). For nodes, values are
-    the sorted option paths (``tables.t.reference_content``, ``parts[1]``)
-    of the uploaded-file markers the projection removed whole. Components
-    that lost nothing are absent, so all-empty mappings mean the export is
-    complete as-is.
+    Each component lists its file option paths. Sources and outputs also
+    list the top-level storage keys removed by the public projection.
     """
 
     sources: dict[str, list[str]]
@@ -751,10 +730,10 @@ PUBLIC_EXPORT_REBIND_GUIDANCE = (
     'source_blob_ids={"<source name>": "<session blob id>"}; sink paths are not exported: set each one after import, '
     'or pass sink_path_bindings={"<sink name>": {"path": {"folder": "outputs", "relative_path": "<file>"}}}.'
 )
-PUBLIC_EXPORT_NODE_REBIND_GUIDANCE = (
-    "Each redacted node lost the uploaded files it read, at the options its line names. Upload them to the target "
-    "session and choose them on import, or pass "
-    'inline_blob_bindings={"node:<node>.options.<option>": {"blob_id": "<session blob id>"}}.'
+PUBLIC_EXPORT_FILE_REBIND_GUIDANCE = (
+    "For each listed option, upload its file and choose it on import, or pass "
+    'inline_blob_bindings={"<kind>:<name>.options.<option>": {"blob_id": "<session blob id>"}}. '
+    "Use source, node or output for <kind> and dotted list positions such as queries.0.template."
 )
 
 # Source top level only (the ``strip_bind_source_mode`` call): a ``blob_rows``
@@ -767,14 +746,17 @@ _PUBLIC_SOURCE_LINKAGE_KEYS = frozenset({"blob_ref", "blob_id"}) | _PUBLIC_SOURC
 type _OptionValue = None | bool | int | float | str | Mapping[str, _OptionValue] | tuple[_OptionValue, ...] | list[_OptionValue]
 
 
-def uploaded_file_options(state: CompositionState) -> dict[tuple[str, str], list[str]]:
-    """Find file markers before library publication, including beneath keys omitted from export."""
+def uploaded_file_options(state: CompositionState, *, reserved: list[str] | None = None) -> dict[tuple[str, str], list[str]]:
+    """Find file markers even below omitted keys. ``reserved`` collects other uses of the reserved key, which the projection drops too."""
 
     def paths(value: _OptionValue, path: str) -> Iterator[str]:
         if isinstance(value, Mapping):
             if path and "blob_ref" in value:
-                yield path
-                return
+                if is_widened_blob_ref(dict(value)) is not None:
+                    yield path
+                    return
+                if reserved is not None:
+                    reserved.append(f"{kind}:{name}.options.{path}")
             for key, child in value.items():
                 # Authoring records belong to the server only at the option root.
                 if not path and key in AUTHORING_METADATA_OPTION_KEYS:
@@ -789,37 +771,26 @@ def uploaded_file_options(state: CompositionState) -> dict[tuple[str, str], list
         *(("step", node.id, node.options) for node in state.nodes),
         *(("output", output.name, output.options) for output in state.outputs),
     )
-    return {(kind, name): found for kind, name, options in components if (found := sorted(paths(options, "")))}
+    files = {}
+    for kind, name, options in components:
+        if found := sorted(paths(options, "")):
+            files[kind, name] = found
+    return files
 
 
-def public_export_redaction(state: CompositionState) -> PublicExportRedaction:
-    """Account for what :func:`generate_public_yaml` strips from ``state``.
-
-    Derived from the same key-set authorities the projection itself uses
-    (``_PUBLIC_STORAGE_OPTION_KEYS`` and the blob-linkage keys), over the same
-    export state, so the account cannot drift from the
-    scrub (elspeth-06f92da0d9). Top-level option keys only: that is where the
-    schema-defined source/sink storage carriers live; recursive scrubs of
-    nested custody subtrees stay undocumented here because they carry no
-    re-bindable user data.
-    """
+def _storage_redaction(state: CompositionState) -> PublicExportRedaction:
+    """Account separately for the top-level keys that need a source data or sink path binding."""
     sources: dict[str, list[str]] = {}
     for source_name, source in state.sources.items():
         stripped = sorted(key for key in source.options if key in _PUBLIC_STORAGE_OPTION_KEYS or key in _PUBLIC_SOURCE_LINKAGE_KEYS)
         if stripped:
             sources[source_name] = stripped
-    nodes: dict[str, list[str]] = {}
-    for node in state.nodes:
-        removed_markers: list[str] = []
-        _recursive_public_option_projection(node.options, removed_blob_markers=removed_markers)
-        if removed_markers:
-            nodes[node.id] = sorted(removed_markers)
     outputs: dict[str, list[str]] = {}
     for output in state.outputs:
         stripped = sorted(key for key in output.options if key in _PUBLIC_STORAGE_OPTION_KEYS or key == "blob_id")
         if stripped:
             outputs[output.name] = stripped
-    return {"sources": sources, "nodes": nodes, "outputs": outputs}
+    return {"sources": sources, "nodes": {}, "outputs": outputs}
 
 
 def sources_reading_uploaded_blobs(state: CompositionState) -> tuple[str, ...]:
@@ -856,35 +827,47 @@ def _marker_labels(keys: list[str]) -> str:
     return ",".join(sorted({_MARKER_LABELS[key] for key in keys}))
 
 
-def public_export_redaction_header(state: CompositionState) -> str:
-    """Marker block for a public export that leaves ELSPETH as a document.
-
-    Returns ``""`` when the projection stripped nothing. Apply this ONLY at
-    the user-download boundary (``GET /{session_id}/state/yaml``) and never
-    inside :func:`generate_public_yaml` — see that function for why the other
-    consumers keep bare bytes. Deterministic for a given state: the account is
-    derived from the same state the body is.
-    """
-    redaction = public_export_redaction(state)
-    if not redaction["sources"] and not redaction["nodes"] and not redaction["outputs"]:
-        return ""
+def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction, str, str]:
+    """Build the page's list and the download's comment lines from one inventory."""
+    redaction = _storage_redaction(state)
+    reserved: list[str] = []
+    files = uploaded_file_options(state, reserved=reserved)
+    if not redaction["sources"] and not redaction["outputs"] and not files and not reserved:
+        return redaction, "", ""
+    guidance = PUBLIC_EXPORT_REBIND_GUIDANCE
+    if files:
+        guidance = PUBLIC_EXPORT_FILE_REBIND_GUIDANCE
+        if redaction["sources"]:
+            guidance += " For source lines without options=, bind the source data with source_blob_ids or source_blob_rows."
+        if redaction["outputs"]:
+            guidance += " Set missing output paths after import or pass sink_path_bindings."
+    if reserved:
+        entered_again = f"Not exported, because they use the reserved key blob_ref: {json.dumps(sorted(reserved))}. Enter these options again after import."
+        guidance = f"{guidance} {entered_again}" if files or redaction["sources"] or redaction["outputs"] else entered_again
     lines = [PUBLIC_EXPORT_REDACTION_HEADER]
     for source_name, keys in redaction["sources"].items():
         lines.append(f"{PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX}{source_name} stripped={_marker_labels(keys)}")
-    for node_id, option_paths in redaction["nodes"].items():
-        # Every node entry is blob linkage. The option paths are listed because
-        # nothing else in the document says which option lost its file, and a
-        # query without its prompt falls back to the step's common one. JSON
-        # keeps any name on this one comment line.
-        lines.append(
-            f"{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}{node_id} stripped={_MARKER_LABELS['blob_ref']} options={json.dumps(option_paths)}"
-        )
     for output_name, keys in redaction["outputs"].items():
         lines.append(f"{PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX}{output_name} stripped={_marker_labels(keys)}")
-    lines.append(f"# {PUBLIC_EXPORT_REBIND_GUIDANCE}")
-    if redaction["nodes"]:
-        lines.append(f"# {PUBLIC_EXPORT_NODE_REBIND_GUIDANCE}")
-    return "\n".join(lines) + "\n"
+    groups = {
+        "source": (redaction["sources"], PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX),
+        "step": (redaction["nodes"], PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX),
+        "output": (redaction["outputs"], PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX),
+    }
+    for (kind, name), paths in files.items():
+        group, prefix = groups[kind]
+        group[name] = sorted(set(group.get(name, ())).union(paths))
+        lines.append(f"{prefix}{name} stripped=blob-linkage options={json.dumps(paths)}")
+    lines.append(f"# {guidance}")
+    return redaction, "\n".join(lines) + "\n", guidance
+
+
+def public_export_redaction(state: CompositionState) -> PublicExportRedaction:
+    return public_export_notice(state)[0]
+
+
+def public_export_redaction_header(state: CompositionState) -> str:
+    return public_export_notice(state)[1]
 
 
 def generate_public_yaml(state: CompositionState) -> str:

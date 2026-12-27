@@ -38,7 +38,9 @@ from elspeth.web.composer.interpretation_surfacing import surface_pending_interp
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
+from elspeth.web.composer.tools.blobs import _apply_inline_blob_marker
 from elspeth.web.composer.tools.sessions import _assert_affected_component
+from elspeth.web.composer.yaml_generator import generate_public_yaml, public_export_redaction, public_export_redaction_header
 from elspeth.web.composer.yaml_importer import MAX_RUNTIME_YAML_IMPORT_CHARS, composition_state_from_runtime_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.interpretation_state import InterpretationReviewPending, interpretation_sites, materialize_state_for_execution
@@ -47,6 +49,7 @@ from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inline_blob_refs
 from elspeth.web.sessions.models import composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData, InterpretationPlaceholderConsumedError
 from elspeth.web.sessions.telemetry import _FakeCounter
@@ -520,9 +523,9 @@ async def test_import_refuses_an_answer_that_fits_no_query(tmp_path: Path, node_
     ],
 )
 def test_marker_line_is_read_whole_or_as_naming_no_option(line: str, expected: dict[str, frozenset[str] | None]) -> None:
-    from elspeth.web.sessions.routes.composer.state import _redaction_marker_node_options
+    from elspeth.web.sessions.routes.composer.state import _redaction_marker_options
 
-    assert _redaction_marker_node_options(f"# before\n{line}sources: {{}}\n") == expected
+    assert _redaction_marker_options(f"# before\n{line}sources: {{}}\n") == {f"node:{name}": paths for name, paths in expected.items()}
 
 
 def test_queries_without_a_prompt() -> None:
@@ -549,6 +552,60 @@ def _missing(env: _Env, session_id: uuid.UUID, yaml: str) -> dict[str, Any]:
     assert response.status_code == 200, response.text
     body: dict[str, Any] = response.json()
     return body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("component", "option", "role"),
+    [
+        ("node:rate", "prompt_template", "common"),
+        ("node:rate", "system_prompt", "system"),
+        ("node:rate", "queries[1].template", "query"),
+        ("node:rate", "lookup.blob_id", "other"),
+        ("source:source", "system_prompt", "system"),
+        ("source:source", "delimiter", "other"),
+        ("output:main", "delimiter", "other"),
+    ],
+)
+async def test_export_lists_the_file_and_import_reattaches_it(tmp_path: Path, component: str, option: str, role: str) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+    marker = {"blob_ref": str(uuid.uuid4()), "mode": "inline_content", "sha256": "ab" * 32}
+    state = composition_state_from_runtime_yaml(_yaml(COMMON + (LISTED if role == "query" else ""), marker=""))
+    source, output = state.sources["source"], state.outputs[0]
+    source = replace(source, options={**source.options, "path": "reviews.csv"})
+    output = replace(output, plugin="csv", options={"path": "out.csv", "schema": {"mode": "observed"}})
+    if component == "source:source" and option == "system_prompt":
+        source = replace(
+            source, plugin="llm", options={"profile": "task-role", "prompt_template": "Supply a review.", "response_field": "review"}
+        )
+    field = f"{component}.options.{option.replace('[1]', '.1')}"
+    state = _apply_inline_blob_marker(replace(state, sources={"source": source}, outputs=(output,)), field, marker)
+    document = public_export_redaction_header(state) + generate_public_yaml(state)
+    kind, name = component.split(":")
+    assert f'# redacted-{kind}: {name} stripped=blob-linkage options=["{option}"]' in document.splitlines()
+    assert marker["blob_ref"] not in document
+    assert public_export_redaction(state)[kind + "s"][name] == ([option, "path"] if option == "delimiter" else [option])
+    missing = _missing(env, session_id, document)
+    assert [item["name"] for item in missing["sources"]] == (["source"] if source.plugin == "csv" else [])
+    assert missing["outputs"] == [{"name": "main", "option": "path"}]
+    assert [(row["field_path"], row["role"]) for row in missing["prompts"]] == [(field, role)]
+    blob = await env.upload(session_id, "option.txt", b"," if option == "delimiter" else b"Rate reviews.", "text/plain")
+    data = {row["name"]: str((await env.upload(session_id, "reviews.csv", CSV, "text/csv")).id) for row in missing["sources"]}
+    result = env.import_yaml(
+        session_id,
+        {
+            "yaml": document,
+            "source_blob_ids": data,
+            "sink_path_bindings": SINKS,
+            "inline_blob_bindings": {field: {"blob_id": str(blob.id)}},
+        },
+    )
+    assert result.status_code == 200, result.text
+    stored = await env.service.get_current_state(session_id)
+    assert stored is not None
+    (ref,) = inline_blob_refs(InlinePreflightState.from_stored_state(stored))
+    assert (ref.field_path, ref.blob_id, ref.sha256) == (field, blob.id, blob.content_hash)
 
 
 @pytest.mark.asyncio

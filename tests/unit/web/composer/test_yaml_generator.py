@@ -35,6 +35,7 @@ from elspeth.web.composer.yaml_generator import (
     public_export_redaction,
     public_export_redaction_header,
     public_projection_digest,
+    uploaded_file_options,
 )
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, SOURCE_AUTHORING_KEY
@@ -1891,6 +1892,27 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
         assert f'{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}lookup stripped=blob-linkage options=["tables.t.reference_content"]\n' in header
         assert _NODE_MARKER_BLOB_ID not in header
         assert _NODE_MARKER_SHA256 not in header
+
+    def test_only_root_authoring_records_are_skipped(self) -> None:
+        state = self._state({SOURCE_AUTHORING_KEY: {"draft": _NODE_INLINE_MARKER}, "lookup": {SOURCE_AUTHORING_KEY: _NODE_INLINE_MARKER}})
+        assert uploaded_file_options(state) == {("step", "lookup"): ["lookup.source_authoring"]}
+        assert public_export_redaction(state)["nodes"] == {"lookup": ["lookup.source_authoring"]}
+
+    def test_a_source_prompt_and_a_sink_path_need_no_source_data(self) -> None:
+        state = self._state({})
+        source = replace(state.sources["source"], plugin="llm", options={"system_prompt": _NODE_INLINE_MARKER})
+        output = replace(state.outputs[0], options={"path": "out.json"})
+        header = public_export_redaction_header(replace(state, sources={"source": source}, outputs=(output,)))
+        assert "inline_blob_bindings" in header and "sink_path_bindings" in header
+        assert "source_blob_ids" not in header
+
+    def test_a_field_named_blob_ref_is_not_a_file(self) -> None:
+        state = self._state({"mapping": {"blob_ref": "document"}})
+        assert uploaded_file_options(state) == {}
+        assert public_export_redaction(state)["nodes"] == {}
+        header = public_export_redaction_header(state)
+        assert '["step:lookup.options.mapping"]' in header and "Enter these options again" in header
+        assert "upload" not in header and "inline_blob_bindings" not in header
 
 
 _BLOB_ROWS_BLOB_ID = "33333333-3333-4333-8333-333333333333"

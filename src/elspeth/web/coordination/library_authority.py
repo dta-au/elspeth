@@ -71,16 +71,20 @@ def _option_label(path: str) -> str:
 
 
 class LibraryEntryNeedsInlineText(LibraryAuthorityRefusal):
-    def __init__(self, options: dict[tuple[str, str], list[str]]) -> None:
-        self.nodes = {name: paths for (kind, name), paths in options.items() if kind == "step"}
+    def __init__(self, options: dict[tuple[str, str], list[str]], state: CompositionState) -> None:
+        self.options = {f"{kind}:{name}": paths for (kind, name), paths in options.items()}
         labels = [f"{_option_label(path)} in {kind} {name!r}" for (kind, name), paths in options.items() for path in paths]
         labels[0] = labels[0][0].upper() + labels[0][1:]
         subject = labels[0] if len(labels) == 1 else f"{', '.join(labels[:-1])} and {labels[-1]}"
         verb = "uses" if len(labels) == 1 else "use"
-        super().__init__(
-            f"Library entries cannot include uploaded files. {subject} {verb} one. "
-            "Write the content into the pipeline itself or remove the option or step, then publish again."
-        )
+        advice = "Write the content into the pipeline itself or remove the option or step, then publish again."
+        if any(node.plugin == "file_inject" and ("step", node.id) in options for node in state.nodes):
+            advice = "Remove the file_inject step, then publish again."
+        super().__init__(f"Library entries cannot include uploaded files. {subject} {verb} one. {advice}")
+
+
+class LibraryReservedOption(LibraryAuthorityRefusal):
+    """The public projection omits mappings containing the reserved blob_ref key."""
 
 
 class LibraryPublisherNotActive(LibraryAuthorityRefusal):
@@ -401,8 +405,14 @@ class RepositoryLibraryAuthority:
         blob_backed = sources_reading_uploaded_blobs(state)
         if blob_backed:
             raise LibraryEntryNeedsProfileBoundSource(blob_backed)
-        if options := uploaded_file_options(state):
-            raise LibraryEntryNeedsInlineText(options)
+        reserved: list[str] = []
+        options = uploaded_file_options(state, reserved=reserved)
+        if reserved:
+            raise LibraryReservedOption(
+                f"Option {reserved[0]!r} uses the reserved key 'blob_ref'. Rename the field or correct the file reference."
+            )
+        if options:
+            raise LibraryEntryNeedsInlineText(options, state)
         payload_bytes = generate_public_yaml(state).encode("utf-8")
         payload_digest = hashlib.sha256(payload_bytes).hexdigest()
         entry_id = str(uuid.uuid4())

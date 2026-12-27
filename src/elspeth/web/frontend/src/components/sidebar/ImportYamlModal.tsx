@@ -1209,9 +1209,11 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
                   {`The export does not say which files these steps read: ${missingFiles.steps_without_names.join(", ")}. Attach them in the session after the import.`}
                 </p>
               )}
-              {missingPrompts.filter((file) => file.role === "other" && !promptAnswers[file.field_path]).map((file) => (
+              {missingPrompts.filter((file) => (file.role === "other" || !file.field_path.startsWith("node:")) && !promptAnswers[file.field_path]).map((file) => (
                 <p key={file.field_path} className="import-yaml-preview-warning" role="status">
-                  {`Step ${file.step} has no file for ${file.name}. Rows fail if its prompt uses that value. Import the same YAML again and add the file.`}
+                  {file.field_path.startsWith("node:")
+                    ? `Step ${file.step} has no file for ${file.name}. Rows fail if its prompt uses that value. Import the same YAML again and add the file.`
+                    : `No file chosen for ${file.name} in ${file.step}. Choose a file to restore this option.`}
                 </p>
               ))}
               {filesStatus !== "" && <p className="import-yaml-preview-warning" role="status">{filesStatus}</p>}

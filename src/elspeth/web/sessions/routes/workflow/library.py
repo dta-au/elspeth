@@ -38,6 +38,7 @@ from elspeth.web.coordination.library_authority import (
     LibraryPublished,
     LibraryPublisherNotActive,
     LibraryRejectionNoteRequired,
+    LibraryReservedOption,
     RepositoryLibraryAuthority,
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -75,13 +76,14 @@ class LibraryErrorDetail(TypedDict):
     error_type: str
     detail: str
     sources: NotRequired[list[str]]
-    nodes: NotRequired[dict[str, list[str]]]
+    options: NotRequired[dict[str, list[str]]]
     current_state: NotRequired[LibraryEntryState]
 
 
 _ERROR_TYPES: dict[type[LibraryAuthorityRefusal], str] = {
     LibraryCompartmentNotConfigured: "compartment_not_configured",
     LibraryEntryNeedsInlineText: "library_entry_needs_inline_text",
+    LibraryReservedOption: "library_reserved_option",
     LibraryEntryNeedsProfileBoundSource: "library_entry_needs_profile_bound_source",
     LibraryPublisherNotActive: "library_publisher_not_active",
     LibraryForkerNotActive: "library_forker_not_active",
@@ -242,7 +244,7 @@ def _refused(exc: LibraryAuthorityRefusal) -> HTTPException:
     if type(exc) is LibraryEntryNeedsProfileBoundSource:
         detail["sources"] = list(exc.source_names)
     elif type(exc) is LibraryEntryNeedsInlineText:
-        detail["nodes"] = exc.nodes
+        detail["options"] = exc.options
     elif type(exc) is LibraryEntryAlreadyCurated or type(exc) is LibraryEntryNotForkable:
         detail["current_state"] = exc.current_state
     return HTTPException(status_code=409, detail=detail)

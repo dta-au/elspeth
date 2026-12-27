@@ -821,7 +821,7 @@ describe("ImportYamlModal", () => {
       fireEvent.change(await screen.findByRole("combobox", { name: "Uploaded file for source reviews" }), { target: { value: csv.id } });
       expect(screen.getByText(/Still open: 32 prompts without a file and 1 output without a file name/)).toBeInTheDocument();
 
-      const picker = screen.getByLabelText("Add prompt files");
+      const picker = screen.getByLabelText("Add files for prompts and other options");
       await waitFor(() => expect(picker).toBeEnabled());
       await userEvent.upload(picker, names.map((name) => new File([`Prompt ${name}`], `${name}.txt`, { type: "text/plain" })));
       await waitFor(() => expect(api.uploadBlob).toHaveBeenCalledTimes(32));
@@ -889,6 +889,30 @@ describe("ImportYamlModal", () => {
       expect(screen.queryByText(warning)).not.toBeInTheDocument();
     });
 
+    it("asks separately for source and output options and submits their exact bindings", async () => {
+      const blob = makeBlob({ id: "option-file", filename: "comma.txt", mime_type: "text/plain" });
+      vi.mocked(api.listBlobs).mockResolvedValue([blob]);
+      const prompts = [
+        query("delimiter", { step: "source reviews", field_path: "source:reviews.options.delimiter", role: "other" }),
+        query("delimiter", { step: "output main", field_path: "output:main.options.delimiter", role: "other" }),
+        query("system_prompt", { step: "source notes", field_path: "source:notes.options.system_prompt", role: "system" }),
+      ];
+      await open({ prompts });
+      expect(screen.getByText(/No file chosen for delimiter in source reviews/)).toBeInTheDocument();
+      expect(screen.getByText(/No file chosen for delimiter in output main/)).toBeInTheDocument();
+      expect(screen.queryByText(/Rows fail|cannot run/)).not.toBeInTheDocument();
+      for (const label of ["delimiter in source reviews", "delimiter in output main", "System prompt in source notes"]) {
+        const select = screen.getByRole("combobox", { name: `File for ${label}` });
+        await waitFor(() => expect(select).toBeEnabled());
+        fireEvent.change(select, { target: { value: blob.id } });
+      }
+      expect(screen.queryByText(/No file chosen for/)).not.toBeInTheDocument();
+      await clickImport();
+      await waitFor(() => expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", PIPELINE_YAML, undefined, {
+        inline_blob_bindings: Object.fromEntries(prompts.map(({ field_path }) => [field_path, { blob_id: blob.id }])),
+      }));
+    });
+
     it("keeps Import closed until each query has a file or the common prompt", async () => {
       const blob = makeBlob({ id: "file-q01", filename: "q01.txt", mime_type: "text/plain" });
       vi.mocked(api.listBlobs).mockResolvedValue([blob]);
@@ -924,7 +948,7 @@ describe("ImportYamlModal", () => {
           : Promise.resolve(makeBlob({ id: "file-q01", filename: file.name, mime_type: "text/plain" })),
       );
       await open({ prompts: [query("q01"), query("q02")] });
-      const picker = screen.getByLabelText("Add prompt files");
+      const picker = screen.getByLabelText("Add files for prompts and other options");
       await waitFor(() => expect(picker).toBeEnabled());
       await userEvent.upload(picker, ["q01.txt", "q02.txt"].map((name) => new File(["x"], name, { type: "text/plain" })));
       expect(await screen.findByRole("alert")).toHaveTextContent("1 file was not uploaded. q02.txt: Too large.");
