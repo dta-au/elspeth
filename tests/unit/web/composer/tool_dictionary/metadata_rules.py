@@ -12,8 +12,12 @@ from elspeth.web.composer.tool_batch import NO_CHANGE_HINT_TEXT
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario
 from tests.unit.web.composer.tool_dictionary.claim_rules import (
+    APPROVALS,
+    COMPARED,
+    DRAFTS,
     LEFT_OUT,
     NO_DIFFERENCE,
+    PROPOSALS,
     ClaimRule,
     Facet,
     Ground,
@@ -21,13 +25,18 @@ from tests.unit.web.composer.tool_dictionary.claim_rules import (
     argument_refusal,
     assert_refused_outside_the_offer,
     decided,
+    measured,
     never_filled,
+    refused_call_kept,
     result_rule,
     said,
     semantic,
+    writes_only,
 )
+from tests.unit.web.composer.tool_dictionary.drafts import findings
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
 from tests.unit.web.composer.tool_dictionary.metadata_cases import NOTHING_CHANGED
+from tests.unit.web.composer.tool_dictionary.observations import Missing
 
 _FIELDS = ("name", "description")
 
@@ -68,6 +77,29 @@ def _assert_applied(step: Step) -> None:
     assert step.actual["members"]["updated_state"] == after
 
 
+def _stores(run: Run, step: Step, edits_before: int) -> dict[str, int]:
+    """What a call of this tool leaves in the session store, beside what any turn writes.
+
+    An applied edit is a new version of the draft. The first one also retires a request to approve a run, which only a
+    complete draft can have. An edit that waits is one proposal and its first event.
+    """
+    if not step.succeeded:
+        return refused_call_kept(run, step)
+    if _staged(run):
+        return {PROPOSALS: 1, "proposal_events": 1} if _changed(step) else {}
+    return {DRAFTS: 1, **({APPROVALS: 0} if step.before["outputs"] and not edits_before else {})}
+
+
+def metadata_writes(run: Run) -> None:
+    """Every call of every run changes the tables that the claims on effects name, and no other."""
+    edits = 0
+    for step in run.steps:
+        # A session that approves each change starts without a proposal, because only one can wait.
+        compared = COMPARED - {PROPOSALS} if _staged(run) else COMPARED
+        writes_only(run, step, _stores(run, step, edits), compared)
+        edits += step.succeeded
+
+
 def edits_metadata_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     """A call edits the draft at once and touches nothing else. A refused call leaves everything as it was."""
     if cell.kind is not RequirementKind.EFFECTS or run.surface.lifecycle is not Lifecycle.CALL:
@@ -75,9 +107,6 @@ def edits_metadata_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | No
     assert ground.facts is not None and ground.facts.mutating is True
     shown = None
     for step in run.steps:
-        for name in ("pending_proposals", "blob_writes", "review_writes"):
-            pair = step.resources[name]
-            assert pair is None or pair[0] == pair[1], name
         if not step.executed:
             assert step.unchanged
             shown = Facet.SHOWN if cell.scenario is Scenario.REFUSAL else shown
@@ -110,8 +139,11 @@ def _refused_while_waiting(step: Step) -> bool:
     """One proposal waits at a time. A further change is refused whole until the user has decided."""
     if not step.executed or step.succeeded:
         return False
-    codes = [entry["error_code"] for entry in step.actual["members"]["validation"]["errors"]]
-    assert codes == ["approval_proposal_pending"], codes
+    told = step.actual["members"]["validation"]["errors"]
+    assert told and told[0]["error_code"] == "approval_proposal_pending", told
+    # Behind the refusal stand the errors that the draft itself has.
+    standing = [(entry["component"], entry["message"], entry["severity"], entry["error_code"]) for entry in told[1:]]
+    assert tuple(standing) == findings(step.before).errors, standing
     return True
 
 
@@ -122,14 +154,10 @@ def stages_an_edit(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     shown = None
     for step in run.steps:
         assert step.unchanged
-        waiting = step.resources["pending_proposals"]
-        for name in ("blob_writes", "review_writes"):
-            assert step.resources[name] is None or step.resources[name][0] == step.resources[name][1], name
         if _refused_while_waiting(step):
-            assert waiting == [1, 1]
+            assert PROPOSALS in measured(step, "held")
             continue
         changes = step.executed and bool(_changed(step))
-        assert waiting is not None and waiting[1] == waiting[0] + (1 if changes else 0)
         if not step.executed:
             shown = Facet.SHOWN if cell.scenario is Scenario.REFUSAL else shown
             continue
@@ -212,7 +240,7 @@ def repeated_edit(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         assert second.succeeded and second.before == first.after and second.after["version"] == first.before["version"] + 2
         assert first.actual["members"]["data"] != second.actual["members"]["data"]
     for step in run.steps:
-        assert step.resources["information"] is None
+        assert step.resources["information"] == Missing.ABSENT
         row = step.receipt("settled")
         assert row is None or '"cache_hit":false' in row["reloaded_json"].replace(" ", "")
     return Facet.SHOWN
@@ -376,8 +404,8 @@ def metadata_is_taught(run: Run, cell: ProofCell, ground: Ground) -> frozenset[s
 METADATA_RULES: Mapping[str, ClaimRule] = MappingProxyType(
     {
         "metadata_refusal": ClaimRule(RequirementKind.REFUSAL, metadata_refusal),
-        "edits_metadata_only": ClaimRule(RequirementKind.EFFECTS, edits_metadata_only),
-        "stages_an_edit": ClaimRule(RequirementKind.EFFECTS, stages_an_edit),
+        "edits_metadata_only": ClaimRule(RequirementKind.EFFECTS, edits_metadata_only, every=metadata_writes),
+        "stages_an_edit": ClaimRule(RequirementKind.EFFECTS, stages_an_edit, every=metadata_writes),
         "metadata_receipt": ClaimRule(RequirementKind.RESULT, result_rule(_receipt)),
         "metadata_decides": ClaimRule(RequirementKind.RESULT, decided(_new_version_and_nothing_else)),
         "metadata_never_fills": ClaimRule(RequirementKind.RESULT, metadata_never_fills),

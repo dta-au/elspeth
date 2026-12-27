@@ -22,14 +22,20 @@ from elspeth.web.composer.tool_dictionary.records import (
     evaluate_inventory,
 )
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    Admitted,
     ClaimOwner,
     EntryDocument,
     ExcusedRun,
+    Failed,
+    FindingBasis,
     ImplementationBasis,
     InventoryClaim,
+    OutOfReach,
     Replacement,
     ReviewedClaim,
+    SharedQuestion,
     StatedCall,
+    StatedError,
     StatedRun,
     parse_backlog_text,
     parse_entry,
@@ -68,11 +74,12 @@ _WITNESS_PATH = "tests/fixtures/composer_tool_contracts/observed/set_metadata/em
 def _envelope(*variants: str, tool: str = "set_metadata", case_id: str = "empty_patch") -> bytes:
     """A case-file observation envelope (SCHEMA §5) holding only the identity fields the decoder reads."""
     body = {
-        "schema_version": 1,
+        "schema_version": 2,
         "tool": tool,
         "case_id": case_id,
         "observed_on": "0" * 40,
         "variants": [{"variant_id": variant} for variant in variants],
+        "blocks": {},
     }
     return json.dumps(body).encode("utf-8")
 
@@ -99,6 +106,8 @@ def _metadata_snapshot() -> RegistrarSnapshot:
         mcp_management=(),
         planner_discovery=(),
         proposal=("set_metadata",),
+        not_strict=(),
+        data_on_failure=(),
     )
 
 
@@ -185,7 +194,8 @@ def test_g4_proven_bootstrap(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path, baseline=None, checker=None)
     snapshot = snapshot_live_registrars()
     placeholder = InventoryClaim("qualification.complete", "reviewed")
-    first = tuple(EntryDocument(ToolId(name), (placeholder,)) for name in sorted(snapshot.universe))
+    opens = dict(snapshot.not_strict)
+    first = tuple(EntryDocument(ToolId(name), (placeholder,), opens.get(name, ())) for name in sorted(snapshot.universe))
     rows = "".join(
         f"  - tool: {name}\n    claim:\n      namespace: {name}\n      claim_id: qualification.complete\n"
         for name in sorted(snapshot.universe)
@@ -715,7 +725,7 @@ def test_g4_witness_names_all_missing_variants_in_request_order(tmp_path: Path, 
         (b"{}", r"exception witness is not an observation envelope: set_metadata/empty_patch"),
         (_envelope("direct.default", tool="list_sources"), r"exception witness envelope identity differs from its path"),
         (_envelope("direct.default", case_id="other_case"), r"exception witness envelope identity differs from its path"),
-        (_envelope("direct.default").replace(b'"schema_version": 1', b'"schema_version": 2'), r"empty_patch: unsupported schema version$"),
+        (_envelope("direct.default").replace(b'"schema_version": 2', b'"schema_version": 1'), r"empty_patch: unsupported schema version$"),
         (_envelope(), r"empty_patch: no variants$"),
         (
             _envelope("direct.default").replace(b'{"variant_id": "direct.default"}', b'{"path": "direct"}'),
@@ -827,6 +837,20 @@ _EXCUSED = "        silent:\n          - {variants: [direct.default], reason: It
         (_stated_case("patch", "direct.default").replace("admitted", "refused"), _CITED, "refused with a code"),
         (_stated_case("patch", "direct.default").replace("admitted", "admitted, code: x"), _CITED, "refused with a code"),
         (_stated_case("patch", "direct.default").replace("admitted", "unknown"), _CITED, "refused with a code"),
+        *[
+            (_stated_case("patch", "direct.default").replace("admitted", told), _CITED, cause)
+            for told, cause in (
+                ("failed", "failed with errors"),
+                ("failed, errors: []", "failed with errors"),
+                ("failed, code: x", "failed with errors"),
+                ("failed, code: x, errors: [{code: x}]", "failed with errors"),
+                ("admitted, errors: [{code: x}]", "failed with errors"),
+                ("refused, code: x, errors: [{code: x}]", "failed with errors"),
+                ("failed, errors: [{code: x, text: Gone.}]", "a text if it has no code"),
+                ("failed, errors: [{}]", "a text if it has no code"),
+                ("failed, errors: [{text: ' '}]", "expected nonempty"),
+            )
+        ],
         (_stated_case("patch", "direct.default").replace(", outcome: admitted", ""), _CITED, "unexpected or missing"),
         (_stated_case("patch", "direct.default").replace("'{}'", "'{'"), _CITED, "Expecting property name"),
         (
@@ -847,7 +871,16 @@ _EXCUSED = "        silent:\n          - {variants: [direct.default], reason: It
         "excuse-without-a-reason",
         "refused-without-a-code",
         "admitted-with-a-code",
-        "third-outcome",
+        "unknown-outcome",
+        "failed-without-errors",
+        "failed-with-no-error",
+        "failed-with-a-code",
+        "failed-with-a-code-and-errors",
+        "admitted-with-errors",
+        "refused-with-errors",
+        "code-and-text",
+        "error-that-says-nothing",
+        "blank-text",
         "no-outcome",
         "no-json",
         "no-call",
@@ -864,8 +897,67 @@ def test_a_case_states_what_each_run_sends_and_what_comes_of_it(stated: str, cit
     (claim,) = parse_entry_text(text, "set_metadata").claims
     assert isinstance(claim, ReviewedClaim)
     (case,) = claim.cases
-    assert case.runs == (StatedRun("direct.default", (StatedCall("{}", None),)),)
+    assert case.runs == (StatedRun("direct.default", (StatedCall("{}", Admitted()),)),)
     assert case.excused == ((ExcusedRun("direct.default", "It has no wire."),) if cited != _CITED else ())
+
+
+def test_a_failed_call_states_every_error_in_its_order() -> None:
+    told = "failed, errors: [{text: Gone.}, {code: no_source_configured}]"
+    text = _with_cases(_stated_case("patch", "direct.default").replace("admitted", told), _CITED)
+    (claim,) = parse_entry_text(text, "set_metadata").claims
+    assert isinstance(claim, ReviewedClaim)
+    errors = (StatedError(None, "Gone."), StatedError("no_source_configured", None))
+    assert claim.cases[0].runs == (StatedRun("direct.default", (StatedCall("{}", Failed(errors)),)),)
+
+
+@pytest.mark.parametrize(
+    ("rows", "cause"),
+    [
+        ("[{paths: [web, planner], reason: It needs no session.}]", None),
+        ("[]", "named once, with its reason"),
+        ("[{paths: [], reason: It needs no session.}]", "named once, with its reason"),
+        ("[{paths: [web, web], reason: It needs no session.}]", "named once, with its reason"),
+        ("[{paths: [web], reason: ' '}]", "expected nonempty"),
+        ("[{paths: [web]}]", "unexpected or missing"),
+    ],
+    ids=["named", "none", "no-path", "twice", "blank-reason", "no-reason"],
+)
+def test_a_claim_names_the_paths_out_of_its_reach(rows: str, cause: str | None) -> None:
+    text = _with_cases(_stated_case("patch", "direct.default"), _CITED) + f"    out_of_reach: {rows}\n"
+    if cause is not None:
+        with pytest.raises(ValueError, match=cause):
+            parse_entry_text(text, "set_metadata")
+        return
+    (claim,) = parse_entry_text(text, "set_metadata").claims
+    assert isinstance(claim, ReviewedClaim)
+    assert claim.out_of_reach == tuple(OutOfReach(path, "It needs no session.") for path in ("web", "planner"))
+    with pytest.raises(ValueError, match="names its paths by its selector"):
+        parse_entry_text(_SHARED_CLAIM + f"    out_of_reach: {rows}\n", "shared")
+
+
+@pytest.mark.parametrize(
+    ("rows", "good"),
+    [
+        ("[/properties/a, /properties/b]", True),
+        ("[]", False),
+        ("[/properties/b, /properties/a]", False),
+        ("[/properties/a, /properties/a]", False),
+        ("[options]", False),
+        ("[' ']", False),
+        ("true", False),
+    ],
+    ids=["paths", "none", "unordered", "twice", "no-pointer", "blank", "no-list"],
+)
+def test_a_tool_without_the_strict_form_names_its_open_objects(rows: str, good: bool) -> None:
+    head, _, rest = _entry_text(_INVENTORY_ROW).partition("claims:")
+    text = f"{head}not_strict_because_open: {rows}\nclaims:{rest}"
+    if good:
+        assert parse_entry_text(text, "set_metadata").not_strict_because_open == ("/properties/a", "/properties/b")
+        with pytest.raises(ValueError, match="names its open objects once each and in order: shared"):
+            parse_entry_text(f"{_SHARED_CLAIM}not_strict_because_open: {rows}\n", "shared")
+        return
+    with pytest.raises(ValueError):
+        parse_entry_text(text, "set_metadata")
 
 
 _SHARED_CLAIM = (
@@ -966,6 +1058,139 @@ def test_g4_a_claim_about_a_whole_answer_succeeds_only_its_own_kind(tmp_path: Pa
     _hold_to_base(tmp_path, _SHARED_CLAIM + _SHARED_TURN, current, message)
 
 
+_QUESTION = (
+    "  - id: turn.last_request\n    kind: teaching\n    basis:\n      kind: finding\n      question: What does the last request offer?\n"
+    "    rule: The Web sends one more request.\n"
+    "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
+    "    applies:\n      selector: web_turn\n"
+)
+_BECAUSE = "      because: A run showed something else.\n    rule:"
+
+
+def _question(name: str = "turn.last_request", *, old: str | None = None, because: bool = False, selector: str = "web_turn") -> str:
+    text = _QUESTION.replace("turn.last_request", name).replace("web_turn", selector)
+    text = text.replace("    rule:", _BECAUSE) if because else text
+    return text if old is None else text + _SHARED_REPLACES.replace("framing.q1b_i", old)
+
+
+_SETTLED = _SHARED_TURN + _SHARED_REPLACES.replace("framing.q1b_i", "turn.last_request")
+
+
+def test_a_shared_question_names_no_assertion_and_is_no_claim(tmp_path: Path) -> None:
+    path = tmp_path / "config/cicd/composer-tool-contracts/shared.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(_SHARED_CLAIM + _question() + _question("mcp.records", selector="mcp_session"), encoding="utf-8")
+    document = parse_shared(path)
+    assert [claim.id for claim in document.claims] == ["framing.q1b_i"]
+    assert [(question.id, question.applies.value) for question in document.questions] == [
+        ("turn.last_request", "web_turn"),
+        ("mcp.records", "mcp_session"),
+    ]
+    assert type(document.questions[0]) is SharedQuestion
+    assert document.questions[0].basis == FindingBasis("What does the last request offer?")
+
+
+@pytest.mark.parametrize(
+    ("text", "cause"),
+    [
+        *[
+            (_question() + f"    {part}\n", "names no assertion and no run: turn.last_request")
+            for part in (f"assertion: {_TURN_TEST}", "cases: [{id: read}]", "exceptions: []", "constraints: []", "out_of_reach: []")
+        ],
+        (_question() + "    ruling: reviewed\n", "requires rule, assertion"),
+        (_question() + f"    ruling: reviewed\n    assertion: {_TURN_TEST}\n", "must name its ruling and nothing else"),
+        (_question(because=True), "why it takes the place of a claim, and names none"),
+        (_question(selector="web_planner_framing"), "is about a path: turn.last_request"),
+        (_question().partition("    applies:")[0], "is about a path: turn.last_request"),
+        (
+            _question().replace("kind: finding\n      question: What does the last request offer?", "kind: implementation"),
+            "Only an open question has a basis: turn.last_request",
+        ),
+        (_SHARED_TURN.replace(f"    assertion: {_TURN_TEST}\n", ""), "requires rule, assertion"),
+        (_question() + _question(), "duplicate claim identity"),
+    ],
+    ids=[
+        "assertion",
+        "cases",
+        "exceptions",
+        "constraints",
+        "out-of-reach",
+        "ruling",
+        "ruling-and-assertion",
+        "because-of-nothing",
+        "framing",
+        "no-selector",
+        "settled-by-a-basis",
+        "claim-without-an-assertion",
+        "twice",
+    ],
+)
+def test_a_shared_question_with_another_form_is_refused(text: str, cause: str) -> None:
+    with pytest.raises(ValueError, match=cause):
+        parse_entry_text(_SHARED_CLAIM + text, "shared")
+
+
+@pytest.mark.parametrize(
+    ("before", "current", "message"),
+    [
+        ("", _question(), None),
+        (_question(), _question(), None),
+        (_question(), _SETTLED, None),
+        (_question(), _question("turn.asked_again", old="turn.last_request", because=True), None),
+        (_question(), _question("turn.asked_again", old="turn.last_request"), "does not say why"),
+        (_SHARED_TURN, _question("turn.offer_open", old="turn.offered", because=True), None),
+        (
+            _question("turn.offer_open", old="gone.before", because=True),
+            _question("turn.asked_again", old="turn.offer_open", because=True),
+            None,
+        ),
+        (_question(), "", "removed without a replacement"),
+        (_question(), _question().replace("one more", "no more"), "shared claim meaning changed"),
+        (_question(), _question().replace("What does the last request offer?", "Is it right?"), "shared claim meaning changed"),
+        (_question(), _SHARED_TURN, "removed without a replacement"),
+        (_question(), _SHARED_TURN.replace("turn.offered", "turn.last_request"), "shared claim meaning changed"),
+        (_SHARED_TURN, _question("turn.offered"), "shared claim meaning changed"),
+        (_question(), _question() + _SETTLED, "must replace a removed one: turn.offered"),
+        (_question(), _SETTLED.replace("web_turn", "planner_turn"), "claim of another kind: turn.offered"),
+        (_question(), _question("mcp.open", old="turn.last_request", selector="mcp_session"), "claim of another kind: mcp.open"),
+        (_SHARED_TURN, _question("turn.offer_open", old="turn.offered"), "does not say why"),
+        (
+            _question("turn.offer_open", old="gone.before", because=True),
+            _question("turn.asked_again", old="turn.offer_open"),
+            "does not say why",
+        ),
+        (
+            _question() + _question("turn.second"),
+            _question("turn.both", old="turn.last_request") + "      - namespace: shared\n        claim_id: turn.second\n",
+            "takes the place of one other alone: turn.both",
+        ),
+    ],
+    ids=[
+        "asked",
+        "kept",
+        "settled",
+        "asked-again",
+        "asked-again-without-a-reason",
+        "taken-back",
+        "taken-back-and-asked-again",
+        "dropped",
+        "rule-reworded",
+        "question-reworded",
+        "claim-beside-instead",
+        "claim-of-the-same-name",
+        "question-of-the-same-name",
+        "settled-but-kept",
+        "settled-for-another-path",
+        "asked-of-another-path",
+        "taken-back-without-a-reason",
+        "reason-dropped",
+        "two-lost-in-one",
+    ],
+)
+def test_an_open_shared_question_is_held_to_the_base(tmp_path: Path, before: str, current: str, message: str | None) -> None:
+    _hold_to_base(tmp_path, _SHARED_CLAIM + before, _SHARED_CLAIM + current, message)
+
+
 def _hold_to_base(tmp_path: Path, before: str, current: str, message: str | None) -> None:
     repo, _ = _repo(tmp_path)
     path = repo / "config/cicd/composer-tool-contracts/shared.yaml"
@@ -981,7 +1206,7 @@ def _hold_to_base(tmp_path: Path, before: str, current: str, message: str | None
         compare_shared_base(repo, base, parse_shared(path))
 
 
-@pytest.mark.parametrize("selector", ["web_turn", "planner_turn"])
+@pytest.mark.parametrize("selector", ["web_turn", "planner_turn", "mcp_session", "every_path", "graph_mutations"])
 @pytest.mark.parametrize("change", ["no-test", "with-case"])
 def test_g4_a_claim_about_a_whole_answer_is_held_by_a_named_test(change: str, selector: str) -> None:
     text = _SHARED_CLAIM + _SHARED_TURN.replace("web_turn", selector)
@@ -990,7 +1215,8 @@ def test_g4_a_claim_about_a_whole_answer_is_held_by_a_named_test(change: str, se
         text = text.replace(_TURN_TEST, "offered_calls_run")
     else:
         text += "    cases:\n      - id: read\n"
-    with pytest.raises(ValueError, match=r"held by a named test, not by a tool's runs: turn\.offered$"):
+    said = "a claim about a path is held by a named test" if change == "no-test" else "a shared claim is held by a named test"
+    with pytest.raises(ValueError, match=rf"^{said}, not by a tool's runs: turn\.offered$"):
         parse_entry_text(text, "shared")
 
 

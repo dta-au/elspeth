@@ -32,6 +32,8 @@ def test_reference_cases_are_closed_and_unique() -> None:
             "explicit",
             "null-arguments",
             "left-out",
+            "text-arguments",
+            "number-arguments",
         ),
         "inspect_prompt_targets": ("multipart", "missing", "excluded", "extra", "root-repair", "empty", "malformed"),
         "set_metadata": (

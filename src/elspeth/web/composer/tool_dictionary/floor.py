@@ -261,6 +261,7 @@ def assess_floor(
     witnesses: tuple[WitnessAssessment, ...] = (),
     *,
     reviewed: tuple[ProofCell, ...] = (),
+    handler_claims: frozenset[ClaimRef] = frozenset(),
     shared_claims: tuple[ClaimRef, ...] = (),
 ) -> FloorAssessment:
     """Require an independent assessment for every obligation.
@@ -302,7 +303,8 @@ def assess_floor(
     if len(active) != len(witnesses):
         raise ValueError("duplicate witness")
     missing = set(required) - set(by_requirement.values())
-    outstanding = allowed - {requirement.claim for requirement in by_requirement}
+    # An argumentless handler can be proved by its own test without a recorded failure.
+    outstanding = allowed - {requirement.claim for requirement in by_requirement} - handler_claims
     divergent = shared_framing = False
     for requirement, cell in by_requirement.items():
         proof = proofs.get(requirement)

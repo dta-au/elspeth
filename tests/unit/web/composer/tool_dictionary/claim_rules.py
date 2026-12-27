@@ -21,16 +21,18 @@ from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, ValidationEntryDict
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle, OfferProfile, SurfaceCapability, SurfaceKey
 from elspeth.web.composer.tool_dictionary.floor import DECIDED_KEYS, NEVER_ABSENT, NEVER_PRESENT, SurfaceFacts
 from elspeth.web.composer.tool_dictionary.records import ProofCell, RequirementKind, Scenario, SchemaDocument
+from elspeth.web.composer.tool_dictionary.yaml_contracts import Failed
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker
 from tests.unit.web.composer.tool_dictionary.carried_envelope import filled_paths
+from tests.unit.web.composer.tool_dictionary.drafts import Finding, findings
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, same
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
-from tests.unit.web.composer.tool_dictionary.observations import FrameBoundary
+from tests.unit.web.composer.tool_dictionary.observations import FrameBoundary, Missing
 
 
 class Facet(StrEnum):
@@ -82,7 +84,7 @@ class ClaimRule:
 # Arguments ------------------------------------------------------------------------------------------------------------
 
 
-def _broken(schema: SchemaDocument, value: Any) -> frozenset[tuple[str, ...]]:
+def broken_constraints(schema: SchemaDocument, value: Any) -> frozenset[tuple[str, ...]]:
     """The constraints of one schema that a value breaks, at the paths the floor gives them."""
     found: set[tuple[str, ...]] = set()
     for error in Draft202012Validator(json.loads(schema.json_text)).iter_errors(value):
@@ -128,18 +130,20 @@ def semantic(run: Run, value: Any, facts: SurfaceFacts | None) -> Any:
 
 
 def _wire_constraint(run: Run, path: tuple[str, ...], facts: SurfaceFacts) -> Facet | None:
-    """The record says of every decoded call whether it kept the wire schema. Only the tool's own schema refuses it."""
+    """The record says of every decoded call whether it kept the wire schema. Only the tool's own schema refuses it.
+
+    The judge holds each such note to the arguments before it asks any claim.
+    """
     assert facts.wire_schema is not None
     shown = None
     for step in run.steps:
-        broken = _broken(facts.wire_schema, step.received)
+        broken = broken_constraints(facts.wire_schema, step.received)
         conformant = None if step.receipt("settled") is None else _record(step)["wire_conformant"]
         if conformant is None:
             assert step.unread, "no record says whether the call kept the wire schema"
             if _isolates(broken, path):
                 shown = Facet.BREACHED
             continue
-        assert conformant is not bool(broken), f"the record says {conformant} of a call that breaks {sorted(broken)}"
         if not broken and step.executed:
             shown = shown or Facet.ADMITTED
         elif _isolates(broken, path):
@@ -158,7 +162,7 @@ def constraint(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     assert schema is not None
     shown = None
     for step in run.steps:
-        broken = _broken(schema, semantic(run, step.received, ground.facts))
+        broken = broken_constraints(schema, semantic(run, step.received, ground.facts))
         if step.executed:
             assert not broken, f"admitted a call that breaks {sorted(broken)}"
             shown = shown or Facet.ADMITTED
@@ -174,11 +178,8 @@ def admitted_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | Non
         return None
     shown = None
     for step in run.steps:
-        if step.executed and step.admitted is None:
-            # The turn's cache answered. The tool received nothing.
-            # The cache answered, or the server refused the call before it looked at the arguments.
-            assert _cache_hit(step) or not step.succeeded
-        elif step.executed:
+        # A refusal before the tool has the form of a result. The tool received nothing then.
+        if step.executed and step.refusal is None:
             assert same(step.admitted, semantic(run, step.received, ground.facts))
             shown = Facet.SHOWN
     return shown
@@ -197,6 +198,10 @@ def _schema_refusal(step: Step) -> tuple[str, str]:
     return "schema_validation", "schema_shape"
 
 
+# What the answer to a refused call may hold: that it failed, the code, the reason, and what helps to repair the call.
+_REFUSAL_KEYS = frozenset({"success", "error_code", "error", "validation_errors", "repair_instruction"})
+
+
 def argument_refusal(run: Run, cell: ProofCell, ground: Ground, expected: Callable[[Step], tuple[str, str]] = _schema_refusal) -> Shown:
     """A refused call names its reason, repairs nothing silently and returns nothing of the tool.
 
@@ -212,11 +217,11 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground, expected: Callab
             answer = step.answer()
             assert "success" in answer and answer["success"] is False, "the refusal does not say that the call failed"
             assert "error_code" in answer and answer["error_code"] == step.actual["code"], "the refusal names no stable code"
-            assert answer["error"].strip()
+            assert answer["error"].strip() and answer.keys() <= _REFUSAL_KEYS, "the refusal returns something else"
             shown.add(Facet.ANSWERED)
         if not step.refused_arguments:
             continue
-        assert step.admitted is None
+        assert step.admitted is None, "an argument error after admission cannot show a refusal before the tool"
         actual = step.actual
         marker = run.strict and _wire_marker(ground)
         code, category = ("invalid_wire_envelope", "wire_envelope") if marker else expected(step)
@@ -227,10 +232,12 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground, expected: Callab
             data = actual["members"]["data"]
             assert actual["members"]["success"] is False and actual["members"]["argument_error_category"] == category
             assert data["success"] is False and data["error_code"] == code and data["error"].strip()
+            assert data.keys() <= _REFUSAL_KEYS, "the refusal returns something else"
         if run.has_wire:
             answer = step.answer()
             assert answer["success"] is False and answer["error_code"] == code and answer["error"].strip()
-            assert "data" not in answer and step.wire["sdk_is_error"] is (True if run.surface.member.path is EntryPath.MCP else None)
+            assert answer.keys() <= _REFUSAL_KEYS, "the refusal returns something else"
+            assert step.wire["sdk_is_error"] is (True if run.surface.member.path is EntryPath.MCP else None)
         shown.add(Facet.SHOWN)
     return frozenset(shown) or None
 
@@ -238,21 +245,65 @@ def argument_refusal(run: Run, cell: ProofCell, ground: Ground, expected: Callab
 # Effects --------------------------------------------------------------------------------------------------------------
 
 
-# These paths keep a session store with proposals, files and reviews. The other paths have none that a call could change.
-_WITH_STORE = frozenset({EntryPath.WEB, EntryPath.PLANNER})
+# These paths keep a session store. A plain Python call and the MCP server get none, so that nobody can count there.
+WITH_STORE = frozenset({EntryPath.WEB, EntryPath.PLANNER})
+# What a turn writes whatever its calls do. The recording has these too, and no claim has to name them.
+EVERY_TURN: Mapping[str, str] = MappingProxyType(
+    {
+        "chat_messages.added": "the turn appends its messages and the records of its calls",
+        "sessions.updated_at": "the session keeps the time of its last change",
+        "token_usage_ledger.added": "each request to a model adds an entry with its cost",
+        "quota_provider_attempts.reserved_or_settled": "each request adds a reservation and settles it against its ledger entry",
+    }
+)
+DRAFTS = "composition_states"
+PROPOSALS = "composition_proposals"
+APPROVALS = "approvals"
+REFUSED_CALLS = "composition_rejection_events"
+# Each run starts with a row of these, so that it can show that a call left them alone.
+COMPARED = frozenset({DRAFTS, PROPOSALS, APPROVALS, "sessions", "blobs", "interpretation_events", "stored_files"})
+type Writes = Callable[[Run, Step], Mapping[str, int]]
+
+
+def measured(step: Step, name: str) -> Any:
+    """A value that somebody looked up. A rule never takes ``not measured`` as shown."""
+    value = step.resources[name]
+    assert value != Missing.NOT_MEASURED, f"nobody measured {name}"
+    return value
+
+
+def refused_call_kept(run: Run, step: Step) -> dict[str, int]:
+    """The Web keeps each refused or failed call with its reason, one row for each."""
+    return {REFUSED_CALLS: 1} if run.surface.member.path is EntryPath.WEB and not step.succeeded else {}
+
+
+def writes_only(run: Run, step: Step, named: Mapping[str, int], compared: frozenset[str] = COMPARED) -> None:
+    """The call changed the tables that the claim on effects names, each by so many rows, and no other table at all.
+
+    The recording compares every table of the live schema. One that had no row before the call shows nothing, so that the
+    tables in ``compared`` need one.
+    """
+    if run.surface.member.path not in WITH_STORE:
+        return
+    empty = compared - set(measured(step, "held"))
+    assert not empty, f"the session had nothing that a call could change: {sorted(empty)}"
+    changed = {name: after - before for name, before, after in measured(step, "changed") if name not in EVERY_TURN}
+    unsaid, missing = sorted(changed.keys() - named.keys()), sorted(named.keys() - changed.keys())
+    assert not unsaid, f"the call changed what no claim names: {unsaid}"
+    assert not missing, f"the claim names what the call did not change: {missing}"
+    assert changed == named, f"the call changed other numbers of rows: {changed}"
+
+
+def _call_changes_nothing(run: Run, step: Step) -> None:
+    """The draft and everything else that the session keeps are as before. Only the refused call itself is kept."""
+    assert step.unchanged, "the draft changed"
+    writes_only(run, step, refused_call_kept(run, step))
 
 
 def changes_nothing(run: Run) -> None:
-    """No call changes the draft, or a proposal, a file or a review of the session. The session had one of each to change."""
+    """No call of the run changes anything."""
     for step in run.steps:
-        assert step.unchanged, "the draft changed"
-        with_store = run.surface.member.path in _WITH_STORE
-        for name in ("pending_proposals", "blob_writes", "review_writes"):
-            pair = step.resources[name]
-            assert pair is not None or not with_store, f"nobody counted {name}"
-            assert pair is None or pair[0] == pair[1], name
-            assert pair is None or pair[0] > 0, f"the session had nothing that a call could change: {name}"
-        assert step.resources["changed"] == ([] if with_store else None), f"content changed: {step.resources['changed']}"
+        _call_changes_nothing(run, step)
 
 
 def reads_only(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -285,26 +336,16 @@ def _position(product: Mapping[str, Any], path: tuple[str, ...]) -> list[Any]:
     return [value[path[-1]] if path[-1] in value else _LOST for value in around]
 
 
-type _Finding = tuple[str, str, str, str]
-_NO_SOURCE: _Finding = ("source", "No source configured.", "high", "no_source_configured")
-_NO_SINK: _Finding = ("pipeline", "No sinks configured.", "high", "no_sinks_configured")
-
-
-def _findings(draft: Mapping[str, Any]) -> tuple[_Finding, ...]:
-    """What the validation has to say of a draft that the cases use, written out. It has only errors to tell."""
-    parts = tuple(len(draft[name]) for name in ("sources", "nodes", "edges", "outputs"))
-    if parts == (0, 0, 0, 0):
-        return _NO_SOURCE, _NO_SINK
-    if parts == (1, 0, 0, 1):
-        # One source that feeds one output. The two cases of that kind are complete.
-        return ()
-    raise AssertionError(f"nobody has written out the validation of such a draft: {parts}")
-
-
-def _finding(entry: Mapping[str, Any]) -> _Finding:
+def _finding(entry: Mapping[str, Any]) -> Finding:
     told = {key: value for key, value in entry.items() if value not in (None, [], ())}
-    assert set(told) == {"component", "message", "severity", "error_code"}, f"a finding has other fields: {sorted(told)}"
-    return told["component"], told["message"], told["severity"], told["error_code"]
+    assert {"component", "message", "severity"} <= told.keys() <= {"component", "message", "severity", "error_code"}, (
+        f"a finding has other fields: {sorted(told)}"
+    )
+    return told["component"], told["message"], told["severity"], told.get("error_code")
+
+
+def _listed(entries: Any) -> tuple[Finding, ...]:
+    return tuple(_finding(item) for item in entries)
 
 
 def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
@@ -314,18 +355,20 @@ def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
     elif path == ("version",):
         assert type(value) is int and value == step.after["version"]
     elif path == ("validation",):
-        own = _findings(step.after)
-        assert value["is_valid"] is (not own)
-        assert tuple(_finding(item) for item in value["errors"]) == own
-        assert all(value[name] in ([], None) for name in value.keys() - {"is_valid", "errors"}), "the validation tells more"
+        own = findings(step.after)
+        assert value["is_valid"] is (not own.errors)
+        told = {name: _listed(value[name]) for name in ("errors", "warnings", "suggestions")}
+        assert told == {"errors": own.errors, "warnings": own.warnings, "suggestions": own.suggestions}, "the validation differs"
+        assert all(value[name] in ([], None) for name in value.keys() - {"is_valid", *told}), "the validation tells more"
     elif path == ("validation_delta",):
-        old, new = _findings(step.before), _findings(step.after)
+        old, new = findings(step.before), findings(step.after)
         if "is_valid" in value:
             # The Python result holds the earlier validation. The wire shows the difference.
-            assert tuple(_finding(item) for item in value["errors"]) == old
+            assert (_listed(value["errors"]), _listed(value["warnings"])) == (old.errors, old.warnings)
         else:
-            assert {_finding(item) for item in value["new_errors"]} == set(new) - set(old)
-            assert {_finding(item) for item in value["resolved_errors"]} == set(old) - set(new)
+            for name, earlier, now in (("errors", old.errors, new.errors), ("warnings", old.warnings, new.warnings)):
+                assert set(_listed(value[f"new_{name}"])) == set(now) - set(earlier)
+                assert set(_listed(value[f"resolved_{name}"])) == set(earlier) - set(now)
     elif path == ("state",):
         assert value["version"] == step.after["version"]
         assert CompositionState.from_dict(deep_thaw(step.after)).metadata.name == value["metadata"]["name"]
@@ -338,6 +381,94 @@ def _envelope_value(step: Step, path: tuple[str, ...], value: Any) -> None:
         assert json.loads(value) == step.answer()
     else:
         raise AssertionError(f"no rule for {'/'.join(path)}")
+
+
+FAILED = "a call that the tool received and that failed"
+type _Told = tuple[Any, Any, Any, Any]
+
+
+def _told(product: Mapping[str, Any]) -> tuple[_Told, ...]:
+    """The errors of an answer in their order. The Python result and a wire name these four fields alike."""
+    return tuple(
+        (entry["component"], entry["message"], entry["severity"], entry["error_code"] if "error_code" in entry else None)
+        for entry in product["validation"]["errors"]
+    )
+
+
+def _compare_members(expected: Mapping[str, Any], actual: Mapping[str, Any], place: str, apart: frozenset[str] = frozenset()) -> None:
+    for key in (expected.keys() | actual.keys()) - apart:
+        assert key in expected and key in actual and same(expected[key], actual[key]), f"{place} differs at {key}"
+
+
+def _failed_result(run: Run, step: Step) -> dict[str, Any]:
+    """Show the Python result as the caller sees it on the two recorded drafts."""
+    result = dict(step.product("result"))
+    validation = result["validation"]
+    # Neither draft has a semantic contract or a duplicate consumer to repair.
+    assert not validation["semantic_contracts"] and not validation["edge_contracts"], "the draft has contracts"
+    shown = {"is_valid": validation["is_valid"], "semantic_contracts": [], "graph_repair_suggestions": []}
+    for name in ("errors", "warnings", "suggestions"):
+        shown[name] = [
+            {key: value for key, value in entry.items() if key in ValidationEntryDict.__annotations__ and value not in (None, [])}
+            for entry in validation[name]
+        ]
+    result["validation"] = shown
+    if run.surface.member.path is EntryPath.MCP:
+        result["state"] = step.actual["members"]["updated_state"]
+    return result
+
+
+def fails_cleanly(run: Run) -> None:
+    """An unsuccessful result, including a refusal before admission, returns no data and changes nothing.
+
+    Argument errors have their own answer. For other results the call's error comes first, then those of the draft.
+
+    This does not hold for a tool whose declaration names data for a failed call: some failed editing calls return what
+    is needed to repair them. The judge accepts no such claim for it. It needs an assertion of its own.
+
+    The model, the Python caller and the stored record get the same errors in the same order. The errors behind the first
+    are the ones that the draft had before the call, or none at all if the tool judges a draft of its own.
+    """
+    for step in run.steps:
+        if not step.executed or step.succeeded:
+            continue
+        members = step.actual["members"]
+        errors = _told(members)
+        assert errors, "the failed call has no error"
+        assert errors[0][0] == "rejected_mutation", "the first error names another component"
+        assert errors[0][2] == "high", "the first error has another severity"
+        assert "data" not in members, "the failed call returns data"
+        own = () if members["_state_validation_withheld"] is True else findings(step.before).errors
+        assert errors[1:] == own, f"the errors behind the tool's own are not those of the draft before the call: {errors[1:]}"
+        assert members["validation"]["is_valid"] is False, "the failed call calls the draft valid"
+        assert same(members["updated_state"], step.before), "the failed call returns another draft"
+        _call_changes_nothing(run, step)
+        expected = _failed_result(run, step)
+        if run.has_wire:
+            answer = step.answer()
+            assert answer["success"] is False, "the answer does not say that the call failed"
+            assert "data" not in answer, "the answer to the failed call has data"
+            assert _told(answer) == errors, "the answer has other errors, or another order"
+            assert same(answer["version"], step.before["version"]), "the answer names another version of the draft"
+            assert step.wire["sdk_is_error"] is (True if run.surface.member.path is EntryPath.MCP else None), "the MCP flag"
+            _compare_members(expected, answer, "the answer")
+        if step.receipt("settled") is not None:
+            kept = json.loads(_record(step)["result_canonical"])
+            assert kept["success"] is False and "data" not in kept, "the record says something else of the failed call"
+            assert _told(kept) == errors, "the record has other errors, or another order"
+            _compare_members(expected, kept, "the record")
+
+
+def failed_as_stated(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
+    """The case states each error. ``fails_cleanly`` holds what every failed call has in common."""
+    if cell.scenario is not Scenario.REVIEWED or cell.subject != (FAILED,):
+        return None
+    return Facet.SHOWN if any(isinstance(step.outcome, Failed) for step in run.steps) else None
+
+
+def _wherever_called(surface: SurfaceKey) -> tuple[str, ...]:
+    """Each callable surface owes a failed call unless the handler test covers the whole tool."""
+    return (FAILED,)
 
 
 _OWN = frozenset({"data", "affected_nodes", "applied_component", "post_call_hints"})
@@ -468,8 +599,7 @@ def carried_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | None
                 told, kept = _difference(product), recorded["validation_delta"]
                 assert told.keys() == kept.keys(), "validation_delta"
                 assert all([*map(_finding, told[name])] == [*map(_finding, kept[name])] for name in told), "validation_delta"
-            for key in (product.keys() | recorded.keys()) - _BESIDE_THE_RECORD[projection]:
-                assert key in product and key in recorded and same(product[key], recorded[key]), key
+            _compare_members(product, recorded, "the record", _BESIDE_THE_RECORD[projection])
         shown = Facet.SHOWN
     return shown
 
@@ -529,7 +659,7 @@ def recorded(run: Run, cell: ProofCell, ground: Ground) -> Shown:
     if cell.scenario is not Scenario.AUDIT:
         return None
     if cell.subject == ("unaudited",):
-        assert all(item["availability"] == "not-applicable" for step in run.steps for item in step.evidence.values())
+        assert all(item["availability"] == Missing.ABSENT for step in run.steps for item in step.evidence.values())
         return Facet.SHOWN
     shown: set[str] = set()
     for step in run.steps:
@@ -583,7 +713,7 @@ def repeated_read(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
         (asked, new), (asked_again, new_again) = information
         assert asked == new == asked_again and asked and new_again == []
     else:
-        assert information == [None, None]
+        assert information == [Missing.ABSENT, Missing.ABSENT]
     return Facet.SHOWN
 
 
@@ -622,7 +752,9 @@ def never_proposed(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
     assert run.surface.lifecycle is Lifecycle.STAGE
     for step in run.steps:
         assert step.succeeded, "the call was not answered at once"
-        assert same(step.resources["pending_proposals"], [1, 1]) and step.resources["changed"] == [], "the call left a proposal"
+        # The rule on effects holds that the call changes no table, and that the session has a proposal to change.
+        assert PROPOSALS in measured(step, "held"), "the session had no proposal that a call could change"
+        assert PROPOSALS not in {name for name, *_ in measured(step, "changed")}, "the call left a proposal"
     return Facet.SHOWN
 
 
@@ -754,6 +886,7 @@ SHARED_RULES: Mapping[str, ClaimRule] = MappingProxyType(
         "marker_is_an_argument": ClaimRule(RequirementKind.ARGUMENTS, marker_is_an_argument, _plain_wire),
         "admitted_unchanged": ClaimRule(RequirementKind.ARGUMENTS, admitted_unchanged),
         "argument_refusal": ClaimRule(RequirementKind.REFUSAL, argument_refusal),
+        "failed_as_stated": ClaimRule(RequirementKind.REFUSAL, failed_as_stated, _wherever_called, every=fails_cleanly),
         "instruction_followed": ClaimRule(RequirementKind.REFUSAL, instruction_followed, _answered),
         "decision_followed": ClaimRule(RequirementKind.REFUSAL, decision_followed, _staged),
         "refused_by_the_protocol": ClaimRule(RequirementKind.REFUSAL, refused_by_the_protocol, _answered_by_the_library),

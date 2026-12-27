@@ -20,7 +20,16 @@ from elspeth.web.composer.tool_dictionary.eligibility import (
 )
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
-from elspeth.web.composer.tool_dictionary.yaml_contracts import WITNESS_ROOT, decode_witness_identities
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    WITNESS_ROOT,
+    Admitted,
+    Failed,
+    Outcome,
+    Refused,
+    StatedError,
+    decode_witness_identities,
+)
+from tests.unit.web.composer.tool_dictionary.blocks import FORM, unfold
 from tests.unit.web.composer.tool_dictionary.observations import (
     EvidenceObservation,
     Receipt,
@@ -80,19 +89,33 @@ class Step:
         return same(self.before, self.after)
 
     @property
-    def refusal(self) -> str | None:
-        """The one code that says why the call was refused, or ``None`` if the tool ran and succeeded."""
+    def outcome(self) -> Outcome:
+        """What came of the call. The errors of a failed one are all that its answer has, those of the draft too."""
         if self.succeeded:
-            return None
+            return Admitted()
+        if self.actual["kind"] == "raised" and self.admitted is not None:
+            raise ValueError(f"handler raised an argument error after admission: {self.call_id}")
         if self.actual["kind"] != "returned":
-            return str(self.actual["code"])
+            return Refused(str(self.actual["code"]))
         members = self.actual["members"]
-        if self.refused_arguments:
-            return str(members["data"]["error_code"])
-        codes = {entry["error_code"] for entry in members["validation"]["errors"] if entry["error_code"] is not None}
-        if len(codes) != 1:
-            raise ValueError(f"a failed call names no single code: {sorted(codes)}")
-        return str(*codes)
+        errors = members["validation"]["errors"]
+        if self.admitted is None:
+            code = errors[0]["error_code"] if errors and "error_code" in errors[0] else None
+            if type(code) is not str or not code.strip():
+                raise ValueError(f"refusal has no first error code: {self.call_id}")
+            return Refused(code)
+        return Failed(
+            tuple(
+                StatedError(None, entry["message"]) if entry["error_code"] is None else StatedError(entry["error_code"], None)
+                for entry in errors
+            )
+        )
+
+    @property
+    def refusal(self) -> str | None:
+        """The code of a call that the tool did not receive, or ``None`` if the tool ran."""
+        outcome = self.outcome
+        return outcome.code if isinstance(outcome, Refused) else None
 
     def receipt(self, name: str) -> Mapping[str, Any] | None:
         item = self.evidence[name]
@@ -176,7 +199,7 @@ def decode_runs(raw: bytes, tool: ToolId, case_id: str) -> tuple[Run, ...]:
     decode_witness_identities(raw, tool, case_id)
     return tuple(
         Run(ObservationRef(tool, case_id, row["variant_id"]), _surface(row), tuple(_step(step) for step in row["steps"]))
-        for row in json.loads(raw)["variants"]
+        for row in unfold(json.loads(raw))
     )
 
 
@@ -186,9 +209,12 @@ def _recorded_parts(call: Mapping[str, Any]) -> Iterator[tuple[str, Mapping[str,
     yield "resources/", call["resources"], ResourceObservation, frozenset()
     yield "evidence/", call["evidence"], EvidenceObservation, frozenset()
     wire = {"present": WireObservation, "absent-terminal": TerminalObservation}
-    parts = [("wire/", call["wire"], wire), *((f"evidence/{name}/", item, {"present": Receipt}) for name, item in call["evidence"].items())]
+    parts: list[tuple[str, Mapping[str, Any], Mapping[str, type]]] = [
+        ("wire/", call["wire"], wire),
+        *((f"evidence/{name}/", item, {"present": Receipt}) for name, item in call["evidence"].items()),
+    ]
     for place, part, written in parts:
-        yield place, part, written.get(part.get("availability"), _Nothing), frozenset({"availability"})
+        yield place, part, written.get(part.get("availability", ""), _Nothing), frozenset({"availability"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,16 +222,20 @@ class _Nothing:
     """A part that says only that there is nothing to record."""
 
 
-def _check_form(path: str, raw: bytes) -> None:
-    """An approved file has the form that the recorder writes today. An older one is not read, but recorded again."""
-    for row in json.loads(raw)["variants"]:
+def wrong_form(raw: bytes) -> str | None:
+    """Where a recorded file has another form than the one that the recorder writes today."""
+    document = json.loads(raw)
+    if document["schema_version"] != FORM:
+        return f"the file has form {document['schema_version']}"
+    for row in unfold(document):
         for number, call in enumerate(row["steps"], 1):
             for place, part, written, added in _recorded_parts(call):
                 expected = {field.name for field in fields(written)} | added
                 wrong = [f"{place}{name} is missing" for name in sorted(expected - part.keys())]
                 wrong += [f"{place}{name} is unknown" for name in sorted(part.keys() - expected)]
                 if wrong:
-                    raise ValueError(f"{path}: {row['variant_id']}: call {number}: {', '.join(wrong)}. Record this case again")
+                    return f"{row['variant_id']}: call {number}: {', '.join(wrong)}"
+    return None
 
 
 def approved_runs(repo: Path, tool: ToolId) -> tuple[Run, ...]:
@@ -214,6 +244,8 @@ def approved_runs(repo: Path, tool: ToolId) -> tuple[Run, ...]:
     for path in sorted((repo / WITNESS_ROOT / tool.value).glob("*.json")):
         raw = path.read_bytes()
         decode_witness_identities(raw, tool, path.stem)
-        _check_form(path.relative_to(repo).as_posix(), raw)
+        # An older form is not read. The case is recorded again.
+        if wrong := wrong_form(raw):
+            raise ValueError(f"{path.relative_to(repo).as_posix()}: {wrong}. Record this case again")
         found.extend(decode_runs(raw, tool, path.stem))
     return tuple(found)

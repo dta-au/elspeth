@@ -14,10 +14,12 @@ import json
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
+from itertools import zip_longest
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NotRequired, get_origin, get_type_hints
 
+from elspeth.contracts.composer_audit import ToolInvocationRecord
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, inventory_records
 from elspeth.web.composer.tool_dictionary.eligibility import (
     AdmissionMode,
@@ -55,17 +57,36 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     ClaimOwner,
     ClaimSelector,
     EntryDocument,
+    Failed,
     FindingBasis,
     ImplementationBasis,
+    Outcome,
+    Refused,
     ReviewedCase,
     ReviewedClaim,
     SharedDocument,
+    StatedError,
 )
-from tests.unit.web.composer.tool_dictionary.claim_rules import OMITTED, SHARED_RULES, ClaimRule, Facet, Ground, constraint
-from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, same
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
+from tests.unit.web.composer.tool_dictionary.claim_rules import (
+    FAILED,
+    OMITTED,
+    SHARED_RULES,
+    WITH_STORE,
+    ClaimRule,
+    Facet,
+    Ground,
+    broken_constraints,
+    constraint,
+    failed_as_stated,
+)
+from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, decode_runs, same, wrong_form
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.grammar_rules import GRAMMAR_RULES
 from tests.unit.web.composer.tool_dictionary.metadata_rules import METADATA_RULES
+from tests.unit.web.composer.tool_dictionary.observations import Missing
+from tests.unit.web.composer.tool_dictionary.snapshot import strict_capable
+from tests.unit.web.composer.tool_dictionary.test_handler_success import HANDLERS, handler_node
 
 # The rules that know the words of one tool. A claim of another tool cannot stand under them.
 _OWN_RULES: Mapping[str, Mapping[str, ClaimRule]] = MappingProxyType(
@@ -119,6 +140,23 @@ def _speaks_for(run: Run, cell: ProofCell) -> bool:
     return run.surface == target
 
 
+def _named(error: StatedError) -> str:
+    return f"the text {json.dumps(error.text)}" if error.code is None else f"the code {error.code}"
+
+
+def _difference(stated: Outcome, made: Outcome) -> str:
+    """What the recorded call did, in the words of a case. Of two lists of errors it names the first that differs."""
+    if isinstance(made, Refused):
+        return f"is refused with {made.code}"
+    if not isinstance(made, Failed):
+        return "is admitted"
+    if not isinstance(stated, Failed):
+        return f"failed with {', '.join(_named(error) for error in made.errors) or 'no error'}"
+    pairs = zip_longest(stated.errors, made.errors)
+    number, (asked, told) = next((number, pair) for number, pair in enumerate(pairs, 1) if pair[0] != pair[1])
+    return f"has as error {number} {'nothing' if told is None else _named(told)}, stated {'nothing' if asked is None else _named(asked)}"
+
+
 def _stated_runs(tool: str, case: ReviewedCase, runs: Mapping[ObservationRef, Run]) -> tuple[Run, ...]:
     """The runs of a case. Each of them has to make exactly the calls that the case states, with the stated outcomes."""
     if case.recipe != _RECIPE:
@@ -136,9 +174,8 @@ def _stated_runs(tool: str, case: ReviewedCase, runs: Mapping[ObservationRef, Ru
             if (call.sends is None) is not step.left_out or not same(sent, step.received):
                 made = "leaves its arguments out" if step.left_out else f"sends {json.dumps(step.received)}"
                 raise ValueError(f"approved run differs from its case: {place}: call {number} {made}")
-            if step.refusal != call.refused:
-                outcome = "is admitted" if step.refusal is None else f"is refused with {step.refusal}"
-                raise ValueError(f"approved run differs from its case: {place}: call {number} {outcome}")
+            if step.outcome != call.outcome:
+                raise ValueError(f"approved run differs from its case: {place}: call {number} {_difference(call.outcome, step.outcome)}")
         found.append(runs[ref])
     return tuple(found)
 
@@ -167,15 +204,10 @@ _MAY_BE_EMPTY = frozenset(
         "wire/strict_stamp",
         "wire/wire_conformant",
         "wire/sdk_is_error",
-        *(f"resources/{name}" for name in ("pending_proposals", "blob_writes", "review_writes", "changed", "information", "attempt")),
     }
 )
 # What a draft or a result contains is for the claims to judge.
 _CONTENTS = frozenset({"before", "after", "actual/members"})
-
-
-# A refusal that a Web turn gives before the tool reads the call. The answer has the form of a result all the same.
-_BEFORE_THE_TOOL = frozenset({"approval_proposal_pending"})
 
 
 def _empty_parts(value: Mapping[str, Any], way: str = "") -> list[str]:
@@ -198,6 +230,44 @@ _ACTORS = MappingProxyType(
         EntryPath.MCP: ("composer-mcp:cli",),
     }
 )
+
+
+# The keys of a stored record, from the class that the product writes. The hints name what may be left out, also where the
+# module writes its annotations as text.
+_KEYS = get_type_hints(ToolInvocationRecord, include_extras=True)
+_ALWAYS_KEPT = frozenset(name for name, hint in _KEYS.items() if get_origin(hint) is not NotRequired)
+_AUTHORITY = frozenset({"authority_arguments_canonical", "authority_arguments_hash"})
+_PROPOSAL = "staged_proposal_id"
+
+
+def _waiting_proposal(run: Run, step: Step) -> object:
+    """The proposal that a staged change leaves. Its answer names it, and so does its record."""
+    if run.surface.lifecycle is not Lifecycle.STAGE or not step.succeeded or "data" not in step.actual["members"]:
+        return None
+    data = step.actual["members"]["data"]
+    return data["proposal_id"] if type(data) is dict and "proposal_id" in data else None
+
+
+def _wrong_keys(run: Run, step: Step) -> list[str]:
+    """A stored record has every key of its class and no other. One that may be left out is there exactly when it is due."""
+    due = set(_ALWAYS_KEPT)
+    proposal = _waiting_proposal(run, step)
+    if proposal is not None:
+        due.add(_PROPOSAL)
+    wrong = []
+    for name in ("received", "settled"):
+        item = step.receipt(name)
+        if item is not None:
+            row = json.loads(item["reloaded_json"])
+            keys = set(due)
+            if run.ref.tool.value == "set_pipeline" and ((run.surface.member.path in _FRAMED and step.executed) or row.keys() & _AUTHORITY):
+                # Only this tool has arguments whose order carries meaning. MCP writes none, and a refused call has both or none.
+                keys |= _AUTHORITY
+            wrong += [f"evidence/{name}/{key} is missing" for key in sorted(keys - row.keys())]
+            wrong += [f"evidence/{name}/{key} is unknown" for key in sorted(row.keys() - keys)]
+            if proposal is not None and _PROPOSAL in row and row[_PROPOSAL] != proposal:
+                wrong.append(f"evidence/{name}/{_PROPOSAL}")
+    return wrong
 
 
 def _broken_receipts(run: Run, step: Step) -> list[str]:
@@ -228,19 +298,66 @@ def _expected_wire(run: Run, step: Step) -> tuple[str, ...]:
     return ("present" if run.has_wire else "not-applicable",)
 
 
+# The Web's answers to a call that it could not decode.
+_NOT_DECODED = frozenset({"wire_json_bounds", "wire_json_invalid"})
+
+
+def _beside_an_advisor_that_gives_up(step: Step) -> bool:
+    """The Web refuses the whole answer then, before it decodes any call of it."""
+    actual = step.actual
+    return actual["kind"] == "raised" and (actual["code"], actual["argument"]) == ("model_validation", "tool_calls")
+
+
+def _form_was_read(run: Run, step: Step) -> bool:
+    """Whether somebody compared the arguments with the wire form. An empty note needs one of these reasons."""
+    if run.surface.member.path not in _FRAMED or step.refusal == "tool_not_offered":
+        # Python and MCP callers get no wire form. A call outside the offer is refused before anybody reads it.
+        return False
+    in_the_web = run.surface.member.path is EntryPath.WEB
+    return not (in_the_web and (step.refusal in _NOT_DECODED or _beside_an_advisor_that_gives_up(step)))
+
+
+def _stamp(run: Run, step: Step) -> bool | None:
+    """The ``strict`` key that was sent for the tool. A strict request has one, and it says whether the tool can be strict."""
+    if run.surface.member.path not in _FRAMED or step.refusal == "tool_not_offered" or not run.strict:
+        return None
+    return strict_capable(run.ref.tool.value)
+
+
+def _wrong_notes(run: Run, step: Step) -> list[str]:
+    """The answer and the stored record say the same of the wire form, and only what somebody read."""
+    settled, wire = step.receipt("settled"), step.wire
+    if settled is None:
+        return []
+    told = [json.loads(settled["reloaded_json"])]
+    if wire["availability"] == "present":
+        told.append({"strict_sent": wire["strict_stamp"], "wire_conformant": wire["wire_conformant"]})
+    stamp, read = _stamp(run, step), _form_was_read(run, step)
+    notes = [item["wire_conformant"] for item in told]
+    wrong = ["strict_stamp"] if any(item["strict_sent"] is not stamp for item in told) else []
+    if any(note is not notes[0] or not (type(note) is bool if read else note is None) for note in notes):
+        wrong.append("wire_conformant")
+    return wrong
+
+
 def _missing_parts(run: Run, step: Step) -> list[str]:
     """The parts of a recorded call that its path always has and this one has not, or the other way round."""
+    if wrong := _wrong_keys(run, step):
+        # The rest reads the record by its keys.
+        return wrong
     path, wire, resources = run.surface.member.path, step.wire, step.resources
-    with_store = path in (EntryPath.WEB, EntryPath.PLANNER)
-    counted: tuple[str, ...] = ("pending_proposals", "blob_writes", "review_writes", "changed")
-    if run.surface.lifecycle is Lifecycle.STAGE:
-        # A change that waits for approval counts its proposals. A claim on effects asks for the others itself.
-        counted = counted[:1]
-    wrong = [name for name in counted if (resources[name] is not None) is not with_store]
-    wrong += [name for name in ("information", "attempt") if (resources[name] is not None) is not (path is EntryPath.PLANNER)]
-    wrong += [name for name in counted if name != "changed" and any(type(count) is not int for count in resources[name] or ())]
+    with_store, planned = path in WITH_STORE, path is EntryPath.PLANNER
+    # Nobody can count where no store is. That a call left no attempt of a planner is looked up on every path.
+    due = (
+        ("held", with_store, Missing.NOT_MEASURED),
+        ("changed", with_store, Missing.NOT_MEASURED),
+        ("information", planned, Missing.ABSENT),
+        ("attempt", planned, Missing.ABSENT),
+    )
+    wrong = [name for name, kept, none in due if (type(resources[name]) is not list if kept else resources[name] != none)]
+    wrong += ["changed"] if with_store and any(type(rows) is not int for _, *counts in resources["changed"] for rows in counts) else []
     wrong += _broken_receipts(run, step)
-    if step.executed and (step.admitted is None) is not (step.refusal in _BEFORE_THE_TOOL):
+    if step.succeeded and step.admitted is None:
         wrong.append("admitted")
     if step.received is None and path is not EntryPath.MCP:
         # Only an MCP client can send null for the arguments, or no arguments at all.
@@ -251,17 +368,12 @@ def _missing_parts(run: Run, step: Step) -> list[str]:
         wrong.append("answer")
     if wire["availability"] == "present" and (wire["sdk_is_error"] is not None) is not (path is EntryPath.MCP):
         wrong.append("sdk_is_error")
-    if with_store and wire["availability"] == "present" and _leaves_a_record(run, step):
-        # The planner refuses a call outside its offer without reading its form.
-        read = step.refusal != "tool_not_offered"
-        settled = step.receipt("settled")
-        row = {} if settled is None else json.loads(settled["reloaded_json"])
-        if wire["strict_stamp"] is not (True if run.strict and read else None) or row.get("strict_sent") is not wire["strict_stamp"]:
-            wrong.append("strict_stamp")
-        noted = type(wire["wire_conformant"]) is bool if read else wire["wire_conformant"] is None
-        if not noted or row.get("wire_conformant", "absent") is not wire["wire_conformant"]:
-            wrong.append("wire_conformant")
-    return wrong
+    return [*wrong, *_wrong_notes(run, step)]
+
+
+def incomplete_call(run: Run, number: int, reason: ValueError | list[str]) -> ValueError:
+    place = f"{run.ref.tool.value}/{run.ref.case_id}/{run.ref.variant_id}"
+    return ValueError(f"approved run is not complete: {place}: call {number}: {reason}")
 
 
 def _check_complete(run: Run) -> None:
@@ -269,13 +381,35 @@ def _check_complete(run: Run) -> None:
     place = f"{run.ref.tool.value}/{run.ref.case_id}/{run.ref.variant_id}"
     for number, step in enumerate(run.steps, 1):
         if empty := _empty_parts(asdict(step)):
-            raise ValueError(f"approved run is not complete: {place}: call {number}: {empty}")
+            raise incomplete_call(run, number, empty)
         if step.actual["kind"] not in _OUTCOMES:
             raise ValueError(f"approved run has an outcome that nobody can approve: {place}: call {number}: {step.actual['kind']}")
     _check_receipts(run)
     for number, step in enumerate(run.steps, 1):
-        if wrong := _missing_parts(run, step):
-            raise ValueError(f"approved run is not complete: {place}: call {number}: {wrong}")
+        try:
+            wrong = _missing_parts(run, step)
+            # A plain call may have no wire or record that would ask for its outcome.
+            _ = step.outcome
+        except ValueError as error:
+            raise incomplete_call(run, number, error) from error
+        if wrong:
+            raise incomplete_call(run, number, wrong)
+
+
+def _check_form_notes(tool: _Tool, run: Run) -> None:
+    """A note on the wire form is true of the arguments that were sent, also where no obligation asks for it."""
+    schemas = {fact.surface.member: fact.wire_schema for fact in tool.facts if fact.wire_schema is not None}
+    for number, step in enumerate(run.steps, 1):
+        note = step.wire["wire_conformant"] if step.wire["availability"] == "present" else None
+        if note is None:
+            continue
+        # A session that approves each change has the same wire as any other.
+        broken = broken_constraints(schemas[run.surface.member], step.received)
+        if note is bool(broken):
+            place = f"{run.ref.tool.value}/{run.ref.case_id}/{run.ref.variant_id}"
+            raise ValueError(
+                f"approved run is not true: {place}: call {number}: the record says {note} of a call that breaks {sorted(broken)}"
+            )
 
 
 def _rule(tool: str, claim: ReviewedClaim) -> ClaimRule:
@@ -286,7 +420,7 @@ def _rule(tool: str, claim: ReviewedClaim) -> ClaimRule:
     rule = RULES[claim.assertion_id]
     if rule.kind is not claim.kind:
         raise ValueError(f"claim and assertion speak of different things: {tool}/{claim.id}")
-    if not claim.cases:
+    if not claim.cases and rule.check is not failed_as_stated:
         raise ValueError(f"claim has no cases: {tool}/{claim.id}")
     return rule
 
@@ -429,8 +563,57 @@ def _added(tool: _Tool, kind: RequirementKind, subjects: Callable[[SurfaceKey], 
     )
 
 
+def _place(surface: SurfaceKey) -> str:
+    """The path of a call, distinguishing a staged edit from one applied immediately."""
+    return f"{surface.member.path.value}{'.stage' if surface.lifecycle is Lifecycle.STAGE else ''}"
+
+
+def _reviewed(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule) -> tuple[ProofCell, ...]:
+    """Only the handler test can stand in for the entire set of failed calls."""
+    return () if claim.out_of_reach else _added(tool, claim.kind, rule.reviewed)
+
+
+def _check_handler(tool: ToolId, claim: ReviewedClaim) -> None:
+    """Only an argumentless handler in the test table can stand in for every failed call."""
+    place = f"{tool.value}/{claim.id}"
+    declaration = _DECLARATIONS_BY_NAME[tool.value]
+    if declaration.json_schema["properties"]:
+        raise ValueError(f"the tool has arguments and must show a failed call: {place}")
+    for entry in HANDLERS:
+        if entry.tool == tool and entry.declaration is declaration:
+            node = handler_node(entry)
+            for item in claim.out_of_reach:
+                if item.reason != node:
+                    raise ValueError(f"the reason must name the handler test: {place}/{item.path}: {node}")
+            return
+    raise ValueError(f"no handler test for this tool: {place}")
+
+
+def _check_reach(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, runs: tuple[Run, ...]) -> None:
+    """A claim either cites failed calls or names the same handler test for every callable path."""
+    if rule.check is failed_as_stated and tool.name in tool.snapshot.data_on_failure:
+        raise ValueError(f"a failed call of this tool can return data, which needs an assertion of its own: {tool.name}/{claim.id}")
+    if rule.check is not failed_as_stated:
+        if claim.out_of_reach:
+            raise ValueError(f"only the claim on failed calls has paths out of reach: {tool.name}/{claim.id}")
+        return
+    if not claim.out_of_reach:
+        if not claim.cases:
+            raise ValueError(f"claim has no cases: {tool.name}/{claim.id}")
+        return
+    _check_handler(tool.record.tool, claim)
+    places = {_place(surface) for surface in tool.callable}
+    if {item.path for item in claim.out_of_reach} != places:
+        raise ValueError(f"the handler test must cover all callable paths {sorted(places)}: {tool.name}/{claim.id}")
+    if claim.cases:
+        raise ValueError(f"a claim with all paths out of reach has no cases: {tool.name}/{claim.id}")
+    for run in runs:
+        if any(isinstance(step.outcome, Failed) for step in run.steps):
+            raise ValueError(f"a call failed on a path out of reach: {tool.name}/{claim.id}: {run.ref.case_id}/{run.ref.variant_id}")
+
+
 def _claimed(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule) -> tuple[ProofCell, ...]:
-    return (*(cell for cell in tool.floor if cell.kind is claim.kind), *_added(tool, claim.kind, rule.reviewed))
+    return (*(cell for cell in tool.floor if cell.kind is claim.kind), *_reviewed(tool, claim, rule))
 
 
 def _shows(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, run: Run, cell: ProofCell) -> frozenset[str]:
@@ -533,7 +716,13 @@ def _check_silence(tool: _Tool, claim: ReviewedClaim, answers: _Answers) -> None
 
 
 def assess_tool(
-    snapshot: RegistrarSnapshot, record: InventoryRecord, entry: EntryDocument, shared: SharedDocument, runs: tuple[Run, ...]
+    snapshot: RegistrarSnapshot,
+    record: InventoryRecord,
+    entry: EntryDocument,
+    shared: SharedDocument,
+    runs: tuple[Run, ...],
+    *,
+    repo: Path = Path(__file__).parents[5],
 ) -> FloorAssessment:
     """Bind every obligation that an approved run meets. What no run meets stays owed."""
     tool = _live_tool(snapshot, record)
@@ -542,9 +731,11 @@ def assess_tool(
         raise ValueError(f"duplicate or foreign approved run: {tool.name}")
     for run in runs:
         _check_complete(run)
+        _check_form_notes(tool, run)
     _check_one_place(tool.name, entry)
     bindings: list[Binding] = []
     reviewed: list[ProofCell] = []
+    handler_claims: set[ClaimRef] = set()
     met: dict[ProofCell, set[str]] = defaultdict(set)
     owed: dict[ProofCell, set[str]] = defaultdict(set)
     for claim in entry.claims:
@@ -552,14 +743,20 @@ def assess_tool(
             continue
         _check_teaching(tool.name, claim, tool.facts)
         cited = {case.id: _stated_runs(tool.name, case, by_ref) for case in claim.cases}
-        if isinstance(claim.basis, FindingBasis):
-            # Nothing says yet what is right, so that no run can prove it. The claim stays owed.
+        question = isinstance(claim.basis, FindingBasis)
+        if question and not claim.out_of_reach:
             if claim.cases:
-                # ``check_succession`` measures by its rule what has to be shown before the question can go.
-                _rule(tool.name, claim)
+                _rule(tool.name, claim)  # Succession measures the question by its original rule.
             continue
         rule, ref = _rule(tool.name, claim), ClaimRef(entry.namespace, claim.id)
-        reviewed.extend(_added(tool, claim.kind, rule.reviewed))
+        _check_reach(tool, claim, rule, () if question else runs)
+        if claim.out_of_reach:
+            check_named_tests(repo, f"{tool.name}/{claim.id}", claim.out_of_reach[0].reason)
+            # A retracted handler claim keeps its test reference but proves nothing on any path.
+            if question:
+                continue
+            handler_claims.add(ref)
+        reviewed.extend(_reviewed(tool, claim, rule))
         _check_constraints(tool, claim, rule)
         _check_every_run(tool, claim, rule, runs)
         answers = _answers(tool, claim, rule, runs)
@@ -575,6 +772,9 @@ def assess_tool(
                     assertion = "/".join((claim.assertion_id, cell.capability, cell.scenario, *cell.subject))
                     requirement = Requirement(ref, cell.kind, cell.surface, CaseRef(ref, case_id), assertion, refs)
                     bindings.append(Binding(cell, requirement))
+    # No claim at all leaves a failed call owed on every callable surface.
+    if not handler_claims:
+        reviewed.extend(_added(tool, RequirementKind.REFUSAL, lambda surface: (FAILED,)))
     proofs = [
         RequirementAssessment(binding.requirement, ProofOutcome.CONFORMS, binding.requirement.observations)
         if owed[binding.cell] <= met[binding.cell]
@@ -601,6 +801,7 @@ def assess_tool(
         tuple(proofs),
         tuple(witnesses),
         reviewed=tuple(dict.fromkeys(reviewed)),
+        handler_claims=frozenset(handler_claims),
         shared_claims=shared_claims_of(record.members),
     )
 
@@ -622,7 +823,7 @@ def _due(tool: _Tool, claim: ReviewedClaim, runs: tuple[Run, ...]) -> dict[Proof
     A run that contradicts the rule names the obligation all the same, and then all of it.
     """
     rule = _rule(tool.name, claim)
-    due: dict[ProofCell, set[str]] = {cell: set(rule.owed(cell)) for cell in _added(tool, claim.kind, rule.reviewed)}
+    due: dict[ProofCell, set[str]] = {cell: set(rule.owed(cell)) for cell in _reviewed(tool, claim, rule)}
     cited = {(case.id, run.variant_id) for case in claim.cases for run in case.runs}
     for cell in _claimed(tool, claim, rule):
         for run in runs:
@@ -633,6 +834,18 @@ def _due(tool: _Tool, claim: ReviewedClaim, runs: tuple[Run, ...]) -> dict[Proof
                     shown = rule.owed(cell)
                 due.setdefault(cell, set()).update(shown)
     return due
+
+
+def runs_of_replaced_claim(tool: ToolId, old: ReviewedClaim, recorded: Mapping[str, bytes], runs: tuple[Run, ...]) -> tuple[Run, ...]:
+    """The runs that show what a replaced claim had to meet: those that the base has recorded.
+
+    If the recorder writes another form since then, those files are not read. The same runs then speak as they are
+    recorded today. None may be missing, and each has to make the calls that the old claim states, with their outcomes.
+    """
+    if all(wrong_form(raw) is None for raw in recorded.values()):
+        return tuple(run for case_id, raw in recorded.items() for run in decode_runs(raw, tool, case_id))
+    by_ref = {run.ref: run for run in runs}
+    return tuple(run for case in old.cases for run in _stated_runs(tool.value, case, by_ref))
 
 
 def check_succession(
@@ -648,15 +861,14 @@ def check_succession(
     The old claim is measured with the runs of the base and with the surfaces of today, so that an obligation which the
     tool no longer has is not asked for. Its assertion has to stay in the code until the replacement is on the base.
 
-    A reviewed claim that proves false goes back to an open question. The question meets nothing, says why, and owes at
+    Every question that replaces a claim or question says why. The question meets nothing and owes at
     least what the claim had to meet: it cites runs that name the same obligations. The tool is then not verified, and
     whatever takes the place of the question later is measured by that debt.
     """
     tool = _live_tool(snapshot, record)
     place = f"{tool.name}/{old.id}"
-    reason_owed = not isinstance(old.basis, FindingBasis) or old.basis.because is not None
     for successor in successors:
-        if reason_owed and isinstance(successor.basis, FindingBasis) and successor.basis.because is None:
+        if isinstance(successor.basis, FindingBasis) and successor.basis.because is None:
             raise ValueError(f"an open question does not say why it takes the place of a claim: {place} -> {successor.id}")
     if isinstance(old.basis, FindingBasis) and not old.cases:
         # A question from the first review, which no run has ever answered.
@@ -692,10 +904,16 @@ def assess_entries(
             if isinstance(claim, ReviewedClaim):
                 place = f"{document.namespace.value}/{claim.id}"
                 check_claim_owners(repo, place, claim.owners)
-                check_named_tests(repo, place, f"{claim.assertion_id} {claim.rule}")
+                reasons = " ".join(item.reason for item in claim.out_of_reach)
+                check_named_tests(repo, place, f"{claim.assertion_id} {claim.rule} {reasons}")
+    for question in shared.questions:
+        place = f"{shared.namespace.value}/{question.id}"
+        check_claim_owners(repo, place, question.owners)
+        # What holds today may name its test.
+        check_named_tests(repo, place, question.rule)
     records = {record.tool: record for record in inventory_records(snapshot, entries)}
     return tuple(
-        assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace))
+        assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace), repo=repo)
         for entry in entries
         if any(isinstance(claim, ReviewedClaim) for claim in entry.claims)
     )

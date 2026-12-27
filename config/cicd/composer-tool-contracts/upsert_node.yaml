@@ -1,5 +1,9 @@
 schema_version: 1
 namespace: upsert_node
+not_strict_because_open:
+  - /properties/branches
+  - /properties/options
+  - /properties/routes
 claims:
   - id: qualification.complete
     kind: inventory

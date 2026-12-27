@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer import audit, tool_batch
@@ -36,6 +37,8 @@ from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBindin
 from elspeth.web.coordination import repository
 from elspeth.web.sessions import service
 from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.graph_recovery import checkpoint_data
+from elspeth.web.sessions.models import composition_proposals_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes.composer import proposals
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -46,17 +49,28 @@ from tests.unit.web.composer.test_compose_loop_persistence import _tool_batch_re
 from tests.unit.web.composer.test_compose_loop_wire_decode import _persisted_assistant_entries, _settings_for
 from tests.unit.web.composer.test_private_evidence_persistence import _private_rows
 from tests.unit.web.composer.tool_dictionary.case_groups import VARIANTS
+from tests.unit.web.composer.tool_dictionary.drafts import complete, draft_of
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.instructions import instructed_arguments, instructed_decision
 from tests.unit.web.composer.tool_dictionary.metadata_cases import EDITS, REFUSALS, UNCONFORMING
 from tests.unit.web.composer.tool_dictionary.observations import (
     REVISION,
     FrameBoundary,
+    Missing,
     RefusedFrameObservation,
-    ResourceObservation,
     VariantObservation,
     WireObservation,
     case_bytes,
+    check_invocation,
+    made,
+)
+from tests.unit.web.composer.tool_dictionary.session_store import (
+    Holdings,
+    add_rows,
+    counted,
+    held,
+    record_retired_approvals,
+    stored_draft,
 )
 from tests.unit.web.composer.tool_dictionary.web_cases import (
     WebStep,
@@ -186,6 +200,7 @@ async def _compose(
     sid: UUID,
     before: CompositionState,
     base: Checkpoint,
+    root: Path,
     sends: tuple[tuple[str, Any], ...],
 ) -> ApprovalTurn:
     """Send these calls of the edit, one in each reply of the provider, and record what became of each."""
@@ -193,6 +208,8 @@ async def _compose(
     calls: list[dict[str, Any]] = []
     sent: list[Any] = []
     snapshots: list[Checkpoint] = []
+    holdings: list[Holdings] = []
+    drafts: list[CompositionState] = []
     batches: list[_DispatchOutcome] = []
     previews: list[Outcome] = []
     admitted: dict[int, str] = {}
@@ -201,6 +218,9 @@ async def _compose(
         index = len(calls)
         calls.append(deepcopy({"messages": kwargs["messages"], "tools": kwargs["tools"]}))
         snapshots.append(await _checkpoint(sessions, sid))
+        with sessions._engine.connect() as connection:
+            holdings.append(held(connection, root))
+        drafts.append(await stored_draft(sessions, sid))
         if index >= len(sends):
             # A turn that ends in a refusal may ask the provider again before it gives up.
             assert index <= len(sends) + 2, kwargs["messages"][-1]
@@ -249,7 +269,7 @@ async def _compose(
         admitted[len(previews)] = bound.arguments.model_dump_json(exclude_unset=True)
         return bound
 
-    with pytest.MonkeyPatch.context() as patch:
+    with pytest.MonkeyPatch.context() as patch, made(ComposerPlannerAttempt) as attempts:
         patch.setattr(composer._advisor_checkpoint, "_run_advisor_checkpoint", _clean_advisor_checkpoint)
         patch.setattr("litellm.acompletion", completion)
         patch.setattr(tool_batch, "run_tool_batch", observe_batch)
@@ -271,6 +291,7 @@ async def _compose(
                 user_message_id=str(message.id),
                 session_operation_context=context,
             )
+    assert not attempts and drafts[0] == before
     assert result.state == before and len(calls) > len(sends) == len(batches) == len(previews)
     assert snapshots[0] == base and snapshots[len(sends)] == await _checkpoint(sessions, sid)
     messages = (await sessions.get_messages(sid, limit=None))[earlier:]
@@ -284,8 +305,10 @@ async def _compose(
     steps: list[WebStep] = []
     diagnostics = [item for item in stored if item.status != "provider_request"]
     for index, (call_id, dispatch, diagnostic) in enumerate(zip(ids, batches, diagnostics, strict=True)):
+        assert dispatch.state == drafts[index + 1], "the turn works on another draft than the saved one"
         (function,) = [tool["function"] for tool in calls[index]["tools"] if tool["function"]["name"] == "set_metadata"]
         (invocation,) = dispatch.private_invocations
+        check_invocation(invocation, admitted.get(index))
         (outcome,) = dispatch.tool_outcomes
         preview = previews[index]
         actual = preview if outcome.response is None else outcome.response
@@ -295,14 +318,14 @@ async def _compose(
         blocks = _feedback(calls[index + 1]["messages"], call_id)
         steps.append(
             WebStep(
-                before,
-                dispatch.state,
+                drafts[index],
+                drafts[index + 1],
                 actual,
                 admitted[index] if index in admitted else None,
                 invocation,
                 diagnostic,
                 WireObservation(blocks, entry["strict_sent"], entry["wire_conformant"], None, 1),
-                ResourceObservation((snapshots[index].pending, snapshots[index + 1].pending), None, None),
+                counted(holdings[index], holdings[index + 1], information=Missing.ABSENT, attempt=Missing.ABSENT),
             )
         )
     for row in await sessions.list_composition_proposals(sid):
@@ -377,6 +400,7 @@ class ApprovalSession:
     sessions: SessionServiceImpl
     composer: ComposerServiceImpl
     sid: UUID
+    root: Path
     seed: CompositionStateData
     draft: CompositionState
     base: Checkpoint
@@ -388,11 +412,11 @@ class ApprovalSession:
         return replace(self, draft=state_from_record(record), base=await _checkpoint(self.sessions, self.sid))
 
     async def turn(self, *sends: tuple[str, Any]) -> ApprovalTurn:
-        return await _compose(self.composer, self.sessions, self.sid, self.draft, self.base, sends)
+        return await _compose(self.composer, self.sessions, self.sid, self.draft, self.base, self.root, sends)
 
 
 @asynccontextmanager
-async def approval_session(root: Path, dialect: ToolContractDialect) -> AsyncIterator[ApprovalSession]:
+async def approval_session(root: Path, dialect: ToolContractDialect, draft: CompositionState) -> AsyncIterator[ApprovalSession]:
     async with AsyncExitStack() as stack:
         app, sessions = _make_app(root)
         # The route test module's engine disposal fixture is local to that module.
@@ -417,27 +441,13 @@ async def approval_session(root: Path, dialect: ToolContractDialect) -> AsyncIte
             f"/api/sessions/{sid}/composer/preferences", json={"trust_mode": "explicit_approve", "density_default": "high"}
         )
         assert preferences.status_code == 200 and preferences.json()["trust_mode"] == "explicit_approve"
-        schema = {"mode": "observed"}
-        seed = CompositionStateData(
-            source={
-                "plugin": "csv",
-                "on_success": "main",
-                "on_validation_failure": "discard",
-                "options": {"path": f"blobs/{sid}/input.csv", "schema": schema},
-            },
-            outputs=[
-                {
-                    "name": "main",
-                    "plugin": "csv",
-                    "on_write_failure": "discard",
-                    "options": {"path": f"outputs/{sid}/out.csv", "schema": schema},
-                }
-            ],
-            metadata_={"name": "Orders", "description": "Saved description"},
-        )
+        seed = checkpoint_data(draft)
         initial = await _save_test_composition_state(sessions, sid, seed, provenance="session_seed")
+        with sessions._engine.begin() as connection:
+            add_rows(connection, sessions._engine, str(sid), str(initial.id), root, finished=bool(draft.outputs))
+        record_retired_approvals(sessions)
         base = await _checkpoint(sessions, sid)
-        yield ApprovalSession(client, sessions, composer, sid, seed, state_from_record(initial), base)
+        yield ApprovalSession(client, sessions, composer, sid, root, seed, state_from_record(initial), base)
 
 
 async def run_waiting_case(snapshot: RegistrarSnapshot, root: Path, *, moved: bool) -> tuple[VariantObservation, ...]:
@@ -447,7 +457,7 @@ async def run_waiting_case(snapshot: RegistrarSnapshot, root: Path, *, moved: bo
     for dialect in (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT):
         strict = dialect is ToolContractDialect.OPENAI_STRICT
         first, second = (_arguments(_TOOL.value, case, strict) for case in ("rename", "describe"))
-        async with approval_session(root / dialect.value, dialect) as session:
+        async with approval_session(root / dialect.value, dialect, draft_of(case_id, f"staged.{dialect.value}")) as session:
             waits = await session.turn(("call_0", first))
             assert_staged_meaning("rename", strict, session.base, waits)
             if moved:
@@ -482,7 +492,7 @@ async def run_staged_case(snapshot: RegistrarSnapshot, root: Path, case_id: str)
         if variant not in VARIANTS[_TOOL.value, case_id]:
             continue
         strict = dialect is ToolContractDialect.OPENAI_STRICT
-        async with approval_session(root / dialect.value, dialect) as session:
+        async with approval_session(root / dialect.value, dialect, draft_of(case_id, variant)) as session:
             first, *later = _sequence(_TOOL.value, case_id)
             sends = [_arguments(_TOOL.value, first, strict)]
             sends.extend(AS_TOLD if case_id == "root-repair" else _arguments(_TOOL.value, sent, strict) for sent in later)
@@ -523,7 +533,10 @@ def assert_staged_meaning(case_id: str, strict: bool, base: Checkpoint, turn: Ap
         assert last == [after] and second.before == second.after == step.before and second.invocation.cache_hit is False
         refused = json.loads(second.wire.blocks[0].text)
         assert refused["success"] is False and refused["version"] == base.version
-        assert [entry["error_code"] for entry in refused["validation"]["errors"]] == [_WAITING], refused
+        # The refusal stands first, and what the unfinished draft already had wrong follows it.
+        standing = [entry.error_code for entry in step.before.validate().errors]
+        assert _WAITING not in standing
+        assert [entry["error_code"] for entry in refused["validation"]["errors"]] == [_WAITING, *standing], refused
     else:
         assert not again and not last
     step.check_reload()
@@ -552,7 +565,7 @@ async def run_approval_case(
     if refusal != "extra" and decision != "accept":
         raise ValueError("paired metadata refusal requires corrected acceptance")
     surface = _staging_surface(snapshot, dialect)
-    async with approval_session(root, dialect) as session:
+    async with approval_session(root, dialect, complete()) as session:
         sessions, sid, base = session.sessions, session.sid, session.base
         strict = dialect is ToolContractDialect.OPENAI_STRICT
         bad, corrected_arguments = _invalid_arguments(refusal, strict), _arguments("set_metadata", "rename", strict)
@@ -583,7 +596,9 @@ def assert_approval_meaning(run: ApprovalRun) -> None:
         assert inv.actor == "composer-web:user-alice" and inv.tool_call_id == (f"call_{run.refusal}", "call_corrected")[index]
         assert inv.version_before == base.version and step.before == step.after == run.refused.before
         assert step.before.version == base.version and step.before.metadata == base.metadata
-        assert step.resources.pending_proposals == (base.pending, waiting.pending if index else base.pending)
+        assert not isinstance(step.resources.changed, Missing)
+        added = [(name, rows, now) for name, rows, now in step.resources.changed if name == composition_proposals_table.name]
+        assert added == ([(composition_proposals_table.name, 0, 1)] if index and not equal else [])
         assert step.wire.blocks[0].role == "tool" and step.wire.blocks[0].call_id == inv.tool_call_id
         assert step.wire.strict_stamp is (True if strict else None)
         assert step.wire.wire_conformant is (index == 1 or run.refusal == "blank-name")

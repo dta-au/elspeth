@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from hashlib import sha256
+from typing import Any
 
+import pytest
 from pydantic import BaseModel
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, SchemaViolation, ToolArgumentErrorCategory
@@ -14,6 +18,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, ValidationSummary
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_dictionary.eligibility import (
     AdmissionMode,
     Carrier,
@@ -27,6 +32,18 @@ from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tool_dictionary.yaml_contracts import _refuse_json_constant, _unique_json_object, decode_witness_identities
 from elspeth.web.composer.tools._common import ToolResult
+from tests.unit.web.composer.tool_dictionary.blocks import FORM, fold
+
+
+def check_capture(capture: AdmissionCapture, admitted: str | None) -> None:
+    """A returned call either bound its arguments or explicitly refused them."""
+    assert capture.refused is (admitted is None), f"{capture.tool_name}: admission differs from the capture"
+
+
+def check_invocation(invocation: ComposerToolInvocation, admitted: str | None) -> None:
+    """Audit keeps the operation only for an admitted call, including on failure."""
+    place = f"{invocation.tool_name}/{invocation.tool_call_id}"
+    assert (invocation.admission is None) is (admitted is None), f"{place}: admission differs from the invocation"
 
 
 def _identifier(value: str) -> None:
@@ -200,37 +217,59 @@ class TerminalObservation:
             raise ValueError("a terminal cannot have a next request")
 
 
-@dataclass(frozen=True, slots=True)
-class ResourceObservation:
-    """Measured before/after counts, or None when the resource is inapplicable.
+@contextmanager
+def made(kind: type) -> Iterator[list[object]]:
+    """Every object of this class that is made while the block runs. An empty list then says that none was made."""
+    found: list[object] = []
+    build = vars(kind)["__init__"]
 
-    ``changed`` names those whose content is another one after the call, or is None when nobody compared it.
-    ``information`` holds what the planner recorded for the attempt: the information classes the call asked for, and
-    those it was credited with as new. ``attempt`` holds how that record says the attempt ended: its outcome, then its codes.
-    """
+    def observe(self: object, *args: Any, **kwargs: Any) -> None:
+        build(self, *args, **kwargs)
+        found.append(self)
 
-    pending_proposals: tuple[int, int] | None
-    blob_writes: tuple[int, int] | None
-    review_writes: tuple[int, int] | None
-    changed: tuple[str, ...] | None = None
-    information: tuple[tuple[str, ...], tuple[str, ...]] | None = None
-    attempt: tuple[str, ...] | None = None
-
-    def __post_init__(self) -> None:
-        if self.information is not None:
-            requested, credited = self.information
-            for name in (*requested, *credited):
-                _identifier(name)
-        for name in (*(self.changed or ()), *(self.attempt or ())):
-            _identifier(name)
-        for pair in (self.pending_proposals, self.blob_writes, self.review_writes):
-            if pair is not None and (type(pair) is not tuple or len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair)):
-                raise ValueError("invalid resource counts")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kind, "__init__", observe)
+        yield found
 
 
 class Missing(StrEnum):
+    """Why a recording has no value. A recorder that did not look never writes what it expects to be there."""
+
+    # Somebody looked, and there is none.
     ABSENT = "absent"
-    NOT_APPLICABLE = "not-applicable"
+    # Nobody looked. No claim may take this as shown.
+    NOT_MEASURED = "not-measured"
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceObservation:
+    """What the session store holds around one call, and what the planner recorded of its attempt.
+
+    ``held`` names each table that had a row before the call. ``changed`` names each table whose content is another one
+    after it, with the number of its rows before and after. ``information`` is what the planner recorded for the attempt: the
+    information classes the call asked for, and those it was credited with as new. ``attempt`` is how that record says the
+    attempt ended: its outcome, then its codes.
+    """
+
+    held: tuple[str, ...] | Missing
+    changed: tuple[tuple[str, int, int], ...] | Missing
+    information: tuple[tuple[str, ...], tuple[str, ...]] | Missing
+    attempt: tuple[str, ...] | Missing
+
+    def __post_init__(self) -> None:
+        for counted in (self.held, self.changed, self.information, self.attempt):
+            if type(counted) is not tuple and type(counted) is not Missing:
+                raise TypeError("a resource is counted, or it says why it is not")
+        names = [] if type(self.held) is Missing else [*self.held]
+        for name, *rows in () if isinstance(self.changed, Missing) else self.changed:
+            names.append(name)
+            if len(rows) != 2 or any(type(count) is not int or count < 0 for count in rows):
+                raise ValueError("invalid resource counts")
+        for name in (*names, *(() if type(self.attempt) is Missing else self.attempt)):
+            _identifier(name)
+        requested, credited = ((), ()) if type(self.information) is Missing else self.information
+        for name in (*requested, *credited):
+            _identifier(name)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -260,13 +299,13 @@ class Receipt:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceObservation:
+    """The record that a call left: its arguments, and its result."""
+
     received: Receipt | Missing
-    admitted: Receipt | Missing
-    prepared: Receipt | Missing
     settled: Receipt | Missing
 
     def __post_init__(self) -> None:
-        for item in (self.received, self.admitted, self.prepared, self.settled):
+        for item in (self.received, self.settled):
             if type(item) not in (Receipt, Missing):
                 raise TypeError("unknown evidence availability")
         for item, key in ((self.received, "arguments"), (self.settled, "result")):
@@ -277,7 +316,7 @@ class EvidenceObservation:
 
     @property
     def receipts(self) -> tuple[Receipt, ...]:
-        return tuple(item for item in (self.received, self.admitted, self.prepared, self.settled) if type(item) is Receipt)
+        return tuple(item for item in (self.received, self.settled) if type(item) is Receipt)
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,7 +551,16 @@ def case_bytes(tool: ToolId, case_id: str, observed_on: str, variants: tuple[Var
                 "steps": [_step_document(step) for step in variant.steps],
             }
         )
-    envelope = {"schema_version": 1, "tool": tool.value, "case_id": case_id, "observed_on": observed_on, "variants": rows}
+    # Plain JSON from here on, as a reader of the file will find it.
+    folded, blocks = fold(json.loads(json.dumps(rows, allow_nan=False)))
+    envelope = {
+        "schema_version": FORM,
+        "tool": tool.value,
+        "case_id": case_id,
+        "observed_on": observed_on,
+        "variants": folded,
+        "blocks": blocks,
+    }
     raw = (json.dumps(envelope, allow_nan=False, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
     decode_witness_identities(raw, tool, case_id)
     return raw

@@ -2440,11 +2440,14 @@ reasons:
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_case', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_cited_case', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_claim_ref', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_error', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_exception', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_out_of_reach', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_owner', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
   - reason: One list of the loaded YAML goes in, the checked names in it come out or the file is refused.
     sites:
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_constraints', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_open_objects', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_variants', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
   - reason: 'Shape checker of the YAML reader (object, sequence, text): takes any loaded value, refuses the wrong shape; the callers name the keys.'
     sites:
@@ -2456,6 +2459,11 @@ reasons:
   - reason: 'Reading step of a contract file: refuses anything but the listed fields and returns the owners of a claim.'
     sites:
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_owners', position: 'param:row', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: One checked object of the loaded YAML goes in; an owned record or a member of a closed list comes out, or the file is refused.
+    sites:
+      - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_outcome', position: 'param:row', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_selector', position: 'param:row', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_shared_question', position: 'param:row', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - reason: Parse_constant hook of the JSON decoder; it always raises and returns nothing.
     sites:
       - {file: src/elspeth/web/composer/tool_dictionary/yaml_contracts.py, context: '_refuse_json_constant', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}

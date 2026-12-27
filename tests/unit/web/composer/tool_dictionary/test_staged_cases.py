@@ -13,7 +13,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycl
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import FloorAssessment, ProofCell, RequirementKind, Scenario
 from tests.unit.web.composer.tool_dictionary.approval_cases import run_staged_case
-from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, sample_entry
+from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, leaves, sample_entry, stores
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
 from tests.unit.web.composer.tool_dictionary.observations import REVISION, case_bytes
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -74,22 +74,23 @@ async def test_staged_edits_earn_their_claims_and_lose_them_with_a_false_run(liv
     def applied(step: dict[str, Any]) -> None:
         step["after"]["metadata"]["name"] = "Dispatch"
 
-    def unrecorded(step: dict[str, Any]) -> None:
-        step["resources"]["pending_proposals"] = [0, 0]
-
-    def second_waits(step: dict[str, Any]) -> None:
-        step["resources"]["pending_proposals"] = [1, 2]
-
     def claims_a_change(step: dict[str, Any]) -> None:
         step["actual"]["members"]["data"]["changed_fields"] = ["name"]
 
     def silent(step: dict[str, Any]) -> None:
         step["actual"]["members"]["data"]["message"] = "Done."
 
+    def forgets_the_draft(step: dict[str, Any]) -> None:
+        step["actual"]["members"]["validation"]["errors"].pop()
+
     changes: tuple[tuple[str, int, Callable[[dict[str, Any]], None], str], ...] = (
         ("rename", 0, applied, "stages_an_edit"),
-        ("rename", 0, unrecorded, "stages_an_edit"),
-        ("repeat", 1, second_waits, "stages_an_edit"),
+        ("rename", 0, leaves("composition_proposals"), "stages_an_edit"),
+        ("rename", 0, stores("approvals", 1, 1), "stages_an_edit"),
+        ("repeat", 1, stores("composition_proposals", 1, 2), "stages_an_edit"),
+        ("repeat", 1, leaves("composition_rejection_events"), "stages_an_edit"),
+        ("repeat", 1, forgets_the_draft, "stages_an_edit"),
+        ("extra", 0, leaves("composition_rejection_events"), "stages_an_edit"),
         ("empty", 0, claims_a_change, "staged_receipt_says_unchanged"),
         ("rename", 0, silent, "metadata_receipt"),
     )

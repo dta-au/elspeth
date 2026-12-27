@@ -13,10 +13,17 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer.pipeline_planner import planner_terminal_tool_definition
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 from elspeth.web.composer.tool_dictionary.eligibility import EntryMember, EntryPath
-from elspeth.web.composer.tool_dictionary.owners import Registrar
+from elspeth.web.composer.tool_dictionary.owners import Registrar, ToolId
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, ComputedInventoryVerdict, InventoryRecord, InventoryVerdict
-from elspeth.web.composer.tool_dictionary.yaml_contracts import EntryDocument, FindingBasis, ReviewedClaim
-from elspeth.web.composer.tools._dispatch import get_tool_definitions
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    ClaimSelector,
+    EntryDocument,
+    FindingBasis,
+    OutOfReach,
+    ReviewedClaim,
+    SharedQuestion,
+)
+from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES, get_tool_definitions
 from elspeth.web.composer.tools.declarations import ToolKind
 
 PAGE_PATH = "docs/reference/composer-tools.md"
@@ -133,6 +140,37 @@ def open_questions(entries: tuple[EntryDocument, ...]) -> dict[ClaimRef, Finding
     }
 
 
+def paths_out_of_reach(entries: tuple[EntryDocument, ...]) -> tuple[tuple[ToolId, OutOfReach], ...]:
+    """Every path covered by the handler test of a tool without arguments."""
+    return tuple(
+        (entry.namespace, item)
+        for entry in entries
+        for claim in entry.claims
+        if isinstance(claim, ReviewedClaim)
+        for item in claim.out_of_reach
+    )
+
+
+# The path that a shared question is about. The two others of its selectors look at the tool.
+_ASKED_OF = {
+    ClaimSelector.WEB_TURN: EntryPath.WEB,
+    ClaimSelector.PLANNER_TURN: EntryPath.PLANNER,
+    ClaimSelector.MCP_SESSION: EntryPath.MCP,
+}
+
+
+def concerns(question: SharedQuestion, record: InventoryRecord) -> bool:
+    if question.applies is ClaimSelector.EVERY_PATH:
+        return True
+    if question.applies is ClaimSelector.GRAPH_MUTATIONS:
+        return record.tool.value in _ALL_MUTATION_TOOL_NAMES
+    return any(member.path is _ASKED_OF[question.applies] for member in record.members)
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}{'' if number == 1 else 's'}"
+
+
 def _contract(verdict: ComputedInventoryVerdict, questions: Mapping[ClaimRef, FindingBasis]) -> str:
     if verdict.verdict is InventoryVerdict.VERIFIED:
         text = f"Verified: one argument contract on {len(verdict.entry_members)} paths"
@@ -141,16 +179,32 @@ def _contract(verdict: ComputedInventoryVerdict, questions: Mapping[ClaimRef, Fi
         return "Known difference from its rule"
     asked = sum(claim in questions for claim in verdict.outstanding)
     if asked:
-        return f"Not yet verified: {asked} open question{'' if asked == 1 else 's'}, below"
+        return f"Not yet verified: {_count(asked, 'open question')}, below"
     if {claim.claim_id for claim in verdict.outstanding} == {"qualification.complete"}:
         return "Not yet verified: its rules are not reviewed"
     return f"Not yet verified: {len(verdict.outstanding)} rules not fully shown"
+
+
+def _taken_back(basis: FindingBasis) -> str:
+    return "" if basis.because is None else f" An earlier rule was taken back: {_cell(basis.because)}"
+
+
+def _open_paths(shared: tuple[SharedQuestion, ...]) -> list[str]:
+    if not shared:
+        return []
+    asked = "One question" if len(shared) == 1 else f"{len(shared)} questions"
+    return [
+        f"{asked} about what a path does with every call {'is' if len(shared) == 1 else 'are'} open. A verified contract holds beside",
+        "them, because it speaks of the tool alone. The dictionary is complete when every tool is verified and no question is open.",
+    ]
 
 
 def render_block(
     records: tuple[InventoryRecord, ...],
     verdicts: tuple[ComputedInventoryVerdict, ...],
     questions: Mapping[ClaimRef, FindingBasis],
+    shared: tuple[SharedQuestion, ...],
+    beyond: tuple[tuple[ToolId, OutOfReach], ...],
 ) -> str:
     """Render every tool of the inventory. A tool without a definition, or the reverse, is an error."""
     definitions = live_tool_definitions()
@@ -170,6 +224,7 @@ def render_block(
         "says that something always or never happens, every recorded run of the tool agrees with it, and no run outside them",
         "was looked at. In a result, a field that can be missing may be left out or sent as null: both mean that there is no value.",
         "For the tools that are not verified this proof is not complete. That alone does not mean that a fault is known.",
+        *_open_paths(shared),
         "",
         "| Tool | First sentence of what a model is told | Effect | Paths | Contract |",
         "|---|---|---|---|---|",
@@ -178,15 +233,32 @@ def render_block(
         name = record.tool.value
         summary = re.split(r"(?<=[.!?])\s", " ".join(definitions[name]["description"].split()), maxsplit=1)[0]
         paths = ", ".join(_member(member) for member in record.members)
-        lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {_contract(verdict, questions)} |")
+        contract = _contract(verdict, questions)
+        if about := sum(concerns(question, record) for question in shared):
+            contract += f". {_count(about, 'open question')} about its paths"
+        if unshown := sum(tool == record.tool for tool, _ in beyond):
+            contract += f". One handler test supports the claim that the tool never fails across {_count(unshown, 'path')}"
+        lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {contract} |")
     asked = [(claim, questions[claim]) for verdict in verdicts for claim in verdict.outstanding if claim in questions]
     if questions.keys() != {claim for claim, _ in asked}:
         raise ValueError("an open question belongs to no tool that owes it")
+    if {tool for tool, _ in beyond} - {record.tool for record in records}:
+        raise ValueError("a path out of reach belongs to no tool")
+    if beyond:
+        lines += [
+            "",
+            "A tool with arguments needs a recorded failed call on every path that offers it.",
+            "For each tool below, one test of its argumentless handler covers every listed path.",
+            "",
+        ]
+    lines += [f"- `{tool.value}`, `{item.path}`: {_cell(item.reason)}" for tool, item in beyond]
     if asked:
         lines += ["", "The open questions. Nobody has settled yet which rule is right:", ""]
     for claim, basis in asked:
-        taken_back = "" if basis.because is None else f" An earlier rule was taken back: {_cell(basis.because)}"
-        lines.append(f"- `{claim.namespace.value}`, `{claim.claim_id}`: {_cell(basis.question)}{taken_back}")
+        lines.append(f"- `{claim.namespace.value}`, `{claim.claim_id}`: {_cell(basis.question)}{_taken_back(basis)}")
+    if shared:
+        lines += ["", "The open questions about the paths. Each of them concerns every tool that the path can call:", ""]
+    lines += [f"- `{question.id}`: {_cell(question.basis.question)}{_taken_back(question.basis)}" for question in shared]
     lines += ["", "The paths are:", ""]
     lines += [f"- `{path.value}`: {label}" for path, label in _PATHS.items()]
     lines += [

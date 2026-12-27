@@ -17,6 +17,7 @@ from tests.unit.web.composer.tool_dictionary.approval_cases import (
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS, VARIANTS
 from tests.unit.web.composer.tool_dictionary.discovery_cases import assert_discovery_meaning, discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.mcp_cases import (
+    FRAMES,
     McpDifference,
     assert_mcp_frame_meaning,
     assert_mcp_meaning,
@@ -72,8 +73,8 @@ async def observe_case(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, ca
             assert_planner_meaning(planner)
             variants.append(planner.observation())
     if "mcp" in expected:
-        if case_id == "array":
-            frame = await run_mcp_frame(snapshot, scratch("mcp"), tool, INPUTS[tool.value, case_id])
+        if case_id in FRAMES:
+            frame = await run_mcp_frame(snapshot, scratch("mcp"), tool, case_id, INPUTS[tool.value, case_id])
             assert_mcp_frame_meaning(frame)
             variants.append(frame)
         else:

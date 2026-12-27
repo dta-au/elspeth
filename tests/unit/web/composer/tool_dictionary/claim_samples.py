@@ -25,25 +25,29 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     StatedRun,
     parse_shared,
 )
-from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, live_constraints, silent_runs
+from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, incomplete_call, live_constraints, silent_runs
 from tests.unit.web.composer.tool_dictionary.evidence import Run, Step
 
 _SHARED = parse_shared(Path(__file__).parents[5] / "config/cicd/composer-tool-contracts/shared.yaml")
 _OWNER = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.generation", "get_expression_grammar"))
 
 
+def _sample_run(run: Run) -> StatedRun:
+    calls = []
+    for number, step in enumerate(run.steps, 1):
+        try:
+            outcome = step.outcome
+        except ValueError as error:
+            raise incomplete_call(run, number, error) from error
+        calls.append(StatedCall(None if step.left_out else json.dumps(step.received), outcome))
+    return StatedRun(run.ref.variant_id, tuple(calls))
+
+
 def sample_claim(tool: ToolId, assertion: str, cases: tuple[str, ...], runs: tuple[Run, ...]) -> ReviewedClaim:
     """State the calls of each run as the run made them, so that only the rules decide what a sample earns."""
     rows = []
     for case in cases:
-        named = tuple(
-            StatedRun(
-                run.ref.variant_id,
-                tuple(StatedCall(None if step.left_out else json.dumps(step.received), step.refusal) for step in run.steps),
-            )
-            for run in runs
-            if run.ref.case_id == case
-        )
+        named = tuple(_sample_run(run) for run in runs if run.ref.case_id == case)
         rows.append(ReviewedCase(case, "observe_case", named))
     kind = RULES[assertion].kind
     return ReviewedClaim(
@@ -127,3 +131,30 @@ def altered(runs: tuple[Run, ...], case: str, variant: str, change: Callable[[di
     # Python takes 1, 1.0 and True for equal, and a change from one to the other is a change here.
     assert repr(found) != repr(list(runs))
     return tuple(found)
+
+
+def stores(name: str, before: int, after: float) -> Callable[[dict[str, Any]], None]:
+    """The recording says that the call changed this table."""
+
+    def change(step: dict[str, Any]) -> None:
+        step["resources"]["changed"] = [row for row in step["resources"]["changed"] if row[0] != name] + [[name, before, after]]
+
+    return change
+
+
+def leaves(name: str) -> Callable[[dict[str, Any]], None]:
+    """The recording says nothing of a change of this table."""
+
+    def change(step: dict[str, Any]) -> None:
+        step["resources"]["changed"] = [row for row in step["resources"]["changed"] if row[0] != name]
+
+    return change
+
+
+def had_none(name: str) -> Callable[[dict[str, Any]], None]:
+    """The recording says that this table had no row before the call."""
+
+    def change(step: dict[str, Any]) -> None:
+        step["resources"]["held"].remove(name)
+
+    return change
