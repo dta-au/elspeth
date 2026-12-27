@@ -1166,7 +1166,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # With every plugin digest as before put back, the former reopen-resume history
 # holds (4d20c7a8... -> 796537cf..., measured by the production harness).
 # Previous registry pin 30e631c0...
-EXPECTED_CASE_REGISTRY_SHA256 = "ce69ac3b493fe9e3ae262edf0b582bc9f2d232422319964bc7f3a2a3fa315b47"
+EXPECTED_CASE_REGISTRY_SHA256 = "e0f57df2a48919053beaafcf5b3f744e5d635baead70ce63d3d399b85595ad78"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

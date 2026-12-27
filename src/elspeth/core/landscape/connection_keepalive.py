@@ -61,6 +61,8 @@ def keep_connections_alive(engine: Engine) -> None:
         used: dict[str, str] = info.dsn_parameters if engine.dialect.driver == "psycopg2" else info.get_parameters()
         if used.get("keepalives") == "0" or "tcp_keepalives_" in used.get("options", ""):
             return
+        # An engine opened with isolation_level="AUTOCOMMIT" has set this already.
+        autocommit = connection.autocommit
         connection.autocommit = True
         try:
             with connection.cursor() as cursor:
@@ -72,4 +74,4 @@ def keep_connections_alive(engine: Engine) -> None:
             pass
         finally:
             if not connection.closed:
-                connection.autocommit = False
+                connection.autocommit = autocommit

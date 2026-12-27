@@ -108,6 +108,10 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
     ): "Raw SQL execute has an unrelated receiver despite the shared method tail.",
     (
         "src/elspeth/web/sessions/service.py",
+        "elspeth.web.sessions.service.SessionServiceImpl.prepare_graph_recovery._sync",
+    ): "Raw SQL execute has an unrelated receiver; a head that cannot be read keeps its note of owed decisions.",
+    (
+        "src/elspeth/web/sessions/service.py",
         "elspeth.web.sessions.service.SessionServiceImpl.read_current_composition_graph._sync",
     ): "Raw SQL execute has an unrelated receiver despite the shared method tail.",
     (
