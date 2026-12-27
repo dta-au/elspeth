@@ -671,8 +671,12 @@ def _declared_scan_scopes(options: Mapping[str, object]) -> frozenset[str]:
     return frozenset()
 
 
-def _connection_name(authored: str) -> str:
+def _connection_name(authored: object) -> str:
     """The name a run connects by, for the kinds the settings of a run trim (``core/config.py``).
+
+    A value that is not text is no name and gives ``""``, which joins nothing:
+    the check of the draft names the wrong field, and what stands behind it has
+    an unknown producer.
 
     Trimmed: a step's ``input``, ``on_success`` and ``on_error``, a source's
     ``on_success``, fork branches, the branches of a join, and the id of a step
@@ -680,7 +684,7 @@ def _connection_name(authored: str) -> str:
     names of queues, sources and outputs. For the case of an output's name see
     ``output_name_in_a_run``.
     """
-    return authored.strip()
+    return authored.strip() if type(authored) is str else ""
 
 
 def _published_name(node: NodeSpec) -> str | None:
@@ -719,7 +723,7 @@ def _node_output_streams(node: NodeSpec, joins: frozenset[str] = frozenset()) ->
         streams.extend(destination for destination in node.routes.values() if destination != _FORK or not node.fork_to)
     if node.fork_to:
         streams.extend(_connection_name(branch) for branch in node.fork_to)
-    return tuple(dict.fromkeys(streams))
+    return tuple(dict.fromkeys(stream for stream in streams if stream))
 
 
 def _node_input_streams(node: NodeSpec) -> tuple[str, ...]:
