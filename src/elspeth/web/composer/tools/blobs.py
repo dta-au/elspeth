@@ -883,7 +883,7 @@ def _set_nested_option(
 
             position = _inline_list_index(keys[1], len(child))
             if len(keys) == 2:
-                if not replace_existing:
+                if not replace_existing and child[position] is not None:
                     raise ValueError(f"field_path leaf {keys[1]!r} already holds a value")
                 child[position] = value
             else:

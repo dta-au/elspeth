@@ -36,6 +36,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final, Literal, Protocol, TypedDict
 
+from pydantic import JsonValue
+
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_state import (
     CompositionJsonObject,
@@ -633,6 +635,8 @@ def _recursive_public_option_projection(
         items: list[Any] = []
         for item in value:
             if isinstance(item, Mapping) and "blob_ref" in item:
+                # Import fills this slot by index. Keep every sibling in place.
+                items.append(None)
                 continue
             items.append(
                 _recursive_public_option_projection(
@@ -746,17 +750,14 @@ _PUBLIC_SOURCE_LINKAGE_KEYS = frozenset({"blob_ref", "blob_id"}) | _PUBLIC_SOURC
 type _OptionValue = None | bool | int | float | str | Mapping[str, _OptionValue] | tuple[_OptionValue, ...] | list[_OptionValue]
 
 
-def uploaded_file_options(state: CompositionState, *, reserved: list[str] | None = None) -> dict[tuple[str, str], list[str]]:
-    """Find file markers even below omitted keys. ``reserved`` collects other uses of the reserved key, which the projection drops too."""
+def uploaded_file_options(state: CompositionState) -> dict[tuple[str, str], list[str]]:
+    """Find file markers even below omitted keys."""
 
     def paths(value: _OptionValue, path: str) -> Iterator[str]:
         if isinstance(value, Mapping):
-            if path and "blob_ref" in value:
-                if is_widened_blob_ref(dict(value)) is not None:
-                    yield path
-                    return
-                if reserved is not None:
-                    reserved.append(f"{kind}:{name}.options.{path}")
+            if path and is_widened_blob_ref(dict(value)) is not None:
+                yield path
+                return
             for key, child in value.items():
                 # Authoring records belong to the server only at the option root.
                 if not path and key in AUTHORING_METADATA_OPTION_KEYS:
@@ -827,12 +828,55 @@ def _marker_labels(keys: list[str]) -> str:
     return ",".join(sorted({_MARKER_LABELS[key] for key in keys}))
 
 
+def omitted_options(state: CompositionState) -> list[str]:
+    """Name the first option missing on each path of the public projection, except stored data and uploaded files."""
+    storage = _storage_redaction(state)
+    files = uploaded_file_options(state)
+    public = generate_public_composition_dict(state)
+
+    def missing(value: _OptionValue, projected: JsonValue, path: str) -> Iterator[str]:
+        if isinstance(value, Mapping) and isinstance(projected, Mapping):
+            for key, child in value.items():
+                if not path and key in AUTHORING_METADATA_OPTION_KEYS:
+                    continue
+                location = f"{path}.{key}" if path else key
+                if key in projected:
+                    yield from missing(child, projected[key], location)
+                else:
+                    yield location
+        elif isinstance(value, (tuple, list)) and isinstance(projected, list):
+            for index, (item, exported) in enumerate(zip(value, projected, strict=True)):
+                yield from missing(item, exported, f"{path}[{index}]")
+        elif projected is None and value is not None:
+            yield path
+
+    omitted: list[str] = []
+
+    def compare(
+        kind: str, name: str, spec: SourceSpec | NodeSpec | OutputSpec, options: CompositionJsonObject, keys: Sequence[str] = ()
+    ) -> None:
+        listed = set(keys).union(files.get((kind, name), ()))
+        if isinstance(spec, SourceSpec) and _component_binds_source_mode(spec):
+            listed.add("mode")  # Restored by the source binding itself.
+        for path in missing(spec.options, options, ""):
+            if path not in listed:
+                omitted.append(f"{kind}:{name}.options.{path}")
+
+    for name, source in state.sources.items():
+        compare("source", name, source, public["sources"][name]["options"], storage["sources"].get(name, ()))
+    for node, step in zip(state.nodes, public["nodes"], strict=True):
+        compare("step", node.id, node, step["options"])
+    for sink, output in zip(state.outputs, public["outputs"], strict=True):
+        compare("output", sink.name, sink, output["options"], storage["outputs"].get(sink.name, ()))
+    return sorted(omitted)
+
+
 def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction, str, str]:
     """Build the page's list and the download's comment lines from one inventory."""
     redaction = _storage_redaction(state)
-    reserved: list[str] = []
-    files = uploaded_file_options(state, reserved=reserved)
-    if not redaction["sources"] and not redaction["outputs"] and not files and not reserved:
+    files = uploaded_file_options(state)
+    omitted = omitted_options(state)
+    if not redaction["sources"] and not redaction["outputs"] and not files and not omitted:
         return redaction, "", ""
     guidance = PUBLIC_EXPORT_REBIND_GUIDANCE
     if files:
@@ -841,8 +885,8 @@ def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction
             guidance += " For source lines without options=, bind the source data with source_blob_ids or source_blob_rows."
         if redaction["outputs"]:
             guidance += " Set missing output paths after import or pass sink_path_bindings."
-    if reserved:
-        entered_again = f"Not exported, because they use the reserved key blob_ref: {json.dumps(sorted(reserved))}. Enter these options again after import."
+    if omitted:
+        entered_again = f"Not exported: {json.dumps(omitted)}. Enter these options again after import."
         guidance = f"{guidance} {entered_again}" if files or redaction["sources"] or redaction["outputs"] else entered_again
     lines = [PUBLIC_EXPORT_REDACTION_HEADER]
     for source_name, keys in redaction["sources"].items():

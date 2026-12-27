@@ -25,6 +25,7 @@ from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import (
     generate_public_yaml,
+    omitted_options,
     sources_reading_uploaded_blobs,
     uploaded_file_options,
 )
@@ -84,7 +85,7 @@ class LibraryEntryNeedsInlineText(LibraryAuthorityRefusal):
 
 
 class LibraryReservedOption(LibraryAuthorityRefusal):
-    """The public projection omits mappings containing the reserved blob_ref key."""
+    """The public projection leaves out an option for a reserved name in it."""
 
 
 class LibraryPublisherNotActive(LibraryAuthorityRefusal):
@@ -405,14 +406,13 @@ class RepositoryLibraryAuthority:
         blob_backed = sources_reading_uploaded_blobs(state)
         if blob_backed:
             raise LibraryEntryNeedsProfileBoundSource(blob_backed)
-        reserved: list[str] = []
-        options = uploaded_file_options(state, reserved=reserved)
-        if reserved:
-            raise LibraryReservedOption(
-                f"Option {reserved[0]!r} uses the reserved key 'blob_ref'. Rename the field or correct the file reference."
-            )
-        if options:
+        if options := uploaded_file_options(state):
             raise LibraryEntryNeedsInlineText(options, state)
+        if omitted := omitted_options(state):
+            raise LibraryReservedOption(
+                f"Library entries cannot include {', '.join(omitted)}, because of a reserved name. "
+                "Rename the field or correct the file reference, then publish again."
+            )
         payload_bytes = generate_public_yaml(state).encode("utf-8")
         payload_digest = hashlib.sha256(payload_bytes).hexdigest()
         entry_id = str(uuid.uuid4())

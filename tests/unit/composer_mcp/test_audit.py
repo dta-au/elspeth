@@ -520,6 +520,7 @@ def test_uncertain_fsync_stops_recorder_without_replaying(tmp_path: Path, monkey
     sidecar = events_sidecar_path(tmp_path, sid)
     original = sidecar.read_bytes()
     assert json.loads(original)["tool_call_id"] == "tc-1"
+    assert not recovery_sidecar_path(tmp_path, sid).exists()
     with pytest.raises(AuditIntegrityError, match="append failed"):
         recorder.resolve_session(sid)
     with pytest.raises(AuditIntegrityError, match="append failed"):

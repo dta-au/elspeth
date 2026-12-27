@@ -609,6 +609,32 @@ async def test_export_lists_the_file_and_import_reattaches_it(tmp_path: Path, co
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("position", [0, 1, 2])
+async def test_export_and_import_keep_a_file_in_its_column_position(tmp_path: Path, position: int) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+    state = composition_state_from_runtime_yaml(_yaml(COMMON, marker=""))
+    source = state.sources["source"]
+    columns = ["a", "b", "c"]
+    source = replace(source, options={**source.options, "columns": columns, "path": "reviews.csv"})
+    field = f"source:source.options.columns.{position}"
+    marker = {"blob_ref": str(uuid.uuid4()), "mode": "inline_content", "sha256": "ab" * 32}
+    state = _apply_inline_blob_marker(replace(state, sources={"source": source}), field, marker)
+    document = public_export_redaction_header(state) + generate_public_yaml(state)
+    assert [item["field_path"] for item in _missing(env, session_id, document)["prompts"]] == [field]
+    blob = await env.upload(session_id, "column.txt", columns[position].encode(), "text/plain")
+    result = await _import(env, session_id, document, inline_blob_bindings={field: {"blob_id": str(blob.id)}})
+    assert result.status_code == 200, result.text
+    stored = await env.service.get_current_state(session_id)
+    assert stored is not None
+    (ref,) = inline_blob_refs(InlinePreflightState.from_stored_state(stored))
+    assert (ref.field_path, ref.blob_id, ref.sha256) == (field, blob.id, blob.content_hash)
+    restored = state_from_record(stored).sources["source"].options["columns"]
+    assert len(restored) == 3
+    assert all(restored[i] == column for i, column in enumerate(columns) if i != position)
+
+
+@pytest.mark.asyncio
 async def test_an_import_with_every_listed_row_answered_is_ready(tmp_path: Path) -> None:
     """The export names only the step. The list is enough to supply input, prompts and output."""
     env = _env(tmp_path)

@@ -15,9 +15,9 @@ serialize every tool dispatch behind any in-progress whole-session
 save. Cross-process safety is out of scope: the standalone MCP server
 is single-tenant per scratch dir.
 
-Writes are durable on return after write, flush, fsync and close. If
-both the sidecar and its recovery file refuse a write, recording stops.
-A failed write may have reached disk, so inspect both files before restart.
+Writes are durable on return after write, flush, fsync and close. Only
+an open failure permits switching files. Once a write starts, any
+failure stops recording because the line may already be on disk.
 
 Layer: L3 (application). Imports L0 (contracts), Pydantic JSON types and stdlib.
 """
@@ -195,39 +195,28 @@ class JsonlEventRecorder(ComposerToolRecorder):
 
     def _append(self, payload: str, session_id: str | None) -> None:
         """Persist one line before the dispatch reports success."""
-        # All callers hold the recorder lock. If both writes fail, propagate
-        # the first error and refuse further calls even if the provider changes.
         if session_id is None:
             session_id = _SESSIONLESS
         self._append_failed = True
+        self._dir.mkdir(parents=True, exist_ok=True)
         recovery_path = recovery_sidecar_path(self._dir, session_id)
-        if session_id in self._unwritable_sessions:
-            self._write(payload, recovery_path, session_id)
-        else:
-            try:
-                self._write(payload, events_sidecar_path(self._dir, session_id), session_id)
-            except OSError as exc:
-                # Keep recovery with the same owner. The first file may
-                # already contain part or all of this line.
+        with _event_lock(session_id):
+            if session_id in self._unwritable_sessions:
+                stream = recovery_path.open("a", encoding="utf-8")
+            else:
                 try:
-                    self._write(payload, recovery_path, session_id)
-                except OSError:
-                    raise exc from None
-                self._unwritable_sessions.add(session_id)
+                    stream = events_sidecar_path(self._dir, session_id).open("a", encoding="utf-8")
+                except OSError as exc:
+                    try:
+                        stream = recovery_path.open("a", encoding="utf-8")
+                    except OSError:
+                        raise exc from None
+                    self._unwritable_sessions.add(session_id)
+            with stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
         self._append_failed = False
-
-    def _write(self, payload: str, path: Path, session_id: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Open / write / fsync / close pattern — one durability barrier
-        # per call. ``"a"`` mode positions the file pointer at EOF on
-        # every open, so concurrent processes cannot interleave bytes
-        # within a single ``write()`` of POSIX-atomic size; lines >
-        # PIPE_BUF (4 KiB) are still safe under our process-local lock.
-        # See module docstring on cross-process scope.
-        with _event_lock(session_id), open(path, "a", encoding="utf-8") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
 
 
 def _verify_sidecar_line(line: bytes) -> None:

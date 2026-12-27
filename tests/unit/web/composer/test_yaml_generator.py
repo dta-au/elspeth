@@ -1855,7 +1855,7 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
 
         public = generate_public_composition_dict(state)
 
-        assert public["nodes"][0]["options"] == {"parts": ["intro", "outro"]}
+        assert public["nodes"][0]["options"] == {"parts": ["intro", None, "outro"]}
 
     def test_no_fragment_or_file_digest_reaches_public_yaml(self) -> None:
         state = self._state({"tables": {"t": {"reference_content": _NODE_INLINE_MARKER, "reference_format": "csv"}}})
@@ -1913,6 +1913,23 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
         header = public_export_redaction_header(state)
         assert '["step:lookup.options.mapping"]' in header and "Enter these options again" in header
         assert "upload" not in header and "inline_blob_bindings" not in header
+
+    def test_notice_names_only_the_options_missing_from_the_projection(self) -> None:
+        state = self._state({})
+        mapper = replace(state.nodes[0], plugin="field_mapper", options={"mapping": {"blob_id": "document", "x": "y"}, "select_only": True})
+        source = replace(
+            state.sources["source"],
+            options={"path": "in.csv", "blob_ref": _NODE_MARKER_BLOB_ID, "mode": "bind_source", "field_mapping": {"blob_id": "id"}},
+        )
+        output = replace(state.outputs[0], options={"path": "out.json", "items": [{"custody": {"sample_blob_id": "removed"}}]})
+        state = replace(state, sources={"source": source}, nodes=(mapper,), outputs=(output,))
+        assert generate_public_composition_dict(state)["nodes"][0]["options"] == {"mapping": {"x": "y"}, "select_only": True}
+        header = public_export_redaction_header(state)
+        assert '"step:lookup.options.mapping.blob_id"' in header
+        assert '"source:source.options.field_mapping.blob_id"' in header
+        assert '"output:out.options.items[0].custody.sample_blob_id"' in header
+        assert ".options.mode" not in header and ".mapping.x" not in header
+        assert "inline_blob_bindings" not in header and "removed" not in header and ".options.path" not in header
 
 
 _BLOB_ROWS_BLOB_ID = "33333333-3333-4333-8333-333333333333"

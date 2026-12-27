@@ -467,16 +467,19 @@ def test_publish_names_uploaded_source_and_output_options(
     _assert_upload_refused(client, events, session_id, description, expected)
 
 
-def test_publish_names_a_reserved_field_without_claiming_an_upload(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:
+@pytest.mark.parametrize("field", ["blob_ref", "blob_id"])
+def test_publish_names_a_reserved_field_without_claiming_an_upload(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], field: str
+) -> None:
     client, _actor, events = library_client
     session_id = _seed_session_with_state(client, user_id="alice")
     state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
-    node = replace(state.nodes[0], id="rate", plugin="field_mapper", options={"mapping": {"blob_ref": "document"}})
+    node = replace(state.nodes[0], id="rate", plugin="field_mapper", options={"mapping": {field: "document"}})
     _persist_state(client, session_id, replace(state, nodes=(node,)))
     refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Ratings"})
     assert refused.status_code == 409, refused.text
     detail = refused.json()["detail"]["detail"]
-    assert "blob_ref" in detail and "mapping" in detail and "rate" in detail and "uploaded" not in detail
+    assert "step:rate.options.mapping" in detail and "uploaded" not in detail
     _assert_nothing_published(client, events)
 
 

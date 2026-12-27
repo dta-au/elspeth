@@ -202,6 +202,10 @@ class _McpClientSafeToolError(Exception):
     """Exception text intentionally safe for MCP transport error framing."""
 
 
+class _DeletionAuditError(_McpClientSafeToolError):
+    """The session is gone but its deletion record is unconfirmed."""
+
+
 _INTEGRITY_STOP = "Audit integrity failure. Inspect the session and audit records before restarting the Composer server."
 
 
@@ -261,8 +265,8 @@ def _dispatch_tool(
     Session tools are handled locally. Composer tools delegate to
     ``execute_tool()``. Unknown tools return a failure dict.
 
-    The result dict always has ``success``, ``state`` (serialized
-    CompositionState), and may include ``data``.
+    The result always has ``success``. Only calls about the working
+    composition return its serialized ``state``.
     """
     require_no_credential_material_for_tool(tool_name, arguments, surface="composer_mcp_tool_arguments", credential_state=state)
     if tool_name in _SESSION_TOOL_NAMES:
@@ -434,7 +438,6 @@ def _dispatch_session_tool(
             return {
                 "success": False,
                 "error": f"Session not found: {session_id}",
-                "state": state.to_dict(),
             }
         active_checkout_ref[0] = checkout
         return {
@@ -448,7 +451,6 @@ def _dispatch_session_tool(
         return {
             "success": True,
             "data": {"sessions": sessions},
-            "state": state.to_dict(),
         }
 
     if tool_name == "delete_session":
@@ -459,12 +461,10 @@ def _dispatch_session_tool(
             return {
                 "success": False,
                 "error": f"Session not found: {session_id}",
-                "state": state.to_dict(),
             }
         return {
             "success": True,
             "data": {"session_id": session_id},
-            "state": state.to_dict(),
         }
 
     if tool_name == "generate_yaml":
@@ -641,6 +641,8 @@ def create_server(
             raise _McpClientSafeToolError(_INTEGRITY_STOP)
         try:
             return await audited_call(name, arguments)
+        except _DeletionAuditError:
+            raise
         except Exception as exc:
             # The SDK publishes str(exc) verbatim. Preserve the original as
             # the local cause and expose only the fixed refusal to the client.
@@ -853,15 +855,15 @@ def create_server(
                 success = result_dict["success"]
                 if type(success) is not bool:
                     raise TypeError("MCP tool result must report a boolean operation outcome")
+                if name == "delete_session" and success and snapshot_session_id == result_dict["data"]["session_id"]:
+                    # Detach the working copy without returning it in the deletion receipt.
+                    clear_session_after_audit = True
+                    state_ref = _WorkingSnapshot(snapshot.state, next_working_revision())
                 if "state" in result_dict:
                     new_state = CompositionState.from_dict(result_dict["state"])
                     if not success and new_state.version != version_before:
                         raise ValueError("Refused MCP tool operation changed the revision")
-                    if name == "delete_session" and result_dict["success"]:
-                        deleted_sid: str = result_dict["data"]["session_id"]
-                        active_checkout = session_checkout_ref[0]
-                        clear_session_after_audit = active_checkout is not None and active_checkout.session_id == deleted_sid
-                    replace_checkout = result_dict["success"] and (name in ("new_session", "load_session") or clear_session_after_audit)
+                    replace_checkout = success and name in ("new_session", "load_session")
                     if replace_checkout or (result_dict["success"] and name in _MUTATION_TOOLS):
                         # Dispatch and the working-state CAS run without yielding on
                         # the server loop. The awaitable preview path is read-only.
@@ -1016,12 +1018,15 @@ def create_server(
                     audit_recorder.record(invocation)
                 if sidecar is not None and audit_target is not None and sidecar.events_unwritable(audit_target):
                     session_manager.mark_events_unwritable(audit_target)
-            except Exception:
+            except Exception as exc:
                 # The server's own recorder now refuses every call, and its
                 # error names a local path. Damage without its record cannot
                 # be left to one session either.
                 if damage_found or sidecar is not None:
                     integrity_failed = True
+                if name == "delete_session" and status is ComposerToolStatus.SUCCESS:
+                    integrity_failed = True
+                    raise _DeletionAuditError(f"Session deleted. Could not confirm the deletion record. {_INTEGRITY_STOP}") from exc
                 raise
             finally:
                 if clear_session_after_audit:

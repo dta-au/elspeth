@@ -1244,14 +1244,18 @@ async def test_delete_session_persists_deletion_audit_record(active: str) -> Non
         ]
         assert all(record["status"] == ComposerToolStatus.SUCCESS.value for record in records)
         deletion_record = records[-1]
+        assert "state" not in json.loads(deleted.root.content[0].text)
         assert deletion_record["tool_name"] == "delete_session"
         assert deletion_record["status"] == ComposerToolStatus.SUCCESS.value
         _assert_completed_sidecar_result(deletion_record, deleted.root)
         verify_events_sidecar_integrity(sidecar)
 
-        await _call_handler(server.request_handlers, "list_sessions", {})
+        listed = await _call_handler(server.request_handlers, "list_sessions", {})
         assert sidecar.read_text(encoding="utf-8").splitlines() == lines
-        assert json.loads((scratch / "sessionless.events.jsonl").read_text())["tool_name"] == "list_sessions"
+        listing = json.loads((scratch / "sessionless.events.jsonl").read_text())
+        assert listing["tool_name"] == "list_sessions"
+        assert "state" not in json.loads(listed.root.content[0].text)
+        _assert_completed_sidecar_result(listing, listed.root)
 
 
 @pytest.mark.asyncio
@@ -1263,6 +1267,7 @@ async def test_missing_session_owns_its_failed_call(tmp_path: Path, name: str) -
     before = active.read_bytes()
     reply = await _call_handler(server.request_handlers, name, {"session_id": "aaaaaaaaaaaa"})
     assert reply.root.isError and active.read_bytes() == before
+    assert "state" not in json.loads(reply.root.content[0].text)
     path = tmp_path / "aaaaaaaaaaaa.events.jsonl"
     row = json.loads(path.read_text())
     assert (row["tool_name"], row["status"]) == (name, "failed")
@@ -1300,6 +1305,23 @@ async def test_no_success_when_both_event_files_refuse_the_call(tmp_path: Path, 
     (tmp_path / f"{target}.events.recovered.jsonl").mkdir()
     result = await _call_handler(server.request_handlers, name, {"session_id": sid} if name == "delete_session" else {})
     assert result.root.isError and "Audit integrity failure" in result.root.content[0].text
+    if name == "delete_session":
+        assert not (tmp_path / f"{sid}.json").exists()
+        assert "Session deleted" in result.root.content[0].text
+        assert "record" in result.root.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_late_delete_record_failure_leaves_one_copy(tmp_path: Path) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    sid = "aaaaaaaaaaaa"
+    SessionManager(tmp_path).save(sid, CompositionState.from_dict(_empty_state_dict()))
+    with patch("elspeth.composer_mcp.audit.os.fsync", side_effect=[OSError("uncertain write"), None]):
+        result = await _call_handler(server.request_handlers, "delete_session", {"session_id": sid})
+    assert not (tmp_path / f"{sid}.json").exists()
+    assert not (tmp_path / f"{sid}.events.recovered.jsonl").exists()
+    assert json.loads(events_sidecar_path(tmp_path, sid).read_text())["tool_name"] == "delete_session"
+    assert result.root.isError and "Session deleted" in result.root.content[0].text
 
 
 @pytest.mark.asyncio
