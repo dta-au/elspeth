@@ -45,6 +45,11 @@ def _runtime_preflight_is_retryable(exc: BaseException) -> bool:
     return False
 
 
+def runtime_preflight_round_is_retryable(exc: BaseException) -> bool:
+    """Only exhaustion of the check's own retryable attempts warrants another round."""
+    return isinstance(exc, contract_errors.MaxRetriesExceeded) and _runtime_preflight_is_retryable(exc.last_error)
+
+
 class _RuntimePreflightRetryMetadata:
     """Collect type-only retry metadata for the runtime preflight operation."""
 
@@ -78,6 +83,7 @@ def run_transform_runtime_preflights(
     ctx: PluginContext,
     *,
     retry_manager: RetryManager | None = None,
+    require_closed_failure: bool = False,
     shutdown_event: threading.Event | None = None,
     check_coordination_latch: Callable[[], None] | None,
 ) -> None:
@@ -99,6 +105,7 @@ def run_transform_runtime_preflights(
         if transform.node_id is None:
             raise OrchestrationInvariantError(f"Transform {transform.name!r} requires runtime preflight before its node_id was assigned")
 
+        operation_id = None
         try:
             with plugin_node_scope(ctx, transform.node_id):
                 retry_metadata = _RuntimePreflightRetryMetadata()
@@ -110,6 +117,7 @@ def run_transform_runtime_preflights(
                     ctx=ctx,
                     input_data={"transform_plugin": transform.name},
                 ) as handle:
+                    operation_id = handle.operation.operation_id
                     try:
                         # Capture this iteration's transform; retries invoke the
                         # same admission and actual-attempt accounting boundary.
@@ -133,6 +141,13 @@ def run_transform_runtime_preflights(
                             )
                     finally:
                         handle.output_data = retry_metadata.output_data()
+        except contract_errors.MaxRetriesExceeded as exc:
+            # track_operation can preserve the original error if the closing write failed.
+            if require_closed_failure and not (latch is not None and latch.raised(exc)):
+                recorded = factory.execution.get_operation(operation_id) if operation_id is not None else None
+                if recorded is None or recorded.status != "failed":
+                    raise contract_errors.AuditIntegrityError("Runtime preflight failure was not recorded") from exc
+            raise
         except RetryShutdownRequestedError as exc:
             # Close the audited operation and restore attribution before
             # translating the manager's own stop. Authority refusal takes

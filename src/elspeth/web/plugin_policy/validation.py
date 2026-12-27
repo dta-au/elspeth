@@ -666,7 +666,7 @@ def _lower_profiled_components(
                     message = (
                         f"Plugin '{plugin_id}' profile-bound options include operator-private option(s) "
                         "(provider/model/credential/pacing settings such as pool_size or "
-                        "max_capacity_retry_seconds). Remove them — the operator profile supplies these."
+                        "max_capacity_retry_seconds). Remove them."
                     )
             elif str(exc) == "unsafe_s3_object_key":
                 message = (

@@ -1357,7 +1357,6 @@ _UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
             "contract_probe_failed",
             "field_name_header_spelling",
             "field_name_lookup_unreachable",
-            "llm_retry_budget_policy",
             "on_error_closer_out_of_region",
             "query_generated_fields_required",
             "review_reconciliation_failed",

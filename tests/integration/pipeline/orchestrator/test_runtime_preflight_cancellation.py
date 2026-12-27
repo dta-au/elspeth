@@ -3,10 +3,14 @@
 import json
 import threading
 from collections.abc import Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import httpx
 import pytest
+import respx
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy.sql.dml import Insert, Update
@@ -19,22 +23,28 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings, ElspethSettings, RetrySettings, SinkSettings, SourceSettings
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import operations_table, rows_table, run_sources_table, runs_table, token_outcomes_table
+from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.schema import calls_table, operations_table, rows_table, run_sources_table, runs_table, token_outcomes_table
 from elspeth.core.operations import track_operation
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, RunResult
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
+from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
 from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
 from elspeth.engine.retry import RetryManager
 from elspeth.plugins.infrastructure.clients.llm import RateLimitError
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
+from tests.fixtures.generation import completion
 from tests.fixtures.landscape import RecorderSetup, register_test_node
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
 from tests.fixtures.provider_runs import make_provider_run
+from tests.integration.pipeline.test_replay_failed_rows import _Pipeline
+from tests.integration.pipeline.test_replay_resumed_rows import _LLM, _NAMES, _ROWS, _answer, _checks, _completed, _is_check, _resume
+from tests.unit.plugins.llm.test_provider_gateway import _completion_body, _gateway_response, _readyz_body
 
 
 class _Readiness(PassTransform):
@@ -141,21 +151,24 @@ def test_public_readiness_shutdown_policy(
     run_id = "local-readiness-shutdown"
     interrupted = mode in {"preset", "success_cancel"} or (mode == "retry_cancel" and with_retry)
     failed = mode in {"plugin_interrupt", "failure"} or (mode == "retry_cancel" and not with_retry)
-    kwargs = {"graph": graph, "payload_store": payloads, "shutdown_event": event, "run_id": run_id, "settings": settings}
+
+    def run() -> RunResult:
+        return orchestrator.run(config, graph=graph, payload_store=payloads, shutdown_event=event, run_id=run_id, settings=settings)
+
     if interrupted:
         with pytest.raises((GracefulShutdownError, InterruptedError)) as error:
-            orchestrator.run(config, **kwargs)
+            run()
         assert isinstance(error.value, GracefulShutdownError), "readiness cancellation must be graceful"
         assert error.value.run_id == run_id
         assert error.value.rows_processed == 0
     elif failed:
         expected = {"plugin_interrupt": InterruptedError, "failure": ValueError, "retry_cancel": RuntimePreflightFailedError}[mode]
-        with pytest.raises(expected) as error:
-            orchestrator.run(config, **kwargs)
+        with pytest.raises(expected) as failure:
+            run()
         if mode == "plugin_interrupt":
-            assert error.value is first.plugin_error
+            assert failure.value is first.plugin_error
     else:
-        result = orchestrator.run(config, **kwargs)
+        result = run()
         assert result.status is RunStatus.COMPLETED
         assert result.rows_processed == 1
 
@@ -576,3 +589,158 @@ def test_cancelled_resume_readiness_preserves_snapshot_suffix_and_old_outcomes(
     assert all(outcome.completed for outcome in final_outcomes)
     assert len({outcome.token_id for outcome in final_outcomes}) == 4
     assert set(old_outcomes).issubset(final_outcomes)
+
+
+@pytest.mark.parametrize(("status", "message"), [(401, "Unauthorized"), (403, "Input flagged by moderation")])
+def test_openrouter_row_keeps_http_reason_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, message: str) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    pipeline = _Pipeline(tmp_path, "llm", {**_LLM}, _ROWS[:2])
+    body = json.dumps({"error": {"message": message}})
+    with respx.mock(assert_all_mocked=True) as router:
+        route = router.post("https://openrouter.ai/api/v1/chat/completions").mock(
+            side_effect=[
+                completion("ready"),
+                httpx.Response(status, text=body, headers={"content-type": "application/json"}),
+                completion("7"),
+            ]
+        )
+        run_id = pipeline.live({**_NAMES})
+        assert route.call_count == 3
+    assert pipeline.live_exit_code == 1
+    assert [row["n"] for row in json.loads(pipeline.artifacts[0].read_text())] == [1]
+    expected = f"HTTP {status} | provider error body redacted (body_present=true; chars={len(body)})"
+    [(index, destination, details)] = pipeline.failures(run_id)
+    assert (index, destination) == (0, "failed")
+    assert details["reason"] == "llm_call_failed" and details["error"] == expected
+    with pipeline.database() as db, db.connection() as connection:
+        error = connection.execute(
+            select(calls_table.c.error_json).where(
+                calls_table.c.state_id.is_not(None), calls_table.c.call_type == "llm", calls_table.c.error_json.is_not(None)
+            )
+        ).scalar_one()
+    recorded = json.loads(error)
+    assert (recorded["type"], recorded["message"], recorded["retryable"]) == ("LLMClientError", expected, False)
+
+
+class _RoundClock(threading.Event):
+    def __init__(self, *, cancel: bool) -> None:
+        super().__init__()
+        self.cancel = cancel
+        self.pauses: list[float] = []
+
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None
+        if timeout >= 5:
+            self.pauses.append(timeout)
+            if self.cancel:
+                self.set()
+        return self.is_set()
+
+
+@pytest.mark.parametrize("case", ["returns", "fresh", "refused", "moderated", "cancel", "long", "audit", "gateway", "gateway-refused"])
+def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Only the last complete check is needed to replay or verify the resumed rows."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    options: dict[str, object] = {**_LLM}
+    gateway = case.startswith("gateway")
+    if gateway:
+        options.update(provider="gateway", endpoint="https://gateway.example/v1", model="standard")
+    pipeline = _Pipeline(tmp_path, "llm", options, _ROWS)
+    # The simulated outage must not hit a real minute-long request window.
+    pipeline.settings["rate_limit"] = {"enabled": False}
+    pipeline.settings["sources"]["primary"]["options"]["snapshot_for_resume"] = True
+    for sink in pipeline.settings["sinks"].values():
+        sink["options"]["format"] = "jsonl"
+    clock = _RoundClock(cancel=case == "cancel")
+    starting = case != "fresh"
+    failures = 0
+
+    def stop_after_row(*args: Any, **kwargs: Any) -> None:
+        accumulate_row_outcomes(*args, **kwargs)
+        clock.set()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal failures
+        check = request.url.path == "/readyz" if gateway else _is_check(request)
+        if not starting and check and failures < {"long": 122, "gateway": 3}.get(case, 4):
+            failures += 1
+            if case == "moderated":
+                return httpx.Response(403, json={"error": {"message": "Input flagged by moderation"}})
+            return httpx.Response(401 if case.endswith("refused") else 503)
+        if gateway:
+            return _gateway_response(_readyz_body() if check else _completion_body(content="7"))
+        return _answer(request)
+
+    with (
+        respx.mock(assert_all_mocked=True, assert_all_called=False) as router,
+        patch("elspeth.engine.orchestrator.shutdown.shutdown_handler_context", autospec=True, return_value=nullcontext((clock, None))),
+    ):
+        router.route().mock(side_effect=answer)
+        with patch("elspeth.engine.orchestrator.source_iteration.accumulate_row_outcomes", autospec=True, side_effect=stop_after_row):
+            initial = pipeline.invoke()
+        run_id = pipeline.last_run()
+        if case == "fresh":
+            assert initial.exit_code != 0, initial.output
+            assert failures == 2 and clock.pauses == []
+            assert _checks(pipeline, run_id) == ["failed"]
+            return
+        assert initial.exit_code == 3, initial.output
+        assert _checks(pipeline, run_id) == ["completed"]
+        assert pipeline.attempts(run_id) == [(0, 0, "completed", 2)]
+        starting = False
+        clock.clear()
+        with monkeypatch.context() as fault:
+            if case == "audit":
+
+                def fail_close(*args: Any, **kwargs: Any) -> None:
+                    raise RuntimeError("controlled audit write failure")
+
+                fault.setattr(ExecutionRepository, "complete_operation", fail_close)
+            resumed = _resume(tmp_path, run_id)
+        checks = _checks(pipeline, run_id)[1:]
+        if case in ("returns", "gateway", "long"):
+            _completed(resumed)
+            rounds = {"returns": 2, "gateway": 1, "long": 61}[case]
+            assert checks == ["failed"] * rounds + ["completed"]
+            assert failures == (3 if gateway else 2 * rounds)
+            assert clock.pauses == [min(5 * 2**i, 300) for i in range(rounds)]
+            with pipeline.database() as db, db.connection() as conn:
+                refs = (
+                    conn.execute(
+                        select(operations_table.c.output_data_ref)
+                        .where(operations_table.c.operation_type == "runtime_preflight")
+                        .order_by(operations_table.c.occurrence_index)
+                    )
+                    .scalars()
+                    .all()
+                )
+            payloads = FilesystemPayloadStore(tmp_path / "payloads")
+            assert [json.loads(payloads.retrieve(ref))["attempt_count"] for ref in refs] == [1] + [2] * rounds + [2 if gateway else 1]
+        else:
+            assert resumed.exit_code != 0, resumed.output
+            assert failures == (1 if case.endswith("refused") or case == "moderated" else 2)
+            assert checks == ["open" if case == "audit" else "failed"]
+            assert clock.pauses == ([5] if case == "cancel" else [])
+            if case.endswith("refused"):
+                assert "model service refused the key" in resumed.output
+            if case == "moderated":
+                assert "HTTP 403 | provider error body redacted" in resumed.output
+                assert "refused the key" not in resumed.output
+            if case == "cancel":
+                assert resumed.exit_code == 3 and "model service did not answer" in resumed.output
+            with pipeline.database() as db, db.connection() as conn:
+                status = conn.execute(select(runs_table.c.status)).scalar_one()
+            assert status == (RunStatus.INTERRUPTED if case == "cancel" else RunStatus.FAILED).value
+            return
+        assert pipeline.attempts(run_id) == [(row, 0, "completed", 2) for row in range(3)]
+        assert [json.loads(line)["n"] for line in pipeline.artifacts[0].read_text().splitlines()] == [0, 1, 2]
+        pipeline.settings["replay_from"] = run_id
+        _completed(pipeline.replay())
+        assert _checks(pipeline, pipeline.last_run()) == ["completed"]
+        if gateway:
+            # Verify must see the same final round: one 503, then readiness and a smoke completion.
+            failures = 2
+        _completed(pipeline.verify({**_NAMES}))
+        assert _checks(pipeline, pipeline.last_run()) == ["completed"]
+        if gateway:
+            assert failures == 3

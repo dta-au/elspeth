@@ -1,4 +1,4 @@
-"""Exclude local rate-limiter admission from enclosing elapsed-time budgets."""
+"""Waits inside a plugin call: which count towards elapsed-time budgets, and which renew the claim."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ class LimiterWaitClock:
         self._total = 0.0
         self._observed = False
         self._failed = False
+        self._service_waits = 0
 
     def _enter(self) -> None:
         with self._lock:
@@ -52,10 +53,14 @@ class LimiterWaitClock:
     def _waited_locked(self) -> float:
         return self._total + (time.monotonic() - self._started if self._active else 0.0)
 
-    def waiting(self) -> bool:
-        """Whether a worker of this budget is waiting for the limiter now."""
+    def _hold(self, change: int) -> None:
         with self._lock:
-            return self._active > 0
+            self._service_waits += change
+
+    def holds_claim(self) -> bool:
+        """Whether a worker of this budget is in a wait during which the claim is renewed."""
+        with self._lock:
+            return self._active > 0 or self._service_waits > 0
 
     def waited_seconds(self) -> float:
         """Include the elapsed portion of any waits still in progress."""
@@ -83,7 +88,7 @@ _renewal: ContextVar[Callable[[], None] | None] = ContextVar("limiter_wait_renew
 
 @contextmanager
 def renew_claim_during_limiter_waits(renew: Callable[[], None] | None) -> Iterator[None]:
-    """Let limiter waits of this thread renew the claim, because they have no upper bound."""
+    """Let limiter waits of this thread, and waits for a service that is away, renew the claim."""
     token = _renewal.set(renew)
     try:
         yield
@@ -120,6 +125,23 @@ def measuring_limiter_wait() -> Iterator[None]:
     finally:
         for budget in reversed(budgets):
             budget._leave(granted=granted)
+
+
+@contextmanager
+def waiting_for_service() -> Iterator[None]:
+    """Bracket the pause before a service that gave no answer is asked again.
+
+    The claim is renewed as in a limiter wait. The clocks go on: this wait has
+    a limit of its own, and it owes no audit record when the run stops.
+    """
+    budgets = _budgets.get()
+    for budget in budgets:
+        budget._hold(1)
+    try:
+        yield
+    finally:
+        for budget in budgets:
+            budget._hold(-1)
 
 
 def limiter_cancellations() -> tuple[Event, ...]:

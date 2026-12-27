@@ -1514,7 +1514,6 @@ def _approved_structured_state_with_two_queries() -> CompositionState:
         {"name": "first", "input_fields": {"text": "text"}},
         {"name": "second", "input_fields": {"text": "text"}},
     ]
-    # Multi-query LLM nodes need a bounded retry budget (llm_retry_budget_policy).
     options["pool_size"] = 2
     prompt_review = next(row for row in options["interpretation_requirements"] if row["kind"] == "llm_prompt_template")
     prompt_review["draft"] = prompt_review_draft_from_options(options)

@@ -89,7 +89,7 @@ def test_retry_keeps_b_snapshot_and_does_not_repeat_a(monkeypatch: pytest.Monkey
         return original_execute(messages, **kwargs)
 
     provider.execute_query.side_effect = capacity_once
-    monkeypatch.setattr("elspeth.plugins.transforms.llm.transform.time.sleep", lambda _: None)
+    monkeypatch.setattr("elspeth.plugins.transforms.llm.service_wait.time.sleep", lambda _: None)
     transform._provider = provider
     result = transform._process_row(make_pipeline_row({"text": "entry"}), make_context())
     assert result.status == "success"

@@ -569,7 +569,7 @@ class TestValidatePipelineLlmSourcePolicy:
         assert result.errors[0].component_id == "source:alpha"
         assert result.errors[0].component_type == "source"
 
-    def test_source_queries_do_not_enter_transform_multi_query_retry_policy(self) -> None:
+    def test_source_queries_reach_settings_validation(self) -> None:
         snapshot, catalog = _isolated_llm_source_policy_context()
         state = _llm_source_state(options={"queries": [{"name": "not-a-source-feature"}]})
         yaml_generator = MagicMock(spec=YamlGenerator)
@@ -585,8 +585,8 @@ class TestValidatePipelineLlmSourcePolicy:
                 catalog=catalog,
             )
 
-        assert _check(result, "llm_retry_budget_policy").passed is True
-        assert all(error.error_code != "llm_retry_budget_policy" for error in result.errors)
+        assert _check(result, "llm_base_url_policy").passed is True
+        settings_loader.assert_called_once()
         yaml_generator.generate_yaml.assert_called_once_with(state)
 
     def test_source_profile_failure_keeps_named_source_identity(self) -> None:
@@ -2047,7 +2047,7 @@ class TestValidatePipelineWebFetchNetworkPolicy:
         mock_yaml_gen.generate_yaml.assert_not_called()
 
     def test_web_scrape_failure_skips_later_llm_and_storage_policy_checks(self) -> None:
-        # Regression: llm_retry_budget_policy and the policy checks declared after it
+        # Regression: the LLM and storage policy checks
         # must NOT be reported as passed when web_scrape_network_policy (declared
         # earlier) fails in the contract order. They previously executed
         # before web_scrape in code, so their pass records were already emitted and the
@@ -2073,7 +2073,6 @@ class TestValidatePipelineWebFetchNetworkPolicy:
         assert result.is_valid is False
         assert _check(result, "web_scrape_network_policy").passed is False
         for later_check in (
-            "llm_retry_budget_policy",
             "llm_base_url_policy",
             "llm_tracing_policy",
             "aws_s3_endpoint_url_policy",
@@ -3332,7 +3331,7 @@ class TestValidatePipelineAzureAISearchIsProfileOnly:
 
 
 class TestValidatePipelineLlmRetryBudgetPolicy:
-    """Web-authored sequential multi-query LLM retries must be bounded."""
+    """Valid multi-query options reach the shared settings loader."""
 
     @staticmethod
     def _llm_multi_query_options(**overrides: Any) -> dict[str, Any]:
@@ -3353,60 +3352,23 @@ class TestValidatePipelineLlmRetryBudgetPolicy:
         options.update(overrides)
         return options
 
-    def test_sequential_multi_query_llm_default_retry_budget_blocked(self) -> None:
-        node = _make_node(plugin="llm", options=self._llm_multi_query_options())
+    @pytest.mark.parametrize(
+        "overrides",
+        [{}, {"max_capacity_retry_seconds": "30.0"}, {"max_capacity_retry_seconds": 3600}, {"pool_size": "2.0"}],
+    )
+    def test_multi_query_llm_reaches_settings_validation(self, overrides: dict[str, object]) -> None:
+        node = _make_node(plugin="llm", options=self._llm_multi_query_options(**overrides))
         state = _make_state(source_options={}, nodes=(node,))
         settings = _make_settings(data_dir="/tmp/test_data")
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
         mock_yaml_gen.generate_yaml.return_value = "source:\n  plugin: csv_source\n  options: {}"
         with patch("elspeth.web.execution.validation.load_settings_from_config_dict") as mock_load:
             mock_load.side_effect = ValueError("invalid settings")
-
-            # Authoring-preflight path (allow_pending_interpretation_placeholders=True):
-            # masks the llm node's pending llm_prompt_template/llm_model_choice review so
-            # validation reaches llm_retry_budget_policy (declared #9, after
-            # interpretation_review #6). This is the same flag the composer authoring
-            # preflight uses; without it interpretation_review blocks first.
             result = validate_pipeline_for_trained_operator(state, settings, mock_yaml_gen, allow_pending_interpretation_placeholders=True)
 
-        assert result.is_valid is False
-        assert any(c.name == "llm_retry_budget_policy" and c.passed is False for c in result.checks)
-        assert any("sequential multi-query LLM" in e.message for e in result.errors)
-        assert result.readiness is not None
-        assert any(b.code == "llm_retry_budget_policy" for b in result.readiness.blockers)
-
-    def test_sequential_multi_query_llm_small_retry_budget_allowed(self) -> None:
-        node = _make_node(
-            plugin="llm",
-            options=self._llm_multi_query_options(max_capacity_retry_seconds="30.0"),
-        )
-        state = _make_state(source_options={}, nodes=(node,))
-        settings = _make_settings(data_dir="/tmp/test_data")
-        mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = "source:\n  plugin: csv_source\n  options: {}"
-        with patch("elspeth.web.execution.validation.load_settings_from_config_dict") as mock_load:
-            mock_load.side_effect = ValueError("invalid settings")
-            # Authoring-preflight path so llm_retry_budget_policy (#9) is reached past
-            # interpretation_review (#6); see the blocked-budget test above.
-            result = validate_pipeline_for_trained_operator(state, settings, mock_yaml_gen, allow_pending_interpretation_placeholders=True)
-
-        retry_budget_check = next(c for c in result.checks if c.name == "llm_retry_budget_policy")
-        assert retry_budget_check.passed is True
-
-    def test_pooled_multi_query_llm_numeric_string_pool_size_allowed(self) -> None:
-        node = _make_node(plugin="llm", options=self._llm_multi_query_options(pool_size="2.0"))
-        state = _make_state(source_options={}, nodes=(node,))
-        settings = _make_settings(data_dir="/tmp/test_data")
-        mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = "source:\n  plugin: csv_source\n  options: {}"
-        with patch("elspeth.web.execution.validation.load_settings_from_config_dict") as mock_load:
-            mock_load.side_effect = ValueError("invalid settings")
-            # Authoring-preflight path so llm_retry_budget_policy (#9) is reached past
-            # interpretation_review (#6); see the blocked-budget test above.
-            result = validate_pipeline_for_trained_operator(state, settings, mock_yaml_gen, allow_pending_interpretation_placeholders=True)
-
-        retry_budget_check = next(c for c in result.checks if c.name == "llm_retry_budget_policy")
-        assert retry_budget_check.passed is True
+        mock_load.assert_called_once()
+        assert _check(result, "llm_base_url_policy").passed is True
+        assert _check(result, "settings_load").passed is False
 
 
 class TestValidatePipelineSemanticContractsLegacy:
@@ -3859,7 +3821,7 @@ class TestValidatePipelineSuccess:
         result = validate_pipeline_for_trained_operator(state, settings, mock_yaml_gen)
 
         assert result.is_valid is True
-        assert len(result.checks) == 23
+        assert len(result.checks) == 22
         assert all(c.passed for c in result.checks)
         assert [check.name for check in result.checks[:11]] == [
             "plugin_enablement",
@@ -3877,7 +3839,6 @@ class TestValidatePipelineSuccess:
         # B11 fix: path_allowlist check is always recorded
         assert _check(result, "path_allowlist").passed is True
         assert _check(result, "web_scrape_network_policy").passed is True
-        assert _check(result, "llm_retry_budget_policy").passed is True
         assert _check(result, "llm_base_url_policy").passed is True
         assert _check(result, "llm_tracing_policy").passed is True
         assert _check(result, "aws_s3_endpoint_url_policy").passed is True
@@ -5539,9 +5500,7 @@ sinks:
         # Regression guard for the *bug class*, not just one case: the physical
         # emission order of the blocking checks must match
         # VALIDATION_BLOCKING_CHECK_NAMES. A check appended at the wrong physical
-        # spot (as llm_retry_budget_policy once was — emitted before
-        # web_scrape_network_policy despite being declared after it)
-        # leaves a later-declared gate's pass record ahead of an earlier-declared
+        # spot leaves a later-declared gate's pass record ahead of an earlier-declared
         # gate, which corrupts the skipped-after-failure trail on any earlier
         # failure. The order-vs-constant test only checks the declared tuple; this
         # asserts the live emission sequence on a fully-passing pipeline.
@@ -5567,14 +5526,12 @@ sinks:
         emitted = [check.name for check in result.checks if check.name in declared_index]
         emitted_indices = [declared_index[name] for name in emitted]
         assert emitted_indices == sorted(emitted_indices), f"blocking checks emitted out of declared order: {emitted}"
-        # And the relocation is concretely asserted: the retry-budget check sits
-        # directly after blob_inline_refs (its declared home), not before web_scrape.
-        assert emitted.index("llm_retry_budget_policy") == emitted.index("blob_inline_refs") + 1
+        assert emitted.index("llm_base_url_policy") == emitted.index("blob_inline_refs") + 1
         assert emitted.index("web_fetch_resource_policy") == emitted.index("web_scrape_network_policy") + 1
         assert emitted.index("llm_tracing_policy") == emitted.index("llm_base_url_policy") + 1
         assert emitted.index("aws_s3_endpoint_url_policy") == emitted.index("llm_tracing_policy") + 1
         assert emitted.index("aws_s3_source_policy") == emitted.index("aws_s3_endpoint_url_policy") + 1
-        assert emitted.index("web_scrape_network_policy") < emitted.index("llm_retry_budget_policy")
+        assert emitted.index("web_scrape_network_policy") < emitted.index("llm_base_url_policy")
 
     @patch("elspeth.web.execution.validation.load_settings_from_config_dict")
     @patch("elspeth.web.execution.validation.instantiate_runtime_plugins")

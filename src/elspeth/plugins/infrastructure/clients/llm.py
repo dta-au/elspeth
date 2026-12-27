@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+import httpx
 import structlog
 
 import elspeth.contracts.errors as contract_errors
@@ -113,6 +114,7 @@ class RateLimitError(LLMClientError):
     """
 
     category: LLMErrorCategory = "rate_limit"
+    service_away = True
 
     def __init__(self, message: str) -> None:
         super().__init__(message, retryable=True)
@@ -123,32 +125,30 @@ class NetworkError(LLMClientError):
 
     Raised for transient network issues like timeouts, connection refused,
     DNS failures, etc. These errors are typically transient and should be retried.
+    ``service_away`` says that no connection was made. An answer that does not
+    arrive in time can belong to the one request.
     """
 
     category: LLMErrorCategory = "network"
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, service_away: bool = False) -> None:
         super().__init__(message, retryable=True)
+        self.service_away = service_away
 
 
 class ServerError(LLMClientError):
     """Server error (5xx) - retryable.
 
-    Raised for server-side errors that are typically transient:
-    - 500 Internal Server Error
-    - 502 Bad Gateway
-    - 503 Service Unavailable
-    - 504 Gateway Timeout
-    - 529 Model Overloaded (Azure-specific)
-
-    These errors indicate temporary infrastructure issues that may
-    resolve on retry.
+    ``service_away`` says that the service declared itself busy or away
+    (``SERVICE_AWAY_STATUSES``). Any other server error can belong to the one
+    request, for example a text on which the service always fails.
     """
 
     category: LLMErrorCategory = "server"
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, *, service_away: bool = False) -> None:
         super().__init__(message, retryable=True)
+        self.service_away = service_away
 
 
 class ContentPolicyError(LLMClientError):
@@ -313,8 +313,14 @@ _RATE_LIMIT_PATTERNS = (
     re.compile(r"\btoo many requests\b"),
     re.compile(r"\bthrottl(?:e|ed|ing)\b"),
 )
+# The service, or a proxy before it, says that it is busy or away. 504 is not
+# here: it says that an answer took too long, which one request can cause.
+# Cloudflare got no connection that works to the service in 521, 522 and 523. 520 (broken answer) and 524 (too slow) can be one request.
+SERVICE_AWAY_STATUSES: Final = frozenset({429, 502, 503, 521, 522, 523, 529})
 _SERVER_ERROR_CODE_PATTERN = re.compile(r"\b(?:500|502|503|504|529)\b")
 _CLIENT_ERROR_CODE_PATTERN = re.compile(r"\b(?:400|401|403|404|422)\b")
+# The request got no whole answer. The other HTTP errors are faults of the request or of its settings.
+_NO_ANSWER_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.ProxyError)
 _NETWORK_ERROR_PATTERNS = (
     "timeout",
     "timed out",
@@ -339,6 +345,37 @@ CONTEXT_LENGTH_PATTERNS = (
     "maximum context",  # Catches "maximum context length", "exceeds maximum context"
     "prompt is too long",  # Anthropic via OpenRouter ("prompt is too long: N tokens > M maximum")
 )
+
+
+def _http_failure(exception: BaseException) -> httpx.HTTPError | None:
+    """The HTTP exception that an SDK wrapped in its own.
+
+    An SDK's own text and status do not always say what happened: OpenAI names
+    an unreachable service only "Connection error.", and LiteLLM gives it the
+    status 500 and reports a 500 of the service as 503.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exception
+    while current is not None and id(current) not in seen:
+        if isinstance(current, httpx.HTTPError):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def is_unreachable(exception: BaseException) -> bool:
+    """Whether no connection to the service was made, so nothing about the request can be the cause."""
+    return isinstance(_http_failure(exception), (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))
+
+
+def _http_status(exception: Exception) -> int | None:
+    """The status of the answer: the one on the wire if there is one, else the one that the SDK's exception carries."""
+    failure = _http_failure(exception)
+    if isinstance(failure, httpx.HTTPStatusError):
+        return failure.response.status_code
+    status_code = exception.__dict__.get("status_code")
+    return status_code if type(status_code) is int else None
 
 
 @trust_boundary(
@@ -367,13 +404,17 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
     if any(pattern in error_str for pattern in CONTEXT_LENGTH_PATTERNS):
         return "context_length"
 
-    status_code = exception.__dict__.get("status_code")
-    if type(status_code) is int:
+    if isinstance(_http_failure(exception), _NO_ANSWER_ERRORS):
+        return "network"
+    status_code = _http_status(exception)
+    if status_code is not None:
         if status_code == 429:
-            return "rate_limit"
-        if status_code in (500, 502, 503, 504, 529):
+            return "context_length" if "request too large" in error_str else "rate_limit"
+        if status_code == 408:
+            return "network"
+        if 500 <= status_code <= 599:
             return "server"
-        if status_code in (400, 401, 403, 404, 422):
+        if status_code in (400, 401, 403, 404, 409, 413, 422, 424):
             return "client"
 
     # Text fallback is for exceptions without a recognized HTTP status. A
@@ -529,8 +570,11 @@ def _rebuild_recorded_error(evidence: ReplayCallEvidence) -> LLMCallError:
     )
 
 
-def _provider_error(category: LLMErrorCategory) -> LLMClientError:
-    """Expose only the bounded provider failure, for both dispatch and replay."""
+def _provider_error(category: LLMErrorCategory, *, service_away: bool = False) -> LLMClientError:
+    """Expose only the bounded provider failure, for both dispatch and replay.
+
+    A replay gives no ``service_away``: the record decides there how long a row was tried.
+    """
     if category == "rate_limit":
         return RateLimitError(_AUDIT_SAFE_PROVIDER_ERROR)
     if category == "content_policy":
@@ -538,9 +582,9 @@ def _provider_error(category: LLMErrorCategory) -> LLMClientError:
     if category == "context_length":
         return ContextLengthError(_AUDIT_SAFE_PROVIDER_ERROR)
     if category == "server":
-        return ServerError(_AUDIT_SAFE_PROVIDER_ERROR)
+        return ServerError(_AUDIT_SAFE_PROVIDER_ERROR, service_away=service_away)
     if category == "network":
-        return NetworkError(_AUDIT_SAFE_PROVIDER_ERROR)
+        return NetworkError(_AUDIT_SAFE_PROVIDER_ERROR, service_away=service_away)
     return LLMClientError(_AUDIT_SAFE_PROVIDER_ERROR)
 
 
@@ -1266,7 +1310,9 @@ class AuditedLLMClient(AuditedClientBase):
             ) from None
         except Exception as exc:
             category = _classify_llm_error(exc)
-            provider_error = _provider_error(category)
+            status = _http_status(exc)
+            provider_error = _provider_error(category, service_away=is_unreachable(exc) or status in SERVICE_AWAY_STATUSES)
+            provider_error.key_refused = category == "client" and status == 401
             provider_error.call_id = record_sdk_attempt(
                 None,
                 LLMCallError(

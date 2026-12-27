@@ -18,7 +18,6 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.engine.batch_adapter import ExceptionResult
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
-from elspeth.plugins.infrastructure.clients.llm import RateLimitError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.providers.azure import AzureOpenAIConfig
 from elspeth.plugins.transforms.llm.transform import LLMTransform
@@ -685,36 +684,32 @@ class TestLLMTransformAzurePipelining:
         assert "API Error" not in result.reason["error"]
         assert result.retryable is False
 
-    def test_rate_limit_error_propagates_for_engine_retry(
+    def test_a_rate_limit_is_tried_again_until_the_limit(
         self,
         ctx: PluginContext,
-        transform: LLMTransform,
+        audit_writer: _FakeAuditWriter,
         collector: CollectorOutputPort,
         chaosllm_server,
     ) -> None:
-        """Rate limit errors propagate as exceptions for engine retry.
-
-        Retryable errors (RateLimitError, NetworkError, ServerError) are re-raised
-        rather than converted to TransformResult.error(). This allows the engine's
-        RetryManager to handle retries with proper backoff.
-
-        BatchTransformMixin wraps such exceptions in ExceptionResult for
-        propagation through the async pattern. In production, TransformExecutor
-        would re-raise this exception so RetryManager can act on it.
-        """
-        with chaosllm_azure_openai_client(chaosllm_server, side_effect=Exception("Rate limit exceeded 429")):
-            transform.accept(make_pipeline_row({"text": "hello"}), ctx)
-            transform.flush_batch_processing(timeout=10.0)
+        """The step itself waits for the service, and the row keeps only the audit-safe text."""
+        transform = LLMTransform(_make_azure_config(prompt_template="Analyze: {{ row.text }}", max_capacity_retry_seconds=1))
+        transform.on_start(make_context(**mock_audit_authority("test"), run_id="test", landscape=audit_writer))
+        transform.connect_output(collector, max_pending=10)
+        try:
+            with chaosllm_azure_openai_client(chaosllm_server, side_effect=Exception("Rate limit exceeded 429")):
+                transform.accept(make_pipeline_row({"text": "hello"}), ctx)
+                transform.flush_batch_processing(timeout=10.0)
+        finally:
+            transform.close()
 
         assert len(collector.results) == 1
         _, result, _state_id = collector.results[0]
-
-        # Exception propagates via ExceptionResult wrapper (not TransformResult)
-        # This allows the engine's RetryManager to retry the operation
-        assert isinstance(result, ExceptionResult)
-        assert isinstance(result.exception, RateLimitError)
-        assert str(result.exception) == "LLM provider request failed"
-        assert "429" in str(result.exception.__cause__)
+        assert isinstance(result, TransformResult)
+        assert result.status == "error" and result.retryable is False
+        assert result.reason is not None
+        assert result.reason["reason"] == "retry_timeout"
+        assert result.reason["error_type"] == "RateLimitError"
+        assert result.reason["error"] == "LLM provider request failed"
 
     def test_missing_state_id_propagates_exception(
         self, audit_writer: _FakeAuditWriter, transform: LLMTransform, collector: CollectorOutputPort

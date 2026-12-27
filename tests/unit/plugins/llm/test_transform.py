@@ -483,27 +483,16 @@ class TestErrorClassification:
         ctx = _make_ctx()
         return transform, mock_provider, row, ctx
 
-    def test_error_classification_rate_limit_is_retryable(self, transform_with_mock_provider: Any) -> None:
-        transform, mock_provider, row, ctx = transform_with_mock_provider
-        mock_provider.execute_query.side_effect = RateLimitError("429 Too Many Requests")
+    @pytest.mark.parametrize("failure", [RateLimitError("429"), NetworkError("Connection refused"), ServerError("500")])
+    def test_an_unanswered_request_ends_as_a_time_limit_of_the_row(self, failure: LLMClientError) -> None:
+        """The step waits itself. ``test_service_wait.py`` holds how long."""
+        transform, mock_provider = _make_transform_with_mock_provider(_make_config(max_capacity_retry_seconds=1))
+        mock_provider.execute_query.side_effect = failure
 
-        # RateLimitError should re-raise (retryable) for engine retry
-        with pytest.raises(RateLimitError):
-            transform._process_row(row, ctx)
-
-    def test_error_classification_network_error_is_retryable(self, transform_with_mock_provider: Any) -> None:
-        transform, mock_provider, row, ctx = transform_with_mock_provider
-        mock_provider.execute_query.side_effect = NetworkError("Connection refused")
-
-        with pytest.raises(NetworkError):
-            transform._process_row(row, ctx)
-
-    def test_error_classification_server_error_is_retryable(self, transform_with_mock_provider: Any) -> None:
-        transform, mock_provider, row, ctx = transform_with_mock_provider
-        mock_provider.execute_query.side_effect = ServerError("500 Internal Server Error")
-
-        with pytest.raises(ServerError):
-            transform._process_row(row, ctx)
+        result = transform._process_row(_make_row(), _make_ctx())
+        assert result.status == "error" and result.retryable is False
+        assert result.reason["reason"] == "retry_timeout"
+        assert result.reason["error_type"] == type(failure).__name__
 
     def test_error_classification_content_policy_not_retryable(self, transform_with_mock_provider: Any) -> None:
         transform, mock_provider, row, ctx = transform_with_mock_provider
@@ -4894,7 +4883,7 @@ def test_capacity_timeout_counts_provider_time_and_backoff_after_a_long_limiter_
     try:
         with (
             patch("elspeth.contracts.limiter_wait.time", clock),
-            patch("elspeth.plugins.transforms.llm.transform.time", clock),
+            patch("elspeth.plugins.transforms.llm.service_wait.time", clock),
             patch("elspeth.plugins.infrastructure.pooling.executor.time", clock),
             patch.object(PooledExecutor, "_wait_interruptibly", pool_sleep),
         ):
@@ -4953,7 +4942,7 @@ def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
     try:
         with (
             patch.object(AIMDThrottle, "on_capacity_error", autospec=True) as capacity,
-            patch("elspeth.plugins.transforms.llm.transform.time", clock),
+            patch("elspeth.plugins.transforms.llm.service_wait.time", clock),
             patch("elspeth.plugins.infrastructure.pooling.executor.time", clock),
             patch("elspeth.contracts.limiter_wait.time", clock),
         ):
@@ -4981,9 +4970,9 @@ def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
 @pytest.mark.parametrize(
     ("outcomes", "budget", "expected_calls", "failure_reason"),
     [
-        pytest.param(("bad", "busy", "valid"), 2, 2, "json_parse_failed", id="bad-then-429"),
-        pytest.param(("busy", "bad", "valid"), 2, 2, "json_parse_failed", id="429-then-bad"),
-        pytest.param(("bad", "busy", "valid"), 3, 3, None, id="mixed-recovery"),
+        pytest.param(("bad", "busy", "bad"), 2, 3, "json_parse_failed", id="bad-then-429-then-bad"),
+        pytest.param(("busy", "bad", "valid"), 2, 3, None, id="429-then-bad"),
+        pytest.param(("bad", "busy", "valid"), 2, 3, None, id="mixed-recovery"),
         pytest.param(("busy", "busy", "valid"), 2, 3, None, id="capacity-only"),
         pytest.param(("bad", "blocked", "valid"), 3, 2, "multi_query_failed", id="terminal-after-rejection"),
     ],
@@ -4991,7 +4980,7 @@ def test_query_retry_bounds(pool_size: int, scenario: str) -> None:
 def test_query_retry_mixed_failures(
     pool_size: int, outcomes: tuple[str, ...], budget: int, expected_calls: int, failure_reason: str | None
 ) -> None:
-    """A rejected generation bounds all attempts for its query. Capacity alone keeps the time-based policy."""
+    """Only rejected generations count against the attempts. Capacity keeps the time-based policy."""
     config = _make_config(
         queries={
             "sibling": {"input_fields": {"text": "text"}},
@@ -5037,7 +5026,9 @@ def test_query_retry_mixed_failures(
                 assert result.reason["attempts"] == expected_calls
             evidence = result.reason
         if "bad" in outcomes:
-            assert evidence["rejected_attempts"] == [{"call_id": f"target-{outcomes.index('bad')}", "reason": "json_parse_failed"}]
+            assert evidence["rejected_attempts"] == [
+                {"call_id": f"target-{index}", "reason": "json_parse_failed"} for index, outcome in enumerate(outcomes) if outcome == "bad"
+            ]
         else:
             assert "rejected_attempts" not in evidence
     finally:

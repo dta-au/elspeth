@@ -933,7 +933,7 @@ files:
     dict[str, Any]: 1
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/tools/_common.py:
-    Mapping[str, Any]: 37
+    Mapping[str, Any]: 36
     Mapping[str, object]: 6
     dict[str, Any]: 12
     dict[str, object]: 1
@@ -1086,7 +1086,7 @@ files:
     Mapping[str, object]: 1
     dict[str, object]: 3
   src/elspeth/web/provider_config_policy.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 3
   src/elspeth/web/readiness.py:
     dict[str, Any]: 2
   src/elspeth/web/schema_probe.py:
@@ -1173,7 +1173,7 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 630
+  Mapping[str, Any]: 628
   Mapping[str, object]: 356
   MutableMapping[str, Any]: 9
   PluginOptions: 11
@@ -1183,4 +1183,4 @@ totals:
   dict[str, object]: 387
   mapping[str, JsonValue]: 209
   mapping[str, wider Any]: 18
-  soft: 2215
+  soft: 2213

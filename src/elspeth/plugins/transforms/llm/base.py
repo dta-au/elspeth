@@ -464,7 +464,8 @@ class LLMConfig(TransformDataConfig):
     max_capacity_retry_seconds: int = Field(
         3600,
         gt=0,
-        description="Max seconds to retry capacity errors",
+        le=3600,
+        description="Maximum wait for a busy or unavailable model service, in seconds (1 to 3600)",
         json_schema_extra={"composer_tier": "advanced"},
     )
 

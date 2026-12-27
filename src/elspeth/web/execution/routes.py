@@ -35,7 +35,9 @@ from starlette.types import Receive, Scope, Send
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.service_waits import model_wait_of_run
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.auth.models import AuthenticationError, UserIdentity
@@ -99,6 +101,7 @@ from elspeth.web.execution.schemas import (
     ExecuteRequest,
     ExecuteResponse,
     FailedData,
+    ModelWaitFrame,
     RunDiagnosticsEvaluationResponse,
     RunDiagnosticsResponse,
     RunDiagnosticsWorkingView,
@@ -2127,12 +2130,18 @@ async def _close_stream_of_damaged_run(websocket: WebSocket, run_id: str, *, pha
         await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run record failed integrity validation")
 
 
-async def _say_whether_it_waits(websocket: WebSocket, run_id: str, said: datetime | None) -> datetime | None:
-    """Tell the listener when the run begins or ends to wait for the audit database. Return what the listener now knows."""
+type _Waits = tuple[datetime | None, ModelWaitNotice | None]
+
+
+async def _say_whether_it_waits(websocket: WebSocket, run_id: str, said: _Waits) -> _Waits:
+    """Send changes only. A listener in another process knows nothing of model retries."""
     since: datetime | None = await run_sync_in_worker(websocket.app.state.audit_waits.since, run_id)
-    if since != said:
+    if since != said[0]:
         await websocket.send_json(RunWaitingFrame(run_id=run_id, since=since).model_dump(mode="json"))
-    return since
+    model = model_wait_of_run(run_id)
+    if model != said[1]:
+        await websocket.send_json(ModelWaitFrame(run_id=run_id, wait=model).model_dump(mode="json"))
+    return since, model
 
 
 async def _relay_live_run_progress(
@@ -2210,12 +2219,12 @@ async def _relay_live_run_progress(
             await websocket.send_json(event.model_dump(mode="json"))
             await websocket.close(code=RunStreamCloseCode.NORMAL)
             return
-        waiting_since: datetime | None = None
+        waits: _Waits = (None, None)
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
                 await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
                 return
-            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
+            waits = await _say_whether_it_waits(websocket, run_id, waits)
             try:
                 event = await asyncio.wait_for(queue.get(), timeout=1.0)
             except TimeoutError:
@@ -2332,7 +2341,7 @@ async def _poll_durable_run_progress(
 
     # A new listener gets the present state, and after that every event.
     read = reader.read_newest
-    waiting_since: datetime | None = None
+    waits: _Waits = (None, None)
     try:
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
@@ -2378,7 +2387,7 @@ async def _poll_durable_run_progress(
                 await websocket.send_json(terminal.model_dump(mode="json"))
                 await websocket.close(code=RunStreamCloseCode.NORMAL)
                 return
-            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
+            waits = await _say_whether_it_waits(websocket, run_id, waits)
             await asyncio.sleep(0.25)
     except WebSocketDisconnect:
         return

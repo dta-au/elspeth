@@ -331,12 +331,13 @@ def _redacted_bedrock_error(error: LLMClientError) -> LLMClientError:
     elif isinstance(error, ContextLengthError):
         redacted = ContextLengthError(_STATIC_BEDROCK_ERROR)
     elif isinstance(error, ServerError):
-        redacted = ServerError(_STATIC_BEDROCK_ERROR)
+        redacted = ServerError(_STATIC_BEDROCK_ERROR, service_away=error.service_away)
     elif isinstance(error, NetworkError):
-        redacted = NetworkError(_STATIC_BEDROCK_ERROR)
+        redacted = NetworkError(_STATIC_BEDROCK_ERROR, service_away=error.service_away)
     else:
         redacted = LLMClientError(_STATIC_BEDROCK_ERROR, retryable=error.retryable)
     redacted.call_id = error.call_id
+    redacted.key_refused = error.key_refused
     return redacted
 
 

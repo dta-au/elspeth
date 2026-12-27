@@ -12,6 +12,7 @@
 
 import { create } from "zustand";
 import type {
+  ModelWait,
   Run,
   RunAccounting,
   RunCounters,
@@ -118,6 +119,7 @@ interface ExecutionState {
   wsDisconnected: boolean;
   /** Since when the active run waits for the audit database, as far as its stream says. */
   auditWaitSince: string | null;
+  modelWait: ModelWait | null;
   /**
    * The progress stream ended for good and will not reconnect, while the run
    * was still live (polling audit 2026-09-22, finding 1). Distinguishes the
@@ -494,6 +496,7 @@ function applyRunEvent(
 
   return {
     progress: newProgress,
+    modelWait: isTerminal ? null : state.modelWait,
     runs: updatedRuns,
     lastRunOutcome,
     wsDisconnected: false,
@@ -585,6 +588,7 @@ function projectRunList(
       progress: null,
       wsDisconnected: false,
       auditWaitSince: null,
+      modelWait: null,
       wsStreamEnded: false,
     };
   }
@@ -603,6 +607,7 @@ function projectRunList(
     : activeRow.accounting ?? (state.progress.status === activeRow.status ? state.progress.accounting : null);
   return {
     ...history,
+    modelWait: null,
     progress: {
       ...state.progress,
       ...accountingCounters(accounting),
@@ -795,6 +800,7 @@ const initialExecutionState = {
   isExecuting: false,
   wsDisconnected: false,
   auditWaitSince: null,
+  modelWait: null,
   wsStreamEnded: false,
   error: null as string | null,
   uncertainLaunch: null,
@@ -1154,7 +1160,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     wsConnection?.close();
     // A live stream supersedes the previous stream's REST recovery.
     stopRunRecoveryPoll();
-    set({ wsDisconnected: false, auditWaitSince: null, wsStreamEnded: false });
+    set({ wsDisconnected: false, auditWaitSince: null, modelWait: null, wsStreamEnded: false });
 
     const getTicket = async (): Promise<string> => {
       const response = await api.createRunWebSocketTicket(runId);
@@ -1215,7 +1221,10 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       onConnected() {
         if (!ownsConnection() || !runStillLive()) return;
         stopRunRecoveryPoll();
-        set({ wsDisconnected: false, auditWaitSince: null, wsStreamEnded: false });
+        set({ wsDisconnected: false, auditWaitSince: null, modelWait: null, wsStreamEnded: false });
+      },
+      onModelWait(modelWait) {
+        if (runStillLive() && !get().progress?.cancel_requested) set({ modelWait });
       },
       onWaiting(since) {
         if (!runStillLive()) return;
@@ -1223,7 +1232,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       },
       onDisconnected() {
         if (!ownsConnection() || !runStillLive()) return;
-        set({ wsDisconnected: true, auditWaitSince: null, wsStreamEnded: false });
+        set({ wsDisconnected: true, auditWaitSince: null, modelWait: null, wsStreamEnded: false });
       },
       onStreamEnded() {
         // Nothing will reconnect. A stream that ended on a run already known
@@ -1231,7 +1240,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         // hidden, so leave the connection state clean rather than reporting a
         // loss that did not happen.
         if (!runStillLive()) return;
-        set({ wsDisconnected: true, auditWaitSince: null, wsStreamEnded: true });
+        set({ wsDisconnected: true, auditWaitSince: null, modelWait: null, wsStreamEnded: true });
         stopRunRecoveryPoll();
         runRecoveryPollTimer = setInterval(() => {
           if (!runStillLive()) {
@@ -1302,6 +1311,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         set({
           wsDisconnected: false,
           auditWaitSince: null,
+          modelWait: null,
           wsStreamEnded: false,
           error: "Run is unavailable or you do not have access.",
         });
@@ -1349,6 +1359,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         }
         if (isTerminal) runTerminalRevision += 1;
         return {
+          modelWait: ownsRun && (isTerminal || result.cancel_requested) ? null : state.modelWait,
           runs: state.runs.map((run) =>
             run.id === runId
               ? {

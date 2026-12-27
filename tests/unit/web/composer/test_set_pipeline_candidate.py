@@ -361,9 +361,19 @@ def test_authored_plugin_option_detail_remains_useful(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("queries", "pool_size", "retry_seconds", "accepted"),
-    [(True, 1, None, False), (True, 1, 30, True), (True, 1, 31, False), (True, 2, None, True), (False, 1, 31, True)],
+    [
+        (True, 1, None, True),
+        (True, 1, 30, True),
+        (True, 1, 31, True),
+        (True, 1, 3600, True),
+        (True, 1, 3601, False),
+        (True, 2, None, True),
+        (True, 2, 3601, False),
+        (False, 1, 31, True),
+        (False, 1, 3601, False),
+    ],
 )
-def test_candidate_retry_policy_classifies_only_unbounded_sequential_queries(
+def test_candidate_uses_the_llm_retry_limit_for_every_query_mode(
     tmp_path: Path, queries: bool, pool_size: int, retry_seconds: int | None, accepted: bool
 ) -> None:
     args = _structured_llm_args(tmp_path)
@@ -380,12 +390,11 @@ def test_candidate_retry_policy_classifies_only_unbounded_sequential_queries(
         assert result.updated_state is state
         assert result.affected_nodes == ()
         assert [(entry.error_code, entry.rejected_component) for entry in result.validation.errors] == [
-            ("llm_retry_budget_policy", "node:classify")
+            ("plugin_options_invalid", "node:classify")
         ]
-        feedback = _allowlisted_candidate_feedback(result)["validation"]["errors"][0]
-        assert "detail" not in feedback
-        assert "30 seconds" in feedback["suggested_fix"]
-        assert "pool_size > 1" in feedback["suggested_fix"]
+        message = result.validation.errors[0].message
+        assert "max_capacity_retry_seconds" in message
+        assert "less than or equal to 3600" in message
 
 
 def test_bound_source_refusal_keeps_the_actual_request_policy_reason(tmp_path: Path) -> None:
@@ -1803,8 +1812,6 @@ def _structured_llm_args(tmp_path: Path) -> dict[str, Any]:
                 "system_prompt": "You classify text by colour. Reply in the requested structure only.",
                 "prompt_template": "Classify {{ row.text }}",
                 "required_input_fields": ["text"],
-                # Multi-query execution must use the pooled path so capacity
-                # retries are bounded by the configured pool controller.
                 "pool_size": 2,
                 "queries": [
                     {

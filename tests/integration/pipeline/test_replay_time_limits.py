@@ -139,6 +139,10 @@ def _capacity(_request: httpx.Request) -> httpx.Response:
     return httpx.Response(429)
 
 
+def _unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("no route", request=request)
+
+
 def _no_attack(request: httpx.Request) -> httpx.Response:
     documents = [{"attackDetected": False} for _document in json.loads(request.content)["documents"]]
     return httpx.Response(200, json={"userPromptAnalysis": {"attackDetected": False}, "documentsAnalysis": documents})
@@ -347,6 +351,32 @@ def test_queries_out_of_capacity_replay_and_verify(
     pipeline, service = _queries(tmp_path, router, clock, rows, provider)
     live, reason = _live(pipeline, service)
     assert (reason["reason"], service.requests) == ("retry_timeout", 2)
+    _assert_repeats(pipeline, live, service)
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "azure"])
+@pytest.mark.parametrize("back", [False, True], ids=["limit", "service-is-back"])
+@pytest.mark.parametrize("away", [_capacity, _unreachable], ids=["busy", "unreachable"])
+def test_one_question_that_waits_for_its_service_replays_and_verifies(
+    tmp_path: Path, router: respx.MockRouter, clock: _Clock, away: Answer, back: bool, provider: str
+) -> None:
+    """All tries belong to one attempt of the row, although the engine allows two."""
+    rows: list[dict[str, object]] = [{"a": "one"}, {"a": "SLOW"}, {"a": "last"}]
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        return completion("back") if back and service.requests == 3 else away(request)
+
+    pipeline, service = _queries(tmp_path, router, clock, rows, provider, slow=slow, expires_at=0 if back else 3)
+    options = pipeline.settings["transforms"][0]["options"]
+    del options["queries"]
+    options["prompt_template"] = "Score {{ row.a }}"
+    service.start(measured=True)
+    live = pipeline.live(_NAMES)
+    assert service.requests == 3
+    assert [reason["reason"] for _index, _destination, reason in pipeline.failures(live)] == ([] if back else ["retry_timeout"])
+    status = "completed" if back else "failed"
+    records = 2 if provider == "openrouter" else 1
+    assert pipeline.attempts(live) == [(0, 0, "completed", records), (1, 0, status, 3 * records), (2, 0, "completed", records)]
     _assert_repeats(pipeline, live, service)
 
 

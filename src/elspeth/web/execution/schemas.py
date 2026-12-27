@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from elspeth.contracts import OPERATION_TYPE_VALUES, NodeStateStatus, Operation, OperationType, TerminalOutcome
 from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.sessions.protocol import (
@@ -48,7 +49,6 @@ ValidationCheckName = Literal[
     "batch_transform_options",
     "interpretation_review",
     "blob_inline_refs",
-    "llm_retry_budget_policy",
     "llm_base_url_policy",
     "llm_tracing_policy",
     "aws_s3_endpoint_url_policy",
@@ -80,7 +80,6 @@ CHECK_SEMANTIC_CONTRACTS: Final[ValidationCheckName] = "semantic_contracts"
 CHECK_BATCH_TRANSFORM_OPTIONS: Final[ValidationCheckName] = "batch_transform_options"
 CHECK_INTERPRETATION_REVIEW: Final[ValidationCheckName] = "interpretation_review"
 CHECK_BLOB_INLINE_REFS: Final[ValidationCheckName] = "blob_inline_refs"
-CHECK_LLM_RETRY_BUDGET_POLICY: Final[ValidationCheckName] = "llm_retry_budget_policy"
 CHECK_LLM_BASE_URL_POLICY: Final[ValidationCheckName] = "llm_base_url_policy"
 CHECK_LLM_TRACING_POLICY: Final[ValidationCheckName] = "llm_tracing_policy"
 CHECK_AWS_S3_ENDPOINT_URL_POLICY: Final[ValidationCheckName] = "aws_s3_endpoint_url_policy"
@@ -116,7 +115,6 @@ VALIDATION_BLOCKING_CHECK_NAMES: tuple[ValidationCheckName, ...] = (
     CHECK_BATCH_TRANSFORM_OPTIONS,
     CHECK_INTERPRETATION_REVIEW,
     CHECK_BLOB_INLINE_REFS,
-    CHECK_LLM_RETRY_BUDGET_POLICY,
     CHECK_LLM_BASE_URL_POLICY,
     CHECK_LLM_TRACING_POLICY,
     CHECK_AWS_S3_ENDPOINT_URL_POLICY,
@@ -686,6 +684,14 @@ class RunWaitingFrame(_StrictResponse):
     run_id: str
     event_type: Literal["waiting"] = "waiting"
     since: datetime | None
+
+
+class ModelWaitFrame(_StrictResponse):
+    """Process-local snapshot. Like RunWaitingFrame this never enters the event log."""
+
+    run_id: str
+    event_type: Literal["model_wait"] = "model_wait"
+    wait: ModelWaitNotice | None
 
 
 class RunEvent(_StrictResponse):

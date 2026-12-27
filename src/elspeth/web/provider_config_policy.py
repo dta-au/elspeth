@@ -5,16 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Final
 
-from pydantic import TypeAdapter
-from pydantic import ValidationError as PydanticValidationError
-
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.transforms.llm.providers.openrouter import (
     OPENROUTER_BASE_URL,
     normalize_openrouter_base_url,
 )
-
-WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS: Final[int] = 30
 
 LLM_BASE_URL_POLICY_ERROR: Final[str] = (
     "Web-authored OpenRouter LLM nodes may not override base_url. The api_key is "
@@ -29,12 +24,6 @@ LLM_TRACING_POLICY_ERROR: Final[str] = (
     "credentials and pipeline inputs or outputs to a configured destination; use "
     "operator-controlled runtime configuration instead."
 )
-LLM_RETRY_BUDGET_POLICY_ERROR: Final[str] = (
-    "Web-authored sequential multi-query LLM nodes must explicitly set "
-    f"max_capacity_retry_seconds <= {WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS}. "
-    "The LLM transform default is one hour, which can monopolize the web execution worker. "
-    "Set max_capacity_retry_seconds to a small positive value or use pool_size > 1 for pooled retry handling."
-)
 AWS_S3_SOURCE_POLICY_ERROR: Final[str] = (
     "Web-authored aws_s3 sources require an available operator profile that fixes the bucket, "
     "optional prefix, deployment region, and default-chain authentication. Ask an operator to "
@@ -45,8 +34,6 @@ AWS_S3_ENDPOINT_URL_POLICY_ERROR: Final[str] = (
     "Custom storage endpoints can redirect server-side requests to an author-chosen "
     "destination; omit endpoint_url and use operator-controlled AWS configuration."
 )
-
-_INT_ADAPTER: Final[TypeAdapter[int]] = TypeAdapter(int)
 
 
 @observation_boundary(
@@ -92,45 +79,6 @@ def web_aws_s3_endpoint_url_policy_error(
     if options.get("endpoint_url") is None:
         return None
     return AWS_S3_ENDPOINT_URL_POLICY_ERROR
-
-
-def _positive_int_or_none(value: object) -> int | None:
-    try:
-        parsed = _INT_ADAPTER.validate_python(value)
-    except PydanticValidationError:
-        return None
-    if parsed > 0:
-        return parsed
-    return None
-
-
-@observation_boundary(
-    tier=3,
-    source="web/composer-authored LLM transform options (untrusted author-supplied mapping)",
-    source_param="options",
-    suppresses=("R1",),
-    invariant=(
-        "absent 'queries' means no multi-query retry-budget policy applies (None); a "
-        "malformed or unbounded retry budget returns LLM_RETRY_BUDGET_POLICY_ERROR; "
-        "never raises on malformed options"
-    ),
-)
-def web_llm_retry_budget_policy_error(options: Mapping[str, Any]) -> str | None:
-    """Reject known-LLM sequential multi-query configs with unbounded local retries."""
-    if options.get("queries") is None:
-        return None
-
-    pool_size = _positive_int_or_none(options.get("pool_size", 1))
-    if pool_size is None:
-        return LLM_RETRY_BUDGET_POLICY_ERROR
-    if pool_size > 1:
-        return None
-
-    max_retry_seconds = _positive_int_or_none(options.get("max_capacity_retry_seconds"))
-    if max_retry_seconds is None or max_retry_seconds > WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS:
-        return LLM_RETRY_BUDGET_POLICY_ERROR
-
-    return None
 
 
 @observation_boundary(

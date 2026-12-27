@@ -1,24 +1,4 @@
-"""Companion to the readiness-preflight probe: the incremental transform
-authoring tools must not false-positive on an operator-profiled multi-query LLM
-node either.
-
-``set_pipeline`` already guards the sequential-multi-query retry-budget /
-managed-identity policy behind ``if "profile" not in node_options`` — an operator
-profile injects the web-safe retry budget only at LOWERING, and the profile-
-lowered executable is validated by ``_prevalidate_transform_for_context`` (which
-lowers first). The incremental tools ``upsert_node`` / ``patch_node_options`` /
-``splice_transform`` ran the raw policy UNCONDITIONALLY, so a profiled multi-query
-node was uncommittable through those surfaces — the same false-positive as the
-execution readiness preflight, at the authoring surface. These regressions drive
-the real profile-aware policy stack (as ``app.py`` wires it) and assert the
-profiled node clears the retry-budget gate.
-
-The NON-profiled rejection (the safety gate that must survive the guard) is
-covered by ``test_tools_mutations.TestTransformLlmRetryBudgetPolicy`` — the parity web
-policy requires the profile authoring form, so a direct provider/model ``llm``
-node is rejected earlier as ``profile_unavailable`` and cannot reach the
-retry-budget gate on this surface.
-"""
+"""Incremental Composer tools validate profiled transforms through the real Web policy."""
 
 from __future__ import annotations
 
@@ -59,9 +39,6 @@ def _profiled_multi_query_options() -> dict[str, Any]:
         },
         "schema": {"mode": "observed"},
     }
-
-
-_RETRY_BUDGET_MARKER = "sequential multi-query llm"
 
 
 def _profiled_node(options: dict[str, Any]) -> dict[str, Any]:
@@ -230,28 +207,6 @@ def _splice_base_state() -> CompositionState:
     )
 
 
-def test_splice_transform_clears_retry_budget_gate_for_profiled_multi_query(parity_env: Any) -> None:
-    # The splice retry-budget gate (transforms.py:_execute_splice_transform) runs
-    # BEFORE the whole-pipeline splice validation, so before the fix a profiled
-    # multi-query node was rejected here with the retry-budget error. After the
-    # fix the gate is cleared; the node reaches the orthogonal context-aware
-    # splice validation (which may accept or reject the spliced *graph* for
-    # unrelated reasons). Assert only that the retry-budget gate no longer fires.
-    args = {
-        "predecessor_id": "before",
-        "successor_id": "after",
-        "node": {
-            "id": "assess_blue",
-            "plugin": "llm",
-            "options": _profiled_multi_query_options(),
-            "on_error": "discard",
-        },
-    }
-    result = _run(parity_env, "splice_transform", args, _splice_base_state())
-    error = "" if result.success else str(result.validation.errors[0].message).lower()
-    assert _RETRY_BUDGET_MARKER not in error, result.data
-
-
 @pytest.mark.parametrize("tool", ["upsert_node", "patch_node_options", "splice_transform", "set_pipeline"])
 @pytest.mark.parametrize("binding_unavailable", [False, True], ids=["wrong-alias", "binding-unavailable"])
 def test_transform_profile_rejections_keep_their_distinct_codes(
@@ -326,31 +281,7 @@ def test_transform_prevalidation_does_not_require_unrelated_source_or_sink(parit
     assert _prevalidate_transform_for_context(context, "llm", {**_profiled_multi_query_options(), "profile": "missing-role"}) is not None
 
 
-# --------------------------------------------------------------------------- #
-# Negative: credential-egress fields cannot be smuggled onto a profiled node   #
-# --------------------------------------------------------------------------- #
-#
-# The profiled-node guard at each incremental authoring seam (upsert_node /
-# patch_node_options / splice_transform) SKIPS
-# ``_validate_transform_provider_config_policy`` when ``"profile"`` is present in
-# the options (``transforms.py``: ``if "profile" not in options``) — the raw
-# provider-config policy would false-positive on the absent private retry budget
-# (the positive admits-tests above lock that skip). On a profiled ``llm`` node
-# the provider binding — and therefore the destination the server-resolved
-# api_key is sent to — comes from the operator profile at LOWERING; the public
-# profile schema does not expose ``base_url`` / ``provider`` / ``endpoint``. With
-# the provider-config-policy gate skipped, the ONLY thing rejecting a profiled
-# node that ALSO carries one of those credential-egress / SSRF fields is
-# ``_prevalidate_transform_for_context`` — it lowers the profile first, and the
-# public profile schema rejects the smuggled key (surfaced as
-# ``plugin_options_invalid`` for these malformed authored options).
-#
-# These negatives regression-lock that rejection at each of the three seams. The
-# load-bearing invariant is ``success is False``: paired with the positive
-# admits-tests (same base profiled options → ADMITTED), the smuggled field is
-# provably what flips admit → reject, so a future edit that widened the public
-# profile schema to expose one of these fields, or that reordered/skipped the
-# guard so a profiled node bypasses prevalidation, is caught here.
+# Each incremental tool validates the public options before profile lowering.
 
 _SMUGGLED_EGRESS_FIELDS = [
     ("base_url", "http://169.254.169.254/latest/meta-data/"),

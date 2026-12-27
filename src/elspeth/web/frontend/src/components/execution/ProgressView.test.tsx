@@ -355,6 +355,17 @@ describe("ProgressView", () => {
     expect(screen.getAllByText("Pipeline execution was cancelled.")).toHaveLength(2);
   });
 
+  it("explains a stop during the model check", () => {
+    const message = "The model service did not answer the start-up check before the run was stopped.";
+    (useWebSocket as ReturnType<typeof vi.fn>).mockReturnValue({
+      activeRunId: "run-1", wsDisconnected: false, progress: progressFixture({ status: "cancelled" }),
+    });
+    useExecutionStore.setState({ runs: [{ id: "run-1", status: "cancelled", error: message } as never] });
+    render(<ProgressView />);
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(screen.getAllByText(message)).toHaveLength(2);
+  });
+
   it("uses a typed settlement for the visible and spoken terminal message", () => {
     const message = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again.";
     (useWebSocket as ReturnType<typeof vi.fn>).mockReturnValue({

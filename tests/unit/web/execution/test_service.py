@@ -591,7 +591,7 @@ def _composition_state_record(
 
 
 def _successful_core_validation_result() -> ValidationResult:
-    """The real validator's successful 23-check prefix, without advisories."""
+    """The real validator's successful core prefix, without advisories."""
     from elspeth.web.execution._validation_ledger import CORE_VALIDATION_CHECK_NAMES
 
     return ValidationResult(
@@ -6097,14 +6097,14 @@ class TestTransformProviderConfigPathRestriction:
             assert private_value not in rendered
 
     @pytest.mark.asyncio
-    async def test_sequential_multi_query_llm_default_retry_budget_rejected_before_run(
+    async def test_sequential_multi_query_llm_default_retry_budget_reaches_run_submission(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
         mock_settings: MagicMock,
         execution_fixture: ExecutionTestCustody,
     ) -> None:
-        """Web execution must not run LLM configs that inherit the hour-long sequential retry default."""
+        """Web execution accepts the same default as a provider-form YAML step."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
         node_id = "llm_review"
@@ -6133,13 +6133,9 @@ class TestTransformProviderConfigPathRestriction:
         ]
         state.edges = None
 
-        with (
-            patch.object(service, "_run_pipeline") as run_pipeline,
-            pytest.raises(PipelineValidationError, match="sequential multi-query LLM"),
-        ):
-            await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
-
-        run_pipeline.assert_not_called()
+        with patch.object(service, "_run_pipeline"):
+            run_id = await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
+        assert isinstance(run_id, UUID)
 
     @pytest.mark.asyncio
     async def test_pooled_multi_query_llm_numeric_string_pool_size_reaches_run_submission(
@@ -6149,7 +6145,7 @@ class TestTransformProviderConfigPathRestriction:
         mock_settings: MagicMock,
         execution_fixture: ExecutionTestCustody,
     ) -> None:
-        """Exact integer strings accepted by LLMConfig must not be blocked by the retry policy."""
+        """Exact integer strings accepted by LLMConfig reach submission."""
         mock_settings.data_dir = "/tmp/elspeth_data"
         state = mock_session_service.get_current_state.return_value
         node_id = "llm_review"
@@ -7115,6 +7111,16 @@ def _collect_terminal_types(mock_broadcaster: MagicMock) -> list[str]:
 class TestSanitizeErrorForClient:
     """Security boundary: error messages exposed to WebSocket clients
     and persisted in runs.error must not leak internal details."""
+
+    def test_model_check_reports_the_refusal(self) -> None:
+        from elspeth.contracts.errors import RuntimePreflightFailedError
+        from elspeth.contracts.generation import LLMClientError, ModelKeyRefused
+        from elspeth.web.execution.service import _sanitize_error_for_client
+
+        refused = RuntimePreflightFailedError(plugin_name="llm", provider="gateway", cause=ModelKeyRefused())
+        assert _sanitize_error_for_client(refused) == "The model service refused the key."
+        other = RuntimePreflightFailedError(plugin_name="llm", provider="gateway", cause=LLMClientError("provider detail"))
+        assert _sanitize_error_for_client(other) == "Pipeline execution failed (RuntimePreflightFailedError)"
 
     def test_secret_resolution_error_returns_safe_message(self) -> None:
         """SecretResolutionError must NEVER leak secret names."""
