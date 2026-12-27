@@ -2,6 +2,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useCallback, useMemo, useState } from "react";
 import { blobBannerMessages, useBlobStore } from "@/stores/blobStore";
 import { useSessionStore } from "@/stores/sessionStore";
+import { sortedSourceEntries, sourceComponentId } from "@/utils/compositionState";
 import { AlertBanner, Button, Icon, Input } from "@/components/ui";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { BlobRow } from "./BlobRow";
@@ -190,6 +191,26 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
   // shortcut), the delete must still target the originating session, not
   // whichever session happens to be active at confirmation time.
   const [pendingDelete, setPendingDelete] = useState<{ blob: BlobMetadata; sessionId: string } | null>(null);
+  const draftUnavailable = useSessionStore((s) => s.unavailableCompositionHead !== null);
+  const deleteMessage = useMemo(() => {
+    if (!pendingDelete) return "";
+    const question = `Delete "${pendingDelete.blob.filename}"? This cannot be undone.`;
+    if (!composeReady || draftUnavailable || !listComplete || pendingDelete.sessionId !== activeSessionId
+      || (compositionState && compositionState.session_id !== activeSessionId)) {
+      return `${question} We cannot tell whether the pipeline uses this file.`;
+    }
+    if (!compositionState) return question;
+    const id = pendingDelete.blob.id.toLowerCase();
+    const usesFile = (options: Record<string, unknown>) => optionBlobReferences(options).some((ref) => ref.blobId === id);
+    const steps = [
+      ...sortedSourceEntries(compositionState).filter(([, source]) => usesFile(source.options)).map(([name]) => sourceComponentId(name)),
+      ...compositionState.nodes.filter((node) => usesFile(node.options)).map((node) => node.id),
+      ...compositionState.outputs.filter((output) => usesFile(output.options)).map((output) => output.name),
+    ];
+    if (!steps.length) return question;
+    const names = steps.slice(0, 3).join(", ") + (steps.length > 3 ? ` and ${steps.length - 3} more` : "");
+    return `${question} Used by ${names}. If you delete this file, the pipeline cannot run until you connect another file.`;
+  }, [pendingDelete, composeReady, draftUnavailable, listComplete, activeSessionId, compositionState]);
   // The file being uploaded from this panel, while the upload is in flight.
   const [uploadingName, setUploadingName] = useState<string | null>(null);
 
@@ -411,7 +432,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
       {pendingDelete && (
         <ConfirmDialog
           title="Delete file"
-          message={`Delete "${pendingDelete.blob.filename}"? This cannot be undone.`}
+          message={deleteMessage}
           confirmLabel="Delete"
           variant="danger"
           onConfirm={confirmDelete}

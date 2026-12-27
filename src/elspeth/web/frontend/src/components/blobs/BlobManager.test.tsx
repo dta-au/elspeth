@@ -797,6 +797,72 @@ describe("BlobManager delete confirmation (WCAG 3.3.4)", () => {
     vi.clearAllMocks();
   });
 
+  describe("current draft usage", () => {
+    const plain = 'Delete "data.csv"? This cannot be undone.';
+    const unknown = `${plain} We cannot tell whether the pipeline uses this file.`;
+    const warning = "If you delete this file, the pipeline cannot run until you connect another file.";
+
+    function openDelete() {
+      setBlobState([makeBlob({ id: "other" })]);
+      render(<BlobManager onUseAsInput={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: "Delete data.csv" }));
+      return screen.getByRole("alertdialog", { name: "Delete file" });
+    }
+
+    beforeEach(() => {
+      useSessionStore.setState({ selectedNodeId: null, compositionStateLoaded: true, compositionState: selectedState({}) });
+    });
+    afterEach(() => {
+      useSessionStore.setState({ compositionStateLoaded: false, compositionState: null, unavailableCompositionHead: null });
+    });
+
+    it("names source, prompt and inline steps once each and counts remaining steps", () => {
+      const marker = { mode: "inline_content", blob_ref: "OTHER", sha256: "hash" };
+      const draft = selectedState({ prompt_template: marker, system_prompt: marker });
+      draft.sources.main.options = { mode: "bind_source", blob_ref: "other" };
+      draft.outputs[0].options = { path: "blob:other" };
+      useSessionStore.setState({ compositionState: draft });
+      const dialog = openDelete();
+      expect(dialog).toHaveAccessibleDescription(`${plain} Used by source:main, llm, inject and 1 more. ${warning}`);
+      expect(within(dialog).getByRole("button", { name: "Delete" })).toBeEnabled();
+    });
+
+    it("reports uncertainty during a list read, across sessions and for an unavailable draft", () => {
+      const dialog = openDelete();
+      act(() => useBlobStore.setState({ isLoading: true }));
+      expect(dialog).toHaveAccessibleDescription(unknown);
+      act(() => useBlobStore.setState({ isLoading: false, activeSessionId: "session-2" }));
+      expect(dialog).toHaveAccessibleDescription(unknown);
+      act(() => useSessionStore.setState({ activeSessionId: "session-2", compositionState: { ...selectedState({}), session_id: "session-2" } }));
+      expect(dialog).toHaveAccessibleDescription(unknown);
+      act(() => {
+        useBlobStore.setState({ activeSessionId: "session-1" });
+        useSessionStore.setState({ activeSessionId: "session-1", compositionState: null, unavailableCompositionHead: {
+          sessionId: "session-1", state_id: "state-1", version: 1, revert_target: "empty",
+        } });
+      });
+      expect(dialog).toHaveAccessibleDescription(unknown);
+    });
+
+    it("keeps the original question for an unused file or an empty session", () => {
+      useSessionStore.setState({ compositionState: { ...selectedState({}), nodes: [] } });
+      const dialog = openDelete();
+      expect(dialog).toHaveAccessibleDescription(plain);
+      act(() => useSessionStore.setState({ compositionState: null }));
+      expect(dialog).toHaveAccessibleDescription(plain);
+    });
+
+    it("updates the open dialog as the draft finishes loading and changes", () => {
+      useSessionStore.setState({ compositionStateLoaded: false });
+      const dialog = openDelete();
+      expect(dialog).toHaveAccessibleDescription(unknown);
+      act(() => useSessionStore.setState({ compositionStateLoaded: true }));
+      expect(dialog).toHaveAccessibleDescription(`${plain} Used by inject. ${warning}`);
+      act(() => useSessionStore.setState({ compositionState: { ...selectedState({}), id: "state-2", nodes: [] } }));
+      expect(dialog).toHaveAccessibleDescription(plain);
+    });
+  });
+
   it("requires confirmation before deleting a file, then deletes on confirm", async () => {
     const deleteBlob = vi.fn().mockResolvedValue(undefined);
     setBlobState([makeBlob({ id: "b1", filename: "data.csv", created_by: "user" })]);
