@@ -144,7 +144,8 @@ def build_output_stream_graph(nodes: Sequence[NodeSpec], sources: Mapping[str, S
         for stream in _node_output_streams(node, joins):
             register(stream, node)
         for stream in _node_input_streams(node):
-            register_first(consumers, stream, node)
+            if stream:
+                register_first(consumers, stream, node)
 
     for node in nodes:
         if node.node_type == "queue":
@@ -389,7 +390,7 @@ def _stable_source_items(state: CompositionState) -> tuple[tuple[str, SourceSpec
 
 def _valid_source_stream(value: object) -> str | None:
     """Return the name a run connects by, or ``None`` for anything but a non-empty string: fail closed."""
-    return (_connection_name(value) or None) if type(value) is str else None
+    return _connection_name(value) or None
 
 
 def control_coverage_findings(
@@ -546,6 +547,9 @@ def producers_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[NodeSpec |
         return predecessors if predecessors and node.id not in graph.sources_by_stream else (*predecessors, None)
     ways: list[NodeSpec | None] = []
     for stream in _node_input_streams(node):
+        if not stream:
+            ways.append(None)
+            continue
         producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
         ways.extend(producers)
         # A source that feeds a queue is counted at the queue, not again here.
@@ -671,7 +675,7 @@ def _declared_scan_scopes(options: Mapping[str, object]) -> frozenset[str]:
     return frozenset()
 
 
-def _connection_name(authored: str) -> str:
+def _connection_name(authored: object) -> str:
     """The name a run connects by, for the kinds the settings of a run trim (``core/config.py``).
 
     Trimmed: a step's ``input``, ``on_success`` and ``on_error``, a source's
@@ -680,7 +684,9 @@ def _connection_name(authored: str) -> str:
     names of queues, sources and outputs. For the case of an output's name see
     ``output_name_in_a_run``.
     """
-    return authored.strip()
+    # Draft validation reports malformed connections. Keep their place as
+    # unnamed inputs so a covered sibling cannot prove the whole join safe.
+    return authored.strip() if type(authored) is str else ""
 
 
 def _published_name(node: NodeSpec) -> str | None:

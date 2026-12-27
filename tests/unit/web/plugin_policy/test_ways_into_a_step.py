@@ -26,6 +26,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     model_choice_artifact_hash,
     prompt_review_anchor_hash_from_options,
+    prompt_shield_recommendation_warning_pairs,
 )
 from elspeth.web.plugin_policy.coverage import (
     ControlCoverageFinding,
@@ -725,6 +726,28 @@ def test_every_branch_of_a_join_counts(kind: JoinKind, first: str) -> None:
     )
 
     assert _wiring_errors(state) == []
+    assert [finding.component_id for finding in _shield_findings(state)] == ["model"]
+
+
+@JOINS
+@pytest.mark.parametrize("connection", [7, {"bad": "connection"}])
+def test_a_non_text_branch_leaves_the_join_unprotected(kind: JoinKind, connection: object) -> None:
+    join = _step(
+        "joined" if kind == "coalesce" else "union",
+        None,
+        "checked",
+        None if kind == "coalesce" else "joined",
+        node_type=kind,
+        on_error=None,
+        branches={"a": "checked", "b": connection},
+    )
+    shield = _shield("shield", "rows", "checked")
+    state = _draft({"source": "rows"}, shield, join, _llm("joined"))
+
+    graph = build_output_stream_graph(state.nodes, state.sources)
+    assert set(graph.consumers_by_stream) == {"rows", "checked", "joined"}
+    assert producers_into(join, graph) == (shield, None)
+    assert [component for component, _ in prompt_shield_recommendation_warning_pairs(state)] == ["node:model"]
     assert [finding.component_id for finding in _shield_findings(state)] == ["model"]
 
 

@@ -1187,7 +1187,8 @@ def _producer_reaches_untrusted(producer: NodeSpec, graph: _OutputStreamGraph, v
     if producer.node_type == "row_union":
         reached = set()
         for branch in _coalesce_branch_connections(producer.branches):
-            reached |= set(_stream_reaches_untrusted(branch, graph, visited))
+            if type(branch) is str:
+                reached |= set(_stream_reaches_untrusted(branch, graph, visited))
         return frozenset(reached)
     return _stream_reaches_untrusted(producer.input, graph, visited)
 
@@ -1231,9 +1232,12 @@ def _producer_proves_shield(producer: NodeSpec, graph: _OutputStreamGraph, visit
         if not predecessors:
             return False  # queue with no known predecessor → unknown → fail-safe
         return all(_producer_proves_shield(predecessor, graph, visited) for predecessor in predecessors)
-    if producer.node_type == "row_union":
+    if producer.node_type in ("coalesce", "row_union"):
         branches = _coalesce_branch_connections(producer.branches)
-        return bool(branches) and all(_stream_proves_shield(branch, graph, visited) for branch in branches)
+        if any(type(branch) is not str for branch in branches):
+            return False
+        if producer.node_type == "row_union":
+            return bool(branches) and all(_stream_proves_shield(branch, graph, visited) for branch in branches)
     return _stream_proves_shield(producer.input, graph, visited)
 
 
