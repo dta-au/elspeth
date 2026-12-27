@@ -237,6 +237,16 @@ def test_a_write_beside_an_unfit_decision_carries_it_open(
     assert [row["status"] for row in _rows(after, node_id)] == ["pending"]
 
 
+def test_a_write_beside_a_shield_decision_from_another_way_keeps_no_words_of_the_llm() -> None:
+    approved = _decided(_unshielded(upstream="rows"), "model", PROMPT_SHIELD_USER_TERM, accepted=True)
+    before = _with_other_step(approved, "model", input="scraped")
+
+    after = reconcile_authoritative_reviews(before, replace(before, version=before.version + 1), turn_start=before)
+
+    [row] = _rows(after, "model")
+    assert (row["status"], row["draft"]) == ("pending", NO_LLM_TEXT_DRAFT)
+
+
 @pytest.mark.parametrize(("steps", "node_id", "user_term", "changes"), DECISIONS)
 def test_a_write_brings_no_accepted_decision_in(steps: CompositionState, node_id: str, user_term: str, changes: dict[str, Any]) -> None:
     """The step had no decision; the write carries one that calls itself accepted."""

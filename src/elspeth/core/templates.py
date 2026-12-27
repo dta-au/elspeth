@@ -732,7 +732,7 @@ def _cached_template_uses_whole_row(template_string: str, row_attribute: str | N
         roots.add(root)
 
     def names_a_field(argument: Node) -> bool:
-        return isinstance(argument, Const) and isinstance(argument.value, str)
+        return isinstance(argument, Const) and isinstance(argument.value, str) and argument.value != row_attribute
 
     field_reads = [node.node for node in ast.find_all(Getattr) if node.attr not in TEMPLATE_ROW_METHODS]
     field_reads += [node.node for node in ast.find_all(Getitem) if names_a_field(node.arg)]

@@ -9,6 +9,8 @@ import pytest
 
 from elspeth.web.composer.proposals import ToolProposalSummary
 from elspeth.web.composer.state import CompositionState, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
+from tests.unit.web.composer.test_decision_rows_stay_owed import _apply, _decided, _gate, _state
 
 GATE = NodeSpec(
     id="g",
@@ -139,6 +141,18 @@ def test_a_node_that_comes_or_goes_is_named_with_its_settings() -> None:
     )
     assert _changes(_draft(None), _draft()) == (f'Node "g" is added: {settings}',)
     assert _changes(_draft(), _draft(None)) == (f'Node "g" is removed. It had: {settings}',)
+
+
+def test_removing_a_decided_gate_names_only_the_removal() -> None:
+    before = _decided(_state(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
+
+    after = _apply(before, ("remove_node", {"id": "g"}))
+
+    assert GATE_CONDITION_AUTHORED_USER_TERM in after.metadata.owed_decisions
+    assert _changes(before, after, "remove_node") == (
+        'Node "g" is removed. It had: node_type "gate", input "rows", condition "row[\'score\'] >= 80", '
+        'route "true" "main", route "false" "discard", on_error "discard".',
+    )
 
 
 def test_an_equal_draft_adds_no_line() -> None:

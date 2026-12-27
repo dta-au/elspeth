@@ -165,7 +165,7 @@ def _draft_changes(before: CompositionState, after: CompositionState, *, name_op
     kept_after = tuple(name for name in after.sources if name in before.sources)
     if kept_before != kept_after:
         yield f"Order of the sources: {_shown(kept_before)} becomes {_shown(kept_after)}."
-    if before.metadata != after.metadata:
+    if before.metadata.name != after.metadata.name or before.metadata.description != after.metadata.description:
         yield "The name or description of the pipeline changes (values not shown)."
 
 

@@ -63,6 +63,18 @@ def test_a_query_that_hands_on_the_source_row_names_the_fields_it_can_read() -> 
     assert prompt_request_items_from_options({"queries": [named], "required_input_fields": ["text", "note", "more"]}) == ()
 
 
+def test_a_query_that_gets_the_source_row_covers_newly_declared_fields() -> None:
+    query = {"name": "q", "input_fields": {"text": "text"}, "template": "{{ row.text }} {{ row.get('source_row') | tojson }}"}
+    before = {"queries": [query], "required_input_fields": ["text"]}
+    after = {**before, "required_input_fields": ["text", "note"]}
+
+    [item] = prompt_request_items_from_options(after)
+    assert item.line == 'Row fields the prompt can read beside those it names: "note".'
+    assert prompt_review_anchor_hash_from_options(before) != prompt_review_anchor_hash_from_options(after)
+    named = {**query, "template": "{{ row.get('text') }} {{ row.source_row.get('text') }}"}
+    assert prompt_request_items_from_options({**after, "queries": [named]}) == ()
+
+
 def test_each_query_states_its_own_answer_fields_and_format() -> None:
     tone = {"name": "tone", "input_fields": {}, "template": "A", "output_fields": [{"suffix": "score", "type": "integer"}]}
     style = {**tone, "name": "style", "response_format": "structured"}
