@@ -951,6 +951,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - With PostgreSQL, a source row whose field names cannot be normalized goes to quarantine or discard and the run continues.
 - The CLI now names the output that refused a row and explains why. The failure report counts every failed result once and distinguishes rows omitted by a batch or collector from source validation failures. Outputs record a reason code so changing the message cannot change the report.
 - Appending to a CSV file keeps its byte order and works with files that have a UTF-8 mark.
+- Appending JSON Lines preserves the file's byte order and accepts a file containing only a byte-order mark.
+- CSV, JSON Lines and text sources consume one matching leading mark when the UTF-16 or UTF-32 byte order is specified.
+- Azure Blob CSV input accepts carriage returns as line endings.
+- CSV output preserves a matching leading mark when appending rows or adding columns with an explicit UTF-16 or UTF-32 byte order.
+- CSV append errors for incompatible headers and records now name the output.
+- Dataverse queries stop and identify the page if its response omits the `value` array.
 - CSV output starts the first appended row on a new line even if the file lacks a final line ending.
   If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
 - A Dataverse read without a response body now fails instead of silently dropping rows or treating a record as missing.

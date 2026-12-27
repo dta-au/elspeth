@@ -60,6 +60,7 @@ from elspeth.plugins.infrastructure.output_paths import (
 )
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabled
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.infrastructure.text_decoding import copy_for_append, line_byte_codec
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
     commit_local_effect,
@@ -142,7 +143,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c692a8d6afa95ae2"
+    source_file_hash: str | None = "sha256:fd0a9801775d8dbc"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -241,6 +242,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         final_character = ""
         try:
             with open(self._path, encoding=self._encoding, newline="") as f:
+                mark = line_byte_codec(f, self._encoding).first_line_prefix
                 for line_index, line in enumerate(f):
                     final_character = line[-1]
                     stripped = line.strip()
@@ -257,6 +259,8 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
                         first_line_keys = list(record.keys())
         except UnicodeError:
             return f"Existing JSONL file is not valid {self._encoding}", None
+        if not final_character and mark:
+            return None, None
         if final_character != "\n":
             return "Existing JSONL output does not end at an LF record boundary", None
         return None, first_line_keys
@@ -498,13 +502,13 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
                 yield snapshot_member.ordinal, serialized
 
         def jsonl_chunks() -> Iterator[bytes]:
-            encoder = codecs.getincrementalencoder(self._encoding)()
             if include_baseline and target_was_present(request.inspection):
                 validation = self.validate_output_target()
                 if not validation.valid:
                     raise ValueError(f"Existing JSONL output is incompatible: {validation.error_message}")
-                yield from iter_path_chunks(target)
-                encoder.setstate(0)
+                encoder = yield from copy_for_append(iter_path_chunks(target), self._encoding)
+            else:
+                encoder = codecs.getincrementalencoder(self._encoding)()
             for _ordinal, serialized in serialized_rows():
                 yield encoder.encode(serialized + "\n")
             final = encoder.encode("", final=True)

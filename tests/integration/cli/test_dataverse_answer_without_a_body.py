@@ -3,14 +3,18 @@
 import json
 import socket
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.schema import calls_table, operations_table, rows_table
 from elspeth.plugins.infrastructure.clients import dataverse
 from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 from tests.integration.cli.test_dataverse_command_line_resume import _ROWS, _dataverse_settings
@@ -54,21 +58,58 @@ def _source_settings(root: Path, query: str) -> Path:
     return settings
 
 
+def _assert_refused_page(root: Path, run_id: str, status_code: int) -> None:
+    source_calls = (
+        select(calls_table.c.status, calls_table.c.error_json)
+        .join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id)
+        .where(operations_table.c.run_id == run_id, operations_table.c.operation_type == "source_load")
+        .order_by(calls_table.c.call_index)
+    )
+    rows = select(rows_table.c.source_row_index).where(rows_table.c.run_id == run_id).order_by(rows_table.c.source_row_index)
+    with closing(LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False)) as db, db.connection() as conn:
+        calls = conn.execute(source_calls).all()
+        assert conn.execute(rows).scalars().all() == [0, 1]
+    assert [call.status for call in calls] == ["success", "success", "error"]
+    error_json = calls[-1].error_json
+    error = json.loads(error_json)
+    assert error["status_code"] == status_code
+    assert f"HTTP {status_code}" in error["message"]
+    assert "MARK-7" not in error_json
+
+
 @pytest.mark.parametrize("query", ["entity", "fetch_xml"])
-@pytest.mark.parametrize("answer", [200, 204, 205, "last_row", "empty_page"])
-def test_second_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str, answer: int | str) -> None:
-    first: dict[str, object] = {"value": [{"fullname": "Ada"}, {"fullname": "Grace"}]}
+@pytest.mark.parametrize(
+    "answer",
+    [
+        200,
+        204,
+        205,
+        "last_row",
+        "empty_page",
+        pytest.param({}, id="empty_object"),
+        pytest.param({"@odata.context": "x"}, id="context"),
+        pytest.param({"error": {"code": "0x1", "message": "busy"}}, id="error"),
+        pytest.param({"MARK-7k": 1, "error": {"code": "MARK-7e", "message": "MARK-7f"}}, id="marked"),
+    ],
+)
+def test_second_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str, answer: int | str | dict[str, object]) -> None:
+    first_rows = [{"fullname": "Ada"}, {"fullname": "Grace"}]
+    first: dict[str, object] = {"value": first_rows}
     if query == "entity":
         first["@odata.nextLink"] = f"{DATAVERSE_OPTIONS['environment_url']}{_CONTACTS}?page=2"
     else:
         first["@Microsoft.Dynamics.CRM.morerecords"] = True
         first["@Microsoft.Dynamics.CRM.fetchxmlpagingcookie"] = _fetchxml_paging_annotation("<cookie/>")
     last = [{"fullname": "Lin"}] if answer == "last_row" else []
+    if isinstance(answer, int):
+        response = httpx.Response(answer)
+    else:
+        response = httpx.Response(200, json=answer if isinstance(answer, dict) else {"value": last})
     transport = MockTransport(
         [
             httpx.Response(200, json={"LogicalName": "contact", "EntitySetName": "contacts"}),
             httpx.Response(200, json=first),
-            httpx.Response(answer) if isinstance(answer, int) else httpx.Response(200, json={"value": last}),
+            response,
         ]
     )
     _offline(monkeypatch, transport)
@@ -82,16 +123,25 @@ def test_second_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
         assert page_two.url.params["page"] == "2"
     else:
         assert ET.fromstring(page_two.url.params["fetchXml"]).attrib["page"] == "2"
-    status = _recorded(tmp_path)[1]
-    if isinstance(answer, int):
+    run_id, status, _ = _recorded(tmp_path)
+    output = tmp_path / "contacts.jsonl"
+    if not isinstance(answer, str):
         assert result.exit_code != 0, result.output
         assert status == "failed"
-        assert f"HTTP {answer} with no body" in result.stderr
+        if isinstance(answer, int):
+            assert f"HTTP {answer} with no body" in result.stderr
+        else:
+            assert "page 2 returned HTTP 200 without a 'value' array" in result.stderr
+        assert "MARK-7" not in result.stdout and "MARK-7" not in result.stderr
+        _assert_refused_page(tmp_path, run_id, response.status_code)
+        if output.exists():
+            written = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+            assert written == first_rows[: len(written)]
     else:
         assert result.exit_code == 0, result.output
         assert status == "completed"
-        lines = (tmp_path / "contacts.jsonl").read_text(encoding="utf-8").splitlines()
-        assert [json.loads(line) for line in lines] == [{"fullname": "Ada"}, {"fullname": "Grace"}, *last]
+        lines = output.read_text(encoding="utf-8").splitlines()
+        assert [json.loads(line) for line in lines] == [*first_rows, *last]
 
 
 def test_empty_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

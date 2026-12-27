@@ -971,7 +971,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b806ae07107a986a"
+    source_file_hash: str | None = "sha256:9e7ac9245afda5ef"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1385,12 +1385,13 @@ class AWSS3Source(BaseSource):
         # decode error aborted the whole read-ahead chunk.
         encoding = self._json_options.encoding
         head = handle.read(4)
-        line_codec = line_byte_codec_from_head(head, decoding_codec(encoding))
+        read_encoding = decoding_codec(encoding, head)
+        line_codec = line_byte_codec_from_head(head, read_encoding)
         ends_in_half_a_character = handle.seek(0, io.SEEK_END) % code_unit_bytes(line_codec.codec) != 0
         handle.seek(0)
         stream = io.TextIOWrapper(
             handle,
-            encoding=decoding_codec(self._json_options.encoding),
+            encoding=read_encoding,
             errors=BYTE_ESCAPE_ERRORS,
             newline="",
         )

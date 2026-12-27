@@ -909,6 +909,7 @@ class DataverseClient:
         json_body: dict[str, object] | None = None,
         extra_headers: dict[str, str] | None = None,
         before_send: Callable[[], None] | None = None,
+        page_number: int | None = None,
     ) -> DataversePageResponse:
         """Execute and validate one Dataverse GET or PATCH, including a retry after a throttle."""
         if self._before_request is not None:
@@ -1068,6 +1069,16 @@ class DataverseClient:
                         request_headers=fingerprinted,
                     )
             rows = value
+        elif page_number is not None:
+            raise DataverseClientError(
+                f"Dataverse page {page_number} returned HTTP {response.status_code} without a 'value' array",
+                retryable=False,
+                status_code=response.status_code,
+                latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
+                request_url=url,
+                request_headers=fingerprinted,
+            )
         else:
             # Single record response (e.g., PATCH upsert returns the record)
             rows = [parsed]
@@ -1152,7 +1163,7 @@ class DataverseClient:
         )
 
     def get_page(
-        self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None] | None = None
+        self, url: str, *, annotations: tuple[str, ...] = (), before_send: Callable[[], None] | None = None, page_number: int | None = None
     ) -> DataversePageResponse:
         """Fetch a single page of data from Dataverse.
 
@@ -1160,6 +1171,7 @@ class DataverseClient:
             url: Full URL to fetch
             annotations: Instance annotations to request via the Prefer header
             before_send: Member authority check on each GET, including retries
+            page_number: One-based for collection reads, absent for individual lookups
 
         Returns:
             DataversePageResponse with validated page data
@@ -1169,7 +1181,7 @@ class DataverseClient:
         """
         extra_headers = _include_annotations_headers(annotations)
         return self._send_with_throttle_retry(
-            lambda: self._execute_request("GET", url, extra_headers=extra_headers, before_send=before_send)
+            lambda: self._execute_request("GET", url, extra_headers=extra_headers, before_send=before_send, page_number=page_number)
         )
 
     def upsert(self, url: str, body: dict[str, object], *, before_send: Callable[[], None] | None = None) -> DataversePageResponse:
@@ -1209,9 +1221,10 @@ class DataverseClient:
         """
         url = initial_url
         consecutive_empty = 0
+        current_page = 1
 
         while True:
-            page = self.get_page(url, annotations=annotations)
+            page = self.get_page(url, annotations=annotations, page_number=current_page)
             yield page
 
             # Empty-page guard
@@ -1252,6 +1265,7 @@ class DataverseClient:
                 )
 
             url = page.next_link
+            current_page += 1
 
     def paginate_fetchxml(
         self,
@@ -1296,15 +1310,15 @@ class DataverseClient:
             )
 
         current_page = 1
-        extra_headers = _include_annotations_headers(_FETCHXML_PAGING_ANNOTATIONS + annotations)
+        page_annotations = _FETCHXML_PAGING_ANNOTATIONS + annotations
 
-        def fetch_current() -> DataversePageResponse:
+        def fetch_current(page_number: int) -> DataversePageResponse:
             encoded_xml = urllib.parse.quote(ET.tostring(root, encoding="unicode"))
             url = f"{self._environment_url}/api/data/{self._api_version}/{entity_set_name}?fetchXml={encoded_xml}"
-            return self._send_with_throttle_retry(lambda: self._execute_request("GET", url, extra_headers=extra_headers))
+            return self.get_page(url, annotations=page_annotations, page_number=page_number)
 
         while True:
-            page = fetch_current()
+            page = fetch_current(current_page)
             yield page
 
             # Check if more records exist. Per the Dataverse Web API contract
@@ -1334,7 +1348,7 @@ class DataverseClient:
                 # annotations were withheld; no rows means the end of results.
                 if current_page == 1 and _fetchxml_page_one_may_be_truncated(root, len(page.rows)):
                     root.set("page", "2")
-                    probe = fetch_current()
+                    probe = fetch_current(2)
                     if probe.rows:
                         raise DataverseClientError(
                             "FetchXML pagination: paging annotations not honoured; refusing to truncate. "

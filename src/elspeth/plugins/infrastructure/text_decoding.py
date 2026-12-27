@@ -18,20 +18,27 @@ from __future__ import annotations
 import codecs
 import io
 import re
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from typing import BinaryIO
 from unicodedata import category
 
 
-def decoding_codec(encoding: str) -> str:
+def decoding_codec(encoding: str, head: bytes = b"") -> str:
     """Return the codec to decode external bytes configured as ``encoding``.
 
-    UTF-8 decodes as ``utf-8-sig`` (strips one leading BOM); every other codec
-    is returned unchanged (the UTF-16/UTF-32 codecs already consume their BOM).
+    UTF-8 decodes as ``utf-8-sig``. For an explicit byte order, let the
+    generic decoder consume a mark only when it agrees with that order.
     """
-    return "utf-8-sig" if codecs.lookup(encoding).name == "utf-8" else encoding
+    name = codecs.lookup(encoding).name
+    if name == "utf-8":
+        return "utf-8-sig"
+    if name in _FIXED_ORDERS:
+        mark, family = _FIXED_ORDERS[name]
+        if head.startswith(mark):
+            return family
+    return encoding
 
 
 BYTE_ESCAPE_ERRORS = "elspeth.source_byte_escape"
@@ -82,6 +89,7 @@ _BOM_ORDERS: dict[str, tuple[tuple[bytes, str], ...]] = {
     "utf-8-sig": ((codecs.BOM_UTF8, "utf-8"),),
 }
 _NO_BOM_FALLBACK = {"utf-16": "utf-16-le", "utf-32": "utf-32-le", "utf-8-sig": "utf-8"}
+_FIXED_ORDERS = {fixed: (mark, family) for family, orders in _BOM_ORDERS.items() for mark, fixed in orders}
 
 
 def line_byte_codec_from_head(head: bytes, read_encoding: str) -> LineByteCodec:
@@ -95,6 +103,20 @@ def line_byte_codec_from_head(head: bytes, read_encoding: str) -> LineByteCodec:
     return LineByteCodec(codec=_NO_BOM_FALLBACK[name], first_line_prefix=b"")
 
 
+def copy_for_append(baseline: Iterator[bytes], encoding: str) -> Generator[bytes, None, codecs.IncrementalEncoder]:
+    """Copy the existing bytes and return an encoder in their byte order."""
+    first = next(baseline, b"")
+    if not first:
+        return codecs.getincrementalencoder(encoding)()
+    line_codec = line_byte_codec_from_head(first[:4], decoding_codec(encoding, first))
+    encoder = codecs.getincrementalencoder(line_codec.codec)()
+    # ISO-2022 may need to switch back to ASCII after the last cell.
+    encoder.setstate(0)
+    yield first
+    yield from baseline
+    return encoder
+
+
 def line_byte_codec(stream: io.TextIOWrapper, read_encoding: str) -> LineByteCodec:
     """Derive a reconstruction codec from the first bytes of a stream from which nothing was read yet.
 
@@ -103,7 +125,11 @@ def line_byte_codec(stream: io.TextIOWrapper, read_encoding: str) -> LineByteCod
     """
     buffer = stream.buffer
     assert isinstance(buffer, io.BufferedReader)
-    return line_byte_codec_from_head(buffer.peek(4)[:4], read_encoding)
+    head = buffer.peek(4)[:4]
+    codec = decoding_codec(read_encoding, head)
+    if codec != read_encoding:
+        stream.reconfigure(encoding=codec, errors=stream.errors)
+    return line_byte_codec_from_head(head, codec)
 
 
 def escaped_line_to_bytes(value: str, line_codec: LineByteCodec, *, line_number: int) -> bytes:
@@ -205,12 +231,11 @@ class EscapedTextPieces(Iterator[str]):
 
     def __init__(self, raw: BinaryIO, encoding: str) -> None:
         self._raw = raw
-        self._read_encoding = decoding_codec(encoding)
-        self._decoder = _escaping_decoder(self._read_encoding)
-        self._started = False
+        self._encoding = encoding
+        self._decoder: codecs.IncrementalDecoder | None = None
         self._finished = False
         self._size = 0
-        self.line_codec = LineByteCodec(codec=self._read_encoding, first_line_prefix=b"")
+        self.line_codec = LineByteCodec(codec=encoding, first_line_prefix=b"")
 
     @property
     def ends_in_half_a_character(self) -> bool:
@@ -221,9 +246,10 @@ class EscapedTextPieces(Iterator[str]):
         if self._finished:
             raise StopIteration
         chunk = self._raw.read(DECODE_CHUNK_BYTES)
-        if not self._started:
-            self._started = True
-            self.line_codec = line_byte_codec_from_head(chunk, self._read_encoding)
+        if self._decoder is None:
+            read_encoding = decoding_codec(self._encoding, chunk)
+            self._decoder = _escaping_decoder(read_encoding)
+            self.line_codec = line_byte_codec_from_head(chunk, read_encoding)
         self._size += len(chunk)
         self._finished = chunk == b""
         text = self._decoder.decode(chunk, final=self._finished)

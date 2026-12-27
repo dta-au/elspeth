@@ -41,8 +41,7 @@ class _InputWatch:
 class CSVRecordReader(Iterator[list[str]]):
     """Read strict CSV without escape characters or initial-space stripping.
 
-    Azure historically reads StringIO with LF framing. Local and S3 streams use
-    universal line boundaries with untranslated terminators. S3 sets its own
+    All sources use universal line boundaries with untranslated terminators. S3 sets its own
     smaller ``max_record_chars``. ``raw_record`` is the exact text of the
     record just read, the evidence for its undecodable bytes.
     """
@@ -52,11 +51,9 @@ class CSVRecordReader(Iterator[list[str]]):
         pieces: Iterable[str],
         *,
         delimiter: str,
-        lf_only: bool = False,
         max_record_chars: int = MAX_RECORD_CHARS,
     ) -> None:
         self.delimiter = delimiter
-        self._lf_only = lf_only
         self._max_record_chars = max_record_chars
         self._skip_lf = False
         self.line_num = 0
@@ -90,7 +87,7 @@ class CSVRecordReader(Iterator[list[str]]):
                         continue
                 if new_line and not (previous_cr and token == "\n"):
                     self.line_num += 1
-                previous_cr = token == "\r" and not self._lf_only
+                previous_cr = token == "\r"
                 new_line = previous_cr or token == "\n"
                 yield token
         except UnicodeDecodeError:
@@ -149,16 +146,7 @@ class CSVRecordReader(Iterator[list[str]]):
         collecting = not skip
         state = "start"
         for token in self._scan():
-            if state == "after_cr":
-                if token == "\r":
-                    continue
-                if token != "\n":
-                    raise csv.Error("new-line character seen in unquoted field - do you need to open the file with newline=''?")
-                break
             if state != "quoted" and token in ("\r", "\n"):
-                if token == "\r" and self._lf_only:
-                    state = "after_cr"
-                    continue
                 if token == "\r":
                     self._skip_lf = True
                 break
@@ -211,7 +199,7 @@ class CSVRecordReader(Iterator[list[str]]):
             self.at_end = True
             if state == "quoted":
                 raise CSVOpenQuoteError(f"the quoted field in the record that starts at line {self.start_line} is never closed")
-            if not size and state != "after_cr":
+            if not size:
                 return None
 
         if skip:

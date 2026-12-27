@@ -1011,6 +1011,76 @@ def test_empty_second_get_refused(client: DataverseClient, transport: MockTransp
         assert ("paging-cookie" in fetch.attrib) == (paging == "fetchxml")
 
 
+@pytest.mark.parametrize(("paging", "number"), [("odata", 1), ("odata", 2), ("fetchxml", 1), ("fetchxml", 2), ("probe", 2)])
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({}, id="empty"),
+        pytest.param({"@odata.context": "x"}, id="context"),
+        pytest.param({"error": {"code": "0x1", "message": "busy"}}, id="error"),
+        pytest.param({"MARK-7k": 1, "error": {"code": "MARK-7e", "message": "MARK-7f"}}, id="marked"),
+    ],
+)
+def test_page_without_value(
+    client: DataverseClient, transport: MockTransport, monkeypatch: pytest.MonkeyPatch, paging: str, number: int, body: dict[str, object]
+) -> None:
+    url = f"{ENV_URL}/api/data/v9.2/contacts"
+    monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=lambda: None))
+    first: dict[str, object] = {"value": [{"id": 1}]}
+    if paging == "odata":
+        first["@odata.nextLink"] = f"{url}?page=2"
+        pages = client.paginate_odata(url, annotations=("OData.Community.Display.V1.FormattedValue",))
+    else:
+        if paging == "fetchxml":
+            first["@Microsoft.Dynamics.CRM.morerecords"] = True
+            first["@Microsoft.Dynamics.CRM.fetchxmlpagingcookie"] = _fetchxml_paging_annotation("<cookie/>")
+        pages = client.paginate_fetchxml("contacts", '<fetch count="1"><entity name="contact"/></fetch>')
+    if number == 2:
+        transport.add_response(_make_json_response(first))
+        assert list(next(pages).rows) == [{"id": 1}]
+    transport.add_response(_make_json_response(body))
+
+    with member_call_timing() as measurements, pytest.raises(DataverseClientError) as raised:
+        next(pages)
+    error = raised.value
+    assert error.retryable is False
+    assert error.error_category == "protocol_error"
+    assert error.status_code == 200
+    assert f"page {number} returned HTTP 200 without a 'value' array" in str(error)
+    for marker in ("MARK-7k", "MARK-7e", "MARK-7f"):
+        assert marker not in str(error) and marker not in repr(error.args)
+    assert error.latency_ms is not None and error.limiter_wait_ms is not None
+    assert measurements.total == MemberCallTiming(error.latency_ms, error.limiter_wait_ms, (200,))
+    assert [request.method for request in transport.requests] == ["GET"] * number
+    request = transport.requests[-1]
+    assert error.request_url == ENV_URL + request.url.raw_path.decode("ascii")
+    assert error.request_headers == fingerprint_headers({**client.get_auth_headers(), "Prefer": request.headers["Prefer"]})
+    if paging == "probe":
+        fetch = ET.fromstring(request.url.params["fetchXml"])
+        assert fetch.attrib["page"] == "2" and "paging-cookie" not in fetch.attrib
+
+
+def test_missing_value_stops_before_next_link(client: DataverseClient, transport: MockTransport) -> None:
+    url = f"{ENV_URL}/api/data/v9.2/contacts"
+    transport.add_response(_make_json_response({"@odata.nextLink": f"{url}?page=2"}))
+    transport.add_response(_make_json_response({"value": []}))
+    with pytest.raises(DataverseClientError, match=r"page 1.*without a 'value' array"):
+        list(client.paginate_odata(url))
+    assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("paging", ["odata", "fetchxml"])
+@pytest.mark.parametrize("rows", [[], [{}]], ids=["empty-page", "empty-row"])
+def test_page_preserves_rows(client: DataverseClient, transport: MockTransport, paging: str, rows: list[dict[str, object]]) -> None:
+    transport.add_response(_make_json_response({"value": rows}))
+    if paging == "odata":
+        pages = client.paginate_odata(f"{ENV_URL}/api/data/v9.2/contacts")
+    else:
+        pages = client.paginate_fetchxml("contacts", '<fetch count="2"><entity name="contact"/></fetch>')
+    (page,) = pages
+    assert list(page.rows) == rows
+
+
 class TestPaginateFetchxml:
     """FetchXML paging cookie injection via ElementTree."""
 

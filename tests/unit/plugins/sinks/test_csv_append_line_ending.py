@@ -276,6 +276,29 @@ def test_append_keeps_byte_order_when_writing_header(tmp_path: Path, encoding: s
     _assert_published_csv(path, plan, expected.encode(byte_codec))
 
 
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+@pytest.mark.parametrize("widen", [False, True], ids=["append", "widen"])
+def test_append_with_explicit_byte_order_reads_and_keeps_one_mark(tmp_path: Path, encoding: str, widen: bool) -> None:
+    path = tmp_path / "out.csv"
+    path.write_bytes('\ufeff"id",name\n0,z'.encode(encoding))
+    sink = _append_sink(path, encoding=encoding)
+    member = replace(_member(0, _fallback(id="1", name="a")), primary_effect_id="e" * 64) if widen else _FIRST
+    plan = _append_plan(sink, member)
+    sink.commit_effect(plan, _CTX)
+
+    text = path.read_bytes().decode(encoding)
+    assert text.startswith("\ufeff")
+    rows = list(csv.reader(io.StringIO(text.removeprefix("\ufeff"), newline=""), strict=True))
+    if widen:
+        assert rows == [
+            ["id", "name", "__diversion_reason", "__diverted_from", "__diversion_timestamp"],
+            ["0", "z", "", "", ""],
+            ["1", "a", "r", "out", "t"],
+        ]
+    else:
+        assert rows == [["id", "name"], ["0", "z"], ["1", "a"]]
+
+
 def test_append_after_shifted_iso2022_jp_cell(tmp_path: Path) -> None:
     path = tmp_path / "out.csv"
     # The last cell ends in Japanese mode without switching back to ASCII.
@@ -315,12 +338,13 @@ def test_write_replaces_file_without_inheriting_utf8_mark(tmp_path: Path) -> Non
     _assert_published_csv(path, plan, b"id,name\r\n1,a\r\n")
 
 
-def test_append_refuses_open_header_after_utf8_mark(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+def test_append_refuses_open_header_after_mark(tmp_path: Path, encoding: str) -> None:
     path = tmp_path / "out.csv"
-    before = codecs.BOM_UTF8 + b'"id,name\n0,z\n'
+    before = '\ufeff"id,name\n0,z\n'.encode(encoding)
     path.write_bytes(before)
     with pytest.raises(ValueError, match="the file ends inside a quoted cell"):
-        _append_plan(_append_sink(path))
+        _append_plan(_append_sink(path, encoding=encoding))
     assert path.read_bytes() == before
 
 
@@ -374,6 +398,28 @@ def test_append_refuses_open_cell_before_staging(tmp_path: Path, monkeypatch: py
     assert str(exc.value) == message + " Close the quoted cell or move the file away, then start a new run."
     assert path.read_bytes() == before
     assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    "before,reason",
+    [(b'id,name\n0,"unfinished', "quoted cell"), (b"id,name\n0,z,extra\n", "more cells")],
+)
+def test_widening_refusal_names_output(tmp_path: Path, before: bytes, reason: str) -> None:
+    path = tmp_path / "out.csv"
+    path.write_bytes(before)
+    with (
+        pytest.raises(ValueError, match=rf"{_CTX.sink_node_id}.*{reason}"),
+        csv_sink._widened_records(path, encoding="utf-8", delimiter=",", added=["new"], sink_node_id=_CTX.sink_node_id) as (_, records),
+    ):
+        list(records)
+
+
+def test_header_refusal_names_output(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    path.write_bytes(b"id,wrong\n0,z\n")
+    sink = CSVSink({"path": str(path), "mode": "append", "schema": {"mode": "fixed", "fields": ["id: int", "name: str"]}})
+    with pytest.raises(ValueError, match=rf"{_CTX.sink_node_id}.*headers"):
+        _append_plan(sink)
 
 
 def test_append_after_diverted_batch(tmp_path: Path) -> None:

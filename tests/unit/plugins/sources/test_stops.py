@@ -91,6 +91,25 @@ _STRAY = b"Z"
 
 _NO_MARK = "CSV without a byte-order mark"
 
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+@pytest.mark.parametrize("plugin", PLUGINS)
+def test_explicit_byte_order_consumes_one_leading_mark(tmp_path: Path, plugin: str, encoding: str) -> None:
+    csv = _read(tmp_path, plugin, '\ufeff"first,name",id\nAda,1\n'.encode(encoding), encoding=encoding)
+    assert [row.row for row in csv.rows()] == [{"first_name": "Ada", "id": "1"}]
+    lines = _read(tmp_path, plugin, '\ufeff{"id":"\ufeff1"}\n'.encode(encoding), "jsonl", encoding=encoding)
+    assert [row.row for row in lines.rows()] == [{"id": "\ufeff1"}]
+    if plugin == "local":
+        text = _read(tmp_path, plugin, "\ufeff\ufeffone\n\ufefftwo\n".encode(encoding), "text", encoding=encoding)
+        assert [row.row for row in text.rows()] == [{"v": "\ufeffone"}, {"v": "\ufefftwo"}]
+
+
+def test_azure_csv_accepts_carriage_returns_between_records(tmp_path: Path) -> None:
+    source = _read(tmp_path, "azure_blob", b'id,name\r1,"a\rb"\r2,c\r')
+    assert [row.row for row in source.rows()] == [{"id": "1", "name": "a\rb"}, {"id": "2", "name": "c"}]
+    assert source.errors == []
+
+
 # name: (format, content, options, good rows before the stop, what the reason names)
 _STOPS: dict[str, tuple[str, bytes, dict[str, Any], int, str]] = {
     "open quote": ("csv", (_GOOD + '3,"c\n4,d\n').encode(), {}, 2, "starts at line 4 is never closed"),
