@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from elspeth.contracts.literal_values import literal_values
 from elspeth.plugins.sources.json_source import JSONSourceConfig
-from elspeth.web.composer.source_rebind_fit import DamagedDocument, json_format_misfit
+from elspeth.web.composer.source_rebind_fit import DamagedDocument, JsonFormatMisfit, json_format_misfit
+from elspeth.web.composer.tools.sources import _JSON_MISFIT_TEXTS
 from tests.helpers.source_check_run import validate_and_run
 
 _LINES = b'{"id":1}\n{"id":2}\n'
@@ -72,3 +74,7 @@ async def test_the_refused_format_loses_records_in_its_run(
     )
     assert outcome.validation["is_valid"] is True
     assert outcome.values("rows", "id") == delivered
+
+
+def test_each_json_misfit_has_a_text() -> None:
+    assert set(_JSON_MISFIT_TEXTS) == set(literal_values(JsonFormatMisfit))
