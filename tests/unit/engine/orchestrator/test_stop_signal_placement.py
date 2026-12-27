@@ -173,6 +173,8 @@ def test_a_signal_that_arrives_inside_the_wait_on_the_stop_event_stops_the_run(r
     assert (ended.returncode, ended.stdout.strip()) == (0, "sent=True stopped=True cause=HOST"), ended.stderr[-3000:]
 
 
+# On a busy host the second signal can fall into the exchange of the handlers, where the interpreter drops it.
+@pytest.mark.timing_sensitive
 @pytest.mark.parametrize("first", ["SIGTERM", "SIGINT"])
 def test_a_second_interrupt_while_the_event_is_being_set_interrupts_the_process(first: str) -> None:
     """The first signal has been taken, so the second has its ordinary effect: an interrupt."""
@@ -189,6 +191,8 @@ def test_a_second_interrupt_while_the_main_thread_takes_the_events_lock_still_en
     assert (ended.returncode, ended.stdout.strip()) == (0, "sent=True interrupted=True"), ended.stderr[-3000:]
 
 
+# On a busy host the second signal can fall into the exchange of the handlers, where the interpreter drops it.
+@pytest.mark.timing_sensitive
 @pytest.mark.parametrize("first", ["SIGTERM", "SIGINT"])
 def test_a_second_termination_signal_while_the_event_is_being_set_ends_the_process(first: str) -> None:
     """The first signal has been taken, so the second has its ordinary effect: the process ends at once."""
