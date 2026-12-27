@@ -1156,7 +1156,13 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # full history (1aa8f764... -> f3067668..., measured by the production harness;
 # with both former digests put back the former history holds). Nothing else in
 # the registry changes. Previous registry pin fee1f86b...
-EXPECTED_CASE_REGISTRY_SHA256 = "7af5340371621ea51b9d58c2da0b7e763880dceab8372ac45aa97bb0b9180249"
+# An output records the kind of its refusal: "output_rejected" joins the three
+# failed states of the case whose one terminal fails. Four plugin digests move
+# (JSON output, passthrough, value_transform, json_explode), and with them the
+# reopen-resume full history (500cae10... -> 4d20c7a8..., measured by the
+# production harness; with the four former digests put back the former history
+# holds). Previous registry pin 7af53403...
+EXPECTED_CASE_REGISTRY_SHA256 = "30e631c02e0ff54929ab4d0e68292f55ec00dede6a95214c8828fb4aa2cc1808"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

@@ -607,6 +607,13 @@ or an image.
   where the source's `on_validation_failure` says. If that leaves no row, the run ends with exit code 0 and an empty
   output. A script that relied on exit code 4 must read `discarded_by_source` in the `run_completed` event, or check the
   output that takes the rejected rows.
+- A row without a field that a step's own `guaranteed_fields` promises no longer ends `elspeth run` with exit code 4. The
+  row goes where the step's `on_error` says, and the run ends with exit code 1. If no row got through and `on_error` names an
+  output, it ends with exit code 2. Set `on_error` to an output if such rows must be kept. A collector that released such a
+  group, with exit code 0, now fails the group: exit code 1, or 2 if no other row got through.
+- A value that an expression makes may be at most 4,194,304 characters or items longer than the longest value it is made from,
+  and a product of whole numbers may have at most 4,300 digits. Otherwise the row goes where `on_error` says. This includes
+  joining two texts that are both longer than that. Keep such parts in separate fields.
 - A `text` or `blob_rows` source whose schema names a guaranteed or required field that the source does not have is
   refused by `elspeth validate` and before a run. Remove the field from the schema.
 - The plugin hash of every source except `null` changed. Runs admitted before the change refuse to resume.
@@ -905,6 +912,13 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   a batch and that its `on_error` output refused. They still leave out a row that failed at a gate.
 - A row that lacks one of a source's `guaranteed_fields` no longer ends the run: only that row is rejected, and it goes where
   `on_validation_failure` says. A `text` or `blob_rows` source with a guarantee that no row can meet is refused before the run.
+- A row that reaches a step without a field that the step's own `schema` promises (`guaranteed_fields`) no longer ends the
+  run. It fails at that step with reason `missing_field` and goes where `on_error` says. If the step declares all the fields
+  it can add and cannot supply the missing field, it makes no service call for that row. The same routing applies to a document whose
+  header names a column that the `mode: fixed` schema of `blob_csv_expand` does not name (reason `contract_violation`). In an
+  aggregation the whole batch goes to `on_error`, as for a value of a wrong type. A collector used to release such a group;
+  now the group fails. A step that loses a field it received, or does not write its own, still ends the run; so does an
+  aggregation.
 - With PostgreSQL and the `psycopg2` driver (an audit database URL that begins with `postgresql://` or `postgresql+psycopg2://`),
   a run no longer fails when one output takes more than 1,000 rows in one write. It ended with exit code 4 before that write
   reached the output, and so did its resume. The `psycopg` driver was not affected.

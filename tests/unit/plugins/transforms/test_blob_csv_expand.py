@@ -295,6 +295,16 @@ def test_blob_csv_expand_field_arm_parses_inline_csv_text() -> None:
     assert result.reason is None
 
 
+def test_blob_csv_expand_declares_a_column_as_text_and_the_row_index_as_a_whole_number() -> None:
+    for with_index in (True, False):
+        transform = _build_field_transform(include_row_index=with_index)
+        text = "city\nHobart\n" if with_index else "csv_row_index\nx\n"
+        result = transform.process(make_pipeline_row({"url": "u", "content": text}), make_context())
+        assert result.status == "success" and result.rows is not None
+        types = {field.normalized_name: (field.python_type, field.source) for field in result.rows[0].contract.fields}
+        assert types["csv_row_index"] == (int if with_index else str, "declared")
+
+
 def test_blob_csv_expand_both_arms_emit_identical_rows_from_identical_csv() -> None:
     """The strongest available proof that the two arms share one parser."""
     body = CSV_TEXT.encode("utf-8")

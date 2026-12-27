@@ -363,9 +363,10 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     # "Optional output field for ..." per their own config descriptions.
     output_naming_config_keys = frozenset({"text_field", "page_count_field", "metadata_field", "result_field"})
     name = "aws_textract_document_analysis"
+    declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:0f9414a9114236bb"
+    source_file_hash: str | None = "sha256:0d2d16188d950615"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED

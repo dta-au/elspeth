@@ -210,9 +210,10 @@ class BlobTextExpand(BaseTransform, TimeBoundedCall):
     # other two name emitted columns.
     output_naming_config_keys = frozenset({"output_field", "index_field"})
     name = "blob_text_expand"
+    declares_all_new_fields = True
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:599f714f78890741"
+    source_file_hash: str | None = "sha256:77afbffe5c887d2e"
     config_model = BlobTextExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a plain-text blob and you need "

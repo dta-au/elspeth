@@ -132,6 +132,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
     """
 
     name = "azure_content_safety"
+    declares_all_new_fields = True
     web_config_authority = WebConfigAuthority.USER_CONFIGURABLE_WITH_POLICY
     policy_capabilities = frozenset(
         {
@@ -165,7 +166,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1ee1ba28cbb8697c"
+    source_file_hash: str | None = "sha256:f3c6ac1525feb24f"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")

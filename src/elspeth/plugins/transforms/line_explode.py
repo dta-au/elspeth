@@ -342,9 +342,10 @@ class LineExplode(BaseTransform, TimeBoundedCall):
     # source_field is the INPUT column being split; the other two are emitted.
     output_naming_config_keys = frozenset({"output_field", "index_field"})
     name = "line_explode"
+    declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:598d305dd948b1af"
+    source_file_hash: str | None = "sha256:883188f724f5b6a8"
     config_model = LineExplodeConfig
     usage_when_to_use: str = (
         "Use to split one newline-framed text field into rows while preserving the rest of the input "

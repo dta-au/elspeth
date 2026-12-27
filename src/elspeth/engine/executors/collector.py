@@ -1272,7 +1272,7 @@ class CollectorExecutor:
                         )
                     # Postflight, before the rows are released downstream — the
                     # other half of the aggregation parity restored here.
-                    validate_success_outputs(transform, result, node_kind="Collector")
+                    validate_success_outputs(transform, result, node_kind="Collector", input_rows=pipeline_rows, one_row_per_input=False)
                     if self.is_nested_closer(node_id):
                         count = 1 if result.row is not None else len(result.rows or ())
                         if count != 1:
