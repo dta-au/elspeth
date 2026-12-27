@@ -33,6 +33,7 @@ Payload removal is available on local installations enrolled before first use.
 #### Before stopping 0.8.20
 
 If coming from 0.8.19 or earlier, follow the intervening upgrade notes first.
+Skip their steps for opening existing stores. This upgrade starts with new ones.
 Stop schedules and old purge jobs. Drain Web runs. With the original release
 and settings, preview any interrupted work.
 
@@ -45,6 +46,8 @@ and settings, preview any interrupted work.
 
 Leave unfinished work in the old store. Check for writes already made before
 starting a replacement run. Finish any replay or verification you need.
+Finish open Composer drafts. 0.8.20 does not export a draft with an open review
+card or a validation error.
 Export pipeline YAML and keep the input, prompt and lookup files it needs.
 
 Stop all clients. Keep a consistent backup of the old databases, payloads,
@@ -392,6 +395,11 @@ already running retries the pass. Start Web. For managed Web use
 `ready: true` from `GET /api/ready`. Before opening access, update
 clients from `/openapi.json` and check the [Web API changes](#web-api-changes).
 
+New stores hold no people or roles. Appoint the first administrator with
+`elspeth composer users bootstrap-admin` and admit everyone else again. Give
+people who build or run pipelines the role `user`. An administrator cannot
+hold that role as well, so use a second account.
+
 Keep a separate Web import copy of the YAML. Remove `checkpoint`,
 `collection_probes`, `commencement_gates`, `concurrency`, `depends_on`,
 `max_bound_region_depth`, `max_expand_group_width`, `rate_limit`, `retry`,
@@ -608,7 +616,8 @@ For the request and response formats see the
   between a missing prompt file and a common prompt returns 400
   `import_prompt_files_missing`. HTTP 400 also names a sink with
   `interpretation_requirements` or a component with an unregistered decision
-  term. Correct the YAML and import again.
+  term, and an `llm` step with a prompt that is neither text nor a prompt file.
+  Correct the YAML and import again.
 - A shared view or import returns 422 `shared_pipeline_name_not_text` or
   `shared_pipeline_unreadable` for a bad name or snapshot. Correct the
   original and share again. For execution errors
@@ -716,6 +725,7 @@ For the request and response formats see the
   `invalid_metadata_name`.
   MCP callers should check `isError`. Inspect inline prompt targets again
   after a change, checkout or restart. `change_substring` refuses file targets.
+  Composer MCP tools `list_sessions` and `delete_session` no longer return `state`.
 - Update filters to lower case for planner refusal codes and the tool codes
   `schema_validation`, `discovery_only`, `duplicate_resolved_interpretation`,
   `rate_cap_per_term`, `rate_cap_per_session_day`, `blob_quota_exceeded`,

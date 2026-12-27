@@ -99,7 +99,7 @@ SELECT NOT EXISTS (
 \gset
 \if :roles_safe
 \else
-  DO $$ BEGIN RAISE EXCEPTION 'compose_database_roles_unsafe: stop deployment and recreate the pre-release PostgreSQL volume with operator approval'; END $$;
+  DO $$ BEGIN RAISE EXCEPTION 'compose_database_roles_unsafe: stop deployment, keep this PostgreSQL volume unchanged and provision a separate new volume for a fresh installation'; END $$;
 \endif
 
 -- Legacy volumes gave the bootstrap superuser ownership. Do not migrate or
@@ -113,7 +113,7 @@ SELECT NOT EXISTS (
 \gset
 \if :databases_safe
 \else
-  DO $$ BEGIN RAISE EXCEPTION 'compose_database_legacy_owner: stop deployment and recreate the pre-release PostgreSQL volume with operator approval'; END $$;
+  DO $$ BEGIN RAISE EXCEPTION 'compose_database_legacy_owner: stop deployment, keep this PostgreSQL volume unchanged and provision a separate new volume for a fresh installation'; END $$;
 \endif
 
 -- Close admission before terminating backends so prior credentials cannot
@@ -258,7 +258,7 @@ SELECT NOT EXISTS (
 \gset
 \if :objects_safe
 \else
-  DO $$ BEGIN RAISE EXCEPTION 'compose_database_objects_unsafe: stop deployment and recreate the pre-release PostgreSQL volume with operator approval'; END $$;
+  DO $$ BEGIN RAISE EXCEPTION 'compose_database_objects_unsafe: stop deployment, keep this PostgreSQL volume unchanged and provision a separate new volume for a fresh installation'; END $$;
 \endif
 REVOKE ALL ON SCHEMA public FROM PUBLIC, elspeth_session_runtime, elspeth_landscape_runtime, elspeth_landscape_schema;
 GRANT USAGE ON SCHEMA public TO elspeth_session_runtime;
@@ -367,7 +367,7 @@ SELECT NOT EXISTS (
 \gset
 \if :objects_safe
 \else
-  DO $$ BEGIN RAISE EXCEPTION 'compose_database_objects_unsafe: stop deployment and recreate the pre-release PostgreSQL volume with operator approval'; END $$;
+  DO $$ BEGIN RAISE EXCEPTION 'compose_database_objects_unsafe: stop deployment, keep this PostgreSQL volume unchanged and provision a separate new volume for a fresh installation'; END $$;
 \endif
 REVOKE ALL ON SCHEMA public FROM PUBLIC, elspeth_session_runtime, elspeth_landscape_runtime, elspeth_session_schema;
 GRANT USAGE ON SCHEMA public TO elspeth_landscape_runtime;

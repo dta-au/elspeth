@@ -5,15 +5,18 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import ClassVar
 
 import pytest
 from sqlalchemy import update
 
 from elspeth.contracts.audit import SinkEffect
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.sink_effects import (
     RestrictedSinkEffectContext,
+    SinkEffectCommitResult,
     SinkEffectFinalizationResult,
     SinkEffectFinalizeRequest,
     SinkEffectInspection,
@@ -22,6 +25,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileResult,
     SinkEffectState,
+    check_publication_wait,
 )
 from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
@@ -828,6 +832,86 @@ def test_a_caller_without_authority_is_refused_in_the_wait_before_its_stop_count
         assert target.publication_count == 0
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "lost_while_waiting", "lost_on_acquisition", "published"])
+def test_file_lock_wait_checks_ownership_once_a_second_until_acquisition(outcome: str) -> None:
+    from tests.fixtures.landscape import make_factory, make_landscape_db
+
+    clock = MockClock()
+    stop = threading.Event()
+    checks: list[float] = []
+    target = DuplicateObservableTarget()
+    publisher = DuplicateObservableSink(target)
+    lost = False
+
+    class Deposed(RuntimeError):
+        pass
+
+    def guard() -> None:
+        checks.append(clock.monotonic())
+        if lost:
+            raise Deposed
+
+    class WaitingSink:
+        effect_call_type: ClassVar[CallType] = publisher.effect_call_type
+
+        def __init__(self) -> None:
+            self.inspect_effect = publisher.inspect_effect
+            self.prepare_effect = publisher.prepare_effect
+            self.reconcile_effect = publisher.reconcile_effect
+
+        def commit_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
+            nonlocal lost
+            checks.clear()  # Count only checks inside the publication wait.
+            check_publication_wait(acquired=False)
+            assert checks == [0]
+            lost = outcome == "lost_while_waiting"
+            if outcome == "stopped":
+                stop.set()
+            for tick in range(1, 100):
+                clock.set(tick / 100)
+                check_publication_wait(acquired=False)
+            assert checks == [0]
+            clock.set(1)
+            check_publication_wait(acquired=False)
+            assert checks == [0, 1]
+            if outcome == "stopped":  # Finished rows get five seconds after the stop.
+                clock.set(5.02)
+                check_publication_wait(acquired=False)
+                raise AssertionError("the wait must end here")
+            lost = outcome == "lost_on_acquisition"
+            check_publication_wait(acquired=True)
+            assert checks == [0, 1, 1, 1]  # Both sides of the lease refresh.
+            return publisher.commit_effect(plan, ctx)
+
+    with make_landscape_db() as db:
+        factory = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        request = _execution_request(run_id, sink_id, members)
+        coordinator = SinkEffectCoordinator(
+            factory=factory,
+            worker_id="publisher",
+            clock=clock,
+            check_coordination_latch=guard,
+            shutdown_event=stop,
+            make_shutdown_error=_shutdown_error,
+            coordination_token=leader_token_for(db, run_id),
+        )
+        if outcome == "published":
+            coordinator.execute(request, WaitingSink())
+            assert target.publication_count == 1
+        elif outcome == "stopped":
+            with pytest.raises(GracefulShutdownError):
+                coordinator.execute(request, WaitingSink())
+            assert clock.monotonic() == 5.02
+            assert checks == [0, 1, 5.02, 5.02]
+            assert target.publication_count == 0
+        else:
+            with pytest.raises(Deposed):
+                coordinator.execute(request, WaitingSink())
+            assert checks == ([0, 1] if outcome == "lost_while_waiting" else [0, 1, 1])
+            assert target.publication_count == 0
 
 
 def test_coordination_latch_is_rechecked_immediately_before_payload_and_adapter_effects(

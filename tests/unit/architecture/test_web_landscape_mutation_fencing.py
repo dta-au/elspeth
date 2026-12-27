@@ -11272,7 +11272,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     # After waiting for the lock it checks authority and makes another fenced lease renewal through the heartbeat
     # before publication. The reservation receiver and call are unchanged.
     # Reviewed: the shared shutdown reader starts the file lock grace period. Authority and fenced renewal calls are unchanged.
-    "SinkEffectCoordinator": "0c00e70da66223020fde01e73b00c17f065f543c87af71508e783fbbfd362d43",
+    # Reviewed: the wait for a local file lock checks the caller's ownership at most once a second. The checks around the
+    # lease refresh after the lock is taken are unchanged, and no reserve or publication use changed.
+    "SinkEffectCoordinator": "6a627a2e642d9bf1a1cdcfbc81e4326d3c1a268b2abd7ac0f7921e7df90e92b4",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (

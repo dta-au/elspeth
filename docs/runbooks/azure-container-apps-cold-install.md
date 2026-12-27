@@ -528,7 +528,8 @@ flat JSON object mapping Bicep parameter names to values, without an ARM
 
 The first administrator can be selected with
 `ELSPETH_WEB__SSO_ADMIN_SUBJECTS` (a JSON array of exact IdP subject IDs). It
-bootstraps at first login only while no active human administrator exists.
+bootstraps at login only if the Sessions store has never recorded a
+deployment-wide human administrator grant.
 Alternatively run `elspeth composer users bootstrap-admin PROVIDER SUBJECT
 --username USERNAME --note TEXT` from a configured runtime container after
 schema initialization. Neither mechanism grants an author/run workload role:
