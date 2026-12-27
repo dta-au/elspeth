@@ -930,6 +930,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A web address that needs a fingerprint when `ELSPETH_FINGERPRINT_KEY` is missing now fails only its row.
+- Stopping a Dataverse source during a throttle wait now interrupts the run.
 - A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
   source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
   holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or

@@ -154,6 +154,10 @@ class DataverseClientError(Exception):
         self.throttle_waits = throttle_waits
 
 
+class DataverseThrottleInterrupted(DataverseClientError):
+    """Shutdown ended the retry wait after a throttled HTTP response."""
+
+
 class DataverseLimiterRefusal(DataverseClientError):
     """Carry the unsent request and its wait to the plugin that owns the audit."""
 
@@ -765,7 +769,9 @@ class DataverseClient:
                 if self._shutdown_event is None:
                     time.sleep(wait)
                 elif self._shutdown_event.wait(timeout=wait):
-                    raise self._throttle_stop(exc, waits, "shutdown requested during throttle wait") from exc
+                    raise self._throttle_stop(
+                        exc, waits, "shutdown requested during throttle wait", error_type=DataverseThrottleInterrupted
+                    ) from exc
                 waits.append(wait)
                 if self._on_throttle is not None:
                     self._on_throttle(exc, wait)
@@ -776,9 +782,11 @@ class DataverseClient:
             return page
 
     @staticmethod
-    def _throttle_stop(exc: DataverseClientError, waits: list[float], why: str) -> DataverseClientError:
+    def _throttle_stop(
+        exc: DataverseClientError, waits: list[float], why: str, *, error_type: type[DataverseClientError] = DataverseClientError
+    ) -> DataverseClientError:
         """The still-retryable error that ends throttle retrying without another send."""
-        return DataverseClientError(
+        return error_type(
             f"{exc} — {why}",
             retryable=True,
             status_code=exc.status_code,

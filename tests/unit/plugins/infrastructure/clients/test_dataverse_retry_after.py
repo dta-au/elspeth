@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import threading
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
@@ -30,11 +31,13 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPipelineMembersInput,
     SinkEffectPrepareRequest,
 )
+from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClient,
     DataverseClientError,
     DataversePageResponse,
 )
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client
 from tests.fixtures.base_classes import inject_write_failure
 from tests.unit.plugins.infrastructure.clients.test_dataverse_client import (
     ENV_URL,
@@ -64,9 +67,8 @@ _SSRF_PATCH = "elspeth.plugins.infrastructure.clients.dataverse.validate_url_for
 class _RecordingShutdownEvent:
     """A never-set shutdown event that records each wait instead of sleeping."""
 
-    def __init__(self, *, fire: bool = False) -> None:
+    def __init__(self) -> None:
         self.waits: list[float] = []
-        self._fire = fire
 
     def is_set(self) -> bool:
         return False
@@ -74,7 +76,19 @@ class _RecordingShutdownEvent:
     def wait(self, timeout: float | None = None) -> bool:
         assert timeout is not None
         self.waits.append(timeout)
-        return self._fire
+        return False
+
+
+class _StopOnThrottle(MockTransport):
+    def __init__(self, responses: list[httpx.Response]) -> None:
+        super().__init__(responses)
+        self.stop = threading.Event()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        response = super().handle_request(request)
+        if response.status_code in (429, 503):
+            self.stop.set()
+        return response
 
 
 def _assert_throttle_api() -> None:
@@ -85,7 +99,7 @@ def _assert_throttle_api() -> None:
     assert "throttle_waits" in {f.name for f in dataclasses.fields(DataversePageResponse)}
 
 
-def _client(transport: MockTransport, event: _RecordingShutdownEvent, **kwargs: Any) -> DataverseClient:
+def _client(transport: MockTransport, event: _RecordingShutdownEvent | threading.Event, **kwargs: Any) -> DataverseClient:
     _assert_throttle_api()
     client = DataverseClient(
         environment_url=ENV_URL,
@@ -199,12 +213,13 @@ class TestClientHonoursRetryAfter:
         assert len(transport.requests) == 1
 
     def test_shutdown_during_wait_stops_retrying(self) -> None:
-        event = _RecordingShutdownEvent(fire=True)
         observed: list[float] = []
-        transport = MockTransport([_throttled(429, "5")])
-        with pytest.raises(DataverseClientError) as exc_info:
+        transport = _StopOnThrottle([_throttled(429, "5")])
+        event = transport.stop
+        with patch.object(event, "wait", wraps=event.wait) as wait_for_stop, pytest.raises(DataverseClientError) as exc_info:
             _client(transport, event, on_throttle=lambda _error, wait: observed.append(wait)).get_page(_URL)
-        assert event.waits == [5.0]
+        wait_for_stop.assert_called_once_with(timeout=5.0)
+        assert event.is_set()
         assert observed == []
         assert len(transport.requests) == 1
         assert exc_info.value.retryable is True
@@ -212,6 +227,65 @@ class TestClientHonoursRetryAfter:
 
 
 class TestSourceRecordsThrottledCalls:
+    @pytest.mark.parametrize("page", [False, True], ids=["metadata", "page"])
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_shutdown_interrupts_the_source_after_recording_the_call(self, page: bool, status: int) -> None:
+        from elspeth.plugins.sources.dataverse import DataverseSource
+
+        config = _base_config()
+        responses = []
+        if page:
+            next_link = f"{config['environment_url']}/api/data/v9.2/contacts?$skiptoken=1"
+            responses.append(_make_json_response({"LogicalName": "contact", "EntitySetName": "contacts"}))
+            responses.append(_make_json_response({"value": [{"contactid": "1"}], "@odata.nextLink": next_link}))
+        transport = _StopOnThrottle([*responses, _throttled(status, "3")])
+        source = DataverseSource(config)
+        with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
+            source.on_start(cast(Any, _LifecycleContextFake(shutdown_event=transport.stop)))
+        assert source._client is not None
+        source._client._client.close()
+        source._client._client = deadline_bound_client(transport=transport, timeout=30.0)
+        ctx = _SourceContextFake()
+        try:
+            rows = source.load(cast(Any, ctx))
+            if page:
+                assert next(rows).row == {"contactid": "1"}
+            with pytest.raises(SourceShutdownRequested):
+                next(rows)
+            assert source._load_state == "partial"
+        finally:
+            source.close()
+        assert transport.stop.is_set()
+        assert len(transport.requests) == ctx.record_call.call_count == (3 if page else 1)
+        assert ctx.record_call.call_args.kwargs["error"]["error_type"] == "DataverseThrottleInterrupted"
+        assert ctx.record_call.call_args.kwargs["error"]["status_code"] == status
+
+    @pytest.mark.parametrize("status", [429, 503])
+    def test_exhausted_throttle_budget_without_shutdown_fails_the_source(self, status: int) -> None:
+        from elspeth.plugins.sources.dataverse import DataverseSource
+
+        event = threading.Event()
+        source = DataverseSource(_base_config())
+        with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
+            source.on_start(cast(Any, _LifecycleContextFake(shutdown_event=event)))
+        transport = MockTransport([_throttled(status, "1"), _throttled(status, "1")])
+        assert source._client is not None
+        source._client._throttle_wait_budget = 1.0
+        source._client._client.close()
+        source._client._client = deadline_bound_client(transport=transport, timeout=30.0)
+        ctx = _SourceContextFake()
+        try:
+            with pytest.raises(DataverseClientError, match="budget") as raised:
+                list(source.load(cast(Any, ctx)))
+            assert raised.value.throttle_waits == (1.0,)
+            assert source._load_state == "failed"
+        finally:
+            source.close()
+        assert not event.is_set()
+        assert len(transport.requests) == ctx.record_call.call_count == 2
+        assert ctx.record_call.call_args.kwargs["error"]["error_type"] == "DataverseClientError"
+        assert ctx.record_call.call_args.kwargs["error"]["status_code"] == status
+
     @pytest.mark.parametrize("refuse_retry", [False, True])
     def test_throttled_metadata_call_is_recorded_with_its_wait(self, refuse_retry: bool) -> None:
         _assert_throttle_api()

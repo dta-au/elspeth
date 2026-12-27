@@ -32,6 +32,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.contracts.wire_visible_identity import (
     is_operator_required_placeholder_value,
     reject_operator_required_placeholder_value,
@@ -45,6 +46,7 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseHeaderRefusal,
     DataverseLimiterRefusal,
     DataversePageResponse,
+    DataverseThrottleInterrupted,
     dataverse_request_headers,
     validate_additional_domain,
 )
@@ -317,7 +319,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2f16adb6bcda2aef"
+    source_file_hash: str | None = "sha256:6af5b53cfdcbf5ae"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -944,6 +946,9 @@ class DataverseSource(BaseSource):
         self._load_state = "partial"
         try:
             yield from self._load_rows(ctx)
+        except DataverseThrottleInterrupted as exc:
+            # The HTTP error has been audited. Leave the source partially read.
+            raise SourceShutdownRequested("Shutdown during Dataverse throttle wait") from exc
         except DataverseLimiterRefusal as exc:
             # Metadata and page fetches have recorded the attempt by this point.
             self._load_state = "failed"
