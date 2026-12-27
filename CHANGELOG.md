@@ -113,6 +113,10 @@ or an image.
   refused otherwise.
 - **`keyword_filter` with `fields: all` also scans inside objects and lists, including the keys inside them.** The names
   of the fields themselves are not searched. Name the fields if you want to scan only some.
+- **ELSPETH refuses every text over 10,000 characters in `azure_content_safety` and `azure_prompt_shield` before any
+  call.** This includes plain texts and fields you name, and the row goes to its error route.
+- **With `fields: all`, these two also send the text inside objects and lists to Azure, including the keys.** Each such
+  field is one text and one call per row. A finding there, or more than 10,000 characters, fails the row.
 - **Give each output its own path.** Settings in which two outputs write to one
   file or object are refused before the run starts. Local outputs may share a
   path if each uses `append_or_create` or `auto_increment`; appending needs one

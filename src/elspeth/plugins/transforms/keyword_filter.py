@@ -13,7 +13,7 @@ from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms.safety_utils import get_fields_to_scan, value_text
+from elspeth.plugins.transforms.safety_utils import unscanned_value_warning, value_text
 from elspeth.plugins.transforms.safety_utils import validate_fields_not_empty as _validate_fields
 
 # ReDoS detection: patterns with nested quantifiers cause catastrophic backtracking
@@ -231,7 +231,7 @@ class KeywordFilter(BaseTransform):
     declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e670966fb61faf03"
+    source_file_hash: str | None = "sha256:a5a774b4a4475083"
     config_model = KeywordFilterConfig
     usage_when_to_use: str = (
         "Use for regex content screening when a pattern match must return an error for the node's "
@@ -343,7 +343,8 @@ class KeywordFilter(BaseTransform):
         if self._fields == "all":
             return self._process_whole_row(row)
 
-        for field_name in get_fields_to_scan(self._fields, row):
+        fields_to_scan = [self._fields] if isinstance(self._fields, str) else self._fields
+        for field_name in fields_to_scan:
             # Use PipelineRow access semantics so configured fields can be either
             # original names or normalized names from the contract.
             if field_name not in row:
@@ -380,16 +381,16 @@ class KeywordFilter(BaseTransform):
         """Scan all text of the row, each text by itself so that no pattern matches across two values."""
         warnings: list[str] = []
         for field_name in row:
-            texts, nested, unread_type = value_text(row[field_name])
-            for text in texts:
-                blocked = self._blocked(field_name, text, nested=nested)
+            collected = value_text(row[field_name])
+            for text in collected.texts:
+                blocked = self._blocked(field_name, text, nested=collected.nested)
                 if blocked is not None:
                     return blocked
             # Name what was not scanned, so the audit record does not read as
             # a whole-row verdict. The name and the type only, never the value.
-            if unread_type is not None:
-                place = "a value inside it" if nested else "its value"
-                warnings.append(f"field {field_name!r} not scanned: {place} is no text (actual_type={unread_type})")
+            warning = unscanned_value_warning(field_name, collected)
+            if warning is not None:
+                warnings.append(warning)
         return self._passed(row, warnings)
 
     def _blocked(self, field_name: str, text: str, *, nested: bool = False) -> TransformResult | None:

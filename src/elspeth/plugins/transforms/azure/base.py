@@ -54,7 +54,7 @@ from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
-from elspeth.plugins.transforms.safety_utils import get_fields_to_scan, unscanned_field_warnings
+from elspeth.plugins.transforms.safety_utils import unscanned_value_warning, value_text
 from elspeth.plugins.transforms.safety_utils import validate_fields_not_empty as _validate_fields
 
 logger = structlog.get_logger(__name__)
@@ -63,6 +63,9 @@ _CAPACITY_RETRY_INITIAL_DELAY_SECONDS = 0.05
 _CAPACITY_RETRY_MAX_DELAY_SECONDS = 1.0
 # The batch deadline excludes limiter admission and covers one final HTTP call.
 _AZURE_HTTP_TIMEOUT_SECONDS = 30.0
+# Content Safety API 2024-09-01 sets AnalyzeTextOptions.text to at most 10,000
+# Unicode code points; Prompt Shields publishes a 10K-character limit.
+MAX_AZURE_SAFETY_TEXT_CHARS = 10_000
 _AZURE_CONTENT_SAFETY_ENDPOINT_SUFFIXES = (
     ".cognitiveservices.azure.com",
     ".api.cognitive.microsoft.com",
@@ -113,7 +116,10 @@ class BaseAzureSafetyConfig(TransformDataConfig):
     api_key: str = Field(..., description="Azure Content Safety API key", repr=False)
     fields: str | list[str] = Field(
         ...,
-        description="Field name(s) to analyze, or 'all' for all string fields",
+        description=(
+            "Field name(s) to analyze, or 'all' for all text in the row, including keys and text inside objects and lists. "
+            "A text over 10,000 characters fails its row."
+        ),
     )
     max_capacity_retry_seconds: int = Field(3600, gt=0, description="Max seconds to retry capacity errors")
     batch_wait_timeout_seconds: int = Field(3600, gt=0, description="Max seconds to wait for a batch row result")
@@ -175,7 +181,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         self._api_key = cfg.api_key
         self._fields = cfg.fields
         # Explicitly named scan fields fail the row closed when missing or
-        # non-string; "all" mode skips non-strings instead, so it makes no
+        # non-string; "all" mode collects text from any value, so it makes no
         # static type claim (elspeth-b19dfe41fb).
         if not isinstance(self._fields, str):
             self.declared_string_input_fields = frozenset(self._fields)
@@ -366,37 +372,65 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         to _analyze_field() for API-specific analysis.
         Handles shared exception types (httpx errors, MalformedResponseError).
         """
-        fields_to_scan = get_fields_to_scan(self._fields, row)
         all_mode = self._fields == "all"
         validated_fields: list[tuple[str, str]] = []
+        warnings: list[str] = []
 
-        for field_name in fields_to_scan:
-            if field_name not in row:
-                if all_mode:
-                    continue  # "all" mode scans only present string fields
-                # Explicitly-configured field is missing — fail CLOSED.
-                # Security transform must not report "validated" when configured
-                # fields were never analyzed.
-                return TransformResult.error(
-                    {"reason": "missing_field", "field": field_name},
-                    retryable=False,
-                )
+        if all_mode:
+            for field_name in row:
+                collected = value_text(row[field_name], sort_keys=True)
+                warning = unscanned_value_warning(field_name, collected)
+                if warning is not None:
+                    warnings.append(warning)
 
-            value = row[field_name]
-            if not isinstance(value, str):
-                # Explicitly-configured field is non-string — fail CLOSED.
-                # ("all" mode pre-filters to string fields in _get_fields_to_scan,
-                # so this branch only fires for explicitly-configured fields.)
+                if collected.nested:
+                    if not any(collected.texts):
+                        continue
+                    text = "\n".join(collected.texts)
+                elif collected.texts:
+                    [text] = collected.texts
+                else:
+                    continue
+                validated_fields.append((field_name, text))
+        else:
+            fields_to_scan = [self._fields] if isinstance(self._fields, str) else self._fields
+            for field_name in fields_to_scan:
+                if field_name not in row:
+                    # Explicitly-configured field is missing — fail CLOSED.
+                    # Security transform must not report "validated" when configured
+                    # fields were never analyzed.
+                    return TransformResult.error(
+                        {"reason": "missing_field", "field": field_name},
+                        retryable=False,
+                    )
+
+                value = row[field_name]
+                if not isinstance(value, str):
+                    # Explicitly-configured fields admit strings only. Objects and
+                    # lists are expanded only by fields='all'.
+                    return TransformResult.error(
+                        {
+                            "reason": "non_string_field",
+                            "field": field_name,
+                            "actual_type": type(value).__name__,
+                        },
+                        retryable=False,
+                    )
+
+                validated_fields.append((field_name, value))
+
+        # Before the first call, so that a row which cannot be checked whole sends nothing.
+        for field_name, text in validated_fields:
+            if len(text) > MAX_AZURE_SAFETY_TEXT_CHARS:
                 return TransformResult.error(
                     {
-                        "reason": "non_string_field",
+                        "reason": "invalid_input",
                         "field": field_name,
-                        "actual_type": type(value).__name__,
+                        "error_type": "field_too_long",
+                        "field_length": len(text),
                     },
                     retryable=False,
                 )
-
-            validated_fields.append((field_name, value))
 
         if not validated_fields:
             return TransformResult.error(
@@ -421,12 +455,10 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
                     return violation
 
         # Pass through unchanged, under the node's declared contract. In
-        # "all" mode, name the non-string fields that were never sent for
-        # analysis so "validated" does not read as a whole-row verdict.
+        # "all" mode, name only values or parts of values that were not sent.
         success_reason: TransformSuccessReason = {"action": "validated"}
-        unscanned = unscanned_field_warnings(self._fields, row)
-        if unscanned:
-            success_reason["validation_warnings"] = unscanned
+        if warnings:
+            success_reason["validation_warnings"] = warnings
         return TransformResult.success(
             PipelineRow(row.to_dict(), self._align_output_contract(self._apply_declared_output_field_contracts(row.contract))),
             success_reason=success_reason,
