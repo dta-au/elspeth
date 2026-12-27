@@ -593,7 +593,8 @@ def _write_exact_file_at(
     storage: _BundleStorageAdmission,
 ) -> BundleFileEntry:
     descriptor = _open_owned_output(directory_fd, name, owned_names)
-    identity = os.fstat(descriptor)
+    with close_on_error(descriptor):
+        identity = os.fstat(descriptor)
     with os.fdopen(descriptor, "wb") as stream:
         storage.admit(len(content))
         written = stream.write(content)
@@ -613,8 +614,9 @@ def _write_spooled_file_at(
     storage: _BundleStorageAdmission,
 ) -> BundleFileEntry:
     descriptor = _open_owned_output(directory_fd, name, owned_names)
-    identity = os.fstat(descriptor)
-    source.seek(0)
+    with close_on_error(descriptor):
+        identity = os.fstat(descriptor)
+        source.seek(0)
     with os.fdopen(descriptor, "wb") as stream:
         while content := source.read(_COPY_CHUNK_BYTES):
             storage.admit(len(content))
