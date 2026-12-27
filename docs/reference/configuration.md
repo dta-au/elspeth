@@ -826,9 +826,14 @@ record as one skip even if it exceeds the size limits.
 
 ### Bytes that do not fit the encoding
 
-If a CSV record, a JSON line or a text line holds bytes that are not valid in
-the configured `encoding`, the source refuses that record alone, applies
-`on_validation_failure` and continues at the next one. The reason names the
+With `hz`, `iso2022_*` or `utf-7`, a damaged shift sequence can hide line
+ends. The source [stops at the first record it cannot decode](#when-a-source-is-not-read-to-its-end)
+and names the line. It cannot reliably reconstruct the bytes of that record.
+
+For other encodings, if a CSV record, a JSON line or a text line holds bytes
+that are not valid in the configured `encoding`, the source normally refuses
+that record alone, applies `on_validation_failure` and continues at the next
+one. The reason names the
 line and the encoding. The rejected row holds the bytes of the record in
 `__raw_bytes_hex__`. A header with such bytes gives no column names, so no row
 of the file is read, and [the run says
@@ -883,9 +888,13 @@ was not read. The audit database records the source as `cut_short` and names the
 validation error that holds the reason. A pipeline that names such a run in
 [`depends_on`](#pipeline-dependencies) does not start.
 
-A file with no rows was read to its end: that run is `empty`, exit code 0. The
-same holds for a CSV file whose misread header holds ordinary characters only,
-or ends with a real line end: nothing tells it from a file without rows.
+A valid file with no rows gives an `empty` run, exit code 0. An empty JSON
+array (`[]`) is valid. A zero-byte `.json` document is invalid and the run fails.
+
+If a CSV or text file is cut in the middle of its last value and the shorter
+value still forms a valid row, the source accepts it. It cannot detect the cut.
+It also cannot distinguish a header-only CSV file from a misread header made
+up of ordinary characters or ending with a real line end.
 
 ### Multi-Source Pipelines
 

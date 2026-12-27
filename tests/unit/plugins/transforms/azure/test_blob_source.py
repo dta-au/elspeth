@@ -404,7 +404,7 @@ class TestAzureBlobSourceJSON:
         assert len(results) == 1
         assert results[0].is_quarantined is True
         assert results[0].quarantine_error is not None
-        assert "Invalid JSON" in results[0].quarantine_error
+        assert "JSON parse error at line 1" in results[0].quarantine_error
 
     def test_json_data_key_missing_quarantined_not_crash(self, mock_blob_client: Any, ctx: PluginContext) -> None:
         """Missing data_key is quarantined as structure error."""

@@ -46,9 +46,11 @@ The flag defaults to `false`. It is supported by the `csv` and `json` source
 plugins, including the JSON plugin's JSONL format, for normal live execution.
 A pipeline with multiple sources refuses this option.
 
-Snapshot mode parses and validates the entire finite source and seals its
-emitted rows in the payload store before any row reaches a downstream
-transform or sink. The serialized snapshot is limited to **64 MiB**; this is
+Snapshot mode reads up to the end of the file or the [first fault that stops
+the source](../reference/configuration.md#when-a-source-is-not-read-to-its-end).
+It seals the emitted rows and the reason for any stop in the payload store
+before any row reaches a downstream transform or sink. The serialized snapshot
+is limited to **64 MiB**. This is
 a spool-size limit, not a RAM limit or an input-file-size limit. Parsing and
 holding the snapshot can use more memory, and downstream processing starts
 only after sealing completes. An oversized snapshot fails before downstream
@@ -230,9 +232,9 @@ The checkpoint was corrupted or source data changed. Options:
 
 The closing line says `was not read to its end` and names the place. The rows
 before it were processed. Such a run has ended, so a resume cannot read the
-rest: correct the file and start a new run. If the run was interrupted after its
-source had stopped, `elspeth resume` finishes the rows that were read and ends
-with the same status and sentence.
+rest. Correct the file and start a new run. If an output write failed after
+all sources finished or stopped, `elspeth resume` can finish writing the rows
+already read. It still reports any source that stopped early.
 
 ### A row raised an unexpected error
 

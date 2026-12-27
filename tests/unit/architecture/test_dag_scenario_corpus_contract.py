@@ -1156,7 +1156,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # full history (1aa8f764... -> f3067668..., measured by the production harness;
 # with both former digests put back the former history holds). Nothing else in
 # the registry changes. Previous registry pin fee1f86b...
-EXPECTED_CASE_REGISTRY_SHA256 = "019464a99b2a76e8c58b0274a8deac4f139e5db955b70103d011da9cae23f235"
+EXPECTED_CASE_REGISTRY_SHA256 = "7af5340371621ea51b9d58c2da0b7e763880dceab8372ac45aa97bb0b9180249"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

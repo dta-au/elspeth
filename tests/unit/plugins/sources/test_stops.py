@@ -55,7 +55,10 @@ class _Read:
                 "encoding": encoding,
                 **options,
             }
-            self._source: Any = CSVSource(config) if file_format == "csv" else JSONSource({**config, "format": file_format})
+            if file_format == "text":
+                self._source: Any = TextSource({**config, "column": "v"})
+            else:
+                self._source = CSVSource(config) if file_format == "csv" else JSONSource({**config, "format": file_format})
             self._ctx: Any = make_source_context(plugin_name="csv")
         elif plugin == "aws_s3":
             self._source, _, self._ctx = _source_for(
@@ -297,6 +300,60 @@ def test_an_s3_oversized_line_before_a_damaged_end_costs_itself(tmp_path: Path) 
 @pytest.mark.parametrize("plugin", _CLOUD)
 def test_an_empty_object_was_read_to_its_end(tmp_path: Path, plugin: str) -> None:
     assert [row.is_quarantined for row in _read(tmp_path, plugin, b"").rows()] == [True]
+
+
+_LINE_SOURCES = [(plugin, fmt) for plugin in PLUGINS for fmt in ("csv", "jsonl")] + [("local", "text")]
+
+
+@pytest.mark.parametrize(("plugin", "fmt"), _LINE_SOURCES)
+@pytest.mark.parametrize("encoding", ["hz", "iso2022_jp", "utf-7"])
+def test_a_damaged_shift_encoding_stops_at_the_first_undecodable_record(tmp_path: Path, plugin: str, fmt: str, encoding: str) -> None:
+    values = ["a中", "b中", "c中"]
+    header = b"v\n" if fmt == "csv" else b""
+    records = [(('{"v":"' + value + '"}' if fmt == "jsonl" else value) + "\n").encode(encoding) for value in values]
+
+    def read(data: bytes) -> Iterator[SourceRow]:
+        return _read(tmp_path, plugin, header + data, fmt, encoding=encoding, destination="discard").rows()
+
+    assert [row.row["v"] for row in read(b"".join(records))] == values
+    for index, record in enumerate(records):
+        damaged = [*records]
+        damaged[index] = b"\xff" + record[1:]
+        rows, reason = rows_and_reason(read(b"".join(damaged)))
+        assert [row.row["v"] for row in rows] == values[:index]
+        assert f"line {index + 1 + bool(header)}" in reason and encoding in reason
+
+    if encoding == "hz":
+        records[1] = records[1].replace(b"~}", b"")
+        rows, reason = rows_and_reason(read(b"".join(records)))
+        assert [row.row["v"] for row in rows] == values[:1]
+        assert f"line {2 + bool(header)}" in reason and encoding in reason
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+def test_an_invalid_iso2022_switch_stops_before_reencoding_the_line(tmp_path: Path, plugin: str) -> None:
+    data = '{"v":"one"}\n{"v":"中"}\n{"v":"three"}\n'.encode("iso2022_jp").replace(b"\x1b(B", b"\x1b\xffB")
+    rows, reason = rows_and_reason(_read(tmp_path, plugin, data, "jsonl", encoding="iso2022_jp").rows())
+
+    assert [row.is_quarantined for row in rows] == [False, True]
+    assert rows[0].row["v"] == "one"
+    assert "line 2" in reason and "iso2022_jp" in reason
+
+
+@pytest.mark.parametrize(("fmt", "prefix"), [("csv", b"v\none\n"), ("jsonl", b'{"v":"one"}\n')])
+def test_s3_stops_even_if_the_damaged_record_is_too_large_to_keep(tmp_path: Path, fmt: str, prefix: bytes) -> None:
+    data = prefix + b"x" * 50 + b"\xff\n"
+    rows, reason = rows_and_reason(_read(tmp_path, "aws_s3", data, fmt, encoding="hz", max_record_chars=20).rows())
+    assert [row.is_quarantined for row in rows] == [False, True]
+    assert f"line {prefix.count(b'\n') + 1}" in reason and "hz" in reason
+
+
+def test_a_damaged_shift_in_a_skipped_csv_record_still_stops_the_read(tmp_path: Path) -> None:
+    source = _read(tmp_path, "local", b"report \xff\nv\none\n", encoding="hz", skip_rows=1)
+    rows, reason = rows_and_reason(source.rows())
+    assert [row.is_quarantined for row in rows] == [True]
+    assert "line 1" in reason and "hz" in reason
+    assert source._source.require_schema_contract().locked
 
 
 def test_the_text_source_names_the_stop_after_its_skipped_blank_lines(tmp_path: Path) -> None:

@@ -77,6 +77,7 @@ from elspeth.plugins.sources._early_end import (
     refuse_record,
     rest_in_last_line,
     rest_in_last_record,
+    shift_damage_reason,
 )
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
@@ -593,6 +594,7 @@ class _BoundedDecodedLineIterator:
         self._last_read_ended_cr = False
         # Whether the line skipped last hides a line end (see ``hides_line_end``).
         self.skipped_line_end = False
+        self.skipped_undecodable = False
 
     def _readline(self, limit: int) -> str:
         """Read one bounded physical line, treating CR+LF as one terminator.
@@ -632,6 +634,7 @@ class _BoundedDecodedLineIterator:
         self._logical_chars += content_chars
         if self._logical_chars > self._max_record_chars:
             self.skipped_line_end = hides_line_end(line)
+            self.skipped_undecodable = contains_escaped_bytes(line)
             raise _RecordLimitExceeded("decoded record exceeds configured character limit")
         return line
 
@@ -652,6 +655,7 @@ class _BoundedDecodedLineIterator:
             if chunk == "":
                 break
             self.skipped_line_end = self.skipped_line_end or hides_line_end(chunk)
+            self.skipped_undecodable = self.skipped_undecodable or contains_escaped_bytes(chunk)
             self._last_read_ended_line = chunk.endswith(("\n", "\r"))
         text_ended = not self._last_read_ended_line
         self._last_read_ended_line = True
@@ -966,7 +970,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5680afae30ce59ed"
+    source_file_hash: str | None = "sha256:b806ae07107a986a"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1346,6 +1350,8 @@ class AWSS3Source(BaseSource):
             row_count += 1
             rest = rest_in_last_record(reader, codec=pieces.line_codec.codec, encoding=encoding)
             if reader.record_is_undecodable:
+                if shift_error := shift_damage_reason(encoding, reader.start_line):
+                    return self._end_early(ctx, shift_error, {"__line_number__": reader.start_line}, source_row_index=row_count - 1)
                 raw_bytes = escaped_line_to_bytes(reader.raw_record, pieces.line_codec, line_number=reader.start_line)
                 evidence = {
                     "__raw_bytes_hex__": raw_bytes.hex(),
@@ -1400,6 +1406,8 @@ class AWSS3Source(BaseSource):
                     # remainder of the object.
                     text_ended = lines.skip_rest_of_line()
                     line_number += 1
+                    if lines.skipped_undecodable and (reason := shift_damage_reason(encoding, line_number)):
+                        return self._end_early(ctx, reason, {"__line_number__": line_number}, source_row_index=line_number - 1)
                     if text_ended and ends_in_half_a_character:
                         return self._end_early(
                             ctx,
@@ -1432,6 +1440,8 @@ class AWSS3Source(BaseSource):
                     continue
                 rest = rest_in_last_line(raw_line, line_number, codec=line_codec.codec, encoding=encoding)
                 if contains_escaped_bytes(raw_line):
+                    if reason := shift_damage_reason(encoding, line_number):
+                        return self._end_early(ctx, reason, {"__line_number__": line_number}, source_row_index=line_number - 1)
                     raw_bytes = escaped_line_to_bytes(raw_line.rstrip("\r\n"), line_codec, line_number=line_number)
                     evidence: dict[str, str | int] = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_number}
                     if is_misread_to_the_end(raw_bytes, line_codec.codec):

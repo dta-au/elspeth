@@ -16436,7 +16436,7 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # A node state requires the column of the attempt its claim began with. No admission or stamp change.
     # A run at work asks for a busy write lock as long as it is held, and engines probe a silent
     # server. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "91c501cf684dcddda4d0e864f0a32dcd50127c47b044c7cc1109f50a07ef68ab",
+    "src/elspeth/core/landscape/database.py": "87565fc2b8098ee0b91c4c9a5a982a15eb0a8e35e68e527d638f5151c9dd2acc",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18565,7 +18565,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
     # node_states.claim_first_attempt joins _REQUIRED_COLUMNS. That one entry is the whole difference.
-    "src/elspeth/core/landscape/database.py": "5d543b069eae4ece90fe71c5d1f534cf3a4333133db01910b088350da46ca94f",
+    "src/elspeth/core/landscape/database.py": "e50caa81d6f8afcad69db9d0670d06657604ceaa287b54d19bda29f22f54cfdc",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

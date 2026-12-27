@@ -73,6 +73,7 @@ class CSVRecordReader(Iterator[list[str]]):
         # The suspended iterator owns only its input, the watch and the pattern.
         # Keeping a bound generator here would retain an unread blob until cyclic GC.
         self._watch = _InputWatch()
+        self._undecodable = False
         pattern = re.compile(rf'[^"\r\n{re.escape(delimiter)}]+|[\s\S]')
         self._tokens = (match.group() for piece in self._watch.over(pieces) for match in pattern.finditer(piece))
 
@@ -106,7 +107,7 @@ class CSVRecordReader(Iterator[list[str]]):
     @property
     def record_is_undecodable(self) -> bool:
         """Whether the record just read holds an undecodable byte, escaped by ``BYTE_ESCAPE_ERRORS``."""
-        return self._watch.undecodable_seen and contains_escaped_bytes(self.raw_record)
+        return self._undecodable
 
     @property
     def skipped_the_whole_file(self) -> bool:
@@ -137,6 +138,7 @@ class CSVRecordReader(Iterator[list[str]]):
 
     def _read_record(self, *, skip: bool) -> list[str] | None:
         self.start_line = self.line_num + 1
+        self._undecodable = False
         self.at_end = False
         self._dropped_line_end = False
         self._skipped_no_text = False
@@ -161,6 +163,9 @@ class CSVRecordReader(Iterator[list[str]]):
                     self._skip_lf = True
                 break
             size += len(token)
+            # Keep this fact even when the record is skipped or exceeds the size limit.
+            if self._watch.undecodable_seen and contains_escaped_bytes(token):
+                self._undecodable = True
             if collecting and size > self._max_record_chars:
                 collecting = False
                 self._dropped_line_end = hides_line_end("".join(raw))

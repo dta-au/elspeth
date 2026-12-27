@@ -35,7 +35,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     is_misread_to_the_end,
     line_byte_codec,
 )
-from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, end_early, misread_reason
+from elspeth.plugins.sources._early_end import LoadedRows, StopEvidence, end_early, misread_reason, shift_damage_reason
 from elspeth.plugins.sources._schema_admission import admit_source_row, refuse_unmeetable_guarantees
 
 
@@ -71,7 +71,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e29d851244c011df"
+    source_file_hash: str | None = "sha256:34b664bafa95f7b5"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -171,6 +171,9 @@ class TextSource(BaseSource):
             with open(self._path, encoding=read_encoding, errors=BYTE_ESCAPE_ERRORS, newline="") as f:
                 for line_num, raw_line in enumerate(f, start=1):
                     if contains_escaped_bytes(raw_line):
+                        if reason := shift_damage_reason(self._encoding, line_num):
+                            self._record_skipped_blank_lines(ctx, skipped_blank_lines)
+                            return self._end_early(ctx, {"__line_number__": line_num}, reason, line_number=line_num)
                         raw_bytes = escaped_line_to_bytes(raw_line, line_codec, line_number=line_num)
                         if is_misread_to_the_end(raw_bytes, line_codec.codec):
                             evidence: StopEvidence = {"__line_number__": line_num, "__raw_bytes_hex__": raw_bytes.hex()}

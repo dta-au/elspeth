@@ -23,6 +23,7 @@ from elspeth.cli import app
 from elspeth.contracts.source_end import SourceReading
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.engine.orchestrator import source_replay
+from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.schemas import _check_status_accounting_invariant
 
@@ -56,6 +57,7 @@ _CASES: dict[str, tuple[str, bytes, dict[str, Any], int, str]] = {
     "two headers with one name": ("csv", _CSV.replace("id,name,v", "id,id,v").encode(), {}, 0, "header"),
     "csv with a stray byte in UTF-16": ("csv", _shifted(_CSV, "11,name11,"), {"encoding": "utf-16-le"}, 10, "line 12"),
     "csv in UTF-16 without a byte-order mark": ("csv", _CSV.encode("utf-16-le"), {"encoding": "utf-16"}, 0, "utf-16"),
+    "csv with a missing HZ closing mark": ("csv", "v\na\n中\nc\n".encode("hz").replace(b"~}", b""), {"encoding": "hz"}, 1, "line 3"),
     "a JSON document that is cut off": ("json", json.dumps(_ITEMS).encode()[:-20], {}, 0, "JSON"),
     "a bad byte in a JSON document": ("json", json.dumps(_ITEMS).encode().replace(b'{"id": 11}', b'{"id": "\xff"}'), {}, 0, "utf-8"),
     "a JSON document without the data key": ("json", json.dumps({"other": _ITEMS}).encode(), {"data_key": "rows"}, 0, "data_key"),
@@ -207,6 +209,39 @@ def test_the_other_source_is_read_and_the_run_is_partial(tmp_path: Path, order: 
         "SELECT s.source_name FROM rows r JOIN run_sources s USING (source_node_id) WHERE ingest_sequence IN (0, 49) ORDER BY ingest_sequence",
     ) == [(name,) for name in order]
     assert dict(_query(tmp_path, "SELECT source_name, lifecycle_state FROM run_sources")) == {"cut": "cut_short", "whole": "exhausted"}
+
+
+@pytest.mark.parametrize(
+    ("content", "state", "exit_code"),
+    [(b"", "exhausted", 0), (b"id,na\xffme\n1,a\n", "cut_short", 1), (b"id,id\n1,a\n", "cut_short", 1)],
+    ids=["empty", "damaged header", "duplicate header"],
+)
+def test_resume_after_a_failed_write_keeps_rows_from_the_other_source(tmp_path: Path, content: bytes, state: str, exit_code: int) -> None:
+    sources = {
+        "empty_or_cut": _source(tmp_path, "empty_or_cut", "csv", content, {}),
+        "whole": _source(tmp_path, "whole", "csv", b"id\n1\n2\n3\n", {}) | {"on_success": "step"},
+    }
+    step = {
+        "name": "copy",
+        "plugin": "passthrough",
+        "input": "step",
+        "on_success": "out",
+        "on_error": "discard",
+        "options": {"schema": {"mode": "observed"}},
+    }
+    settings = _settings(tmp_path, sources, transforms=[step])
+    with patch.object(JSONSink, "commit_effect", side_effect=OSError("output unavailable")) as write:
+        failed = _run(settings)
+
+    assert write.called and failed.exit_code != 0, failed.output
+    assert _rows(tmp_path) == []
+    assert dict(_query(tmp_path, "SELECT source_name, lifecycle_state FROM run_sources")) == {"empty_or_cut": state, "whole": "exhausted"}
+    ((run_id,),) = _query(tmp_path, "SELECT run_id FROM runs")
+    resumed = CliRunner().invoke(app, ["--no-dotenv", "resume", run_id, "--settings", str(settings), "--execute"])
+
+    assert resumed.exit_code == exit_code, resumed.output
+    assert sorted(row["id"] for row in _rows(tmp_path)) == ["1", "2", "3"]
+    assert _query(tmp_path, "SELECT status FROM runs") == [("completed_with_failures" if exit_code else "completed",)]
 
 
 def test_a_batch_that_waits_for_the_end_is_still_written(tmp_path: Path) -> None:

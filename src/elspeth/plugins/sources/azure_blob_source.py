@@ -71,6 +71,7 @@ from elspeth.plugins.sources._early_end import (
     refuse_record,
     rest_in_last_line,
     rest_in_last_record,
+    shift_damage_reason,
 )
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
@@ -412,7 +413,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:deb4b14cb6b348f4"
+    source_file_hash: str | None = "sha256:6dbdf73b8aa1eba6"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -902,9 +903,9 @@ class AzureBlobSource(BaseSource):
             rest = rest_in_last_record(reader, codec=line_codec.codec, encoding=encoding)
             physical_line = reader.line_num
 
-            # Undecodable bytes — quarantine this record only, with its exact
-            # raw bytes (mirrors _load_jsonl), and keep reading.
             if reader.record_is_undecodable:
+                if shift_error := shift_damage_reason(encoding, reader.start_line):
+                    return self._end_early(ctx, shift_error, {"__line_number__": reader.start_line}, source_row_index=row_count - 1)
                 raw_bytes = escaped_line_to_bytes(reader.raw_record, line_codec, line_number=reader.start_line)
                 raw_row = {
                     "__raw_bytes_hex__": raw_bytes.hex(),
@@ -1018,6 +1019,8 @@ class AzureBlobSource(BaseSource):
                 rest = rest_in_last_line(raw_line, line_num, codec=line_codec.codec, encoding=encoding)
 
                 if contains_escaped_bytes(raw_line):
+                    if reason := shift_damage_reason(encoding, line_num):
+                        return self._end_early(ctx, reason, {"__line_number__": line_num}, source_row_index=line_num - 1)
                     raw_bytes = escaped_line_to_bytes(raw_line.rstrip("\r\n"), line_codec, line_number=line_num)
                     raw_row: dict[str, str | int] = {
                         "__raw_bytes_hex__": raw_bytes.hex(),

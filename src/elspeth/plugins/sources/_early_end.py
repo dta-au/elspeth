@@ -16,7 +16,7 @@ from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.source_end import SourceNotReadToEndError
-from elspeth.plugins.infrastructure.text_decoding import code_unit_bytes, hides_line_end, holds_what_is_no_text
+from elspeth.plugins.infrastructure.text_decoding import code_unit_bytes, damage_hides_line_ends, hides_line_end, holds_what_is_no_text
 from elspeth.plugins.sources._csv_records import CSVOpenQuoteError, CSVRecordReader
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError
 
@@ -126,14 +126,24 @@ def header_is_the_whole_file(reader: CSVRecordReader, names: Sequence[str]) -> b
     return reader.at_end and any(holds_what_is_no_text(name, besides=reader.delimiter) for name in names)
 
 
+def shift_damage_reason(encoding: str, line: int) -> str | None:
+    """Check an undecodable record before trying to re-encode text read in an unknown shift state."""
+    if damage_hides_line_ends(encoding):
+        return f"Invalid {encoding} encoding at line {line}. A damaged shift sequence can hide line ends"
+    return None
+
+
 def rest_in_last_record(reader: CSVRecordReader, *, codec: str, encoding: str) -> str | None:
     """Why the record just read may hold the rest of the file, to be said if it is refused; else None.
 
-    Asked of 16- and 32-bit text only, where a line end in the wrong byte order
-    is a character. An ordinary character can hold that byte as well: then a
+    The reader remembers decode errors even after dropping oversized records.
+    In 16- and 32-bit text a line end in the wrong byte order is a
+    character. An ordinary character can hold that byte as well: then a
     refused last record without a line end is reported as an unread rest. That
     alarm is false, and loud.
     """
+    if reader.record_is_undecodable and not reader.raw_record and (reason := shift_damage_reason(encoding, reader.start_line)):
+        return reason
     if reader.at_end and code_unit_bytes(codec) > 1 and reader.record_hides_line_end:
         return no_line_end_reason(encoding, reader.start_line)
     return None

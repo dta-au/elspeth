@@ -127,6 +127,12 @@ def code_unit_bytes(codec: str) -> int:
     return _CODE_UNIT_BYTES.get(codecs.lookup(codec).name, 1)
 
 
+def damage_hides_line_ends(codec: str) -> bool:
+    """Whether a damaged shift sequence can change how later line ends are decoded."""
+    name = codecs.lookup(codec).name
+    return name in ("hz", "utf-7") or name.startswith("iso2022_")
+
+
 def is_misread_to_the_end(last_record: bytes, codec: str) -> bool:
     """Whether text before the half character at the end of a file is misread as well.
 

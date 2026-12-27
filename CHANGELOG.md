@@ -864,16 +864,18 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
-- A CSV record with bytes that are not valid in the configured encoding costs that row only. The `csv` source and the S3
+- A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
   source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
-  holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself.
+  holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or
+  `utf-7`, CSV, JSON Lines and text sources stop at the first undecodable record because line ends may be lost.
 - A run whose source could not be read to its end no longer ends `completed` with exit code 0. With
   `on_validation_failure: discard`, a quote that was never closed, or a header or JSON document that could not be read,
   ended the source without a message. A CSV file read with an encoding that does not fit it could count as an empty file.
   The rows before that place are still written. The run ends `PARTIAL` with exit code 1, or
   `FAILED` with exit code 2 if no row succeeded. The closing line, the JSON events (`sources_cut_short`), the run page and
   the stored error name the source, the reason and the place, and say that the rest was not read. This holds for the
-  `csv`, `json`, `text`, `aws_s3` and `azure_blob` sources. See
+  `csv`, `json`, `text`, `aws_s3` and `azure_blob` sources. After an output write fails, `resume` can finish the rows
+  from other sources even if one CSV file was empty or had an unreadable header. See
   [When a source is not read to its end](docs/reference/configuration.md#when-a-source-is-not-read-to-its-end).
 - A failed run with the audit export enabled exits with code 2, as other failed runs do. It exited with code 4 and named the
   export as the fault. A failed run is not exported, because it can still be resumed.

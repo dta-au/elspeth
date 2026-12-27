@@ -44,6 +44,7 @@ from elspeth.plugins.sources._early_end import (
     record_fault,
     refuse_record,
     rest_in_last_record,
+    shift_damage_reason,
 )
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
@@ -107,7 +108,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:40ab047fd73f93a5"
+    source_file_hash: str | None = "sha256:305dcdaf7ccc67a4"
     # Structural observed-cell fact (elspeth-e6e552ce34): CSVRecordReader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -226,9 +227,13 @@ class CSVSource(BaseSource):
         stop = yield from self._load_path(ctx)
 
         # If no valid row was processed, the contract is still unlocked. Lock it
-        # now so downstream consumers have a consistent contract state.
+        # now so downstream consumers have a consistent contract state. Without
+        # a readable header there is no builder: a resume needs a contract then
+        # as well, and it comes from the configuration.
         if not self._first_valid_row_processed and self._contract_builder is not None:
             self.set_schema_contract(self._contract_builder.contract.with_locked())
+        elif self.get_schema_contract() is None:
+            self.set_schema_contract(create_contract_from_config(self._schema_config).with_locked())
         if stop is not None:
             raise stop
 
@@ -325,6 +330,8 @@ class CSVSource(BaseSource):
                         destination=self._on_validation_failure,
                     )
                     return None
+                if reader.record_is_undecodable and (reason := shift_damage_reason(self._encoding, reader.start_line)):
+                    return self._end_early(ctx, {"__line_number__": reader.start_line}, reason, source_row_index=skip_idx)
                 if reader.skipped_the_whole_file:
                     reason = no_line_end_reason(self._encoding, reader.start_line)
                     return self._end_early(ctx, {"__line_number__": reader.start_line}, reason, source_row_index=skip_idx)
@@ -398,6 +405,8 @@ class CSVSource(BaseSource):
 
             if reader.record_is_undecodable:
                 # A column name that cannot be read leaves no names for the rows.
+                if reason := shift_damage_reason(self._encoding, reader.start_line):
+                    return self._end_early(ctx, {"__line_number__": reader.start_line}, reason)
                 raw_bytes = escaped_line_to_bytes(reader.raw_record, f.line_codec, line_number=reader.start_line)
                 return self._end_early(
                     ctx,
@@ -512,8 +521,9 @@ class CSVSource(BaseSource):
             # reader.line_num tracks physical file line position (including multiline fields)
             physical_line = reader.line_num
 
-            # Undecodable bytes cost this record only; its exact bytes are the evidence.
             if reader.record_is_undecodable:
+                if reason := shift_damage_reason(self._encoding, reader.start_line):
+                    return self._end_early(ctx, {"__line_number__": reader.start_line}, reason, source_row_index=row_num - 1)
                 raw_bytes = escaped_line_to_bytes(reader.raw_record, f.line_codec, line_number=reader.start_line)
                 raw_row = {
                     "__raw_bytes_hex__": raw_bytes.hex(),

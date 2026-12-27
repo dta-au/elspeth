@@ -50,6 +50,7 @@ from elspeth.plugins.sources._early_end import (
     record_fault,
     refuse_record,
     rest_in_last_line,
+    shift_damage_reason,
 )
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
@@ -161,7 +162,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4193ea187a1deaa7"
+    source_file_hash: str | None = "sha256:2580d06d29c39112"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -308,6 +309,8 @@ class JSONSource(BaseSource):
                 for line_num, raw_line in enumerate(f, start=1):
                     rest = rest_in_last_line(raw_line, line_num, codec=line_codec.codec, encoding=self._encoding)
                     if contains_escaped_bytes(raw_line):
+                        if reason := shift_damage_reason(self._encoding, line_num):
+                            return self._end_early(ctx, {"__line_number__": line_num}, reason, source_row_index=line_num - 1)
                         raw_bytes = escaped_line_to_bytes(raw_line, line_codec, line_number=line_num)
                         raw_row: dict[str, str | int] = {"__raw_bytes_hex__": raw_bytes.hex(), "__line_number__": line_num}
                         if is_misread_to_the_end(raw_bytes, line_codec.codec):
