@@ -854,6 +854,7 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Appending to a CSV file keeps its byte order and works with files that have a UTF-8 mark.
 - CSV output starts the first appended row on a new line even if the file lacks a final line ending.
   If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same

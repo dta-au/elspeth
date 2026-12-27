@@ -153,7 +153,7 @@ def test_append_preserves_cell_limit_during_scan(tmp_path: Path, monkeypatch: py
         return scan(observed(chunks), delimiter)
 
     monkeypatch.setattr(csv_sink, "_scan_csv_end", check_scan)
-    assert csv_sink._append_needs_ending(path, encoding="utf-8", delimiter=",", widening=False)
+    assert csv_sink._append_needs_ending(path, encoding="utf-8", delimiter=",", widening=False, sink_node_id=_CTX.sink_node_id)
     assert sizes == [65536, 12]
 
 
@@ -207,6 +207,88 @@ def test_append_encoded_boundary(tmp_path: Path, encoding: str, name: str) -> No
         assert list(csv.reader(stream, strict=True)) == [["id", "name"], ["0", name], ["1", "a"]]
 
 
+@pytest.mark.parametrize("ending", ["", "\r\n"], ids=["missing", "crlf"])
+@pytest.mark.parametrize(
+    ("encoding", "byte_codec", "mark"),
+    [
+        pytest.param("utf-16", "utf-16-be", codecs.BOM_UTF16_BE, id="utf-16-be"),
+        pytest.param("u16", "utf-16-be", codecs.BOM_UTF16_BE, id="u16-be"),
+        pytest.param("utf-16", "utf-16-le", codecs.BOM_UTF16_LE, id="utf-16-le"),
+        pytest.param("utf-32", "utf-32-be", codecs.BOM_UTF32_BE, id="utf-32-be"),
+        pytest.param("u32", "utf-32-be", codecs.BOM_UTF32_BE, id="u32-be"),
+        pytest.param("utf-32", "utf-32-le", codecs.BOM_UTF32_LE, id="utf-32-le"),
+    ],
+)
+def test_append_keeps_byte_order_twice(tmp_path: Path, encoding: str, byte_codec: str, mark: bytes, ending: str) -> None:
+    path = tmp_path / "out.csv"
+    before = mark + ("id,name\n0,z" + ending).encode(byte_codec)
+    path.write_bytes(before)
+    sink = _append_sink(path, encoding=encoding)
+    first = _append_plan(sink)
+    result = sink.commit_effect(first, _CTX)
+    after_first = mark + "id,name\n0,z\r\n1,a\r\n".encode(byte_codec)
+    _assert_published_csv(path, first, after_first)
+
+    second = _append_plan(sink, _SECOND, predecessor=result.descriptor)
+    sink.commit_effect(second, _CTX)
+    _assert_published_csv(path, second, after_first + "2,b\r\n".encode(byte_codec))
+    with path.open(encoding=encoding, newline="") as stream:
+        assert list(csv.reader(stream, strict=True)) == [["id", "name"], ["0", "z"], ["1", "a"], ["2", "b"]]
+
+
+def test_append_uses_the_mark_in_the_copied_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "out.csv"
+    before = "\ufeffid,name\n0,z".encode("utf-16-le")
+    temporary = "\ufeffid,name\n0,z".encode("utf-16-be")
+    path.write_bytes(before)
+    sink = _append_sink(path, encoding="utf-16")
+    copy = csv_sink.iter_path_chunks
+
+    def change_after_copy(target: Path) -> Iterator[bytes]:
+        yield from copy(target)
+        target.write_bytes(temporary)
+
+    monkeypatch.setattr(csv_sink, "iter_path_chunks", change_after_copy)
+    plan = _append_plan(sink)
+    assert path.read_bytes() == temporary
+    path.write_bytes(before)
+    assert sink.reconcile_effect(plan, _CTX).kind is SinkEffectReconcileKind.NOT_APPLIED
+    sink.commit_effect(plan, _CTX)
+    _assert_published_csv(path, plan, before + "\r\n1,a\r\n".encode("utf-16-le"))
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+@pytest.mark.parametrize("widen", [False, True], ids=["mark-only", "widen"])
+def test_append_keeps_byte_order_when_writing_header(tmp_path: Path, encoding: str, widen: bool) -> None:
+    path = tmp_path / "out.csv"
+    byte_codec = encoding + "-be"
+    before = "\ufeffid,name\n0,z" if widen else "\ufeff"
+    path.write_bytes(before.encode(byte_codec))
+    sink = _append_sink(path, encoding=encoding)
+    member = replace(_member(0, _fallback(id="1", name="a")), primary_effect_id="e" * 64) if widen else _FIRST
+    plan = _append_plan(sink, member)
+    sink.commit_effect(plan, _CTX)
+    expected = (
+        "\ufeffid,name,__diversion_reason,__diverted_from,__diversion_timestamp\n0,z,,,\r\n1,a,r,out,t\r\n"
+        if widen
+        else "\ufeffid,name\r\n1,a\r\n"
+    )
+    _assert_published_csv(path, plan, expected.encode(byte_codec))
+
+
+def test_append_after_shifted_iso2022_jp_cell(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    # The last cell ends in Japanese mode without switching back to ASCII.
+    before = b"id,name\n0,\x1b$B@c"
+    path.write_bytes(before)
+    sink = _append_sink(path, encoding="iso2022_jp")
+    plan = _append_plan(sink)
+    sink.commit_effect(plan, _CTX)
+    assert path.read_bytes().startswith(before)
+    with path.open(encoding="iso2022_jp", newline="") as stream:
+        assert list(csv.reader(stream, strict=True)) == [["id", "name"], ["0", "雪"], ["1", "a"]]
+
+
 @pytest.mark.parametrize(
     ("before", "member", "suffix"),
     [
@@ -224,6 +306,15 @@ def test_append_preserves_utf8_mark(tmp_path: Path, before: bytes, member: SinkE
     _assert_published_csv(path, plan, codecs.BOM_UTF8 + before + suffix)
 
 
+def test_write_replaces_file_without_inheriting_utf8_mark(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    path.write_bytes(codecs.BOM_UTF8 + _BEFORE)
+    sink = inject_write_failure(CSVSink({"path": str(path), "mode": "write", "schema": {"mode": "observed"}}))
+    plan = _append_plan(sink)
+    sink.commit_effect(plan, _CTX)
+    _assert_published_csv(path, plan, b"id,name\r\n1,a\r\n")
+
+
 def test_append_refuses_open_header_after_utf8_mark(tmp_path: Path) -> None:
     path = tmp_path / "out.csv"
     before = codecs.BOM_UTF8 + b'"id,name\n0,z\n'
@@ -233,7 +324,7 @@ def test_append_refuses_open_header_after_utf8_mark(tmp_path: Path) -> None:
     assert path.read_bytes() == before
 
 
-@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp65001"])
 def test_append_widens_marked_header(tmp_path: Path, encoding: str) -> None:
     path = tmp_path / "out.csv"
     path.write_bytes(codecs.BOM_UTF8 + b'"a,b",name\n0,z\n')
@@ -277,8 +368,10 @@ def test_append_refuses_open_cell_before_staging(tmp_path: Path, monkeypatch: py
     member = replace(_member(0, _fallback(id="1", name="a")), primary_effect_id="e" * 64) if widen else _FIRST
     with pytest.raises(ValueError) as exc:
         _append_plan(_append_sink(path), member)
-    message = "Existing CSV output is incompatible: the file ends inside a quoted cell and no row can follow it"
-    assert str(exc.value) == (message + ". It cannot get further columns" if widen else message)
+    message = f"Existing CSV output {_CTX.sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
+    if widen:
+        message += " It cannot get further columns."
+    assert str(exc.value) == message + " Close the quoted cell or move the file away, then start a new run."
     assert path.read_bytes() == before
     assert list(tmp_path.iterdir()) == [path]
 
@@ -361,7 +454,11 @@ def test_append_widens_unterminated_record(tmp_path: Path) -> None:
     _assert_published_csv(path, plan, b"id,name,__diversion_reason,__diverted_from,__diversion_timestamp\n0,z,,,\r\n1,a,r,out,t\r\n")
 
 
-@pytest.mark.parametrize("cell", [b"x" * 200_000, b"x" * 20_000 + b"\xff"], ids=["large", "undecodable"])
+@pytest.mark.parametrize(
+    "cell",
+    [b"x" * 200_000, b"x" * 20_000 + b"\xff", b"x" * 20_000 + b"\n\xff"],
+    ids=["large", "undecodable", "undecodable-after-lf"],
+)
 def test_append_preserves_cell_bytes(tmp_path: Path, cell: bytes) -> None:
     path = tmp_path / "out.csv"
     before = b"id,name\n0," + cell
@@ -380,9 +477,9 @@ def test_append_scans_only_before_first_publication(tmp_path: Path, monkeypatch:
     reads: list[Path] = []
     read = csv_sink._append_needs_ending
 
-    def record_reads(target: Path, *, encoding: str, delimiter: str, widening: bool) -> bool:
+    def record_reads(target: Path, *, encoding: str, delimiter: str, widening: bool, sink_node_id: str) -> bool:
         reads.append(target)
-        return read(target, encoding=encoding, delimiter=delimiter, widening=widening)
+        return read(target, encoding=encoding, delimiter=delimiter, widening=widening, sink_node_id=sink_node_id)
 
     monkeypatch.setattr(csv_sink, "_append_needs_ending", record_reads)
     sink = _append_sink(path)
