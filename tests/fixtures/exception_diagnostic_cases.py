@@ -7,6 +7,7 @@ operator, audit and retry obligations use actual production consumers.
 
 import asyncio
 import json
+import os
 from collections.abc import Mapping
 from contextlib import redirect_stderr
 from functools import partial
@@ -126,7 +127,8 @@ def _exercise_join_not_ready_inherited() -> None:
 def _exercise_join_departure_failure() -> None:
     from tests.unit.cli.test_refusal_causes import test_join_refusal_reports_departure_failure
 
-    with TemporaryDirectory() as temp_dir:
+    # The command starts in the checkout root; a ``.env`` there would be named on stderr.
+    with TemporaryDirectory() as temp_dir, patch.dict(os.environ, {"PYTHON_DOTENV_DISABLED": "1"}):
         test_join_refusal_reports_departure_failure(Path(temp_dir), "json", "SQLAlchemyError: departure unavailable")
         test_join_refusal_reports_departure_failure(Path(temp_dir), "console", "SQLAlchemyError: departure unavailable")
 
