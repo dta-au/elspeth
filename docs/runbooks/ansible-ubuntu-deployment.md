@@ -250,15 +250,17 @@ replacement until the old process is gone.
    admissions, [export them now](identity-workflow-cutover.md#export-the-people-from-the-stopped-old-store).
    For managed SQLite continue with the [managed installation](../../deploy/linux-systemd/README.md)
    on a fresh host instead of step 4.
-4. **Install the reviewed release.** Set the approved immutable ref, then
-   check it out and rebuild both the Python environment and ignored frontend
-   output. Preserve the old installation and use a fresh Python 3.14 environment
-   at `/opt/elspeth/.venv` for 0.8.21.
+4. **Install the reviewed release.** Record the current commit for rollback
+   and set the approved immutable ref. Move the old environment aside so
+   `uv sync` creates a fresh Python 3.14 environment for 0.8.21.
+   Stop if `/opt/elspeth/.venv.previous` already exists.
 
    ```bash
    : "${ELSPETH_RELEASE_REF:?set the approved full 40-character Git commit SHA}"
    [[ "$ELSPETH_RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]
+   sudo -u elspeth git -C /opt/elspeth rev-parse HEAD
    sudo -u elspeth git -C /opt/elspeth fetch --tags --force
+   sudo -u elspeth mv -T /opt/elspeth/.venv /opt/elspeth/.venv.previous
    sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"
    test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
    cd /opt/elspeth
@@ -381,8 +383,8 @@ Rollback is also stop-before-start:
    databases that the file names. If it does not, keep the service drained and
    repair forward.
 4. Restore the coordinated database and payload recovery point when required.
-5. Check out and build the previous immutable release. Replace the example ref
-   with the approved previous tag or commit:
+5. Check out the recorded commit and restore its Python environment.
+   Stop if `/opt/elspeth/.venv.failed` already exists.
 
    ```bash
    : "${ELSPETH_ROLLBACK_REF:?set the approved full 40-character rollback commit SHA}"
@@ -391,6 +393,8 @@ Rollback is also stop-before-start:
    sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_ROLLBACK_REF"
    test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_ROLLBACK_REF"
    cd /opt/elspeth
+   if [ -d .venv ]; then sudo -u elspeth mv -T .venv .venv.failed; fi
+   sudo -u elspeth mv -T .venv.previous .venv
    sudo -u elspeth uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres
    sudo -u elspeth node --version  # must report v24.x
    sudo -u elspeth npm --version   # must report 11.x

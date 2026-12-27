@@ -616,7 +616,8 @@ For the request and response formats see the
   between a missing prompt file and a common prompt returns 400
   `import_prompt_files_missing`. HTTP 400 also names a sink with
   `interpretation_requirements` or a component with an unregistered decision
-  term. Correct the YAML and import again.
+  term, and an `llm` step with a prompt that is neither text nor a prompt file.
+  Correct the YAML and import again.
 - A shared view or import returns 422 `shared_pipeline_name_not_text` or
   `shared_pipeline_unreadable` for a bad name or snapshot. Correct the
   original and share again. For execution errors
@@ -724,6 +725,7 @@ For the request and response formats see the
   `invalid_metadata_name`.
   MCP callers should check `isError`. Inspect inline prompt targets again
   after a change, checkout or restart. `change_substring` refuses file targets.
+  Composer MCP tools `list_sessions` and `delete_session` no longer return `state`.
 - Update filters to lower case for planner refusal codes and the tool codes
   `schema_validation`, `discovery_only`, `duplicate_resolved_interpretation`,
   `rate_cap_per_term`, `rate_cap_per_session_day`, `blob_quota_exceeded`,
