@@ -76,6 +76,7 @@ from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
 from elspeth.core.canonical import normalize_for_canonical
 from elspeth.core.clock import Clock
+from elspeth.core.config import sink_effect_target_config
 from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
@@ -1160,7 +1161,6 @@ class SinkExecutor:
             )
         candidates = tuple(candidates_list)
         members = resolve_sink_effect_members(self._factory, candidates)  # type: ignore[arg-type]
-        target_config = dict(sink.config)
         config_hash, requested_target_hash = compute_pipeline_effect_request_hashes(
             run_id=self._run_id,
             sink_node_id=sink_node_id,
@@ -1170,7 +1170,7 @@ class SinkExecutor:
                 "sink_name": sink_name,
                 "sink_type": f"{type(sink).__module__}.{type(sink).__qualname__}",
             },
-            target_config=target_config,
+            target_config=sink_effect_target_config(sink.config, plugin_name=sink.name),
             members=members,
         )
         reservation = SinkEffectReservationRequest(
@@ -1788,7 +1788,7 @@ class SinkExecutor:
                 "sink_name": failsink_name,
                 "sink_type": f"{type(failsink).__module__}.{type(failsink).__qualname__}",
             },
-            target_config=dict(failsink.config),
+            target_config=sink_effect_target_config(failsink.config, plugin_name=failsink.name),
             members=members,
         )
         reservation = SinkEffectReservationRequest(

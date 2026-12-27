@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 import httpx
 
+from elspeth.contracts.audited_url import MAX_AUDIT_QUERY_CHARS, MAX_AUDIT_QUERY_FIELDS, is_sensitive_query_param, query_has_sensitive_field
 from elspeth.contracts.errors import TransformErrorReason
 from elspeth.contracts.malformed_response import ResponseRefusedReason
 from elspeth.contracts.uri import UriReference, UriReferenceLimit, parse_uri_reference, resolve_uri_reference
@@ -21,12 +22,7 @@ from elspeth.core.security.web import (
     validate_allowed_http_origin,
     validate_literal_ip_for_ssrf,
 )
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    MAX_AUDIT_QUERY_CHARS,
-    MAX_AUDIT_QUERY_FIELDS,
-    is_capability_query_param,
-    is_sensitive_query_param,
-)
+from elspeth.plugins.infrastructure.clients.fingerprinting import is_capability_query_param
 
 _MAX_DISCOVERED_URL_BYTES = 8192
 
@@ -110,7 +106,9 @@ def resolve_discovered_href(
         # The query is emitted exactly as the page wrote it, and some servers
         # split parameters on ';' as well as '&', so inspect both separators.
         query = resolved.record_query_fields(MAX_AUDIT_QUERY_FIELDS)
-        if any(is_sensitive_query_param(name) or is_capability_query_param(name) for name, _ in query):
+        if query_has_sensitive_field(resolved.host, resolved.query or "") or any(
+            is_sensitive_query_param(name) or is_capability_query_param(name) for name, _ in query
+        ):
             raise RecordLinkPolicyError()
 
         # Userinfo was refused by the origin gate and the fragment was dropped

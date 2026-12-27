@@ -7,11 +7,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from elspeth.contracts import Checkpoint, NodeType
+from elspeth.contracts import Checkpoint, NodeType, PluginSchema
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.core.canonical import compute_full_topology_hash
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.dag import ExecutionGraph
+from elspeth.engine import PipelineConfig
+from tests.fixtures.base_classes import _TestSinkBase, _TestSourceBase, as_sink, as_source
+from tests.fixtures.pipeline import build_production_graph
 
 
 def _graph(*, checkpoint_config: dict[str, object] | None = None, include_checkpoint: bool = True) -> ExecutionGraph:
@@ -68,6 +71,95 @@ def test_validate_rejects_incompatible_format_versions_before_topology(
     assert result.reason is not None
     assert reason_fragment in result.reason
     assert result.cause is cause
+
+
+_ID_OPTIONS: dict[str, object] = {"api_key": "only-in-the-options-Zq7", "headers": {"customer_key": "Customer"}, "model": "m"}
+
+
+def _options_with(path: tuple[str, ...], value: str) -> dict[str, object]:
+    if len(path) == 1:
+        return {**_ID_OPTIONS, path[0]: value}
+    return {**_ID_OPTIONS, "headers": {path[1]: value}}
+
+
+@pytest.mark.parametrize("path", [("api_key",), ("headers", "customer_key"), ("model",)], ids=lambda path: path[-1])
+def test_the_topology_hash_notices_each_changed_option(monkeypatch: pytest.MonkeyPatch, path: tuple[str, ...]) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "one-key")
+    start = compute_full_topology_hash(_graph(checkpoint_config=_ID_OPTIONS))
+    assert compute_full_topology_hash(_graph(checkpoint_config=_options_with(path, "changed"))) != start
+
+
+def test_the_topology_hash_reads_fingerprinted_and_developer_mode_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    def hashed(options: dict[str, object]) -> str:
+        return compute_full_topology_hash(_graph(checkpoint_config=options))
+
+    by_key = []
+    for key in ("one-key", "another-key"):
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        by_key.append((hashed(_ID_OPTIONS), hashed({"model": "m"})))
+    assert by_key[0][0] != by_key[1][0]
+    assert by_key[0][1] == by_key[1][1]
+
+    outputs = set()
+    for key in ("one-key", "another-key"):
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        for password in ("first", "second"):
+            graph = _graph()
+            graph.add_node("out", node_type=NodeType.SINK, plugin_name="database", config=_Database(password).config)
+            outputs.add(compute_full_topology_hash(graph))
+    assert len(outputs) == 4
+
+    # Developer mode records the named option itself, so its value enters the hash.
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    assert len({hashed(_ID_OPTIONS), hashed(_options_with(("api_key",), "changed")), hashed({"model": "m"})}) == 3
+
+
+def test_developer_mode_refuses_resume_after_a_raw_named_option_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    original = _graph(checkpoint_config={"headers": {"customer_key": "Title One"}})
+    changed = _graph(checkpoint_config={"headers": {"customer_key": "Title Two"}})
+
+    result = CheckpointCompatibilityValidator().validate(_checkpoint_for_graph(original), changed)
+
+    assert result.can_resume is False
+    assert result.cause is ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED
+
+
+class _Rows(_TestSourceBase):
+    name = "rows"
+    output_schema = PluginSchema
+
+
+class _Database(_TestSinkBase):
+    name = "database"
+
+    def __init__(self, password: str) -> None:
+        super().__init__()
+        url = f"postgresql+psycopg://writer:{password}@records.example.org/results"  # secret-scan: allow-this-line
+        self.config = {"schema": {"mode": "observed"}, "url": url}
+
+
+def test_the_id_of_a_database_output_reads_its_password_through_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``url`` is no name of a credential, so the graph has to say that this is a database output."""
+    ids = set()
+    for key in ("one-key", "another-key"):
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        for password in ("first", "second"):
+            config = PipelineConfig(
+                sources={"primary": as_source(_Rows())}, transforms=[], sinks={"out": as_sink(_Database(password))}, config={}
+            )
+            (sink_id,) = build_production_graph(config).get_sink_id_map().values()
+            ids.add(sink_id)
+    assert len(ids) == 4
+
+
+def test_a_refusal_names_the_new_steps() -> None:
+    checkpoint = _checkpoint_for_graph(_graph(include_checkpoint=False))
+    result = CheckpointCompatibilityValidator().validate(checkpoint, _graph(), recorded_nodes=lambda: {"source": {}})
+    assert result.reason is not None
+    assert "New since the start: 'checkpoint-node'. " in result.reason
 
 
 def test_validate_rejects_node_removal_via_topology_hash() -> None:

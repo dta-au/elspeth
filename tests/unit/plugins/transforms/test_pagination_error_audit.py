@@ -8,11 +8,11 @@ from unittest.mock import patch
 import pytest
 import respx
 
+from elspeth.contracts.audited_url import MAX_AUDIT_QUERY_CHARS
 from elspeth.contracts.errors import TransformErrorReason
 from elspeth.contracts.malformed_response import ResponseRefusedReason
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_payload_for_audit, scrub_transform_error_reason
-from elspeth.plugins.infrastructure.clients.fingerprinting import MAX_AUDIT_QUERY_CHARS
 from elspeth.plugins.infrastructure.clients.link_header import LINK_PARSE_CAP
 from elspeth.plugins.transforms.web_scrape_pagination import PageProvenance, PaginationConfig
 from elspeth.testing import make_pipeline_row

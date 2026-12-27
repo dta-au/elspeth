@@ -11,6 +11,7 @@ from pydantic import AfterValidator, BaseModel, Field, field_validator, model_va
 
 from elspeth.contracts import CallType, Determinism
 from elspeth.contracts.audit import Call
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.call_mode import SourceRequestNotSentError
@@ -43,7 +44,7 @@ from elspeth.core.security.web import (
 )
 from elspeth.core.security.web import NetworkError as SSRFNetworkError
 from elspeth.plugins.infrastructure.base import BaseTransform
-from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, fingerprint_headers, fingerprint_url
+from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, fingerprint_headers
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
     HTTPResponseBodyRefused,
@@ -322,7 +323,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:8e42bf77a8fd88d6"
+    source_file_hash: str | None = "sha256:4764254585bee2f1"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True

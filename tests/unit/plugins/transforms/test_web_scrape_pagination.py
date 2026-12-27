@@ -21,6 +21,7 @@ from hypothesis import strategies as st
 
 from elspeth.contracts import CallStatus, CallType, NodeType, TransformResult
 from elspeth.contracts.audit import Call
+from elspeth.contracts.audited_url import MAX_AUDIT_QUERY_CHARS, MAX_AUDIT_QUERY_FIELDS, fingerprint_url
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.hashing import CANONICAL_VERSION
@@ -30,7 +31,6 @@ from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients import fingerprinting
-from elspeth.plugins.infrastructure.clients.fingerprinting import MAX_AUDIT_QUERY_CHARS, MAX_AUDIT_QUERY_FIELDS
 from elspeth.plugins.infrastructure.clients.http import LOGICAL_URL_EXTENSION
 from elspeth.plugins.infrastructure.clients.link_header import LINK_PARSE_CAP, LinkGrammarError, LinkParseLimit, parse_link_header
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -1133,8 +1133,8 @@ def test_empty_reference_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "a" * 64)
     final = "https://example.com/p?api_key=example"
     response = httpx.Response(200, headers={"link": "<>; rel=next"})
-    protected = fingerprinting.fingerprint_url(final, honor_development_mode=False)
-    raw = fingerprinting.fingerprint_url(final, honor_development_mode=True)
+    protected = fingerprint_url(final, honor_development_mode=False)
+    raw = fingerprint_url(final, honor_development_mode=True)
     assert protected != raw
     for policy, expected in [(HTTPAuditPolicy.POWER_AUTOMATE_V1, protected), (HTTPAuditPolicy.GENERIC, raw)]:
         outcome = discover_next_url(response, final, PaginationConfig(mode="link_header"), audit_policy=policy)

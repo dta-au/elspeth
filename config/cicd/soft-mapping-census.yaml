@@ -133,13 +133,21 @@ files:
     dict[str, Any]: 18
   src/elspeth/core/canonical.py:
     dict[str, Any]: 1
+  src/elspeth/core/checkpoint/changed_options.py:
+    Mapping[str, object]: 3
+    dict[str, object]: 2
+  src/elspeth/core/checkpoint/compatibility.py:
+    Mapping[str, object]: 2
+  src/elspeth/core/checkpoint/recovery.py:
+    dict[str, object]: 2
   src/elspeth/core/checkpoint/serialization.py:
     dict[str, object]: 2
   src/elspeth/core/config.py:
-    Mapping[str, object]: 4
+    Mapping[str, Any]: 1
+    Mapping[str, object]: 10
     boundary: 3
     dict[str, Any]: 17
-    dict[str, object]: 3
+    dict[str, object]: 9
   src/elspeth/core/dag/builder.py:
     Mapping[str, Any]: 1
   src/elspeth/core/dag/schema_factory.py:
@@ -1060,10 +1068,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 730
-  Mapping[str, object]: 319
+  Mapping[str, Any]: 731
+  Mapping[str, object]: 330
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 882
-  dict[str, object]: 385
-  soft: 2325
+  dict[str, object]: 395
+  soft: 2347

@@ -26,6 +26,7 @@ import httpx
 import structlog
 from pydantic import BaseModel, Field, model_validator
 
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallError
 from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.freeze import freeze_fields
@@ -37,12 +38,7 @@ from elspeth.core.security.web import NetworkError, SSRFBlockedError, SSRFSafeRe
 from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.plugins.infrastructure.clients.base import CallTiming, acquire_rate_limit
 from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client, http_deadline_scope
-from elspeth.plugins.infrastructure.clients.fingerprinting import (
-    filter_response_headers,
-    fingerprint_headers,
-    fingerprint_url,
-    safe_http_error_text,
-)
+from elspeth.plugins.infrastructure.clients.fingerprinting import filter_response_headers, fingerprint_headers, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.response_text import decode_response_text, has_no_content
 
 if TYPE_CHECKING:

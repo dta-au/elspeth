@@ -6,8 +6,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from elspeth.contracts import ArtifactDescriptor, PluginSchema, SourceRow
 from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -58,4 +61,25 @@ def test_prepare_audited_sources_reconstructs_live_run_without_source_load(tmp_p
     assert [row.row for row in plan["primary"].rows] == [{"value": 7}, {"value": 8}]
     assert [row.source_row_index for row in plan["primary"].rows] == [0, 1]
     assert source.load_count == 1
+    db.close()
+
+
+def test_a_source_with_a_credential_is_compared_as_its_record_holds_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
+    payload_store = FilesystemPayloadStore(tmp_path / "payloads")
+    source = _AuditedSource()
+    source.config = {"schema": {"mode": "observed"}, "api_key": "only-in-the-options-Zq7"}
+    config = PipelineConfig(sources={"primary": as_source(source)}, transforms=[], sinks={"output": as_sink(_AuditedSink())}, config={})
+    result = Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=payload_store)
+    read = RecorderFactory.read_only(db, payload_store=payload_store)
+
+    plan = prepare_audited_sources(read, result.run_id, config.sources)
+    assert [row.row for row in plan["primary"].rows] == [{"value": 7}, {"value": 8}]
+
+    source.config = {**source.config, "api_key": "another-value-Kp4"}
+    with pytest.raises(AuditIntegrityError, match="configuration differs") as refused:
+        prepare_audited_sources(read, result.run_id, config.sources)
+    assert "another-value-Kp4" not in str(refused.value)
     db.close()

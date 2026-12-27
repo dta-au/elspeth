@@ -592,3 +592,22 @@ def test_cli_llm_replay_skips_sdk_and_verify_persists_mismatch(tmp_path: Path) -
     assert "error evidence is malformed" in refused.output
     client.chat.completions.create.assert_not_called()
     assert sink_path.read_bytes() == artifact
+
+
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+def test_a_source_with_a_name_like_a_credential_can_be_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+    settings = yaml.safe_load(yaml.safe_dump(_settings(tmp_path)))
+    (tmp_path / "input.csv").write_text("customer_key\n7\n8\n")
+    settings["sources"]["primary"]["options"]["field_mapping"] = {"customer_key": "value"}
+    path = tmp_path / "settings.yaml"
+    command = ["--no-dotenv", "run", "--settings", str(path), "--execute", "--format", "json"]
+    path.write_text(yaml.safe_dump(settings))
+    live = CliRunner().invoke(app, command)
+    assert live.exit_code == 0, live.output
+    run_id = json.loads(live.output.strip().splitlines()[-1])["run_id"]
+
+    path.write_text(yaml.safe_dump(settings | {"run_mode": mode, "replay_from": run_id}))
+    again = CliRunner().invoke(app, command)
+
+    assert again.exit_code == 0, again.output

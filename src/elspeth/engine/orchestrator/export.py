@@ -265,7 +265,7 @@ def export_landscape(
         from elspeth.contracts.errors import AuditIntegrityError
         from elspeth.contracts.schema import SchemaConfig
         from elspeth.core.canonical import canonical_json, stable_hash
-        from elspeth.core.config import sanitize_node_config_for_audit
+        from elspeth.core.config import sanitize_node_config_for_audit, sink_effect_target_config
 
         # Snapshot first: export audit rows can never recurse into their own bytes.
         factory = RecorderFactory(db, payload_store=payload_store)
@@ -317,7 +317,7 @@ def export_landscape(
             snapshot=snapshot,
             sink=sink,
             sink_node_id=sink.node_id,
-            target_config=dict(settings.sinks[sink_name].options),
+            target_config=sink_effect_target_config(settings.sinks[sink_name].options, plugin_name=settings.sinks[sink_name].plugin),
             worker_id=worker_id,
             coordination_token=coordination_token,
             check_export_authority=check_export_authority,
@@ -364,6 +364,7 @@ def _audit_export_resume_target_refusal(
 ) -> str | None:
     """Refuse a resume whose settings diverge from its durable target identity."""
     from elspeth.contracts.sink_effects import SinkEffectInputKind
+    from elspeth.core.config import sink_effect_target_config
     from elspeth.core.landscape.execution.sink_effect_identity import compute_sink_effect_target_hash
 
     export_config = settings.landscape.export
@@ -374,7 +375,8 @@ def _audit_export_resume_target_refusal(
     sink_name = export_config.sink
     if sink_name is None:
         return None
-    target_hash = compute_sink_effect_target_hash(dict(settings.sinks[sink_name].options))
+    output = settings.sinks[sink_name]
+    target_hash = compute_sink_effect_target_hash(sink_effect_target_config(output.options, plugin_name=output.plugin))
     audit_effects = tuple(effect for effect in effects if effect.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT)
     if not audit_effects:
         return None

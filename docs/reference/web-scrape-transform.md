@@ -90,7 +90,9 @@ transforms:
 
 This ABN Lookup address is an example of a government search result page. The
 same options work with another page by changing its URL and query names. Use
-`query` for fixed parameters, such as `{page: '1'}`. A row-bound query value
+`query` for fixed parameters, such as `{page: '1'}`. A key, such as `api_key`,
+`jwt` or the `code` of an Azure function, is refused in both; it belongs in a fixed
+`url`, which the record holds with a fingerprint in the place of the key. A row-bound query value
 must be a string; missing, invalid, or oversized URLs fail before DNS. Query
 parameter names associated with credentials are rejected. Query values and the
 resulting URL are audit evidence, so search terms should not contain secrets.
@@ -400,6 +402,10 @@ hardcodes the fix; the plugin owns it.
   search term and page number. Complex links, credential-shaped parameters,
   and opaque cursor/capability parameters are redacted in the audit record and
   cannot be replayed as exact transport evidence.
+- A run of `web_scrape` or `blob_fetch` cannot be replayed from its record if the
+  address of a request has a credential-shaped query value, such as `api_key`,
+  `sig`, `jwt` or the `code` of an Azure function. The record holds a fingerprint
+  in the place of the value.
 
 ## Installation
 

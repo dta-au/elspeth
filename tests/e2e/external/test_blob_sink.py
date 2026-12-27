@@ -7,10 +7,13 @@ import io
 import json
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 import pytest
+from typer.testing import CliRunner
 
+from elspeth.cli import app
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
@@ -26,6 +29,8 @@ from elspeth.contracts.sink_effects import (
 from elspeth.plugins.sinks._remote_object_effects import RemoteObjectCollisionError
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink
 from tests.fixtures.base_classes import inject_write_failure
+from tests.helpers.credential_search import files_holding
+from tests.integration.cli.test_output_that_cannot_be_reached import _settings
 
 pytestmark = pytest.mark.e2e
 
@@ -210,3 +215,21 @@ class TestBlobSink:
         with pytest.raises(RemoteObjectCollisionError):
             _prepare_effect(colliding, [{"id": 2, "name": "Grace"}], operation_id="idempotent-collision")
         assert _read_blob(azurite_blob_container, blob_path).decode("utf-8") == '{"id": 1, "name": "Ada"}\n'
+
+    def test_a_run_writes_through_a_connection_string(
+        self, azurite_blob_container: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+        monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+        monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+        options = _sink_config(azurite_blob_container, blob_path="run.jsonl", format_="jsonl")
+        settings = _settings(tmp_path, {"plugin": "azure_blob", "options": options})
+
+        result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
+
+        assert result.exit_code == 0, result.output
+        assert [json.loads(line)["email"] for line in _read_blob(azurite_blob_container, "run.jsonl").splitlines()] == ["a", "b", "c"]
+        account_key = azurite_blob_container["connection_string"].partition("AccountKey=")[2].partition(";")[0]
+        assert files_holding(tmp_path, account_key) == {"settings.yaml"}
+        assert "audit.db" in files_holding(tmp_path, azurite_blob_container["container"])
+        assert account_key not in result.output + caplog.text

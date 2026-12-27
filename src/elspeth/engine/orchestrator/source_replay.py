@@ -45,6 +45,7 @@ from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_loads
+from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.core.landscape.data_flow.serialization import read_node_error
 from elspeth.core.landscape.schema import SOURCE_DELIVERS_NO_MORE_STATES, RunSourceLifecycleState
 from elspeth.core.operations import track_operation
@@ -454,7 +455,7 @@ def prepare_audited_sources(
         audited_name = audited_config.pop("source_name")
         if (
             audited_name != name
-            or stable_hash(audited_config) != stable_hash(source.config)
+            or stable_hash(audited_config) != stable_hash(sanitize_node_config_for_audit(source.config, plugin_name=source.name))
             or node.plugin_version != source.plugin_version
             or node.source_file_hash != source.source_file_hash
         ):

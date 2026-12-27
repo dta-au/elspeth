@@ -20,6 +20,7 @@ from elspeth.contracts.enums import NodeType, OutputMode
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, get_raw_schema_config
+from elspeth.contracts.security import SecretFingerprintError
 from elspeth.contracts.types import (
     AggregationName,
     BranchName,
@@ -381,6 +382,8 @@ def build_execution_graph(
     pre-ADR singular ``source=`` / ``source_settings=`` keyword shim
     and its ``legacy_single_source_invocation`` branch are deleted.
     """
+    from elspeth.core.config import node_identity_config
+
     if not sources:
         raise GraphValidationError("ExecutionGraph requires at least one source")
     if not sinks:
@@ -397,7 +400,7 @@ def build_execution_graph(
     queue_settings = queues or {}
     graph = cls()
 
-    def node_id(prefix: str, name: str, config: NodeConfig, sequence: int | None = None) -> NodeID:
+    def node_id(prefix: str, name: str, config: NodeConfig, sequence: int | None = None, *, plugin_name: str | None = None) -> NodeID:
         """Generate deterministic node ID based on plugin type and config.
 
         Node IDs must be deterministic for checkpoint/resume compatibility.
@@ -412,6 +415,7 @@ def build_execution_graph(
             name: Plugin name
             config: Plugin configuration dict
             sequence: Optional sequence number for duplicate configs (transforms, aggregations)
+            plugin_name: Plugin of the node, whose options may hold a credential
 
         Returns:
             Deterministic node ID
@@ -419,7 +423,11 @@ def build_execution_graph(
         # Create stable hash of config using RFC 8785 canonical JSON
         # CRITICAL: Must use canonical_json() not json.dumps() for true determinism
         # (floats, nested dicts, datetime serialization must be consistent)
-        config_str = canonical_json(config)
+        try:
+            identity = node_identity_config(config, plugin_name=plugin_name)
+        except SecretFingerprintError as exc:
+            raise GraphValidationError(str(exc), component_id=name, component_type=prefix) from exc
+        config_str = canonical_json(identity)
         config_hash = hashlib.sha256(config_str.encode()).hexdigest()[:12]  # 48 bits
 
         # Include sequence number for nodes that can have duplicates
@@ -491,7 +499,7 @@ def build_execution_graph(
             )
         source_node_config = dict(source_config)
         source_node_config["source_name"] = source_name
-        source_id = node_id("source", source_name, source_node_config)
+        source_id = node_id("source", source_name, source_node_config, plugin_name=source_instance.name)
         source_ids[source_name] = source_id
         graph.add_node(
             source_id,
@@ -508,7 +516,7 @@ def build_execution_graph(
     sink_ids: dict[SinkName, NodeID] = {}
     for sink_name, sink in sinks.items():
         sink_config = sink.config
-        sid = node_id("sink", sink_name, sink_config)
+        sid = node_id("sink", sink_name, sink_config, plugin_name=sink.name)
         sink_ids[SinkName(sink_name)] = sid
         sink_schema_config = _parse_contract_schema_config(
             sink_config,
@@ -561,7 +569,7 @@ def build_execution_graph(
     for seq, wired in enumerate(transforms):
         transform = wired.plugin
         transform_config = transform.config
-        tid = node_id("transform", wired.settings.name, transform_config)
+        tid = node_id("transform", wired.settings.name, transform_config, plugin_name=transform.name)
         transform_ids_by_name[wired.settings.name] = tid
         transform_ids_by_seq[seq] = tid
 
@@ -631,7 +639,7 @@ def build_execution_graph(
             "options": dict(agg_config.options),
             "input_schema": transform_config["schema"],  # Input validation, not output
         }
-        aid = node_id("aggregation", agg_name, agg_node_config)
+        aid = node_id("aggregation", agg_name, agg_node_config, plugin_name=transform.name)
         aggregation_ids[AggregationName(agg_name)] = aid
 
         # Aggregations have dynamic output by design — BatchStats produces
@@ -936,7 +944,7 @@ def build_execution_graph(
                     "policy": scope.policy,
                 },
             }
-            col_id = node_id("collector", collector_name, collector_node_config)
+            col_id = node_id("collector", collector_name, collector_node_config, plugin_name=transform.name)
             collector_ids[CollectorName(collector_name)] = col_id
             collector_transforms[CollectorName(collector_name)] = transform
             collector_output_schema_config = transform._output_schema_config

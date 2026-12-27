@@ -50,6 +50,7 @@ from elspeth.contracts.sink_effects import (
 if TYPE_CHECKING:
     from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.contexts import SinkContext
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, OutputCollisionPolicy, SinkPathConfig, TextEncoding
 from elspeth.plugins.infrastructure.display_headers import (
@@ -83,6 +84,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
+    target_was_present,
 )
 
 
@@ -304,7 +306,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7f73e3a30ffe9dd6"
+    source_file_hash: str | None = "sha256:cd5da8b7d9b1fb5c"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -434,7 +436,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         from elspeth.contracts.sink import OutputValidationResult
 
         # No file = valid (will create with correct headers)
-        if not self._path.exists():
+        if stat_if_present(self._path) is None:
             return OutputValidationResult.success()
 
         try:
@@ -607,7 +609,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             target_snapshot_members=target_snapshot_members,
         )
         existing_headers: list[str] = []
-        if include_baseline and target.exists():
+        if include_baseline and target_was_present(request.inspection):
             existing_headers = _header_in_file(target, encoding=self._encoding, delimiter=self._delimiter)
         # A file that holds blank lines only has no record to keep: it gets a header, like an empty file.
         baseline_nonempty = bool(existing_headers)

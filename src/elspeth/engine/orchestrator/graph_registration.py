@@ -34,6 +34,7 @@ from elspeth.contracts.types import (
     SinkName,
 )
 from elspeth.core.canonical import stable_hash
+from elspeth.core.config import node_identity_config
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.graph_wiring import build_source_id_map
 from elspeth.engine.orchestrator.landscape_registration import (
@@ -232,7 +233,7 @@ class GraphRegistrationService:
                 source_node_id=source_node_id,
                 source_name=source_name,
                 plugin_name=source.name,
-                config_hash=stable_hash(source.config),
+                config_hash=stable_hash(node_identity_config(source.config, plugin_name=source.name)),
                 source_schema_json=json.dumps(source.output_schema.model_json_schema()),
                 schema_contract=source.get_schema_contract(),
                 lifecycle_state=RunSourceLifecycleState.READY,
