@@ -335,13 +335,28 @@ def _assert_nothing_published(client: SyncASGITestClient, events: list[str]) -> 
         assert conn.execute(select(library_entries_table)).first() is None
 
 
+def _assert_upload_refused(
+    client: SyncASGITestClient, events: list[str], session_id: UUID, description: str, nodes: dict[str, list[str]]
+) -> None:
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Ratings"})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"] == {
+        "error_type": "library_entry_needs_inline_text",
+        "detail": f"Library entries cannot include uploaded files. {description}. "
+        "Write the content into the pipeline itself or remove the option or step, then publish again.",
+        "nodes": nodes,
+    }
+    _assert_nothing_published(client, events)
+
+
 @pytest.mark.parametrize(
     ("path", "label"),
     [
-        ("prompt_template", "the prompt"),
-        ("system_prompt", "the system prompt"),
-        ("queries.q2.template", "the prompt for query 'q2'"),
-        ("lookup.guide", "lookup 'guide'"),
+        ("prompt_template", "The prompt"),
+        ("system_prompt", "The system prompt"),
+        ("queries.q2.template", "The prompt for query 'q2'"),
+        ("queries[1].template", "The prompt for query 2"),
+        ("lookup.guide", "Lookup 'guide'"),
     ],
 )
 def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestClient, _Actor, list[str]], path: str, label: str) -> None:
@@ -352,12 +367,15 @@ def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestCli
 
     def save(value: object) -> None:
         options: dict[str, Any] = {"prompt_template": "Rate {{ row.review }}", "system_prompt": "Rate reviews."}
-        target = options
-        *parents, key = path.split(".")
-        for parent in parents:
-            target[parent] = {}
-            target = target[parent]
-        target[key] = value
+        if path == "queries[1].template":
+            options["queries"] = [{"name": "q1", "template": "First"}, {"name": "q2", "template": value}]
+        else:
+            target = options
+            *parents, key = path.split(".")
+            for parent in parents:
+                target[parent] = {}
+                target = target[parent]
+            target[key] = value
         if isinstance(options["prompt_template"], str):
             review = _pending_requirement(InterpretationKind.LLM_PROMPT_TEMPLATE, component_id="rate")
             review.update(
@@ -371,15 +389,7 @@ def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestCli
         _persist_state(client, session_id, replace(state, nodes=(node,)))
 
     save({"blob_ref": str(uuid4()), "mode": "inline_content", "sha256": "ab" * 32, "encoding": "utf-8"})
-    refused = client.post(url, json={"title": "Ratings"})
-    assert refused.status_code == 409, refused.text
-    assert refused.json()["detail"] == {
-        "error_type": "library_entry_needs_inline_text",
-        "detail": f"Library entries cannot include uploaded files. Write the text directly into {label} in step 'rate', "
-        "then publish again.",
-        "nodes": {"rate": [path]},
-    }
-    _assert_nothing_published(client, events)
+    _assert_upload_refused(client, events, session_id, f"{label} in step 'rate' uses one", {"rate": [path]})
 
     save("Give a score for {{ row.review }}")
     published = client.post(url, json={"title": "Ratings"})
@@ -389,6 +399,57 @@ def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestCli
     assert payload == generate_public_yaml(inline).encode()
     assert b"Give a score for {{ row.review }}" in payload
     assert events == ["published"]
+
+
+_UPLOAD = {"blob_ref": str(uuid4()), "mode": "inline_content", "sha256": "ab" * 32}
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options", "path", "label"),
+    [
+        ("llm", {"lookup": _UPLOAD}, "lookup", "The lookup table"),
+        ("llm", {"lookup": {"blob_id": _UPLOAD}}, "lookup.blob_id", "Lookup 'blob_id'"),
+        ("llm", {"lookup": {"source_authoring": {"guide": _UPLOAD}}}, "lookup.source_authoring.guide", "Lookup 'source_authoring.guide'"),
+        ("file_inject", {"files": {"guide": {"content": _UPLOAD}}}, "files.guide.content", "The content of file 'guide'"),
+    ],
+)
+def test_publish_names_uploaded_step_options(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], plugin: str, options: dict[str, Any], path: str, label: str
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    node = replace(state.nodes[0], id="rate", plugin=plugin, options=options)
+    _persist_state(client, session_id, replace(state, nodes=(node,)))
+    _assert_upload_refused(client, events, session_id, f"{label} in step 'rate' uses one", {"rate": [path]})
+
+
+@pytest.mark.parametrize(
+    ("source_plugin", "output_file", "description"),
+    [
+        ("llm", False, "The system prompt in source 'source' uses one"),
+        ("csv", False, "Option 'delimiter' in source 'source' uses one"),
+        (None, True, "Option 'delimiter' in output 'out' uses one"),
+        ("csv", True, "Option 'delimiter' in source 'source' and option 'delimiter' in output 'out' use one"),
+    ],
+)
+def test_publish_names_uploaded_source_and_output_options(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], source_plugin: str | None, output_file: bool, description: str
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    if source_plugin:
+        source = state.sources["source"]
+        options = {**source.options, "delimiter": _UPLOAD}
+        if source_plugin == "llm":
+            options = {"profile": "text-model", "prompt_template": "Supply a review.", "system_prompt": _UPLOAD, "response_field": "review"}
+        state = replace(state, sources={"source": replace(source, plugin=source_plugin, options=options)})
+    if output_file:
+        output = state.outputs[0]
+        state = replace(state, outputs=(replace(output, options={**output.options, "delimiter": _UPLOAD}),))
+    _persist_state(client, session_id, state)
+    _assert_upload_refused(client, events, session_id, description, {})
 
 
 def test_publish_review_drift_refuses_without_writing(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:
