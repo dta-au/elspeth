@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal, NotRequired, TypedDict
 
 from opentelemetry import metrics
 from sqlalchemy import Row, Select, String, select
@@ -184,6 +185,32 @@ class TutorialProgressConflict(RuntimeError):
     """A late resume-state write tried to repopulate a completed tutorial."""
 
 
+type _ProgressField = Literal["tutorial_stage", "tutorial_session_id", "tutorial_run_id", "tutorial_source_data_hash"]
+
+
+class _PreferencesColumns(TypedDict):
+    user_id: str
+    freeform_intro_dismissed_at: datetime | None
+    tutorial_completed_at: datetime | None
+    show_advanced: bool
+    updated_at: datetime
+    tutorial_stage: str | None
+    tutorial_session_id: str | None
+    tutorial_run_id: str | None
+    tutorial_source_data_hash: str | None
+
+
+class _PreferencesUpdate(TypedDict):
+    updated_at: datetime
+    freeform_intro_dismissed_at: NotRequired[datetime | None]
+    tutorial_completed_at: NotRequired[datetime | None]
+    show_advanced: NotRequired[bool]
+    tutorial_stage: NotRequired[str | None]
+    tutorial_session_id: NotRequired[str | None]
+    tutorial_run_id: NotRequired[str | None]
+    tutorial_source_data_hash: NotRequired[str | None]
+
+
 class PreferencesService:
     """Reads and writes per-user composer preferences."""
 
@@ -292,7 +319,7 @@ class PreferencesService:
         # Tutorial resume fields (elspeth-918f4434b3) — each carries the same
         # absent-vs-explicit-null discrimination as the tutorial
         # timestamps. See the completion-clears-progress rule below.
-        progress_fields = (
+        progress_fields: tuple[_ProgressField, ...] = (
             "tutorial_stage",
             "tutorial_session_id",
             "tutorial_run_id",
@@ -375,7 +402,7 @@ class PreferencesService:
                 # any in-progress tutorial. Without this rule a stale
                 # ``tutorial_stage`` would resurrect a mid-tutorial resume
                 # after a reset, breaking the restart-cleanly contract.
-                def _resolve_progress(name: str) -> str | None:
+                def _resolve_progress(name: _ProgressField) -> str | None:
                     if progress_in_payload[name]:
                         value: str | None = getattr(payload, name)
                         return value
@@ -388,13 +415,16 @@ class PreferencesService:
 
                 resolved_progress = {name: _resolve_progress(name) for name in progress_fields}
 
-                values: dict[str, object] = {
+                values: _PreferencesColumns = {
                     "user_id": user_id,
                     "freeform_intro_dismissed_at": resolved_intro,
                     "tutorial_completed_at": resolved_tutorial,
                     "show_advanced": resolved_advanced,
                     "updated_at": now,
-                    **resolved_progress,
+                    "tutorial_stage": resolved_progress["tutorial_stage"],
+                    "tutorial_session_id": resolved_progress["tutorial_session_id"],
+                    "tutorial_run_id": resolved_progress["tutorial_run_id"],
+                    "tutorial_source_data_hash": resolved_progress["tutorial_source_data_hash"],
                 }
                 dialect = conn.dialect.name
                 stmt: SQLiteInsert | PostgreSQLInsert
@@ -407,7 +437,7 @@ class PreferencesService:
                         "PreferencesService requires an atomic upsert for session database "
                         f"dialect {dialect!r}; supported dialects: sqlite, postgresql"
                     )
-                update_clause: dict[str, object] = {"updated_at": now}
+                update_clause: _PreferencesUpdate = {"updated_at": now}
                 if intro_in_payload:
                     update_clause["freeform_intro_dismissed_at"] = payload.freeform_intro_dismissed_at
                 if tutorial_in_payload:
