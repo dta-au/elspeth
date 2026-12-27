@@ -44,6 +44,8 @@ from tests.unit.web.sessions.test_routes import _settled_composer_response_async
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.payload_ledger.grants import ShareGrants
+from elspeth.web.audit_readiness.service import ReadinessService
 from elspeth.web.blobs.prompt_text_routes import create_prompt_text_router
 from elspeth.web.composer.advisor_audit import AdvisorCheckpointPassRecord, persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
@@ -61,6 +63,7 @@ from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.pending_interpretation import _SessionPendingInterpretationPlanner
 from elspeth.web.shareable_reviews.service import CompositionNotRunnableError, ShareableReviewService
+from elspeth.web.shareable_reviews.signer import ShareTokenSigner
 
 CASES = ["flagged", "unavailable"]
 DESCRIBE = ("set_metadata", {"patch": {"description": "Rates every row."}})
@@ -397,12 +400,12 @@ async def test_blocked_draft_is_not_shared_for_review(tmp_path: Path, monkeypatc
     sharing = ShareableReviewService(
         session_service=harness.service,
         execution_service=_RealPreflight(harness),
-        readiness_service=MagicMock(),
-        signer=MagicMock(),
+        readiness_service=MagicMock(spec=ReadinessService),
+        signer=MagicMock(spec=ShareTokenSigner),
         settings=settings,
         sessions_db_engine=harness.service._engine,
         session_operation_authority=harness.service.session_operation_authority,
-        grants=MagicMock(),
+        grants=MagicMock(spec=ShareGrants),
         telemetry=harness.app.state.sessions_telemetry,
         blob_service=harness.blob_service,
     )
