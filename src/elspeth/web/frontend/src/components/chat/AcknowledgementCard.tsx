@@ -276,6 +276,13 @@ export function parseDataContractDraft(draft: string): DataContractDraft | null 
   };
 }
 
+const PROMPT_WORDING = {
+  llm: { line: "The LLM wrote the instruction for this step.", shows: "the LLM's instruction;" },
+  "user-file": { line: "The instruction for this step comes from a file supplied by a user.", shows: "the file's text;" },
+  "user-files": { line: "The instruction for this step comes from files supplied by a user.", shows: "the text of the files." },
+  neutral: { line: "This step's instruction is waiting for your approval.", shows: "the instruction;" },
+};
+
 interface CardPresentation {
   /** Title row: humanised step label · kind (e.g. "Summarise step · model"). */
   title: string;
@@ -314,11 +321,7 @@ function getCardPresentation(
     case "llm_prompt_template":
       return {
         title: `${stepTitle} · prompt`,
-        line: byLlm
-          ? "The LLM wrote the instruction for this step."
-          : author === "user-file"
-            ? "The instruction for this step comes from a file supplied by a user."
-            : "This step's instruction is waiting for your approval.",
+        line: PROMPT_WORDING[author ?? "neutral"].line,
         // Prompt cards use the two-stage View→Approve button, so the accept
         // action is named "Approve" (visible label and accessible name must
         // agree — WCAG 2.5.3 label-in-name).
@@ -590,7 +593,7 @@ export function AcknowledgementCard({
     }
   }, [mode]);
 
-  const author = reviewAuthor(event, promptReview.status === "ready" ? promptReview.snapshot : undefined);
+  const author = reviewAuthor(event, promptReview.status === "ready" ? { snapshot: promptReview.snapshot, slotViews } : undefined);
   const presentation = getCardPresentation(
     event,
     stepLabel,
@@ -906,9 +909,8 @@ export function AcknowledgementCard({
               promptGateReason
             ) : (
               <>
-            <strong>{ACKNOWLEDGEMENT_VIEW_PROMPT_LABEL}</strong> shows the{" "}
-            {author === "user-file" ? "file's text" : author === "llm" ? "LLM's instruction" : "instruction"};{" "}
-            {ACKNOWLEDGEMENT_APPROVE_LABEL} unlocks once you have viewed it.
+                <strong>{ACKNOWLEDGEMENT_VIEW_PROMPT_LABEL}</strong> shows {PROMPT_WORDING[author ?? "neutral"].shows}{" "}
+                {ACKNOWLEDGEMENT_APPROVE_LABEL} unlocks once you have viewed it.
               </>
             )}
           </p>

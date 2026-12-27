@@ -153,6 +153,21 @@ function extractSummariesFromPreviewText(
   return { summaries, unreadable };
 }
 
+/** Defer to a later publication in the manifest for this sink and file.
+ * Its own preview still reports any failure or truncation. */
+function isReplacedPublication(error: unknown, artifacts: readonly RunOutputArtifact[], index: number): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  if (!("status" in error) || error.status !== 409) return false;
+  if (!("error_type" in error) || error.error_type !== "artifact_content_drift") return false;
+  const current = artifacts[index];
+  for (let i = index + 1; i < artifacts.length; i++) {
+    const later = artifacts[i];
+    if (later.artifact_type !== "file" || !later.publication_performed) continue;
+    if (later.sink_node_id === current.sink_node_id && later.path_or_uri === current.path_or_uri) return true;
+  }
+  return false;
+}
+
 interface LiveOutputsState {
   runId: string;
   /** First downloadable file whose preview passed backend verification. */
@@ -218,7 +233,7 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
       const summaries: string[] = [];
       const notices = new Set<string>();
       let unavailable = false;
-      for (const artifact of artifacts) {
+      for (const [index, artifact] of artifacts.entries()) {
         if (artifact.artifact_type !== "file") continue;
         try {
           const preview = await fetchRunOutputPreview(runId, artifact.artifact_id);
@@ -231,16 +246,16 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
           const result = extractSummariesFromPreviewText(preview.preview_text, preview.content_type);
           summaries.push(...result.summaries);
           unavailable ||= result.unreadable && !preview.truncated;
-          if (preview.truncated) {
-            const count = result.summaries.length;
+          const count = result.summaries.length;
+          // A byte cut can leave no complete JSON document or JSONL row to inspect.
+          const cutBeforeFirstRow = preview.content_type === "jsonl" && preview.row_count_preview === 0;
+          if (preview.truncated && (count > 0 || result.unreadable || cutBeforeFirstRow)) {
             notices.add(count > 0 && count === preview.row_count_preview
               ? `An output preview shows only the first ${count === 1 ? "group" : `${count} groups`}.`
               : "An output preview was cut short.");
           }
-        } catch {
-          // A purge-race or content-type mismatch on one artifact must
-          // not abort summary extraction for the rest of the manifest.
-          unavailable = true;
+        } catch (error) {
+          unavailable ||= !isReplacedPublication(error, artifacts, index);
         }
       }
 

@@ -34,9 +34,11 @@ import * as api from "@/api/client";
 
 const LLM_LINE = "The LLM wrote the instruction for this step.";
 const FILE_LINE = "The instruction for this step comes from a file supplied by a user.";
+const FILES_LINE = "The instruction for this step comes from files supplied by a user.";
 const NEUTRAL_LINE = "This step's instruction is waiting for your approval.";
 const LLM_NOTE = "View prompt shows the LLM's instruction; Approve unlocks once you have viewed it.";
 const FILE_NOTE = "View prompt shows the file's text; Approve unlocks once you have viewed it.";
+const FILES_NOTE = "View prompt shows the text of the files. Approve unlocks once you have viewed it.";
 const ANCHOR = "b".repeat(64);
 
 type Binding = PromptReviewSnapshotResponse["bindings"][number];
@@ -158,6 +160,15 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
     [
       "one user-supplied file",
       snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", "user", "verbatim")]),
+      FILE_LINE, FILE_NOTE,
+    ],
+    [
+      "one user-supplied file used twice",
+      snapshot(
+        { prompt_template: marker("u1"), system_prompt: marker("u1") },
+        [binding("prompt_template", "u1", "user", "verbatim"), binding("system_prompt", "u1", "user", "verbatim")],
+      ),
+      FILE_LINE, FILE_NOTE,
     ],
     [
       "two user-supplied files",
@@ -165,6 +176,7 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
         { prompt_template: marker("u1"), system_prompt: marker("u2") },
         [binding("prompt_template", "u1", "user", "verbatim"), binding("system_prompt", "u2", "user", "verbatim")],
       ),
+      FILES_LINE, FILES_NOTE,
     ],
     [
       "user-supplied files on a mapping-form query and the system prompt",
@@ -172,6 +184,7 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
         { system_prompt: marker("u2"), queries: { q: { input_fields: {}, template: marker("u1") } } },
         [binding("queries.q.template", "u1", "user", "verbatim"), binding("system_prompt", "u2", "user", "verbatim")],
       ),
+      FILES_LINE, FILES_NOTE,
     ],
     [
       "a user-supplied file on a list-form query, system prompt not set",
@@ -179,12 +192,13 @@ describe("prompt card wording — the prompt is entirely user-supplied files", (
         { system_prompt: null, queries: [{ name: "q", input_fields: {}, template: marker("u1") }] },
         [binding("queries.0.template", "u1", "user", "verbatim")],
       ),
+      FILE_LINE, FILE_NOTE,
     ],
-  ])("says the instruction comes from a user's file: %s", async (_name, reviewed) => {
+  ])("describes the files supplying the instruction: %s", async (_name, reviewed, line, note) => {
     vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(reviewed);
     await renderSettled();
-    expect(cardLine()).toBe(FILE_LINE);
-    expect(gateNote()).toHaveTextContent(FILE_NOTE);
+    expect(cardLine()).toBe(line);
+    expect(gateNote()).toHaveTextContent(note);
     expect(document.body).not.toHaveTextContent("The LLM wrote");
     expect(document.body).not.toHaveTextContent("LLM's instruction");
   });

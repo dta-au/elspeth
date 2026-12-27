@@ -398,6 +398,23 @@ describe("NarrativeResults", () => {
     expect(fetchRunOutputPreview).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["csv", "jsonl"] as const)("keeps a complete summary unqualified beside a cut %s of scores", async (format) => {
+    vi.mocked(fetchRunOutputs).mockResolvedValueOnce(outputsResponse([
+      fileArtifact(), fileArtifact({ artifact_id: "scores", path_or_uri: `file:///data/outputs/scores.${format}` }),
+    ]));
+    vi.mocked(fetchRunOutputPreview)
+      .mockResolvedValueOnce(jsonlPreview([{ summary: "Complete summary." }]))
+      .mockResolvedValueOnce(format === "csv" ? {
+        artifact_id: "scores", content_type: "csv", preview_text: "score\n" + "1\n".repeat(99),
+        truncated: true, row_count_preview: 100, total_size_bytes: 208,
+      } : jsonlPreview(Array.from({ length: 100 }, () => ({ score: 1 })), {
+        artifact_id: "scores", truncated: true, total_size_bytes: 1212,
+      }));
+    render(<NarrativeResults runId="run-1" />);
+    await screen.findByText("Complete summary.");
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
   it("keeps the limit and the failure visible together across outputs", async () => {
     vi.mocked(fetchRunOutputs).mockResolvedValueOnce(outputsResponse([
       fileArtifact(), fileArtifact({ artifact_id: "art-2" }), fileArtifact({ artifact_id: "art-3" }),
@@ -447,11 +464,27 @@ describe("NarrativeResults", () => {
 
     render(<NarrativeResults runId="run-1" />);
     await screen.findByText("Current publication summary.");
-    expect(screen.getByRole("status")).toHaveTextContent(/partial.*unavailable/i);
+    expect(screen.queryByRole("status")).toBeNull();
     fireEvent.click(screen.getByTestId("narrative-results-download-link"));
 
     expect(fetchRunOutputPreview).toHaveBeenCalledTimes(2);
     expect(downloadRunOutputContent).toHaveBeenCalledWith("run-1", "current");
+  });
+
+  it.each([
+    ["a different file", { path_or_uri: "file:///data/outputs/other.jsonl" }],
+    ["another sink", { sink_node_id: "other-sink" }],
+    ["an inherited record", { publication_performed: false, publication_evidence_kind: "inherited" }],
+  ] as const)("keeps a drift notice when only %s verifies", async (_case, overrides) => {
+    vi.mocked(fetchRunOutputs).mockResolvedValueOnce(outputsResponse([
+      fileArtifact(), fileArtifact({ artifact_id: "other", ...overrides }),
+    ]));
+    vi.mocked(fetchRunOutputPreview)
+      .mockRejectedValueOnce({ status: 409, error_type: "artifact_content_drift" })
+      .mockResolvedValueOnce(jsonlPreview([{ summary: "Other summary." }], { artifact_id: "other" }));
+    render(<NarrativeResults runId="run-1" />);
+    await screen.findByText("Other summary.");
+    expect(screen.getByRole("status")).toHaveTextContent(/partial.*unavailable/i);
   });
 
   it("offers no download when every artifact preview fails integrity verification", async () => {
