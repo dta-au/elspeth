@@ -1,0 +1,20 @@
+{
+  "teaching": [
+    ["Return facts about ELSPETH's Landscape audit trail.", "check_read", "LandscapeSettings and set_pipeline schema"],
+    ["Call this BEFORE answering any user question that mentions audit logging, audit database, SQLite/Postgres audit, audit backend, audit export, Landscape, or 'how do I record what the pipeline did'.", "open", "recorded, not proved"],
+    ["Audit is mandatory and operator-managed; the composer cannot configure the backend", "open", "recorded, not proved"],
+    ["Returns `enabled`, the `composer_modifiable` flag, a canonical `summary` to paraphrase, and `audit_export_summary` (the optional operator-configured export feature, also not composer-controllable).", "open", "recorded, not proved"],
+    ["Does NOT return the audit URL/path/DSN — that is operator-internal and intentionally not surfaced to the LLM.", "open", "recorded, not proved"],
+    ["This tool takes no semantic arguments.", "check_rules", "closed schema, decoder and retry"],
+    ["Call it with {\"_elspeth_no_arguments\": true} exactly.", "check_rules", "closed schema, decoder and retry"],
+    ["A pending source requirement lives under `source.options.interpretation_requirements`, not under a transform node.", "known", "recorded, not proved"],
+    ["- Audit is operator-managed.", "open", "recorded, not proved"],
+    ["If the user asks for audit storage, call `get_audit_info` and answer from its summary.", "open", "recorded, not proved"],
+    ["Do not add audit-shaped sinks.", "open", "recorded, not proved"],
+    ["- **Discovery:** `list_sources`, `get_plugin_schema`, `get_expression_grammar`, `get_plugin_assistance`, `get_audit_info`, `list_models`, `list_transforms`, `list_sinks`, `inspect_prompt_targets`", "check_discovery", "tool registry"],
+    ["This tool takes no arguments.", "check_read", "literal repair instruction"],
+    ["Call it with {}.", "check_read", "literal repair instruction"]
+  ],
+  "recorded, not proved": ["wording and standing diagnostics"],
+  "web": null
+}

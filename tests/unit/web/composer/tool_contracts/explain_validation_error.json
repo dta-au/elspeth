@@ -1,0 +1,14 @@
+{
+  "teaching": [
+    ["Get a human-readable explanation of a validation error with suggested fixes.", "check_read", "no-output draft validation and absent code"],
+    ["Pass the entry's `error_code`; only an entry without one is looked up by its full `message`.", "known", "recorded, not proved"],
+    ["Returns the `error_text` echoed, an `explanation`, a `suggested_fix`, and — when the text matched a closed code — the `error_code`.", "check_read", "no-output draft validation and absent code"],
+    ["Use `get_plugin_assistance` and `explain_validation_error` for structured repair when a proposal is rejected, rather than guessing.", "open", "recorded, not proved"],
+    ["Issue-specific `get_plugin_assistance` and `explain_validation_error` can add repair facts that the schema does not contain; use those when correcting a prior conclusion.", "open", "recorded, not proved"],
+    ["| Validation error or unclear rejection | Use `validation_guidance` if present, else `explain_validation_error` or `get_plugin_assistance`.", "open", "recorded, not proved"],
+    ["- **Diagnostics:** `explain_validation_error`, `request_advisor_hint`, `request_interpretation_review`", "open", "recorded, not proved"],
+    ["The entry's exact error_code, or its full message when it has no code.", "open", "recorded, not proved"]
+  ],
+  "recorded, not proved": ["wording and standing diagnostics"],
+  "web": null
+}
