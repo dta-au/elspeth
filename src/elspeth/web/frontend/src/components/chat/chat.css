@@ -2787,7 +2787,8 @@
   border-radius: var(--radius-sm);
 }
 
-.ack-card-prompt-pending-note {
+.ack-card-prompt-pending-note,
+.ack-card-decision-scope {
   margin: var(--space-2xs) 0 0;
   color: var(--color-text-secondary);
   font-size: var(--font-size-xs);

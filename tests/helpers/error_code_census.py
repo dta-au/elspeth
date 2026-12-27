@@ -1312,6 +1312,9 @@ class CodeCensus:
                 and not annotation
                 and node not in self._followed
                 and not isinstance(parent, (ast.ExceptHandler, ast.Compare))
+                # Class patterns and exception types inspect a class without calling it.
+                and not (isinstance(parent, ast.MatchClass) and parent.cls is node)
+                and not (isinstance(parent, ast.Tuple) and isinstance(grandparent, ast.ExceptHandler) and grandparent.type is parent)
                 and (not isinstance(parent, ast.Attribute) or parent.attr == "__call__")
             ):
                 targets, _ = self._callee(scope, node, allow_fallback=False)
