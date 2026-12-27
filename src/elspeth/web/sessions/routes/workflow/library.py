@@ -42,7 +42,15 @@ from elspeth.web.coordination.library_authority import (
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.credential_guard import require_no_credential_material_in_state
-from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
+from elspeth.web.execution.errors import interpretation_review_http_detail
+from elspeth.web.execution.http_errors import interpretation_review_http_exception
+from elspeth.web.interpretation_state import (
+    InterpretationReviewCapacityError,
+    InterpretationReviewIntegrityError,
+    InterpretationReviewPending,
+    materialize_state_for_execution,
+    refuse_unregistered_stored_decision_reviews,
+)
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
 from elspeth.web.sessions.http_group_reduction import (
@@ -362,10 +370,17 @@ def create_library_router() -> APIRouter:
             if state_record is None:
                 raise HTTPException(status_code=404, detail="No composition state exists")
             state = state_from_committed_record(state_record)
-            # The public payload drops review rows. A head holding a decision
-            # review this release does not register is an earlier release's
-            # session; refuse it before the payload is built or stored.
+            # Check stored decisions before the public projection drops review rows.
             refuse_unregistered_stored_decision_reviews(state)
+            try:
+                materialized = materialize_state_for_execution(state)
+            except (InterpretationReviewCapacityError, InterpretationReviewIntegrityError) as exc:
+                raise interpretation_review_http_exception(exc, operation="publish") from exc
+            if isinstance(materialized, InterpretationReviewPending):
+                raise HTTPException(
+                    status_code=422,
+                    detail=interpretation_review_http_detail(materialized.sites, retry="publish"),
+                )
             try:
                 entry = await run_sync_in_worker(
                     _authority(request).publish,

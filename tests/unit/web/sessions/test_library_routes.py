@@ -19,16 +19,27 @@ from httpx import AsyncClient, Response
 from sqlalchemy import func, insert, null, select, update
 
 from elspeth.contracts.auth import IdentityProviderType
+from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer import source_demand
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import LibraryForkSource, RepositoryLibraryAuthority
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import SessionOperationRecordDamagedError
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material_in_state
+from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
+    RAW_HTML_CLEANUP_USER_TERM,
+    SOURCE_AUTHORING_KEY,
+    SOURCE_COMPONENT_ID,
+)
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
     composition_states_table,
     identities_table,
@@ -36,14 +47,14 @@ from elspeth.web.sessions.models import (
     library_entries_table,
     sessions_table,
 )
-from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord
+from elspeth.web.sessions.protocol import CompositionStateData, SessionNotFoundError, SessionRecord
 from elspeth.web.sessions.routes.composer.state import seed_state_from_runtime_yaml
 from elspeth.web.sessions.routes.workflow import library as library_routes
 from elspeth.web.sessions.routes.workflow.library import create_library_router
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.worker_probe import WorkerProbe, answer_during_probe
-from tests.integration.web.conftest import _seed_session_with_state
+from tests.integration.web.conftest import _save_composition_state_with_compose_authority, _seed_session_with_state
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_explicit_failure_choices import _ordinary_failure_yaml
 from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
@@ -128,6 +139,143 @@ def _publish(client: SyncASGITestClient, *, owner: str = "alice") -> tuple[UUID,
     return session_id, published.json()
 
 
+def _persist_state(client: SyncASGITestClient, session_id: UUID, state: Any) -> Any:
+    written = state.to_dict()
+    return asyncio.run(
+        _save_composition_state_with_compose_authority(
+            client.app.state.session_service,
+            session_id,
+            CompositionStateData(
+                sources=written["sources"],
+                nodes=written["nodes"],
+                edges=written["edges"],
+                outputs=written["outputs"],
+                metadata_=written["metadata"],
+                is_valid=False,
+            ),
+            provenance="tool_call",
+        )
+    )
+
+
+def _pending_requirement(kind: InterpretationKind, *, component_id: str) -> dict[str, object]:
+    if kind is InterpretationKind.VAGUE_TERM:
+        user_term = "ambiguous"
+    elif kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
+        user_term = f"llm_prompt_template:{component_id}"
+    elif kind is InterpretationKind.LLM_MODEL_CHOICE:
+        user_term = f"llm_model_choice:{component_id}"
+    elif kind is InterpretationKind.PIPELINE_DECISION:
+        user_term = RAW_HTML_CLEANUP_USER_TERM
+    elif kind is InterpretationKind.INVENTED_SOURCE:
+        user_term = "inline_source_url_list"
+    else:
+        raise AssertionError(f"{kind.value} is derived from source demand, not a staged fixture row")
+    return {
+        "id": f"review-{kind.value}",
+        "kind": kind.value,
+        "user_term": user_term,
+        "status": "pending",
+        "draft": f"Answer for {kind.value}",
+        "event_id": None,
+        "accepted_value": None,
+        "accepted_artifact_hash": None,
+        "resolved_prompt_template_hash": None,
+    }
+
+
+def _state_with_pending_kind(client: SyncASGITestClient, session_id: UUID, kind: InterpretationKind) -> Any:
+    record = asyncio.run(client.app.state.session_service.get_current_state(session_id))
+    assert record is not None
+    state = state_from_committed_record(record)
+    [node] = state.nodes
+    if kind is InterpretationKind.SOURCE_DATA_CONTRACT:
+        demanded = replace(node, plugin="llm", options={"required_input_fields": ["colour"]})
+        return replace(state, nodes=(demanded,))
+    if kind is InterpretationKind.INVENTED_SOURCE:
+        [(source_name, source)] = state.sources.items()
+        source_options = {
+            **source.options,
+            SOURCE_AUTHORING_KEY: {
+                "modality": CreationModality.LLM_GENERATED.value,
+                "content_hash": "a" * 64,
+                "review_event_id": None,
+                "resolved_kind": None,
+            },
+            INTERPRETATION_REQUIREMENTS_KEY: [_pending_requirement(kind, component_id=SOURCE_COMPONENT_ID)],
+        }
+        return replace(state, sources={source_name: replace(source, options=source_options)})
+    plugin = (
+        "llm"
+        if kind
+        in {
+            InterpretationKind.VAGUE_TERM,
+            InterpretationKind.LLM_PROMPT_TEMPLATE,
+            InterpretationKind.LLM_MODEL_CHOICE,
+        }
+        else node.plugin
+    )
+    options = {INTERPRETATION_REQUIREMENTS_KEY: [_pending_requirement(kind, component_id=node.id)]}
+    return replace(state, nodes=(replace(node, plugin=plugin, options=options),))
+
+
+def _open_invented_source_review(client: SyncASGITestClient, session_id: UUID) -> Any:
+    record = asyncio.run(client.app.state.session_service.get_current_state(session_id))
+    assert record is not None
+    state = state_from_committed_record(record)
+    [(source_name, source)] = state.sources.items()
+    draft = "https://example.gov.au/data.csv"
+    source_options = {
+        **source.options,
+        SOURCE_AUTHORING_KEY: {
+            "modality": CreationModality.LLM_GENERATED.value,
+            "content_hash": "a" * 64,
+            "review_event_id": None,
+            "resolved_kind": None,
+        },
+        INTERPRETATION_REQUIREMENTS_KEY: [
+            {**_pending_requirement(InterpretationKind.INVENTED_SOURCE, component_id=SOURCE_COMPONENT_ID), "draft": draft}
+        ],
+    }
+    anchor = _persist_state(client, session_id, replace(state, sources={source_name: replace(source, options=source_options)}))
+    service = client.app.state.session_service
+
+    async def create() -> Any:
+        lease = await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=session_id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=service.session_operation_lease_seconds,
+        )
+        async with lease:
+            result = await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=anchor.id,
+                affected_node_id=SOURCE_COMPONENT_ID,
+                tool_call_id="call-library-publication-review",
+                user_term="inline_source_url_list",
+                kind=InterpretationKind.INVENTED_SOURCE,
+                llm_draft=draft,
+                model_identifier="anthropic/test-model",
+                model_version="1",
+                provider="anthropic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=lease.context,
+            )
+        return result.event
+
+    return asyncio.run(create())
+
+
+def _resolve_review(client: SyncASGITestClient, session_id: UUID, event_id: object) -> None:
+    response = client.post(
+        f"/api/sessions/{session_id}/interpretations/{event_id}/resolve",
+        json={"choice": "accepted_as_drafted"},
+    )
+    assert response.status_code == 200, response.text
+
+
 def test_fork_parent_only_payload_returns_clear_unavailable_conflict(
     library_client: tuple[SyncASGITestClient, _Actor, list[str]],
     tmp_path: Path,
@@ -176,6 +324,151 @@ def test_publish_curate_and_browse_hides_source_session(library_client: tuple[Sy
     assert browse[0]["payload_digest"] == published["payload_digest"]
     assert events == ["published", "accepted"]
     assert [call["entry_compartment_id"] for call in client.app.state.library_audit_calls] == ["test-compartment"] * 2
+
+
+def _assert_nothing_published(client: SyncASGITestClient, events: list[str]) -> None:
+    assert events == []
+    assert not any(client.app.state.library_authority._payload_store.base_path.iterdir())
+    with client.app.state.session_engine.connect() as conn:
+        assert conn.execute(select(library_entries_table)).first() is None
+
+
+def test_publish_review_drift_refuses_without_writing(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = _state_with_pending_kind(client, session_id, InterpretationKind.LLM_PROMPT_TEMPLATE)
+    [node] = state.nodes
+    [requirement] = node.options[INTERPRETATION_REQUIREMENTS_KEY]
+    # The saved answer lacks the hash that binds it to the prompt.
+    resolved = {**requirement, "status": "resolved", "event_id": str(uuid4()), "accepted_value": requirement["draft"]}
+    options = {"prompt_template": requirement["draft"], INTERPRETATION_REQUIREMENTS_KEY: [resolved]}
+    _persist_state(client, session_id, replace(state, nodes=(replace(node, options=options),)))
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Reviewed prompt"})
+
+    assert refused.status_code == 409, refused.text
+    message = "The approved llm_prompt_template review for transform 'pass' no longer matches the current pipeline. Nothing was published."
+    assert refused.json()["detail"] == {
+        "error_type": "interpretation_review_drift",
+        "kind": "interpretation_review_drift",
+        "detail": message,
+        "message": message,
+        "component_id": "pass",
+        "component_type": "transform",
+        "review_kind": "llm_prompt_template",
+    }
+    _assert_nothing_published(client, events)
+
+
+def test_publish_review_capacity_refuses_without_writing(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = _state_with_pending_kind(client, session_id, InterpretationKind.SOURCE_DATA_CONTRACT)
+    _persist_state(client, session_id, state)
+    monkeypatch.setattr(source_demand, "MAX_SOURCE_DEMAND_HYPOTHESIS_FIELD_REFERENCES", 0)
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Source contract"})
+
+    assert refused.status_code == 422, refused.text
+    message = "Source data-contract review analysis exceeds the bounded work limit. Nothing was published."
+    assert refused.json()["detail"] == {
+        "error_type": "source_data_contract_analysis_limit_exceeded",
+        "kind": "source_data_contract_analysis_limit_exceeded",
+        "detail": message,
+        "message": message,
+        "component_id": "source",
+        "component_type": "source",
+        "review_kind": "source_data_contract",
+    }
+    _assert_nothing_published(client, events)
+
+
+def test_publish_waits_for_an_open_review_without_writing_an_entry_payload_or_audit_event(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]],
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    event = _open_invented_source_review(client, session_id)
+    payload_root = client.app.state.library_authority._payload_store.base_path
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Reviewed source"})
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"] == {
+        "error_type": "interpretation_placeholder_unresolved",
+        "detail": (
+            "Unresolved interpretation review(s) — invented_source review for source 'source': "
+            "inline_source_url_list. Open the session in the composer and decide on the open cards there, "
+            "then publish it again."
+        ),
+        "placeholders": [],
+    }
+    _assert_nothing_published(client, events)
+
+    _resolve_review(client, session_id, event.id)
+    published = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Reviewed source"})
+
+    assert published.status_code == 201, published.text
+    assert events == ["published"]
+    assert any(payload_root.iterdir())
+    with client.app.state.session_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(library_entries_table)).scalar_one() == 1
+
+
+@pytest.mark.parametrize("kind", list(InterpretationKind), ids=lambda kind: kind.value)
+def test_publish_refuses_each_pending_review_kind_through_the_route(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]],
+    kind: InterpretationKind,
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    pending = _state_with_pending_kind(client, session_id, kind)
+    _persist_state(client, session_id, pending)
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": kind.value})
+
+    assert refused.status_code == 422, refused.text
+    detail = refused.json()["detail"]
+    assert detail["error_type"] == "interpretation_placeholder_unresolved"
+    assert detail["detail"].endswith("then publish it again.")
+    if kind is InterpretationKind.VAGUE_TERM:
+        assert detail["placeholders"] == [{"node_id": "pass", "term": "ambiguous"}]
+    else:
+        assert kind.value in detail["detail"]
+        assert detail["placeholders"] == []
+    if kind is InterpretationKind.SOURCE_DATA_CONTRACT:
+        assert "source_data_contract review for source 'source': source_data_contract" in detail["detail"]
+    assert events == []
+
+
+def test_publish_refuses_again_when_an_accepted_review_matter_changes(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]],
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    event = _open_invented_source_review(client, session_id)
+    _resolve_review(client, session_id, event.id)
+    record = asyncio.run(client.app.state.session_service.get_current_state(session_id))
+    assert record is not None
+    state = state_from_committed_record(record)
+    [(source_name, source)] = state.sources.items()
+    authoring = dict(source.options[SOURCE_AUTHORING_KEY])
+    authoring["content_hash"] = "b" * 64
+    changed = replace(
+        state,
+        sources={source_name: replace(source, options={**source.options, SOURCE_AUTHORING_KEY: authoring})},
+    )
+    _persist_state(client, session_id, changed)
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Changed source"})
+
+    assert refused.status_code == 422, refused.text
+    assert "invented_source review for source 'source'" in refused.json()["detail"]["detail"]
+    assert events == []
+    with client.app.state.session_engine.connect() as conn:
+        assert conn.execute(select(library_entries_table)).first() is None
 
 
 def test_credential_title_refuses_before_library_persistence_or_audit(

@@ -74,9 +74,14 @@ from elspeth.web.execution.errors import (
     RunSessionIntegrityError,
     SemanticContractViolationError,
     UnresolvedInterpretationPlaceholderError,
+    interpretation_review_http_detail,
 )
 from elspeth.web.execution.fanout_guard import FANOUT_GUARD_ERROR_TYPE, ExecutionFanoutGuardRequired
-from elspeth.web.execution.http_errors import ExecutionAcknowledgementRequired, pipeline_validation_http_exception
+from elspeth.web.execution.http_errors import (
+    ExecutionAcknowledgementRequired,
+    interpretation_review_http_exception,
+    pipeline_validation_http_exception,
+)
 from elspeth.web.execution.outputs import (
     RunOutputsAuditUnavailableError,
     filesystem_path_candidates,
@@ -1289,23 +1294,16 @@ def create_execution_router() -> APIRouter:
                 },
             ) from exc
         except UnresolvedInterpretationPlaceholderError as exc:
-            # F-17 / F-21 (Phase 5b Task 5 follow-on). Structured 422 with
-            # the structured interpretation-review sites so the frontend
-            # banner can list every unresolved site without parsing the
-            # message string. The legacy ``placeholders`` field is preserved
-            # for transform/vague-term callers during the contract migration.
-            # 422 mirrors the SemanticContractViolationError precedent
-            # above — the request was syntactically valid but the
-            # composition state is not yet executable until the operator
-            # resolves the surfaced placeholders.
+            # The banner lists every open site without parsing the message.
+            pending_detail = interpretation_review_http_detail(exc.sites, retry="execute")
             raise HTTPException(
                 status_code=422,
                 detail={
-                    "error_type": "interpretation_placeholder_unresolved",
-                    "detail": str(exc),
+                    "error_type": pending_detail["error_type"],
+                    "detail": pending_detail["detail"],
                     "kind": "interpretation_placeholder_unresolved",
-                    "message": str(exc),
-                    "placeholders": [{"node_id": node_id, "term": term} for node_id, term in exc.placeholders],
+                    "message": pending_detail["detail"],
+                    "placeholders": pending_detail["placeholders"],
                     "interpretation_sites": [
                         {
                             "component_id": site.component_id,
@@ -1339,43 +1337,8 @@ def create_execution_router() -> APIRouter:
                     "blockers": [blocker.model_dump() for blocker in exc.blockers],
                 },
             ) from exc
-        except InterpretationReviewCapacityError as exc:
-            public_detail = "Source data-contract review analysis exceeds the bounded work limit."
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "error_type": "source_data_contract_analysis_limit_exceeded",
-                    "kind": "source_data_contract_analysis_limit_exceeded",
-                    "detail": public_detail,
-                    "message": public_detail,
-                    "component_id": exc.component_id,
-                    "component_type": exc.component_type,
-                    "review_kind": exc.kind.value,
-                },
-            ) from exc
-        except InterpretationReviewIntegrityError as exc:
-            # A resolved interpretation review no longer matches the artifact
-            # it attested (the strict materializer's drift guards). This is a
-            # conflict between stored review evidence and the current
-            # composition, not a missing state. The detail is fixed copy
-            # naming the component: the raw integrity message names
-            # hash domains and never reaches the response body.
-            public_detail = (
-                f"The approved {exc.kind.value} review for {exc.component_type} {exc.component_id!r} "
-                "no longer matches the current pipeline, so the run was not started."
-            )
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error_type": "interpretation_review_drift",
-                    "kind": "interpretation_review_drift",
-                    "detail": public_detail,
-                    "message": public_detail,
-                    "component_id": exc.component_id,
-                    "component_type": exc.component_type,
-                    "review_kind": exc.kind.value,
-                },
-            ) from exc
+        except (InterpretationReviewCapacityError, InterpretationReviewIntegrityError) as exc:
+            raise interpretation_review_http_exception(exc, operation="execute") from exc
         except (LiteralCredentialEnvelopeRefused, EnvironmentReferenceEnvelopeRefused) as exc:
             raise HTTPException(
                 status_code=422,

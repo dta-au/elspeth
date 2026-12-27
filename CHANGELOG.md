@@ -875,6 +875,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A pipeline can be published to the shared library once every open review card is answered, as for a run. The refusal
+  names the open reviews.
 - The card for a term closes when an edit takes the term out of the prompt.
 - A proposal lists every setting that it changes, with the old and the new value, beside Accept and in the chat. Of
   options it says only that they change. The proposal of one node shows its routes and trigger as a whole pipeline does.
