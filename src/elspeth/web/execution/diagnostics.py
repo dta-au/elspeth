@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, get_args
 
+from pydantic import JsonValue
 from sqlalchemy import and_, func, select
 from sqlalchemy.engine import Connection
 
@@ -170,12 +171,12 @@ def llm_safe_diagnostics_snapshot(diagnostics: RunDiagnosticsResponse) -> dict[s
     return snapshot
 
 
-def _summarize_success_for_llm(reason: object) -> dict[str, bool | int | str | list[str] | dict[str, int | str]]:
+def _summarize_success_for_llm(reason: JsonValue) -> dict[str, bool | int | str | list[str] | dict[str, int | str]]:
     summary: dict[str, bool | int | str | list[str] | dict[str, int | str]] = {"redacted": True}
     if type(reason) is not dict:
         return summary
     for key, value in reason.items():
-        if key == "action" and value in get_args(TransformActionCategory):
+        if key == "action" and type(value) is str and value in get_args(TransformActionCategory):
             summary[key] = value
         elif key in ("fields_added", "fields_modified", "fields_removed") and type(value) is list:
             summary[key] = [name for name in value if is_valid_field_name(name)]
@@ -187,7 +188,8 @@ def _summarize_success_for_llm(reason: object) -> dict[str, bool | int | str | l
             counts = ("row_count", "page_count", "block_count", "warning_count", "chunk_count", "skipped_count", "quarantined_count")
             codes = (("result_status", "succeeded"), ("finish_reason", "stop"))
             summary["metadata_count"] = len(value)
-            summary[key] = {k: v for k, v in value.items() if (k in counts and type(v) is int and v >= 0) or (k, v) in codes}
+            counted: dict[str, int | str] = {k: v for k, v in value.items() if k in counts and type(v) is int and v >= 0}
+            summary[key] = counted | {k: code for k, code in codes if k in value and value[k] == code}
     return summary
 
 
