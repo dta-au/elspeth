@@ -12002,7 +12002,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
             # writer is asked for its file before a publication; the owner's transaction asks the ledger.
             # The checks that write nothing go through one repeated transaction.
-            "feca231338ec101f8fc6fd83ae6529c2b6f9b97b3109f7682aabb54829b2fb64",
+            "5a749623d3e5689bcd8655bfeae17afc6558d07763fda3974badc799a75f4279",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",

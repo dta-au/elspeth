@@ -29,7 +29,9 @@ GRAMMARS = {
 # _with_owed_decisions_of_head: one read of the head's metadata on the caller's
 # connection, under the caller's lock; it writes nothing, and a head without
 # readable metadata leaves the picked draft as it is.
-NAMESPACE_GRAMMAR = "891c9a89fe5ad38711941341c2ba9f49e7debc289a02d39db367088a27ee16f0"
+# _listed_session: the condition of list_sessions as a function; it executes nothing.
+# list_user_blob_content_hashes: one read on its own connection; it writes nothing.
+NAMESPACE_GRAMMAR = "b537cec1aef9ec1c58f50ecade68d27baba5e3e83e8e3ae49ded981233430b81"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),
