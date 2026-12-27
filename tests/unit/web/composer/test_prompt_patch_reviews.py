@@ -668,6 +668,124 @@ def test_replace_call_that_carries_the_old_prompts_rows_still_replaces(writer: s
     assert state.to_dict() == before
 
 
+@pytest.mark.parametrize("writer", _WRITERS)
+@pytest.mark.parametrize("pending", [False, True])
+def test_replacing_a_prompt_cannot_discard_a_new_definition_under_a_stored_id(writer: str, pending: bool) -> None:
+    state = _amended_approved_state(pending_audience=pending)
+    before = state.to_dict()
+    rows = _echoed_rows(state, "export")
+    audience = next(row for row in rows if row["user_term"] == "audience")
+    audience["draft"] = "everyone!"
+    text = "Write for everyone! Use {{ row.text }}."
+    call = _replace_call(writer, state, prompt=text, requirements=rows)
+    result = execute_tool(writer, call, state, _mock_catalog())
+
+    assert not result.success
+    assert result.updated_state is state and state.to_dict() == before
+    [error] = result.validation.errors
+    assert "interpretation_ref" in error.message and "definition" in error.message
+
+    # Put the definition where the author wants it in the replacement.
+    options = call["patch"] if writer == "patch_node_options" else _node_options_in_call(writer, call)
+    assert isinstance(options, dict)
+    options["interpretation_requirements"] = [audience]
+    options["prompt_template_parts"] = [
+        {"kind": "text", "text": "Write for "},
+        {"kind": "interpretation_ref", "requirement_id": "audience"},
+        {"kind": "text", "text": " Use {{ row.text }}."},
+    ]
+    applied = execute_tool(writer, call, state, _mock_catalog())
+    assert applied.success, applied.validation.errors
+    updated = applied.updated_state.nodes[0].options
+    [term] = [row for row in updated["interpretation_requirements"] if row["kind"] == "vague_term"]
+    assert (term["id"], term["draft"], term["status"]) == ("audience", "everyone!", "pending")
+    assert term["event_id"] is None and term["accepted_value"] is None
+    assert next(row for row in updated["interpretation_requirements"] if row["kind"] == "llm_prompt_template")["status"] == "pending"
+    assert updated["prompt_template"] == "Write for pending interpretation Use {{ row.text }}."
+    assert "approved_prompt_artifact_hash" not in updated
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
+@pytest.mark.parametrize("rendering", ["stored", "export"])
+def test_unchanged_parts_cannot_overwrite_an_edit_to_rendered_text(writer: str, rendering: str) -> None:
+    state = _amended_approved_state()
+    before = state.to_dict()
+    stored = state.nodes[0].options
+    text = stored["prompt_template"] if rendering == "stored" else _export_prompt(state)
+    call = _replace_call(writer, state, prompt=text, requirements=_echoed_rows(state, "export"))
+    options = call["patch"] if writer == "patch_node_options" else _node_options_in_call(writer, call)
+    assert isinstance(options, dict)
+    options["prompt_template_parts"] = deep_thaw(stored["prompt_template_parts"])
+    echo = execute_tool(writer, call, state, _mock_catalog())
+    assert echo.success, echo.validation.errors
+    assert echo.updated_state.nodes[0].options == stored
+
+    options["prompt_template"] = text + " "
+    result = execute_tool(writer, call, state, _mock_catalog())
+
+    assert not result.success
+    assert result.updated_state is state and state.to_dict() == before
+    [error] = result.validation.errors
+    assert error.error_code == "prompt_template_parts_required"
+    assert "edit" in error.message.lower() and "prompt_template_parts: null" in error.message
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
+def test_rendering_rejected_drafts_is_a_text_edit_when_no_definition_changed(writer: str) -> None:
+    state = _amended_approved_state()
+    text = "Classify old rejected broad categories for {{ row.text }}. Audience: everyone"
+    call = _replace_call(writer, state, prompt=text, requirements=_echoed_rows(state, "export"))
+    options = call["patch"] if writer == "patch_node_options" else _node_options_in_call(writer, call)
+    assert isinstance(options, dict)
+    options["prompt_template_parts"] = deep_thaw(state.nodes[0].options["prompt_template_parts"])
+
+    result = execute_tool(writer, call, state, _mock_catalog())
+
+    assert not result.success and result.updated_state is state
+    assert result.validation.errors[0].error_code == "prompt_template_parts_required"
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
+@pytest.mark.parametrize("slot", ["{billing} categories", "{{interpretation:category}}"])
+def test_resent_parts_accept_the_exact_rendering_with_a_new_definition(writer: str, slot: str) -> None:
+    state = _approved_state(structured=True)
+    rows = [{"kind": "vague_term", "user_term": "category", "draft": "{billing} categories"}]
+    call = _replace_call(writer, state, prompt="Classify " + slot + " for {{ row.text }}.", requirements=rows)
+    options = call["patch"] if writer == "patch_node_options" else _node_options_in_call(writer, call)
+    assert isinstance(options, dict)
+    options["prompt_template_parts"] = deep_thaw(state.nodes[0].options["prompt_template_parts"])
+    result = execute_tool(writer, call, state, _mock_catalog())
+
+    assert result.success, result.validation.errors
+    updated = result.updated_state.nodes[0].options
+    [term] = [row for row in updated["interpretation_requirements"] if row["kind"] == "vague_term"]
+    assert (term["status"], term["draft"], term["event_id"]) == ("pending", "{billing} categories", None)
+    assert updated["prompt_template"] == "Classify pending interpretation for {{ row.text }}."
+
+    options["prompt_template"] = "Classify " + slot + " for {{ row.text }}.!"
+    conflict = execute_tool(writer, call, state, _mock_catalog())
+    assert not conflict.success and conflict.updated_state is state
+    assert conflict.validation.errors[0].error_code == "prompt_template_parts_required"
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
+@pytest.mark.parametrize("draft", ["use {{ row.text }}", "closing }}", "a\x00b"])
+def test_term_definition_must_be_approvable_before_staging(writer: str, draft: str) -> None:
+    state = _approved_state(structured=True)
+    before = state.to_dict()
+    rows = [{"kind": "vague_term", "user_term": "category", "draft": draft}]
+    call = _replace_call(writer, state, prompt=_export_prompt(state), parts_null=False, requirements=rows)
+
+    result = execute_tool(writer, call, state, _mock_catalog())
+
+    assert not result.success
+    assert result.updated_state is state and state.to_dict() == before
+    [error] = result.validation.errors
+    assert error.error_code == "interpretation_requirements_invalid"
+    assert "definition" in error.message and "draft" in error.message
+    assert ("control" if "\x00" in draft else "{{") in error.message
+
+
 @pytest.mark.parametrize("reuse_term", [False, True])
 def test_structured_prompt_replaced_by_another_structured_prompt_in_one_call(reuse_term: bool) -> None:
     """Structured to structured is the ordinary path: new parts with the new prompt's full requirement list."""

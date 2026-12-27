@@ -154,6 +154,7 @@ from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 from elspeth.web.validation import (
     INTERPRETATION_PLACEHOLDER_RE,
+    _validate_accepted_value_content,
 )
 
 
@@ -3269,6 +3270,14 @@ def _resolver_owned_interpretation_requirement_error(
             parsed_kind = InterpretationKind(kind)
         except ValueError:
             return malformed_error
+        if parsed_kind is InterpretationKind.VAGUE_TERM:
+            try:
+                _validate_accepted_value_content(draft)
+            except ValueError as exc:
+                return (
+                    f"{tool_name} refused the term definition in {INTERPRETATION_REQUIREMENTS_KEY}[{index}].draft. "
+                    f"It cannot be approved because {exc}. Send a plain-text definition and keep template expressions in the prompt."
+                )
         if parsed_kind is InterpretationKind.PIPELINE_DECISION:
             current_registration_error = composer_pipeline_decision_user_term_error(
                 user_term=user_term,

@@ -1790,7 +1790,12 @@ def _build_set_pipeline_candidate(
                     _failure_result(state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref)
                 )
                 continue
-            node_options = _written_options_for_prompt_replacement(node_options, replacement)
+            node_options, conflict = _written_options_for_prompt_replacement(node_options, current_nodes[node_id].options)
+            if conflict is not None:
+                _record_component_rejection(
+                    _failure_result(state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref)
+                )
+                continue
             superseded_review_ids.extend(replacement.superseded_review_ids)
         review_options = _options_with_default_llm_reviews(
             node_id=node_id,
