@@ -70,7 +70,7 @@ describe("ProgressView", () => {
     expect(screen.getByText("2")).toBeInTheDocument();
     expect(screen.getByText("7 routed success")).toBeInTheDocument();
     expect(screen.getByText("2 routed failure")).toBeInTheDocument();
-    expect(screen.getByText("1 quarantined")).toBeInTheDocument();
+    expect(screen.getByText("1 token quarantined at the source or discarded during processing")).toBeInTheDocument();
   });
 
   it("shows a cancelling state after cancel is requested", () => {
@@ -227,8 +227,8 @@ describe("ProgressView", () => {
       progress: progressFixture({
         status: "completed",
         source_rows_processed: 3,
-        tokens_succeeded: 2,
-        tokens_failed: 1,
+        tokens_succeeded: 3,
+        tokens_failed: 0,
       }),
     });
 
@@ -236,7 +236,7 @@ describe("ProgressView", () => {
 
     const region = screen.getByRole("status");
     expect(region).toHaveAttribute("aria-live", "polite");
-    expect(region).toHaveTextContent(/Pipeline completed.*3 rows, 2 succeeded, 1 failed\./);
+    expect(region).toHaveTextContent(/^Pipeline completed — 3 rows, 3 succeeded, 0 failed\.$/);
   });
 
   // The cases above each mount with their terminal status ALREADY set, so they
@@ -289,8 +289,31 @@ describe("ProgressView", () => {
     render(<ProgressView />);
 
     expect(screen.getByRole("status")).toHaveTextContent(
-      /Pipeline completed with failures.*4 rows, 3 succeeded, 1 failed\./,
+      /^Pipeline completed with failures — 4 rows, 3 succeeded, 1 failed\.$/,
     );
+  });
+
+  it("announces the end only once even if accounting arrives after the failure", () => {
+    const mock = useWebSocket as ReturnType<typeof vi.fn>;
+    const { rerender } = mountProgress({ status: "running" });
+    const region = screen.getByRole("status");
+    mock.mockReturnValue({
+      activeRunId: "run-1", wsDisconnected: false,
+      progress: progressFixture({
+        status: "failed", source_rows_processed: null, tokens_succeeded: null, tokens_failed: null,
+        tokens_quarantined: null, tokens_routed_success: null, tokens_routed_failure: null,
+      }),
+    });
+    rerender(<ProgressView />);
+    expect(region).toHaveTextContent(/^Pipeline failed\.$/);
+    mock.mockReturnValue({
+      activeRunId: "run-1", wsDisconnected: false,
+      progress: progressFixture({ status: "failed", source_rows_processed: 7, tokens_failed: 6, tokens_succeeded: 1 }),
+    });
+    rerender(<ProgressView />);
+    expect(screen.getByText("7")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region).toHaveTextContent(/^Pipeline failed\.$/);
   });
 
   it("announces a failed terminal transition even when recent errors are present", () => {
@@ -310,7 +333,9 @@ describe("ProgressView", () => {
 
     const region = screen.getByRole("status");
     expect(region).toHaveAttribute("aria-live", "polite");
-    expect(region).toHaveTextContent(/Pipeline failed.*5 rows, 1 succeeded, 4 failed\./);
+    expect(region).toHaveTextContent(/^Pipeline failed — 5 rows, 1 succeeded, 4 failed\.$/);
+    expect(screen.getByText("1 recent error — view details")).toBeInTheDocument();
+    expect(screen.queryByText(/1 row failed/)).not.toBeInTheDocument();
   });
 
   it("announces cancellation through the live region (visible message is visual-only)", () => {
@@ -607,12 +632,46 @@ describe("detail level (elspeth-05a240b82a)", () => {
     expect(screen.getByText("Missing terminal").closest("details")).toBeNull();
   });
 
-  it("glosses quarantined rows", () => {
-    mountProgress({ status: "completed", tokens_quarantined: 3 });
-    expect(screen.getByText("3 quarantined", { selector: "span" })).toHaveAttribute(
+  it("explains that the quarantine count includes processing discards", () => {
+    mountProgress({ status: "completed_with_failures", tokens_quarantined: 3, tokens_failed: 3 });
+    expect(screen.getByText("3 tokens quarantined at the source or discarded during processing", { selector: "span" })).toHaveAttribute(
       "title",
-      "Quarantined rows are kept in the audit trail but excluded from the output.",
+      "A source can send a row to a quarantine output. A processing step can discard it instead.",
     );
+  });
+
+  it("reports a run error without claiming a row failed or announcing unknown counts", () => {
+    mountProgress({
+      status: "failed",
+      source_rows_processed: null, tokens_succeeded: null, tokens_failed: null,
+      tokens_quarantined: null, tokens_routed_success: null, tokens_routed_failure: null,
+      recent_errors: [{ node_id: null, row_id: null, message: "Processing stopped." }],
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(/^Pipeline failed\.$/);
+    expect(screen.queryByText("Source rows")).not.toBeInTheDocument();
+    expect(screen.queryByText("Tokens failed")).not.toBeInTheDocument();
+    expect(screen.getByText("1 recent error — view details")).toBeInTheDocument();
+    expect(screen.getByText("Processing stopped.")).toBeInTheDocument();
+  });
+
+  it("does not turn multiple reports for the same row into multiple failures", () => {
+    mountProgress({
+      recent_errors: [
+        { node_id: null, row_id: "r-1", message: "First report" },
+        { node_id: null, row_id: "r-1", message: "Second report" },
+      ],
+    });
+    expect(screen.queryByText(/rows? failed/i)).not.toBeInTheDocument();
+    expect(screen.getByText("2 recent errors — view details")).toBeInTheDocument();
+  });
+
+  it("labels discarded tokens separately from source rows", () => {
+    const counts = accounting({});
+    counts.routing.discarded = 2;
+    counts.tokens.failed = 2;
+    counts.tokens.succeeded = 2;
+    mountProgress({ status: "completed_with_failures", accounting: counts, tokens_failed: 2 });
+    expect(screen.getByText("Tokens discarded at a gate or output").nextElementSibling).toHaveTextContent("2");
   });
 
   it("summarises the recent-errors feed to a count and resolves node ids in the disclosure", () => {
@@ -625,7 +684,7 @@ describe("detail level (elspeth-05a240b82a)", () => {
         { node_id: "select_columns", message: "boom again", row_id: "r-2" },
       ],
     });
-    const details = screen.getByText("2 rows failed — view details").closest("details") as HTMLElement;
+    const details = screen.getByText("2 recent errors — view details").closest("details") as HTMLElement;
     expect(details).not.toBeNull();
     expect(details).not.toHaveAttribute("open");
     expect(within(details).queryAllByText(/^select_columns$/)).toHaveLength(0);

@@ -13,6 +13,8 @@
 import { create } from "zustand";
 import type {
   Run,
+  RunAccounting,
+  RunCounters,
   RunDiagnostics,
   RunDiagnosticsWorkingView,
   RunProgress,
@@ -377,10 +379,25 @@ function deriveStatus(event: RunEvent): RunStatus {
   }
 }
 
-function hasLiveCounters(
-  data: RunEvent["data"],
-): data is RunEventProgress | RunEventCancelled {
-  return "source_rows_processed" in data;
+const unknownCounters = {
+  source_rows_processed: null,
+  tokens_succeeded: null,
+  tokens_failed: null,
+  tokens_quarantined: null,
+  tokens_routed_success: null,
+  tokens_routed_failure: null,
+};
+
+function accountingCounters(accounting: RunAccounting | null): RunCounters {
+  if (!accounting) return unknownCounters;
+  return {
+    source_rows_processed: accounting.source.rows_processed,
+    tokens_succeeded: accounting.tokens.succeeded,
+    tokens_failed: accounting.tokens.failed,
+    tokens_quarantined: accounting.routing.quarantined,
+    tokens_routed_success: accounting.routing.routed_success,
+    tokens_routed_failure: accounting.routing.routed_failure,
+  };
 }
 
 /**
@@ -415,69 +432,32 @@ function applyRunEvent(
       : [...(state.progress?.recent_errors ?? [])];
   const recentErrors = newErrors.slice(0, MAX_RECENT_ERRORS);
 
-  const liveCounters = hasLiveCounters(data) ? data : null;
-  const completedAccounting =
-    event.event_type === "completed"
-      ? (data as RunEventCompleted).accounting
-      : null;
-  const accounting = completedAccounting ?? state.progress?.accounting ?? null;
-  const isTerminal =
-    event.event_type === "completed" ||
-    event.event_type === "cancelled" ||
-    event.event_type === "failed";
+  const status = deriveStatus(event);
+  const isTerminal = isTerminalRunStatus(status);
   const cancelRequested = isTerminal ? false : (state.progress?.cancel_requested ?? false);
 
-  // Progress and cancelled events carry best-known live counters. Completed
-  // events carry the canonical Landscape accounting projection instead.
-  // Error/failed events carry no counters, so they preserve the previous
-  // progress snapshot through the event-type contract.
-  const sourceRowsProcessed =
-    liveCounters?.source_rows_processed ??
-    completedAccounting?.source.rows_processed ??
-    state.progress?.source_rows_processed ??
-    0;
-  const tokensSucceeded =
-    liveCounters?.tokens_succeeded ??
-    completedAccounting?.tokens.succeeded ??
-    state.progress?.tokens_succeeded ??
-    0;
-  const tokensFailed =
-    liveCounters?.tokens_failed ??
-    completedAccounting?.tokens.failed ??
-    state.progress?.tokens_failed ??
-    0;
-  const tokensQuarantined =
-    liveCounters?.tokens_quarantined ??
-    completedAccounting?.routing.quarantined ??
-    state.progress?.tokens_quarantined ??
-    0;
-  const tokensRoutedSuccess =
-    liveCounters?.tokens_routed_success ??
-    completedAccounting?.routing.routed_success ??
-    state.progress?.tokens_routed_success ??
-    0;
-  const tokensRoutedFailure =
-    liveCounters?.tokens_routed_failure ??
-    completedAccounting?.routing.routed_failure ??
-    state.progress?.tokens_routed_failure ??
-    0;
+  // Cancellation carries only best-known progress. For either cancellation
+  // or failure, wait for the final run record. A repeat can arrive after it.
+  const accounting = event.event_type === "completed"
+    ? (data as RunEventCompleted).accounting
+    : isTerminal && state.progress?.status !== status
+      ? null
+      : state.progress?.accounting ?? null;
+  const counters = isTerminal
+    ? accountingCounters(accounting)
+    : event.event_type === "progress"
+      ? data as RunEventProgress
+      : state.progress ?? unknownCounters;
 
   const newProgress: RunProgress = {
-    source_rows_processed: sourceRowsProcessed,
-    tokens_succeeded: tokensSucceeded,
-    tokens_failed: tokensFailed,
-    tokens_quarantined: tokensQuarantined,
-    tokens_routed_success: tokensRoutedSuccess,
-    tokens_routed_failure: tokensRoutedFailure,
+    ...counters,
     cancel_requested: cancelRequested,
     accounting,
     recent_errors: recentErrors,
-    status: deriveStatus(event),
+    status,
   };
 
-  // Run records mirror the REST shape: terminal completed runs receive
-  // accounting; in-flight counters stay in `progress` rather than being
-  // reintroduced as legacy rows_* fields on Run.
+  // The collapsed summary and run history must retire live counts together.
   let updatedRuns = state.runs;
   if (isTerminal) {
     updatedRuns = state.runs.map((r) =>
@@ -486,8 +466,9 @@ function applyRunEvent(
             ...r,
             status: newProgress.status,
             cancel_requested: false,
-            accounting: completedAccounting ?? r.accounting,
-            accounting_corruption: completedAccounting ? null : r.accounting_corruption,
+            accounting,
+            accounting_corruption: accounting ? null : r.accounting_corruption,
+            discard_summary: r.status === status ? r.discard_summary : null,
             error:
               event.event_type === "failed"
                 ? (data as RunEventFailed).detail
@@ -540,7 +521,10 @@ function mergeRunListRows(
     if (!isTerminalRunStatus(run.status)) {
       if (current && isTerminalRunStatus(current.status)) return current;
       if (activeTerminalStatus) {
-        return { ...run, status: activeTerminalStatus, cancel_requested: false };
+        return {
+          ...run, status: activeTerminalStatus, cancel_requested: false,
+          accounting: state.progress?.accounting ?? null, discard_summary: null,
+        };
       }
       return run;
     }
@@ -552,10 +536,12 @@ function mergeRunListRows(
       // conflict may adjudicate it, provided no terminal event arrived later.
       if (reconciliationRunId !== run.id || terminalRevisionAtRead !== runTerminalRevision) {
         conflicts.add(run.id);
-        return current ?? { ...run, status: knownTerminalStatus };
+        return current ?? {
+          ...run, status: knownTerminalStatus, accounting: state.progress?.accounting ?? null, discard_summary: null,
+        };
       }
     }
-    if (!current || !isTerminalRunStatus(current.status)) return run;
+    if (!current || current.status !== run.status) return run;
     return {
       ...current,
       ...run,
@@ -615,15 +601,17 @@ function projectRunList(
   if (!wasTerminal || state.progress.status !== activeRow.status) {
     runTerminalRevision += 1;
   }
+  const accounting = activeRow.accounting_corruption
+    ? null
+    : activeRow.accounting ?? (state.progress.status === activeRow.status ? state.progress.accounting : null);
   return {
     ...history,
     progress: {
       ...state.progress,
+      ...accountingCounters(accounting),
       status: activeRow.status,
       cancel_requested: false,
-      accounting: activeRow.accounting_corruption
-        ? null
-        : activeRow.accounting ?? state.progress.accounting,
+      accounting,
     },
     lastRunOutcome: !wasTerminal
       ? {
@@ -950,12 +938,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         // Run-tab badge switches to the live pulse and the toast retires.
         lastRunOutcome: null,
         progress: {
-          source_rows_processed: 0,
-          tokens_succeeded: 0,
-          tokens_failed: 0,
-          tokens_quarantined: 0,
-          tokens_routed_success: 0,
-          tokens_routed_failure: 0,
+          ...unknownCounters,
           cancel_requested: false,
           accounting: null,
           recent_errors: [],
@@ -1332,6 +1315,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       const result = await api.cancelRun(runId);
       if (activationSeq !== runActivationSeq) return;
       let terminalConflict = false;
+      let refreshAccounting = false;
       set((state) => {
         // Cancelling a run that had not started yet takes the backend's
         // non-Event branch: ExecutionService.cancel writes status="cancelled"
@@ -1348,6 +1332,9 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         // routing-key reason as every other outcome write.
         const ownsRun = state.activeRunId === runId;
         const currentRun = state.runs.find((run) => run.id === runId);
+        const isTerminal = isTerminalRunStatus(result.status);
+        const runSessionId = ownsRun ? state.activeRunSessionId : currentRun?.session_id;
+        refreshAccounting = isTerminal && runSessionId === sessionIdAtStart;
         const currentTerminalStatus =
           ownsRun && state.progress && isTerminalRunStatus(state.progress.status)
             ? state.progress.status
@@ -1356,15 +1343,16 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
               : null;
         if (currentTerminalStatus !== null) {
           terminalConflict =
-            isTerminalRunStatus(result.status) && result.status !== currentTerminalStatus;
+            isTerminal && result.status !== currentTerminalStatus;
           return {};
         }
-        if (isTerminalRunStatus(result.status)) runTerminalRevision += 1;
+        if (isTerminal) runTerminalRevision += 1;
         return {
           runs: state.runs.map((run) =>
             run.id === runId
               ? {
                   ...run,
+                  ...(isTerminal ? { accounting: null, discard_summary: null } : {}),
                   status: result.status,
                   cancel_requested: result.cancel_requested,
                 }
@@ -1373,13 +1361,15 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
           progress:
             ownsRun && state.progress
               ? {
-                  ...state.progress,
+                  ...(isTerminal
+                    ? { ...unknownCounters, accounting: null, recent_errors: state.progress.recent_errors }
+                    : state.progress),
                   status: result.status,
                   cancel_requested: result.cancel_requested,
                 }
               : state.progress,
           lastRunOutcome:
-            ownsRun && isTerminalRunStatus(result.status)
+            ownsRun && isTerminal
               ? {
                   runId,
                   status: result.status,
@@ -1389,7 +1379,13 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
           error: null,
         };
       });
-      if (terminalConflict) requestTerminalReconciliation(runId);
+      // The cancel response carries only status, including for runs cancelled
+      // from history. Conflict reconciliation already reads the list.
+      if (terminalConflict) {
+        requestTerminalReconciliation(runId);
+      } else if (refreshAccounting && sessionIdAtStart && useSessionStore.getState().activeSessionId === sessionIdAtStart) {
+        void get().loadRuns(sessionIdAtStart);
+      }
     } catch (err) {
       if (
         activationSeq !== runActivationSeq ||
@@ -1485,12 +1481,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       activeRunId: liveRun.id,
       activeRunSessionId: sessionId,
       progress: {
-        source_rows_processed: 0,
-        tokens_succeeded: 0,
-        tokens_failed: 0,
-        tokens_quarantined: 0,
-        tokens_routed_success: 0,
-        tokens_routed_failure: 0,
+        ...accountingCounters(liveRun.accounting),
         cancel_requested: liveRun.cancel_requested === true,
         accounting: liveRun.accounting,
         recent_errors: [],
