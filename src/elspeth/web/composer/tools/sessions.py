@@ -166,11 +166,12 @@ from elspeth.web.composer.tools.declarations import (
 from elspeth.web.composer.tools.mutation_responses import PROMPT_UNCHANGED_NOTE
 from elspeth.web.composer.tools.pipeline_responses import SET_PIPELINE_RESPONSE
 from elspeth.web.composer.tools.sources import (
-    _MIME_TO_SOURCE,
     _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
-    _delimiter_extra_for_csv_blob,
+    _data_key_advice,
     _drop_echoed_source_authoring,
+    _file_implied_options,
     _header_only_inline_csv_conflict,
+    _json_format_error,
     _options_with_derived_guarantees,
     _options_with_source_blob_review,
     _planner_guarantee_stamp_error,
@@ -1244,26 +1245,14 @@ def _build_set_pipeline_candidate(
                     state, guarantee_stamp_error, error_code="source_data_contract_required", rejected_component="source"
                 )
 
-            # ``prepared_inline_blob.mime_type`` was validated by
-            # ``_prepare_blob_create`` against ``_ALLOWED_BLOB_MIME_TYPES``,
-            # which is the exact key set of ``_MIME_TO_SOURCE``. A KeyError
-            # here means those constants drifted, not a recoverable LLM input
-            # condition.
-            inferred_plugin, inferred_options = _MIME_TO_SOURCE[prepared_inline_blob.mime_type]
-            mime_options: dict[str, str] = inferred_options if inferred_plugin == src_plugin else {}
-            # A ``.tsv`` inline blob (uploaded as text/csv) must bind a tab
-            # delimiter; ``_MIME_TO_SOURCE`` is mime-keyed and cannot express it.
-            # Derive it from the filename like ``inspect_blob_content`` does, gated
-            # on the plugin actually being bound and not clobbering a caller value.
-            delimiter_options = _delimiter_extra_for_csv_blob(
-                src_plugin,
-                prepared_inline_blob.filename,
-                legacy_src_options,
-            )
             legacy_src_options = {
                 **legacy_src_options,
-                **mime_options,
-                **delimiter_options,
+                **_file_implied_options(
+                    src_plugin,
+                    mime_type=prepared_inline_blob.mime_type,
+                    filename=prepared_inline_blob.filename,
+                    caller_options=legacy_src_options,
+                ),
                 "path": str(prepared_inline_blob.storage_path),
                 "blob_ref": prepared_inline_blob.blob_id,
                 **_source_authoring_options(prepared_inline_blob.creation_modality, prepared_inline_blob.content_hash),
@@ -1341,17 +1330,31 @@ def _build_set_pipeline_candidate(
             source_name="source",
         )
         if src_prevalidation is not None:
+            inline_advice = (
+                ""
+                if prepared_inline_blob is None
+                else _data_key_advice(src_plugin, legacy_src_options, mime_type=prepared_inline_blob.mime_type)
+            )
             # Parity with the sources-map branch above: the identical
             # option-shape message was coded there and codeless here (pack
             # pressure-suite run 1 surfaced the asymmetry as a bare
             # 'validation_error' in the planner view).
             return _failure_result(
                 state,
-                src_prevalidation[0],
+                src_prevalidation[0] + inline_advice,
                 error_code=src_prevalidation[1],
                 plugin_identity=("source", src_plugin),
                 rejected_component="source",
             )
+        if src_plugin == "json" and prepared_inline_blob is not None:
+            format_error = _json_format_error(
+                legacy_src_options,
+                prepared_inline_blob.content_bytes,
+                on_validation_failure=src_on_vf,
+                reading="source.inline_blob would be read",
+            )
+            if format_error is not None:
+                return _failure_result(state, format_error, error_code="source_options_file_mismatch", rejected_component="source")
         source_specs["source"] = SourceSpec(
             plugin=src_plugin,
             on_success=legacy_source_model.on_success,

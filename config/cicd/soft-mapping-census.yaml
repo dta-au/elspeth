@@ -765,7 +765,7 @@ files:
     Mapping[str, Any]: 3
     dict[str, Any]: 6
   src/elspeth/web/composer/audit.py:
-    Mapping[str, Any]: 8
+    Mapping[str, Any]: 9
     dict[str, Any]: 1
     dict[str, object]: 5
   src/elspeth/web/composer/audit_storage.py:
@@ -904,7 +904,7 @@ files:
     boundary: 1
     dict[str, Any]: 2
   src/elspeth/web/composer/tools/sources.py:
-    Mapping[str, Any]: 31
+    Mapping[str, Any]: 35
     dict[str, Any]: 3
   src/elspeth/web/composer/tools/state_responses.py:
     Mapping[str, object]: 1
@@ -1068,10 +1068,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 731
+  Mapping[str, Any]: 736
   Mapping[str, object]: 330
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 882
   dict[str, object]: 395
-  soft: 2347
+  soft: 2352

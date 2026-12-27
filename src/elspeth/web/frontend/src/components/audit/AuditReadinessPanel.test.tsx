@@ -1083,6 +1083,7 @@ describe("AuditReadinessPanel", () => {
       filename: "chat.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://finance.gov.au",
+      previewCut: null,
       rowCount: 1,
       contentHash: "abc123def456789",
       provenance: "verbatim",
@@ -1113,7 +1114,7 @@ describe("AuditReadinessPanel", () => {
     // A cached previous blob must not describe the current pipeline.
     useInlineSourceStore.getState().setSummary(SESSION_ID, {
       blobId: "removed-blob", filename: "old.csv", mimeType: "text/csv",
-      contentPreview: "old", rowCount: 1, contentHash: "abc123def456789",
+      contentPreview: "old", previewCut: null, rowCount: 1, contentHash: "abc123def456789",
       provenance: "verbatim",
     });
     vi.mocked(api.fetchAuditReadiness).mockImplementationOnce(

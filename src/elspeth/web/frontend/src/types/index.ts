@@ -1557,6 +1557,16 @@ export interface AuditReadinessExplain {
 }
 
 /**
+ * How much of an inline source its preview shows. Both numbers count whole
+ * characters of the stored text, a leading byte order mark included, as
+ * `total_chars` of the Composer tool `get_blob_content` does.
+ */
+export interface InlineSourcePreviewCut {
+  shownChars: number;
+  totalChars: number;
+}
+
+/**
  * Frontend-derived projection of an inline-blob source attached to the
  * current composition state. Computed from compositionState.sources +
  * blob metadata. Never persisted; recomputed on each composition mutation.
@@ -1565,8 +1575,10 @@ export interface InlineSourceSummary {
   blobId: string;
   filename: string;
   mimeType: string;
-  /** Truncated content excerpt for display; never the full payload. */
+  /** The first 1,024 characters of the content at most; `previewCut` says whether more follows. */
   contentPreview: string;
+  /** Null when `contentPreview` is the whole content. */
+  previewCut: InlineSourcePreviewCut | null;
   /** Best-effort row count from the parsed source; null if unparseable. */
   rowCount: number | null;
   /**

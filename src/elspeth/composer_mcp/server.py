@@ -43,6 +43,7 @@ from elspeth.composer_mcp.session_tools import SESSION_TOOL_DEFS as _SESSION_TOO
 from elspeth.composer_mcp.session_tools import SESSION_TOOL_NAMES as _SESSION_TOOL_NAMES
 from elspeth.composer_mcp.session_tools import NewSessionArguments, SessionSelectorArguments
 from elspeth.contracts.composer_audit import (
+    CanonicalArguments,
     ComposerArgErrorPayload,
     ComposerToolInvocation,
     ComposerToolRecorder,
@@ -59,7 +60,7 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import yaml_generator
-from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE
+from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE, canonical_arguments
 from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
 from elspeth.web.composer.intercepted_tools import require_owned_tools
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
@@ -675,14 +676,12 @@ def create_server(
         # that's a structural input violation that pre-dates the tool
         # dispatch and is recorded as ARG_ERROR.
         try:
-            arguments_canonical = canonical_json(arguments)
-            arguments_hash = stable_hash(arguments)
+            recorded_arguments = canonical_arguments(name, arguments)
             canonicalization_failed: TypeError | ValueError | None = None
         except (ValueError, TypeError) as canon_exc:
             # Store only the argument-error class and top-level field count.
             projection = arg_error_arguments_projection(error_class=type(canon_exc).__name__, field_count=len(arguments))
-            arguments_canonical = canonical_json(projection)
-            arguments_hash = stable_hash(projection)
+            recorded_arguments = CanonicalArguments(canonical_json(projection), stable_hash(projection))
             canonicalization_failed = canon_exc
 
         result_dict: dict[str, Any] | None = None
@@ -696,10 +695,10 @@ def create_server(
         clear_session_after_audit = False
 
         def _store_value_free_arguments(error_class: str) -> None:
-            nonlocal arguments_canonical, arguments_hash
+            # Replaces the ordered form too: neither may keep a refused value.
+            nonlocal recorded_arguments
             projection = arg_error_arguments_projection(error_class=error_class, field_count=len(arguments))
-            arguments_canonical = canonical_json(projection)
-            arguments_hash = stable_hash(projection)
+            recorded_arguments = CanonicalArguments(canonical_json(projection), stable_hash(projection))
 
         def _argument_error_result(exc: ToolArgumentError | TypeError | ValueError) -> CallToolResult:
             nonlocal status, error_class, error_category, error_message, error_payload_for_audit
@@ -999,8 +998,7 @@ def create_server(
             invocation = ComposerToolInvocation(
                 tool_call_id=tool_call_id,
                 tool_name=name,
-                arguments_canonical=arguments_canonical,
-                arguments_hash=arguments_hash,
+                **recorded_arguments._asdict(),
                 result_canonical=result_canonical,
                 result_hash=result_hash,
                 status=status,

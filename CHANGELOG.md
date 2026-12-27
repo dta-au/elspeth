@@ -369,6 +369,8 @@ or an image.
   The Web API still exchanges JSON.
 - **Start new standalone Composer MCP sessions in a fresh scratch directory.**
   Keep earlier `*.events.jsonl` files with the release that recorded them.
+  The integrity check refuses an earlier file that has a successful
+  `set_pipeline` call, because its record has no ordered arguments.
   The [sidecar verifier](docs/guides/composer-mcp-lifecycle.md#tool-call-records)
   requires the result form on each record. It refuses an earlier or mixed
   history. The Web Sessions database is separate from these files.
@@ -928,6 +930,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - CSV output starts the first appended row on a new line even if the file lacks a final line ending.
   If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
 - A Dataverse read without a response body now fails instead of silently dropping rows or treating a record as missing.
+- A file stored as JSON Lines is read by line, also under a name such as `orders.json`. If the file shows that the
+  `format` in use loses its rows, the call is refused and says what to do. Before, such a run could end without rows.
+- The Composer MCP server's record of a `set_pipeline` call keeps the order of the sources and of the branches of a merge,
+  as the Web record does. Before, two calls that differ only in that order had the same record.
+- "Edit the list" tells the model when its message holds only the beginning of the file, how to read the rest, and to
+  save the changed list as a new file. Before, the message did not tell the model that the rest was missing.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

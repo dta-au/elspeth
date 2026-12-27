@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, Protocol, TypedDict, final
+from typing import Any, Final, Literal, NamedTuple, NotRequired, Protocol, TypedDict, final
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -332,6 +332,20 @@ class PrivateToolAuthoring:
             raise TypeError("private authoring wire must be an exact string")
         if any(value is not None and type(value) is not str for value in (self.arguments_canonical, self.authority_arguments_canonical)):
             raise TypeError("private authoring canonical payloads must be exact strings or absent")
+
+
+class CanonicalArguments(NamedTuple):
+    """The arguments of one call as its record keeps them, replaced only as a whole.
+
+    ``arguments`` sorts its keys. The authority pair keeps the declared order
+    of sources and merge branches, which is part of a pipeline; only
+    ``set_pipeline`` has it.
+    """
+
+    arguments_canonical: str
+    arguments_hash: str
+    authority_arguments_canonical: str | None = None
+    authority_arguments_hash: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
