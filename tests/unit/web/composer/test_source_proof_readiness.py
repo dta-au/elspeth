@@ -23,10 +23,10 @@ from elspeth.web.composer.tools.generation import (
     ProofNotApplicable,
     ProofUnavailable,
     ResolvedProofBlob,
-    compute_proof_diagnostics,
 )
 from elspeth.web.execution.schemas import ValidationCheck, ValidationReadiness, ValidationResult
 from elspeth.web.sessions.models import blobs_table, sessions_table
+from tests.helpers.source_proof import checked_source_proof
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response, _make_settings
 from tests.unit.web.composer.test_service import _composer_service_with_session, _create_session_blob_for_test, _session_engine_with_session
 from tests.unit.web.composer.test_tools import _blob_operation, _mock_catalog, _stage1_valid_preview_state, execute_tool
@@ -88,13 +88,13 @@ def test_ready_proof_uses_actual_fenced_reader_once_and_outcomes_are_frozen(
         context = ComposerProofContext(engine, session_id, str(tmp_path), operation, authority)
         # Shared claims are admitted independently but read one custody version.
         state = replace(state, sources={"source": state.sources["source"], "second": state.sources["source"]})
-        proof = compute_proof_diagnostics(state, context=context)
+        proof = checked_source_proof(state, context=context)
     assert type(proof) is ProofEvaluated
     assert calls == [blob_id]
     assert all(diagnostic["severity"] != "blocking" for diagnostic in proof.diagnostics)
-    absent = compute_proof_diagnostics(_stage1_valid_preview_state(), context=None)
+    absent = checked_source_proof(_stage1_valid_preview_state(), context=None)
     assert type(absent) is ProofNotApplicable
-    unavailable = compute_proof_diagnostics(state, context=None)
+    unavailable = checked_source_proof(state, context=None)
     assert type(unavailable) is ProofUnavailable
     with pytest.raises(TypeError):
         unavailable.diagnostics[0]["evidence_locator"]["blob_id"] = "changed"
@@ -176,7 +176,7 @@ def test_nonready_claim_never_reads_paths_or_integrity(
         monkeypatch.setattr(blob_service_module, "_open_custody_content", forbidden)
         monkeypatch.setattr(Path, "read_bytes", forbidden)
         monkeypatch.setattr(Path, "exists", forbidden)
-        proof = compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
+        proof = checked_source_proof(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
     assert type(proof) is ProofUnavailable
     assert proof.diagnostics[0]["code"] == "source_blob_unavailable"
 
@@ -212,7 +212,7 @@ def test_missing_and_foreign_claims_have_identical_public_diagnostics(
     )
     with _blob_operation(engine, session_id) as (authority, operation):
         context = ComposerProofContext(engine, session_id, str(tmp_path), operation, authority)
-        foreign = compute_proof_diagnostics(foreign_state, context=context)
+        foreign = checked_source_proof(foreign_state, context=context)
         missing_id = str(uuid4())
         missing_state = replace(
             state,
@@ -226,7 +226,7 @@ def test_missing_and_foreign_claims_have_identical_public_diagnostics(
                 )
             },
         )
-        missing = compute_proof_diagnostics(missing_state, context=context)
+        missing = checked_source_proof(missing_state, context=context)
         from elspeth.web.composer.discovery_response import admit_discovery_result
 
         published = []
@@ -277,7 +277,7 @@ def test_malformed_later_claim_refuses_before_the_first_reader_call(
 
     monkeypatch.setattr(generation, "_locked_read_ready_blob", forbidden)
     with _blob_operation(engine, session_id) as (authority, operation), pytest.raises(MalformedSourceProofClaim) as raised:
-        compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
+        checked_source_proof(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
     assert raised.value.source_name == "later"
     assert calls == []
 
@@ -302,7 +302,7 @@ def test_missing_bytes_reappearance_does_not_enable_unlocked_fallback(
 
     monkeypatch.setattr(generation, "_locked_read_ready_blob", read)
     with _blob_operation(engine, session_id) as (authority, operation):
-        proof = compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
+        proof = checked_source_proof(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
     assert type(proof) is ProofUnavailable
     assert calls == ["reader"]
     assert path.read_bytes() == body
@@ -317,9 +317,9 @@ def test_hash_corruption_and_wrong_session_remain_typed_refusals(
         with pytest.raises(AuditIntegrityError, match="does not match"):
             ComposerProofContext(engine, str(uuid4()), str(tmp_path), operation, authority)
         with pytest.raises(BlobIntegrityError):
-            compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
+            checked_source_proof(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
     with pytest.raises(TypeError, match="owned proof context"):
-        compute_proof_diagnostics(state, context=lambda _: None)
+        checked_source_proof(state, context=lambda _: None)
     with pytest.raises(TypeError):
         ResolvedProofBlob(metadata={})
 
@@ -343,7 +343,7 @@ def test_custody_and_unexpected_read_failures_never_become_unavailable(
         if fault == "stale_fence":
             forged = replace(operation, fence=replace(operation.fence, operation_epoch=operation.fence.operation_epoch + 1))
             with pytest.raises(SessionOperationFenceLost):
-                compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), forged, authority))
+                checked_source_proof(state, context=ComposerProofContext(engine, session_id, str(tmp_path), forged, authority))
             return
         original = RuntimeError("Controlled unexpected reader failure")
 
@@ -352,7 +352,7 @@ def test_custody_and_unexpected_read_failures_never_become_unavailable(
 
         monkeypatch.setattr(generation, "_locked_read_ready_blob", failed_reader)
         with pytest.raises(RuntimeError) as raised:
-            compute_proof_diagnostics(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
+            checked_source_proof(state, context=ComposerProofContext(engine, session_id, str(tmp_path), operation, authority))
         assert raised.value is original
 
 

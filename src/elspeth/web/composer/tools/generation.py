@@ -3398,7 +3398,8 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                         "node_id": node.id,
                         "field": reported_fields[0] if reported_fields else None,
                         "fields": list(fields),
-                        "sample_row_index": failed_index,
+                        # Without a failed row in the sample there is no row to name.
+                        **({} if failed_index is None else {"sample_row_index": failed_index}),
                         "source_schema_mode": "observed",
                     },
                 )
