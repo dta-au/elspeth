@@ -3836,8 +3836,8 @@ async def test_a_decision_about_a_draft_that_cannot_be_read_fails_that_call_only
         await ask([node] if damaged == "output" else [kept], [kept] if damaged == "output" else [output])
 
     assert await service.list_interpretation_events(session_id, status="all") == []
-    event = await ask([node], [output])
-    assert [row.id for row in await service.list_interpretation_events(session_id, status="all")] == [event.id]
+    created = await ask([node], [output])
+    assert [row.id for row in await service.list_interpretation_events(session_id, status="all")] == [created.event.id]
 
 
 @pytest.mark.asyncio

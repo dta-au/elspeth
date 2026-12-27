@@ -5,14 +5,15 @@ Layer: L3 web application.
 The runtime LLM plugin owns ``prompt_template`` as real Jinja prompt text.
 Human-review workflow state is represented here as structured authoring
 metadata on the web composition node and stripped before engine configuration.
-Legacy ``{{interpretation:<term>}}`` prompts are still detected so older session
-states can be opened and resolved during the migration window.
+An inline ``{{interpretation:<term>}}`` token is an incomplete current draft;
+it is detected, reviewed and removed before engine configuration.
 """
 
 from __future__ import annotations
 
 import heapq
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
@@ -65,16 +66,24 @@ from elspeth.web.composer.state import (
     NodeSpec,
     PipelineMetadata,
     SourceSpec,
-    _coalesce_branch_connections,
+    _coalesce_branch_names,
     _well_formed_query_entries,
 )
 from elspeth.web.plugin_policy.coverage import (
     OutputStreamGraph as _OutputStreamGraph,
 )
 from elspeth.web.plugin_policy.coverage import (
+    _connection_name,
+    declared_control_scan_scopes,
+    node_has_blocking_control,
+    node_has_capability,
+    producers_into,
+    sources_into,
+    transform_plugin_has_capability,
+)
+from elspeth.web.plugin_policy.coverage import (
     build_output_stream_graph as _output_stream_graph,
 )
-from elspeth.web.plugin_policy.coverage import node_has_blocking_control, node_has_capability, transform_plugin_has_capability
 from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
 INTERPRETATION_REQUIREMENTS_KEY = "interpretation_requirements"
@@ -1129,13 +1138,12 @@ def _prompt_shield_findings(
     for node in state.nodes:
         if not node_has_capability(node, PluginCapability.LLM):
             continue
-        if _llm_has_authorized_shield_upstream(node, graph):
-            continue  # State A — already shielded, silent
         if _llm_has_shield_recommendation(node):
             continue  # review already staged on this node
-        # Name the producer actually found. Hardcoding "web_scrape" made the
-        # sentence assert a plugin that need not be in the pipeline at all.
-        producer_names = tuple(sorted(_llm_untrusted_content_producers(node, graph)))
+        walk = _shield_upstream(node, graph)
+        if walk.shielded:
+            continue  # State A — already shielded, silent
+        producer_names = tuple(sorted(walk.untrusted_plugins))
         if producer_names:
             draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_available is True else PROMPT_SHIELD_WARNING_DRAFT
         else:
@@ -1167,108 +1175,56 @@ def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tupl
     return f"{lead}{draft}"
 
 
-def _llm_untrusted_content_producers(
-    node: NodeSpec,
-    graph: _OutputStreamGraph,
-) -> frozenset[str]:
-    """Return the untrusted producer plugins any predecessor path reaches unshielded.
+@dataclass(slots=True)
+class _ShieldWalk:
+    """Each step and its immediate inputs, stopping at the first shield or untrusted producer."""
 
-    Empty means no such path exists, so the set is truthy exactly where the
-    former boolean was True. The asymmetry is deliberate and security-critical:
-    a single tainted predecessor of a queue fan-in taints the downstream LLM. A
-    missing producer ends that path without reaching an untrusted producer.
-
-    Returning the plugin NAMES rather than a bool keeps the advisory honest: it
-    must name the producer it actually found, never assert a web_scrape that is
-    not in the pipeline.
-    """
-
-    if not node_has_capability(node, PluginCapability.LLM):
-        return frozenset()
-    return _stream_reaches_untrusted(node.input, graph, frozenset())
+    steps: dict[str, NodeSpec]
+    inputs: dict[str, tuple[NodeSpec | None, ...]]
+    shielding_steps: set[str]
+    untrusted_plugins: set[str]
+    shielded: bool
 
 
-def _stream_reaches_untrusted(stream: str | None, graph: _OutputStreamGraph, visited: frozenset[str]) -> frozenset[str]:
-    if not stream:
-        return frozenset()
-    reached: set[str] = set()
-    for producer in graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ():
-        reached |= _producer_reaches_untrusted(producer, graph, visited)
-    return frozenset(reached)
+def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
+    """Visit each step once for the warning, shield proof and decision card."""
+    untrusted = untrusted_content_transform_names()
+    walk = _ShieldWalk(steps={}, inputs={}, shielding_steps=set(), untrusted_plugins=set(), shielded=True)
+    active: set[str] = set()
+    stack: list[tuple[NodeSpec | None, bool]] = [(node, False)]
+    while stack:
+        step, leaving = stack.pop()
+        if step is None:
+            walk.shielded = False
+            continue
+        if leaving:
+            active.remove(step.id)
+            continue
+        if step.id in active:
+            walk.shielded = False
+            continue
+        if step.id in walk.steps:
+            continue
+        walk.steps[step.id] = step
+        if step.id != node.id:
+            if node_has_blocking_control(step, PluginCapability.PROMPT_SHIELD, ControlRole.INPUT):
+                walk.shielding_steps.add(step.id)
+                continue
+            if step.plugin is not None and step.plugin in untrusted:
+                walk.untrusted_plugins.add(step.plugin)
+                walk.shielded = False
+                continue
+        active.add(step.id)
+        stack.append((step, True))
+        ways = producers_into(step, graph)
+        walk.inputs[step.id] = ways
+        stack.extend((way, False) for way in ways)
+    return walk
 
 
-def _is_effective_prompt_shield(node: NodeSpec) -> bool:
-    """Credit only a registered transform's typed, blocking INPUT control."""
-    return node_has_blocking_control(node, PluginCapability.PROMPT_SHIELD, ControlRole.INPUT)
-
-
-def _producer_reaches_untrusted(producer: NodeSpec, graph: _OutputStreamGraph, visited: frozenset[str]) -> frozenset[str]:
-    if producer.id in visited:
-        return frozenset()
-    # Path-LOCAL visited (passed by value), keyed on stable node id: a diamond
-    # that reconverges on a shared upstream must not truncate a sibling path.
-    visited = visited | {producer.id}
-    if _is_effective_prompt_shield(producer):
-        return frozenset()
-    plugin = producer.plugin
-    if plugin is not None and plugin in untrusted_content_transform_names():
-        return frozenset({plugin})
-    if producer.node_type == "queue":
-        reached: set[str] = set()
-        for predecessor in graph.queue_predecessors[producer.id] if producer.id in graph.queue_predecessors else ():
-            reached |= _producer_reaches_untrusted(predecessor, graph, visited)
-        return frozenset(reached)
-    if producer.node_type == "row_union":
-        reached = set()
-        for branch in _coalesce_branch_connections(producer.branches):
-            reached |= set(_stream_reaches_untrusted(branch, graph, visited))
-        return frozenset(reached)
-    return _stream_reaches_untrusted(producer.input, graph, visited)
-
-
-def _llm_has_authorized_shield_upstream(
-    node: NodeSpec,
-    graph: _OutputStreamGraph,
-) -> bool:
-    """Return True iff ALL reachable predecessor paths prove an authorized shield.
-
-    This is the always-on **State A** detector: it is judged on its own, NOT
-    coupled to first reaching an untrusted producer. A shield is only credited
-    when EVERY predecessor path proves one — an unshielded or unknown/missing
-    predecessor path is fail-safe (NOT proven safe), so the advisory still fires.
-    """
-
-    if not node_has_capability(node, PluginCapability.LLM):
-        return False
-    return _stream_proves_shield(node.input, graph, frozenset())
-
-
-def _stream_proves_shield(stream: str | None, graph: _OutputStreamGraph, visited: frozenset[str]) -> bool:
-    if not stream:
-        return False  # chain ended without a shield → not proven
-    producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
-    if not producers:
-        return False  # missing producer → unknown → fail-safe
-    return all(_producer_proves_shield(producer, graph, visited) for producer in producers)
-
-
-def _producer_proves_shield(producer: NodeSpec, graph: _OutputStreamGraph, visited: frozenset[str]) -> bool:
-    if producer.id in visited:
-        return False  # cycle without a shield → not proven
-    visited = visited | {producer.id}
-    if _is_effective_prompt_shield(producer):
-        return True
-    if producer.plugin in untrusted_content_transform_names():
-        return False
-    if producer.node_type == "queue":
-        predecessors = graph.queue_predecessors[producer.id] if producer.id in graph.queue_predecessors else ()
-        if not predecessors:
-            return False  # queue with no known predecessor → unknown → fail-safe
-        return all(_producer_proves_shield(predecessor, graph, visited) for predecessor in predecessors)
-    if producer.node_type == "row_union":
-        branches = _coalesce_branch_connections(producer.branches)
-        return bool(branches) and all(_stream_proves_shield(branch, graph, visited) for branch in branches)
-    return _stream_proves_shield(producer.input, graph, visited)
+def _llm_has_authorized_shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> bool:
+    """State A requires an effective prompt shield on every way in."""
+    return node_has_capability(node, PluginCapability.LLM) and _shield_upstream(node, graph).shielded
 
 
 def prompt_shield_state_for_node(
@@ -1279,10 +1235,10 @@ def prompt_shield_state_for_node(
 ) -> str:
     """Return the prompt-shield review state for ``node``: ``"A"`` / ``"B"`` / ``"C"``.
 
-    - ``"A"`` — an authorized shield is reachable upstream (silent; no advisory).
-    - ``"B"`` — no upstream shield, but an authorized shield IS available in this
+    - ``"A"`` — every way in passes an authorized shield (silent).
+    - ``"B"`` — incomplete coverage, but an authorized shield IS available in this
       deployment (``shield_available is True``): strong "wire it in" advisory.
-    - ``"C"`` — no upstream shield and no shield available (``shield_available is
+    - ``"C"`` — incomplete coverage and no shield available (``shield_available is
       False``): high-risk "reconsider" advisory.
 
     The caller resolves ``shield_available`` from the principal's frozen plugin
@@ -2562,6 +2518,9 @@ class _PromptShieldMatter(TypedDict):
     review_kind: Literal["prompt_shield_recommendation"]
     llm_node_id: str
     upstream_paths: list[list[tuple[str, str | None]]]
+    shielding_steps: list[str]
+    sources: list[tuple[str, str]]
+    merge_order: list[tuple[str, tuple[str, ...], list[str | None]]]
 
 
 def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
@@ -2620,35 +2579,33 @@ def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
 def _prompt_shield_matter(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> _PromptShieldMatter:
     """What the prompt-shield review is about; see :func:`_prompt_shield_artifact_hash`."""
     stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
-    paths = _prompt_shield_upstream_paths(node.input, stream_graph, frozenset())
-    sorted_paths = sorted(paths, key=lambda path: tuple((pid, plugin or "") for pid, plugin in path))
+    walk = _shield_upstream(node, stream_graph)
     return {
         "review_kind": "prompt_shield_recommendation",
         "llm_node_id": node.id,
-        "upstream_paths": [list(path) for path in sorted_paths],
+        "upstream_paths": _prompt_shield_upstream_paths(node, walk),
+        "shielding_steps": sorted(walk.shielding_steps),
+        "sources": sorted((step_id, name) for step_id in walk.inputs for name in sources_into(walk.steps[step_id], stream_graph)),
+        # Branch identities and ordered producers are both material. Two
+        # branches may come from one fork, so repeated producers stay repeated.
+        "merge_order": [
+            (
+                step_id,
+                tuple(_connection_name(name) for name in _coalesce_branch_names(walk.steps[step_id].branches)),
+                [way.id if way is not None else None for way in walk.inputs[step_id]],
+            )
+            for step_id in sorted(walk.inputs)
+            if walk.steps[step_id].node_type == "coalesce"
+        ],
     }
 
 
 def _prompt_shield_artifact_hash(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> str:
-    """Material-scoped hash for the prompt-shield recommendation review.
+    """Bind the decision to who feeds this LLM, up to each source or shield.
 
-    The review accepts the recommendation that an authorized prompt-injection
-    shield be inserted between an untrusted-content producer and this LLM.
-    The hash binds to exactly that adjudication:
-
-    - this LLM's node id (the review attaches to a specific node)
-    - EVERY upstream path from this LLM's input back to either an authorized
-      shield, an untrusted producer, or the end of the chain — each captured as
-      a tuple of ``(producer_id, producer_plugin)`` pairs. A declared queue
-      fans into every predecessor path, so changing either predecessor changes
-      the hash. The paths are sorted, so predecessor insertion order does not.
-
-    Fields like ``model``, ``temperature``, ``prompt_template``, ``api_key``
-    and ``schema`` are intentionally NOT in scope: they don't change whether
-    a shield is needed. Swapping the model after review should leave the
-    review intact.
+    Step ids, plugins, links, shield identity, source names and coalesce order
+    are material. Step options, including the fields a shield checks, are not.
     """
-
     return stable_hash(_prompt_shield_matter(node, state, graph=graph))
 
 
@@ -2662,6 +2619,10 @@ DecisionFactName = Literal[
     "allowed_hosts",
     "llm_step",
     "step_before",
+    "shield_before",
+    "shield_field",
+    "source_before",
+    "branch_order",
     "mapping",
     "select_only",
     "removed_field",
@@ -2692,7 +2653,13 @@ class DecisionValuesMissingError(ValueError):
         self.refusal = refusal
 
 
-def pipeline_decision_facts(node: NodeSpec, state: CompositionState, *, user_term: str) -> tuple[DecisionFact, ...]:
+def pipeline_decision_facts(
+    node: NodeSpec,
+    state: CompositionState,
+    *,
+    user_term: str,
+    graph: _OutputStreamGraph | None = None,
+) -> tuple[DecisionFact, ...]:
     """The values a standing decision binds, read from the same matter its hash is made of.
 
     The card shows them and the accept route asks for them, so a card can be
@@ -2733,11 +2700,31 @@ def pipeline_decision_facts(node: NodeSpec, state: CompositionState, *, user_ter
             *(DecisionFact("allowed_hosts", host) for host in hosts),
         )
     if user_term == PROMPT_SHIELD_USER_TERM:
-        shield = _prompt_shield_matter(node, state)
+        stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
+        shield = _prompt_shield_matter(node, state, graph=stream_graph)
+        walk = _shield_upstream(node, stream_graph)
         steps = dict.fromkeys((step_id, plugin) for path in shield["upstream_paths"] for step_id, plugin in path)
+        shielding = set(shield["shielding_steps"])
         return (
             DecisionFact("llm_step", shield["llm_node_id"]),
-            *(DecisionFact("step_before", step_id, plugin) for step_id, plugin in steps),
+            *(DecisionFact("shield_before" if step_id in shielding else "step_before", step_id, plugin) for step_id, plugin in steps),
+            *(
+                DecisionFact("shield_field", field, step_id)
+                for step_id in sorted(shielding)
+                for field in declared_control_scan_scopes(walk.steps[step_id])
+            ),
+            *(DecisionFact("source_before", name, step_id) for step_id, name in shield["sources"]),
+            *(
+                DecisionFact(
+                    "branch_order",
+                    # A branch of an unfinished draft may have no producer or several, so the two lists are not paired.
+                    # Names are written as JSON text: no name can end its own quotes or start a line.
+                    f"{', then '.join(json.dumps(name, ensure_ascii=False) for name in names) or 'no branch'} (fed by "
+                    f"{', then '.join('no step' if way is None else json.dumps(way, ensure_ascii=False) for way in ways)})",
+                    step_id,
+                )
+                for step_id, names, ways in shield["merge_order"]
+            ),
         )
     if user_term == RAW_HTML_CLEANUP_USER_TERM:
         try:
@@ -2756,40 +2743,21 @@ def pipeline_decision_facts(node: NodeSpec, state: CompositionState, *, user_ter
     raise ValueError(f"no decision has user_term {user_term!r}")
 
 
-_ShieldPath = tuple[tuple[str, str | None], ...]
-
-
-def _prompt_shield_upstream_paths(stream: str | None, graph: _OutputStreamGraph, visited: frozenset[str]) -> list[_ShieldPath]:
-    """Enumerate every upstream producer path from ``stream`` toward a shield/untrusted/end."""
-    if not stream:
-        return [()]
-    producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
-    if not producers:
-        return [()]
-    paths: list[_ShieldPath] = []
-    for producer in producers:
-        paths.extend(_prompt_shield_producer_paths(producer, graph, visited))
-    return paths
-
-
-def _prompt_shield_producer_paths(producer: NodeSpec, graph: _OutputStreamGraph, visited: frozenset[str]) -> list[_ShieldPath]:
-    head: tuple[str, str | None] = (producer.id, producer.plugin)
-    if producer.id in visited:
-        return [(head,)]  # cycle — stop, still record this producer
-    visited = visited | {producer.id}
-    if _is_effective_prompt_shield(producer) or producer.plugin in untrusted_content_transform_names():
-        return [(head,)]  # adjudication boundary reached
-    if producer.node_type == "queue":
-        predecessors = graph.queue_predecessors[producer.id] if producer.id in graph.queue_predecessors else ()
-        if not predecessors:
-            return [(head,)]
-        return [(head, *sub) for predecessor in predecessors for sub in _prompt_shield_producer_paths(predecessor, graph, visited)]
-    if producer.node_type == "row_union":
-        branches = _coalesce_branch_connections(producer.branches)
-        if not branches:
-            return [(head,)]
-        return [(head, *sub) for branch in branches for sub in _prompt_shield_upstream_paths(branch, graph, visited)]
-    return [(head, *sub) for sub in _prompt_shield_upstream_paths(producer.input, graph, visited)]
+def _prompt_shield_upstream_paths(node: NodeSpec, walk: _ShieldWalk) -> list[list[tuple[str, str | None]]]:
+    """Describe each link once; shared chains restart at their fork or join."""
+    uses = Counter(way.id for ways in walk.inputs.values() for way in ways if way is not None)
+    cuts = {step_id for step_id, ways in walk.inputs.items() if step_id == node.id or uses[step_id] > 1 or len(ways) > 1}
+    paths: list[list[tuple[str, str | None]]] = []
+    for start in cuts:
+        for way in walk.inputs[start]:
+            path = [] if start == node.id else [(start, walk.steps[start].plugin)]
+            while way is not None:
+                path.append((way.id, way.plugin))
+                if way.id in cuts or way.id not in walk.inputs:
+                    break
+                [way] = walk.inputs[way.id]
+            paths.append(path)
+    return sorted(paths, key=lambda path: tuple((step_id, plugin or "") for step_id, plugin in path))
 
 
 @trust_boundary(
@@ -4352,10 +4320,16 @@ def _decision_applies(node: NodeSpec, *, user_term: str) -> bool:
     raise ValueError(f"no standing decision has user_term {user_term!r}")
 
 
-def _decision_matter_hash(node: NodeSpec, state: CompositionState, *, user_term: str) -> str | None:
+def _decision_matter_hash(
+    node: NodeSpec,
+    state: CompositionState,
+    *,
+    user_term: str,
+    graph: _OutputStreamGraph | None = None,
+) -> str | None:
     """The hash of what the decision is about, or ``None`` when the step does not state it yet."""
     try:
-        return _node_review_artifact(node, state, kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term)
+        return _node_review_artifact(node, state, kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term, graph=graph)
     except ValueError:
         return None
 
@@ -4440,13 +4414,15 @@ def _open_decision_row(node_id: str, user_term: str) -> InterpretationRequiremen
 def _kept_decision_row(
     earlier: NodeSpec,
     earlier_state: CompositionState,
+    earlier_graph: _OutputStreamGraph,
     row: InterpretationRequirement,
     node: NodeSpec,
     state: CompositionState,
+    graph: _OutputStreamGraph,
 ) -> InterpretationRequirement:
     """The row a step keeps when a write leaves it out: as it stood for equal matter, open for changed matter."""
     user_term = row["user_term"].strip()
-    earlier_hash = _decision_matter_hash(earlier, earlier_state, user_term=user_term)
+    earlier_hash = _decision_matter_hash(earlier, earlier_state, user_term=user_term, graph=earlier_graph)
     if row["status"] == "resolved":
         _require_resolved_review_coherence(row, component_id=earlier.id, component_type="transform")
         if row["accepted_artifact_hash"] != earlier_hash:
@@ -4456,7 +4432,7 @@ def _kept_decision_row(
                 component_type="transform",
                 kind=InterpretationKind.PIPELINE_DECISION,
             )
-    if earlier_hash is None or earlier_hash != _decision_matter_hash(node, state, user_term=user_term):
+    if earlier_hash is None or earlier_hash != _decision_matter_hash(node, state, user_term=user_term, graph=graph):
         return _open_decision_row(node.id, user_term)
     return row
 
@@ -4477,8 +4453,8 @@ def _stands_as_it_was(
     if user_term == PROMPT_SHIELD_USER_TERM:
         # Asked for every LLM step of the draft, so the graphs are built once by the caller.
         return _prompt_shield_matter(node, state, graph=graph) == _prompt_shield_matter(before, earlier_state, graph=earlier_graph)
-    matter = _decision_matter_hash(node, state, user_term=user_term)
-    return matter is not None and matter == _decision_matter_hash(before, earlier_state, user_term=user_term)
+    matter = _decision_matter_hash(node, state, user_term=user_term, graph=graph)
+    return matter is not None and matter == _decision_matter_hash(before, earlier_state, user_term=user_term, graph=earlier_graph)
 
 
 class _DecisionsLeftOut(NamedTuple):
@@ -4489,7 +4465,7 @@ class _DecisionsLeftOut(NamedTuple):
 
 
 def _decisions_left_out(
-    earlier_states: Sequence[CompositionState],
+    earlier_drafts: Sequence[tuple[CompositionState, _OutputStreamGraph]],
     proposed: CompositionState,
     proposed_graph: _OutputStreamGraph,
 ) -> _DecisionsLeftOut:
@@ -4529,7 +4505,7 @@ def _decisions_left_out(
 
     proposed_by_id = {node.id: node for node in proposed.nodes}
     standing: dict[StandingDecisionTerm, set[str]] = {}
-    for earlier in earlier_states:
+    for earlier, earlier_graph in earlier_drafts:
         # Each kind this write or an earlier one lost, with the steps that may stand without a decision.
         excepted = {term: set(node_ids) for term, node_ids in earlier.metadata.owed_decisions.items()}
         for earlier_node in earlier.nodes:
@@ -4544,7 +4520,7 @@ def _decisions_left_out(
                     and not (user_term == PROMPT_SHIELD_USER_TERM and _llm_has_authorized_shield_upstream(node, proposed_graph))
                 ):
                     if (node.id, user_term) not in present:
-                        owe(node, _kept_decision_row(earlier_node, earlier, row, node, proposed))
+                        owe(node, _kept_decision_row(earlier_node, earlier, earlier_graph, row, node, proposed, proposed_graph))
                     continue
                 if user_term not in excepted:
                     excepted[user_term] = {candidate.id for candidate in earlier.nodes}
@@ -4552,7 +4528,6 @@ def _decisions_left_out(
                 excepted[user_term].discard(earlier_node.id)
         if not excepted:
             continue
-        earlier_graph = _output_stream_graph(earlier.nodes, earlier.sources)
         for user_term, node_ids in excepted.items():
             still = {
                 before.id
@@ -4618,6 +4593,7 @@ def _reconcile_node_options(
     *,
     left_out_decisions: Sequence[InterpretationRequirement],
     previous_state: CompositionState,
+    previous_graph: _OutputStreamGraph,
     proposed_state: CompositionState,
     proposed_graph: _OutputStreamGraph,
 ) -> Mapping[str, Any]:
@@ -4654,8 +4630,8 @@ def _reconcile_node_options(
             and previous is not None
             and previous_requirement is not None
             and shell["draft"] == previous_requirement["draft"]
-            and _decision_matter_hash(previous, previous_state, user_term=user_term)
-            != _decision_matter_hash(proposed, proposed_state, user_term=user_term)
+            and _decision_matter_hash(previous, previous_state, user_term=user_term, graph=previous_graph)
+            != _decision_matter_hash(proposed, proposed_state, user_term=user_term, graph=proposed_graph)
         ):
             shell["draft"] = NO_LLM_TEXT_DRAFT
         if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
@@ -4682,7 +4658,13 @@ def _reconcile_node_options(
             # pipeline-decision guard types the same failure). The PROPOSED
             # node's derivation below stays a plain edit refusal.
             try:
-                previous_artifact = _node_review_artifact(previous, previous_state, kind=kind, user_term=user_term)
+                previous_artifact = _node_review_artifact(
+                    previous,
+                    previous_state,
+                    kind=kind,
+                    user_term=user_term,
+                    graph=previous_graph,
+                )
             except ValueError as exc:
                 raise InterpretationReviewIntegrityError(
                     str(exc),
@@ -4698,7 +4680,13 @@ def _reconcile_node_options(
                     component_type="transform",
                     kind=kind,
                 )
-            proposed_artifact = _node_review_artifact(proposed, proposed_state, kind=kind, user_term=user_term)
+            proposed_artifact = _node_review_artifact(
+                proposed,
+                proposed_state,
+                kind=kind,
+                user_term=user_term,
+                graph=proposed_graph,
+            )
             unchanged = proposed_artifact == previous_artifact
             if unchanged and is_server_staged_review(proposed_requirement["kind"], proposed_requirement["user_term"]):
                 unchanged = _authored_options_hash(previous) == _authored_options_hash(proposed)
@@ -5021,12 +5009,16 @@ def with_unfit_reviews_open(node: NodeSpec, state: CompositionState) -> NodeSpec
 _UnfitReviews = dict[str, dict[_ReviewIdentity, InterpretationRequirement]]
 
 
-def _unfit_reviews_by_step(state: CompositionState) -> _UnfitReviews:
+def _unfit_reviews_by_step(
+    state: CompositionState,
+    *,
+    graph: _OutputStreamGraph | None = None,
+) -> _UnfitReviews:
     """:func:`_unfit_review_rows` of every step that has any."""
     if not any(INTERPRETATION_REQUIREMENTS_KEY in node.options for node in state.nodes):
         return {}
-    graph = _output_stream_graph(state.nodes, state.sources)
-    found = {node.id: _unfit_review_rows(node, state, graph=graph) for node in state.nodes}
+    stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
+    found = {node.id: _unfit_review_rows(node, state, graph=stream_graph) for node in state.nodes}
     return {node_id: rows for node_id, rows in found.items() if rows}
 
 
@@ -5036,12 +5028,17 @@ def _with_reviews_open(state: CompositionState, unfit: _UnfitReviews) -> Composi
     return replace(state, nodes=tuple(_with_rows(node, unfit[node.id]) if node.id in unfit else node for node in state.nodes))
 
 
-def open_unfit_reviews(state: CompositionState) -> CompositionState:
+def open_unfit_reviews(state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> CompositionState:
     """``state`` with :func:`with_unfit_reviews_open` applied to every step; the same object when nothing changes."""
-    return _with_reviews_open(state, _unfit_reviews_by_step(state))
+    return _with_reviews_open(state, _unfit_reviews_by_step(state, graph=graph))
 
 
-def _with_earlier_unfit_reviews_open(proposed: CompositionState, earlier: _UnfitReviews) -> CompositionState:
+def _with_earlier_unfit_reviews_open(
+    proposed: CompositionState,
+    earlier: _UnfitReviews,
+    *,
+    graph: _OutputStreamGraph,
+) -> CompositionState:
     """Open in ``proposed`` the approvals that already did not fit before this write, and no others.
 
     An approval that stops fitting with this write is judged by the
@@ -5049,7 +5046,6 @@ def _with_earlier_unfit_reviews_open(proposed: CompositionState, earlier: _Unfit
     """
     if not earlier:
         return proposed
-    graph = _output_stream_graph(proposed.nodes, proposed.sources)
     still_unfit: _UnfitReviews = {}
     for node in proposed.nodes:
         if node.id in earlier:
@@ -5088,13 +5084,16 @@ def reconcile_authoritative_reviews(
     (:func:`open_unfit_reviews`): the write goes through and carries it open.
     """
     refuse_unregistered_stored_decision_reviews(previous)
-    unfit = _unfit_reviews_by_step(previous)
-    proposed = _with_earlier_unfit_reviews_open(proposed, unfit)
+    previous_graph = _output_stream_graph(previous.nodes, previous.sources)
+    proposed_graph = _output_stream_graph(proposed.nodes, proposed.sources)
+    unfit = _unfit_reviews_by_step(previous, graph=previous_graph)
+    proposed = _with_earlier_unfit_reviews_open(proposed, unfit, graph=proposed_graph)
     opened_previous = _with_reviews_open(previous, unfit)
-    earlier_states = [opened_previous]
+    earlier_drafts = [(opened_previous, previous_graph)]
     if turn_start is not None and turn_start is not previous:
         refuse_unregistered_stored_decision_reviews(turn_start)
-        earlier_states.append(open_unfit_reviews(turn_start))
+        turn_start_graph = _output_stream_graph(turn_start.nodes, turn_start.sources)
+        earlier_drafts.append((open_unfit_reviews(turn_start, graph=turn_start_graph), turn_start_graph))
     previous = opened_previous
     _refuse_unfit_decision_rows(previous, proposed)
     previous_sources = previous.sources
@@ -5107,8 +5106,7 @@ def reconcile_authoritative_reviews(
         )
         reconciled_sources[source_name] = _kept_unless_reconciled_differently(source, source_options)
     previous_nodes = {node.id: node for node in previous.nodes}
-    proposed_graph = _output_stream_graph(proposed.nodes, proposed.sources)
-    left_out = _decisions_left_out(earlier_states, proposed, proposed_graph)
+    left_out = _decisions_left_out(earlier_drafts, proposed, proposed_graph)
     reconciled_nodes: list[NodeSpec] = []
     for node in proposed.nodes:
         node_options = _reconcile_node_options(
@@ -5116,6 +5114,7 @@ def reconcile_authoritative_reviews(
             node,
             left_out_decisions=left_out.rows[node.id] if node.id in left_out.rows else (),
             previous_state=previous,
+            previous_graph=previous_graph,
             proposed_state=proposed,
             proposed_graph=proposed_graph,
         )

@@ -554,6 +554,17 @@ def producers_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[NodeSpec |
     return tuple(ways) or (None,)
 
 
+def sources_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[str, ...]:
+    """Name direct sources at their first step, counting a queue's sources only at the queue."""
+    streams = (node.id,) if node.node_type == "queue" else tuple(s for s in _node_input_streams(node) if s not in graph.queue_predecessors)
+    return tuple(sorted({name for stream in streams if stream in graph.sources_by_stream for name in graph.sources_by_stream[stream]}))
+
+
+def declared_control_scan_scopes(node: NodeSpec) -> tuple[str, ...]:
+    """Return the field names the control says it checks, for neutral display only."""
+    return tuple(sorted(_declared_scan_scopes(node.options)))
+
+
 def _ways_past_the_control(
     node: NodeSpec, graph: OutputStreamGraph, capability: PluginCapability
 ) -> tuple[tuple[tuple[str, str], ...], bool]:

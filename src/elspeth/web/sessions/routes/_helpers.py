@@ -142,6 +142,7 @@ from elspeth.web.interpretation_state import (
     pipeline_decision_facts,
 )
 from elspeth.web.middleware.rate_limit import WebRateLimiter, get_rate_limiter
+from elspeth.web.plugin_policy.coverage import OutputStreamGraph, build_output_stream_graph
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import validate_authored_composition_state
@@ -1195,14 +1196,19 @@ def _recovery_partial_state_response(state: CompositionStateRecord) -> dict[str,
     return _state_response(state).model_dump(mode="json")
 
 
-def _open_decision_matter(event: InterpretationEventRecord, state: CompositionState) -> DecisionMatterResponse:
+def _open_decision_matter(
+    event: InterpretationEventRecord,
+    state: CompositionState,
+    *,
+    graph: OutputStreamGraph,
+) -> DecisionMatterResponse:
     """The values one open decision card is about, from the draft the card belongs to."""
     node = next((candidate for candidate in state.nodes if candidate.id == event.affected_node_id), None)
     if node is None or event.user_term is None:
         raise AuditIntegrityError(f"Open decision event {event.id} names no step of its own composition state")
     llm_gave_text = event.llm_draft != NO_LLM_TEXT_DRAFT
     try:
-        facts = pipeline_decision_facts(node, state, user_term=event.user_term)
+        facts = pipeline_decision_facts(node, state, user_term=event.user_term, graph=graph)
     except DecisionValuesMissingError as exc:
         return DecisionMatterResponse(shown_by_value=True, facts=(), llm_gave_text=llm_gave_text, refusal=exc.refusal)
     return DecisionMatterResponse(
@@ -1223,6 +1229,7 @@ async def _open_decision_matters(
     the page offers no Acknowledge for it.
     """
     states: dict[UUID, CompositionState] = {}
+    graphs: dict[UUID, OutputStreamGraph] = {}
     matters: dict[UUID, DecisionMatterResponse] = {}
     for event in events:
         if (
@@ -1236,7 +1243,8 @@ async def _open_decision_matters(
         state_id = event.composition_state_id
         if state_id not in states:
             states[state_id] = _state_from_record(await service.get_state_in_session(state_id, session_id))
-        matters[event.id] = _open_decision_matter(event, states[state_id])
+            graphs[state_id] = build_output_stream_graph(states[state_id].nodes, states[state_id].sources)
+        matters[event.id] = _open_decision_matter(event, states[state_id], graph=graphs[state_id])
     return matters
 
 

@@ -184,11 +184,15 @@ export interface DecisionFact {
     | "allowed_hosts"
     | "llm_step"
     | "step_before"
+    | "shield_before"
+    | "shield_field"
+    | "source_before"
+    | "branch_order"
     | "select_only"
     | "mapping"
     | "removed_field";
   value: string;
-  /** Route name, source field of a mapping, or plugin of a preceding step. */
+  /** Route name, source field, upstream plugin, receiving step, or merge step. */
   label: string | null;
 }
 
