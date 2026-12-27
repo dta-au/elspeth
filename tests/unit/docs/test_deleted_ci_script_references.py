@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -27,11 +28,15 @@ def _deleted_migrated_scripts() -> set[str]:
 
 
 def _active_reference_paths() -> list[Path]:
-    paths = [
-        *REPO_ROOT.glob("*.md"),
-        *REPO_ROOT.glob("docs/**/*.md"),
-        *REPO_ROOT.glob("src/elspeth/**/*.py"),
-    ]
+    # Tracked files only: private notes under an ignored folder of docs/ are not active docs.
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--", ":(glob)*.md", ":(glob)docs/**/*.md", ":(glob)src/elspeth/**/*.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8")
+    paths = [REPO_ROOT / name for name in listed.split("\0") if name]
+    assert paths, "git lists no active docs or source"
     return [
         path
         for path in sorted(paths)
