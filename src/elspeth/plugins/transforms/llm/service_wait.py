@@ -18,8 +18,9 @@ from typing import Final
 
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.enums import CallType
-from elspeth.contracts.generation import LLMClientError
+from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
 from elspeth.contracts.limiter_wait import exclude_limiter_waits, limiter_cancellations, waiting_for_service
+from elspeth.core.service_waits import ModelWait
 from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 
 # Provisional until measured. An outage of an hour costs about 125 requests.
@@ -46,10 +47,12 @@ class ServiceWait:
         session: CallModeSession | None,
         state_id: str,
         shutdown_event: threading.Event | None,
+        notice: ModelWait | None,
         reasons: tuple[str, ...] = (),
     ) -> None:
         self._budget = budget
         self._shutdown_event = shutdown_event
+        self._notice = notice
         self._started = time.monotonic()
         self.limit = RowTimeLimit(
             self.elapsed,
@@ -79,6 +82,13 @@ class ServiceWait:
         with exclude_limiter_waits() as waits:
             try:
                 yield
+            except MalformedGenerationError:
+                if self._notice is not None:
+                    self._notice.close()
+                raise
+            else:
+                if self._notice is not None:
+                    self._notice.close()
             finally:
                 self._started += waits.waited_seconds()
 
@@ -93,7 +103,11 @@ class ServiceWait:
         self._allowed = self._budget
         if not self._service_away and self.tries >= _REQUEST_LEAST_TRIES:
             self._allowed = min(self._budget, self._query_began + _REQUEST_LIMIT_SECONDS)
-        return self.limit.reached(self._allowed)
+        if self.limit.reached(self._allowed):
+            return True
+        if self._notice is not None:
+            self._notice.retry(away=self._service_away, remaining=self._allowed - self.limit.now)
+        return False
 
     def stopped_in_pause(self) -> bool:
         """Pause before the next try. True at once if the run stops or the engine no longer waits for this row.

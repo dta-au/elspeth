@@ -24,6 +24,7 @@
 // ============================================================================
 
 import type {
+  ModelWaitFrame,
   RunEvent,
   RunEventProgress,
   RunEventError,
@@ -88,6 +89,7 @@ export interface WebSocketCallbacks {
   onCancelled: (event: RunEvent, data: RunEventCancelled) => void;
   onFailed: (event: RunEvent, data: RunEventFailed) => void;
   onWaiting?: (since: string | null) => void;
+  onModelWait?: (wait: ModelWaitFrame["wait"]) => void;
   onConnected?: () => void;
   onDisconnected?: () => void;
   onStreamEnded?: () => void;
@@ -207,7 +209,11 @@ export function connectToRun(
 
     currentSocket.onmessage = (messageEvent: MessageEvent): void => {
       if (closed || socket !== currentSocket) return;
-      const event: RunEvent | RunWaitingFrame = JSON.parse(messageEvent.data as string);
+      const event: RunEvent | RunWaitingFrame | ModelWaitFrame = JSON.parse(messageEvent.data as string);
+      if (event.event_type === "model_wait") {
+        if (event.run_id === runId) callbacks.onModelWait?.(event.wait);
+        return;
+      }
       if (event.event_type === "waiting") {
         callbacks.onWaiting?.(event.since);
         return;

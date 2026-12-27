@@ -51,6 +51,7 @@ describe("connectToRun", () => {
       onFailed: vi.fn(),
       onAuthFailure: vi.fn(),
       onWaiting: vi.fn(),
+      onModelWait: vi.fn(),
       onConnected: vi.fn(),
       onDisconnected: vi.fn(),
       onRunUnavailable: vi.fn(),
@@ -133,6 +134,21 @@ describe("connectToRun", () => {
     say("2026-04-26T05:32:00Z");
     say(null);
     expect(handlers.onWaiting.mock.calls).toEqual([["2026-04-26T05:32:00Z"], [null]]);
+    expect(handlers.onProgress).not.toHaveBeenCalled();
+  });
+
+  it("delivers only this run's model wait and its end, outside the event sequence", async () => {
+    const handlers = callbacks();
+    connectToRun("run-1", vi.fn().mockResolvedValue("ticket"), handlers);
+    await flushPromises();
+    const wait = { kind: "startup", since: "2026-04-26T05:32:00Z", until: null };
+    for (const frame of [{ run_id: "other", wait }, { run_id: "run-1", wait }, { run_id: "run-1", wait: null }]) {
+      MockWebSocket.instances[0].onmessage?.({
+        data: JSON.stringify({ event_type: "model_wait", ...frame }),
+      } as MessageEvent);
+    }
+    expect(handlers.onModelWait.mock.calls).toEqual([[wait], [null]]);
+    expect(handlers.onWaiting).not.toHaveBeenCalled();
     expect(handlers.onProgress).not.toHaveBeenCalled();
   });
 

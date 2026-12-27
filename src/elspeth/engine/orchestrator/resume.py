@@ -28,7 +28,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -49,10 +49,13 @@ from elspeth.contracts.errors import (
     EmptyResumeStateError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    MaxRetriesExceeded,
     OrchestrationInvariantError,
     RunStartStoppedError,
+    RuntimePreflightFailedError,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.generation import LLMClientError
 from elspeth.contracts.payload_admission import PayloadAdmissionError
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -96,6 +99,7 @@ from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.service_waits import ModelWait
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.admission import caller_latch, record_work_prevented, user_stop_requested, work_was_prevented
@@ -155,6 +159,7 @@ if TYPE_CHECKING:
     from elspeth.core.events import EventBusProtocol
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.execution_repository import ExecutionRepository
+    from elspeth.engine.admission import CallerLatch
     from elspeth.engine.orchestrator.ceremony import RunCeremony
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
     from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
@@ -166,6 +171,26 @@ logger = logging.getLogger(__name__)
 
 # Allow about an hour for service recovery while keeping each audited check within its original replay budget.
 _RESUME_PREFLIGHT_ROUNDS = RuntimeRetryConfig(max_attempts=60, base_delay=5.0, max_delay=60.0, exponential_base=2.0, jitter=1.0)
+
+
+def _repeat_checks(run_id: str, check_services: Callable[[], None], stop: threading.Event | None, latch: CallerLatch | None) -> None:
+    with closing(ModelWait(run_id, stop)) as notice:
+
+        def retry(_attempt: int, error: BaseException) -> None:
+            failure = error.last_error if isinstance(error, MaxRetriesExceeded) else error
+            cause = failure.cause if isinstance(failure, RuntimePreflightFailedError) else failure
+            if isinstance(cause, LLMClientError):
+                notice.retry(away=True, remaining=None)
+            else:
+                notice.close()
+
+        RetryManager(_RESUME_PREFLIGHT_ROUNDS).execute_with_retry(
+            check_services,
+            is_retryable=runtime_preflight_round_is_retryable,
+            on_retry=retry,
+            shutdown_event=stop,
+            check_coordination_latch=latch,
+        )
 
 
 def check_original_header_output_for_resume(
@@ -1610,13 +1635,7 @@ class ResumeCoordinator:
                     )
 
                 try:
-                    rounds = RetryManager(_RESUME_PREFLIGHT_ROUNDS)
-                    rounds.execute_with_retry(
-                        check_services,
-                        is_retryable=runtime_preflight_round_is_retryable,
-                        shutdown_event=shutdown_event,
-                        check_coordination_latch=latch,
-                    )
+                    _repeat_checks(run_id, check_services, shutdown_event, latch)
                     loop_ctx.peer_drain.wait_for_rows_of_open_writes()
                 except (GracefulShutdownError, RetryShutdownRequestedError) as stop:
                     # Restore may have remapped batches and rebuilt barrier

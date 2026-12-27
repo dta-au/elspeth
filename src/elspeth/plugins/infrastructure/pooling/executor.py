@@ -22,9 +22,10 @@ from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.engine import BufferEntry
 from elspeth.contracts.errors import CapacityError, LimiterWaitExceeded, PluginRetryableError
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.generation import MalformedGenerationError
+from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
 from elspeth.contracts.limiter_wait import bind_limiter_waits, exclude_limiter_waits, limiter_cancellations, waiting_for_service
 from elspeth.contracts.node_state_context import PoolExecutionContext
+from elspeth.core.service_waits import ModelWait
 from elspeth.plugins.infrastructure.pooling.config import PoolConfig
 from elspeth.plugins.infrastructure.pooling.reorder_buffer import ReorderBuffer
 from elspeth.plugins.infrastructure.pooling.throttle import AIMDThrottle
@@ -61,6 +62,7 @@ class RowContext:
     state_id: str
     row_index: int
     max_attempts: int = RuntimeRetryConfig.default().max_attempts
+    model_run_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.state_id:
@@ -359,6 +361,7 @@ class PooledExecutor:
                     batch_cancel_event,
                     shutdown_event,
                     max_attempts=ctx.max_attempts,
+                    model_run_id=ctx.model_run_id,
                 )
             except RuntimeError:
                 # Thread pool is shut down (concurrent shutdown() call).
@@ -614,6 +617,7 @@ class PooledExecutor:
         shutdown_event: Event | None = None,
         *,
         max_attempts: int = RuntimeRetryConfig.default().max_attempts,
+        model_run_id: str | None = None,
     ) -> tuple[int, TransformResult]:
         """Execute single row with capacity error retry and timeout.
 
@@ -651,6 +655,7 @@ class PooledExecutor:
         holding_semaphore = True
         attempts = 0
         rejections = 0
+        notice: ModelWait | None = None
 
         try:
             while True:
@@ -681,6 +686,8 @@ class PooledExecutor:
                 except LimiterWaitExceeded as refusal:
                     return (buffer_idx, TransformResult.error(refusal.to_transform_error_reason(), retryable=False))
                 except MalformedGenerationError as error:
+                    if notice is not None:
+                        notice.close()
                     generation_failure = error.exhausted(attempts)
                     rejections += 1
                     retryable_error = error
@@ -717,9 +724,14 @@ class PooledExecutor:
                         return (buffer_idx, TransformResult.error(generation_failure, retryable=False))
                     # Re-enter the normal dispatch gate without feeding AIMD.
                     continue
-                if time.monotonic() >= max_time:
+                now = time.monotonic()
+                if now >= max_time:
                     return (buffer_idx, self._build_retry_exhaustion_result(retryable_error, start_time, generation_failure))
 
+                if model_run_id is not None and isinstance(retryable_error, LLMClientError):
+                    if notice is None:
+                        notice = ModelWait(model_run_id, shutdown_event)
+                    notice.retry(away=retryable_error.service_away, remaining=max_time - now)
                 self._throttle.on_capacity_error()
 
                 # CRITICAL: Release semaphore BEFORE sleeping
@@ -751,6 +763,8 @@ class PooledExecutor:
                 # Note: We DO NOT skip the dispatch gate check after retry.
                 # The retry backoff is personal cooldown; the gate ensures global pacing.
         finally:
+            if notice is not None:
+                notice.close()
             # Release semaphore only if we're holding it
             # This defensive check ensures correctness even if an unexpected
             # exception occurs between release and re-acquire

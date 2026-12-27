@@ -1,5 +1,7 @@
-"""LLM exception contracts shared by clients and retry loops."""
+"""LLM failure and retry contracts shared by clients, retry loops and the run page."""
 
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal, cast, get_args
 
 from elspeth.contracts.call_data import LLMErrorCategory
@@ -15,6 +17,13 @@ GenerationReason = Literal[
     "unexpected_tool_calls",
     "malformed_response",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class ModelWaitNotice:
+    kind: Literal["service_away", "one_request", "startup"]
+    since: datetime
+    until: datetime | None
 
 
 # TIER-2: Provider failures are scoped to the calling query.

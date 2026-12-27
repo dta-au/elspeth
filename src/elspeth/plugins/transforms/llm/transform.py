@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import reduce
 from operator import or_
@@ -48,6 +49,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import register_value_source_plugin
 from elspeth.core.llm_profiles import require_lowered_llm_profile_alias
 from elspeth.core.llm_provider_validation import LLM_PROVIDER_NAMES
+from elspeth.core.service_waits import ModelWait
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.batching.mixin import DEFAULT_BATCH_WAIT_TIMEOUT_SECONDS
@@ -335,6 +337,7 @@ class QueryStrategy(Protocol):
         provider: LLMProvider,
         tracer: LangfuseTracer,
         payload_store: PayloadStore | None = None,
+        notice: ModelWait | None = None,
     ) -> TransformResult: ...
 
 
@@ -370,6 +373,7 @@ class SingleQueryStrategy:
         provider: LLMProvider,
         tracer: LangfuseTracer,
         payload_store: PayloadStore | None = None,
+        notice: ModelWait | None = None,
     ) -> TransformResult:
         """Execute single LLM query and build output row.
 
@@ -391,6 +395,7 @@ class SingleQueryStrategy:
             session=ctx.call_mode_session,
             state_id=state_id,
             shutdown_event=shutdown_event,
+            notice=notice,
         )
         source = wait.limit
         template_failure = source.template_failure()
@@ -671,6 +676,7 @@ class MultiQueryStrategy:
         provider: LLMProvider,
         tracer: LangfuseTracer,
         payload_store: PayloadStore | None = None,
+        notice: ModelWait | None = None,
     ) -> TransformResult:
         """Execute all queries, returning atomic success or failure."""
         state_id = ctx.state_id
@@ -700,6 +706,7 @@ class MultiQueryStrategy:
             max_attempts=ctx.max_attempts,
             rejected=rejected,
             call_mode_session=ctx.call_mode_session,
+            notice=notice,
         )
         return _record_rejections(result, [attempt for query in rejected for attempt in query])
 
@@ -1055,6 +1062,7 @@ class MultiQueryStrategy:
         max_attempts: int,
         rejected: list[list[RejectedAttempt]],
         call_mode_session: CallModeSession | None,
+        notice: ModelWait | None,
     ) -> TransformResult:
         """Execute queries sequentially (pool_size=1 fallback).
 
@@ -1073,6 +1081,7 @@ class MultiQueryStrategy:
             state_id=state_id,
             shutdown_event=shutdown_event,
             reasons=get_args(GenerationReason),
+            notice=notice,
         )
         limit = wait.limit
 
@@ -1237,6 +1246,7 @@ class MultiQueryStrategy:
         max_attempts: int,
         rejected: list[list[RejectedAttempt]],
         call_mode_session: CallModeSession | None,
+        notice: ModelWait | None,
     ) -> TransformResult:
         """Execute queries in parallel via PooledExecutor with AIMD retry.
 
@@ -1275,6 +1285,7 @@ class MultiQueryStrategy:
                 state_id=state_id,
                 row_index=i,
                 max_attempts=max_attempts,
+                model_run_id=notice.run_id if notice is not None else None,
             )
             for i, spec in enumerate(self.query_specs)
         ]
@@ -1454,7 +1465,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a6806dc1a3a051a7"
+    source_file_hash: str | None = "sha256:06e060bc26aa85f2"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2254,13 +2265,15 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             if failure is not None:
                 return TransformResult.error(failure, retryable=False)
 
-        result = self._strategy.execute(
-            row,
-            ctx,
-            provider=self._provider,
-            tracer=self._tracer,
-            payload_store=self._payload_store,
-        )
+        with closing(ModelWait(ctx.run_id, ctx.shutdown_event)) as notice:
+            result = self._strategy.execute(
+                row,
+                ctx,
+                provider=self._provider,
+                tracer=self._tracer,
+                payload_store=self._payload_store,
+                notice=notice if ctx.call_mode_session is None else None,
+            )
         _record_rejections(result, ctx.rejected_attempts)
         if result.status == "error" or not self._result_checks:
             return result

@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from elspeth.contracts import OPERATION_TYPE_VALUES, NodeStateStatus, Operation, OperationType, TerminalOutcome
 from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.sessions.protocol import (
@@ -683,6 +684,14 @@ class RunWaitingFrame(_StrictResponse):
     run_id: str
     event_type: Literal["waiting"] = "waiting"
     since: datetime | None
+
+
+class ModelWaitFrame(_StrictResponse):
+    """Process-local snapshot. Like RunWaitingFrame this never enters the event log."""
+
+    run_id: str
+    event_type: Literal["model_wait"] = "model_wait"
+    wait: ModelWaitNotice | None
 
 
 class RunEvent(_StrictResponse):

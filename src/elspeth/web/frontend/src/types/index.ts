@@ -908,6 +908,16 @@ export interface RunWaitingFrame {
   since: string | null;
 }
 
+export type ModelWait =
+  | { kind: "service_away" | "one_request"; since: string; until: string }
+  | { kind: "startup"; since: string; until: null };
+
+export interface ModelWaitFrame {
+  run_id: string;
+  event_type: "model_wait";
+  wait: ModelWait | null;
+}
+
 export interface RunEventProgress {
   source_rows_processed: number;
   tokens_succeeded: number;

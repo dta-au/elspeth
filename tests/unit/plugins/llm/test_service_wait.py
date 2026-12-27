@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from itertools import chain, repeat
 from threading import Event, Timer
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -14,9 +16,11 @@ import pytest
 from elspeth.contracts import TokenInfo, TransformResult
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import SchedulerLeaseLostError
-from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
+from elspeth.contracts.generation import LLMClientError, MalformedGenerationError, ModelWaitNotice
 from elspeth.contracts.limiter_wait import cancel_limiter_waits_on, renew_claim_during_limiter_waits
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.core import service_waits
+from elspeth.core.service_waits import model_wait_of_run
 from elspeth.engine.admission import admit_work
 from elspeth.engine.executors import TransformExecutor
 from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, NetworkError, RateLimitError, ServerError
@@ -91,6 +95,54 @@ def test_a_row_waits_until_the_service_is_back(clock: _Clock, way: str) -> None:
 
 
 @pytest.mark.parametrize("way", _WAYS)
+def test_the_notice_tracks_the_actual_retry_limit(clock: _Clock, monkeypatch: pytest.MonkeyPatch, way: str) -> None:
+    start = datetime(2026, 3, 4, 14, 3, tzinfo=UTC)
+    monkeypatch.setattr(service_waits, "datetime", SimpleNamespace(now=lambda zone: start + timedelta(seconds=clock.now)))
+    seen: list[ModelWaitNotice | None] = []
+    result, _ = _row(
+        iter([_broken(), _broken(), _broken(), _away(), _broken(), "ready"]),
+        before=lambda: seen.append(model_wait_of_run("run-123")),
+        **_WAYS[way],
+    )
+    long = start + timedelta(hours=1)
+    first = ModelWaitNotice("one_request", start, long)
+    short = ModelWaitNotice("one_request", start, start + timedelta(minutes=10))
+    away = ModelWaitNotice("service_away", start, long)
+    assert seen == [None, first, first, short, away, away]
+    assert result.status == "success"
+    assert model_wait_of_run("run-123") is None
+
+
+def test_the_next_query_does_not_inherit_the_wait(clock: _Clock) -> None:
+    seen: list[ModelWaitNotice | None] = []
+    result, _ = _row(
+        iter([_away(), "ok", "ready"]),
+        before=lambda: seen.append(model_wait_of_run("run-123")),
+        queries={"first": _QUERY, "second": _QUERY},
+    )
+    assert result.status == "success"
+    assert seen[0] is None and seen[1] is not None and seen[2] is None
+
+
+@pytest.mark.parametrize("way", _EVERY_WAY)
+def test_the_wait_leaves_on_an_exception_even_in_the_pool(way: str) -> None:
+    calls = 0
+
+    def fail_on_retry() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            notice = model_wait_of_run("run-123")
+            assert notice is not None and notice.kind == "service_away"
+            assert notice.until is not None and notice.until > notice.since
+            raise RuntimeError("interrupted request")
+
+    with pytest.raises(RuntimeError, match="interrupted request"):
+        _row(iter([_away(), "unused"]), before=fail_on_retry, **_EVERY_WAY[way])
+    assert model_wait_of_run("run-123") is None
+
+
+@pytest.mark.parametrize("way", _WAYS)
 def test_run_stop_interrupts_the_pause_before_the_engine_leaves(clock: _Clock, way: str) -> None:
     """The worker can see shutdown while the engine still waits for this row."""
 
@@ -115,6 +167,7 @@ def test_run_stop_interrupts_the_pause_before_the_engine_leaves(clock: _Clock, w
     finally:
         transform.close()
     assert shutdown.is_set() and not wait_ended.is_set()
+    assert model_wait_of_run(ctx.run_id) is None
     assert clock.now <= 0.1
     assert result.status == "error" and not result.retryable and result.reason is not None
     assert result.reason["reason"] == "shutdown_requested"
@@ -150,6 +203,7 @@ def test_explicit_thirty_second_wait_ends_only_the_row(clock: _Clock) -> None:
     assert clock.now == 30
     assert result.status == "error" and not result.retryable and result.reason is not None
     assert (result.reason["reason"], result.reason["elapsed_seconds"], result.reason["max_seconds"]) == ("retry_timeout", 30, 30)
+    assert model_wait_of_run("run-123") is None
 
 
 @pytest.mark.parametrize("way", _WAYS)
