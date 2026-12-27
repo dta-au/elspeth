@@ -12,7 +12,8 @@ to access entries and contracts.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Final, Literal, TypedDict
 
 from elspeth.contracts.chargeable_admission import AdmissionRefusalReason
 from elspeth.contracts.composer_interpretation import InterpretationKind
@@ -161,6 +162,15 @@ class BlobRowsSourceAdmissionError(Exception):
     """
 
 
+INTERPRETATION_REVIEW_ERROR_TYPE: Final = "interpretation_placeholder_unresolved"
+
+
+class InterpretationReviewHTTPDetail(TypedDict):
+    error_type: str
+    detail: str
+    placeholders: list[dict[str, str]]
+
+
 class UnresolvedInterpretationPlaceholderError(Exception):
     """Raised when /execute encounters an LLM transform whose prompt_template
     still carries one or more unresolved ``{{interpretation:<term>}}``
@@ -238,22 +248,35 @@ class UnresolvedInterpretationPlaceholderError(Exception):
         )
         if placeholders is not None and self.placeholders != placeholders:
             raise ValueError("placeholders must match transform/vague_term interpretation-review sites")
-        # User-actionable message: list every unresolved (node, term) so
-        # the operator sees all sites at once.  Single-site messages read
-        # naturally; multi-site messages join with "; " to stay on one
-        # line for the frontend banner.
-        rendered_sites = "; ".join(_render_interpretation_site(site) for site in sites)
-        message = (
-            f"Unresolved interpretation review(s) — {rendered_sites}. "
-            f"Open the session in the composer and decide on the open cards there, then run the pipeline again."
-        )
-        super().__init__(message)
+        super().__init__(interpretation_review_http_detail(sites, retry="execute")["detail"])
 
 
 def _render_interpretation_site(site: InterpretationReviewSite) -> str:
     if site.component_type == "transform" and site.kind is InterpretationKind.VAGUE_TERM:
         return f"{{{{interpretation:{site.user_term}}}}} in LLM transform '{site.component_id}'"
     return f"{site.kind.value} review for {site.component_type} '{site.component_id}': {site.user_term}"
+
+
+def interpretation_review_http_detail(
+    sites: Sequence[InterpretationReviewSite],
+    *,
+    retry: Literal["execute", "publish"],
+) -> InterpretationReviewHTTPDetail:
+    """Render the shared HTTP refusal while naming the route's next action."""
+    rendered_sites = "; ".join(_render_interpretation_site(site) for site in sites)
+    next_action = "run the pipeline again" if retry == "execute" else "publish it again"
+    return {
+        "error_type": INTERPRETATION_REVIEW_ERROR_TYPE,
+        "detail": (
+            f"Unresolved interpretation review(s) — {rendered_sites}. "
+            f"Open the session in the composer and decide on the open cards there, then {next_action}."
+        ),
+        "placeholders": [
+            {"node_id": site.component_id, "term": site.user_term}
+            for site in sites
+            if site.component_type == "transform" and site.kind is InterpretationKind.VAGUE_TERM
+        ],
+    }
 
 
 class RunSessionIntegrityError(Exception):

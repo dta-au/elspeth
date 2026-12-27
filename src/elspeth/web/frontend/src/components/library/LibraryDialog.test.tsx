@@ -114,6 +114,22 @@ describe("LibraryDialog", () => {
     expect(screen.getByRole("tab", { name: "Browse" })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("shows the named review place when publication waits for an answer", async () => {
+    roles("user");
+    useSessionStore.setState({ activeSessionId: "session-current", compositionState: {} as never });
+    api.publishLibraryEntry.mockRejectedValue({
+      status: 422,
+      error_type: "interpretation_placeholder_unresolved",
+      detail: "Unresolved interpretation review(s) — source_data_contract review for source 'invoices': source_data_contract. Open the session in the composer and decide on the open cards there, then publish it again.",
+      placeholders: [],
+    });
+    render(<LibraryDialog onClose={vi.fn()} />);
+    await userEvent.type(screen.getByLabelText("Title"), "Invoice triage");
+    await userEvent.click(screen.getByRole("button", { name: "Publish for review" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("source_data_contract review for source 'invoices'");
+    expect(screen.getByRole("alert")).toHaveTextContent("then publish it again");
+  });
+
   it("requires a reason for rejection and prevents self-curation", async () => {
     roles("curator");
     api.fetchLibrary.mockImplementation(async (view) => ({ view, entries: view === "queue" ? [

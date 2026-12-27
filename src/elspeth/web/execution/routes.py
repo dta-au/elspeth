@@ -74,6 +74,7 @@ from elspeth.web.execution.errors import (
     RunSessionIntegrityError,
     SemanticContractViolationError,
     UnresolvedInterpretationPlaceholderError,
+    interpretation_review_http_detail,
 )
 from elspeth.web.execution.fanout_guard import FANOUT_GUARD_ERROR_TYPE, ExecutionFanoutGuardRequired
 from elspeth.web.execution.http_errors import ExecutionAcknowledgementRequired, pipeline_validation_http_exception
@@ -1298,14 +1299,15 @@ def create_execution_router() -> APIRouter:
             # above — the request was syntactically valid but the
             # composition state is not yet executable until the operator
             # resolves the surfaced placeholders.
+            pending_detail = interpretation_review_http_detail(exc.sites, retry="execute")
             raise HTTPException(
                 status_code=422,
                 detail={
-                    "error_type": "interpretation_placeholder_unresolved",
-                    "detail": str(exc),
+                    "error_type": pending_detail["error_type"],
+                    "detail": pending_detail["detail"],
                     "kind": "interpretation_placeholder_unresolved",
-                    "message": str(exc),
-                    "placeholders": [{"node_id": node_id, "term": term} for node_id, term in exc.placeholders],
+                    "message": pending_detail["detail"],
+                    "placeholders": pending_detail["placeholders"],
                     "interpretation_sites": [
                         {
                             "component_id": site.component_id,
