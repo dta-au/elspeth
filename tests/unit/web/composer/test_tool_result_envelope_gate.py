@@ -193,7 +193,7 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     "_report_payload": reports.ComposerBugReportPayload,
     "_serialize_full_pipeline_state": common._FullPipelineStatePayload,
     "_serialize_set_pipeline_arguments": _Literal(COMMON, "_serialize_set_pipeline_arguments"),
-    "_inventory_item_payload": secrets._SecretInventoryItemPayload,
+    "_inventory_item_payload": secrets.SecretInventoryItemPayload,
     "get_schema": PluginSchemaInfo,  # context.catalog.get_schema returns the pydantic model instance
     "get_expression_grammar": None,  # a str
     "_blob_inventory_entries": _Literal(TOOLS_DIR / "blobs.py", "_blob_inventory_entries"),

@@ -29,11 +29,9 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Literal, TypedDict, cast
+from typing import Any, Final, Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
-
-from pydantic import JsonValue
 
 from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
@@ -210,11 +208,9 @@ def inspect_csv_source_content(
     blob_id: UUID | None = None,
     content_hash: str | None = None,
     total_size_bytes: int | None = None,
-    encoding: object = "utf-8",
+    encoding: str = "utf-8",
 ) -> SourceInspectionFacts:
     """Inspect blob bytes using CSVSource semantics instead of MIME inference."""
-    if not isinstance(encoding, str):
-        raise ValueError("CSV source encoding must be a string")
     inspected = content[:_MAX_BYTES]
     byte_size = len(content) if total_size_bytes is None else total_size_bytes
     return _inspect_csv(
@@ -1135,9 +1131,19 @@ def _inspect_text(
     )
 
 
+class SourceIdentityWire(TypedDict):
+    """What the ``inspect_source`` answer says about the file itself, without its storage path."""
+
+    filename: str
+    mime_type: str
+    byte_size: str
+    blob_id: NotRequired[str]
+    content_hash_prefix: NotRequired[str]
+
+
 class SourceInspectionWire(TypedDict):
     source_kind: SourceKind
-    redacted_identity: dict[str, str]
+    redacted_identity: SourceIdentityWire
     byte_range_inspected: list[int]
     sample_row_count: int
     observed_headers: list[str] | None
@@ -1148,11 +1154,24 @@ class SourceInspectionWire(TypedDict):
     field_name_mapping: dict[str, str] | None
 
 
+def _identity_to_dict(identity: Mapping[str, str]) -> SourceIdentityWire:
+    wire: SourceIdentityWire = {
+        "filename": identity["filename"],
+        "mime_type": identity["mime_type"],
+        "byte_size": identity["byte_size"],
+    }
+    if "blob_id" in identity:
+        wire["blob_id"] = identity["blob_id"]
+    if "content_hash_prefix" in identity:
+        wire["content_hash_prefix"] = identity["content_hash_prefix"]
+    return wire
+
+
 def facts_to_dict(facts: SourceInspectionFacts) -> SourceInspectionWire:
     """Write the facts out as fresh JSON containers, for the ``inspect_source`` answer."""
     return {
         "source_kind": facts.source_kind,
-        "redacted_identity": dict(facts.redacted_identity),
+        "redacted_identity": _identity_to_dict(facts.redacted_identity),
         "byte_range_inspected": list(facts.byte_range_inspected),
         "sample_row_count": facts.sample_row_count,
         "observed_headers": list(facts.observed_headers) if facts.observed_headers is not None else None,
@@ -1230,8 +1249,8 @@ def _parse_inspection_response(value: object) -> SourceInspectionFacts:
         raise FrameworkBugError(message) from None
 
 
-def _encode_inspection_response(value: SourceInspectionFacts) -> JsonValue:
-    return cast(JsonValue, facts_to_dict(value))
+def _encode_inspection_response(value: SourceInspectionFacts) -> SourceInspectionWire:
+    return facts_to_dict(value)
 
 
 SOURCE_INSPECTION_RESPONSE_CONTRACT = SelectedResponseContract(_parse_inspection_response, _encode_inspection_response)

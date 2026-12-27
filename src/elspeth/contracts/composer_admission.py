@@ -158,12 +158,22 @@ class AdmittedOperation:
         return operation
 
 
+class AdmissionScopeRecord(TypedDict):
+    """Stored form of the scope of one admission."""
+
+    subject_hash: str
+    version: int
+    content_hash: str
+    policy_hash: str | None
+    baseline_hash: str | None
+
+
 class AdmissionEvidenceRecord(TypedDict):
     """Stored form of one admission in the private evidence of its call."""
 
     reference: str
     arguments_hash: str | None
-    scope: dict[str, JsonValue]
+    scope: AdmissionScopeRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +196,17 @@ class AdmissionEvidence:
             _require_digest(self.arguments_hash)
 
     def to_dict(self) -> AdmissionEvidenceRecord:
-        return {"reference": self.reference, "arguments_hash": self.arguments_hash, "scope": asdict(self.scope)}
+        return {
+            "reference": self.reference,
+            "arguments_hash": self.arguments_hash,
+            "scope": {
+                "subject_hash": self.scope.subject_hash,
+                "version": self.scope.version,
+                "content_hash": self.scope.content_hash,
+                "policy_hash": self.scope.policy_hash,
+                "baseline_hash": self.scope.baseline_hash,
+            },
+        }
 
     @classmethod
     def from_dict(cls, record: JsonValue) -> AdmissionEvidence:

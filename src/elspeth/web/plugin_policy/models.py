@@ -40,11 +40,11 @@ class PluginId:
         return cls(cast(PluginKind, match.group(1)), match.group(2))
 
     @classmethod
-    def for_name(cls, kind: PluginKind, name: object) -> PluginId | None:
+    def for_name(cls, kind: PluginKind, name: str) -> PluginId | None:
         """Return the id for an untrusted authored plugin name, else ``None``.
 
         The grammar lives on the type that owns it, so a caller holding a
-        web-authored ``name`` of unknown type gets an owned ``PluginId`` or an
+        web-authored ``name`` gets an owned ``PluginId`` or an
         explicit absence instead of having to drive ``__post_init__``'s
         ``ValueError`` as control flow.
         """

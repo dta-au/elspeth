@@ -545,7 +545,7 @@ def _reject_disallowed_source_paths(state: CompositionState, *, data_dir: str, s
 def _reject_fabricated_secret_literals(
     state: CompositionState,
     *,
-    secret_service: Any | None,
+    secret_service: WebSecretResolver | None,
     user_id: str,
 ) -> None:
     """Reject literal credential values in pasted YAML before persistence.
@@ -1216,7 +1216,7 @@ async def revert_state(
     method = request.method
     route = http_route_template(request)
 
-    async def _replay(result: object) -> CompositionStateResponse:
+    async def _replay(result: OperationReceiptResult) -> CompositionStateResponse:
         """Project the stored response for an already-terminal revert.
 
         MUST stay side-effect-free. This runs BEFORE the response-hash

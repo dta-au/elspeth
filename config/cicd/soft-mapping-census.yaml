@@ -42,8 +42,6 @@ files:
     dict[str, Any]: 7
   src/elspeth/contracts/coalesce_metadata.py:
     dict[str, Any]: 3
-  src/elspeth/contracts/composer_admission.py:
-    mapping[str, JsonValue]: 1
   src/elspeth/contracts/composer_audit.py:
     mapping[str, JsonValue]: 1
   src/elspeth/contracts/composer_messages.py:
@@ -799,7 +797,7 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 1
   src/elspeth/web/composer/advisor_checkpoint.py:
-    dict[str, Any]: 4
+    dict[str, Any]: 1
   src/elspeth/web/composer/advisor_context.py:
     Mapping[str, Any]: 3
     mapping[str, JsonValue]: 1
@@ -837,7 +835,7 @@ files:
   src/elspeth/web/composer/control_messages.py:
     UnparsedObject: 1
   src/elspeth/web/composer/diagnostic_evidence.py:
-    mapping[str, JsonValue]: 7
+    mapping[str, JsonValue]: 4
   src/elspeth/web/composer/hint_projection.py:
     mapping[str, JsonValue]: 10
   src/elspeth/web/composer/implicit_decisions.py:
@@ -857,7 +855,6 @@ files:
     Mapping[str, Any]: 1
     mapping[str, JsonValue]: 1
   src/elspeth/web/composer/pipeline_commit.py:
-    boundary: 1
     dict[str, object]: 2
     mapping[str, JsonValue]: 4
   src/elspeth/web/composer/pipeline_custody.py:
@@ -1166,9 +1163,9 @@ totals:
   MutableMapping[str, Any]: 9
   PluginOptions: 2
   UnparsedObject: 8
-  boundary: 69
-  dict[str, Any]: 793
+  boundary: 68
+  dict[str, Any]: 790
   dict[str, object]: 376
-  mapping[str, JsonValue]: 212
+  mapping[str, JsonValue]: 208
   mapping[str, wider Any]: 18
-  soft: 2188
+  soft: 2185

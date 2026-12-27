@@ -13,6 +13,7 @@ from elspeth.web.composer._attachment_response import AttachmentContentPayload
 from elspeth.web.composer._producer_resolver import source_producer_id
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT, PluginIndexWire, PluginInventoryWire
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
+from elspeth.web.composer.source_inspection import SourceInspectionWire
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolResult, ToolResultAugmentations, ToolValidationPayload
 from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_RESPONSE_CONTRACT, PREVIEW_PIPELINE_RESPONSE_CONTRACT
@@ -20,17 +21,22 @@ from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.tools.blobs import BlobContentPayload, BlobInventoryPayload, BlobMetadataPayload, ComposerBlobsPayload
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable, _admit_source_proof_claims
+from elspeth.web.composer.tools.secrets import SecretInventoryItemPayload, SecretRefStatusPayload
 from elspeth.web.composer.tools.state_responses import PipelineStateWire
 
 type NamedDiscoveryWire = (
     PluginIndexWire
     | PluginInventoryWire
     | PluginSchemaWire
+    | SourceInspectionWire
     | AttachmentContentPayload
     | BlobMetadataPayload
     | BlobContentPayload
     | list[BlobInventoryPayload]
     | ComposerBlobsPayload
+    | SecretInventoryItemPayload
+    | list[SecretInventoryItemPayload]
+    | SecretRefStatusPayload
     | PipelineStateWire
 )
 

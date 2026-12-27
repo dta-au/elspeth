@@ -57,6 +57,7 @@ from elspeth.web.sessions.protocol import (
     OperationReceiptFailureCode,
     OperationReceiptFence,
     OperationReceiptFenceLostError,
+    OperationReceiptResult,
     SessionForkParentAuthority,
     SessionForkReceiptResult,
     SessionForkSettlementCommand,
@@ -1101,7 +1102,7 @@ def register_session_routes(router: APIRouter) -> None:
             require_readable_stored_state(fork_point)
         require_readable_stored_tool_invocations(parent_messages, before=fork_target.id)
 
-        async def _replay(result: object) -> ForkSessionResponse:
+        async def _replay(result: OperationReceiptResult) -> ForkSessionResponse:
             if type(result) is not SessionForkReceiptResult:
                 raise AuditIntegrityError("Session fork replay locator has the wrong result kind")
             return ForkSessionResponse(session_id=result.session_id)

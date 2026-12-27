@@ -5735,7 +5735,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         # Filename checks precede startup. The connection still stays in its with block for PRAGMA readback.
-        fingerprint="03901c733128cdd2",
+        fingerprint="fc903e5e5f9e32b5",
         ordinal=1,
         authority=None,
         connection_escape=False,

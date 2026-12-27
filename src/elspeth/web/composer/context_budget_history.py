@@ -136,7 +136,7 @@ def _history_key(index: int) -> str:
     return f"history:{index}"
 
 
-def _measured_density(prompt_tokens: object, wire_bytes: object) -> float | None:
+def _measured_density(prompt_tokens: int | None, wire_bytes: int | None) -> float | None:
     """Sent wire bytes over the provider's prompt count, when both exist and the ratio is plausible."""
     if type(prompt_tokens) is not int or prompt_tokens <= 0 or type(wire_bytes) is not int:
         return None

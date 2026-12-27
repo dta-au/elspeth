@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import pytest
 
+from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tools.generation import (
     _csv_source_columns,
     _csv_source_delimiter,
+    _csv_source_encoding,
     _csv_source_skip_rows,
 )
 
@@ -50,3 +52,15 @@ def test_csv_source_columns_rejects_non_sequence() -> None:
 def test_csv_source_columns_rejects_non_string_element() -> None:
     with pytest.raises(ValueError, match=r"columns\[1\] must be str"):
         _csv_source_columns(options={"columns": ["a", 2, "c"]})
+
+
+def test_csv_source_encoding_rejects_non_string() -> None:
+    source = SourceSpec(plugin="csv", on_success="output", options={"encoding": None}, on_validation_failure="discard")
+    with pytest.raises(ValueError, match="CSV source encoding must be a string"):
+        _csv_source_encoding(source=source)
+
+
+def test_csv_source_encoding_keeps_text_and_defaults_only_when_absent() -> None:
+    for options, expected in (({}, "utf-8"), ({"encoding": "cp1252"}, "cp1252"), ({"encoding": ""}, "")):
+        source = SourceSpec(plugin="csv", on_success="output", options=options, on_validation_failure="discard")
+        assert _csv_source_encoding(source=source) == expected
