@@ -16,11 +16,11 @@ Two rules must hold identically in every reader, so they live here:
 from __future__ import annotations
 
 import codecs
+import io
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import groupby
-from pathlib import Path
 from typing import BinaryIO
 from unicodedata import category
 
@@ -95,10 +95,15 @@ def line_byte_codec_from_head(head: bytes, read_encoding: str) -> LineByteCodec:
     return LineByteCodec(codec=_NO_BOM_FALLBACK[name], first_line_prefix=b"")
 
 
-def line_byte_codec(path: Path, read_encoding: str) -> LineByteCodec:
-    """Derive a local file's reconstruction codec from its first bytes."""
-    with path.open("rb") as raw:
-        return line_byte_codec_from_head(raw.read(4), read_encoding)
+def line_byte_codec(stream: io.TextIOWrapper, read_encoding: str) -> LineByteCodec:
+    """Derive a reconstruction codec from the first bytes of a stream from which nothing was read yet.
+
+    The bytes stay in the stream's own buffer. A second opening would take them
+    away from a pipe, which gives its bytes only once.
+    """
+    buffer = stream.buffer
+    assert isinstance(buffer, io.BufferedReader)
+    return line_byte_codec_from_head(buffer.peek(4)[:4], read_encoding)
 
 
 def escaped_line_to_bytes(value: str, line_codec: LineByteCodec, *, line_number: int) -> bytes:

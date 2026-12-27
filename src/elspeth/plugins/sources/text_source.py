@@ -71,7 +71,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:34b664bafa95f7b5"
+    source_file_hash: str | None = "sha256:ccdf4eed149924a9"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -167,8 +167,8 @@ class TextSource(BaseSource):
             # the decode error aborted the whole read-ahead chunk. A leading
             # UTF-8 BOM is consumed, never emitted as row data.
             read_encoding = decoding_codec(self._encoding)
-            line_codec = line_byte_codec(self._path, read_encoding)
             with open(self._path, encoding=read_encoding, errors=BYTE_ESCAPE_ERRORS, newline="") as f:
+                line_codec = line_byte_codec(f, read_encoding)
                 for line_num, raw_line in enumerate(f, start=1):
                     if contains_escaped_bytes(raw_line):
                         if reason := shift_damage_reason(self._encoding, line_num):

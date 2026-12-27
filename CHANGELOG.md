@@ -944,6 +944,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   from other sources even if one CSV file was empty or had an unreadable header. See
   [When a source is not read to its end](docs/reference/configuration.md#when-a-source-is-not-read-to-its-end).
 - After an output write fails, `resume` can finish rows from other sources even if the `llm` source refused its only answer.
+- The `json` source with JSON Lines and the `text` source read a pipe or `/dev/stdin` completely. They lost its rows and the run
+  ended without an error.
 - A failed run with the audit export enabled exits with code 2, as other failed runs do. It exited with code 4 and named the
   export as the fault. A failed run is not exported, because it can still be resumed.
 - With PostgreSQL, a source row whose field names cannot be normalized goes to quarantine or discard and the run continues.

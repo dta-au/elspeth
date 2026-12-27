@@ -164,7 +164,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f0bdcfdf5e599f66"
+    source_file_hash: str | None = "sha256:1255dabeaf0f8b07"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -306,8 +306,8 @@ class JSONSource(BaseSource):
             # (e.g., utf-16 / utf-32) instead of splitting on raw 0x0A bytes.
             # BYTE_ESCAPE_ERRORS keeps an undecodable code unit on its own line
             # for every codec; surrogateescape cannot for UTF-16/UTF-32.
-            line_codec = line_byte_codec(self._path, self._read_encoding)
             with open(self._path, encoding=self._read_encoding, errors=BYTE_ESCAPE_ERRORS, newline="") as f:
+                line_codec = line_byte_codec(f, self._read_encoding)
                 for line_num, raw_line in enumerate(f, start=1):
                     rest = rest_in_last_line(raw_line, line_num, codec=line_codec.codec, encoding=self._encoding)
                     if contains_escaped_bytes(raw_line):
