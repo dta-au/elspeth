@@ -385,6 +385,17 @@ def test_raw_and_admitted_state_diff_keep_current_values_and_order() -> None:
     assert json.dumps(admitted.readmit(contract).to_wire()) == json.dumps(expected)
 
 
+@pytest.mark.parametrize("order_changed", [None, [], ["sources", "metadata"], ["nodes", "nodes"], ["sources", "nodes", "edges"]])
+def test_diff_order_is_absent_or_names_reordered_collections(order_changed: object) -> None:
+    state, _ = state_cases()["full"]
+    validation = ValidationSummary(True, (), ())
+    raw = diff_states(state, state, baseline_validation=validation, current_validation=validation)
+    raw["total_changes"] = 2
+    responses.DIFF_PIPELINE_RESPONSE_CONTRACT.admit({**raw, "order_changed": ["sources", "nodes"]})
+    with pytest.raises(FrameworkBugError):
+        responses.DIFF_PIPELINE_RESPONSE_CONTRACT.admit({**raw, "order_changed": order_changed})
+
+
 @pytest.mark.parametrize("identity", ["node.id", "edge.id", "output.name"])
 @pytest.mark.parametrize("bad_side", ["baseline", "current"])
 def test_raw_diff_refuses_unchecked_in_memory_component_identity(identity: str, bad_side: str) -> None:

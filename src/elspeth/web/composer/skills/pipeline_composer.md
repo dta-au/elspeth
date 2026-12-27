@@ -721,7 +721,8 @@ the current one. If no candidate is used, it compares against request start
 (`baseline_kind`: `request_start`). If `total_changes` is 0 and `baseline_kind`
 is `last_validated`, say nothing has changed since the compared validated version
 `from_version`. If `total_changes` is 0 and `baseline_kind` is `request_start`,
-say nothing has changed in this turn.
+say nothing has changed in this turn. `order_changed` names the collections
+whose order changed; the order of sources and of a merge's branches can change values.
 When available, a broken pipeline compares with its last validated version; a
 valid one with the previous validated version. Name `from_version` and envelope
 `version`: `version` is the working pipeline's number at this call. Give it as

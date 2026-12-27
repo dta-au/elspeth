@@ -17,13 +17,17 @@ from sqlalchemy import Engine
 
 from elspeth.composer_mcp.server import McpConfiguredRootAuthority, _dispatch_tool
 from elspeth.web.catalog.protocol import CatalogService
-from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationSummary
+from elspeth.web.composer.tools import ToolResult
+from elspeth.web.composer.turn_audit import _state_payload_for_compose_turn
+from elspeth.web.composer.turn_effects import TurnEvidence
+from elspeth.web.sessions._persist_payload import RedactedToolRow
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
-from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.session_fences import FencedComposeTurnHarness, acquire_compose_context
 
 DECLARED_ORDER = {
     "sources": ["zeta", "alpha"],
@@ -138,6 +142,48 @@ def read_in_pages(state: CompositionState, catalog: CatalogService, root: Path) 
         if page["next_offset_chars"] is None:
             return pages, json.loads("".join(part["content"] for part in pages))
         arguments |= {"offset_chars": page["next_offset_chars"], "expected_sha256": page["sha256"]}
+
+
+def in_another_order(state: CompositionState, part: str) -> CompositionState:
+    """``state`` with only its sources, or only the branches of the merge with this id, named the other way round."""
+    data = state.to_dict()
+    owner, key = (data, "sources") if part == "sources" else (next(node for node in data["nodes"] if node["id"] == part), "branches")
+    owner[key] = dict(reversed(owner[key].items()))
+    return CompositionState.from_dict(data)
+
+
+async def saved_turn(before: CompositionState, after: CompositionState, engine: Engine) -> TurnEvidence:
+    """What a turn that turns ``before`` into ``after`` knows, once the real session store has saved it."""
+    user = str(uuid4())
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id=user)
+    service = FencedComposeTurnHarness(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.saved-turn"))
+    session = await service.create_session(user, "Saved turn", "local")
+    async with acquire_compose_context(service, session.id) as context:
+        evidence = TurnEvidence(
+            session_id=str(session.id),
+            session_operation_context=context,
+            request_id="request",
+            request="Turn the order round",
+            initial_state_id=None,
+            initial_state=before,
+        )
+        result = ToolResult(success=True, updated_state=after, validation=ValidationSummary(True, ()), affected_nodes=())
+        outcome = await service._run_sync(
+            lambda: service.persist_compose_turn(
+                session_id=str(session.id),
+                assistant_content="Done.",
+                redacted_assistant_tool_calls=({"id": "turn", "function": {"name": "set_pipeline"}},),
+                redacted_tool_rows=(RedactedToolRow("turn", "{}", _state_payload_for_compose_turn(result)),),
+                parent_composition_state_id=None,
+                expected_current_state_id=None,
+                writer_principal="compose_loop",
+                plugin_crash_pending=False,
+                session_operation_context=context,
+            )
+        )
+    evidence.accept_checkpoint(outcome.checkpoint, expected_state=after, tool_call_ids=("turn",), assistant_message_id=outcome.assistant_id)
+    return evidence
 
 
 async def stored_and_reloaded(state: CompositionState, engine: Engine) -> CompositionState:
