@@ -54,7 +54,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.coordination import StopCause, StoreUnansweredPolicy
 from elspeth.contracts.database_url import InvalidDatabaseURL
-from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
+from elspeth.contracts.enums import CallType, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     GracefulShutdownError,
@@ -91,6 +91,7 @@ from elspeth.core.config import load_bounded_pipeline_yaml
 from elspeth.core.events import EventBus
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
+from elspeth.core.landscape.query_repository import standing_node_failure
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
@@ -1553,23 +1554,9 @@ def _load_most_recent_failed_node_id(landscape_db: LandscapeDB, *, run_id: str) 
     effect analysis. Session and blob mutations remain direct, inspected
     class calls carrying the exact transferred operation context.
     """
-    later_attempt = node_states_table.alias("later_attempt")
-    replaced = (
-        select(later_attempt.c.state_id)
-        .where(
-            later_attempt.c.token_id == node_states_table.c.token_id,
-            later_attempt.c.node_id == node_states_table.c.node_id,
-            later_attempt.c.attempt > node_states_table.c.attempt,
-        )
-        .exists()
-    )
     stmt = (
         select(node_states_table.c.node_id)
-        .where(
-            node_states_table.c.run_id == run_id,
-            node_states_table.c.status == NodeStateStatus.FAILED,
-            ~replaced,
-        )
+        .where(standing_node_failure(run_id))
         .order_by(
             # ``completed_at`` newest-first is the temporal signal; the
             # ``state_id`` tiebreak is NOT temporal (ids are not ordered by

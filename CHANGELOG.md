@@ -940,6 +940,12 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Starting a source or sink operation in SQLite no longer scans earlier operations to find the next number.
+- SQLite looks up tokens by row instead of scanning the run, regardless of which index was created first.
+- Audit export and Web blob checks now close the file or folder and report the original error if the first identity check fails.
+- MCP failure reports now count only the last attempt at each step for a token, so a successful retry clears the earlier failure.
+- Web recovery reports damaged run statuses even for runs already marked as needing recovery.
+- If a folder cannot be listed, the log names it and explains why the storage total is incomplete or cleanup was skipped.
 - When `ELSPETH_FINGERPRINT_KEY` is missing, a row address or redirect that needs a fingerprint fails only that row in `web_scrape` and `blob_fetch`.
 - Stopping a Dataverse source during a throttle or rate limiter wait now interrupts the run.
 - Local outputs wait for a busy file lock and warn after five seconds, then once a minute until the lock is free or the run stops.

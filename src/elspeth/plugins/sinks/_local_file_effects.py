@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import glob
 import hashlib
+import logging
 import os
 import stat
 import tempfile
@@ -19,6 +20,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import IO, Final, cast
 from urllib.parse import unquote, urlsplit
@@ -73,13 +75,21 @@ def local_file_storage_admission(roots: Sequence[Path], admit: Callable[[Path, i
 def local_file_storage_bytes(target: Path) -> int:
     """Measure retained target and recoverable file or flat bundle bodies."""
     name = glob.escape(target.name)
-    candidates = {
-        target,
-        *target.parent.glob(f".{name}.elspeth-*.stage"),
-        *target.parent.glob(f"..{name}.elspeth-*.stage.*.building"),
-        *target.parent.glob(f".{name}.elspeth-*.bundle-stage"),
-        *target.parent.glob(f".{name}.elspeth-*.building-*"),
-    }
+    patterns = (
+        f".{name}.elspeth-*.stage",
+        f"..{name}.elspeth-*.stage.*.building",
+        f".{name}.elspeth-*.bundle-stage",
+        f".{name}.elspeth-*.building-*",
+    )
+    candidates = {target}
+    try:
+        candidates.update(path for path in target.parent.iterdir() if any(fnmatchcase(path.name, pattern) for pattern in patterns))
+    except FileNotFoundError:
+        pass  # A folder that is not there yet holds nothing.
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "Could not list %s (%s). The storage total is incomplete and may understate usage for the storage limit.", target.parent, exc
+        )
     total = 0
     for candidate in candidates:
         try:

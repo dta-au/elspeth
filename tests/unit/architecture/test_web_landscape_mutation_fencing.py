@@ -17090,7 +17090,9 @@ def _durable_operation_fence(node, resolver):
     if resolver.unit.path != "src/elspeth/core/landscape/execution/operations.py":
         return None
     owners = {
-        "OperationRepository.begin_operation": "1f8b3d8d31bd89e6b27d317df6444d4af5c971ff6f67f61bab9d33274b2910fb",
+        # MAX now explicitly excludes NULL occurrences to use the partial index.
+        # The leader fence, transaction, insert, publication and readback are unchanged.
+        "OperationRepository.begin_operation": "8f0b6183f94cd6e20fb00819b27008fbcf4c937bae4864e920bb65f3847d8842",
         "OperationRepository.complete_operation": "1c1de0035b4ffa514ef936d10f7a6f90a038f3ffec1a668be1d4afb411618275",
     }
     if _symbol(node) not in owners or hashlib.sha256(_finalization_recipe_dump(node).encode()).hexdigest() != owners[_symbol(node)]:

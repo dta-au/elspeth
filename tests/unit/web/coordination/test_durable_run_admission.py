@@ -303,6 +303,25 @@ def test_a_run_row_that_cannot_be_read_does_not_hide_the_other_candidates(engine
     assert [entry.id for entry in found if entry is not error] == [healthy.id]
 
 
+@pytest.mark.parametrize("saga_state", ["terminal", "recovery_required"])
+def test_damaged_status_is_reported_even_when_recovery_would_skip_the_run(engine, saga_state):
+    authority, context, run, _ = _admission(engine)
+    authority.release(context)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        try:
+            conn.execute(update(runs_table).where(runs_table.c.id == str(run.id)).values(status="damaged", saga_state=saga_state))
+        finally:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+    recovery = RepositoryGlobalRunRecoveryAuthority(engine)
+    (damage,) = recovery.list_recoverable_run_records()
+    assert isinstance(damage, DamagedRunRecordError)
+    assert (damage.run_id, damage.error_type) == (str(run.id), "AuditIntegrityError")
+    with pytest.raises(DamagedRunRecordError):
+        recovery.read_recoverable_run_record(run.id)
+
+
 def test_a_run_whose_own_id_is_malformed_does_not_hide_the_other_candidates(engine):
     """Such a row names no run that could be set aside, so its place says only that."""
     runs = []

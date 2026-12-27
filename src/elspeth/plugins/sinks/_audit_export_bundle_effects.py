@@ -55,6 +55,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileResult,
     SinkEffectTargetUnavailableError,
 )
+from elspeth.core.descriptor import close_on_error
 from elspeth.core.landscape.formatters import CSVFormatter
 from elspeth.plugins.sinks._local_file_effects import _admit_local_file_storage, local_file_storage_bytes
 
@@ -567,7 +568,8 @@ def _write_csv_file_at(
     storage: _BundleStorageAdmission,
 ) -> BundleFileEntry:
     descriptor = _open_owned_output(directory_fd, name, owned_names)
-    identity = os.fstat(descriptor)
+    with close_on_error(descriptor):
+        identity = os.fstat(descriptor)
     with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as text:
         writer = csv.DictWriter(_AdmittedCSVOutput(text, storage), fieldnames=sorted(spool.fieldnames), lineterminator="\r\n")
         writer.writeheader()
