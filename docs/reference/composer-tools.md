@@ -62,9 +62,10 @@ argument check does not certify a response.
 
 The Composer tool contracts live in
 [`tests/unit/web/composer/tool_contracts/`](../../tests/unit/web/composer/tool_contracts/).
-The tests compare live calls across entry paths, and
-[`not_begun.txt`](../../tests/unit/web/composer/tool_contracts/not_begun.txt)
-lists the tools still awaiting a contract.
+Each tool has one recording there. The tests compare live calls across entry
+paths and require a recording for every registered tool. A recording also marks
+the taught sentences that no test proves yet (`open`) and those that the tool
+does not keep (`known`).
 
 A tool call runs only when its tool was in the list sent with that provider
 request. In the Composer loop and the planner, any other call changes nothing

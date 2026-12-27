@@ -305,7 +305,7 @@ operation_store = recovery.operation_store
 
 async def setup_draft(operation_store: Any, tmp_path: Path, path: str, name: str) -> Any:
     engine, _, _, sessions, sid = operation_store
-    start = edit.draft()
+    start = edit.draft(edit.META)
     if name == REVIEW:
         gate = replace(review._gate_review_node("route", draft=DRAFT), input="rows", routes={"true": "main", "false": "discard"})
         sink = start.outputs[0]

@@ -1232,13 +1232,11 @@ def renew(n: str, doc: Row, answers: dict[str, Calls], destination: Path) -> Non
 
 def inventory(live: Any) -> dict[str, Row]:
     files = {file.stem: file for file in HERE.glob("*.json")}
-    backlog = [name for line in (HERE / "not_begun.txt").read_text().splitlines() for name in line.partition("#")[0].split()]
-    assert set(files) == {*TOOLS, *READS, "set_metadata", "update_blob"}
     assert "generate_yaml" in live.mcp_management and "generate_yaml" not in live.web_none
     for n in READS:
         assert n in live.web_none and n in live.web_strict and n in live.mcp and n in live.discovery
         assert (n in live.planner_none) == (n in live.planner_strict) == (n != TARGETS)
-    assert sorted([*files, *backlog]) == sorted(live.universe)
+    assert sorted(files) == sorted(live.universe)
     return {n: json.loads(file.read_text(), object_pairs_hook=_unique_json_object) for n, file in files.items()}
 
 
@@ -1325,4 +1323,4 @@ def test_inventory(catalog: tuple[Any, dict[str, Start]]) -> None:
     live, _ = catalog
     docs = inventory(live)
     pending = [n for n, doc in docs.items() if any(test in ("open", "known") for _, test, _ in doc["teaching"])]
-    print("verified", len(docs) - len(pending), "open", len(pending), pending, "not begun", len(live.universe) - len(docs), UNPROBED)
+    print("verified", len(docs) - len(pending), "open", len(pending), pending, UNPROBED)
