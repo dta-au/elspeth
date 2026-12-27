@@ -32,6 +32,7 @@ or an image.
   had one bad quote fails like this for the first time after the upgrade. Correct the file at the place that the closing
   line names and start a new run. A custom source that cannot read the rest of its input raises `SourceNotReadToEndError`; see the
   [plugin protocol](docs/contracts/plugin-protocol.md).
+- Make a one-time check of CSV files you appended to. Without a final line ending, the first appended row could have joined the last record.
 - **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
   before anything runs. Search for `^gates:` across settings files, then run
   `elspeth validate --settings <file>` to name each gate missing the field.
@@ -905,6 +906,8 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   export as the fault. A failed run is not exported, because it can still be resumed.
 - With PostgreSQL, a source row whose field names cannot be normalized goes to quarantine or discard and the run continues.
 - The CLI now names the output that refused a row and explains why. The failure report counts every failed result once and distinguishes rows omitted by a batch or collector from source validation failures. Outputs record a reason code so changing the message cannot change the report.
+- CSV output starts the first appended row on a new line even if the file lacks a final line ending.
+  If the file ends inside a quoted cell, the run refuses to append and leaves the file unchanged.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
