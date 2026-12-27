@@ -227,11 +227,6 @@ class _ScopedSecretResolverDouble:
         self.list_refs = _CallRecorder(return_value=list(inventory))
 
 
-class _SettingsDouble:
-    def __init__(self, *, payload_store_retention_days: int = 90) -> None:
-        self.payload_store_retention_days = payload_store_retention_days
-
-
 def _ready_readiness() -> ValidationReadiness:
     return ValidationReadiness(authoring_valid=True, execution_ready=True, completion_ready=True, blockers=[])
 
@@ -308,12 +303,10 @@ def _make_service(state, validation_result, inventory=(), interpretation_events=
     # Use scoped_secret_resolver mock (list_refs(user_id) only — no auth_provider_type).
     # Matches app.py:470 precedent and the _SecretServiceLike Protocol (fix C4).
     scoped_resolver = _ScopedSecretResolverDouble(inventory)
-    settings = _SettingsDouble(payload_store_retention_days=90)
     return ReadinessService(
         execution_service=exec_svc,
         session_service=sess_svc,
         scoped_secret_resolver=scoped_resolver,
-        settings=settings,
         state_from_record=lambda _record: state,
     )
 
@@ -321,12 +314,10 @@ def _make_service(state, validation_result, inventory=(), interpretation_events=
 def _make_service_with_execution_service(state, exec_svc, inventory=()):
     sess_svc = _make_session_service()
     scoped_resolver = _ScopedSecretResolverDouble(inventory)
-    settings = _SettingsDouble(payload_store_retention_days=90)
     return ReadinessService(
         execution_service=exec_svc,
         session_service=sess_svc,
         scoped_secret_resolver=scoped_resolver,
-        settings=settings,
         state_from_record=lambda _record: state,
     )
 
@@ -778,7 +769,6 @@ def _readiness_with_receipts(sessions):
         execution_service=_ExecutionServiceDouble(_OK),
         session_service=session_reader,
         scoped_secret_resolver=_ScopedSecretResolverDouble(()),
-        settings=_SettingsDouble(payload_store_retention_days=90),
         state_from_record=lambda _record: _state(transforms=(("t", "passthrough"),)),
     )
 
@@ -889,7 +879,6 @@ def test_compute_snapshot_passes_persisted_completion_gates():
             }
         ),
         scoped_secret_resolver=_ScopedSecretResolverDouble(()),
-        settings=_SettingsDouble(payload_store_retention_days=90),
         state_from_record=lambda _record: state,
     )
 
@@ -1269,14 +1258,7 @@ def test_provenance_not_applicable_when_validation_failed_before_identity_adviso
     assert row.detail == "Validation failed before provenance advisory analysis could run"
 
 
-def _retention_row_for_setting(payload_store_retention_days: int) -> ReadinessRow:
-    svc = ReadinessService(
-        execution_service=_ExecutionServiceDouble(_OK),
-        session_service=_make_session_service(),
-        scoped_secret_resolver=_ScopedSecretResolverDouble(()),
-        settings=_SettingsDouble(payload_store_retention_days=payload_store_retention_days),
-        state_from_record=lambda _record: _state(),
-    )
+def _retention_row(svc: ReadinessService) -> ReadinessRow:
     snap = asyncio.run(
         svc.compute_snapshot(
             session_id=UUID("11111111-1111-1111-1111-111111111111"),
@@ -1287,8 +1269,8 @@ def _retention_row_for_setting(payload_store_retention_days: int) -> ReadinessRo
     return _row(snap, "retention")
 
 
-def test_retention_row_describes_operator_controlled_purge():
-    row = _retention_row_for_setting(90)
+def test_retention_row_describes_unavailable_cleanup():
+    row = _retention_row(_make_service(_state(), _OK))
     assert row == ReadinessRow(
         id="retention",
         label="Retention",
@@ -1297,21 +1279,17 @@ def test_retention_row_describes_operator_controlled_purge():
         detail=RETENTION_ROW_DETAIL,
         component_ids=(),
     )
-    assert "Web does not schedule" in row.summary
+    assert "Payload cleanup is unavailable" in row.summary
     assert row.detail is not None
-    assert "elspeth --managed purge" in row.detail
-    assert "payload_store.retention_days" in row.detail
-    assert "--retention-days" in row.detail
-    assert "shared stores" in row.detail
+    assert "purge" not in row.detail
+    assert "retention_days" not in row.detail
     assert "replay" in row.detail
 
 
-def test_retention_row_does_not_depend_on_the_configured_retention_period():
-    """The Web setting cannot predict the cutoff an operator will use."""
-    short, long = _retention_row_for_setting(4243), _retention_row_for_setting(90)
-    assert short == long
-    assert short.detail is not None
-    assert not any(character.isdigit() for character in short.summary + short.detail)
+def test_retention_row_has_no_default_period():
+    row = _retention_row(_make_service(_state(), _OK))
+    assert row.detail is not None
+    assert not any(character.isdigit() for character in row.summary + row.detail)
 
 
 def test_llm_interpretations_not_applicable_when_no_llm_transforms():
@@ -1972,12 +1950,10 @@ def test_snapshot_raises_when_no_state():
     exec_svc = _ExecutionServiceDouble(_OK)
     sess_svc = _SessionServiceDouble(record=None)
     scoped_resolver = _ScopedSecretResolverDouble([])
-    settings = _SettingsDouble(payload_store_retention_days=90)
     svc = ReadinessService(
         execution_service=exec_svc,
         session_service=sess_svc,
         scoped_secret_resolver=scoped_resolver,
-        settings=settings,
     )
     with pytest.raises(LookupError, match="No composition state"):
         asyncio.run(

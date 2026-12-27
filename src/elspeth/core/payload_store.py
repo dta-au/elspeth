@@ -366,23 +366,3 @@ class FilesystemPayloadStore:
             return self._payload_file_exists(dir_fd, path.name)
         finally:
             os.close(dir_fd)
-
-    def delete(self, content_hash: str) -> bool:
-        """Delete content by hash.
-
-        Returns:
-            True if content was deleted, False if not found
-        """
-        path = self._path_for_hash(content_hash)
-        dir_fd = self._open_payload_parent(path.parent, create=False)
-        if dir_fd is None:
-            return False
-        try:
-            if not self._payload_file_exists(dir_fd, path.name):
-                return False
-            os.unlink(path.name, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return False
-        finally:
-            os.close(dir_fd)
-        return True

@@ -104,7 +104,7 @@ def test_a_removal_whose_process_lives_is_waited_for_past_the_budget(
         assert _acquire(store, deferred=route == "inline") == ref
     assert monotonic() - started > _LONG
     (notice,) = [record.getMessage() for record in caplog.records if record.name == removals.__name__]
-    assert "`purge` or `reconcile-payloads`" in notice and "goes on waiting while that command works" in notice
+    assert notice == "The run is waiting for a recorded payload removal to finish."
     assert ref not in notice and str(tmp_path) not in notice
 
 
@@ -189,7 +189,7 @@ def test_a_request_without_a_result_ends_the_wait_even_while_another_removal_wor
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with _after(_LONG, lambda: fcntl.flock(fd, fcntl.LOCK_UN)):
             waited, message = _wait_that_ends(store)
-        assert message == (PAYLOAD_REMOVAL_UNRESOLVED.format(command="`elspeth --managed purge`"),)
+        assert message == (PAYLOAD_REMOVAL_UNRESOLVED,)
         assert later_removal or waited > _LONG
     finally:
         os.close(fd)

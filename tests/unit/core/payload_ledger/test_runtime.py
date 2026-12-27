@@ -25,7 +25,6 @@ from elspeth.contracts.payload_dependencies import DependencyFailure, Dependency
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadLedgerError, PinMember
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import (
-    DestructivePayloadStore,
     EphemeralPayloadStore,
     IntegrityError,
     PayloadNotFoundError,
@@ -109,9 +108,9 @@ def promoted(context: RunPayloadContext, *, permit: RunStartPermitBinding | None
     return token
 
 
-def test_destruction_is_a_separate_port(tmp_path: Path) -> None:
+def test_filesystem_store_has_no_deletion_port(tmp_path: Path) -> None:
     assert "delete" not in vars(PayloadStore)
-    assert "delete" in vars(DestructivePayloadStore)
+    assert "delete" not in dir(FilesystemPayloadStore)
     assert not isinstance(FilesystemPayloadStore(tmp_path / "payload"), EphemeralPayloadStore)
 
 

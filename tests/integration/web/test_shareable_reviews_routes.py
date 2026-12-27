@@ -39,7 +39,6 @@ from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, PayloadRootPopulatedError, require_ready_payload_root
 from elspeth.core.payload_ledger.retirement import retirement_page_on
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.core.retention.purge import PurgeManager
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -48,6 +47,7 @@ from elspeth.web.sessions.models import blobs_table, composer_completion_events_
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.public_purge import PublicPurgeDeployment, _write_settings
+from tests.fixtures.retention import PurgeManager
 
 from .conftest import (
     _TEST_AUTHED_USER_ID,

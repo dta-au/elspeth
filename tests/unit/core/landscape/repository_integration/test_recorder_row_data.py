@@ -129,7 +129,7 @@ class TestGetRowDataTier1Corruption:
     def test_missing_live_payload_is_not_a_purge(self, deployment: RetentionLandscape) -> None:
         row = _publish_row(deployment)
         assert row.source_data_ref is not None
-        assert deployment.store.delete(row.source_data_ref)
+        (deployment.store.base_path / row.source_data_ref[:2] / row.source_data_ref).unlink()
 
         with pytest.raises(AuditIntegrityError, match=f"Payload integrity check failed for row {row.row_id}"):
             _read(deployment, row)

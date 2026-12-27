@@ -28,7 +28,7 @@ from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.liveness import AdvisoryFallback
 from elspeth.core.payload_ledger.protection import PayloadProtectionError
-from elspeth.core.retention.purge import _POLICY
+from tests.fixtures.retention import _POLICY
 from tests.unit.core.payload_ledger.test_executor import _approval, _connected, _file, _policy
 from tests.unit.core.payload_ledger.test_store import _store
 from tests.unit.core.payload_ledger.test_store import sqlite_ledger as sqlite_ledger

@@ -11,9 +11,8 @@ from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.payload_ledger.activation import ActivationError, BackupSet, component_digest
 from elspeth.core.payload_ledger.discovery import PurgeCursor, PurgeProjection, preview_purge
-from elspeth.core.retention import purge
-from elspeth.core.retention.purge import PurgeManager
-from tests.fixtures.retention import enrolled_landscape
+from tests.fixtures import retention
+from tests.fixtures.retention import PurgeManager, enrolled_landscape
 
 
 @pytest.mark.parametrize("kind", ["snapshot", "expired", "other-target", "ordinary"])
@@ -88,7 +87,7 @@ def test_preview_excludes_restore_through_projection_and_database_close(tmp_path
     with target.launch(inspect_only=True) as active:
         with LandscapeDB.from_url(url, create_tables=False, read_only=True) as db:
             manager = PurgeManager(db, store)
-            with patch.object(purge, "preview_purge", wraps=project) as preview:
+            with patch.object(retention, "preview_purge", wraps=project) as preview:
                 assert not manager.preview(active=active, retention_days=1).retirements
                 preview.assert_called_once()
         with pytest.raises(ActivationError, match="in use"), target.restore(backup):

@@ -1,12 +1,4 @@
-"""The wait of a run that stores content which retention is removing.
-
-`purge` and `reconcile-payloads` work in processes of their own, and only
-they can finish a removal they have begun. A run that needs the same content
-therefore waits, for as long as something shows that the removal goes on:
-its records change, its process lives, or its removal window is held. When
-nothing has shown that for a whole period, nobody is working on it, and an
-operator must run the command again.
-"""
+"""Wait for a recorded removal while its executor is still making progress."""
 
 from __future__ import annotations
 
@@ -44,10 +36,6 @@ logger = logging.getLogger(__name__)
 
 # These waits are counted with a claim's other waits.
 _WAIT_LABELS = {"phase": "claim", "reason": "removal"}
-_COMMANDS = {
-    PayloadWorkKind.PURGE: "elspeth --managed purge",
-    PayloadWorkKind.RECONCILE: "elspeth --managed reconcile-payloads --delete",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,9 +118,8 @@ def _goes_on(binding: PayloadBinding, removal: _Removal) -> bool:
 
 
 def _stopped(removal: _Removal) -> PayloadAttemptError:
-    commands = " or ".join(f"`{command}`" for kind, command in _COMMANDS.items() if kind in removal.kinds or not removal.kinds)
     text = PAYLOAD_REMOVAL_UNRESOLVED if removal.requested else PAYLOAD_REMOVAL_STOPPED
-    return PayloadAttemptError(text.format(command=commands))
+    return PayloadAttemptError(text)
 
 
 def wait_for_removal(store: LedgerStore, keys: tuple[str, ...], *, period: float) -> None:
@@ -153,10 +140,7 @@ def wait_for_removal(store: LedgerStore, keys: tuple[str, ...], *, period: float
             if seen is None:
                 arbitration._PHASE_WAITS.add(1, _WAIT_LABELS)
                 # Once for this wait. It names no run, operation or payload.
-                logger.warning(
-                    "Content that this run stores is being removed by `purge` or `reconcile-payloads`. The run waits for the removal and then "
-                    "stores the content again. It goes on waiting while that command works."
-                )
+                logger.warning("The run is waiting for a recorded payload removal to finish.")
             if (seen is not None and found.records != seen.records) or _goes_on(store.binding, found):
                 sign = monotonic()
             seen = found

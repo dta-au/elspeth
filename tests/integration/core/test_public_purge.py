@@ -1,4 +1,4 @@
-"""Retention through the managed CLI and PurgeManager, with real recovery points."""
+"""Ledger retirement in a disposable deployment, with real recovery points."""
 
 from __future__ import annotations
 
@@ -41,15 +41,13 @@ from elspeth.core.landscape.schema import sink_effect_members_table as sink_memb
 from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
-from elspeth.core.retention.purge import PurgeManager
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
 from tests.fixtures.landscape import make_factory, register_test_node
 from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
-from tests.fixtures.retention import RetentionRun
+from tests.fixtures.retention import PurgeManager, RetentionRun
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.integration.core._purge_recovery import failed_pipeline
 
-type _Entry = Literal["cli", "manager"]
 type _Reference = Literal["source_data_ref", "blob_ref", "payload_hash"]
 
 
@@ -58,20 +56,20 @@ def landscape_url(tmp_path: Path) -> str:
     return f"sqlite:///{tmp_path / 'landscape.db'}"
 
 
-def _purge(case: PublicPurgeDeployment, entry: _Entry, expected: int) -> None:
-    if entry == "manager":
-        result = PurgeManager(case.db, case.store).purge_payloads(target=case.target, actor_id="operator", retention_days=90)
-        assert result.complete and result.exit_code == 0
-        assert result.physical_removals == expected
-        assert result.absent == result.logical_completions == 0
-        return
-    assert entry == "cli"
+def _purge(case: PublicPurgeDeployment, expected: int) -> None:
+    # Check the public refusal on the same live data before exercising the ledger in the fixture.
     command = CliRunner().invoke(
         app,
         ["--managed", "purge", "--settings", str(case.settings), "--yes", "--retention-days", "90"],
         env=case.env,
     )
-    assert command.exit_code == 0, (command.output, command.exception)
+    assert command.exit_code == 2, (command.output, command.exception)
+    assert command.stdout == ""
+    assert command.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
+    result = PurgeManager(case.db, case.store).purge_payloads(target=case.target, actor_id="operator", retention_days=90)
+    assert result.complete and result.exit_code == 0
+    assert result.physical_removals == expected
+    assert result.absent == result.logical_completions == 0
 
 
 def _failed_run_refs(case: PublicPurgeDeployment, run_id: str, *, eof_batch: bool) -> set[str]:
@@ -100,7 +98,7 @@ def _failed_run_refs(case: PublicPurgeDeployment, run_id: str, *, eof_batch: boo
     return refs
 
 
-def _observe_purge(case: PublicPurgeDeployment, entry: _Entry, removals: dict[str, tuple[str, Grade | None]]) -> None:
+def _observe_purge(case: PublicPurgeDeployment, removals: dict[str, tuple[str, Grade | None]]) -> None:
     """Read committed state from a separate connection immediately before each real unlink."""
     assert removals
     seen: set[str] = set()
@@ -130,7 +128,7 @@ def _observe_purge(case: PublicPurgeDeployment, entry: _Entry, removals: dict[st
         unlink(path, dir_fd=dir_fd)
 
     with case.db.engine.connect() as observer, patch.object(os, "unlink", observe):
-        _purge(case, entry, len(removals))
+        _purge(case, len(removals))
     assert seen == removals.keys()
     for key in seen:
         assert not (case.binding.root / key[:2] / key).exists()
@@ -208,11 +206,8 @@ class PublicPurgeCases:
         with enrolled_deployment(landscape_url, tmp_path) as case:
             yield case
 
-    @pytest.mark.parametrize("entry", ["manager", "cli"])
     @pytest.mark.parametrize("eof_batch", [False, True], ids=["snapshot", "eof-batch"])
-    def test_public_purge_mark_and_refuse_revival(
-        self, deployment: PublicPurgeDeployment, tmp_path: Path, entry: _Entry, eof_batch: bool
-    ) -> None:
+    def test_public_purge_mark_and_refuse_revival(self, deployment: PublicPurgeDeployment, tmp_path: Path, eof_batch: bool) -> None:
         case = deployment
         run = failed_pipeline(case.db, case.store, tmp_path, eof_batch=eof_batch)
         initial = case.header(run.run_id)
@@ -220,7 +215,7 @@ class PublicPurgeCases:
         assert initial.payloads_purged_at is None
         refs = _failed_run_refs(case, run.run_id, eof_batch=eof_batch)
         expected = Grade.FULL_REPRODUCIBLE if eof_batch else Grade.ATTRIBUTABLE_ONLY
-        _observe_purge(case, entry, dict.fromkeys(refs, (run.run_id, expected)))
+        _observe_purge(case, dict.fromkeys(refs, (run.run_id, expected)))
 
         before, seat = case.header(run.run_id), case.seat(run.run_id)
         mutations: list[str] = []
@@ -255,10 +250,7 @@ class PublicPurgeCases:
         assert (case.header(run.run_id), case.seat(run.run_id)) == (before, seat)
         assert not run.sink.results
 
-    @pytest.mark.parametrize("entry", ["manager", "cli"])
-    def test_public_purge_marks_ledger_only_inputs_and_preserves_shared_bytes(
-        self, deployment: PublicPurgeDeployment, entry: _Entry
-    ) -> None:
+    def test_public_purge_marks_ledger_only_inputs_and_preserves_shared_bytes(self, deployment: PublicPurgeDeployment) -> None:
         case = deployment
         case.published_run("expired", b"old", b"shared", grade=Grade.REPLAY_REPRODUCIBLE, critical=True)
         case.published_run("noncritical", b"ancillary", grade=Grade.REPLAY_REPRODUCIBLE, critical=False)
@@ -269,7 +261,6 @@ class PublicPurgeCases:
         assert not immutable.can_resume and immutable.cause is ResumeRefusalCause.RUN_TERMINAL
         _observe_purge(
             case,
-            entry,
             {
                 sha256(b"old").hexdigest(): ("expired", Grade.ATTRIBUTABLE_ONLY),
                 sha256(b"ancillary").hexdigest(): ("noncritical", Grade.REPLAY_REPRODUCIBLE),
@@ -288,11 +279,8 @@ class PublicPurgeCases:
             )
             assert set(conn.execute(owners)) == {("expired", True), ("retained", False)}
 
-    @pytest.mark.parametrize("entry", ["manager", "cli"])
     @pytest.mark.parametrize("reference", ["source_data_ref", "blob_ref", "payload_hash"])
-    def test_public_purge_preserves_the_last_recorded_reference(
-        self, deployment: PublicPurgeDeployment, entry: _Entry, reference: _Reference
-    ) -> None:
+    def test_public_purge_preserves_the_last_recorded_reference(self, deployment: PublicPurgeDeployment, reference: _Reference) -> None:
         case = deployment
         data = {"row": "shared bytes"}
         shared_bytes = b'{"row":"shared bytes"}'
@@ -330,7 +318,7 @@ class PublicPurgeCases:
             )
             assert conn.execute(links).one() == owner
         assert case.store.exists(private) and case.store.exists(shared)
-        _observe_purge(case, entry, {private: ("expired", Grade.ATTRIBUTABLE_ONLY)})
+        _observe_purge(case, {private: ("expired", Grade.ATTRIBUTABLE_ONLY)})
         assert case.store.exists(shared)
         reader = DiagnosticPayloadStore(case.db, case.binding.root, run_id="retained")
         assert reader.retrieve(shared) == shared_bytes
@@ -342,7 +330,7 @@ class PublicPurgeCases:
             assert sorted(conn.execute(holders).tuples()) == [("expired", True), ("retained", False)]
 
         _age_completed(case, "retained", 100)
-        _purge(case, entry, len({shared, envelope}))
+        _purge(case, len({shared, envelope}))
         assert case.header("retained").payloads_purged_at is not None
         assert not case.store.exists(shared) and not case.store.exists(envelope)
         with case.db.read_only_connection() as conn:

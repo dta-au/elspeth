@@ -57,7 +57,6 @@ from elspeth.core.payload_ledger.provisioning import provision_share_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.semantics import PayloadEvidenceError
 from elspeth.core.payload_ledger.store import LedgerStore
-from elspeth.core.retention.report import leftover_removal_line, leftover_summary
 from tests.fixtures.landscape import make_factory
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_executor import _approval, _file, _orphan, _policy
@@ -837,14 +836,8 @@ class LeftoverCases:
             report, _ = _run(restored, root.binding, remove=False)
             assert (report.leftovers, report.later, report.unexplained) == (2 + len(inside), len(beyond), len(beyond))
             assert report.exit_code == 0 and not report.refused
-            question = leftover_removal_line("database", "folder", report)
-            assert f"{2 + len(inside)} files in no ledger record can be removed" in question
-            assert f"{len(beyond)} further files that no recorded run explains are left." in question
-            assert (
-                "Continue only if this is the newest copy of this database: files that a newer copy has recorded would be lost." in question
-            )
             if not beyond:
-                # Nothing shows that the database is older. Only the question stands between these files and a removal.
+                # No timestamp distinguishes the two copies.
                 return
             assert report.later_newest == covered + 5 + (len(beyond) - 1) / 10
             with patch.object(os, "unlink", side_effect=AssertionError("refused")):
@@ -1318,10 +1311,6 @@ class LeftoverCases:
         assert sum(nominated) == 1 and len(nominated) > nominated.index(1) + 2, nominated
         if _digest(root.db, key) == ("DELETING", 1):
             assert totals.begun == (key,) and totals.exit_code == 1
-            _, warning = leftover_summary(root.binding.root_id, totals, delete=True)
-            assert warning is not None and f"begun and is not finished: {key}." in warning
-            assert "a pipeline run that stores the same content waits and then stops with an error" in warning
-            assert "Run the command again now." in warning
         else:
             pytest.fail(f"the fault came before the removal was begun or after it ended: {_digest(root.db, key)}")
         with _aged():
@@ -1539,10 +1528,7 @@ class LeftoverCases:
         with _aged():
             counted, _ = _run(root.db, root.binding, remove=False, stop=stop)
         assert not counted.complete and not counted.removing
-        lines, warning = leftover_summary(root.binding.root_id, counted, delete=True)
-        assert not any("Report only" in line for line in lines) and "Nothing was removed: the count of the folder did not finish." in lines
-        assert warning is not None and "Counts are partial" in warning
-        assert any("Report only" in line for line in leftover_summary(root.binding.root_id, counted)[0])
+        assert counted.removed == counted.removed_temps == 0
 
     def test_inputs_are_checked_before_the_folder_is_listed(self, root: _Root) -> None:
         with patch.object(effects, "nominate") as listing:

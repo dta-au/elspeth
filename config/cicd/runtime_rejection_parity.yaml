@@ -1443,15 +1443,14 @@ sites:
   ordinal: 0
   disposition: not_authorable
   note: The YAML generator omits landscape. The operator supplies the backend and URL at execution time.
-- key: a970a9cb8a3b11c7
+- key: b29e91f05c8ae7d8
   path: src/elspeth/core/config.py
-  qualname: PayloadStoreSettings
-  exception: FieldConstraint
-  message: 'retention_days: gt'
+  qualname: PayloadStoreSettings._refuse_payload_retention
+  exception: ValueError
+  message: Remove payload_store.retention_days because this build cannot clean up payloads.
   ordinal: 0
   disposition: not_authorable
-  note: Operational settings section (landscape/export/retry/rate-limit/telemetry/db/checkpoint/payload-store)
-    the composer never emits; Field constraint enumerated 2026-08-17.
+  note: Composer does not emit payload retention settings. YAML import rejects this operator setting.
 - key: 020b1a792055848d
   path: src/elspeth/core/config.py
   qualname: RateLimitSettings

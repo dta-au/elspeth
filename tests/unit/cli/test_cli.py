@@ -87,6 +87,7 @@ class TestCLIBasics:
         assert "plugins" in result.stdout
         assert "resume" in result.stdout
         assert "purge" in result.stdout
+        assert "reconcile-payloads" in result.stdout
 
     def test_console_text_has_no_colour_codes_on_any_host(self) -> None:
         """A colour code inside an option name hides it from every test that looks for it."""
@@ -95,7 +96,7 @@ class TestCLIBasics:
         from elspeth.cli import app
 
         assert rich_utils.FORCE_TERMINAL is False
-        for arguments in (["--managed", "purge", "--help"], ["purge", "--no-such-option"]):
+        for arguments in (["--managed", "run", "--help"], ["run", "--no-such-option"]):
             assert "\x1b" not in runner.invoke(app, arguments, color=True).output
 
 

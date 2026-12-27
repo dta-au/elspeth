@@ -496,15 +496,6 @@ class _SecretServiceLike(Protocol):
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]: ...  # sync; caller uses run_sync_in_worker
 
 
-class _SettingsLike(Protocol):
-    # ``WebSettings`` declares this as a Pydantic ``Field`` with a default
-    # (web/config.py:107), which mypy sees as a read-only ``int`` attribute
-    # on the model class.  Mirror the read-only declaration so the Protocol
-    # accepts the model without a write-vs-read variance complaint.
-    @property
-    def payload_store_retention_days(self) -> int: ...
-
-
 class ReadinessService:
     """Compose audit-readiness signals into a snapshot for the panel."""
 
@@ -514,7 +505,6 @@ class ReadinessService:
         execution_service: _ExecutionServiceLike,
         session_service: _SessionServiceLike,
         scoped_secret_resolver: _SecretServiceLike,
-        settings: _SettingsLike,
         state_from_record: Callable[..., CompositionState] | None = None,
         web_plugin_policy: WebPluginPolicy | None = None,
         plugin_snapshot_factory: Callable[[str], PluginAvailabilitySnapshot] | None = None,
@@ -525,7 +515,6 @@ class ReadinessService:
         self._execution_service = execution_service
         self._session_service = session_service
         self._scoped_secret_resolver = scoped_secret_resolver
-        self._settings = settings
         self._web_plugin_policy = web_plugin_policy
         self._plugin_snapshot_factory = plugin_snapshot_factory
         self._operator_profile_registry = operator_profile_registry
@@ -1038,16 +1027,11 @@ def _build_provenance_row(result: ValidationResult) -> ReadinessRow:
     )
 
 
-RETENTION_ROW_SUMMARY = "Web does not schedule payload cleanup"
-RETENTION_ROW_DETAIL = (
-    "On an enrolled deployment, an operator can run elspeth --managed purge to remove eligible local payloads. "
-    "Purge uses payload_store.retention_days from the settings YAML unless overridden with --retention-days. "
-    "Purge is disabled for shared stores. It preserves row-level hashes but can prevent replay."
-)
+RETENTION_ROW_SUMMARY = "Payload cleanup is unavailable in this build"
+RETENTION_ROW_DETAIL = "Keep payloads with their database because row-level hashes alone cannot restore missing content for replay."
 
 
 def _build_retention_row() -> ReadinessRow:
-    """The operator chooses the cutoff outside the composition."""
     return ReadinessRow(
         id="retention",
         label="Retention",

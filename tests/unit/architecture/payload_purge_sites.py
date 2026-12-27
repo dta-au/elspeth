@@ -30,14 +30,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_composer_auth_provider", "filesystem", "auth_db.parent.mkdir(parents=True, exist_ok=True)"),
         ("composer_users_remove", "filesystem", "Path(sqlite_store).parent.mkdir(parents=True, exist_ok=True)"),
         ("composer_users_bootstrap_admin", "filesystem", "Path(sqlite_store).parent.mkdir(parents=True, exist_ok=True)"),
-        ("purge", "import", "elspeth.core.payload_store.FilesystemPayloadStore"),
-        ("purge", "alias", "store = config.payload_store"),
-        ("purge", "route", "FilesystemPayloadStore.open_existing(binding)"),
-        ("purge", "construct value", "FilesystemPayloadStore.open_existing"),
-        ("reconcile_payloads", "import", "elspeth.core.payload_store.FilesystemPayloadStore"),
-        ("reconcile_payloads", "alias", "store = config.payload_store"),
-        ("reconcile_payloads", "route", "FilesystemPayloadStore.open_existing(binding)"),
-        ("reconcile_payloads", "construct value", "FilesystemPayloadStore.open_existing"),
         ("_execute_resume_with_instances", "capability", "PayloadStore | None"),
         ("_execute_resume_with_instances", "pass", "ctx.orchestrator.resume(payload_store=payload_store)"),
         ("_execute_resume_with_instances", "argument", "payload_policy[0] = config.payload_store"),
@@ -1229,7 +1221,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("LedgerStore._seal.seal", "route", "seal_on(conn, self.binding, pending, verified=verified)"),
         ("LedgerStore.read_held", "store", "files.read_held(self.binding, member, policy=self.reopen_policy, max_bytes=max_bytes)"),
     ),
-    # Raw store. Root and shard creation, temporary writes, install, cleanup and direct shard unlink.
+    # Raw store. Root and shard creation, temporary writes, install and temporary file cleanup.
     "core/payload_store.py": (
         ("FilesystemPayloadStore.__init__", "path", "raw_base_path = base_path.expanduser()"),
         ("FilesystemPayloadStore.__init__", "filesystem", "raw_base_path.mkdir(mode=448, parents=True, exist_ok=True)"),
@@ -1264,9 +1256,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("FilesystemPayloadStore.retrieve_bounded", "route", "self._open_payload_parent(path.parent, create=False)"),
         ("FilesystemPayloadStore.exists", "route", "self._path_for_hash(content_hash)"),
         ("FilesystemPayloadStore.exists", "route", "self._open_payload_parent(path.parent, create=False)"),
-        ("FilesystemPayloadStore.delete", "route", "self._path_for_hash(content_hash)"),
-        ("FilesystemPayloadStore.delete", "route", "self._open_payload_parent(path.parent, create=False)"),
-        ("FilesystemPayloadStore.delete", "filesystem", "os.unlink(path.name, dir_fd=dir_fd)"),
     ),
     "core/rate_limit/limiter.py": (
         ("RateLimiter.__init__", "filesystem", "Path(persistence_path).parent.mkdir(mode=448, parents=True, exist_ok=True)"),
@@ -1321,39 +1310,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "LeftoverSweep.settle",
             "route",
             "executor.execute_reconcile_batch(self._db, self._binding, candidates=(), cutoff=self._cutoff, actor_id=self._actor_id, policy=self._policy, qualification=self._qualification, cursor=PurgeCursor(), stop=self._stop)",
-        ),
-    ),
-    "core/retention/leftovers.py": (
-        ("", "import", "elspeth.core.payload_ledger.executor.PurgeQualification"),
-        (
-            "LeftoverManager.remove_leftovers",
-            "construct",
-            "PurgeQualification(db=self._db, binding=binding, storage=effects.StorageProfile.LOCAL, mount=effects.observe_mount(binding), activation_id=active.activation_id)",
-        ),
-    ),
-    "core/retention/purge.py": (
-        ("", "import", "elspeth.core.payload_ledger.executor.PurgeQualification"),
-        ("", "import", "elspeth.core.payload_ledger.executor.execute_purge_pass"),
-        ("", "import", "elspeth.core.payload_ledger.provisioning.require_ready_payload_root"),
-        ("", "import", "elspeth.core.payload_ledger.supervision.LocalSupervisor"),
-        ("", "import", "elspeth.core.payload_store.FilesystemPayloadStore"),
-        ("PurgeManager.__init__", "capability", "FilesystemPayloadStore"),
-        ("PurgeManager.__init__", "construct value", "payload_store: FilesystemPayloadStore"),
-        ("PurgeManager.__init__", "argument", "isinstance[0] = payload_store"),
-        ("PurgeManager.__init__", "construct value", "isinstance(payload_store, FilesystemPayloadStore)"),
-        ("PurgeManager.__init__", "alias", "self._root = payload_store.base_path"),
-        ("PurgeManager._admit", "route", "require_ready_payload_root(self._db, self._root)"),
-        ("PurgeManager.purge_payloads", "construct value", "LocalSupervisor | None"),
-        ("PurgeManager.purge_payloads", "construct value", "type(supervisor) is not LocalSupervisor"),
-        (
-            "PurgeManager.purge_payloads",
-            "construct",
-            "PurgeQualification(db=self._db, binding=binding, storage=effects.StorageProfile.LOCAL, mount=mount, activation_id=activation_id, supervisor=supervisor)",
-        ),
-        (
-            "PurgeManager.purge_payloads",
-            "route",
-            "execute_purge_pass(self._db, binding, cutoff=cutoff, actor_id=actor_id, policy=_POLICY, qualification=qualification, max_batches=10, stop=stop)",
         ),
     ),
     "engine/dependency_resolver.py": (

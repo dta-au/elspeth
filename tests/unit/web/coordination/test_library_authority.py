@@ -363,7 +363,8 @@ def test_missing_or_corrupt_projection_is_integrity_failure(engine: Engine, tmp_
     _grant(engine, "carol")
     entry = _publish(authority)
     authority.accept(entry_id=entry.entry_id, curator="carol", note=None, record=lambda event: None)
-    authority._payload_store.delete(entry.payload_digest)
+    assert isinstance(authority._payload_store, FilesystemPayloadStore)
+    authority._payload_store._path_for_hash(entry.payload_digest).unlink()
     with pytest.raises((AuditIntegrityError, library_module.LibraryAuthorityRefusal)) as refused:
         authority.authorize_fork_source(entry_id=entry.entry_id, forker_identity_id="bob", provider="local")
     assert type(refused.value).__name__ == "LibraryPayloadUnavailable"
@@ -377,7 +378,8 @@ def test_parent_only_library_payload_is_unavailable(engine: Engine, tmp_path: Pa
     authority.accept(entry_id=entry.entry_id, curator="carol", note=None, record=lambda event: None)
     parent = FilesystemPayloadStore(tmp_path / "payloads")
     parent.store(authority._payload_store.retrieve(entry.payload_digest))
-    authority._payload_store.delete(entry.payload_digest)
+    assert isinstance(authority._payload_store, FilesystemPayloadStore)
+    authority._payload_store._path_for_hash(entry.payload_digest).unlink()
     with pytest.raises((AuditIntegrityError, library_module.LibraryAuthorityRefusal)) as refused:
         authority.authorize_fork_source(entry_id=entry.entry_id, forker_identity_id="bob", provider="local")
     assert type(refused.value).__name__ == "LibraryPayloadUnavailable"

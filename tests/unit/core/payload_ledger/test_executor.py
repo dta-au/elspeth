@@ -51,8 +51,8 @@ from elspeth.core.payload_ledger.liveness import AdvisoryFallback, LockMode, Nes
 from elspeth.core.payload_ledger.protection import PayloadProtectionError, quarantine_on
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.core.payload_ledger.retirement import PayloadRetirementContradiction, retire_on, retirement_page_on
-from elspeth.core.retention.purge import _POLICY
 from tests.fixtures.landscape import make_factory, register_test_node
+from tests.fixtures.retention import _POLICY
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock, purge
 from tests.unit.core.payload_ledger.test_closure import _drive, _start

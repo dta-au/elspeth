@@ -32,7 +32,7 @@ from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.http_header_values import require_bearer_token
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.prompt_guard import PromptGuardMode
-from elspeth.core.config import PayloadStoreSettings, RateLimitSettings
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.llm_profiles import LLMProfileSettings, validate_profile_alias
 from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.plugins.infrastructure.power_automate import normalize_allowed_origin
@@ -101,12 +101,6 @@ _COMPOSER_PLANNING_SECONDS_PER_TURN = 15.0
 COMPOSER_REQUEST_BYTES_PER_PROMPT_TOKEN = 8
 
 _slog = structlog.get_logger(__name__)
-# Mechanical link to core retention default: if
-# core/config.py:PayloadStoreSettings.retention_days changes, this value
-# tracks it automatically. Prevents the silent divergence called out in
-# docs/composer/ux-redesign-2026-05/14a-phase-2a-backend.md
-# §"Retention default divergence guard".
-_DEFAULT_PAYLOAD_STORE_RETENTION_DAYS: int = PayloadStoreSettings.model_fields["retention_days"].default
 
 DeploymentTarget = Literal[
     "default",
@@ -641,15 +635,6 @@ class WebSettings(BaseModel):
     landscape_url: str | None = Field(default=None, repr=False)
     landscape_passphrase: str | None = Field(default=None, repr=False)
     payload_store_path: Path | None = None
-    payload_store_retention_days: int = Field(
-        default=_DEFAULT_PAYLOAD_STORE_RETENTION_DAYS,
-        ge=1,
-        description=(
-            "Web does not schedule payload cleanup. This Web setting does not control the purge cutoff. "
-            "On an enrolled deployment, elspeth --managed purge uses payload_store.retention_days "
-            "from the settings YAML unless overridden with --retention-days. Purge is disabled for shared stores."
-        ),
-    )
 
     # Entra-specific: the profile derives its issuer from the tenant.
     entra_tenant_id: str | None = None
@@ -1335,6 +1320,13 @@ class WebSettings(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def _refuse_payload_retention(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "payload_store_retention_days" in data:
+            raise ValueError("Remove payload_store_retention_days because this build cannot clean up payloads.")
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _derive_composer_planner_max_request_bytes(cls, data: object) -> object:
         """Default the request byte maximum to the largest request the token cap could take.
 
@@ -1719,6 +1711,8 @@ def settings_from_env() -> WebSettings:
         if not key.startswith(prefix):
             continue
         field_name = key[len(prefix) :].lower()
+        if field_name == "payload_store_retention_days":
+            raise RuntimeError(f"Remove {key} because this build cannot clean up payloads.")
         if field_name == "deployment_aws_region":
             raise RuntimeError("ELSPETH_WEB__DEPLOYMENT_AWS_REGION is reserved; deployment region comes from ambient AWS_REGION")
         if field_name not in WebSettings.model_fields:

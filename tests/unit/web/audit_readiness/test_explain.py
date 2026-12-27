@@ -117,11 +117,12 @@ def test_includes_each_sink():
     assert "primary" in text and "backup" in text
 
 
-def test_retention_line_describes_optional_purge_and_replay_impact():
+def test_retention_line_describes_unavailable_cleanup_and_replay_impact():
     for state in (_state(), _state(transforms=(("t", "web_scrape"),)), _state(source_plugin="llm")):
         retention_lines = [line for line in build_narrative(state).splitlines() if line.startswith("Retention:")]
         assert retention_lines == [RETENTION_NARRATIVE_LINE]
-        assert "elspeth --managed purge" in retention_lines[0]
+        assert "Payload cleanup is unavailable" in retention_lines[0]
+        assert "purge" not in retention_lines[0]
         assert "row-level hashes" in retention_lines[0]
         assert "replay" in retention_lines[0]
     assert not any(character.isdigit() for character in RETENTION_NARRATIVE_LINE)

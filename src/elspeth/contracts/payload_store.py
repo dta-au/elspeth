@@ -3,7 +3,6 @@
 This protocol defines the interface for payload storage backends used by:
 - core/payload_store.py (standalone filesystem implementation)
 - core/payload_ledger/runtime.py (run-bound access)
-- core/retention/purge.py (separate destructive port)
 
 Consolidated here to avoid circular imports and provide single source of truth.
 
@@ -101,18 +100,3 @@ class EphemeralPayloadStore:
     A provider using this marker must implement PayloadStore entirely
     in memory. The marker grants no authority to access a persistent root.
     """
-
-
-class DestructivePayloadStore(PayloadStore, Protocol):
-    """Separate deletion port for storage maintenance."""
-
-    def delete(self, content_hash: str) -> bool:
-        """Delete content by hash.
-
-        Args:
-            content_hash: SHA-256 hex digest
-
-        Returns:
-            True if content was deleted, False if not found
-        """
-        ...

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from tests.helpers.postgres_target import postgres_test_target
 from tests.testcontainer.core import test_payload_arbitration_postgres as postgres
-from tests.unit.cli.test_purge_during_run import FROZEN_CASES, assert_run_meets_frozen_content
+from tests.unit.cli.test_purge_during_run import PURGE_CASES, assert_run_after_refused_purge
 from tests.unit.cli.test_reconcile_payloads_command import assert_managed_reconcile
 from tests.unit.cli.test_reconcile_payloads_resume import CASES, assert_stopped_run_can_go_on
 from tests.unit.cli.test_reconcile_payloads_run import (
@@ -13,7 +13,6 @@ from tests.unit.cli.test_reconcile_payloads_run import (
     MODES,
     assert_run_keeps_the_leftover_it_uses,
     assert_run_meets_removal,
-    assert_unrecorded_unlink_never_takes_a_file_of_a_run,
 )
 from tests.unit.core.payload_ledger.test_leftovers import LeftoverCases
 from tests.unit.core.payload_ledger.test_leftovers import root as root
@@ -41,15 +40,10 @@ def test_run_keeps_the_leftover_it_uses_postgres(tmp_path: Path, order: str) -> 
         assert_run_keeps_the_leftover_it_uses(tmp_path, url, donor_url, order)
 
 
-def test_unrecorded_unlink_never_takes_a_file_of_a_run_postgres(tmp_path: Path) -> None:
-    with postgres_test_target(driver="psycopg") as url, postgres_test_target(driver="psycopg") as donor_url:
-        assert_unrecorded_unlink_never_takes_a_file_of_a_run(tmp_path, url, donor_url)
-
-
-@pytest.mark.parametrize("case", FROZEN_CASES)
-def test_run_meets_frozen_content_postgres(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize("case", PURGE_CASES)
+def test_run_after_refused_purge_postgres(tmp_path: Path, case: str) -> None:
     with postgres_test_target(driver="psycopg") as url:
-        assert_run_meets_frozen_content(tmp_path, url, case)
+        assert_run_after_refused_purge(tmp_path, url, case)
 
 
 @pytest.mark.parametrize("snapshot", [False, True], ids=["source still being read", "source sealed before the rows"])

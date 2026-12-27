@@ -131,9 +131,8 @@ def _seal(store: RunPayloadStore, ref: str) -> SealedAttempt:
 
 
 REMOVAL_STOPPED = (
-    "The run stores content whose removal was begun and has stopped before its end. "
-    "Run `elspeth --managed purge` or `elspeth --managed reconcile-payloads --delete` again: it finishes the removal. "
-    "Then `elspeth resume` continues the run; start it again if resume is refused."
+    "The run needs content whose removal stopped before completion. "
+    "This build cannot finish payload cleanup. Keep the database and payload folder together."
 )
 
 
@@ -1670,9 +1669,9 @@ class InlineCases:
         with pytest.raises(inline.PayloadRegistrationRace), _leading(store, token) as conn:
             publication.publish_on(conn)
         assert _attempts(ledger_db) == before
-        # While the freeze stands and nobody works on it, a new acquisition waits for one budget and then names the command.
+        # While the freeze stands and nobody works on it, a new acquisition waits for one budget and then refuses.
         started = monotonic()
-        with pytest.raises(PayloadAttemptError, match="Run `elspeth --managed purge` again"):
+        with pytest.raises(PayloadAttemptError, match="This build cannot finish payload cleanup"):
             store._ledger.acquire(_DATA, deadline=monotonic() + 0.4, deferred=True)
         assert 0.3 < monotonic() - started < 5
 

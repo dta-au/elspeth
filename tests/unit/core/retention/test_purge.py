@@ -1,4 +1,4 @@
-"""Public, database-directed retention over real RUN publications and local files."""
+"""Ledger retirement over real RUN publications and local files."""
 
 from __future__ import annotations
 
@@ -51,10 +51,9 @@ from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.semantics import PayloadEvidenceError, iter_attributions_on, require_complete_on
-from elspeth.core.retention.purge import PurgeManager
 from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from tests.fixtures.landscape import register_test_node
-from tests.fixtures.retention import RetentionLandscape, RetentionRun, enrolled_landscape
+from tests.fixtures.retention import PurgeManager, RetentionLandscape, RetentionRun, enrolled_landscape
 
 
 @pytest.fixture

@@ -17,12 +17,11 @@ from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.payload_ledger import effects
 from tests.fixtures.public_purge import enrolled_deployment
 from tests.unit.cli.test_purge_command import tree_listing
-from tests.unit.cli.test_reconcile_payloads_command import _plain, _rows
+from tests.unit.cli.test_reconcile_payloads_command import _rows
 
 runner = CliRunner()
 _EXPIRED = b"recorded by a run older than the retention period"
 _LEFT = b"written by a run that stopped before recording it"
-_NEEDS_LOCAL = "A managed store needs local ext4, XFS or Btrfs storage. The mount that was checked is nfs4"
 
 
 @pytest.mark.parametrize(
@@ -59,9 +58,10 @@ def test_a_store_on_a_network_mount_is_refused_and_keeps_every_file(
                 return observe(root_fd)
             return replace(observe(root_fd), filesystem="nfs4")
 
-        with patch.object(effects, "_observe_mount", network_mount):
+        with patch.object(effects, "_observe_mount", wraps=network_mount) as observe_mount:
             result = runner.invoke(app, ["--managed", command[0], "--settings", str(case.settings), *command[1:]], env=case.env)
-        assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
-        assert _NEEDS_LOCAL in _plain(result.output), result.output
+        observe_mount.assert_not_called()
+        assert result.exit_code == 2 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+        assert result.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
         assert tree_listing(case.binding.root) == files
         assert _rows(case) == rows

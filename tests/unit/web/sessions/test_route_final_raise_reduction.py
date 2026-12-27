@@ -294,7 +294,7 @@ def _install_readiness_and_share_services(app, operation_store, tmp_path, review
     secrets.list_refs.return_value = []
     resolver = ScopedSecretResolver(secrets, auth_provider_type=settings.auth_provider)
     app.state.scoped_secret_resolver = resolver
-    readiness = ReadinessService(execution_service=execution, session_service=service, scoped_secret_resolver=resolver, settings=settings)
+    readiness = ReadinessService(execution_service=execution, session_service=service, scoped_secret_resolver=resolver)
     app.state.readiness_service = readiness
     blob_service = BlobServiceImpl(engine, tmp_path, session_operation_authority=repository)
     app.state.blob_service = blob_service

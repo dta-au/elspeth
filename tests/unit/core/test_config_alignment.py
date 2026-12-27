@@ -28,6 +28,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
 
+import pytest
+
 from tests.fixtures.landscape import make_landscape_db
 
 
@@ -335,13 +337,12 @@ class TestCheckpointSettingsAlignment:
 
 
 class TestPayloadStoreSettingsAlignment:
-    """Verify CLI payload policy settings, including the inactive retention setting."""
+    """Verify CLI payload policy settings."""
 
     WIRED_FIELDS: ClassVar[set[str]] = {
         "backend",  # Validated in CLI (must be "filesystem")
         "base_path",  # Passed to the payload root provisioner
         "shared",  # CLI RunPayloadPolicy.for_storage
-        "retention_days",  # Accepted while purge remains disabled
     }
 
     def test_all_fields_wired(self) -> None:
@@ -356,6 +357,28 @@ class TestPayloadStoreSettingsAlignment:
             f"Removed: {self.WIRED_FIELDS - actual_fields}. "
             f"Ensure new fields are wired in CLI."
         )
+
+    @pytest.mark.parametrize("value", [90, 1, 0, None, "90", True])
+    def test_explicit_payload_retention_is_refused(self, value: object) -> None:
+        from elspeth.core.config import PayloadStoreSettings
+
+        with pytest.raises(ValueError, match=r"Remove payload_store\.retention_days because this build cannot clean up payloads"):
+            PayloadStoreSettings.model_validate({"retention_days": value})
+        assert "retention_days" not in PayloadStoreSettings().model_dump()
+
+    def test_omitted_payload_retention_preserves_independent_audit_export_policy(self) -> None:
+        from elspeth.core.config import AuditExportContentStoreSettings, PayloadStoreSettings
+
+        export = AuditExportContentStoreSettings(
+            content_store_id="archive-primary-v1",
+            namespace="audit-export",
+            root=Path(".elspeth/audit-export-content-store/primary"),
+            policy_version="audit-store-policy-v1",
+            retention_days=365,
+            durability="fsync",
+        )
+        assert "retention_days" not in PayloadStoreSettings.model_fields
+        assert export.retention_days == 365
 
 
 class TestTelemetrySettingsAlignment:

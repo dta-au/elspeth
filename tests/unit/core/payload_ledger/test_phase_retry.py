@@ -42,7 +42,7 @@ from elspeth.core.payload_ledger.arbitration import PayloadContentionError, Payl
 from elspeth.core.payload_ledger.attempts import PayloadAttemptError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, durable_phase
 from elspeth.core.payload_ledger.store import LedgerStore
-from elspeth.core.retention import purge as retention_purge
+from tests.fixtures import retention
 from tests.unit.core.payload_ledger.test_arbitration import one_clock
 from tests.unit.core.payload_ledger.test_store import _DATA, _KEY, _store
 
@@ -854,8 +854,9 @@ def test_shipped_limits_are_nested_and_fit_inside_every_lease() -> None:
     assert longest < policy.window_seconds == DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
     assert timedelta(seconds=longest) < policy.staging_duration
     # A purge batch stays inside the preference ticket that announces it.
-    purge = retention_purge._POLICY
+    purge = retention._POLICY
     assert purge.batch_seconds == purge.disposition_seconds == limits.preference_seconds < policy.operation_seconds
+    assert purge.batch_seconds + purge.disposition_seconds < policy.operation_seconds
 
 
 def test_counts_reach_a_meter_with_only_the_closed_attributes(ledger_db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:

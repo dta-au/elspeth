@@ -1,4 +1,4 @@
-"""A confirmed purge of an expired run while a live run stores the same content."""
+"""Purge refusal before and during a second run that stores the same content."""
 
 from __future__ import annotations
 
@@ -9,12 +9,9 @@ import pytest
 import yaml
 from sqlalchemy import create_engine, text
 
-from elspeth.contracts.payload_identity import PAYLOAD_REMOVAL_STOPPED
 from tests.unit.cli.test_reconcile_payloads_run import (
-    LONG_REMOVAL_SECONDS,
+    REFUSAL,
     ROWS,
-    SHORT_BUDGET,
-    WAITING,
     _cli,
     _deploy,
     _files,
@@ -65,11 +62,11 @@ def test_a_purge_between_two_steps_of_a_row_does_not_end_the_run(tmp_path: Path,
     finally:
         release.write_text("go")
         live.wait()
-    assert purge.returncode == 0, _output(base, "purge")
+    assert purge.returncode == 2 and _output(base, "purge") == REFUSAL
     assert live.returncode == 0, _output(base, "live")
-    # The purge left the content that the live run was about to record. It did remove the next row's, which the run then stored again.
+    # Neither the current row nor the next one needs a new incarnation.
     kept = {str(digest): incarnation for digest, incarnation in _sql(url, "SELECT sha256, incarnation FROM payload_digests")}
-    assert (kept[refs[3]], kept[refs[5]]) == (1, 2)
+    assert (kept[refs[3]], kept[refs[5]]) == (1, 1)
     assert len((base / "output.jsonl").read_text().splitlines()) == ROWS
     assert [status for (status,) in _sql(url, "SELECT status FROM runs ORDER BY started_at")] == ["completed", "completed"]
     files = _files(base / "payloads")
@@ -77,11 +74,11 @@ def test_a_purge_between_two_steps_of_a_row_does_not_end_the_run(tmp_path: Path,
     assert active <= set(files) and set(refs) <= active
 
 
-FROZEN_CASES = ("purge works for longer than an operation's budget", "purge killed")
+PURGE_CASES = ("--dry-run", "--yes")
 
 
-def assert_run_meets_frozen_content(tmp_path: Path, url: str, case: str) -> None:
-    """Two runs of one pipeline share all their content, the source's own input included. A purge has frozen part of it."""
+def assert_run_after_refused_purge(tmp_path: Path, url: str, case: str) -> None:
+    """Both runs share all their content, including the source input."""
     base = tmp_path / "store"
     settings, env = _deploy(base, url)
     (base / "data.csv").write_text("id,name\n" + "".join(f"{index},name {index}\n" for index in range(ROWS)))
@@ -90,47 +87,20 @@ def assert_run_meets_frozen_content(tmp_path: Path, url: str, case: str) -> None
     output = base / "output.jsonl"
     output.unlink()
     _expire_all_runs(url)
-    purge = ("--managed", "purge", "--settings", str(settings), "--retention-days", "30", "--yes")
-    flag, release = base / "flag", base / "release"
-    killed = case == "purge killed"
-    mode = "kill frozen" if killed else "hold frozen"
-    first = _cli(base, env, "purge", *purge, wait=killed, RECONCILE_MODE=mode, RECONCILE_FLAG=str(flag), RECONCILE_RELEASE=str(release))
-    limit = time.monotonic() + 120
-    while not flag.exists() and first.poll() is None and time.monotonic() < limit:
-        time.sleep(0.05)
-    assert flag.exists(), _output(base, "purge")
-    # One payload is frozen, checked and approved, and nothing has been reserved.
-    assert _sql(url, "SELECT state FROM payload_members") == [("VERIFIED",)]
+    before = _files(base / "payloads")
+    purge = ("--managed", "purge", "--settings", str(settings), "--retention-days", "30", case)
+    for name in ("purge", "purge-again"):
+        first = _cli(base, env, name, *purge)
+        assert first.returncode == 2 and _output(base, name) == REFUSAL
+        assert _files(base / "payloads") == before
     assert _sql(url, "SELECT count(*) FROM payload_reservations") == [(0,)]
-    if killed:
-        assert first.returncode == 137
-        stopped = _cli(base, env, "live", *run, **SHORT_BUDGET)
-        assert stopped.returncode == 1 and not output.exists()
-        assert PAYLOAD_REMOVAL_STOPPED.format(command="`elspeth --managed purge`") in _output(base, "live"), _output(base, "live")
-        # The command that the message names settles it, and the run is started again.
-        again = _cli(base, env, "purge-again", *purge)
-        assert again.returncode == 0, _output(base, "purge-again")
-        assert _cli(base, env, "live-again", *run).returncode == 0, _output(base, "live-again")
-    else:
-        live = _cli(base, env, "live", *run, wait=False)
-        while WAITING not in _output(base, "live") and live.poll() is None and time.monotonic() < limit:
-            time.sleep(0.05)
-        time.sleep(LONG_REMOVAL_SECONDS)
-        assert live.poll() is None, _output(base, "live")
-        release.write_text("go")
-        first.wait()
-        # The hold outlasted the purge's own window, so that it exits with partial progress and is repeated.
-        assert first.returncode in (0, 1), _output(base, "purge")
-        again = _cli(base, env, "purge-again", *purge)
-        assert again.returncode == 0, _output(base, "purge-again")
-        live.wait()
-        assert live.returncode == 0, _output(base, "live")
+    assert _cli(base, env, "live", *run).returncode == 0, _output(base, "live")
     assert len(output.read_text().splitlines()) == ROWS
     files = _files(base / "payloads")
     active = {str(digest) for (digest,) in _sql(url, "SELECT sha256 FROM payload_digests WHERE state = 'ACTIVE'")}
     assert active <= set(files)
 
 
-@pytest.mark.parametrize("case", FROZEN_CASES)
-def test_run_meets_frozen_content_sqlite(tmp_path: Path, case: str) -> None:
-    assert_run_meets_frozen_content(tmp_path, f"sqlite:///{tmp_path / 'store' / 'landscape.db'}", case)
+@pytest.mark.parametrize("case", PURGE_CASES)
+def test_run_after_refused_purge_sqlite(tmp_path: Path, case: str) -> None:
+    assert_run_after_refused_purge(tmp_path, f"sqlite:///{tmp_path / 'store' / 'landscape.db'}", case)

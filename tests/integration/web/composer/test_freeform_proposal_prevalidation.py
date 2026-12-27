@@ -1416,7 +1416,6 @@ async def test_turn_reraises_original_retained_inline_custody_error(
             execution_service=_ExecutionServiceDouble(_OK),
             session_service=sessions,
             scoped_secret_resolver=app.state.scoped_secret_resolver,
-            settings=settings,
         )
         with fenced_operation_context(
             engine,

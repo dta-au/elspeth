@@ -6157,16 +6157,14 @@ def _closed_release_callback_context(call, resolver, proof):
 
 _EXPORT_DRIVER = "src/elspeth/engine/orchestrator/export.py"
 _EXPORT_RENEWAL = "src/elspeth/engine/orchestrator/export_renewal.py"
-_PURGE_DRIVER = "src/elspeth/core/retention/purge.py"
 
 
 def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
     """The renewal worker is reserved before the grant and joined before release.
 
-    Only audit export can take an export seat. Retirement uses a qualified
-    ledger pass and must never acquire or renew that seat.
+    Only audit export can take an export seat.
     """
-    paths = {_EXPORT_DRIVER, _EXPORT_RENEWAL, _PURGE_DRIVER}
+    paths = {_EXPORT_DRIVER, _EXPORT_RENEWAL}
     watched = {"acquire_export_leadership", "renew_export_leadership"}
     routes = Counter(
         (unit.path, _symbol(part), part.attr, _dotted_name(part.value))
@@ -6194,7 +6192,6 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
         return False
     for path, symbol, digest in (
         (_EXPORT_DRIVER, "resume_audit_export", "8d68f75beafee66e920a3ca57310845664e8e4255c141dc5856b9ce6a67c66aa"),
-        (_PURGE_DRIVER, "PurgeManager.purge_payloads", "1112518493ea0389815bde12555322c6393945d0967475f1cb7f3896434be2bc"),
     ):
         unit = next(unit for unit in selected if unit.path == path)
         owners = [node for node in ast.walk(unit.tree) if isinstance(node, ast.FunctionDef) and _symbol(node) == symbol]
@@ -6230,7 +6227,7 @@ def test_production_export_seat_caller_set_is_closed():
 
 def test_export_reservation_is_bound_to_the_owned_renewal_worker():
     root = _repo_root()
-    units = tuple(_read_source(root / path, anchor=root) for path in (_EXPORT_DRIVER, _EXPORT_RENEWAL, _PURGE_DRIVER))
+    units = tuple(_read_source(root / path, anchor=root) for path in (_EXPORT_DRIVER, _EXPORT_RENEWAL))
     for before, after in (
         ("renewal = ExportRenewal(db, factory.run_coordination)", "renewal = unrelated"),
         (
@@ -6245,7 +6242,7 @@ def test_export_reservation_is_bound_to_the_owned_renewal_worker():
 
 
 def test_export_seat_requires_exact_registration_renewal_and_join_before_release():
-    units = tuple(unit for unit in _production_units() if unit.path in {_EXPORT_DRIVER, _EXPORT_RENEWAL, _PURGE_DRIVER})
+    units = tuple(unit for unit in _production_units() if unit.path in {_EXPORT_DRIVER, _EXPORT_RENEWAL})
     assert _export_seat_routes_are_proven(units)
     for path, before, after in (
         (_EXPORT_DRIVER, "with renewal.reserve():", "if True:"),
@@ -6268,9 +6265,6 @@ def test_export_seat_requires_exact_registration_renewal_and_join_before_release
         (_EXPORT_RENEWAL, "reserved=reserved", "reserved=None"),
         (_EXPORT_RENEWAL, "if reserved.connection.driver_connection is snapshot_driver:", "if False:"),
         (_EXPORT_RENEWAL, "self._confirmed = request", "self._confirmed = self._requested"),
-        (_PURGE_DRIVER, "qualification=qualification", "qualification=None"),
-        (_PURGE_DRIVER, "return execute_purge_pass(", "return coordination.acquire_export_leadership("),
-        (_PURGE_DRIVER, "from elspeth.core.payload_ledger.executor import", "from foreign import"),
     ):
         assert not _export_seat_routes_are_proven(_finalization_mutate(units, path, before, after)), before
     for name in ("acquire_export_leadership", "renew_export_leadership"):
@@ -12066,7 +12060,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_store.py",
             "FilesystemPayloadStore",
-            "3c2f3e7fd1dbeadfa993ae5f41b43520635bdc03f12543f365e50f5970c482ab",
+            "c49c40a7b7bd3489a650e67e809d2a2a13eced2d13a8bfb6deac5808153a9d02",
         ),
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
@@ -24149,7 +24143,7 @@ def _seat_write_is_proven(units, dml, symbol):
 
 
 def test_special_seat_writes_require_exact_caller_graph_and_counts(finalization_source_units):
-    export = tuple(_parse_source(path, (_repo_root() / path).read_text()) for path in (_EXPORT_DRIVER, _EXPORT_RENEWAL, _PURGE_DRIVER))
+    export = tuple(_parse_source(path, (_repo_root() / path).read_text()) for path in (_EXPORT_DRIVER, _EXPORT_RENEWAL))
     units = (*finalization_source_units, *export)
     dml = scan_dml_identities(tuple(unit for unit in units if unit.path == _RUN_COORDINATION_PATH))
     for symbol in _SPECIAL_SEAT_WRITES:

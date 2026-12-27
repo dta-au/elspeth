@@ -45,11 +45,11 @@ from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.core.retention.purge import PurgeManager
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.service import close_execute_lease_before_transfer
 from elspeth.web.sessions.models import runs_table, session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.fixtures.retention import PurgeManager
 from tests.integration.web import test_execute_terminal_write_held as held
 from tests.integration.web.test_execute_terminal_write_held import (
     _bounded,
