@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Any, Final, NotRequired, TypedDict
 
 from jsonschema import Draft202012Validator
 from mcp.server import Server
@@ -103,6 +103,10 @@ from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.paths import require_mcp_root_context
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+
+if TYPE_CHECKING:
+    from elspeth.contracts.plugin_semantics import SemanticEdgeContract
+    from elspeth.web.composer.state import EdgeContract, ValidationSummary
 
 __all__ = ["create_server", "main"]
 
@@ -396,7 +400,7 @@ def _dispatch_tool(
     }
 
 
-def _edge_contract_to_payload(contract: Any) -> EdgeContractDict:
+def _edge_contract_to_payload(contract: EdgeContract) -> EdgeContractDict:
     """Serialize an edge contract without leaking a dict[str, Any] return."""
     payload = contract.to_dict()
     return {
@@ -410,7 +414,7 @@ def _edge_contract_to_payload(contract: Any) -> EdgeContractDict:
 
 
 def _semantic_edge_contract_to_payload(
-    contract: Any,
+    contract: SemanticEdgeContract,
 ) -> _SemanticEdgeContractPayload:
     """Serialize a SemanticEdgeContract for MCP. Field names + enum values only.
 
@@ -431,7 +435,7 @@ def _semantic_edge_contract_to_payload(
     }
 
 
-def _validation_to_dict(validation: Any) -> _ValidationPayload:
+def _validation_to_dict(validation: ValidationSummary) -> _ValidationPayload:
     """Serialize validation for MCP session-tool error payloads."""
     return {
         "is_valid": validation.is_valid,

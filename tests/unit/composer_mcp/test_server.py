@@ -1254,15 +1254,36 @@ class TestValidationToDictSemanticContracts:
         assert contract["consumer_plugin"] == "line_explode"
         assert contract["producer_plugin"] == "web_scrape"
         assert contract["requirement_code"] == "line_explode.source_field.line_framed_text"
+        assert list(payload) == ["is_valid", "errors", "warnings", "suggestions", "edge_contracts", "semantic_contracts"]
+        assert payload["is_valid"] is False
+        assert payload["errors"] == [entry.to_dict() for entry in validation.errors]
+        assert payload["edge_contracts"] == [
+            {
+                "from": "source",
+                "to": "scrape",
+                "producer_guarantees": ["url"],
+                "consumer_requires": ["url"],
+                "missing_fields": [],
+                "satisfied": True,
+            }
+        ]
+        assert payload["edge_contracts"][0]["satisfied"] is True
+
+    def test_warnings_and_suggestions_keep_their_own_lists(self) -> None:
+        from elspeth.composer_mcp.server import _validation_to_dict
+        from elspeth.web.composer.state import ValidationEntry, ValidationSummary
+
+        warning = ValidationEntry("node:a", "a warning", "medium", "warning_code")
+        suggestion = ValidationEntry("node:b", "a suggestion", "low", "suggestion_code")
+        payload = _validation_to_dict(ValidationSummary(True, errors=(), warnings=(warning,), suggestions=(suggestion,)))
+
+        assert payload["is_valid"] is True
+        assert payload["errors"] == []
+        assert payload["warnings"] == [warning.to_dict()]
+        assert payload["suggestions"] == [suggestion.to_dict()]
 
     def test_empty_semantic_contracts_emits_empty_list_not_absent(self) -> None:
-        """Surface parity: pre-semantic short-circuits emit [], not absent.
-
-        /validate's pre-semantic short-circuit returns serialize the
-        Pydantic default of [] rather than omitting the field; MCP must
-        match that surface so clients can treat 'absent' as a clear
-        signal of an older server version, not as 'maybe satisfied'.
-        """
+        """Both surfaces send the field as an empty list when there is no contract."""
         from elspeth.composer_mcp.server import _validation_to_dict
 
         state = _empty_state()

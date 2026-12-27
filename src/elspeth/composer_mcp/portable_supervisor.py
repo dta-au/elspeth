@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
+from types import FrameType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
@@ -90,7 +91,7 @@ class _Supervisor:
         self.dedicated_cli = dedicated_cli
         self._controller_parent = os.getppid()
 
-    def _stop(self, signum: int, frame: object) -> None:
+    def _stop(self, signum: int, frame: FrameType | None) -> None:
         # No socket, signal or wait operations in a signal handler.
         self.stop_requested = True
 
