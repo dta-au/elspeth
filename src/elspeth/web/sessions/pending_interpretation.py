@@ -39,6 +39,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    STANDING_PIPELINE_DECISION_USER_TERMS,
     DecisionValuesMissingError,
     InterpretationRequirement,
     approved_prompt_artifact_hash_from_options,
@@ -92,7 +93,7 @@ from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
 if TYPE_CHECKING:
     from elspeth.contracts.blobs import BlobRecord
-    from elspeth.web.composer.state import CompositionState
+    from elspeth.web.composer.state import CompositionState, NodeSpec
     from elspeth.web.execution.schemas import ValidationResult
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -289,27 +290,21 @@ def _rows_with_unfit_reviews_open(stored: StoredDraft, *, node_id: str) -> list[
     return list(parse_interpretation_requirements(opened.options) or ())
 
 
-def _node_specs_from_state_record(state_record: CompositionStateRecord) -> tuple[Any, ...]:
-    from elspeth.web.composer.state import NodeSpec
-
-    return tuple(NodeSpec.from_dict(deep_thaw(node)) for node in state_record.nodes or ())
-
-
 def _find_node_spec_from_state_record(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     affected_node_id: str,
     context: str,
-) -> tuple[Any, tuple[Any, ...]]:
-    all_nodes_spec = _node_specs_from_state_record(state_record)
-    target = next((n for n in all_nodes_spec if n.id == affected_node_id), None)
+) -> tuple[NodeSpec, CompositionState]:
+    state = stored.restored_draft()
+    target = next((node for node in state.nodes if node.id == affected_node_id), None)
     if target is None:
         raise InterpretationNodeMissingError(f"{context}: node {affected_node_id!r} is not present in the composition state's nodes")
-    return target, all_nodes_spec
+    return target, state
 
 
 def _pipeline_decision_artifact_hash_from_state_record(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     affected_node_id: str,
     user_term: str,
@@ -323,43 +318,45 @@ def _pipeline_decision_artifact_hash_from_state_record(
     exactly the hash that preflight will recompute later.
     """
 
-    target, all_nodes_spec = _find_node_spec_from_state_record(
-        state_record,
+    target, state = _find_node_spec_from_state_record(
+        stored,
         affected_node_id=affected_node_id,
         context="_pipeline_decision_artifact_hash_from_state_record",
     )
-    return pipeline_decision_artifact_hash(target, all_nodes_spec, user_term=user_term)
+    return pipeline_decision_artifact_hash(target, state, user_term=user_term)
 
 
-def _require_decision_values(state_record: CompositionStateRecord, *, affected_node_id: str, user_term: str) -> None:
+def _require_decision_values(stored: StoredDraft, *, affected_node_id: str, user_term: str) -> None:
     """Refuse to accept a decision whose card had not every value to show."""
-    target, all_nodes = _find_node_spec_from_state_record(
-        state_record,
+    if user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
+        return
+    target, state = _find_node_spec_from_state_record(
+        stored,
         affected_node_id=affected_node_id,
         context="resolve_interpretation_event",
     )
     try:
-        pipeline_decision_facts(target, all_nodes, user_term=user_term)
+        pipeline_decision_facts(target, state, user_term=user_term)
     except DecisionValuesMissingError as exc:
         raise InterpretationDecisionValuesMissingError(component_id=exc.component_id, missing=exc.missing) from exc
 
 
 def _validate_pipeline_decision_semantics_from_state_record(
-    state_record: CompositionStateRecord,
+    stored: StoredDraft,
     *,
     affected_node_id: str,
     user_term: str,
     draft: str | None,
     context: str,
 ) -> None:
-    target, all_nodes_spec = _find_node_spec_from_state_record(
-        state_record,
+    target, state = _find_node_spec_from_state_record(
+        stored,
         affected_node_id=affected_node_id,
         context=context,
     )
     validate_pipeline_decision_node_semantics(
         node=target,
-        all_nodes=all_nodes_spec,
+        all_nodes=state.nodes,
         user_term=user_term,
         draft=draft,
         context=context,
@@ -668,7 +665,7 @@ def _reviewed_content_identity(
         domain["artifact_hash"] = model_choice_artifact_hash(model)
     elif kind is InterpretationKind.PIPELINE_DECISION:
         domain["artifact_hash"] = _pipeline_decision_artifact_hash_from_state_record(
-            state_record,
+            stored,
             affected_node_id=affected_node_id,
             user_term=user_term,
         )
@@ -1507,16 +1504,16 @@ def _resolve_pipeline_decision_review(
         raise InterpretationPlaceholderConsumedError(
             "resolve_interpretation_event: pipeline_decision event draft does not match the node review requirement draft"
         )
-    _require_decision_values(state_record, affected_node_id=affected_node_id, user_term=user_term)
+    _require_decision_values(stored, affected_node_id=affected_node_id, user_term=user_term)
     _validate_pipeline_decision_semantics_from_state_record(
-        state_record,
+        stored,
         affected_node_id=affected_node_id,
         user_term=user_term,
         draft=draft,
         context="resolve_interpretation_event",
     )
     decision_hash = _pipeline_decision_artifact_hash_from_state_record(
-        state_record,
+        stored,
         affected_node_id=affected_node_id,
         user_term=user_term,
     )
@@ -2022,7 +2019,7 @@ class _SessionPendingInterpretationPlanner:
                     "create_pending_interpretation_event: pipeline_decision event draft does not match the node review requirement draft"
                 )
             _validate_pipeline_decision_semantics_from_state_record(
-                state_record,
+                anchor,
                 affected_node_id=affected_node_id,
                 user_term=user_term,
                 draft=draft,

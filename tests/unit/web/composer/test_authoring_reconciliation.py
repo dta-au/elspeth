@@ -40,6 +40,7 @@ from elspeth.web.interpretation_state import (
     reconcile_authoritative_reviews,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.tool_calls import execute_tool
 
@@ -412,7 +413,7 @@ def test_pipeline_decision_review_uses_kind_and_user_term_hash_authority() -> No
     node = _node(node_id="scrape", plugin="web_scrape", options=options)
     artifact_hash = pipeline_decision_artifact_hash(
         node,
-        (node,),
+        state_of(node),
         user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     )
     resolved = _requirement(
@@ -459,7 +460,7 @@ def _reviewed_web_scrape_state() -> tuple[CompositionState, dict[str, object]]:
         accepted_value="approved",
         accepted_artifact_hash=pipeline_decision_artifact_hash(
             node,
-            (node,),
+            state_of(node),
             user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         ),
     )
@@ -548,7 +549,7 @@ def test_exact_payload_round_trips_through_real_set_pipeline_with_authoritative_
         accepted_value="approved",
         accepted_artifact_hash=pipeline_decision_artifact_hash(
             node,
-            (node,),
+            state_of(node),
             user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         ),
     )
@@ -809,7 +810,7 @@ def test_prompt_shield_recommendation_is_removed_when_effective_shield_is_insert
         options={"prompt_template": "Summarise {{ row.text }}", "schema": {"mode": "observed"}},
         input_name="llm_in",
     )
-    artifact_hash = pipeline_decision_artifact_hash(llm, (llm,), user_term=PROMPT_SHIELD_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(llm, state_of(llm), user_term=PROMPT_SHIELD_USER_TERM)
     resolved = _requirement(
         requirement_id="prompt-shield:model",
         kind=InterpretationKind.PIPELINE_DECISION,

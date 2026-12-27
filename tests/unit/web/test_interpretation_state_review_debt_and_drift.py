@@ -48,6 +48,7 @@ from elspeth.web.interpretation_state import (
     reconcile_authoritative_reviews,
     source_component_id,
 )
+from tests.helpers.composer_graphs import state_of
 from tests.unit.web.composer.test_authoring_reconciliation import _node as _reconciliation_node
 from tests.unit.web.composer.test_authoring_reconciliation import _requirement as _reconciliation_requirement
 from tests.unit.web.composer.test_authoring_reconciliation import _state as _reconciliation_state
@@ -309,7 +310,7 @@ def _resolved_pipeline_decision(user_term: str, *, accepted_artifact_hash: str) 
 
 def test_pipeline_decision_semantics_drift_raises_typed_integrity_error() -> None:
     reviewed = _state_with_cleanup_node(_pipeline_decision_options(status="resolved")).nodes[0]
-    accepted_hash = pipeline_decision_artifact_hash(reviewed, (reviewed,), user_term=RAW_HTML_CLEANUP_USER_TERM)
+    accepted_hash = pipeline_decision_artifact_hash(reviewed, state_of(reviewed), user_term=RAW_HTML_CLEANUP_USER_TERM)
     options = _pipeline_decision_options(status="resolved", artifact_hash=accepted_hash)
     options["select_only"] = False
     state = _state_with_cleanup_node(options)
@@ -381,7 +382,7 @@ def test_reconcile_resolved_decision_the_previous_node_no_longer_implements_rais
 def test_reconcile_proposed_node_that_no_longer_implements_a_decision_stays_a_plain_edit_refusal() -> None:
     """Control: only the PREVIOUS node's derivation is drift of the resolved row."""
     reviewed = _gate()
-    accepted_hash = pipeline_decision_artifact_hash(reviewed, (reviewed,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    accepted_hash = pipeline_decision_artifact_hash(reviewed, state_of(reviewed), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
     requirement = _resolved_pipeline_decision(GATE_CONDITION_AUTHORED_USER_TERM, accepted_artifact_hash=accepted_hash)
     previous = _gate(options={INTERPRETATION_REQUIREMENTS_KEY: [requirement]})
     proposed = _gate(condition="   ", options={INTERPRETATION_REQUIREMENTS_KEY: [dict(requirement)]})

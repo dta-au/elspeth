@@ -53,7 +53,7 @@ from elspeth.web.sessions.http_group_reduction import (
 )
 from elspeth.web.sessions.protocol import SessionRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
-from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, ImportStateYamlRequest
+from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, ImportStateYamlRequest, require_draft_that_can_be_opened
 from elspeth.web.sessions.schemas import CompositionStateResponse
 from elspeth.web.sessions.telemetry import record_import_archive_failed
 from elspeth.web.shareable_reviews.importer import ImportArchiveFailed
@@ -483,6 +483,12 @@ def create_library_router() -> APIRouter:
             source_state,
             surface="composer_library_fork_state",
             env_ref_names=env_ref_names,
+        )
+        await run_sync_in_worker(
+            require_draft_that_can_be_opened,
+            source_state,
+            dialect=request.app.state.session_engine.dialect,
+            remedy="Ask its publisher to correct the pipeline and publish it again.",
         )
         # The app supplies the ordinary YAML importer as a typed seam. Resolve
         # it before creating a session, so incomplete wiring cannot strand one.

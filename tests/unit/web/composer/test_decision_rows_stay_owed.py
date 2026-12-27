@@ -120,7 +120,7 @@ def _decided(state: CompositionState, node_id: str, user_term: str, *, accepted:
         "draft": "The model's words.",
         "event_id": "event-1" if accepted else None,
         "accepted_value": "The model's words." if accepted else None,
-        "accepted_artifact_hash": pipeline_decision_artifact_hash(node, state.nodes, user_term=user_term) if accepted else None,
+        "accepted_artifact_hash": pipeline_decision_artifact_hash(node, state, user_term=user_term) if accepted else None,
         "resolved_prompt_template_hash": None,
     }
     return state.with_node(replace(node, options={**deep_thaw(node.options), INTERPRETATION_REQUIREMENTS_KEY: [row]}))
@@ -345,7 +345,7 @@ def test_gate_without_a_decision_may_change_beside_a_decided_gate() -> None:
 
 def _facts(state: CompositionState, node_id: str, user_term: str) -> list[tuple[str, str | None, str]]:
     node = next(node for node in state.nodes if node.id == node_id)
-    return [(fact.name, fact.label, fact.value) for fact in pipeline_decision_facts(node, state.nodes, user_term=user_term)]
+    return [(fact.name, fact.label, fact.value) for fact in pipeline_decision_facts(node, state, user_term=user_term)]
 
 
 @pytest.mark.parametrize("choice", ["main", "discard"])

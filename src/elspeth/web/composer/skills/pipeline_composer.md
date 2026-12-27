@@ -1478,7 +1478,8 @@ provides the required capability.
 A field-scoped prompt-injection control proves coverage from a model node's
 declared `required_input_fields` and each query's `input_fields`. With an omitted
 declaration or `[]`, coverage is unprovable unless a dominating control scans
-`fields: all`.
+`fields: all`. Where the control takes only a list of names, declare every field
+the prompt reads and name the same fields in the control.
 
 ### Required failure retention
 

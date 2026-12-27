@@ -649,6 +649,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # The row projection inside the restore adapter itself; every site that
     # restores through state_from_record carries its own disposition here.
     "src/elspeth/web/sessions/converters.py:state_from_record.composition_payload_from_record": "restore_adapter",
+    "src/elspeth/web/sessions/converters.py:preview_stored_graph.state_from_record": "copy_structure_check",
     # The restore adapter translates failures for committed records; the caller
     # still owns checkpoint comparison or execution admission.
     "src/elspeth/web/sessions/converters.py:state_from_committed_record.state_from_record": "committed_restore_adapter",

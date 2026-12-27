@@ -975,7 +975,7 @@ files:
     Mapping[str, Any]: 5
     dict[str, Any]: 5
   src/elspeth/web/interpretation_state.py:
-    Mapping[str, Any]: 19
+    Mapping[str, Any]: 20
     boundary: 10
     dict[str, Any]: 6
   src/elspeth/web/plugin_policy/coverage.py:
@@ -1023,9 +1023,9 @@ files:
   src/elspeth/web/sessions/pipeline_review_evidence.py:
     Mapping[str, Any]: 1
   src/elspeth/web/sessions/prompt_file_approval.py:
-    Mapping[str, Any]: 3
-  src/elspeth/web/sessions/prompt_file_review.py:
     Mapping[str, Any]: 4
+  src/elspeth/web/sessions/prompt_file_review.py:
+    Mapping[str, Any]: 5
     MutableMapping[str, Any]: 1
     dict[str, object]: 3
   src/elspeth/web/sessions/proposal_authority.py:
@@ -1060,10 +1060,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 730
+  Mapping[str, Any]: 733
   Mapping[str, object]: 320
   MutableMapping[str, Any]: 9
   boundary: 68
   dict[str, Any]: 882
   dict[str, object]: 385
-  soft: 2326
+  soft: 2329

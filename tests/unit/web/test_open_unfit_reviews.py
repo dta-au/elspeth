@@ -217,7 +217,7 @@ def test_cleanup_card_shows_the_mapping_and_fields_removed_by_the_step() -> None
     after = reconcile_authoritative_reviews(approved, changed, turn_start=approved)
     [row] = _rows(after, "clean")
     assert (row["status"], row["draft"]) == ("pending", NO_LLM_TEXT_DRAFT)
-    facts = pipeline_decision_facts(after.nodes[1], after.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    facts = pipeline_decision_facts(after.nodes[1], after, user_term=RAW_HTML_CLEANUP_USER_TERM)
     assert [(fact.name, fact.label, fact.value) for fact in facts] == [
         ("select_only", None, "Yes"),
         ("mapping", "url", "address"),

@@ -442,7 +442,7 @@ def test_rewiring_an_upstream_step_names_the_review_it_reopens_on_another_node()
     options = deep_thaw(llm.options)
     for row in options[INTERPRETATION_REQUIREMENTS_KEY]:
         if row["user_term"] == PROMPT_SHIELD_USER_TERM:
-            row["accepted_artifact_hash"] = pipeline_decision_artifact_hash(llm, state.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+            row["accepted_artifact_hash"] = pipeline_decision_artifact_hash(llm, state, user_term=PROMPT_SHIELD_USER_TERM)
     state = state.with_node(replace(llm, options=options))
     assert _shield_status(state, "classify") == "resolved"
 
@@ -502,7 +502,7 @@ def _shielded_chain(consumers: int, *, prompt_rows: int) -> CompositionState:
                 "draft": "Public web content flows into the LLM.",
                 "event_id": f"evt-shield-{llm.id}",
                 "accepted_value": "Public web content flows into the LLM.",
-                "accepted_artifact_hash": pipeline_decision_artifact_hash(llm, state.nodes, user_term=PROMPT_SHIELD_USER_TERM),
+                "accepted_artifact_hash": pipeline_decision_artifact_hash(llm, state, user_term=PROMPT_SHIELD_USER_TERM),
                 "resolved_prompt_template_hash": None,
             }
         ]

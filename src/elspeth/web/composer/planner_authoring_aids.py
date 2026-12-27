@@ -1047,8 +1047,10 @@ def required_control_authoring_instruction(catalog: PolicyCatalogView, capabilit
     match capability:
         case PluginCapability.PROMPT_SHIELD:
             placement = (
-                "input control before every LLM transform input. Cover every protected prompt field; "
-                "only fields: 'all' covers a step whose required_input_fields is empty or missing."
+                "input control before every LLM transform input. Before a queue, every source and step that feeds it needs the "
+                "control; one control behind the queue covers them all. Cover every protected prompt field; "
+                "only fields: 'all' covers a step whose required_input_fields is empty or missing. "
+                "Where the control has no 'all', declare every field the prompt reads and name those fields in the control."
             )
         case PluginCapability.CONTENT_SAFETY:
             placement = (

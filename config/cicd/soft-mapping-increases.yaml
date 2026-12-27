@@ -937,3 +937,47 @@ reasons:
     count: 1
     reason: >-
       Overrides PluginContext.record_validation_error, which takes any rejected value. The sample reads no field of it.
+  - file: src/elspeth/web/sessions/converters.py
+    context: preview_stored_graph.round_trip
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Takes one column value of a composition state before its JSON encoding. Each column holds a different shape,
+      and state_from_record reads the result.
+  - file: src/elspeth/web/sessions/converters.py
+    context: preview_stored_graph.round_trip
+    position: return
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns the column value as the declared JSON codec decodes it. state_from_record reads and checks its shape.
+  - file: src/elspeth/web/sessions/prompt_file_approval.py
+    context: _require_file_only_review
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Reads the stored options of an LLM step. The plugin owns their schema; this check reads the prompt slots and
+      the review rows and passes the rest to the shared readers of the prompt review.
+  - file: src/elspeth/web/sessions/prompt_file_review.py
+    context: prompt_request_surface
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Reads the stored options of an LLM step, whose schema the plugin owns. The parts of the request leave as
+      typed PromptRequestPayload entries.
+  - file: src/elspeth/web/sessions/prompt_file_review.py
+    context: _verify_prompt_request
+    position: param:entries
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Receives a persisted JSON value and admits only a filled list of dictionaries with exactly the expected
+      text keys.

@@ -1106,7 +1106,7 @@ def _prompt_shield_findings(
     *,
     shield_available: bool | None,
 ) -> tuple[_PromptShieldFinding, ...]:
-    graph = _output_stream_graph(state.nodes)
+    graph = _output_stream_graph(state.nodes, state.sources)
     findings: list[_PromptShieldFinding] = []
     for node in state.nodes:
         if not node_has_capability(node, PluginCapability.LLM):
@@ -1255,7 +1255,7 @@ def _producer_proves_shield(producer: NodeSpec, graph: _OutputStreamGraph, visit
 
 def prompt_shield_state_for_node(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     shield_available: bool,
 ) -> str:
@@ -1274,7 +1274,7 @@ def prompt_shield_state_for_node(
 
     if not node_has_capability(node, PluginCapability.LLM):
         return "A"
-    graph = _output_stream_graph(all_nodes)
+    graph = _output_stream_graph(state.nodes, state.sources)
     if _llm_has_authorized_shield_upstream(node, graph):
         return "A"
     return "B" if shield_available else "C"
@@ -1683,7 +1683,7 @@ def materialize_state_for_execution(
     for node in state.nodes:
         materialized = _materialize_node_for_execution(
             node,
-            state.nodes,
+            state,
             operator_resolved_model=node.id in operator_resolved_model_node_ids,
         )
         materialized_nodes.append(materialized)
@@ -1714,11 +1714,11 @@ def _materialize_node_for_authoring(node: NodeSpec) -> NodeSpec:
 
 def _materialize_node_for_execution(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     operator_resolved_model: bool = False,
 ) -> NodeSpec:
-    _validate_pipeline_decision_review(node, all_nodes)
+    _validate_pipeline_decision_review(node, state)
     if node.plugin != "llm":
         return node
     model = _node_str_option(node, "model")
@@ -2469,7 +2469,7 @@ def _validate_model_choice_review(node: NodeSpec, model: str) -> None:
 
 def pipeline_decision_artifact_hash(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     user_term: str,
     graph: _OutputStreamGraph | None = None,
@@ -2491,15 +2491,15 @@ def pipeline_decision_artifact_hash(
     unknown user_terms raise rather than fall through to a permissive
     default.
 
-    ``graph`` is the stream graph of ``all_nodes``, for a caller that judges
+    ``graph`` is the stream graph of ``state``, for a caller that judges
     many steps of one draft; without it the graph is built here.
     """
 
     normalized = user_term.strip()
     if normalized == PROMPT_SHIELD_USER_TERM:
-        return _prompt_shield_artifact_hash(node, all_nodes, graph=graph)
+        return _prompt_shield_artifact_hash(node, state, graph=graph)
     if normalized == RAW_HTML_CLEANUP_USER_TERM:
-        return _raw_html_cleanup_artifact_hash(node, all_nodes)
+        return _raw_html_cleanup_artifact_hash(node, state.nodes)
     if normalized == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         return _web_scrape_http_identity_artifact_hash(node)
     if normalized == GATE_CONDITION_AUTHORED_USER_TERM:
@@ -2599,9 +2599,10 @@ def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
     return stable_hash(_web_scrape_http_identity_matter(node))
 
 
-def _prompt_shield_matter(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, graph: _OutputStreamGraph | None = None) -> _PromptShieldMatter:
+def _prompt_shield_matter(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> _PromptShieldMatter:
     """What the prompt-shield review is about; see :func:`_prompt_shield_artifact_hash`."""
-    paths = _prompt_shield_upstream_paths(node.input, _output_stream_graph(all_nodes) if graph is None else graph, frozenset())
+    stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
+    paths = _prompt_shield_upstream_paths(node.input, stream_graph, frozenset())
     sorted_paths = sorted(paths, key=lambda path: tuple((pid, plugin or "") for pid, plugin in path))
     return {
         "review_kind": "prompt_shield_recommendation",
@@ -2610,7 +2611,7 @@ def _prompt_shield_matter(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, grap
     }
 
 
-def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, graph: _OutputStreamGraph | None = None) -> str:
+def _prompt_shield_artifact_hash(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> str:
     """Material-scoped hash for the prompt-shield recommendation review.
 
     The review accepts the recommendation that an authorized prompt-injection
@@ -2630,7 +2631,7 @@ def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec], 
     review intact.
     """
 
-    return stable_hash(_prompt_shield_matter(node, all_nodes, graph=graph))
+    return stable_hash(_prompt_shield_matter(node, state, graph=graph))
 
 
 DecisionFactName = Literal[
@@ -2672,8 +2673,8 @@ class DecisionValuesMissingError(ValueError):
         self.missing = missing
 
 
-def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, user_term: str) -> tuple[DecisionFact, ...]:
-    """The values a decision binds, read from the same matter its hash is made of.
+def pipeline_decision_facts(node: NodeSpec, state: CompositionState, *, user_term: str) -> tuple[DecisionFact, ...]:
+    """The values a standing decision binds, read from the same matter its hash is made of.
 
     The card shows them and the accept route asks for them, so a card can be
     accepted only when it had every value to show. Raises
@@ -2713,7 +2714,7 @@ def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, us
             *(DecisionFact("allowed_hosts", host) for host in hosts),
         )
     if user_term == PROMPT_SHIELD_USER_TERM:
-        shield = _prompt_shield_matter(node, all_nodes)
+        shield = _prompt_shield_matter(node, state)
         steps = dict.fromkeys((step_id, plugin) for path in shield["upstream_paths"] for step_id, plugin in path)
         return (
             DecisionFact("llm_step", shield["llm_node_id"]),
@@ -2722,14 +2723,14 @@ def pipeline_decision_facts(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, us
     if user_term == RAW_HTML_CLEANUP_USER_TERM:
         try:
             validate_pipeline_decision_node_semantics(
-                node=node, all_nodes=all_nodes, user_term=user_term, draft=None, context="cleanup review"
+                node=node, all_nodes=state.nodes, user_term=user_term, draft=None, context="cleanup review"
             )
         except ValueError as exc:
             raise DecisionValuesMissingError(component_id=node.id, missing="valid cleanup mapping") from exc
         return (
             DecisionFact("select_only", "Yes" if node.options["select_only"] else "No"),
             *(DecisionFact("mapping", target, source) for source, target in sorted(node.options["mapping"].items())),
-            *(DecisionFact("removed_field", field) for field in sorted(_web_scrape_raw_fields(all_nodes))),
+            *(DecisionFact("removed_field", field) for field in sorted(_web_scrape_raw_fields(state.nodes))),
         )
     raise ValueError(f"no decision has user_term {user_term!r}")
 
@@ -2818,7 +2819,7 @@ def _raw_html_cleanup_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec
     )
 
 
-def _validate_pipeline_decision_review(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> None:
+def _validate_pipeline_decision_review(node: NodeSpec, state: CompositionState) -> None:
     requirements = _requirements(node.options)
     resolved = _resolved_requirement_for_kind(requirements, InterpretationKind.PIPELINE_DECISION)
     if resolved is None:
@@ -2831,12 +2832,12 @@ def _validate_pipeline_decision_review(node: NodeSpec, all_nodes: Sequence[NodeS
     try:
         validate_pipeline_decision_node_semantics(
             node=node,
-            all_nodes=all_nodes,
+            all_nodes=state.nodes,
             user_term=resolved["user_term"],
             draft=resolved["draft"],
             context="interpretation_state",
         )
-        expected_hash = pipeline_decision_artifact_hash(node, all_nodes, user_term=resolved["user_term"])
+        expected_hash = pipeline_decision_artifact_hash(node, state, user_term=resolved["user_term"])
     except ValueError as exc:
         raise InterpretationReviewIntegrityError(
             str(exc),
@@ -4197,7 +4198,7 @@ def _require_resolved_review_coherence(requirement: InterpretationRequirement) -
 
 def _node_review_artifact(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     kind: InterpretationKind,
     user_term: str,
@@ -4219,12 +4220,12 @@ def _node_review_artifact(
     if kind is InterpretationKind.PIPELINE_DECISION:
         validate_pipeline_decision_node_semantics(
             node=node,
-            all_nodes=all_nodes,
+            all_nodes=state.nodes,
             user_term=user_term,
             draft=None,
             context="reconcile_authoritative_reviews",
         )
-        return pipeline_decision_artifact_hash(node, all_nodes, user_term=user_term, graph=graph)
+        return pipeline_decision_artifact_hash(node, state, user_term=user_term, graph=graph)
     raise ValueError(f"review kind {kind.value!r} does not have a node artifact hash")
 
 
@@ -4329,10 +4330,10 @@ def _decision_applies(node: NodeSpec, *, user_term: str) -> bool:
     raise ValueError(f"no standing decision has user_term {user_term!r}")
 
 
-def _decision_matter_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec], *, user_term: str) -> str | None:
+def _decision_matter_hash(node: NodeSpec, state: CompositionState, *, user_term: str) -> str | None:
     """The hash of what the decision is about, or ``None`` when the step does not state it yet."""
     try:
-        return _node_review_artifact(node, all_nodes, kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term)
+        return _node_review_artifact(node, state, kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term)
     except ValueError:
         return None
 
@@ -4416,14 +4417,14 @@ def _open_decision_row(node_id: str, user_term: str) -> InterpretationRequiremen
 
 def _kept_decision_row(
     earlier: NodeSpec,
-    earlier_nodes: Sequence[NodeSpec],
+    earlier_state: CompositionState,
     row: InterpretationRequirement,
     node: NodeSpec,
-    nodes: Sequence[NodeSpec],
+    state: CompositionState,
 ) -> InterpretationRequirement:
     """The row a step keeps when a write leaves it out: as it stood for equal matter, open for changed matter."""
     user_term = row["user_term"].strip()
-    earlier_hash = _decision_matter_hash(earlier, earlier_nodes, user_term=user_term)
+    earlier_hash = _decision_matter_hash(earlier, earlier_state, user_term=user_term)
     if row["status"] == "resolved":
         _require_resolved_review_coherence(row)
         if row["accepted_artifact_hash"] != earlier_hash:
@@ -4433,17 +4434,17 @@ def _kept_decision_row(
                 component_type="transform",
                 kind=InterpretationKind.PIPELINE_DECISION,
             )
-    if earlier_hash is None or earlier_hash != _decision_matter_hash(node, nodes, user_term=user_term):
+    if earlier_hash is None or earlier_hash != _decision_matter_hash(node, state, user_term=user_term):
         return _open_decision_row(node.id, user_term)
     return row
 
 
 def _stands_as_it_was(
     node: NodeSpec,
-    nodes: Sequence[NodeSpec],
+    state: CompositionState,
     graph: _OutputStreamGraph,
     before: NodeSpec,
-    earlier_nodes: Sequence[NodeSpec],
+    earlier_state: CompositionState,
     earlier_graph: _OutputStreamGraph,
     *,
     user_term: StandingDecisionTerm,
@@ -4453,9 +4454,9 @@ def _stands_as_it_was(
         return False
     if user_term == PROMPT_SHIELD_USER_TERM:
         # Asked for every LLM step of the draft, so the graphs are built once by the caller.
-        return _prompt_shield_matter(node, nodes, graph=graph) == _prompt_shield_matter(before, earlier_nodes, graph=earlier_graph)
-    matter = _decision_matter_hash(node, nodes, user_term=user_term)
-    return matter is not None and matter == _decision_matter_hash(before, earlier_nodes, user_term=user_term)
+        return _prompt_shield_matter(node, state, graph=graph) == _prompt_shield_matter(before, earlier_state, graph=earlier_graph)
+    matter = _decision_matter_hash(node, state, user_term=user_term)
+    return matter is not None and matter == _decision_matter_hash(before, earlier_state, user_term=user_term)
 
 
 class _DecisionsLeftOut(NamedTuple):
@@ -4521,7 +4522,7 @@ def _decisions_left_out(
                     and not (user_term == PROMPT_SHIELD_USER_TERM and _llm_has_authorized_shield_upstream(node, proposed_graph))
                 ):
                     if (node.id, user_term) not in present:
-                        owe(node, _kept_decision_row(earlier_node, earlier.nodes, row, node, proposed.nodes))
+                        owe(node, _kept_decision_row(earlier_node, earlier, row, node, proposed))
                     continue
                 if user_term not in excepted:
                     excepted[user_term] = {candidate.id for candidate in earlier.nodes}
@@ -4529,7 +4530,7 @@ def _decisions_left_out(
                 excepted[user_term].discard(earlier_node.id)
         if not excepted:
             continue
-        earlier_graph = _output_stream_graph(earlier.nodes)
+        earlier_graph = _output_stream_graph(earlier.nodes, earlier.sources)
         for user_term, node_ids in excepted.items():
             still = {
                 before.id
@@ -4537,7 +4538,7 @@ def _decisions_left_out(
                 if before.id in node_ids
                 and before.id in proposed_by_id
                 and _stands_as_it_was(
-                    proposed_by_id[before.id], proposed.nodes, proposed_graph, before, earlier.nodes, earlier_graph, user_term=user_term
+                    proposed_by_id[before.id], proposed, proposed_graph, before, earlier, earlier_graph, user_term=user_term
                 )
             }
             standing[user_term] = standing[user_term] & still if user_term in standing else still
@@ -4594,8 +4595,8 @@ def _reconcile_node_options(
     proposed: NodeSpec,
     *,
     left_out_decisions: Sequence[InterpretationRequirement],
-    previous_nodes: Sequence[NodeSpec],
-    proposed_nodes: Sequence[NodeSpec],
+    previous_state: CompositionState,
+    proposed_state: CompositionState,
     proposed_graph: _OutputStreamGraph,
 ) -> Mapping[str, Any]:
     proposed_index = _validated_review_index(proposed.options)
@@ -4631,8 +4632,8 @@ def _reconcile_node_options(
             and previous is not None
             and previous_requirement is not None
             and shell["draft"] == previous_requirement["draft"]
-            and _decision_matter_hash(previous, previous_nodes, user_term=user_term)
-            != _decision_matter_hash(proposed, proposed_nodes, user_term=user_term)
+            and _decision_matter_hash(previous, previous_state, user_term=user_term)
+            != _decision_matter_hash(proposed, proposed_state, user_term=user_term)
         ):
             shell["draft"] = NO_LLM_TEXT_DRAFT
         if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
@@ -4659,7 +4660,7 @@ def _reconcile_node_options(
             # pipeline-decision guard types the same failure). The PROPOSED
             # node's derivation below stays a plain edit refusal.
             try:
-                previous_artifact = _node_review_artifact(previous, previous_nodes, kind=kind, user_term=user_term)
+                previous_artifact = _node_review_artifact(previous, previous_state, kind=kind, user_term=user_term)
             except ValueError as exc:
                 raise InterpretationReviewIntegrityError(
                     str(exc),
@@ -4675,7 +4676,7 @@ def _reconcile_node_options(
                     component_type="transform",
                     kind=kind,
                 )
-            proposed_artifact = _node_review_artifact(proposed, proposed_nodes, kind=kind, user_term=user_term)
+            proposed_artifact = _node_review_artifact(proposed, proposed_state, kind=kind, user_term=user_term)
             unchanged = proposed_artifact == previous_artifact
             if unchanged and is_server_staged_review(proposed_requirement["kind"], proposed_requirement["user_term"]):
                 unchanged = _authored_options_hash(previous) == _authored_options_hash(proposed)
@@ -4963,7 +4964,7 @@ def _unfit_review_rows(
         if not is_lower_sha256_hex(approved):
             continue
         try:
-            present = _node_review_artifact(node, state.nodes, kind=kind, user_term=row["user_term"], graph=graph)
+            present = _node_review_artifact(node, state, kind=kind, user_term=row["user_term"], graph=graph)
             pending = None if approved == present else _open_row_for_present_content(node, row, kind)
         except (KeyError, TypeError, ValueError):
             continue
@@ -5002,7 +5003,7 @@ def _unfit_reviews_by_step(state: CompositionState) -> _UnfitReviews:
     """:func:`_unfit_review_rows` of every step that has any."""
     if not any(INTERPRETATION_REQUIREMENTS_KEY in node.options for node in state.nodes):
         return {}
-    graph = _output_stream_graph(state.nodes)
+    graph = _output_stream_graph(state.nodes, state.sources)
     found = {node.id: _unfit_review_rows(node, state, graph=graph) for node in state.nodes}
     return {node_id: rows for node_id, rows in found.items() if rows}
 
@@ -5026,7 +5027,7 @@ def _with_earlier_unfit_reviews_open(proposed: CompositionState, earlier: _Unfit
     """
     if not earlier:
         return proposed
-    graph = _output_stream_graph(proposed.nodes)
+    graph = _output_stream_graph(proposed.nodes, proposed.sources)
     still_unfit: _UnfitReviews = {}
     for node in proposed.nodes:
         if node.id in earlier:
@@ -5084,7 +5085,7 @@ def reconcile_authoritative_reviews(
         )
         reconciled_sources[source_name] = _kept_unless_reconciled_differently(source, source_options)
     previous_nodes = {node.id: node for node in previous.nodes}
-    proposed_graph = _output_stream_graph(proposed.nodes)
+    proposed_graph = _output_stream_graph(proposed.nodes, proposed.sources)
     left_out = _decisions_left_out(earlier_states, proposed, proposed_graph)
     reconciled_nodes: list[NodeSpec] = []
     for node in proposed.nodes:
@@ -5092,8 +5093,8 @@ def reconcile_authoritative_reviews(
             previous_nodes[node.id] if node.id in previous_nodes else None,
             node,
             left_out_decisions=left_out.rows[node.id] if node.id in left_out.rows else (),
-            previous_nodes=previous.nodes,
-            proposed_nodes=proposed.nodes,
+            previous_state=previous,
+            proposed_state=proposed,
             proposed_graph=proposed_graph,
         )
         reconciled_nodes.append(_kept_unless_reconciled_differently(node, node_options))

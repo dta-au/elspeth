@@ -6,7 +6,11 @@ all security-oriented transforms.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from itertools import chain
+from numbers import Number
 from types import MappingProxyType
+from typing import NamedTuple
 
 from elspeth.contracts.freeze import FrozenJsonArray
 from elspeth.contracts.schema_contract import PipelineRow
@@ -31,6 +35,55 @@ def get_fields_to_scan(fields_config: str | list[str], row: PipelineRow) -> list
         return fields_config
 
 
+class ValueText(NamedTuple):
+    """The text of one row value, and what of the value was not read.
+
+    ``nested`` says that the value is an object or a list. ``unread_type`` is the
+    type of a value that is no text, or of the first value inside an object or
+    list that is neither text nor plain data.
+    """
+
+    texts: tuple[str, ...]
+    nested: bool = False
+    unread_type: str | None = None
+
+
+def value_text(value: object) -> ValueText:
+    """Collect every string in a row value, in order: a string itself, and the keys and values inside objects and lists.
+
+    Numbers, true, false and null hold no text. Anything else inside, such as
+    bytes, is reported by its type, so that the caller can say it was not read.
+    Works without recursion, so the depth of a record does not matter.
+    """
+    match value:
+        case str():
+            return ValueText((value,))
+        case Mapping() | list() | tuple():
+            pending: list[Iterable[object]] = [iter((value,))]
+        case _:
+            return ValueText((), unread_type=row_value_type_name(value))
+    texts: list[str] = []
+    unread_type: str | None = None
+    while pending:
+        for item in pending[-1]:
+            match item:
+                case str():
+                    texts.append(item)
+                case Mapping():
+                    pending.append(chain.from_iterable(item.items()))
+                    break
+                case list() | tuple():
+                    pending.append(iter(item))
+                    break
+                case None | int() | float() | Number():
+                    pass
+                case _:
+                    unread_type = unread_type or row_value_type_name(item)
+        else:
+            pending.pop()
+    return ValueText(tuple(texts), nested=True, unread_type=unread_type)
+
+
 def unscanned_field_warnings(fields_config: str | list[str], row: PipelineRow) -> list[str]:
     """Name every field that ``fields: all`` leaves unscanned, for the audit trail.
 
@@ -47,7 +100,7 @@ def unscanned_field_warnings(fields_config: str | list[str], row: PipelineRow) -
     scanned = frozenset(get_fields_to_scan(fields_config, row))
     return [
         f"field {field_name!r} not scanned: fields='all' scans only top-level string values "
-        f"(actual_type={_row_value_type_name(row[field_name])})"
+        f"(actual_type={row_value_type_name(row[field_name])})"
         for field_name in row
         if field_name not in scanned
     ]
@@ -63,7 +116,7 @@ _AUTHORED_TYPE_NAMES: dict[type, str] = {
 }
 
 
-def _row_value_type_name(value: object) -> str:
+def row_value_type_name(value: object) -> str:
     """Name a row value's type as the row's author wrote it."""
     value_type = type(value)
     if value_type in _AUTHORED_TYPE_NAMES:
