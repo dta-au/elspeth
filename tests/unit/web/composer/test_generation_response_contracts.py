@@ -213,8 +213,7 @@ def test_preview_contract_admits_declared_input_type_budget_evidence(producer_re
     raw = deep_thaw(producer_results["preview_proof"].data)
     evidence = {
         "source": "pipeline",
-        "max_declared_input_type_checks": 256,
-        "max_declared_input_type_diagnostics": 16,
+        "max_declared_input_type_checks": 10_000,
     }
     raw["proof_diagnostics"][0]["evidence_locator"] = evidence
 

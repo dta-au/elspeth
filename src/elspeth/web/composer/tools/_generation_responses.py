@@ -237,7 +237,6 @@ class ProofEvidence(_ResponseRecord):
     blob_source_count: int | None = None
     max_blob_sources: int | None = None
     max_declared_input_type_checks: int | None = None
-    max_declared_input_type_diagnostics: int | None = None
     selected_record_count: int | None = Field(default=None, ge=0)
     sample_extra_record_count: int | None = Field(default=None, ge=0)
     all_rows_inspected: bool | None = None
@@ -247,7 +246,7 @@ class ProofEvidence(_ResponseRecord):
         if self.source == "pipeline":
             pipeline_evidence_shapes = (
                 {"source", "blob_source_count", "max_blob_sources"},
-                {"source", "max_declared_input_type_checks", "max_declared_input_type_diagnostics"},
+                {"source", "max_declared_input_type_checks"},
             )
             if self.model_fields_set not in pipeline_evidence_shapes:
                 raise FrameworkBugError("Invalid pipeline proof evidence")

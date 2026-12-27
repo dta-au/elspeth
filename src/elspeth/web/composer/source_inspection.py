@@ -40,10 +40,12 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.plugins.infrastructure.config_base import validate_text_encoding
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, extend_field_resolution, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.blobs.sniff import json_layout
+from elspeth.web.composer.csv_source_sample import can_read_csv_prefix
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 
@@ -235,6 +237,17 @@ def inspect_csv_source_content(
         sample_truncated=byte_size > len(inspected),
         encoding=encoding,
     )
+
+
+def inspect_text_source_content(
+    *, content: bytes, filename: str, mime_type: str, content_hash: str | None, total_size_bytes: int
+) -> SourceInspectionFacts:
+    """Inspect blob bytes as the text source reads them: lines, whatever the file's name and type say."""
+    inspected = content[:_MAX_BYTES]
+    identity = _redacted_identity(
+        filename=filename, mime_type=mime_type, byte_size=total_size_bytes, blob_id=None, content_hash=content_hash
+    )
+    return _inspect_text(inspected, identity, (0, len(inspected)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,10 +635,23 @@ def _inspect_csv(
     if encoding is None:
         text, bom_encoding = _decode_csv_sample(sample)
     else:
+        codec = validate_text_encoding(encoding)
+        if not can_read_csv_prefix(codec, cut=sample_truncated):
+            return SourceInspectionFacts(
+                source_kind="csv",
+                redacted_identity=redacted_identity,
+                byte_range_inspected=byte_range,
+                sample_row_count=0,
+                observed_headers=None,
+                inferred_types=None,
+                url_candidates=(),
+                warnings=("The CSV header was not checked because this encoding needs the whole file.",),
+            )
         try:
-            text = sample.decode(encoding, errors="replace")
-        except LookupError as exc:
-            raise ValueError("CSV source encoding is unknown") from exc
+            text = decode_leading_text(sample, codec, complete=not sample_truncated)
+        except UnicodeDecodeError:
+            # A bad byte in a data row does not invalidate an earlier header.
+            text = decode_leading_text(sample, codec, complete=not sample_truncated, errors="replace")
         bom_encoding = None
     decode_replacements = _count_replacement_chars(text)
     stream = io.StringIO(text, newline="")
@@ -674,7 +700,7 @@ def _inspect_csv(
             observed_headers=None,
             inferred_types=None,
             url_candidates=(),
-            warnings=("csv content is empty",),
+            warnings=("The CSV header was not checked because the file continues." if sample_truncated else "csv content is empty",),
         )
 
     if skip_rows:
@@ -766,7 +792,9 @@ def _inspect_csv(
     # the blob metadata-only boundary in a warning copied to model diagnostics
     # or persisted in inspection state. Do not fabricate a
     # disambiguated key here.
-    if len(set(headers)) < len(headers):
+    # A name that the prefix cuts is not known, so it repeats none.
+    header_is_cut = columns is None and rows[0] is uncertain_tail
+    if not header_is_cut and len(set(headers)) < len(headers):
         counts = Counter(headers)
         duplicate_values = {name for name, count in counts.items() if count > 1}
         duplicate_positions = [index for index, name in enumerate(headers, start=1) if name in duplicate_values]
@@ -1399,7 +1427,7 @@ def derive_extra_column_risk(
     # against declared names verbatim. Case-folding here hid exactly the
     # mismatch this check exists to flag — the runtime never folds case.
     declared = {name for field in declared_fields if (name := _declared_field_name(field)) is not None}
-    resolved_headers = _runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
+    resolved_headers = runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
     missing = tuple(h for h in resolved_headers if h not in declared)
     return missing
 
@@ -1429,11 +1457,11 @@ def derive_required_header_mismatch_risk(
     # observed headers against declared names verbatim, exactly as the
     # source's model_validate will. Case-folding here reported "no risk" for
     # a declaration that discards 100% of rows.
-    observed = set(_runtime_resolved_observed_headers(facts, field_mapping=field_mapping))
+    observed = set(runtime_resolved_observed_headers(facts, field_mapping=field_mapping))
     return tuple(name for name in required_names if name not in observed)
 
 
-def _runtime_resolved_observed_headers(
+def runtime_resolved_observed_headers(
     facts: SourceInspectionFacts,
     *,
     field_mapping: Mapping[str, str] | None,

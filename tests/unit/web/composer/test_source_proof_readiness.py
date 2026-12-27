@@ -1642,7 +1642,7 @@ def test_malformed_claim_projection_clears_only_the_established_authoring_axis(p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing_first", [False, True])
-async def test_unavailable_source_preserves_a_verified_typed_outputs_objection(
+async def test_unavailable_source_preserves_a_verified_objection_to_another_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_first: bool
 ) -> None:
     service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings(data_dir=tmp_path))
@@ -1654,11 +1654,12 @@ async def test_unavailable_source_preserves_a_verified_typed_outputs_objection(
     state = _stage1_valid_preview_state()
     ready = replace(state.sources["source"], options={"path": path, "blob_ref": blob_id, "schema": {"mode": "observed"}})
     missing = replace(ready, on_success="missing_rows", options={**ready.options, "blob_ref": str(uuid4())})
+    ready = replace(ready, options={**ready.options, "field_mapping": {"no_such_column": "total"}})
     state = replace(
         state,
         sources={"missing": missing, "source": ready} if missing_first else {"source": ready, "missing": missing},
         outputs=(
-            replace(state.outputs[0], options={**state.outputs[0].options, "schema": {"mode": "fixed", "fields": ["amount: int"]}}),
+            state.outputs[0],
             replace(state.outputs[0], name="missing_rows"),
         ),
     )
@@ -1669,8 +1670,8 @@ async def test_unavailable_source_preserves_a_verified_typed_outputs_objection(
     async def provider(**kwargs: Any) -> Any:
         nonlocal primary_calls
         primary_calls += 1
-        assert primary_calls == 1, "Unavailable evidence must not reopen typed-output repair"
-        return _make_llm_response(content="The output declaration needs attention.")
+        assert primary_calls == 1, "Unavailable evidence must not reopen the repair of the other source"
+        return _make_llm_response(content="The column mapping needs attention.")
 
     async def review(*args: Any, **kwargs: Any) -> Any:
         phases.append(kwargs["phase"])
@@ -1683,20 +1684,14 @@ async def test_unavailable_source_preserves_a_verified_typed_outputs_objection(
     assert phases == ["end"]
     assert result.state is state
     assert result.repair_turns_used == 0
-    objections = [
-        error for error in result.runtime_preflight.errors if error.error_code == "declared_input_type_mismatch_against_source_schema"
-    ]
+    objections = [error for error in result.runtime_preflight.errors if error.error_code == "csv_source_field_resolution_error"]
     assert len(objections) == 1
-    assert objections[0].component_id == "main"
-    assert objections[0].component_type == "sink"
-    blockers = [
-        blocker
-        for blocker in result.runtime_preflight.readiness.blockers
-        if blocker.code == "declared_input_type_mismatch_against_source_schema"
-    ]
+    assert objections[0].component_id == "source"
+    assert objections[0].component_type == "source"
+    blockers = [blocker for blocker in result.runtime_preflight.readiness.blockers if blocker.code == "csv_source_field_resolution_error"]
     assert len(blockers) == 1
-    assert blockers[0].component_id == "main"
-    assert blockers[0].component_type == "sink"
+    assert blockers[0].component_id == "source"
+    assert blockers[0].component_type == "source"
     unavailable = [error for error in result.runtime_preflight.errors if error.error_code == "source_blob_unavailable"]
     assert len(unavailable) == 1
     assert unavailable[0].component_id == "source:missing"

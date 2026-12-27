@@ -17,7 +17,7 @@ import pytest
 
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.sources.csv_source import CSVSource
-from elspeth.web.composer.csv_source_sample import sample_csv_source
+from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
 from elspeth.web.composer.state import SourceSpec
 from tests.fixtures.factories import make_context
 
@@ -46,7 +46,7 @@ def _read(
     options: dict[str, Any] | None = None,
     on_validation_failure: str = "discard",
     max_rows: int = 100,
-) -> tuple[PipelineRow, ...]:
+) -> CSVSourceSample:
     return sample_csv_source(
         _source(options, on_validation_failure=on_validation_failure),
         content=prefix,
@@ -56,7 +56,7 @@ def _read(
 
 
 def _sample(prefix: bytes, **kwargs: Any) -> list[dict[str, Any]]:
-    return [row.to_dict() for row in _read(prefix, **kwargs)]
+    return [row.to_dict() for row in _read(prefix, **kwargs).rows]
 
 
 def _ids(rows: list[dict[str, Any]]) -> list[str]:
@@ -69,14 +69,16 @@ def _full_rows(rows: list[dict[str, Any]]) -> bool:
 
 def test_uncut_blob_keeps_a_final_row_without_a_terminator() -> None:
     sample = _read(b"order_id,customer,price\nO-1,ann,9\nO-2,bob,7")
-    assert [row["order_id"] for row in sample] == ["O-1", "O-2"]
+    assert [row["order_id"] for row in sample.rows] == ["O-1", "O-2"]
+    assert sample.is_every_row
 
 
 def test_cut_blob_drops_the_row_the_cut_landed_in() -> None:
     full = (_HEADER + "O-1,ann,9\nO-2,bob,7\nO-3,cyd,5\n").encode()
     cut = full.index(b"O-3,cyd") + len(b"O-3,c")  # inside the third data row
     sample = _read(full[:cut], total=len(full))
-    assert [row["order_id"] for row in sample] == ["O-1", "O-2"]
+    assert [row["order_id"] for row in sample.rows] == ["O-1", "O-2"]
+    assert not sample.is_every_row
 
 
 def test_a_cut_in_the_last_field_drops_the_row_although_its_width_is_right() -> None:
@@ -88,7 +90,8 @@ def test_a_cut_in_the_last_field_drops_the_row_although_its_width_is_right() -> 
 def test_cut_on_a_record_boundary_keeps_every_complete_row() -> None:
     full = (_HEADER + "O-1,ann,9\nO-2,bob,7\nO-3,cyd,5\n").encode()
     sample = _read(full[: full.index(b"O-3,cyd")], total=len(full))  # exactly after the second row's terminator
-    assert [row["order_id"] for row in sample] == ["O-1", "O-2"]
+    assert [row["order_id"] for row in sample.rows] == ["O-1", "O-2"]
+    assert not sample.is_every_row
 
 
 def test_cut_blob_whose_only_data_row_is_cut_yields_no_rows() -> None:
@@ -155,12 +158,12 @@ def test_no_other_encoding_reads_a_cut_file_differently() -> None:
             whole = _read(full, options={"encoding": encoding})
         except (LookupError, UnicodeError):
             continue
-        if len(whole) != 2:
+        if len(whole.rows) != 2:
             continue
         tried += 1
         for cut in range(1, len(full)):
-            rows = _read(full[:cut], total=len(full), options={"encoding": encoding})
-            assert [row.to_dict() for row in rows] == [row.to_dict() for row in whole][: len(rows)], (encoding, cut)
+            rows = _read(full[:cut], total=len(full), options={"encoding": encoding}).rows
+            assert [row.to_dict() for row in rows] == [row.to_dict() for row in whole.rows][: len(rows)], (encoding, cut)
         # The last cut takes only the end of the second row: the first one is complete and has to be there.
         assert len(rows) == 1, encoding
     assert tried > 80
@@ -176,24 +179,28 @@ def _can_encode(character: str, encoding: str) -> bool:
 
 def test_a_row_with_too_few_or_too_many_cells_is_dropped_as_in_the_run() -> None:
     sample = _read(b"order_id,customer,price\nO-1,ann\nO-2,bob,7\nO-3,cyd,5,x\n")
-    assert [row["order_id"] for row in sample] == ["O-2"]
+    assert [row["order_id"] for row in sample.rows] == ["O-2"]
+    assert sample.is_every_row
 
 
 def test_a_rejected_row_that_goes_to_an_output_is_a_row_beyond_the_sample() -> None:
     sample = _read(b"order_id,customer,price\nO-1,ann\nO-2,bob,7\n", on_validation_failure="rejected")
-    assert [row["order_id"] for row in sample] == ["O-2"]
+    assert [row["order_id"] for row in sample.rows] == ["O-2"]
+    assert not sample.is_every_row
 
 
 def test_max_rows_bound_still_holds() -> None:
     body = "".join(f"O-{i},n,9\n" for i in range(300))
     sample = _read((_HEADER + body).encode(), max_rows=100)
-    assert len(sample) == 100
+    assert len(sample.rows) == 100
+    assert not sample.is_every_row
 
 
 def test_a_file_of_exactly_the_row_bound_is_read_to_its_end() -> None:
     body = "".join(f"O-{i},n,9\n" for i in range(100))
     sample = _read((_HEADER + body).encode(), max_rows=100)
-    assert len(sample) == 100
+    assert len(sample.rows) == 100
+    assert sample.is_every_row
 
 
 def test_no_more_than_the_byte_bound_is_read_of_longer_content() -> None:
@@ -214,7 +221,7 @@ def test_no_cut_offset_ever_yields_a_partial_row(cut: int) -> None:
 
 
 def test_rows_answer_to_the_runtime_name_and_to_the_header() -> None:
-    (row,) = _read(b"id,Order Status\n1,ok\n")
+    (row,) = _read(b"id,Order Status\n1,ok\n").rows
     assert type(row) is PipelineRow
     assert row["order_status"] == row["Order Status"] == "ok"
 
@@ -245,7 +252,8 @@ def test_the_sample_of_a_whole_file_is_what_the_source_loads(tmp_path: Path, con
     loaded = [row.to_pipeline_row() for row in source.load(context) if not row.is_quarantined]
 
     sample = _read(content, options=options)
-    assert [(row.to_dict(), row.contract) for row in sample] == [(row.to_dict(), row.contract) for row in loaded]
+    assert [(row.to_dict(), row.contract) for row in sample.rows] == [(row.to_dict(), row.contract) for row in loaded]
+    assert sample.is_every_row
 
 
 @pytest.mark.parametrize(
@@ -258,4 +266,4 @@ def test_the_sample_of_a_whole_file_is_what_the_source_loads(tmp_path: Path, con
     ],
 )
 def test_a_source_that_cannot_read_the_file_gives_no_rows(content: bytes, options: dict[str, Any]) -> None:
-    assert _read(content, options=options) == ()
+    assert _read(content, options=options) == CSVSourceSample(rows=(), is_every_row=False)

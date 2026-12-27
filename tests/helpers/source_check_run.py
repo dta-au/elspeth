@@ -97,11 +97,13 @@ async def validate_and_run(
     nodes: tuple[NodeSpec, ...] = (),
     output_names: tuple[str, ...] = ("rows",),
     output_schema: Mapping[str, Any] | None = None,
+    output_schemas: Mapping[str, Mapping[str, Any]] | None = None,
     on_validation_failure: str = "discard",
     upload: bool = False,
 ) -> SourceRunOutcome:
     """Bind ``content`` to a source that feeds the connection ``rows``, and follow the pipeline to the end of its run.
 
+    ``output_schemas`` names the outputs whose schema differs from ``output_schema``.
     With ``upload`` the file goes through the upload route, which must store it as ``mime_type``.
     """
     app = create_app(settings=_settings(tmp_path))
@@ -158,7 +160,10 @@ async def validate_and_run(
             sources=sources,
             nodes=nodes,
             edges=(),
-            outputs=tuple(_output(name, output_dir / f"{name}.csv", output_schema or {"mode": "observed"}) for name in output_names),
+            outputs=tuple(
+                _output(name, output_dir / f"{name}.csv", (output_schemas or {}).get(name, output_schema or {"mode": "observed"}))
+                for name in output_names
+            ),
             metadata=PipelineMetadata(name="Source check against its run"),
             version=1,
         )

@@ -910,6 +910,17 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   decision for you, the next step of that kind waits for your decision, also in
   a later message and under another name. The same holds when it removes a
   prompt shield that had settled the decision.
+- CSV preview reads IDNA files and skips the header check when the sample is too short to decode the column names.
+- A CSV file with a batch step that needs numbers is refused only when no row can get through the pipeline. Before, one
+  path to the step was enough, also when no row took it.
+- The same holds for a step or output that declares a number for a column that arrives as text.
+- A text source over a `.csv` or `.json` file is no longer refused for the columns or records of that file, for example a
+  repeated header, and gets no notices about them.
+- A `field_mapping` that names no column of the CSV header that the check read is refused before the run. Before, the
+  run started and failed.
+- A pipeline over a CSV file is no longer refused because its steps and outputs declare more than 256 field types.
+- The check of a CSV file reads a quoted first column name after a byte order mark as the run does, and no longer takes
+  a column name that it saw only in part for a repeated one.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

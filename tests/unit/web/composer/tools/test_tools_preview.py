@@ -4352,8 +4352,8 @@ class TestPreviewProofStep:
             assert mismatch[0]["evidence_locator"]["observed_type"] == "str"
             assert result.data["preview_is_valid"] is False
 
-    def test_observed_csv_declared_input_proof_is_request_bounded(self) -> None:
-        """Wide schemas stop at a request-wide work/result bound and fail closed."""
+    def test_a_wide_schema_is_refused_with_a_short_list(self) -> None:
+        """Every declared field counts for the verdict; the answer lists sixteen and says how many more there are."""
         from sqlalchemy import update
 
         from elspeth.web.blobs.service import content_hash as _content_hash
@@ -4396,18 +4396,17 @@ class TestPreviewProofStep:
 
         diagnostics = result.data["proof_diagnostics"]
         mismatches = [item for item in diagnostics if item["code"] == "declared_input_type_mismatch_against_source_schema"]
-        budget_failures = [item for item in diagnostics if item["code"] == "source_inspection_failed"]
-        assert len(mismatches) == 16
-        assert len(budget_failures) == 1
-        assert budget_failures[0]["evidence_locator"]["max_declared_input_type_checks"] == 256
-        assert budget_failures[0]["evidence_locator"]["max_declared_input_type_diagnostics"] == 16
+        assert [item["severity"] for item in mismatches] == ["blocking"] * 16
+        assert ["not listed" in item["message"] for item in mismatches] == [False] * 15 + [True]
+        assert mismatches[-1]["message"].endswith(" Further findings of this kind, not listed: 284.")
+        assert not [item for item in diagnostics if item["code"] == "source_inspection_failed"]
         assert result.data["preview_is_valid"] is False
 
         from elspeth.web.composer.discovery_response import admit_discovery_result
 
         admitted = admit_discovery_result("preview_pipeline", result).to_dict()
-        admitted_budget_failures = [item for item in admitted["data"]["proof_diagnostics"] if item["code"] == "source_inspection_failed"]
-        assert admitted_budget_failures[0]["evidence_locator"] == budget_failures[0]["evidence_locator"]
+        admitted_messages = [item["message"] for item in admitted["data"]["proof_diagnostics"]]
+        assert mismatches[-1]["message"] in admitted_messages
 
     def test_observed_csv_str_input_declaration_does_not_block(self) -> None:
         """str/any declarations match what an observed CSV actually delivers."""
