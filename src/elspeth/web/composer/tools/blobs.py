@@ -2949,7 +2949,7 @@ def _execute_get_blob_content(
     if len(data) > ATTACHMENT_CONTENT_MAX_BYTES:
         return _failure_result(
             state,
-            f"The attachment is {len(data)} bytes, over the {ATTACHMENT_CONTENT_MAX_BYTES}-byte limit for returned "
+            f"The attachment is {blob['size_bytes']} bytes, over the {ATTACHMENT_CONTENT_MAX_BYTES}-byte limit for returned "
             "attachments; no content was returned. For tabular structure, use inspect_source.",
             error_code="blob_content_size_limit",
         )
@@ -3119,7 +3119,7 @@ def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: Com
     if len(data) > READ_ATTACHMENT_MAX_UTF8_BYTES:
         return _failure_result(
             state,
-            f"The attachment is {len(data)} bytes, over the {READ_ATTACHMENT_MAX_UTF8_BYTES}-byte limit for returned "
+            f"The attachment is {blob['size_bytes']} bytes, over the {READ_ATTACHMENT_MAX_UTF8_BYTES}-byte limit for returned "
             "attachments, so neither read_attachment nor get_blob_content can return it. For tabular structure, "
             "use inspect_source.",
         )

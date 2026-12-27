@@ -2823,8 +2823,10 @@ class TestGetBlobContentGuards:
         monkeypatch.setattr(LockedBlobContent, "read_verified", bounded_read)
         self._replace_content("x" * (ATTACHMENT_CONTENT_MAX_BYTES + 2))
 
-        assert not self._get_whole_content("get_blob_content").success
-        assert not self._get_whole_content("read_attachment").success
+        for tool in ("get_blob_content", "read_attachment"):
+            refused = self._get_whole_content(tool)
+            assert not refused.success, tool
+            assert f"The attachment is {ATTACHMENT_CONTENT_MAX_BYTES + 2} bytes" in refused.validation.errors[0].message, tool
         assert retained == [ATTACHMENT_CONTENT_MAX_BYTES + 1, READ_ATTACHMENT_MAX_UTF8_BYTES + 1]
 
     def test_attachment_size_limit_is_declared_as_a_number(self) -> None:

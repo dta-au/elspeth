@@ -413,10 +413,10 @@ class TestTakeoverDuringBlobMutation:
         pending = _reserve_output_blob(blob_service, execute_context, run_id)
         storage = Path(pending.storage_path)
         storage.write_bytes(b"result\n")
-        original_read_bytes = Path.read_bytes
+        original_read = blob_service_module._read_size_probe
         successor: SessionOperationContext | None = None
 
-        def takeover_then_read(path: Path) -> bytes:
+        def takeover_then_read(path: Path, expected_size: int) -> bytes:
             nonlocal successor
             if successor is None and path == storage:
                 successor = seed_live_operation_context(
@@ -425,9 +425,9 @@ class TestTakeoverDuringBlobMutation:
                     operation_kind=SessionOperationKind.EXECUTE,
                     owner_instance_id="successor",
                 )
-            return original_read_bytes(path)
+            return original_read(path, expected_size)
 
-        monkeypatch.setattr(Path, "read_bytes", takeover_then_read)
+        monkeypatch.setattr(blob_service_module, "_read_size_probe", takeover_then_read)
 
         with pytest.raises(SessionOperationFenceLost):
             await blob_service.finalize_run_output_blobs(

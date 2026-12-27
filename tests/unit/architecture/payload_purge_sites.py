@@ -981,6 +981,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_existing_identity", "route", "_verify_bound_files(root / SHARE_NAMESPACE, shares.identity, pending=False, read_only=True)"),
         ("component_digest", "filesystem", "path.open('rb')"),
     ),
+    "web/composer/tutorial_service.py": (("_read_audited_artifact_bytes", "filesystem", "resolved.open('rb')"),),
     "web/enroll.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning.provision_payload_root"),
         ("", "import", "elspeth.core.payload_ledger.provisioning.provision_share_root"),
@@ -2116,6 +2117,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     # Session custody paths and file operations.
     "web/blobs/service.py": (
+        ("_read_size_probe", "filesystem", "path.open('rb')"),
         (
             "inline_custody_storage_path",
             "session root",
