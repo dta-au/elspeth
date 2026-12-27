@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8c4d47b3cdaef4ef"
+    source_file_hash: str | None = "sha256:fd66cefaefccc2fc"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -550,6 +550,9 @@ class LLMSource(BaseSource):
                 destination=self._on_validation_failure,
                 source_row_index=0,
             )
+        # This was the only answer. Resume needs a contract even when no row was accepted.
+        if self._contract_builder is not None:
+            self.set_schema_contract(self._contract_builder.contract.with_locked())
 
     def _trace_success(
         self,

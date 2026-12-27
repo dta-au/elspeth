@@ -20,12 +20,18 @@ from sqlalchemy import create_engine, text
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.sink_effects import RestrictedSinkEffectContext, SinkEffectCommitResult, SinkEffectPlan
 from elspeth.contracts.source_end import SourceReading
+from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.engine.orchestrator import source_replay
 from elspeth.plugins.sinks.json_sink import JSONSink
+from elspeth.plugins.sources.llm import LLMSource
+from elspeth.plugins.transforms.llm.provider import FinishReason, LLMQueryResult
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.schemas import _check_status_accounting_invariant
+from tests.fixtures.landscape import expire_lease, expire_sink_effect_lease
+from tests.unit.plugins.sources.llm.conftest import FakeProvider
 
 _ROWS = [f"{number},name{number},x\n" for number in range(1, 41)]
 _CSV = "id,name,v\n" + "".join(_ROWS)
@@ -211,14 +217,9 @@ def test_the_other_source_is_read_and_the_run_is_partial(tmp_path: Path, order: 
     assert dict(_query(tmp_path, "SELECT source_name, lifecycle_state FROM run_sources")) == {"cut": "cut_short", "whole": "exhausted"}
 
 
-@pytest.mark.parametrize(
-    ("content", "state", "exit_code"),
-    [(b"", "exhausted", 0), (b"id,na\xffme\n1,a\n", "cut_short", 1), (b"id,id\n1,a\n", "cut_short", 1)],
-    ids=["empty", "damaged header", "duplicate header"],
-)
-def test_resume_after_a_failed_write_keeps_rows_from_the_other_source(tmp_path: Path, content: bytes, state: str, exit_code: int) -> None:
+def _resume_settings(tmp_path: Path, name: str, first: dict[str, Any]) -> Path:
     sources = {
-        "empty_or_cut": _source(tmp_path, "empty_or_cut", "csv", content, {}),
+        name: first,
         "whole": _source(tmp_path, "whole", "csv", b"id\n1\n2\n3\n", {}) | {"on_success": "step"},
     }
     step = {
@@ -229,7 +230,16 @@ def test_resume_after_a_failed_write_keeps_rows_from_the_other_source(tmp_path: 
         "on_error": "discard",
         "options": {"schema": {"mode": "observed"}},
     }
-    settings = _settings(tmp_path, sources, transforms=[step])
+    return _settings(tmp_path, sources, transforms=[step])
+
+
+@pytest.mark.parametrize(
+    ("content", "state", "exit_code"),
+    [(b"", "exhausted", 0), (b"id,na\xffme\n1,a\n", "cut_short", 1), (b"id,id\n1,a\n", "cut_short", 1)],
+    ids=["empty", "damaged header", "duplicate header"],
+)
+def test_resume_after_a_failed_write_keeps_rows_from_the_other_source(tmp_path: Path, content: bytes, state: str, exit_code: int) -> None:
+    settings = _resume_settings(tmp_path, "empty_or_cut", _source(tmp_path, "empty_or_cut", "csv", content, {}))
     with patch.object(JSONSink, "commit_effect", side_effect=OSError("output unavailable")) as write:
         failed = _run(settings)
 
@@ -241,6 +251,59 @@ def test_resume_after_a_failed_write_keeps_rows_from_the_other_source(tmp_path: 
 
     assert resumed.exit_code == exit_code, resumed.output
     assert sorted(row["id"] for row in _rows(tmp_path)) == ["1", "2", "3"]
+    assert _query(tmp_path, "SELECT status FROM runs") == [("completed_with_failures" if exit_code else "completed",)]
+
+
+@pytest.mark.parametrize(("rejects", "exit_code"), [("discard", 0), ("quarantine", 1)])
+def test_resume_after_a_failed_write_keeps_csv_rows_when_the_llm_answer_was_refused(tmp_path: Path, rejects: str, exit_code: int) -> None:
+    options = LLMSource.probe_config() | {
+        "prompt_template": "Return a score.",
+        "output_fields": [{"suffix": "score", "type": "integer"}],
+        "on_validation_failure": rejects,
+    }
+    settings = _resume_settings(tmp_path, "candidate", {"plugin": "llm", "on_success": "out", "options": options})
+    provider = FakeProvider(
+        LLMQueryResult(
+            content='{"score": "bad"}',
+            usage=TokenUsage.known(prompt_tokens=7, completion_tokens=3),
+            model="served-model",
+            finish_reason=FinishReason.STOP,
+        )
+    )
+    commit = JSONSink.commit_effect
+    attempts = 0
+
+    def fail_output(sink: JSONSink, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
+        nonlocal attempts
+        if plan.target == (tmp_path / "out.jsonl").as_uri():
+            attempts += 1
+            raise OSError("output unavailable")
+        return commit(sink, plan, ctx)
+
+    with patch.object(LLMSource, "_create_provider", return_value=provider):
+        with patch.object(JSONSink, "commit_effect", fail_output):
+            failed = _run(settings)
+
+        assert attempts == 1 and failed.exit_code != 0, failed.output
+        assert provider.calls == 1
+        assert _rows(tmp_path) == []
+        ((run_id, status),) = _query(tmp_path, "SELECT run_id, status FROM runs")
+        assert status == "failed"
+        assert dict(_query(tmp_path, "SELECT source_name, lifecycle_state FROM run_sources")) == {
+            "candidate": "exhausted",
+            "whole": "exhausted",
+        }
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False) as db:
+            for (effect_id,) in _query(tmp_path, "SELECT effect_id FROM sink_effects WHERE lease_owner IS NOT NULL"):
+                expire_sink_effect_lease(db.engine, effect_id)
+            for (item_id,) in _query(tmp_path, "SELECT work_item_id FROM token_work_items WHERE status = 'leased'"):
+                expire_lease(db.engine, item_id)
+        resumed = CliRunner().invoke(app, ["--no-dotenv", "resume", run_id, "--settings", str(settings), "--execute"])
+
+    assert resumed.exit_code == exit_code, resumed.output
+    assert provider.calls == 1
+    assert sorted(_rows(tmp_path), key=lambda row: row["id"]) == [{"id": "1"}, {"id": "2"}, {"id": "3"}]
+    assert len(_rows(tmp_path, "quarantine")) == (1 if rejects == "quarantine" else 0)
     assert _query(tmp_path, "SELECT status FROM runs") == [("completed_with_failures" if exit_code else "completed",)]
 
 
