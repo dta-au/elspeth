@@ -311,7 +311,7 @@ def test_empty_patch_still_refuses_corrupt_authoritative_review(surface: Surface
     assert not result.success
     assert result.updated_state is original
     assert result.validation.errors[0].error_code == "review_reconciliation_failed"
-    assert "hash drifted" in result.validation.errors[0].message
+    assert "on transform 'enrich' has a hash that does not match the accepted model" in result.validation.errors[0].message
     assert not tool_result_mutated_composition_state(version_before=original.version, result=result)
 
 

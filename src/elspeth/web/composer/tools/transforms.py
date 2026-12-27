@@ -8,7 +8,7 @@ from dataclasses import replace
 from hashlib import sha256
 from typing import Annotated, Any, Final, Literal, TypedDict, cast
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictFloat, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode
@@ -95,8 +95,6 @@ from elspeth.web.composer.tools._common import (
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
 from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
 from elspeth.web.composer.tools.blobs import (
-    PROMPT_UNCHANGED_NODE_IDS_KEY,
-    PROMPT_UNCHANGED_NOTE_KEY,
     _file_inject_node_option_error,
     _llm_authored_inline_prompt_surface_error,
     _prompt_and_reviews_unchanged,
@@ -213,6 +211,13 @@ class _SetMetadataArgumentsModel(BaseModel):
     patch: _SetMetadataPatchModel
 
     model_config = ConfigDict(extra="forbid")
+
+
+class _NodeNotesPayload(TypedDict, total=False):
+    server_owned_metadata_note: str
+    superseded_review_ids: list[str]
+    prompt_unchanged_node_ids: list[str]
+    prompt_unchanged_note: str
 
 
 class _TransformPolicyCapabilityPayload(TypedDict):
@@ -1116,7 +1121,7 @@ def _execute_upsert_node(
     affected = _node_affected_ids(new_state, node_id)
 
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo)
-    data: dict[str, JsonValue] = {}
+    data: _NodeNotesPayload = {}
     if echo_note is not None:
         data["server_owned_metadata_note"] = echo_note
     if replacement is not None and replacement.superseded_review_ids:
@@ -1126,8 +1131,7 @@ def _execute_upsert_node(
     if resent_prompt is not None:
         reconciled_node = next(candidate for candidate in new_state.nodes if candidate.id == node_id)
         if _prompt_and_reviews_unchanged(resent_prompt, reconciled_node):
-            data[PROMPT_UNCHANGED_NODE_IDS_KEY] = [node_id]
-            data[PROMPT_UNCHANGED_NOTE_KEY] = PROMPT_UNCHANGED_NOTE
+            data.update(_NodeNotesPayload(prompt_unchanged_node_ids=[node_id], prompt_unchanged_note=PROMPT_UNCHANGED_NOTE))
     return _mutation_result(new_state, affected, data=data or None)
 
 
@@ -2544,7 +2548,7 @@ def _apply_guarded_node_option_patch(
             rejected_component=None,
         )
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo)
-    data: dict[str, JsonValue] = {}
+    data: _NodeNotesPayload = {}
     if echo_note is not None:
         data["server_owned_metadata_note"] = echo_note
     if replacement is not None and replacement.superseded_review_ids:
@@ -2552,8 +2556,7 @@ def _apply_guarded_node_option_patch(
         # the user which definitions no longer apply.
         data["superseded_review_ids"] = list(replacement.superseded_review_ids)
     if kept_patch is not None and _prompt_and_reviews_unchanged(current, reconciled_node):
-        data[PROMPT_UNCHANGED_NODE_IDS_KEY] = [node_id]
-        data[PROMPT_UNCHANGED_NOTE_KEY] = PROMPT_UNCHANGED_NOTE
+        data.update(_NodeNotesPayload(prompt_unchanged_node_ids=[node_id], prompt_unchanged_note=PROMPT_UNCHANGED_NOTE))
     return _mutation_result(new_state, (node_id,), data=data or None)
 
 

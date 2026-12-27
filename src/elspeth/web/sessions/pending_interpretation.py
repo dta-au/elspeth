@@ -39,7 +39,6 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
-    STANDING_PIPELINE_DECISION_USER_TERMS,
     DecisionValuesMissingError,
     InterpretationRequirement,
     approved_prompt_artifact_hash_from_options,
@@ -328,8 +327,6 @@ def _pipeline_decision_artifact_hash_from_state_record(
 
 def _require_decision_values(stored: StoredDraft, *, affected_node_id: str, user_term: str) -> None:
     """Refuse to accept a decision whose card had not every value to show."""
-    if user_term not in STANDING_PIPELINE_DECISION_USER_TERMS:
-        return
     target, state = _find_node_spec_from_state_record(
         stored,
         affected_node_id=affected_node_id,

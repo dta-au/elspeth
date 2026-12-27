@@ -716,7 +716,11 @@ class PipelineMetadata:
         return cls(
             name=_restore_metadata_name(d["name"]),
             description=_restore_text(d["description"], "metadata.description"),
-            owed_decisions=_restore_owed_decisions(d) if "owed_decisions" in d else {},
+            owed_decisions=_restore_owed_decisions(
+                _restore_object(d["owed_decisions"], "metadata.owed_decisions", allowed_fields=set(STANDING_DECISION_TERMS))
+            )
+            if "owed_decisions" in d
+            else {},
         )
 
 
@@ -736,9 +740,8 @@ class CompositionMetadataNameError(CompositionRestoreError):
     """A saved pipeline name is not text."""
 
 
-def _restore_owed_decisions(metadata: CompositionObjectPayload) -> dict[StandingDecisionTerm, tuple[str, ...]]:
+def _restore_owed_decisions(stored: CompositionObjectPayload) -> dict[StandingDecisionTerm, tuple[str, ...]]:
     """Restore the note; the writer leaves the key out when there is nothing to note."""
-    stored = _restore_object(metadata["owed_decisions"], "metadata.owed_decisions", allowed_fields=set(STANDING_DECISION_TERMS))
     if not stored:
         raise CompositionRestoreError("metadata.owed_decisions must name a decision")
     return {

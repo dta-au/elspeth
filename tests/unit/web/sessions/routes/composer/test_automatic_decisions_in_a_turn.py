@@ -28,6 +28,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from tests.helpers.composer_operations import current_head_state_id, message_body, recompose_body, running_operation_async
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
 from tests.unit.web.composer.test_row_union_authority_hashing import _node as _row_union
 from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draft import (
@@ -606,8 +607,8 @@ def _calls_that_drop_the_draft() -> list[str]:
     """The callers of a surfacer that do not take what it returns."""
     root = Path(prompt_file_review.__file__).parents[1]
     found = []
-    for path in sorted(root.rglob("*.py")):
-        for statement in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for parsed in iter_gate_sources(root):
+        for statement in ast.walk(parsed.tree):
             if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Await)):
                 continue
             call = statement.value.value
@@ -615,7 +616,7 @@ def _calls_that_drop_the_draft() -> list[str]:
                 continue
             name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id if isinstance(call.func, ast.Name) else ""
             if name in SURFACERS:
-                found.append(f"{path.relative_to(root)}:{name}")
+                found.append(f"{parsed.path.relative_to(root)}:{name}")
     return found
 
 

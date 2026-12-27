@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import select
+from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import ASK, RENAME, VAGUE, _message, _stop_asking
 from tests.unit.web.sessions.routes.composer.test_block_outlasts_an_automatic_decision import (
     CASES,
@@ -231,8 +232,8 @@ def _writers_of_a_draft() -> Counter[tuple[str, str, str]]:
                     found[(file, inside, name)] += 1
             _walk(child, file, inside)
 
-    for path in sorted(root.rglob("*.py")):
-        _walk(ast.parse(path.read_text(encoding="utf-8")), path.relative_to(root).as_posix(), "")
+    for parsed in iter_gate_sources(root):
+        _walk(parsed.tree, parsed.path.relative_to(root).as_posix(), "")
     return found
 
 

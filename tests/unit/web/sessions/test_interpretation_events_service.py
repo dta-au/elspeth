@@ -3804,31 +3804,33 @@ async def test_create_pending_pipeline_decision_is_idempotent_across_state_versi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("damaged", ["output", "step"])
-async def test_a_decision_about_a_draft_that_cannot_be_read_fails_that_call_only(service, damaged: str) -> None:
+async def test_a_decision_about_a_draft_that_cannot_be_read_fails_that_call_only(service: SessionServiceImpl, damaged: str) -> None:
     session_id = uuid4()
     with service._engine.begin() as conn:
         _insert_session(conn, str(session_id))
     node = _pipeline_decision_review_node(node_id="drop_raw_html")
     output = {"name": "clean_rows", "plugin": "json", "options": {"schema": {"mode": "observed"}}, "on_write_failure": "discard"}
 
-    async def ask(nodes: list[dict], outputs: list[dict]) -> Any:
+    async def ask(nodes: list[dict[str, Any]], outputs: list[dict[str, Any]]) -> PendingInterpretationCreationResult:
         draft = CompositionStateData(
             source=None, nodes=nodes, outputs=outputs, metadata_={"name": "Phase 5b Test", "description": ""}, is_valid=True
         )
         state = await _save_composition_state(service, session_id, draft, provenance="tool_call")
-        return await service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=state.id,
-            affected_node_id="drop_raw_html",
-            tool_call_id="call_decision",
-            user_term="drop_raw_html_fields",
-            kind=InterpretationKind.PIPELINE_DECISION,
-            llm_draft="Drop the scraped raw HTML and fingerprint fields before saving the JSON output.",
-            model_identifier="anthropic/claude-opus-4-7",
-            model_version="2026-05-01",
-            provider="anthropic",
-            composer_skill_hash="a" * 64,
-        )
+        async with _compose_operation(service, session_id) as context:
+            return await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=state.id,
+                affected_node_id="drop_raw_html",
+                tool_call_id="call_decision",
+                user_term="drop_raw_html_fields",
+                kind=InterpretationKind.PIPELINE_DECISION,
+                llm_draft="Drop the scraped raw HTML and fingerprint fields before saving the JSON output.",
+                model_identifier="anthropic/claude-opus-4-7",
+                model_version="2026-05-01",
+                provider="anthropic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
 
     without = {"output": "on_write_failure", "step": "node_type"}[damaged]
     kept = {key: value for key, value in (output if damaged == "output" else node).items() if key != without}
@@ -3836,8 +3838,9 @@ async def test_a_decision_about_a_draft_that_cannot_be_read_fails_that_call_only
         await ask([node] if damaged == "output" else [kept], [kept] if damaged == "output" else [output])
 
     assert await service.list_interpretation_events(session_id, status="all") == []
-    event = await ask([node], [output])
-    assert [row.id for row in await service.list_interpretation_events(session_id, status="all")] == [event.id]
+    created = await ask([node], [output])
+    assert created.produced_state is None
+    assert [row.id for row in await service.list_interpretation_events(session_id, status="all")] == [created.event.id]
 
 
 @pytest.mark.asyncio

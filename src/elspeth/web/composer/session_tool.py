@@ -388,7 +388,11 @@ class SessionToolOwner:
             )
 
         if held.state_id != current_state_id:
-            result = replace(result, updated_state=held.state, validation=held.state.validate())
+            result = replace(
+                result,
+                updated_state=held.state,
+                validation=held.state.validate() if result.success else result.validation,
+            )
         result = normalize_tool_result_validation(result, policy_catalog)
 
         # Prepare the reply before recording the completed operation. The

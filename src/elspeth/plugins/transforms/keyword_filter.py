@@ -7,7 +7,7 @@ from pydantic import Field, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import TransformErrorReason, TransformSuccessReason
+from elspeth.contracts.errors import TransformSuccessReason
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -230,7 +230,7 @@ class KeywordFilter(BaseTransform):
     name = "keyword_filter"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9432ded7bf249f7c"
+    source_file_hash: str | None = "sha256:bf268fe9f9ffb907"
     config_model = KeywordFilterConfig
     usage_when_to_use: str = (
         "Use for regex content screening when a pattern match must return an error for the node's "
@@ -397,19 +397,29 @@ class KeywordFilter(BaseTransform):
             match = compiled_pattern.search(text)
             if match is None:
                 continue
-            reason: TransformErrorReason = {
-                "reason": "blocked_content",
-                "field": field_name,
-                "matched_pattern": pattern_str,
-                "match_length": match.end() - match.start(),
-            }
-            if nested:
-                # A position counts from the start of a field's own text, which an object or list has not.
-                reason["message"] = "The match is in a key or text inside the object or list this field holds"
-            else:
-                reason["match_position"] = match.start()
-                reason["field_length"] = len(text)
-            return TransformResult.error(reason, retryable=False)
+            # Patterns are capped at _MAX_PATTERN_LENGTH at admission. In whole-row
+            # mode the field label comes from the row, so bound it for evidence only.
+            label = field_name if len(field_name) <= 200 else "<invalid-field>"
+            # Only a plain text field has a single start position.
+            return TransformResult.error(
+                {
+                    "reason": "blocked_content",
+                    "field": label,
+                    "matched_pattern": pattern_str,
+                    "match_length": match.end() - match.start(),
+                    "message": "The match is in a key or text inside the object or list this field holds",
+                }
+                if nested
+                else {
+                    "reason": "blocked_content",
+                    "field": label,
+                    "matched_pattern": pattern_str,
+                    "match_length": match.end() - match.start(),
+                    "match_position": match.start(),
+                    "field_length": len(text),
+                },
+                retryable=False,
+            )
         return None
 
     def _passed(self, row: PipelineRow, warnings: list[str]) -> TransformResult:
