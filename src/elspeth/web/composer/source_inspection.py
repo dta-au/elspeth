@@ -347,10 +347,7 @@ def inspect_json_source_content(
     warnings: list[str] = []
     records: list[Any] = []
     try:
-        if leading_records and kind == "json":
-            text = decode_leading_text(sample, config.encoding, complete=complete)
-        else:
-            text = sample.decode(decoding_codec(config.encoding), errors="surrogateescape" if kind == "jsonl" else "strict")
+        text = decode_leading_text(sample, config.encoding, complete=complete, errors="surrogateescape" if kind == "jsonl" else "strict")
     except LookupError as exc:
         # Registry-known codecs can still be nontext codecs. The plugin config
         # admits them, but file/bytes decoding refuses them at this boundary.
@@ -410,12 +407,8 @@ def inspect_json_source_content(
         if not isinstance(record, dict):
             row_fields.append(None)
             continue
-        row = next(reader._validate_and_yield(record, context, source_row_index=index), None)
-        # Even rejected records supply key evidence for fixed schemas and rebind.
-        # This lookup does not publish any new names.
-        try:
-            normalized = reader._normalize_row_keys(record)
-        except ExternalHeaderError:
+        row, normalized = reader.admit_record(record, context, source_row_index=index)
+        if normalized is None:
             row_fields.append(None)
             warnings.append("configured_json_field_resolution_failed: sampled record keys cannot be resolved")
             continue
@@ -647,7 +640,7 @@ def _inspect_csv(
     field_name_mapping: Mapping[str, str] | None = None
     try:
         for i, row in enumerate(reader):
-            if i >= _MAX_ROWS:
+            if i >= skip_rows + _MAX_ROWS:
                 break
             rows.append(row)
             record_end = stream.tell()

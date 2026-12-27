@@ -1542,6 +1542,9 @@ async def test_unavailable_source_preserves_a_verified_configuration_objections_
     state = _proof_gate_state(source_path=path, blob_id=UUID(blob_id))
     state = replace(
         state,
+        # A type mismatch on just one source is a warning. Use a gate
+        # whose expression preview refuses independently of delivery.
+        nodes=(replace(state.nodes[0], condition="row['amount'] * 2 == '55'"),),
         sources={
             **state.sources,
             "missing": replace(
@@ -1560,7 +1563,7 @@ async def test_unavailable_source_preserves_a_verified_configuration_objections_
 
     result = await service.compose("Inspect the current source configuration.", [], state, session_id=session_id)
     objections = [
-        error for error in result.runtime_preflight.errors if error.error_code == "gate_expression_type_mismatch_against_source_schema"
+        error for error in result.runtime_preflight.errors if error.error_code == "gate_expression_unbounded_string_amplification"
     ]
     assert len(objections) == 1
     assert objections[0].component_id == "amount_gate"

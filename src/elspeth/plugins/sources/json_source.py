@@ -149,7 +149,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1c14b61f59ee53f4"
+    source_file_hash: str | None = "sha256:1c858bee675ab3d1"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -508,13 +508,13 @@ class JSONSource(BaseSource):
 
         return normalized, prospective_resolution
 
-    def _normalize_row_keys(self, row: Any) -> dict[str, Any]:
-        """Preview normalized values without publishing row metadata."""
-        normalized, _ = self._prepare_normalized_row_keys(row)
-        return normalized
-
     def _validate_and_yield(self, row: Any, ctx: SourceContext, *, source_row_index: int) -> Iterator[SourceRow]:
-        """Validate a row and yield if valid, otherwise quarantine.
+        result, _ = self.admit_record(row, ctx, source_row_index=source_row_index)
+        if result is not None:
+            yield result
+
+    def admit_record(self, row: Any, ctx: SourceContext, *, source_row_index: int) -> tuple[SourceRow | None, dict[str, JsonValue] | None]:
+        """Admit one decoded record, advancing field resolution only on success.
 
         Field names are normalized to valid Python identifiers before validation.
         For FLEXIBLE/OBSERVED schemas, the first valid row triggers type inference and
@@ -525,8 +525,9 @@ class JSONSource(BaseSource):
                  external source boundary.
             ctx: Plugin context for recording validation errors
 
-        Yields:
-            SourceRow.valid() if valid, SourceRow.quarantined() if invalid
+        Returns:
+            The emitted row (None for discard) and its normalized input before
+            coercion, even on rejection. Unresolvable keys give no field evidence.
         """
         # Normalize JSON keys at the source boundary (Tier 3 -> Tier 2)
         # Catch only ExternalHeaderError (Tier-3 data faults: non-object row,
@@ -544,9 +545,7 @@ class JSONSource(BaseSource):
                 error_msg=str(exc),
                 source_row_index=source_row_index,
             )
-            if quarantined is not None:
-                yield quarantined
-            return
+            return quarantined, None
 
         try:
             # Validate and potentially coerce row data
@@ -561,9 +560,7 @@ class JSONSource(BaseSource):
                 resolution=prospective_resolution,
                 source_row_index=source_row_index,
             )
-            if quarantined is not None:
-                yield quarantined
-            return
+            return quarantined, normalized_row
 
         # Schema growth, the contract and the raw-name resolution are published
         # together below, and only for a row every check accepted.
@@ -589,9 +586,7 @@ class JSONSource(BaseSource):
                 error_msg=str(e),
                 source_row_index=source_row_index,
             )
-            if quarantined is not None:
-                yield quarantined
-            return
+            return quarantined, normalized_row
         except ContractFieldLimitExceeded as e:
             quarantined = self._record_validation_failure(
                 ctx=ctx,
@@ -600,14 +595,12 @@ class JSONSource(BaseSource):
                 resolution=prospective_resolution,
                 source_row_index=source_row_index,
             )
-            if quarantined is not None:
-                yield quarantined
-            return
+            return quarantined, normalized_row
         self._contract_builder = admitted.builder
         self.set_schema_contract(admitted.contract)
         self._field_resolution = admitted.resolution
         self._first_valid_row_processed = True
-        yield admitted.source_row
+        return admitted.source_row, normalized_row
 
     def _record_parse_error(
         self,

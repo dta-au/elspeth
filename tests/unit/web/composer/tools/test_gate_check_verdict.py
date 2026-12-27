@@ -1,4 +1,4 @@
-"""Preview blocks a gate only when no row at that gate can evaluate its condition."""
+"""A gate condition blocks only when its failure leaves no way through the pipeline."""
 
 from __future__ import annotations
 
@@ -396,6 +396,14 @@ def test_removed_field_does_not_conflict_with_an_optional_declaration(
     assert not any(d["code"] == _DECLARED or d["severity"] == "blocking" for d in _request(state, blob))
 
 
+@pytest.mark.parametrize("condition", ["'none'", "row['id'] > 1", "row['missing'] == 'x'"])
+def test_a_gate_failure_blocks_only_when_no_row_can_get_past_it(condition: str) -> None:
+    gate = _gate(condition, reads="checked")
+    for first, severity in [("True", "warning"), ("row['id'] == '1'", "warning"), ("False", "blocking")]:
+        split = _gate(first, node_id="split", on_false="checked")
+        assert _found(_ONE_BAD_ROW, split, gate) == [("the_gate", severity)]
+
+
 def test_one_failing_row_is_a_warning() -> None:
     assert _found(_ONE_BAD_ROW, _gate(_FIRST_LETTER, on_error="out")) == [("the_gate", "warning")]
     assert _found(_ONE_BAD_ROW, _gate(_FIRST_LETTER, on_error="discard")) == [("the_gate", "warning")]
@@ -504,14 +512,17 @@ def test_beyond_the_sample_a_later_operand_may_never_be_evaluated() -> None:
 
 @pytest.mark.parametrize("destination", ["discard", "out"])
 @pytest.mark.parametrize("content", [_LONGER_THAN_THE_SAMPLE, b"id,status\n3\n" + b"1,ok\n" * 101])
-def test_source_rejections_do_not_change_the_verdict(content: bytes, destination: str) -> None:
-    assert _found(content, _gate("row['id'] > 1"), on_validation_failure=destination) == [("the_gate", "blocking")]
+def test_a_rejection_output_can_receive_rows_beyond_the_sample(content: bytes, destination: str) -> None:
+    severity = "blocking" if destination == "discard" else "warning"
+    assert _found(content, _gate("row['id'] > 1"), on_validation_failure=destination) == [("the_gate", severity)]
+    assert _found(b"id\n1\n", _gate("row['id'] > 1"), on_validation_failure=destination) == [("the_gate", "blocking")]
 
 
 @pytest.mark.parametrize("content", [b"id\n1\n", _LONGER_THAN_THE_SAMPLE])
-def test_an_unrelated_source_does_not_change_the_verdict(content: bytes) -> None:
+def test_another_source_has_its_own_way_to_the_output(content: bytes) -> None:
     other = {"second": SourceSpec(plugin="null", on_success="out", options={}, on_validation_failure="discard")}
-    assert _found(content, _gate("row['id'] > 1"), other_sources=other) == [("the_gate", "blocking")]
+    assert _found(content, _gate("row['id'] > 1"), other_sources=other) == [("the_gate", "warning")]
+    assert _found(content, _gate("row['id'] > 1")) == [("the_gate", "blocking")]
 
 
 @pytest.mark.parametrize("guaranteed", [[], ["id"]])
@@ -521,10 +532,11 @@ def test_passthrough_preserves_text_with_or_without_guarantees(guaranteed: list[
 
 
 @pytest.mark.parametrize("condition", ["row['id'] > 1", "row['missing'] == 'x'"])
-def test_a_fork_that_delivers_elsewhere_does_not_rescue_a_gate_beyond_the_byte_cut(condition: str) -> None:
+def test_a_fork_can_deliver_elsewhere_beyond_the_byte_cut(condition: str) -> None:
     content = b"id,status\n1,ok\n2," + b"x" * 8192 + b"\n"
     fork = _gate("row['id'] != ''", node_id="split", on_true="fork", fork_to=("out", "checked"))
-    assert _found(content, fork, _gate(condition, reads="checked")) == [("the_gate", "blocking")]
+    assert _found(content, fork, _gate(condition, reads="checked")) == [("the_gate", "warning")]
+    assert _found(content, _gate(condition)) == [("the_gate", "blocking")]
 
 
 def test_each_gate_is_judged_independently() -> None:
@@ -563,7 +575,8 @@ def test_a_long_line_of_steps_is_followed_to_its_end(sent_on: str) -> None:
         for step in range(length)
     ]
     earlier = _gate(sent_on, node_id="earlier", on_true="s0")
-    assert _found(b"id\n1\n2\n", earlier, *steps, _gate("row['id'] > 1", reads=f"s{length}")) == [("the_gate", "blocking")]
+    severity = "blocking" if sent_on == "row['id'] != ''" else "warning"
+    assert _found(b"id\n1\n2\n", earlier, *steps, _gate("row['id'] > 1", reads=f"s{length}")) == [("the_gate", severity)]
 
 
 def test_the_locator_names_the_first_failing_sample_even_when_routed_elsewhere() -> None:
@@ -734,7 +747,7 @@ def test_each_gate_is_evaluated_once_per_sampled_row() -> None:
     rows = 50
     with patch.object(ExpressionParser, "evaluate", evaluate):
         found = _found(b"id,status\n" + b"1,ok\n" * rows, *chain, _gate("row['id'] != ''", node_id="last", reads=f"c{length}"))
-    assert found == [(f"number_{step}", "blocking") for step in range(length)]
+    assert found == [(f"number_{step}", "warning") for step in range(length)]
     assert evaluations == rows * (len(chain) + 1)
 
 

@@ -226,6 +226,22 @@ class TestSourceKindDetection:
         assert inspection.facts.sample_row_count == 2
         assert inspection.row_fields == (("n",), ("n", "id", "extra"), ("n", "id"))
 
+    @pytest.mark.parametrize(
+        ("filename", "encoding", "prefix", "cut"), [("x.json", "utf-8", '[{"x":"', 1), ("x.jsonl", "utf-16-le", '{"x":1}\n{"x":"', 2)]
+    )
+    def test_configured_json_defers_a_cut_character(self, filename: str, encoding: str, prefix: str, cut: int) -> None:
+        config = JSONSourceConfig.from_dict(
+            {"path": filename, "encoding": encoding, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+        )
+        content = prefix.encode(encoding) + "😀".encode(encoding)[:cut]
+        inspection = inspect_json_source_content(
+            content=content, filename=filename, mime_type="application/json", config=config, total_size_bytes=len(content) + 10
+        )
+        assert not inspection.all_rows_inspected
+        assert not any("configured_json_decode_failed" in warning for warning in inspection.facts.warnings)
+        if filename.endswith(".jsonl"):
+            assert inspection.row_fields == (("x",),)
+
     def test_an_admitted_json_record_keeps_its_mapped_name(self) -> None:
         config = JSONSourceConfig.from_dict(
             {"path": "x.json", "schema": {"mode": "observed"}, "field_mapping": {"code": "id"}, "on_validation_failure": "discard"}

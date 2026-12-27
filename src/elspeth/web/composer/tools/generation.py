@@ -3321,6 +3321,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
     *,
     blob_id: str,
     rows: tuple[PipelineRow, ...],
+    route_findings: list[_DiagnosticPayload],
 ) -> list[Mapping[str, Any]]:
     """Block only conditions that cannot route any row at the gate."""
     diagnostics: list[Mapping[str, Any]] = []
@@ -3463,7 +3464,7 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 every_sampled_row_fails=len(failures) == len(rows),
             )
             emit = _blocking_diagnostic if blocking else _warning_diagnostic
-            diagnostics.append(
+            route_findings.append(
                 emit(
                     code="gate_expression_type_mismatch_against_source_schema",
                     message=message,
@@ -4210,7 +4211,7 @@ def _compute_proof_diagnostics_for_source(
     """Check one verified prefix for header, schema, gate and consumer findings.
 
     A source's own header check is independent of the shared CSV work budget.
-    Keep gate findings separate from the run verdict for typed consumers.
+    Route mismatches and typed consumers share the verdict for the whole run.
     """
 
     diagnostics: list[Mapping[str, Any]] = []
@@ -4471,16 +4472,21 @@ def _compute_proof_diagnostics_for_source(
         sample = walks.samples[sample_key]
         if rows := sample.rows:
             try:
+                findings: list[_DiagnosticPayload] = []
                 diagnostics.extend(
-                    _gate_expression_type_diagnostics_for_observed_csv(state, source_name, walks, blob_id=blob_id, rows=rows)
+                    _gate_expression_type_diagnostics_for_observed_csv(
+                        state, source_name, walks, blob_id=blob_id, rows=rows, route_findings=findings
+                    )
                 )
-                findings = _numeric_aggregation_diagnostics_for_observed_csv(
-                    state,
-                    source_name,
-                    walks,
-                    blob_id=blob_id,
-                    rows=rows,
-                    inferred_types=facts.inferred_types,
+                findings.extend(
+                    _numeric_aggregation_diagnostics_for_observed_csv(
+                        state,
+                        source_name,
+                        walks,
+                        blob_id=blob_id,
+                        rows=rows,
+                        inferred_types=facts.inferred_types,
+                    )
                 )
                 findings.extend(
                     _declared_input_type_diagnostics_for_observed_csv(

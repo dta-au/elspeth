@@ -138,6 +138,21 @@ async def test_a_row_that_an_earlier_gate_sends_elsewhere_does_not_count(tmp_pat
     assert outcome.values("without_status", "id") == ["3"]
 
 
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("condition", "content"), [("True", b"x\na\n"), ("row['x'] == 'a'", b"x\na\nb\n")])
+async def test_a_gate_without_a_matching_route_does_not_block_other_deliveries(tmp_path: Path, condition: str, content: bytes) -> None:
+    outcome = await validate_and_run(
+        tmp_path,
+        content,
+        nodes=(_gate(condition, node_id="first", on_true="good", on_false="check"), _gate("'none'", reads="check")),
+        output_names=("good", "matched", "other"),
+    )
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (True, [], 202)
+    assert outcome.values("good", "x") == ["a"]
+    assert any(item["warning_code"] == _MISMATCH for item in outcome.validation["warnings"])
+
+
 _COPY = NodeSpec(
     id="copy",
     node_type="transform",
@@ -184,7 +199,7 @@ def _assert_gate_failures(root: Path, count: int) -> None:
         assert [json.loads(error)["type"] for error in errors] == ["ExpressionEvaluationError"] * count
 
 
-async def _check_refusal(
+async def _check_gate_verdict(
     root: Path,
     content: bytes,
     nodes: tuple[NodeSpec, ...],
@@ -204,11 +219,18 @@ async def _check_refusal(
             folder, content, options=options, nodes=nodes, output_names=outputs, on_validation_failure=destination
         )
 
-    refused = await run("checked")
-    assert (refused.validation["is_valid"], refused.blocking_codes, refused.execute_status) == (False, [_MISMATCH], 422)
-    assert refused.run is None
-    with patch.object(generation, "compute_proof_diagnostics", return_value=generation.ProofEvaluated(())):
-        outcome = await run("unchecked")
+    checked = await run("checked")
+    if aside or short or (destination == "rejected" and failures > 100):
+        assert (checked.validation["is_valid"], checked.blocking_codes, checked.execute_status) == (True, [], 202)
+        assert [w["component_id"] for w in checked.validation["warnings"] if w["warning_code"] == _MISMATCH] == ["the_gate"]
+        outcome = checked
+        run_dir = root / "checked"
+    else:
+        assert (checked.validation["is_valid"], checked.blocking_codes, checked.execute_status) == (False, [_MISMATCH], 422)
+        assert checked.run is None
+        with patch.object(generation, "compute_proof_diagnostics", return_value=generation.ProofEvaluated(())):
+            outcome = await run("unchecked")
+        run_dir = root / "unchecked"
     assert outcome.execute_status == 202, outcome.validation
     assert outcome.run is not None
     assert outcome.run["status"] == ("completed_with_failures" if aside or short else "failed"), outcome.run
@@ -217,7 +239,7 @@ async def _check_refusal(
     assert not outcome.outputs.get("matched") and not outcome.outputs.get("other")
     assert outcome.values("aside", "id") == (["1"] if aside else [])
     assert len(outcome.outputs.get("rejected", [])) == int(short)
-    _assert_gate_failures(root / "unchecked", failures)
+    _assert_gate_failures(run_dir, failures)
 
 
 @pytest.mark.integration
@@ -239,13 +261,13 @@ async def _check_refusal(
         ("row['order_ref'] == 'A1'", None, _MAPPING),
     ],
 )
-async def test_a_refused_gate_records_failures_and_delivers_no_rows(
+async def test_gate_failures_allow_a_separate_delivery(
     tmp_path: Path, size: int, destination: str, condition: str, before: NodeSpec | None, options: dict[str, Any]
 ) -> None:
     aside = before == _SPLIT
     gate = _gate(condition, reads="checked" if aside else "copied" if before else "rows")
     nodes = (before, gate) if before else (gate,)
-    await _check_refusal(tmp_path, _orders(size), nodes, size - int(aside), options=options, destination=destination, aside=aside)
+    await _check_gate_verdict(tmp_path, _orders(size), nodes, size - int(aside), options=options, destination=destination, aside=aside)
 
 
 @pytest.mark.integration
@@ -274,10 +296,10 @@ async def test_a_refused_gate_records_failures_and_delivers_no_rows(
         ),
     ],
 )
-async def test_source_options_and_rejected_rows_do_not_rescue_an_impossible_gate(
+async def test_gate_verdict_accounts_for_source_options_and_rejected_rows(
     tmp_path: Path, content: bytes, options: dict[str, Any], nodes: tuple[NodeSpec, ...], failures: int, destination: str
 ) -> None:
-    await _check_refusal(tmp_path, content, nodes, failures, options=options, destination=destination, short=destination == "rejected")
+    await _check_gate_verdict(tmp_path, content, nodes, failures, options=options, destination=destination, short=destination == "rejected")
 
 
 @pytest.mark.integration

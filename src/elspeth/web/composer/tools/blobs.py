@@ -1467,6 +1467,24 @@ def _texts_of_the_stored_prompt(stored_options: Mapping[str, JsonValue]) -> froz
     return frozenset(texts)
 
 
+def _joined_prompt_parts(parts: list[JsonValue]) -> list[JsonValue]:
+    """Compare wording between slots independently of where text was split."""
+    joined: list[JsonValue] = []
+    text: list[str] = []
+    for part in parts:
+        match part:
+            case {"kind": "text", "text": str(fragment), **extra} if not extra:
+                text.append(fragment)
+            case _:
+                if text:
+                    joined.append({"kind": "text", "text": "".join(text)})
+                    text.clear()
+                joined.append(part)
+    if text:
+        joined.append({"kind": "text", "text": "".join(text)})
+    return joined
+
+
 def _written_options_keeping_an_unchanged_prompt(
     stored_options: Mapping[str, JsonValue],
     written: Mapping[str, JsonValue],
@@ -1488,13 +1506,17 @@ def _written_options_keeping_an_unchanged_prompt(
     Nothing here is authored: every value restored is the node's own stored
     value. Stored rows are restored in no other case.
 
-    Returns ``None`` for every other write, including one that sends
-    ``prompt_template_parts`` itself.
+    When only the text boundaries moved, retain the stored segmentation
+    for the review hash and let the ordinary text conflict check run.
     """
     stored_parts = stored_options[PROMPT_TEMPLATE_PARTS_KEY] if PROMPT_TEMPLATE_PARTS_KEY in stored_options else None
     if stored_parts is None:
         return None
     if PROMPT_TEMPLATE_PARTS_KEY in written and written[PROMPT_TEMPLATE_PARTS_KEY] is not None:
+        match deep_thaw(written[PROMPT_TEMPLATE_PARTS_KEY]), deep_thaw(stored_parts):
+            case (list() as proposed, list() as previous) if proposed != previous:
+                if _joined_prompt_parts(proposed) == _joined_prompt_parts(previous):
+                    return {**written, PROMPT_TEMPLATE_PARTS_KEY: previous}
         return None
     prompt = written["prompt_template"] if "prompt_template" in written else None
     if type(prompt) is not str or prompt not in _texts_of_the_stored_prompt(stored_options):
@@ -1567,7 +1589,6 @@ def _matches_authored_prompt(
 ) -> bool:
     """Check a definition edit against every part, without expanding repeated definitions."""
     offset = 0
-    changed = False
     for part in parts:
         if part["kind"] == "text":
             fragment = part["text"]
@@ -1578,9 +1599,7 @@ def _matches_authored_prompt(
             row = rows[identity]
             previous = stored[identity]
             value = row["draft"]
-            if value not in (previous["draft"], previous["accepted_value"]):
-                changed = True
-            elif previous["status"] == "resolved":
+            if previous["status"] == "resolved" and value in (previous["draft"], previous["accepted_value"]):
                 value = previous["accepted_value"]
             if placeholders:
                 value = f"{{{{interpretation:{row['user_term']}}}}}"
@@ -1590,7 +1609,7 @@ def _matches_authored_prompt(
         if not text.startswith(fragment, offset):
             return False
         offset += len(fragment)
-    return changed and offset == len(text)
+    return offset == len(text)
 
 
 def _structured_prompt_template_refusal(
@@ -1623,16 +1642,16 @@ def _structured_prompt_template_refusal(
         and deep_thaw(parts) == deep_thaw(current_parts)
         and (type(candidate) is not str or candidate not in _texts_of_the_stored_prompt(current_options))
     ):
-        if type(candidate) is str and INTERPRETATION_REQUIREMENTS_KEY in patch:
+        if type(candidate) is str:
             stored_parts = _prompt_parts(current_options)
             assert stored_parts is not None
             stored = _requirements_by_id(current_options)
-            rows = _requirements_by_id(patch)
+            rows = _requirements_by_id(patch) if INTERPRETATION_REQUIREMENTS_KEY in patch else stored
             if any(_matches_authored_prompt(candidate, stored_parts, stored, rows, placeholders=slots) for slots in (False, True)):
                 return None
         return (
             f"Node '{node_id}' has unchanged prompt_template_parts. They would overwrite the new prompt_template text. "
-            "Nothing was changed. Edit the text in prompt_template_parts, keeping the interpretation_ref entries, "
+            "Nothing was changed. To keep the term, edit the text in prompt_template_parts, keeping the interpretation_ref entries, "
             "or replace the whole prompt by sending the new prompt_template with prompt_template_parts: null."
         )
     if candidate != current_options.get("prompt_template") and PROMPT_TEMPLATE_PARTS_KEY not in patch:
@@ -1641,9 +1660,10 @@ def _structured_prompt_template_refusal(
             "prompt_template_parts. Nothing was changed. If you are NOT replacing this prompt (for example the node was "
             "re-sent while changing something else), make the other change with a narrower tool that leaves this node "
             "alone, or send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') returns "
-            "it. Only to REPLACE the whole prompt with new text, send prompt_template together with "
+            "it. To keep the term, edit the text in prompt_template_parts and preserve its interpretation_ref entries. "
+            "Only to REPLACE the whole prompt with new text, send prompt_template together with "
             "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets its own review "
-            "card. prompt_template is compiled from prompt_template_parts and their interpretation_ref entries."
+            "card."
         )
     return None
 

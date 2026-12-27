@@ -762,6 +762,10 @@ def test_resent_parts_accept_the_exact_rendering_with_a_new_definition(writer: s
     assert (term["status"], term["draft"], term["event_id"]) == ("pending", "{billing} categories", None)
     assert updated["prompt_template"] == "Classify pending interpretation for {{ row.text }}."
 
+    repeated = execute_tool(writer, call, result.updated_state, _mock_catalog())
+    assert repeated.success, repeated.validation.errors
+    assert repeated.updated_state.nodes[0].options == updated
+
     options["prompt_template"] = "Classify " + slot + " for {{ row.text }}.!"
     conflict = execute_tool(writer, call, state, _mock_catalog())
     assert not conflict.success and conflict.updated_state is state
@@ -843,6 +847,28 @@ def test_changed_text_without_the_null_parts_signal_is_refused_and_names_the_rep
     error = next(error for error in result.validation.errors if error.error_code == "prompt_template_parts_required")
     assert "prompt_template_parts: null" in error.message
     assert "interpretation_ref" in error.message
+    assert "keep the term" in error.message.lower()
+
+
+@pytest.mark.parametrize("writer", _WRITERS)
+def test_splitting_text_preserves_approval_and_cannot_hide_a_conflicting_sentence(writer: str) -> None:
+    state = _approved_state(structured=True)
+    stored = state.nodes[0].options
+    call = _replace_call(writer, state, prompt="Label support categories for {{ row.text }}.", requirements=_echoed_rows(state, "export"))
+    options = call["patch"] if writer == "patch_node_options" else _node_options_in_call(writer, call)
+    assert isinstance(options, dict)
+    options["prompt_template_parts"] = [
+        {"kind": "text", "text": "Class"},
+        {"kind": "text", "text": "ify "},
+        *deep_thaw(stored["prompt_template_parts"])[1:],
+    ]
+    conflict = execute_tool(writer, call, state, _mock_catalog())
+    assert not conflict.success and conflict.updated_state is state
+    assert conflict.validation.errors[0].error_code == "prompt_template_parts_required"
+    options["prompt_template"] = stored["prompt_template"]
+    echo = execute_tool(writer, call, state, _mock_catalog())
+    assert echo.success, echo.validation.errors
+    assert echo.updated_state.nodes[0].options == stored
 
 
 def _two_structured_nodes() -> CompositionState:

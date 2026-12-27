@@ -48,6 +48,7 @@ async def test_a_text_source_reads_lines_of_a_csv_file(tmp_path: Path, content: 
 
 
 _NO_SUCH_COLUMN = [
+    pytest.param(b"p\n" * 100 + b"id\na\n", {"skip_rows": 100, "field_mapping": {"missing": "x"}}, id="after 100 skipped records"),
     pytest.param(_FILE, {"field_mapping": {"nope": "x"}}, id="no such column"),
     pytest.param(_FILE, {"field_mapping": {"Order Status": "state"}}, id="the header as written, not its name in the run"),
     pytest.param(_FILE, {"field_mapping": {"id": "order_status"}}, id="two columns get one name"),
