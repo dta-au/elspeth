@@ -1012,10 +1012,10 @@ def _open_stable_custody_session(
         )
     except OSError as exc:
         raise AuditIntegrityError(f"Inline custody session directory is not stable: {session_dir}") from exc
-    opened = os.fstat(descriptor)
-    if not stat.S_ISDIR(opened.st_mode) or expected_identity.st_dev != opened.st_dev or expected_identity.st_ino != opened.st_ino:
-        os.close(descriptor)
-        raise AuditIntegrityError(f"Inline custody session directory is not stable: {session_dir}")
+    with close_on_error(descriptor):
+        opened = os.fstat(descriptor)
+        if not stat.S_ISDIR(opened.st_mode) or expected_identity.st_dev != opened.st_dev or expected_identity.st_ino != opened.st_ino:
+            raise AuditIntegrityError(f"Inline custody session directory is not stable: {session_dir}")
     return descriptor
 
 
@@ -1117,9 +1117,9 @@ def _open_custody_content(storage: Path, *, blob_id: str, session_fd: int | None
         raise BlobContentMissingError(blob_id, storage_path=str(storage))
     try:
         descriptor = os.open(storage.name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=session_fd)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            os.close(descriptor)
-            raise AuditIntegrityError(f"Blob content is not a regular file: {storage}")
+        with close_on_error(descriptor):
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise AuditIntegrityError(f"Blob content is not a regular file: {storage}")
         with os.fdopen(descriptor, "rb") as handle:
             yield handle
     except OSError as exc:

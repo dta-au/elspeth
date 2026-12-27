@@ -363,6 +363,32 @@ async def test_damage_left_as_unsaved_work_blocks_only_that_work(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+async def test_unlock_failure_after_unlink_records_deletion_and_clears_checkout(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    flock = fcntl.flock
+
+    def fail_unlock(fd: int, operation: int) -> None:
+        if operation == fcntl.LOCK_UN:
+            raise OSError("unlock failed")
+        flock(fd, operation)
+
+    server = _server(tmp_path)
+    session_id = (await _ok(server, "new_session"))["data"]["session_id"]
+    with patch.object(fcntl, "flock", fail_unlock):
+        receipt = await _ok(server, "delete_session", session_id=session_id)
+    assert receipt["data"]["session_id"] == session_id
+    assert not (tmp_path / f"{session_id}.json").exists()
+    assert "unlock failed" in caplog.text
+    deletion = _rows(tmp_path, session_id)[-1]
+    assert (deletion["tool_name"], deletion["status"]) == ("delete_session", "success")
+    assert json.loads(deletion["result_canonical"]) == receipt
+    refused = await _call(server, "save_session", session_id=session_id)
+    assert refused.isError
+    body = json.loads(_text(refused))
+    assert body["code"] == "session_checkout_mismatch" and body["active_session_id"] is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["new_session", "load_session", "list_sessions", "delete_session"])
 async def test_damage_found_by_a_tool_that_does_not_read_the_working_session_stops_the_server(tmp_path: Path, name: str) -> None:
     """These tools act on other sessions, so the working session is not known to be the damaged one."""
