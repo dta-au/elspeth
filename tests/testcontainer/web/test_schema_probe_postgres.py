@@ -1615,7 +1615,7 @@ def test_private_transcript_sql_on_postgres_preserves_custody_without_hydration(
 def test_missing_core_landscape_table_is_stale_and_not_repaired(postgres_engine: Engine) -> None:
     init_landscape_schema(postgres_engine)
     with postgres_engine.begin() as conn:
-        conn.exec_driver_sql("DROP TABLE validation_errors")
+        conn.exec_driver_sql("DROP TABLE validation_errors CASCADE")
     assert probe_landscape_schema(postgres_engine) is SchemaState.STALE
     with pytest.raises(SchemaCompatibilityError):
         init_landscape_schema(postgres_engine)
