@@ -701,6 +701,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   const [promptUploadError, setPromptUploadError] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
   const successCloseRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const textareaId = useId();
@@ -778,6 +779,11 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
     document.addEventListener("keydown", handleKeyDown);
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [canClose, onClose]);
+
+  // Each refusal has a new error object, even when the message repeats.
+  useEffect(() => {
+    if (error) errorRef.current?.focus();
+  }, [error]);
 
   // On the draft→success transition the draft body (and any ConfirmDialog)
   // unmounts; ConfirmDialog's focus-trap cleanup would otherwise restore focus
@@ -1106,7 +1112,13 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
           {phase !== "success" && (
             <div className="import-yaml-body">
               {error && (
-                <div id={errorId} role="alert" className="validation-banner validation-banner-fail">
+                <div
+                  ref={errorRef}
+                  id={errorId}
+                  role="alert"
+                  tabIndex={-1}
+                  className="validation-banner validation-banner-fail"
+                >
                   <div className="validation-banner-fail-title">{error.title}</div>
                   <div>{error.detail}</div>
                 </div>
@@ -1199,7 +1211,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
               )}
               {missingPrompts.filter((file) => file.role === "other" && !promptAnswers[file.field_path]).map((file) => (
                 <p key={file.field_path} className="import-yaml-preview-warning" role="status">
-                  {`Step ${file.step} will run without the file for ${file.name}. The results may change.`}
+                  {`Step ${file.step} has no file for ${file.name}. Rows fail if its prompt uses that value. Import the same YAML again and add the file.`}
                 </p>
               ))}
               {filesStatus !== "" && <p className="import-yaml-preview-warning" role="status">{filesStatus}</p>}
