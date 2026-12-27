@@ -62,7 +62,7 @@ from elspeth.contracts.malformed_response import (
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
-from elspeth.plugins.infrastructure.clients.fingerprinting import names_second_address, safe_http_error_text
+from elspeth.plugins.infrastructure.clients.fingerprinting import names_second_address, row_url_fingerprint_refusal, safe_http_error_text
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
     HTTPResponseBodyRefused,
@@ -480,6 +480,9 @@ class AzureAnalyzeTransform(BaseTransform, BatchTransformMixin):
                 # urlparse/urlsplit raise ValueError on a malformed bracketed host
                 # (``http://[::1``); that is a bad row value, not a reason to end the run.
                 parsed = urlparse(ref)
+                refusal = row_url_fingerprint_refusal(ref)
+                if refusal is not None:
+                    raise self._row_failure(refusal)
                 # A SAS ``sig`` (or any credential-shaped query value / userinfo) in the
                 # document URL is a credential: Azure needs it verbatim, the recorded
                 # request must not keep it raw.

@@ -75,7 +75,7 @@ from elspeth.core.security.web import (
 )
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.clients.deadline import http_deadline_scope
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_params
+from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_headers, fingerprint_params, row_url_fingerprint_refusal
 from elspeth.plugins.infrastructure.clients.http import (
     LOGICAL_URL_EXTENSION,
     AuditedHTTPClient,
@@ -908,7 +908,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:b61b87c9aac466e6"
+    source_file_hash: str | None = "sha256:553c52bab3f3da12"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1414,6 +1414,10 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                         {"reason": "validation_failed", "error": f"query row field '{field_name}' must contain a string"}
                     )
                 request_params[name] = value
+        if self._url_field is not None or self._query_fields:
+            fingerprint_refusal = row_url_fingerprint_refusal(url, request_params)
+            if fingerprint_refusal is not None:
+                return TransformResult.error(fingerprint_refusal)
         if self._request_json_field is not None:
             values = row.to_dict()
             if self._request_json_field not in values:

@@ -152,6 +152,28 @@ def test_control_character_row_url_refused_with_allowed_origins(context: PluginC
     assert calls == 0
 
 
+@pytest.mark.parametrize("source", ["web", "blob", "query"])
+def test_row_needing_a_fingerprint_is_refused_before_dns(context: PluginContext, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    transform: BlobFetch | WebScrapeTransform
+    if source == "query":
+        options = dict(_transform(None).config)
+        del options["url_field"]
+        options.update(url="https://example.com/private", query_fields={"code": "country"})
+        transform = WebScrapeTransform(options)
+        row = {"country": "aB3-" * 13 + "xy=="}
+    else:
+        transform = BlobFetch(blob_config()) if source == "blob" else _transform(None)
+        row = {"url": "https://example.com/private?%73ig=hidden"}
+    with patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS")):
+        result = transform.process(make_pipeline_row(row), context)
+    assert result.status == "error" and not result.retryable
+    assert result.reason is not None and result.reason["reason"] == "validation_failed"
+    assert "Set ELSPETH_FINGERPRINT_KEY" in result.reason["error"]
+    assert all(part not in repr(result.reason) for part in ("example.com", "private", "hidden", "aB3-"))
+
+
 @pytest.mark.parametrize("query", QUERIES)
 def test_clean_row_url_still_fetches(context: PluginContext, query: dict[str, str] | None) -> None:
     """Negative control: the refusal must not catch an ordinary URL."""

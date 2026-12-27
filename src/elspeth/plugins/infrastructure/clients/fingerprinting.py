@@ -32,14 +32,16 @@ from elspeth.contracts.audited_url import (
     AuditedURL,
     QueryFieldJudge,
     audited_url,
+    clean_url,
     fingerprint_url,
     is_sensitive_query_param,
     printable,
     query_has_sensitive_field,
     query_redaction_sentinel,
 )
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
 from elspeth.contracts.http_header_values import is_admissible_http_header_value
+from elspeth.contracts.security import fingerprint_key_available
 from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkHeader, LinkParseLimit, LinkValue, parse_link_header
 
 _OPERATION_RESPONSE_HEADERS = frozenset({"azure-asyncoperation", "operation-location"})
@@ -435,6 +437,28 @@ def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedUR
         # evidence or mask the transport outcome when fingerprinting
         # configuration/parsing is unavailable.
         return NO_ADDRESS
+
+
+def row_url_fingerprint_refusal(url: str, params: Mapping[str, str | int | float] | None = None) -> TransformErrorReason | None:
+    """Check row-supplied addresses and query values before DNS or request recording."""
+    if fingerprint_key_available() or os.environ.get("ELSPETH_ALLOW_RAW_SECRETS", "").lower() == "true":
+        return None
+
+    # Ask the audit cleaner which fields actually need a fingerprint. It can
+    # withhold an entire oversized query without fingerprinting any field.
+    needs_key = False
+
+    def withhold(_name: str, _value: str) -> None:
+        nonlocal needs_key
+        needs_key = True
+
+    clean_url(url, withhold, bounded=True)
+    if params:
+        judge = QueryFieldJudge.for_address(url)
+        needs_key |= any(judge.is_sensitive(name, str(value)) for name, value in params.items())
+    if needs_key:
+        return {"reason": "validation_failed", "error": "Set ELSPETH_FINGERPRINT_KEY to fingerprint this row's web address."}
+    return None
 
 
 def fingerprint_params(
