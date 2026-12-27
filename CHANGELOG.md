@@ -33,6 +33,7 @@ Payload removal is available on local installations enrolled before first use.
 #### Before stopping 0.8.20
 
 If coming from 0.8.19 or earlier, follow the intervening upgrade notes first.
+Skip their steps for opening existing stores. This upgrade starts with new ones.
 Stop schedules and old purge jobs. Drain Web runs. With the original release
 and settings, preview any interrupted work.
 
@@ -45,6 +46,8 @@ and settings, preview any interrupted work.
 
 Leave unfinished work in the old store. Check for writes already made before
 starting a replacement run. Finish any replay or verification you need.
+Finish open Composer drafts. 0.8.20 does not export a draft with an open review
+card or a validation error.
 Export pipeline YAML and keep the input, prompt and lookup files it needs.
 
 Stop all clients. Keep a consistent backup of the old databases, payloads,
@@ -391,6 +394,11 @@ already running retries the pass. Start Web. For managed Web use
 `sudo systemctl start elspeth-web.service`. Require HTTP 200 and
 `ready: true` from `GET /api/ready`. Before opening access, update
 clients from `/openapi.json` and check the [Web API changes](#web-api-changes).
+
+New stores hold no people or roles. Appoint the first administrator with
+`elspeth composer users bootstrap-admin` and admit everyone else again. Give
+people who build or run pipelines the role `user`. An administrator cannot
+hold that role as well, so use a second account.
 
 Keep a separate Web import copy of the YAML. Remove `checkpoint`,
 `collection_probes`, `commencement_gates`, `concurrency`, `depends_on`,
