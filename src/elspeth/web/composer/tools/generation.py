@@ -49,7 +49,7 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerResolver, published_success_connection, source_producer_id
-from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer._validation_probe import is_inline_content_reference, prepare_validation_probe_options
 from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.hint_requirements import validate_hint_requirements
@@ -4270,6 +4270,16 @@ def _compute_proof_diagnostics_for_source(
             total_size_bytes=total_size_bytes,
         )
     elif source.plugin == "csv":
+        # Source proof has the data prefix. Inline option files are resolved separately at preflight.
+        if "delimiter" in source.options and is_inline_content_reference(deep_thaw(source.options["delimiter"])):
+            return [
+                _warning_diagnostic(
+                    code="source_inspection_warning",
+                    message="The CSV delimiter comes from a file, so this preview cannot verify the header or sample rows.",
+                    suggested_repair="Check the delimiter file and the CSV together before running.",
+                    evidence_locator={"source": "blob", "blob_id": blob_id},
+                )
+            ]
         # Parse the persisted options inside the same error boundary as the header.
         # Key by the exact options so different readings of one blob stay separate.
         try:
@@ -4389,7 +4399,7 @@ def _compute_proof_diagnostics_for_source(
                             "missing these required field names. Header values are redacted because "
                             "headerless CSV input can make the first data row look like headers. "
                             "Every row will fail validation; "
-                            "with on_validation_failure='discard', the run will terminate empty. "
+                            "with on_validation_failure='discard', this source will deliver no rows. "
                             "Either prepend a header row containing the declared field names or set "
                             "source options.columns to those names for headerless CSV input."
                         ),
@@ -4790,6 +4800,7 @@ def compute_proof_diagnostics(
     diagnostics: list[Mapping[str, Any]] = []
     walks = _ProofWalks(state)
     declared_input_type_budget = walks.budget
+    can_deliver = len(blob_sources) < len(state.sources)
     for source_name, source, blob_id in blob_sources:
         source_diagnostics = _compute_proof_diagnostics_for_source(
             state,
@@ -4800,7 +4811,17 @@ def compute_proof_diagnostics(
             blob_resolver=_memoized_resolver,
             declared_input_type_budget=declared_input_type_budget,
         )
+        if not any(d["severity"] == "blocking" for d in source_diagnostics):
+            can_deliver = True
         diagnostics.extend(_attribute_proof_diagnostic_to_source(diagnostic, source_name=source_name) for diagnostic in source_diagnostics)
+    # Discard loses this source's rows. A reader or configuration error still stops the run.
+    if can_deliver and len(state.sources) > 1:
+        diagnostics = [
+            {**d, "severity": "warning"}
+            if d["code"] in ("csv_source_blob_header_mismatch", "csv_fixed_schema_omits_observed_columns")
+            else d
+            for d in diagnostics
+        ]
     diagnostics = _with_listed_type_findings(diagnostics)
     if declared_input_type_budget.exhausted:
         diagnostics.append(

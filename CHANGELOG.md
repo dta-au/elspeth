@@ -940,6 +940,10 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- Composer warns when a CSV delimiter comes from a file and the preview cannot check the columns.
+- Composer lets a pipeline run when one source discards every row and another can still deliver rows.
+- YAML import names a damaged list in a file comment instead of ignoring it, and asks which prompts are missing.
+- The results preview shows JSON Lines summaries saved in a `.json` file.
 - Starting a source or sink operation in SQLite no longer scans earlier operations to find the next number.
 - SQLite looks up tokens by row instead of scanning the run, regardless of which index was created first.
 - Audit export and Web blob checks now close the file or folder and report the original error if the first identity check fails.

@@ -466,7 +466,7 @@ _FILE_MARKER_KINDS = {
     PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX: "output",
 }
 _FILE_MARKER_RE = re.compile(
-    "^(" + "|".join(map(re.escape, _FILE_MARKER_KINDS)) + r")(\S{1,64}) stripped=[a-z,-]+(?: options=(\[.*\]))?[ \t\r]*$",
+    "^(" + "|".join(map(re.escape, _FILE_MARKER_KINDS)) + r")(\S{1,64}) stripped=[a-z,-]+(?: options=(.*))?[ \t\r]*$",
     re.MULTILINE,
 )
 _EXPORTED_LIST_POSITION_RE = re.compile(r"\[(\d+)\]")
@@ -481,32 +481,39 @@ IMPORT_PROMPT_FILES_MISSING_CODE = "import_prompt_files_missing"
     suppresses=("R5",),
     invariant=(
         "returns, for each component a file marker names, the option paths its lines list, or None when one of them lists none "
-        "or its list is not a JSON list of strings; text without marker lines yields an empty mapping; never raises"
+        "or its list is not a JSON list of strings, and what is wrong with each such list; text without marker lines yields "
+        "empty mappings; never raises"
     ),
 )
-def _redaction_marker_options(yaml_text: str) -> dict[str, frozenset[str] | None]:
+def _redaction_marker_options(yaml_text: str) -> tuple[dict[str, frozenset[str] | None], dict[str, str]]:
     """File options by the component prefix used in inline_blob_bindings.
 
     ``None`` means that the line does not say which options. Paths are returned
     in the form ``inline_blob_bindings`` uses: list positions between dots.
+    A damaged list does not say it either, and the second mapping names the damage.
     """
     marked: dict[str, frozenset[str] | None] = {}
-    for prefix, name, listed in _FILE_MARKER_RE.findall(yaml_text):
+    damaged: dict[str, str] = {}
+    for prefix, name, listed in (match.groups() for match in _FILE_MARKER_RE.finditer(yaml_text)):
         kind = _FILE_MARKER_KINDS[prefix]
-        if kind != "node" and not listed:
+        if kind != "node" and listed is None:
             continue  # Top-level storage notice.
         component = f"{kind}:{name}"
         options: frozenset[str] | None = None
-        if listed:
+        if listed is not None:
             try:
                 parsed = json.loads(listed)
             except (ValueError, RecursionError):
                 parsed = None
-            if isinstance(parsed, list) and parsed and all(isinstance(path, str) for path in parsed):
+            if not isinstance(parsed, list) or not parsed:
+                damaged[component] = "invalid options list"
+            elif wrong := [str(index) for index, path in enumerate(parsed, start=1) if not isinstance(path, str)]:
+                damaged[component] = f"invalid options entry {wrong[0]}"
+            else:
                 options = frozenset(_EXPORTED_LIST_POSITION_RE.sub(r".\1", path) for path in parsed)
         earlier = marked.get(component, frozenset())
         marked[component] = None if options is None or earlier is None else earlier | options
-    return marked
+    return marked, damaged
 
 
 class ImportMissingSource(BaseModel):
@@ -640,7 +647,7 @@ def _outputs_without_path(state: CompositionState, catalog: PolicyCatalogView) -
 def _files_missing_from_import(
     state: CompositionState, *, yaml_text: str, catalog: PolicyCatalogView, data_dir: str, session_id: str
 ) -> ImportMissingFilesResponse:
-    marked = _checked_marker_options(state, yaml_text)
+    marked, damaged = _checked_marker_options(state, yaml_text)
     prompts = [
         prompt for node in state.nodes if f"node:{node.id}" in marked for prompt in _step_missing_prompts(node, marked[f"node:{node.id}"])
     ]
@@ -670,12 +677,16 @@ def _files_missing_from_import(
         ],
         prompts=prompts,
         outputs=_outputs_without_path(state, catalog),
-        steps_without_names=[key.removeprefix("node:").replace(":", " ", 1) for key, paths in marked.items() if paths is None],
+        steps_without_names=[
+            key.removeprefix("node:").replace(":", " ", 1) + (f" ({damaged[key]})" if key in damaged else "")
+            for key, paths in marked.items()
+            if paths is None
+        ],
     )
 
 
-def _checked_marker_options(state: CompositionState, yaml_text: str) -> dict[str, frozenset[str] | None]:
-    marked = _redaction_marker_options(yaml_text)
+def _checked_marker_options(state: CompositionState, yaml_text: str) -> tuple[dict[str, frozenset[str] | None], dict[str, str]]:
+    marked, damaged = _redaction_marker_options(yaml_text)
     absent = marked.keys() - {
         *(f"node:{node.id}" for node in state.nodes),
         *(f"source:{name}" for name in state.sources),
@@ -690,11 +701,15 @@ def _checked_marker_options(state: CompositionState, yaml_text: str) -> dict[str
                 "If you renamed it, rename it in the comment line too. If you removed it, delete the line."
             ),
         )
-    return marked
+    return marked, damaged
 
 
 def _reject_unanswered_lost_prompts(
-    state: CompositionState, *, marked: Mapping[str, frozenset[str] | None], common_prompt_queries: frozenset[str]
+    state: CompositionState,
+    *,
+    marked: Mapping[str, frozenset[str] | None],
+    damaged: Mapping[str, str],
+    common_prompt_queries: frozenset[str],
 ) -> None:
     """400 a query that would use the common prompt only because its own file was left out.
 
@@ -734,6 +749,9 @@ def _reject_unanswered_lost_prompts(
         if any(marked[f"node:{prompt.step}"] is None for prompt in unanswered)
         else "The export left out the prompt files of these queries."
     )
+    steps = dict.fromkeys(prompt.step for prompt in unanswered)
+    if problems := [f"{_bounded_field_path_list((step,))}: {damaged[key]}" for step in steps if (key := f"node:{step}") in damaged]:
+        reason += f" Its file comment is damaged ({'; '.join(problems)})."
     fields = _bounded_field_path_list(tuple(prompt.field_path for prompt in unanswered), limit=_LOST_PROMPT_LIMIT)
     raise HTTPException(
         status_code=400,
@@ -1883,7 +1901,7 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
-            marked = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
+            marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
             await _reject_pasted_inline_prompt_blob_mime(
                 imported_state,
                 request=request,
@@ -1933,6 +1951,7 @@ async def seed_state_from_runtime_yaml(
             _reject_unanswered_lost_prompts(
                 imported_state,
                 marked=marked,
+                damaged=damaged,
                 common_prompt_queries=body.common_prompt_queries,
             )
             _reject_unbound_blob_storage_sources(
