@@ -606,6 +606,7 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("run_sources", "source_node_id"),
     ("run_sources", "source_name"),
     ("run_sources", "lifecycle_state"),
+    ("run_sources", "cut_short_error_id"),
     ("rows", "source_row_index"),
     ("rows", "ingest_sequence"),
     ("token_work_items", "work_item_id"),
@@ -806,6 +807,7 @@ _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLE
 # Use this only for exact single-column contracts. Run-scoped contracts belong in
 # _REQUIRED_COMPOSITE_FOREIGN_KEYS so stale single-column FKs cannot satisfy them.
 _REQUIRED_FOREIGN_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("run_sources", "cut_short_error_id", "validation_errors"),
     ("payload_namespaces", "store_id", "payload_store_identity"),
     ("payload_digests", "namespace", "payload_namespaces"),
     ("payload_adjacency", "namespace", "payload_namespaces"),
@@ -1222,6 +1224,7 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("run_web_plugin_policy", "ck_run_web_plugin_policy_schema_version"),
     ("run_web_plugin_policy", "ck_run_web_plugin_policy_admission_pair"),
     ("run_sources", "ck_run_sources_lifecycle_state"),
+    ("run_sources", "ck_run_sources_cut_short_error"),
     ("token_work_items", "ck_token_work_items_status"),
     ("token_work_items", "ck_token_work_items_lease_owner_required_when_leased"),
     ("token_work_items", "ck_token_work_items_pending_decision"),

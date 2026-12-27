@@ -1180,7 +1180,18 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # The collector guard delegates one atomic release in place of separate flush, hold and quarantine writes.
 # An attempt that a stop cut off in a lock wait is closed in a method of its own:
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state, with the guard's member token.
-_EXPECTED_CALL_COUNT = 274
+# A bad byte costs its row: 274 -> 276. Arrived 2, departed 0, moved 0:
+# CSVSource._load_from_file -> ctx.record_validation_error#11 and #12 (the header
+# record and the data record that hold undecodable bytes). Measured with
+# scripts/fencing_inventory.py's caller scan against a git archive of f64bcfb19,
+# which reproduces 274.
+# One function records why a source stopped: 276 -> 265. Arrived 1: end_early ->
+# ctx.record_validation_error. Departed 12: the copies of that write in the CSV,
+# S3 and Azure sources, which now call it. Same measurement.
+# One function refuses a record: 265 -> 244. Arrived 1: refuse_record ->
+# ctx.record_validation_error. Departed 22: the copies of that write in the CSV,
+# JSON, S3 and Azure sources, which now call it. Same measurement.
+_EXPECTED_CALL_COUNT = 244
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1235,7 +1246,10 @@ _EXPECTED_CALL_COUNT = 274
 # NodeStateGuard._close_after_a_stopped_wait -> complete_node_state: one arrival, 273 -> 274.
 # update_node_output_contract moves within SinkExecutor from _run_sink_boundary_checks to
 # _bind_original_headers with the same member token. Still 274.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "415796171c5fa1e569e9e9a2c007ead987635daea09b91430d5712eec028d3c4"
+# record_run_source moves within SourceLifecycleRecorder from record_run_source_lifecycle to _record,
+# which the new record_source_end shares, with the same coordination token. 244 with the rows above.
+# The count of skipped blank lines moves within TextSource from load to _record_skipped_blank_lines. Still 244.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "6fa2d3ec5a9c9ba11859c7685c10e94533d2d48defdd1bb980bc23357cb606f8"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -16422,7 +16436,7 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # A node state requires the column of the attempt its claim began with. No admission or stamp change.
     # A run at work asks for a busy write lock as long as it is held, and engines probe a silent
     # server. Locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "91c501cf684dcddda4d0e864f0a32dcd50127c47b044c7cc1109f50a07ef68ab",
+    "src/elspeth/core/landscape/database.py": "87565fc2b8098ee0b91c4c9a5a982a15eb0a8e35e68e527d638f5151c9dd2acc",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18551,7 +18565,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # losses that no leader replayed.
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
     # node_states.claim_first_attempt joins _REQUIRED_COLUMNS. That one entry is the whole difference.
-    "src/elspeth/core/landscape/database.py": "5d543b069eae4ece90fe71c5d1f534cf3a4333133db01910b088350da46ca94f",
+    "src/elspeth/core/landscape/database.py": "e50caa81d6f8afcad69db9d0670d06657604ceaa287b54d19bda29f22f54cfdc",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

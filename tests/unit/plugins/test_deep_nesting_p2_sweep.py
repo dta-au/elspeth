@@ -22,6 +22,7 @@ import pytest
 
 from elspeth.contracts.plugin_context import PluginContext
 from tests.fixtures.factories import make_operation_context
+from tests.helpers.source_rows import rows_until_cut_short
 
 # Deep enough that CPython's C decoder raises RecursionError on Python 3.14.
 UNPARSEABLY_DEEP = 100_000
@@ -88,7 +89,7 @@ class _ServiceClient:
         return _ContainerClient(self._data)
 
 
-def _azure_rows(blob_format: str, blob_bytes: bytes, ctx: PluginContext) -> Any:
+def _azure_rows(blob_format: str, blob_bytes: bytes, ctx: PluginContext, read: Callable[..., list[Any]] = list) -> Any:
     from elspeth.plugins.sources.azure_blob_source import AzureBlobSource
 
     source = AzureBlobSource(
@@ -102,14 +103,14 @@ def _azure_rows(blob_format: str, blob_bytes: bytes, ctx: PluginContext) -> Any:
         }
     )
     with patch(_AZURE_PATCH_AUTH, return_value=_ServiceClient(blob_bytes)):
-        return _outcome(lambda: list(source.load(ctx)))
+        return _outcome(lambda: read(source.load(ctx)))
 
 
 def test_azure_blob_json_array_too_deep_to_decode_is_quarantined_at_file_level() -> None:
     ctx = make_operation_context(plugin_name="azure_blob")
     blob = ('[{"id": 1, "x": ' + _nested_list(UNPARSEABLY_DEEP) + "}]").encode()
 
-    rows = _azure_rows("json", blob, ctx)
+    rows = _azure_rows("json", blob, ctx, rows_until_cut_short)
 
     assert isinstance(rows, list), f"load() raised {type(rows).__name__} instead of quarantining the blob"
     assert len(rows) == 1
@@ -121,7 +122,7 @@ def test_azure_blob_json_array_with_a_deep_row_is_quarantined_not_a_crash() -> N
     ctx = make_operation_context(plugin_name="azure_blob")
     blob = ('[{"id": 1, "x": ' + _nested_list(PARSEABLY_DEEP) + "}]").encode()
 
-    rows = _azure_rows("json", blob, ctx)
+    rows = _azure_rows("json", blob, ctx, rows_until_cut_short)
 
     assert isinstance(rows, list), f"load() raised {type(rows).__name__} instead of quarantining the blob"
     assert [row.is_quarantined for row in rows] == [True]

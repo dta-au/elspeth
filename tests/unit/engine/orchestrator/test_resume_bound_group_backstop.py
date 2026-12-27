@@ -93,7 +93,7 @@ class _EarlyCompletionResume:
             factory=self.factory,
             run_id=run_id,
             source_names_by_source={NodeID("source"): "source"},
-            source_lifecycle_by_source={NodeID("source"): "loaded"},
+            source_lifecycle_by_source={NodeID("source"): "exhausted"},
             has_restored_barrier_work=False,
             coordination_token=self.token,
         )
@@ -123,6 +123,7 @@ def test_resume_finalize_asks_the_backstop_before_deriving_the_terminal_status()
     db, the run id and the supplied graph, and it runs BEFORE derivation."""
     harness = _EarlyCompletionResume("run-backstop-order")
     harness.factory.run_status_projection.count_rows_discarded_by_source.return_value = 0
+    harness.factory.run_status_projection.sources_cut_short.return_value = ()
     order: list[str] = []
 
     def backstop(db: Any, run_id: str, graph: Any) -> None:

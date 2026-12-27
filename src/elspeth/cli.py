@@ -2363,6 +2363,7 @@ def _execute_pipeline_with_instances(
                 "run_id": result.run_id,
                 "status": result.status,  # RunStatus enum (str subclass)
                 "rows_processed": result.rows_processed,
+                "sources_cut_short": result.to_dict()["sources_cut_short"],
             }
             return {**execution, **_failure_fields(failures)}
     finally:
@@ -4368,6 +4369,7 @@ def resume(
                             "rows_sent_to_fallback": result.rows_sent_to_fallback,
                             "rows_discarded_by_source": discarded_by_source,
                             "collector_groups_failed": result.collector_groups_failed,
+                            "sources_cut_short": result.to_dict()["sources_cut_short"],
                             "status": result.status.value,
                             "exit_code": resume_exit_code,
                             **_failure_fields(failures),
@@ -4386,6 +4388,8 @@ def resume(
             typer.echo(f"  Records discarded by the source (not processed): {discarded_by_source}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
+            for cut in result.sources_cut_short:
+                typer.echo(f"  {cut.sentence}")
             _echo_incomplete_rows(failures)
 
         if resume_exit_code != 0:

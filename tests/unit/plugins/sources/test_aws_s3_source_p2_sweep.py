@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from tests.helpers.source_rows import rows_and_reason, rows_until_cut_short
 from tests.unit.plugins.sources.test_aws_s3_source import _source_for
 
 _MID_DOCUMENT_FAILURES = [
@@ -25,7 +26,7 @@ class TestJSONMidDocumentFailure:
     @pytest.mark.parametrize(("payload", "options"), _MID_DOCUMENT_FAILURES)
     def test_file_error_uses_next_unused_source_row_index(self, payload: bytes, options: dict[str, Any]) -> None:
         source, _, ctx = _source_for(payload, format="json", **options)
-        rows = list(source.load(ctx))
+        rows = rows_until_cut_short(source.load(ctx))
 
         assert [(row.is_quarantined, row.source_row_index) for row in rows] == [
             (False, 0),
@@ -38,16 +39,16 @@ class TestJSONMidDocumentFailure:
     @pytest.mark.parametrize(("payload", "options"), _MID_DOCUMENT_FAILURES)
     def test_file_error_states_rows_were_already_emitted(self, payload: bytes, options: dict[str, Any]) -> None:
         source, _, ctx = _source_for(payload, format="json", **options)
-        rows = list(source.load(ctx))
+        rows, reason = rows_and_reason(source.load(ctx))
 
         quarantine_error = rows[-1].quarantine_error
         assert quarantine_error is not None
         assert "2 rows were already emitted" in quarantine_error
-        assert ctx.validation_errors[-1]["error"] == quarantine_error
+        assert ctx.validation_errors[-1]["error"] == quarantine_error == reason
 
     def test_discard_mode_records_that_rows_were_already_emitted(self) -> None:
         source, _, ctx = _source_for(b'[{"id":1},{"id":2}] garbage', format="json", on_validation_failure="discard")
-        rows = list(source.load(ctx))
+        rows = rows_until_cut_short(source.load(ctx))
 
         assert [row.is_quarantined for row in rows] == [False, False]
         assert len(ctx.validation_errors) == 1
@@ -55,12 +56,12 @@ class TestJSONMidDocumentFailure:
 
     def test_failure_before_first_row_keeps_index_zero_and_plain_message(self) -> None:
         source, _, ctx = _source_for(b"[{", format="json")
-        rows = list(source.load(ctx))
+        rows = rows_until_cut_short(source.load(ctx))
 
         assert len(rows) == 1
         assert rows[0].is_quarantined
         assert rows[0].source_row_index == 0
-        assert rows[0].quarantine_error == "JSON object could not be parsed within configured bounds"
+        assert rows[0].quarantine_error == "JSON parse error: the document is not valid JSON"
 
 
 class TestRecordsAfterUnreadableRecord:
@@ -73,13 +74,20 @@ class TestRecordsAfterUnreadableRecord:
         payload = (oversized + ("\n" if newline_before_stray else "")).encode(encoding) + b"\x00"
         source, _, ctx = _source_for(payload, format="jsonl", max_record_chars=100, json_options={"encoding": encoding})
 
-        rows = list(source.load(ctx))
+        if not newline_before_stray:
+            # The stray byte belongs to the oversized line itself, so everything
+            # in it may be misread, line ends included: this line is the rest.
+            rows, reason = rows_and_reason(source.load(ctx))
+            assert reason.startswith(f"the text from line 1 on cannot be read as {encoding}")
+            assert [(row.source_row_index, row.quarantine_error, row.row["__line_number__"]) for row in rows] == [(0, reason, 1)]
+            assert [error["error"] for error in ctx.validation_errors] == [reason]
+            return
 
-        expected = [(0, "JSONL record exceeds configured character limit", {"__line_number__": 1})]
-        if newline_before_stray:
-            expected.append(
-                (1, f"JSON parse error at line 2: invalid {encoding} encoding", {"__raw_bytes_hex__": "00", "__line_number__": 2})
-            )
+        rows = list(source.load(ctx))
+        expected = [
+            (0, "JSONL record exceeds configured character limit", {"__line_number__": 1}),
+            (1, f"JSON parse error at line 2: invalid {encoding} encoding", {"__raw_bytes_hex__": "00", "__line_number__": 2}),
+        ]
         assert [(row.source_row_index, row.quarantine_error, row.row) for row in rows] == expected
         assert all(row.is_quarantined for row in rows)
         assert [(error["error"], error["row"]) for error in ctx.validation_errors] == [(message, row) for _, message, row in expected]
@@ -121,25 +129,22 @@ class TestRecordsAfterUnreadableRecord:
 
         assert [(row.is_quarantined, row.source_row_index) for row in rows] == [(False, 0), (True, 1)]
 
-    def test_csv_oversized_record_states_processing_stopped(self) -> None:
+    def test_csv_resumes_after_oversized_record(self) -> None:
+        # The reader can find the end of an oversized record in bounded pieces,
+        # so the records after it are read, as for JSONL.
         payload = b"id,name\n1,Ada\n2," + b"x" * 50 + b"\n3,Grace\n4,Linus\n"
         source, _, ctx = _source_for(payload, format="csv", max_record_chars=20)
         rows = list(source.load(ctx))
 
-        assert [row.is_quarantined for row in rows] == [False, True]
-        message = rows[1].quarantine_error
-        assert message is not None
-        assert "stopped at row 2" in message
-        assert "later records were not read" in message
-        assert ctx.validation_errors[-1]["error"] == message
+        assert [(row.is_quarantined, row.source_row_index) for row in rows] == [(False, 0), (True, 1), (False, 2), (False, 3)]
+        assert rows[1].quarantine_error == "CSV record exceeds 20 characters"
+        assert ctx.validation_errors[-1]["error"] == rows[1].quarantine_error
+        assert [rows[2].row["name"], rows[3].row["name"]] == ["Grace", "Linus"]
 
     def test_csv_parse_error_states_processing_stopped(self) -> None:
         payload = b'id,name\n1,Ada\n2,"Gr"ace\n3,Grace\n'
         source, _, ctx = _source_for(payload, format="csv")
-        rows = list(source.load(ctx))
+        rows, reason = rows_and_reason(source.load(ctx))
 
         assert [row.is_quarantined for row in rows] == [False, True]
-        message = rows[1].quarantine_error
-        assert message is not None
-        assert "stopped at row 2" in message
-        assert "later records were not read" in message
+        assert reason == rows[1].quarantine_error == "CSV parse error at line 3: ',' expected after '\"'"

@@ -76,6 +76,7 @@ from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.blobs_inline import (
     BLOB_INLINE_AGGREGATE_BYTE_CAP,
@@ -1446,7 +1447,18 @@ def _session_status_from_run_result_status(status: RunStatus) -> SessionRunStatu
         ) from exc
 
 
-def _structural_failure_message(*, rows_processed: int, collector_groups_failed: int = 0, failure_samples: str = "") -> str:
+def _cut_short_sentences(sources: Sequence[SourceCutShort]) -> str:
+    """What was not read comes first: the counts after it say nothing about those rows."""
+    return "".join(f"{source.sentence[0].upper()}{source.sentence[1:]} " for source in sources)
+
+
+def _structural_failure_message(
+    *,
+    rows_processed: int,
+    collector_groups_failed: int = 0,
+    failure_samples: str = "",
+    sources_cut_short: Sequence[SourceCutShort] = (),
+) -> str:
     """elspeth-0de989c56d / elspeth-5069612f3c — synthetic structural error
     for FAILED-from-row-shape after the rows_routed split.
 
@@ -1473,10 +1485,13 @@ def _structural_failure_message(*, rows_processed: int, collector_groups_failed:
     drill-down, including the free text.
     """
     base = (
+        f"{_cut_short_sentences(sources_cut_short)}"
         f"No row reached a success path (rows_processed={rows_processed}, "
         f"rows_succeeded=0, rows_routed_success=0, "
         f"collector_groups_failed={collector_groups_failed})."
     )
+    if sources_cut_short and rows_processed == 0 and not collector_groups_failed:
+        return base
     if collector_groups_failed:
         base += " Structural collector-group failures occurred."
     else:
@@ -1496,6 +1511,7 @@ def _partial_completion_message(
     rows_quarantined: int,
     collector_groups_failed: int = 0,
     failure_samples: str = "",
+    sources_cut_short: Sequence[SourceCutShort] = (),
 ) -> str:
     """Operator-readable summary for COMPLETED_WITH_FAILURES runs.
 
@@ -1514,6 +1530,7 @@ def _partial_completion_message(
     ``_structural_failure_message`` — see its docstring.
     """
     base = (
+        f"{_cut_short_sentences(sources_cut_short)}"
         f"Run completed with failures (rows_succeeded={rows_succeeded}, "
         f"rows_failed={rows_failed}, rows_routed_failure={rows_routed_failure}, "
         f"rows_quarantined={rows_quarantined}, "
@@ -5755,6 +5772,7 @@ class ExecutionServiceImpl:
                         rows_processed=result.rows_processed,
                         collector_groups_failed=result.collector_groups_failed,
                         failure_samples=samples_text,
+                        sources_cut_short=result.sources_cut_short,
                     )
                 else:
                     # RunRecord invariant (sessions/protocol.py:237-238) permits
@@ -5766,6 +5784,7 @@ class ExecutionServiceImpl:
                         rows_quarantined=result.rows_quarantined,
                         collector_groups_failed=result.collector_groups_failed,
                         failure_samples=samples_text,
+                        sources_cut_short=result.sources_cut_short,
                     )
             # R14 (Task I1): charge the run's LLM calls before its terminal status.
             self._record_run_token_usage(run_uuid, session_operation_lease, landscape_db=landscape_db, landscape_run_id=result.run_id)

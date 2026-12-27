@@ -1745,13 +1745,13 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("BlobRowsSource.load", "alias", "store = self._payload_store"),
         ("BlobRowsSource.load", "exists", "store.exists(entry.payload_ref)"),
     ),
-    "plugins/sources/csv_source.py": (("CSVSource.load", "filesystem", "open(self._path, 'rb')"),),
+    "plugins/sources/csv_source.py": (("CSVSource._load_path", "filesystem", "open(self._path, 'rb')"),),
     "plugins/sources/json_source.py": (
         ("JSONSource._load_jsonl", "filesystem", "open(self._path, encoding=self._read_encoding, errors=BYTE_ESCAPE_ERRORS, newline='')"),
         ("JSONSource._load_json_array", "filesystem", "open(self._path, encoding=self._read_encoding)"),
     ),
     "plugins/sources/text_source.py": (
-        ("TextSource.load", "filesystem", "open(self._path, encoding=read_encoding, errors=BYTE_ESCAPE_ERRORS, newline='')"),
+        ("TextSource._load_lines", "filesystem", "open(self._path, encoding=read_encoding, errors=BYTE_ESCAPE_ERRORS, newline='')"),
     ),
     "plugins/transforms/aws/textract_inline_analysis.py": (
         ("AWSTextractInlineAnalysis.__init__", "bind", "self._payload_store: PayloadStore | None = None"),
@@ -2711,6 +2711,7 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "source_name",
         "plugin_name",
         "lifecycle_state",
+        "cut_short_error_id",
         "config_hash",
         "schema_json",
         "schema_contract_json",

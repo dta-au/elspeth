@@ -67,6 +67,14 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+const COMPLETE_ACCOUNTING = {
+  source: { rows_processed: 3, rows_rejected: 0, rows_read: 3 },
+  sources: { source: { rows_processed: 3, rows_rejected: 0, rows_read: 3 } },
+  tokens: { emitted: 3, terminal: 3, succeeded: 3, failed: 0, structural: 0, pending: 0, abandoned: 0 },
+  routing: { routed_success: 0, routed_failure: 0, quarantined: 0, discarded: 0 },
+  integrity: { closure: "closed", missing_terminal_outcomes: 0, duplicate_terminal_outcomes: 0 },
+};
+
 describe("InlineRunResults", () => {
   beforeEach(() => {
     resetStore(usePreferencesStore);
@@ -976,6 +984,51 @@ describe("InlineRunResults", () => {
 
     expect(screen.getByText("run-old-1")).toBeInTheDocument();
     expect(screen.queryByText("run-active")).not.toBeInTheDocument();
+  });
+
+  it.each(["completed_with_failures", "failed"])(
+    "says which source of a %s run was not read to its end",
+    (status) => {
+      const sentence =
+        "source 'orders' was not read to its end: the quoted field in the record that starts at line 12 is never closed. Reading stopped there; the rest was not read.";
+      useExecutionStore.setState({
+        activeRunId: null,
+        progress: null,
+        runs: [
+          {
+            id: "run-cut-short",
+            session_id: "sess-1",
+            status,
+            accounting: { ...COMPLETE_ACCOUNTING, sources_cut_short: [sentence] },
+          } as never,
+        ],
+      } as never);
+
+      render(<InlineRunResults />);
+
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        `Not all of the input was read.S${sentence.slice(1)}`,
+      );
+    },
+  );
+
+  it("says nothing about unread input when every source was read to its end", () => {
+    useExecutionStore.setState({
+      activeRunId: null,
+      progress: null,
+      runs: [
+        {
+          id: "run-whole",
+          session_id: "sess-1",
+          status: "completed",
+          accounting: { ...COMPLETE_ACCOUNTING, sources_cut_short: [] },
+        } as never,
+      ],
+    } as never);
+
+    render(<InlineRunResults />);
+
+    expect(screen.queryByTestId("run-sources-cut-short")).not.toBeInTheDocument();
   });
 
   it("collapses run results behind a compact retained summary", async () => {

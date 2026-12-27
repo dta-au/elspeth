@@ -122,7 +122,7 @@ def seeded_run(tmp_path: Path) -> Generator[_SeededRun, None, None]:
         source_name="primary",
         plugin_name="test_source",
         config_hash=fake_sha256("source-config"),
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=leader_coordination_token(factory, run.run_id),
     )
     row, token = factory.data_flow.create_row_with_token(

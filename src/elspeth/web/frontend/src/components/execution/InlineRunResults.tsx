@@ -266,6 +266,20 @@ function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null
   );
 }
 
+/** The rows after the stop are in no count, so the counts alone read as a whole run. */
+function SourcesCutShortWarning({ run }: { run: Run | null }): JSX.Element | null {
+  const sentences = run?.accounting?.sources_cut_short ?? [];
+  if (sentences.length === 0) return null;
+  return (
+    <div role="alert" className="discard-summary-warning" data-testid="run-sources-cut-short">
+      <strong>Not all of the input was read.</strong>
+      {sentences.map((sentence) => (
+        <span key={sentence}>{sentence.charAt(0).toUpperCase() + sentence.slice(1)}</span>
+      ))}
+    </div>
+  );
+}
+
 export interface InlineRunResultsProps {
   showEmptyState?: boolean;
   /**
@@ -499,6 +513,7 @@ export function InlineRunResults({
         </div>
       </div>
 
+      {!isCollapsed && <SourcesCutShortWarning run={displayRun} />}
       {!isCollapsed && <DiscardSummaryWarning run={displayRun} />}
       {/* A run the server settled while this tab was not attached (reload,
           another tab) has no live progress, so ProgressView is not mounted.

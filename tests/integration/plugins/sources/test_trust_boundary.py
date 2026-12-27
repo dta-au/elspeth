@@ -33,6 +33,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.landscape import leader_coordination_token
+from tests.helpers.source_rows import rows_until_cut_short
 
 if TYPE_CHECKING:
     from elspeth.contracts.plugin_context import ValidationErrorToken
@@ -79,6 +80,7 @@ class _TestablePluginContext(PluginContext):
         return ValidationErrorToken(
             row_id="test-row",
             node_id=self.node_id or "test-node",
+            error_id=f"error-{len(self.validation_errors)}",
             destination=destination,
         )
 
@@ -498,7 +500,7 @@ class TestJSONSourceBoundary:
             }
         )
         ctx = _make_test_context()
-        rows = list(source.load(ctx))
+        rows = rows_until_cut_short(source.load(ctx))
 
         # Entire file parse fails — quarantined as file-level error
         assert len(rows) == 1

@@ -6152,7 +6152,9 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "pending_source_snapshot_rows",
         "<non-session-write-connection>",
         "write_connection",
-        "1b88581d903d77c9",
+        # The snapshot now also says how the source ended, compared with the
+        # recorded state between the two reads. Both are the same SELECTs.
+        "bff0dbc5d22834e0",
         1,
         None,
     ),
@@ -6161,7 +6163,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "pending_source_snapshot_rows",
         "<non-session-write-connection>",
         "write_connection",
-        "a7bb7df0354d182a",
+        "465bd6836488a920",
         1,
         None,
     ),
@@ -6529,12 +6531,13 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "check_source_lifecycle_resumable",
         "<non-session-write-connection>",
         "write_connection",
-        "6ecbf04c54666c79",
+        "466e38e6800dd974",
         1,
         None,
         # A shared canonical-version resume check was added above. The states
         # it reads are judged by source_lifecycle.incomplete_sources; the
-        # connection and its one SELECT are as reviewed.
+        # connection and its one SELECT are as reviewed. Only the docstring
+        # changed when a source that was cut short joined those states.
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the

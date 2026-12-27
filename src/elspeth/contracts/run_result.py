@@ -14,6 +14,7 @@ from typing import Any
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.freeze import deep_thaw, freeze_fields, require_int
+from elspeth.contracts.source_end import SourceCutShort
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,7 @@ class RunResult:
     rows_diverted: int = 0  # Rows an output refused: discarded (also in rows_failed) or sent to its fallback
     rows_sent_to_fallback: int = 0  # Rows an output refused that its fallback took: neither succeeded nor failed
     routed_destinations: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    sources_cut_short: tuple[SourceCutShort, ...] = ()  # Sources that stopped before the end of their input
 
     def __post_init__(self) -> None:
         if not self.run_id:
@@ -109,6 +111,11 @@ class RunResult:
         A run that quarantined every row is COMPLETED_WITH_FAILURES, not
         FAILED — the pipeline made a clean determination on every row.
 
+        A run with a source that was not read to its end is never complete,
+        whatever its rows say: it is COMPLETED_WITH_FAILURES if a row
+        succeeded, else FAILED. Only then may COMPLETED_WITH_FAILURES stand
+        without a failed or quarantined row.
+
         ``rows_coalesce_failed`` and ``collector_groups_failed`` are separate
         structural failure signals, never added to failed-row totals or offset
         by quarantine.
@@ -116,6 +123,13 @@ class RunResult:
         Non-terminal (``RUNNING``) and signal-bounded (``INTERRUPTED``)
         statuses bypass the predicate.
         """
+        if self.sources_cut_short and self.status in (RunStatus.COMPLETED, RunStatus.COMPLETED_WITH_FAILURES, RunStatus.EMPTY):
+            if self.status is RunStatus.COMPLETED_WITH_FAILURES and self.rows_succeeded > 0:
+                return
+            raise ValueError(
+                f"RunResult: status={self.status.name} does not fit a run with a source that was not read to its end "
+                f"(rows_succeeded={self.rows_succeeded}); use status=COMPLETED_WITH_FAILURES when a row succeeded, else status=FAILED"
+            )
         terminal_clean_indicator = self.rows_succeeded > 0 or self.rows_quarantined > 0
         failure_indicator = (
             (self.rows_failed - self.rows_quarantined) > 0 or self.rows_coalesce_failed > 0 or self.collector_groups_failed > 0
@@ -237,6 +251,7 @@ class RunResult:
             "rows_diverted": self.rows_diverted,
             "rows_sent_to_fallback": self.rows_sent_to_fallback,
             "routed_destinations": deep_thaw(self.routed_destinations),
+            "sources_cut_short": [{"source_name": cut.source_name, "reason": cut.reason} for cut in self.sources_cut_short],
         }
 
 
@@ -250,6 +265,7 @@ def derive_terminal_run_status(
     rows_quarantined: int,
     rows_coalesce_failed: int,
     collector_groups_failed: int = 0,
+    source_cut_short: bool = False,
 ) -> RunStatus:
     """Pick a terminal RunStatus from ADR-019 lifecycle counters.
 
@@ -271,6 +287,9 @@ def derive_terminal_run_status(
 
     Decision tree:
 
+    * ``source_cut_short`` (a source was not read to its end, so the run did
+      not do its work, whatever its rows say): ``rows_succeeded > 0`` ->
+      COMPLETED_WITH_FAILURES, else FAILED.
     * ``rows_processed == 0``:
       - ``failure_indicator`` -> FAILED
       - ``terminal_clean_indicator`` (resume continuation shape with
@@ -309,6 +328,9 @@ def derive_terminal_run_status(
             "derive_terminal_run_status: rows_quarantined must be a subset of rows_failed "
             f"(got rows_quarantined={rows_quarantined}, rows_failed={rows_failed})"
         )
+
+    if source_cut_short:
+        return RunStatus.COMPLETED_WITH_FAILURES if rows_succeeded > 0 else RunStatus.FAILED
 
     terminal_clean_indicator = rows_succeeded > 0 or rows_quarantined > 0
     failure_indicator = (rows_failed - rows_quarantined) > 0 or rows_coalesce_failed > 0 or collector_groups_failed > 0

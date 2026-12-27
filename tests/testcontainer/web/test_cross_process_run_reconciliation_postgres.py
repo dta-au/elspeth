@@ -148,7 +148,7 @@ def _die_after_engine_result(session_url, landscape_url, data_dir, terminal, con
                         source_name="source",
                         plugin_name="test_source",
                         config_hash="0" * 64,
-                        # Still reading: ``loaded``/``exhausted`` are complete lifecycle states.
+                        # Still reading: a source in ``cut_short`` or ``exhausted`` delivers no more.
                         lifecycle_state="loading",
                         coordination_token=leader,
                     )

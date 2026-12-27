@@ -1146,7 +1146,17 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # recorded gate settings. The gate node keys, the settings digest of the run and
 # the projection digests derived from them move; with those mapped back, every
 # case equals its previous run. Previous registry pin 696da74e...
-EXPECTED_CASE_REGISTRY_SHA256 = "083880a09c09adddc7dc16eac2aabb0058406e58b592ae66509c175132d86f04"
+# The CSV source loses one row to a bad byte, not the file: its digest moves in
+# fifteen node records and in the reopen-resume full history (7d9f0d6c... ->
+# 1aa8f764..., measured by the production harness). With the former digest put
+# back, the manifest differs in that history pin only. Previous registry pin
+# 083880a0...
+# The CSV and JSON sources say where they stopped reading: the CSV digest moves
+# in fifteen node records, the JSON digest in one, and both in the reopen-resume
+# full history (1aa8f764... -> f3067668..., measured by the production harness;
+# with both former digests put back the former history holds). Nothing else in
+# the registry changes. Previous registry pin fee1f86b...
+EXPECTED_CASE_REGISTRY_SHA256 = "7af5340371621ea51b9d58c2da0b7e763880dceab8372ac45aa97bb0b9180249"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

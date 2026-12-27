@@ -50,7 +50,7 @@ from elspeth.core.config import RateLimitSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.core.landscape.schema import (
-    SOURCE_COMPLETE_LIFECYCLE_STATES,
+    SOURCE_DELIVERS_NO_MORE_STATES,
     rows_table,
     run_coordination_events_table,
     run_coordination_table,
@@ -455,7 +455,7 @@ class _Harness:
         return {
             "status": None if run is None else run.status,
             "rows": rows,
-            "complete": bool(sources) and all(source in SOURCE_COMPLETE_LIFECYCLE_STATES for source in sources),
+            "complete": bool(sources) and all(source in SOURCE_DELIVERS_NO_MORE_STATES for source in sources),
             "abandoned": abandoned,
         }
 

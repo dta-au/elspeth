@@ -30,7 +30,7 @@ from tests.unit.engine.orchestrator.test_source_replay import _failed_source_sta
     [
         ("declarations", "source declarations differ"),
         ("duplicate-name", "source declarations differ"),
-        ("incomplete", "was not exhausted"),
+        ("incomplete", "may have rows that were not read"),
         ("missing-node", "node is missing"),
         ("plugin", "plugin identity differs"),
         ("config-json", "audited config is corrupt"),

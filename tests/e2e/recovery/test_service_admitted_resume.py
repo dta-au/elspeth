@@ -108,7 +108,7 @@ def _service_admitted_run(tmp_path: Path, status: RunStatus) -> _ServiceRun:
         conn.execute(
             run_sources_table.update()
             .where(run_sources_table.c.run_id == permit.run_id, run_sources_table.c.source_name == "primary")
-            .values(lifecycle_state="loaded")
+            .values(lifecycle_state="exhausted")
         )
         header = runs_table.update().where(runs_table.c.run_id == permit.run_id)
         if status is RunStatus.RUNNING:

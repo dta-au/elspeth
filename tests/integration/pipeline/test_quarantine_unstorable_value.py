@@ -29,7 +29,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
-from elspeth.engine.orchestrator.source_replay import AuditedSource, _verified_rows, prepare_audited_sources
+from elspeth.engine.orchestrator.source_replay import AuditedSource, _verified_reading, prepare_audited_sources
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
@@ -287,7 +287,7 @@ def test_verify_compares_substituted_live_row():
     row = SourceRow.quarantined({"n": None, "other": 1}, "bad", "quarantine", source_row_index=0)
     audited = AuditedSource("primary", "source", (row,), None, "{}", None, None)
     with pytest.raises(VerificationMismatchError, match="row 0 substitutions differ from audited run"):
-        _verified_rows(as_source(source), None, audited)
+        _verified_reading(as_source(source), None, audited)
 
 
 def test_refused_row_hash_leaves_no_row_or_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

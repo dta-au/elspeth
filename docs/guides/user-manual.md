@@ -175,9 +175,22 @@ fallback output` name every row that ended once, and `quarantined` is a part of
 ⚠ Run EMPTY: 0 rows processed, no row was taken | 2 discarded by the source | 0.10s total
 ```
 
+If a source could not be read to its end, the next line names it, the reason and
+the place. The rows before that place are written. The run ends `PARTIAL` with
+exit code 1, or `FAILED` with exit code 2 if no row succeeded:
+
+```
+source 'orders' was not read to its end: CSV parse error: the quoted field in the record that starts at line 12 is never closed. Reading stopped there; the rest was not read.
+```
+
+Correct the file and start a new run. A resume cannot read the rest. See [When a
+source is not read to its
+end](../reference/configuration.md#when-a-source-is-not-read-to-its-end).
+
 In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
 `quarantined`, `sent_to_fallback` and `rows_split_or_combined`, and the
-discarded records as `discarded_by_source`. The result of `elspeth resume` names
+discarded records as `discarded_by_source`. `sources_cut_short` lists the sources
+that were not read to their end, with `source_name` and `reason`. The result of `elspeth resume` names
 `rows_quarantined` and `rows_sent_to_fallback` too, and the discarded records as
 `rows_discarded_by_source`.
 

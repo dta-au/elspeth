@@ -169,10 +169,12 @@ arms, each the mirror of an existing structural refusal in
 | No `run_sources` records exist | `EmptyResumeStateError` (resume.py:734) |
 | Any `run_sources.lifecycle_state` outside the source-complete set | `IncompleteSourceResumeError` (resume.py:742) |
 
-The source-complete set (`EXHAUSTED`, `LOADED`) — currently the private
-`_SOURCE_COMPLETE_LIFECYCLE_STATES` in `resume.py` — moves to
-`contracts` beside `RunSourceLifecycleState` as the shared
-`SOURCE_COMPLETE_LIFECYCLE_STATES`, imported by both consumers. Both
+The source-complete set — then the private
+`_SOURCE_COMPLETE_LIFECYCLE_STATES` in `resume.py` — moves beside
+`RunSourceLifecycleState` as a shared constant, imported by both consumers.
+Since 0.8.21 it is `SOURCE_DELIVERS_NO_MORE_STATES` (`EXHAUSTED`,
+`CUT_SHORT`): a source that was not read to its end delivers no more rows
+either, so a resume may go on. Both
 consumers point the same safety direction: the resume gate refuses when a
 source is incomplete, the sweep abandons when the same refusal would fire;
 a drift between them is the exact bug class the shared constant prevents.
@@ -405,7 +407,8 @@ Surface, in dependency order (parity-swept against every consumer of
    `{BUFFERED, ABANDONED}`; `_TERMINAL_PAIR_FIELD_CONSTRAINTS` gains
    `(None, ABANDONED)` with all discriminators forbidden.
 3. `contracts/lifecycle.py` (or wherever `RunSourceLifecycleState` lives) —
-   `SOURCE_COMPLETE_LIFECYCLE_STATES` moves in from `resume.py`.
+   the source-complete set moves in from `resume.py` (now
+   `SOURCE_DELIVERS_NO_MORE_STATES`).
 4. `engine/orchestrator/counter_classification.py` — `(None, ABANDONED)`
    entry: `increments=()`, `forbidden_in_processing_results=True`;
    non-terminal lockstep assertion updated.

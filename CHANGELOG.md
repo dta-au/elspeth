@@ -18,7 +18,7 @@ cannot show their transcript or continue in this release; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
 current snapshot format, and this release does not migrate stored graphs.
 Payload purge requires explicit enrollment. The session epoch moves to 85
-and the Landscape epoch moves to 55. Preserve both old stores with the
+and the Landscape epoch moves to 56. Preserve both old stores with the
 application that recorded them and provision new stores. Earlier releases
 refuse stores created by 0.8.21. Resuming a run
 across a release is not supported; finish or abandon interrupted runs before
@@ -27,6 +27,11 @@ or an image.
 
 ### Upgrade notes
 
+- **Expect exit code 1 or 2 from a file that cannot be read to its end.** Scripts that took exit code 0 for such a run
+  now see the failure, and a pipeline that names the run in `depends_on` does not start any more. A daily file that always
+  had one bad quote fails like this for the first time after the upgrade. Correct the file at the place that the closing
+  line names and start a new run. A custom source that cannot read the rest of its input raises `SourceNotReadToEndError`; see the
+  [plugin protocol](docs/contracts/plugin-protocol.md).
 - **Add `on_error` to every gate.** ELSPETH refuses a pipeline without it
   before anything runs. Search for `^gates:` across settings files, then run
   `elspeth validate --settings <file>` to name each gate missing the field.
@@ -270,7 +275,7 @@ or an image.
   formatting. It keeps destinations even for links inside code.
   Pages exceeding the tree or conversion limits produce a row error. Request
   a smaller page, or choose text output for a Markdown conversion limit.
-- **Sessions epoch 85 and Landscape epoch 55.** Sessions epoch 85 records the
+- **Sessions epoch 85 and Landscape epoch 56.** Sessions epoch 85 records the
   version of the credential check as 3 and stores advisor checkpoint records
   without `email_redactions`. Epoch 84 records
   the operation that every completed web Composer tool call was admitted as.
@@ -335,7 +340,13 @@ or an image.
   messages API, capture a fresh response with tool rows included. A listed
   result may contain rendered hints. Its stored hash identifies the original
   result in Sessions.
-- **Preserve the old Landscape store and provision a new epoch-55 Landscape store.**
+- **Preserve the old Landscape store and provision a new epoch-56 Landscape store.**
+  Epoch 56 records a source that was not read to its end as `cut_short` in
+  `run_sources.lifecycle_state`, and the validation error that says why in
+  `run_sources.cut_short_error_id`. The state `loaded`, which no run recorded, is
+  gone. The stored copy of a source's rows (`snapshot_for_resume`) also records
+  whether the source was read to its end.
+
   Epoch 55 has these changes:
   - A run that is being prepared keeps its hold on stored payloads for as long as it makes progress.
   - Each attempt of a row at a node records the attempt at which that piece of work began. The audit export carries it
@@ -347,7 +358,7 @@ or an image.
   releasing the row. Epoch 53 added the payload ledger. Preserve that
   ledger and its payload directory with the database that owns them.
   ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20,
-  and epoch-52, epoch-53 and epoch-54 stores from earlier 0.8.21 builds. Adding
+  and epoch-52, epoch-53, epoch-54 and epoch-55 stores from earlier 0.8.21 builds. Adding
   indexes cannot supply the run policy, call timing, payload records,
   journal offsets or original routing evidence.
   Preserve and replace earlier development stores missing either the group
@@ -853,6 +864,21 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 
 ### Fixed
 
+- A CSV record with bytes that are not valid in the configured encoding usually costs that row only. The `csv` source and the S3
+  source ended there, and the rows after it were missing. The reason names the line and the encoding, and the rejected row
+  holds the bytes of the record. An S3 record over `max_record_chars` also costs only itself. With `hz`, `iso2022_*` or
+  `utf-7`, CSV, JSON Lines and text sources stop at the first undecodable record because line ends may be lost.
+- A run whose source could not be read to its end no longer ends `completed` with exit code 0. With
+  `on_validation_failure: discard`, a quote that was never closed, or a header or JSON document that could not be read,
+  ended the source without a message. A CSV file read with an encoding that does not fit it could count as an empty file.
+  The rows before that place are still written. The run ends `PARTIAL` with exit code 1, or
+  `FAILED` with exit code 2 if no row succeeded. The closing line, the JSON events (`sources_cut_short`), the run page and
+  the stored error name the source, the reason and the place, and say that the rest was not read. This holds for the
+  `csv`, `json`, `text`, `aws_s3` and `azure_blob` sources. After an output write fails, `resume` can finish the rows
+  from other sources even if one CSV file was empty or had an unreadable header. See
+  [When a source is not read to its end](docs/reference/configuration.md#when-a-source-is-not-read-to-its-end).
+- A failed run with the audit export enabled exits with code 2, as other failed runs do. It exited with code 4 and named the
+  export as the fault. A failed run is not exported, because it can still be resumed.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another

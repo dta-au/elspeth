@@ -54,6 +54,7 @@ class ExecutionResult(TypedDict):
         run_id: Unique identifier for this pipeline run.
         status: Execution status (e.g., "completed", "failed").
         rows_processed: Total number of rows processed.
+        sources_cut_short: Name and reason of each source that was not read to its end.
 
     Optional fields (may be added for detailed reporting):
         rows_succeeded: Number of rows that completed successfully.
@@ -64,6 +65,7 @@ class ExecutionResult(TypedDict):
     run_id: str
     status: RunStatus  # Strict: enum (str subclass) instead of naked string
     rows_processed: int
+    sources_cut_short: list[dict[str, str]]
     rows_succeeded: NotRequired[int]
     rows_failed: NotRequired[int]
     duration_seconds: NotRequired[float]

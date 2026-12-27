@@ -14,6 +14,7 @@ from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sources.azure_blob_source import AzureBlobSource
 from tests.fixtures.deployment_options import AZURE_BLOB_OPTIONS
 from tests.fixtures.factories import make_operation_context
+from tests.helpers.source_rows import rows_and_reason, rows_until_cut_short
 
 # Dynamic schema config for tests - DataPluginConfig requires schema
 DYNAMIC_SCHEMA = {"mode": "observed"}
@@ -385,7 +386,7 @@ class TestAzureBlobSourceJSON:
         mock_blob_client.return_value = _BlobClientDouble(data=json_data)
 
         source = AzureBlobSource(make_config(format="json"))
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         assert results[0].is_quarantined is True
@@ -398,12 +399,12 @@ class TestAzureBlobSourceJSON:
         mock_blob_client.return_value = _BlobClientDouble(data=json_data)
 
         source = AzureBlobSource(make_config(format="json"))
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         assert results[0].is_quarantined is True
         assert results[0].quarantine_error is not None
-        assert "Invalid JSON" in results[0].quarantine_error
+        assert "JSON parse error at line 1" in results[0].quarantine_error
 
     def test_json_data_key_missing_quarantined_not_crash(self, mock_blob_client: Any, ctx: PluginContext) -> None:
         """Missing data_key is quarantined as structure error."""
@@ -416,7 +417,7 @@ class TestAzureBlobSourceJSON:
                 json_options={"data_key": "items"},
             )
         )
-        results = list(source.load(ctx))
+        results = rows_until_cut_short(source.load(ctx))
 
         assert len(results) == 1
         assert results[0].is_quarantined is True
@@ -672,11 +673,11 @@ class TestAzureBlobSourceErrors:
         mock_blob_client.return_value = _BlobClientDouble(data=bad_data)
 
         source = AzureBlobSource(make_config())
-        rows = list(source.load(ctx))
+        rows, reason = rows_and_reason(source.load(ctx))
         assert len(rows) == 1
         assert rows[0].is_quarantined
-        assert rows[0].quarantine_error is not None
-        assert "Failed to decode" in rows[0].quarantine_error
+        assert rows[0].quarantine_error == reason
+        assert reason == "CSV decode error at line 1: the header holds bytes that are not valid utf-8"
 
     def test_csv_parse_error_quarantines(self, mock_blob_client: Any, ctx: PluginContext) -> None:
         """BUG-BLOB-01: CSV parse errors quarantine instead of crashing."""

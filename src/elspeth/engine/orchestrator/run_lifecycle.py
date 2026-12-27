@@ -66,6 +66,7 @@ from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.ids import generate_id
+from elspeth.core.landscape.export_read_model import _EXPORT_TERMINAL
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.held_locks import START_STOPS, LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
@@ -1027,8 +1028,9 @@ class RunLifecycleCoordinator:
                 duration_seconds=run_duration,
             )
 
-            # EXPORT phase - post-run landscape export (if enabled)
-            if settings is not None and settings.landscape.export.enabled:
+            # EXPORT phase - post-run landscape export (if enabled). A failed run
+            # has none: it can still be resumed, so its audit record is not final.
+            if settings is not None and settings.landscape.export.enabled and terminal_status in _EXPORT_TERMINAL:
                 if sink_factory is None:
                     raise ValueError(
                         "Export is enabled but no sink_factory was provided to orchestrator.run(). "
@@ -1093,6 +1095,7 @@ class RunLifecycleCoordinator:
                 rows_routed_failure=result.rows_routed_failure,
                 routed_destinations=result.routed_destinations,
                 collector_groups_failed=result.collector_groups_failed,
+                sources_cut_short=result.sources_cut_short,
             )
 
             return result

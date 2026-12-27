@@ -347,7 +347,7 @@ class SourceLifecycleResumeGate:
 
     ``lifecycle_by_source`` carries every declared source (name → state);
     ``incomplete_sources`` is the subset outside
-    ``SOURCE_COMPLETE_LIFECYCLE_STATES`` — the exact payload
+    ``SOURCE_DELIVERS_NO_MORE_STATES`` — the exact payload
     ``IncompleteSourceResumeError`` requires. ``check`` is the advisory
     verdict: ``can_resume=False`` iff ``incomplete_sources`` is non-empty.
     An empty ``lifecycle_by_source`` passes this gate vacuously; the
@@ -381,9 +381,9 @@ def check_source_lifecycle_resumable(db: LandscapeDB, run_id: str) -> SourceLife
     (elspeth-1f5b83cd28; same parity contract as
     :func:`check_run_status_resumable`, elspeth-2f23292372). Resume never
     reopens a source (NullSource stands in): it re-drives only the durable
-    scheduler work of rows the run already ingested, so a source that never
-    reached a complete lifecycle state (``SOURCE_COMPLETE_LIFECYCLE_STATES``)
-    may have unread rows that no resume can recover.
+    scheduler work of rows the run already ingested, so a source outside
+    ``SOURCE_DELIVERS_NO_MORE_STATES`` may have unread rows that no resume can
+    recover.
     """
     with db.engine.connect() as conn:
         rows = conn.execute(
@@ -865,8 +865,8 @@ class RecoveryManager:
         - Its canonical version and engine release match
         - At least one checkpoint exists for recovery
         - The checkpoint's upstream topology is compatible with current graph
-        - Every declared source reached a complete lifecycle state
-          (``SOURCE_COMPLETE_LIFECYCLE_STATES``) — the same precondition
+        - Every declared source delivers no more rows
+          (``SOURCE_DELIVERS_NO_MORE_STATES``) — the same precondition
           ``resume()`` enforces via ``IncompleteSourceResumeError``
         - Every minted member of every bound group is satisfiable (spec §8) —
           the same precondition ``resume()`` enforces via
