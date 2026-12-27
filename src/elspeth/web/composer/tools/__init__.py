@@ -92,7 +92,6 @@ from elspeth.web.composer.tools.discovery import (
 from elspeth.web.composer.tools.generation import (
     _BLOCKING_DIAGNOSTIC_CODES,
     _blocking_diagnostic,
-    compute_proof_diagnostics,
     get_expression_grammar,
 )
 from elspeth.web.composer.tools.sessions import (
@@ -146,7 +145,6 @@ __all__ = [
     "_prevalidate_plugin_options",
     "_utc_day_start",
     "build_set_pipeline_candidate",
-    "compute_proof_diagnostics",
     "diff_states",
     "execute_tool",
     "finalize_tool_result",

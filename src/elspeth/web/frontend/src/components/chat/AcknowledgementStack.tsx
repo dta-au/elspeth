@@ -1,12 +1,11 @@
 // ============================================================================
-// AcknowledgementStack.tsx — decision-panel rows for LLM-authored
-// decisions awaiting acknowledgement.
+// AcknowledgementStack.tsx — decisions awaiting acknowledgement.
 //
 // Driven by the existing `pendingBySession[sessionId]`
 // projection; renders nothing when empty so the conversation is unobstructed
 // ("clear it to proceed").
 //
-//   * Header: "N decisions the LLM made — acknowledge each".
+//   * Header names the author only when known for the whole stack.
 //   * Cards ordered by pipeline step then created_at (stable).
 //   * ONE foot-of-stack session opt-out link (reuses the store's optOut
 //     action + the shared error mapping + the verbatim ConfirmDialog copy).
@@ -22,6 +21,7 @@ import type { InterpretationEvent } from "@/types/interpretation";
 import { Button } from "@/components/ui";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { AcknowledgementCard } from "./AcknowledgementCard";
+import { reviewAuthor } from "./promptTemplateDisplay";
 import { supportsAmendment } from "./acknowledgementLabels";
 import {
   buildStepOrder,
@@ -217,10 +217,11 @@ export function AcknowledgementStack({
   if (pending.length === 0) return noticeLine || null;
 
   const count = pending.length;
+  const attribution = pending.every((event) => reviewAuthor(event) === "llm") ? " the LLM made" : "";
   const headerText =
     count === 1
-      ? "1 decision the LLM made — acknowledge it"
-      : `${count} decisions the LLM made — acknowledge each`;
+      ? `1 decision${attribution} — acknowledge it`
+      : `${count} decisions${attribution} — acknowledge each`;
 
   return (
     <section

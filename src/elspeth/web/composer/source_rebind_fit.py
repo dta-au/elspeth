@@ -252,7 +252,7 @@ def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMi
     with a bracket alone, or can be read as one document into its third line;
     a damaged line in front of JSON Lines cannot.
     """
-    codec = decoding_codec(config.encoding)
+    codec = decoding_codec(config.encoding, content)
     head: list[str] = []
     offset = third_line = 0
     try:

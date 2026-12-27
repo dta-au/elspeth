@@ -43,6 +43,9 @@ from elspeth.contracts.composer_state import (
     CompositionEdgePayload,
     CompositionJsonObject,
     CompositionMetadataPayload,
+    CompositionNodePayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
     NodeType,
     ReviewedSourceRecord,
 )
@@ -115,6 +118,7 @@ from elspeth.web.composer.state import (
     aggregation_trigger_error_detail,
 )
 from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
+from elspeth.web.composer.state_comparison import is_reordered, nodes_by_id, reordered_branches, same_value
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
@@ -160,6 +164,7 @@ from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 from elspeth.web.validation import (
     INTERPRETATION_PLACEHOLDER_RE,
+    _validate_accepted_value_content,
 )
 
 
@@ -395,7 +400,7 @@ def _options_with_pending_requirement(
         next_requirements: list[object] = []
         replaced = False
         for existing in requirements:
-            if not isinstance(existing, Mapping) or existing.get("kind", InterpretationKind.VAGUE_TERM.value) != replace_kind.value:
+            if not isinstance(existing, Mapping) or "kind" not in existing or existing["kind"] != replace_kind.value:
                 next_requirements.append(existing)
                 continue
             if current_field_value is not None and _requirement_matches_field_value(existing, current_field_value):
@@ -1158,12 +1163,22 @@ class _StateDiffBody(TypedDict):
     outputs: _StateDiffCollectionChanges
     baseline_kind: NotRequired[Literal["request_start", "last_validated"]]
     sources: NotRequired[_StateDiffCollectionChanges]
+    order_changed: NotRequired[list[str]]
 
 
 class _StateDiffPayload(_StateDiffBody):
     warnings_introduced: list[str]
     warnings_resolved: list[str]
     total_changes: int
+
+
+def _differs[Component](
+    old: Component,
+    new: Component,
+    serialize: Callable[[Component], CompositionSourcePayload | CompositionNodePayload | CompositionEdgePayload | CompositionOutputPayload],
+) -> bool:
+    """Whether two components differ; an edit keeps the components that it does not touch."""
+    return old is not new and not same_value(serialize(old), serialize(new))
 
 
 def diff_states(
@@ -1176,8 +1191,9 @@ def diff_states(
 ) -> _StateDiffPayload:
     """Compare two composition states and return a structured change summary.
 
-    Reports added, removed, and modified sources/nodes/edges/outputs, plus
-    metadata changes. Used by the diff_pipeline tool.
+    Reports added, removed, and modified sources/nodes/edges/outputs, the
+    collections in another order, and metadata changes. A merge whose branches
+    are in another order is a modified node. Used by the diff_pipeline tool.
 
     Args:
         baseline_validation: Pre-computed validation for the baseline state.
@@ -1201,28 +1217,39 @@ def diff_states(
     if baseline_kind is not None:
         changes["baseline_kind"] = baseline_kind
 
-    if baseline.sources != current.sources:
+    baseline_names = set(baseline.sources)
+    current_names = set(current.sources)
+    modified_sources = sorted(
+        name
+        for name in baseline_names & current_names
+        if _differs(baseline.sources[name], current.sources[name], _serialize_composition_source)
+    )
+    if baseline_names != current_names or modified_sources:
         changes["sources_changed"] = True
-        baseline_names = set(baseline.sources)
-        current_names = set(current.sources)
         changes["sources"] = {
             "added": sorted(current_names - baseline_names),
             "removed": sorted(baseline_names - current_names),
-            "modified": sorted(name for name in baseline_names & current_names if baseline.sources[name] != current.sources[name]),
+            "modified": modified_sources,
         }
 
     # Metadata
     if (baseline.metadata.name, baseline.metadata.description) != (current.metadata.name, current.metadata.description):
         changes["metadata_changed"] = True
 
-    # Only identity leaves are needed here. Use the same text proof as the
-    # state writer without projecting the options of every component.
-    baseline_nodes = {_restore_text(n.id, "node.id"): n for n in baseline.nodes}
-    current_nodes = {_restore_text(n.id, "node.id"): n for n in current.nodes}
+    # Identities get the same text proof as in the state writer.
+    reordered_nodes = reordered_branches(baseline, current)
+    baseline_nodes = {_restore_text(nid, "node.id"): nodes for nid, nodes in nodes_by_id(baseline).items()}
+    current_nodes = {_restore_text(nid, "node.id"): nodes for nid, nodes in nodes_by_id(current).items()}
     for nid in current_nodes:
         if nid not in baseline_nodes:
             changes["nodes"]["added"].append(nid)
-        elif current_nodes[nid] != baseline_nodes[nid]:
+        elif (
+            nid in reordered_nodes
+            or len(baseline_nodes[nid]) != len(current_nodes[nid])
+            or any(
+                _differs(old, new, _serialize_composition_node) for old, new in zip(baseline_nodes[nid], current_nodes[nid], strict=True)
+            )
+        ):
             changes["nodes"]["modified"].append(nid)
     for nid in baseline_nodes:
         if nid not in current_nodes:
@@ -1234,7 +1261,7 @@ def diff_states(
     for eid in current_edges:
         if eid not in baseline_edges:
             changes["edges"]["added"].append(eid)
-        elif current_edges[eid] != baseline_edges[eid]:
+        elif _differs(baseline_edges[eid], current_edges[eid], _serialize_edge):
             changes["edges"]["modified"].append(eid)
     for eid in baseline_edges:
         if eid not in current_edges:
@@ -1246,11 +1273,25 @@ def diff_states(
     for name in current_outputs:
         if name not in baseline_outputs:
             changes["outputs"]["added"].append(name)
-        elif current_outputs[name] != baseline_outputs[name]:
+        elif _differs(baseline_outputs[name], current_outputs[name], _serialize_composition_output):
             changes["outputs"]["modified"].append(name)
     for name in baseline_outputs:
         if name not in current_outputs:
             changes["outputs"]["removed"].append(name)
+
+    reordered = [
+        collection
+        for collection, old, new in (
+            ("sources", baseline.sources, current.sources),
+            ("nodes", baseline_nodes, current_nodes),
+            ("edges", baseline_edges, current_edges),
+            ("outputs", baseline_outputs, current_outputs),
+        )
+        # An added name is a change of its own, wherever it stands.
+        if is_reordered(old, [name for name in new if name in old])
+    ]
+    if reordered:
+        changes["order_changed"] = reordered
 
     # Validation delta — reuse pre-computed validations when available
     if baseline_validation is None:
@@ -1267,7 +1308,7 @@ def diff_states(
         len(group["added"]) + len(group["removed"]) + len(group["modified"])
         for group in (changes["nodes"], changes["edges"], changes["outputs"])
     )
-    total += int(changes["sources_changed"]) + int(changes["metadata_changed"])
+    total += int(changes["sources_changed"]) + int(changes["metadata_changed"]) + len(reordered)
 
     return {
         **changes,
@@ -3260,6 +3301,14 @@ def _resolver_owned_interpretation_requirement_error(
             parsed_kind = InterpretationKind(kind)
         except ValueError:
             return malformed_error
+        if parsed_kind is InterpretationKind.VAGUE_TERM:
+            try:
+                _validate_accepted_value_content(draft)
+            except ValueError as exc:
+                return (
+                    f"{tool_name} refused the term definition in {INTERPRETATION_REQUIREMENTS_KEY}[{index}].draft. "
+                    f"It cannot be approved because {exc}. Send a plain-text definition and keep template expressions in the prompt."
+                )
         if parsed_kind is InterpretationKind.PIPELINE_DECISION:
             current_registration_error = composer_pipeline_decision_user_term_error(
                 user_term=user_term,
@@ -3409,54 +3458,6 @@ def _composition_canonical_interpretation_requirement_error(
         if INTERPRETATION_REQUIREMENTS_KEY in output.options:
             return f"{tool_name}: interpretation_requirements_invalid: canonical interpretation requirements failed invariant validation."
     return None
-
-
-@observation_boundary(
-    tier=3,
-    source="a trusted-path component options mapping (Tier-3 by shape) whose "
-    "interpretation_requirements rows may still carry the historical pre-canonical field set, "
-    "re-read from sessions.db storage or a YAML import",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant="returns options unchanged for every row shape outside the eligible legacy subset "
-    "(including a parse failure, which is swallowed so unconditional invariant B rejects the row); "
-    "never raises",
-)
-def _normalize_trusted_legacy_interpretation_requirements(
-    options: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Expand trusted legacy pending rows to the exact canonical shape once.
-
-    Only rows whose keys are a strict subset of the canonical schema and that
-    already carry the five historical identity/state fields are eligible.
-    Public input never reaches this helper. Any unknown field or parse failure
-    is preserved unchanged so unconditional invariant B rejects it.
-    """
-    if INTERPRETATION_REQUIREMENTS_KEY not in options:
-        return options
-    requirements_value = options[INTERPRETATION_REQUIREMENTS_KEY]
-    if type(requirements_value) not in (list, tuple):
-        return options
-    required_legacy_fields = {"id", "kind", "user_term", "draft", "status"}
-    needs_normalization = False
-    for requirement in requirements_value:
-        if not isinstance(requirement, Mapping):
-            return options
-        fields = set(requirement)
-        if not required_legacy_fields <= fields or not fields <= _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS | {"display_title"}:
-            return options
-        needs_normalization = needs_normalization or fields != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS
-    if not needs_normalization:
-        return options
-    try:
-        requirements = parse_interpretation_requirements(options)
-    except (KeyError, TypeError, ValueError):
-        return options
-    if requirements is None:
-        return options
-    normalized = dict(options)
-    normalized[INTERPRETATION_REQUIREMENTS_KEY] = [dict(requirement) for requirement in requirements]
-    return normalized
 
 
 @observation_boundary(

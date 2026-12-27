@@ -25,45 +25,70 @@ import {
 import { ComposerPage } from "./page-objects/composer-page";
 
 interface RunPollingProbe {
-  activeIntervalIds: Set<number>;
+  pendingTimerIds: Set<number>;
 }
 
+const RUN_POLL_MS = 3_000;
+
+// Counts what will ask again in three seconds, whether the page repeats one
+// interval or sets a new timeout after every request.
 async function installRunPollingClockProbe(page: ComposerPage["page"]): Promise<void> {
   await page.clock.install();
   const currentBrowserTime = await page.evaluate(() => Date.now());
   await page.clock.pauseAt(currentBrowserTime + 100);
-  await page.addInitScript(() => {
+  await page.addInitScript((pollMs) => {
     const originalSetInterval = window.setInterval.bind(window);
     const originalClearInterval = window.clearInterval.bind(window);
-    const activeIntervalIds = new Set<number>();
+    const originalSetTimeout = window.setTimeout.bind(window);
+    const originalClearTimeout = window.clearTimeout.bind(window);
+    const pendingTimerIds = new Set<number>();
     const probedWindow = window as typeof window & {
       __workspaceRunPollingProbe?: RunPollingProbe;
     };
-    probedWindow.__workspaceRunPollingProbe = { activeIntervalIds };
+    probedWindow.__workspaceRunPollingProbe = { pendingTimerIds };
     window.setInterval = ((
       handler: TimerHandler,
       timeout?: number,
       ...arguments_: unknown[]
     ) => {
-      const intervalId = originalSetInterval(handler, timeout, ...arguments_);
-      if (timeout === 3_000) activeIntervalIds.add(intervalId);
-      return intervalId;
+      const timerId = originalSetInterval(handler, timeout, ...arguments_);
+      if (timeout === pollMs) pendingTimerIds.add(timerId);
+      return timerId;
     }) as typeof window.setInterval;
-    window.clearInterval = ((intervalId?: number) => {
-      if (intervalId !== undefined) activeIntervalIds.delete(intervalId);
-      originalClearInterval(intervalId);
+    window.clearInterval = ((timerId?: number) => {
+      if (timerId !== undefined) pendingTimerIds.delete(timerId);
+      originalClearInterval(timerId);
     }) as typeof window.clearInterval;
-  });
+    window.setTimeout = ((
+      handler: TimerHandler,
+      timeout?: number,
+      ...arguments_: unknown[]
+    ) => {
+      if (timeout !== pollMs || typeof handler !== "function") {
+        return originalSetTimeout(handler, timeout, ...arguments_);
+      }
+      const timerId = originalSetTimeout(() => {
+        pendingTimerIds.delete(timerId);
+        handler(...arguments_);
+      }, timeout);
+      pendingTimerIds.add(timerId);
+      return timerId;
+    }) as typeof window.setTimeout;
+    window.clearTimeout = ((timerId?: number) => {
+      if (timerId !== undefined) pendingTimerIds.delete(timerId);
+      originalClearTimeout(timerId);
+    }) as typeof window.clearTimeout;
+  }, RUN_POLL_MS);
 }
 
-async function activeRunPollingIntervals(page: ComposerPage["page"]): Promise<number> {
+async function pendingRunPolls(page: ComposerPage["page"]): Promise<number> {
   return await page.evaluate(() => {
     const probedWindow = window as typeof window & {
       __workspaceRunPollingProbe?: RunPollingProbe;
     };
     const probe = probedWindow.__workspaceRunPollingProbe;
     if (probe === undefined) throw new Error("run polling probe is not installed");
-    return probe.activeIntervalIds.size;
+    return probe.pendingTimerIds.size;
   });
 }
 
@@ -594,12 +619,12 @@ test.describe("Composer deterministic workspace geometry", () => {
           phase: "mount",
         })),
       );
-      await expect.poll(() => activeRunPollingIntervals(page)).toBe(0);
+      await expect.poll(() => pendingRunPolls(page)).toBe(0);
 
       setRunHistoryRequestPhase(page, "activate-run");
       await composer.artifactTab("Run").click();
       await expect(page.getByText("Pipeline running.", { exact: true })).toBeVisible();
-      await expect.poll(() => activeRunPollingIntervals(page)).toBe(1);
+      await expect.poll(() => pendingRunPolls(page)).toBe(1);
       await expect
         .poll(() => workspaceScenarioTelemetry(page).runHistoryRequestLog)
         .toHaveLength(4);
@@ -625,6 +650,7 @@ test.describe("Composer deterministic workspace geometry", () => {
         url: expectedRunsUrl,
         phase: "poll-tick",
       });
+      await expect.poll(() => pendingRunPolls(page)).toBe(1);
 
       setRunHistoryRequestPhase(page, "before-next-tick");
       await page.clock.fastForward(2_999);
@@ -634,7 +660,7 @@ test.describe("Composer deterministic workspace geometry", () => {
 
       setRunHistoryRequestPhase(page, "inactive");
       await composer.artifactTab("Workflow").click();
-      await expect.poll(() => activeRunPollingIntervals(page)).toBe(0);
+      await expect.poll(() => pendingRunPolls(page)).toBe(0);
       await page.clock.fastForward(6_001);
       expect(workspaceScenarioTelemetry(page).runHistoryRequests).toBe(
         activeRequestCount + 1,

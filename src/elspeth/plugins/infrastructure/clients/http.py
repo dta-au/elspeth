@@ -89,6 +89,7 @@ from elspeth.plugins.infrastructure.clients.fingerprinting import (
     AuditedHeaders,
     audited_response_headers,
     names_second_address,
+    row_url_fingerprint_refusal,
     safe_http_error_text,
 )
 from elspeth.plugins.infrastructure.clients.fingerprinting import (
@@ -355,6 +356,17 @@ if TYPE_CHECKING:
     from elspeth.contracts.audit_protocols import CallRecorder
     from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
     from elspeth.contracts.contexts import LimiterProtocol
+
+
+class HTTPRedirectFingerprintRefused(Exception):
+    """A redirect target cannot be recorded with the current fingerprint settings."""
+
+    def __init__(self, reason: TransformErrorReason) -> None:
+        super().__init__(reason["error"])
+        self._reason = reason
+
+    def as_transform_reason(self) -> TransformErrorReason:
+        return self._reason
 
 
 class HTTPResponseBodyRefused(httpx.HTTPError):
@@ -2783,6 +2795,9 @@ class AuditedHTTPClient(AuditedClientBase):
 
             # Resolve relative URLs against the hostname URL, NOT response.url
             redirect_url = str(hostname_url.join(location))
+            refusal = row_url_fingerprint_refusal(redirect_url)
+            if refusal is not None:
+                raise HTTPRedirectFingerprintRefused(refusal)
 
             hop_call_index = self._next_call_index()
             hop_number = redirects_followed + 1

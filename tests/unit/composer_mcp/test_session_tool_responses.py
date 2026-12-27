@@ -94,12 +94,19 @@ def test_every_session_tool_answers_in_its_declared_shape(tmp_path: Path) -> Non
 
 
 def test_an_undeclared_or_missing_key_is_not_admitted() -> None:
-    (lookup,) = SESSION_TOOL_RESPONSES["load_session"]
     answer: dict[str, Any] = {"success": True, "data": {"session_id": "0" * 12}, "state": _empty_state().to_dict()}
+    lookup = _shape_of("load_session", answer)
     assert _admits(lookup, answer)
     assert not _admits(lookup, {**answer, "extra": 1})
     assert not _admits(lookup, {**answer, "data": {**answer["data"], "extra": 1}})
     assert not _admits(lookup, {key: value for key, value in answer.items() if key != "state"})
+    with pytest.raises(ValueError, match="unpack"):
+        _shape_of("load_session", {"success": True, "data": answer["data"]})
+    with pytest.raises(ValueError, match="unpack"):
+        _shape_of("delete_session", answer)
+    for tool in ("load_session", "delete_session"):
+        with pytest.raises(ValueError, match="unpack"):
+            _shape_of(tool, {"success": False, "error": "missing", "state": answer["state"]})
     with pytest.raises(ValueError, match="unpack"):
         _shape_of("save_session", {"success": False, "error": "no reason"})
     assert SessionCheckoutMismatchResponse in SESSION_TOOL_RESPONSES["save_session"]

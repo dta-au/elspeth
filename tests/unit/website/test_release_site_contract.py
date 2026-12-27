@@ -53,31 +53,24 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     changelog = _text(ROOT / "CHANGELOG.md")
     candidate = changelog.split(f"\n## {CURRENT_VERSION} - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     upgrade = " ".join(candidate.split("### Upgrade notes", maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
-    assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in upgrade
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the version of the credential check as 3" in upgrade
-    assert "Epoch 84 records the operation that every completed web Composer tool call was admitted as" in upgrade
-    assert "Epoch 83 records the tools required by each post-call hint" in upgrade
-    assert "`composer.private-tool-evidence.v2`" in upgrade
-    assert "`admission_reference`" in upgrade
-    assert "Epoch 82 records shared pipeline imports, their files and publication attempts" in upgrade
-    assert "two indexed keys for replaying private Composer evidence introduced in epoch 81" in upgrade
-    assert "retains the Composer tool effect receipt table" in upgrade
-    assert "refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds" in upgrade
-    assert "refuses Sessions stores from earlier releases on open" in upgrade
+    assert "With the original release and settings, preview any interrupted work" in upgrade
+    assert "Leave unfinished work in the old store" in upgrade
     assert (
-        f"Preserve the old store with the application that recorded it and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store"
+        "Keep a consistent backup of the old databases, payloads, change journals and Web data with the application that wrote them"
         in upgrade
     )
-    assert "There is no migration" in upgrade
-    assert f"provision a new epoch-{SQLITE_SCHEMA_EPOCH} Landscape store" in upgrade
-    assert "`audit-export-v4`" in upgrade
-    assert "This release refuses `audit-export-v3` settings, bundles and pending exports" in upgrade
+    assert "There is no automatic migration. Do not restamp a store or open the new stores with an earlier release" in upgrade
+    assert (
+        f"From 0.8.20 replace **Sessions epoch 79 with {SESSION_SCHEMA_EPOCH}** and **Landscape epoch 51 with {SQLITE_SCHEMA_EPOCH}**"
+        in upgrade
+    )
+    assert f"Replace Sessions epochs 80\u2013{SESSION_SCHEMA_EPOCH - 1} and Landscape epochs 52\u2013{SQLITE_SCHEMA_EPOCH - 1}" in upgrade
+    assert "Choose empty stores and a separate empty or absent payload directory for each Landscape database" in upgrade
+    assert "Remove `landscape.export.serialization_version` or set it to `audit-export-v4`" in upgrade
     assert "`default_requests_per_minute`" in upgrade
     assert "`default_limiter_wait_seconds`" in upgrade
-    assert "checks individual session records only after the Sessions store passes the startup checks" in upgrade
-    assert "In an admitted Sessions store, a conversation with tool calls in an earlier format" in upgrade
-    assert "For a web run in an admitted Sessions store, resume is refused with `POLICY_CHANGED`" in upgrade
-    assert "If a pipeline in an admitted Sessions store contains a review of a control" in upgrade
+    assert "Start a new session if the server refuses an earlier tool history, automatic control review or contract card" in upgrade
+    assert "On 409 `session_conversation_earlier_release` export YAML" in upgrade
     current_heading = f"\n## {CURRENT_VERSION} - "
     assert changelog.count(current_heading) == 1
     current_release = changelog.split(current_heading, maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
@@ -102,12 +95,13 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_text = " ".join(current_release.split())
     release_date = current_release.splitlines()[0].strip()
     assert date.fromisoformat(release_date).isoformat() == release_date
-    assert "ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20" in current_text
+    assert "Upgrading from 0.8.20 requires new databases and a new payload directory" in current_text
+    assert "`composer.private-tool-evidence.v2`" in current_text
+    assert "`admission_reference`" in current_text
     assert "CREATE INDEX " not in upgrade
-    assert "**Upgrading from 0.8.19 or earlier: apply the 0.8.20 and 0.8.19 upgrade notes first.**" in current_text
-    assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in current_text
-    assert "This authorizes no migration, reset, restamping or downgrade" in current_text
-    assert f"The {CURRENT_VERSION} tag and container publication follow successful required checks and the protected merge" in current_text
+    assert "If coming from 0.8.19 or earlier, follow the intervening upgrade notes first" in current_text
+    assert "Automatic image publication from main remains on hold" in current_text
+    assert "Tagging and publication follow required checks and the protected merge" in current_text
     # 0.8.20 is history, pinned against its own section.
     text_0820 = " ".join(release_0820.split())
     assert release_0820.splitlines()[0].strip() == "2026-12-01"
@@ -221,8 +215,6 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     assert "Reply admission does not clear graph" in release_086
     assert "Session epoch advances from 75 to 76" in release_086
     assert "explicitly new epoch-76 target" in release_086
-    assert "Automatic image publication from main remains held" in current_text
-    assert f"The {CURRENT_VERSION} tag and container publication follow successful required checks and the protected merge" in current_text
     assert "LLM compatibility and Composer recovery" in release_085
     assert "Omitted LLM temperature uses the provider default" in release_085
     assert "Session epoch 72 adds durable Composer jobs" in release_084

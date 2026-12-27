@@ -125,11 +125,12 @@ def test_csv_decode_error_line_is_exact_for_utf16(tmp_path: Path) -> None:
     assert quarantined[0].source_row_index == 1999
 
 
-def _jsonl_append_sink(target: Path) -> JSONSink:
+def _jsonl_append_sink(target: Path, encoding: str = "utf-8") -> JSONSink:
     return JSONSink(
         {
             "path": str(target),
             "format": "jsonl",
+            "encoding": encoding,
             "schema": {"mode": "observed"},
             "mode": "append",
             "collision_policy": "append_or_create",
@@ -182,3 +183,20 @@ def test_jsonl_append_onto_terminated_baseline_still_appends(tmp_path: Path) -> 
     sink.commit_effect(_prepare(sink, effect_id="ee" * 32, rows=[{"id": 1}]), _SINK_CTX)
 
     assert target.read_text() == '{"id": 0}\n{"id": 1}\n'
+
+
+@pytest.mark.parametrize("encoding,order", [("utf-16", "utf-16-be"), ("utf-32", "utf-32-be"), ("utf-8", "utf-8"), ("utf-8-sig", "utf-8")])
+@pytest.mark.parametrize("prefix", ['\ufeff{"id": 0}\n', "\ufeff", "", '{"id": 0}\n'])
+def test_jsonl_append_keeps_mark_and_order(tmp_path: Path, encoding: str, order: str, prefix: str) -> None:
+    target = tmp_path / "out.jsonl"
+    before = prefix.encode(order)
+    target.write_bytes(before)
+    sink = _jsonl_append_sink(target, encoding)
+    if prefix.startswith("{") and encoding in ("utf-16", "utf-32"):
+        with pytest.raises(ValueError, match="not valid"):
+            _prepare(sink, effect_id="ee" * 32, rows=[{"id": 1}])
+        assert target.read_bytes() == before
+        return
+
+    sink.commit_effect(_prepare(sink, effect_id="ee" * 32, rows=[{"id": 1}]), _SINK_CTX)
+    assert target.read_bytes() == before + '{"id": 1}\n'.encode(order if before else encoding)

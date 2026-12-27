@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { BlobMetadata, CompositionState } from "@/types/api";
 import { FileWiringPad } from "./FileWiringPad";
@@ -66,10 +66,32 @@ describe("FileWiringPad", () => {
     const { onConnect, user } = setup();
     await user.click(screen.getByRole("radio", { name: "Ask Composer" }));
     expect(screen.getByRole("button", { name: "Ask Composer to connect" })).toBeDisabled();
-    await user.type(screen.getByRole("textbox", { name: "What should Composer connect?" }), "Use this file for the scoring prompt.");
+    const instructions = "  Use this file for the scoring prompt.\n\n";
+    const field = screen.getByRole("textbox", { name: "What should Composer connect?" });
+    await user.click(field);
+    await user.paste(instructions);
     await user.click(screen.getByRole("button", { name: "Ask Composer to connect" }));
-    expect(onConnect).toHaveBeenCalledWith(expect.stringContaining("Use this file for the scoring prompt."));
+    expect(onConnect).toHaveBeenCalledWith(expect.stringContaining(`as requested: ${instructions}\nKeep file references`));
     expect(onConnect).toHaveBeenCalledWith(expect.stringContaining('"blob_id":"new-file"'));
+  });
+
+  it("counts the full wiring request and never cuts a paste to fit", async () => {
+    const { onConnect, user } = setup();
+    await user.click(screen.getByRole("radio", { name: "Ask Composer" }));
+    const field = screen.getByRole("textbox", { name: "What should Composer connect?" });
+    const send = screen.getByRole("button", { name: "Ask Composer to connect" });
+    expect(field).not.toHaveAttribute("maxlength");
+    const text = `  ${"x".repeat(9_900)}\n\n`;
+    fireEvent.change(field, { target: { value: text } });
+    expect(send).toBeDisabled();
+    expect(field).toHaveValue(text);
+    expect(screen.getByRole("alert")).toHaveTextContent("too long");
+    const shorter = text.slice(1000);
+    fireEvent.change(field, { target: { value: shorter } });
+    await user.click(send);
+    const request = onConnect.mock.calls[0][0];
+    expect(request).toContain(shorter);
+    expect(screen.getByText(`${request.length.toLocaleString("en")} of 10,000 characters`)).toBeInTheDocument();
   });
 
   it("does not submit while the session, graph or file is unavailable", async () => {

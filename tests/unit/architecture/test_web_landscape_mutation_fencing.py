@@ -1191,7 +1191,10 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # One function refuses a record: 265 -> 244. Arrived 1: refuse_record ->
 # ctx.record_validation_error. Departed 22: the copies of that write in the CSV,
 # JSON, S3 and Azure sources, which now call it. Same measurement.
-_EXPECTED_CALL_COUNT = 244
+# One method renews a sink effect's lease: 244 -> 243. Arrived 1:
+# _SinkEffectLeaseHeartbeat._renew -> heartbeat_lease. Departed 2: refresh_and_check
+# and _run, which now call it with the same coordination token. Same scan.
+_EXPECTED_CALL_COUNT = 243
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1249,7 +1252,8 @@ _EXPECTED_CALL_COUNT = 244
 # record_run_source moves within SourceLifecycleRecorder from record_run_source_lifecycle to _record,
 # which the new record_source_end shares, with the same coordination token. 244 with the rows above.
 # The count of skipped blank lines moves within TextSource from load to _record_skipped_blank_lines. Still 244.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "6fa2d3ec5a9c9ba11859c7685c10e94533d2d48defdd1bb980bc23357cb606f8"
+# 6fa2d3ec... -> the value below, the arrival and the two departures at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de69c5e9b8885ec70ed65e20"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -11252,7 +11256,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # later claim made again. No sink effect use changed.
     "ExecutionRepository": "4b7df44c11ee9f6b4c3f5fb905616a003f84a05553cc2779810aeae0583183f8",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
-    "SinkEffectRepository": "2396ab1a2a96b95aebfbbf57ce6ba783bff1d8e251fbd0571377006707ae0d11",
+    # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
+    "SinkEffectRepository": "bc30c281486e42197713bd09ca77ca28a536f92649aa7e832ff295c5d4b31052",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "9221fcba6e9a6f2e904f463e57abcb04a38584c377b40a4a4e6100638c7bec65",
@@ -11263,7 +11268,13 @@ _reserve_SINK_OWNER_DIGESTS = {
     # reads the recorded attempts for that and asks the sink. No Landscape write was added. The failed write it
     # already recorded can also name the cause "not sent". The wait for a held write logs one line when it starts.
     # It takes the descriptor of an earlier effect from published_before.
-    "SinkEffectCoordinator": "8a02f3284e590a5171ec65f892ca995cc9f749a7dfc5532592bf2855e5a6a530",
+    # Reviewed: the coordinator times lease retries from the claim and gives a busy file five seconds after a stop.
+    # After waiting for the lock it checks authority and makes another fenced lease renewal through the heartbeat
+    # before publication. The reservation receiver and call are unchanged.
+    # Reviewed: the shared shutdown reader starts the file lock grace period. Authority and fenced renewal calls are unchanged.
+    # Reviewed: the wait for a local file lock checks the caller's ownership at most once a second. The checks around the
+    # lease refresh after the lock is taken are unchanged, and no reserve or publication use changed.
+    "SinkEffectCoordinator": "6a627a2e642d9bf1a1cdcfbc81e4326d3c1a268b2abd7ac0f7921e7df90e92b4",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -12002,7 +12013,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
             # writer is asked for its file before a publication; the owner's transaction asks the ledger.
             # The checks that write nothing go through one repeated transaction.
-            "feca231338ec101f8fc6fd83ae6529c2b6f9b97b3109f7682aabb54829b2fb64",
+            "5a749623d3e5689bcd8655bfeae17afc6558d07763fda3974badc799a75f4279",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -17085,7 +17096,9 @@ def _durable_operation_fence(node, resolver):
     if resolver.unit.path != "src/elspeth/core/landscape/execution/operations.py":
         return None
     owners = {
-        "OperationRepository.begin_operation": "1f8b3d8d31bd89e6b27d317df6444d4af5c971ff6f67f61bab9d33274b2910fb",
+        # MAX now explicitly excludes NULL occurrences to use the partial index.
+        # The leader fence, transaction, insert, publication and readback are unchanged.
+        "OperationRepository.begin_operation": "8f0b6183f94cd6e20fb00819b27008fbcf4c937bae4864e920bb65f3847d8842",
         "OperationRepository.complete_operation": "1c1de0035b4ffa514ef936d10f7a6f90a038f3ffec1a668be1d4afb411618275",
     }
     if _symbol(node) not in owners or hashlib.sha256(_finalization_recipe_dump(node).encode()).hexdigest() != owners[_symbol(node)]:
@@ -19937,7 +19950,7 @@ _PAYLOAD_CONTRACTS = {
     # 7f0cd485… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
     # work can move, and own_work. The budget of a step that reads a whole manifest grows with its
     # pages. No field that names an authority, a holder or a storage class changed.
-    "src/elspeth/contracts/payload_policy.py": "99a306cfd987b3eceb020fd927ff7ef9154f974b22570f4289c0781745da1a22",
+    "src/elspeth/contracts/payload_policy.py": "d5e93d3f09b28ba25085328ae1d0211c075c95fec08f8925203da8d0d91fb463",
     "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
 }
 

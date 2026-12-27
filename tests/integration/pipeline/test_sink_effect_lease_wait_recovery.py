@@ -2,28 +2,32 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any, cast
-from unittest.mock import create_autospec
+from unittest.mock import Mock, create_autospec
 
 import pytest
 from sqlalchemy import select, update
 
 from elspeth.contracts import RunStatus, SinkProtocol, SourceProtocol
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.sink_effects import SinkEffectState
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings, SourceSettings
 from elspeth.core.dag import ExecutionGraph
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.execution import sink_effect_finalization, sink_effect_lifecycle
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import runs_table, sink_effects_table, token_work_items_table
+from elspeth.core.landscape.schema import runs_table, sink_effect_attempts_table, sink_effects_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors.sink_effects import (
@@ -32,6 +36,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectInjectedFault,
 )
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.plugins.sinks import _local_file_effects
 from elspeth.plugins.sinks.json_sink import JSONSink
 from tests.fixtures.base_classes import as_sink, as_source, inject_write_failure
 from tests.fixtures.landscape import expire_sink_effect_lease
@@ -129,6 +134,124 @@ def _pipeline(output: Path) -> tuple[PipelineConfig, ExecutionGraph]:
         ),
         graph,
     )
+
+
+def test_busy_file_lock_warns_by_output_name_after_five_seconds_then_each_minute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    output = tmp_path / "private.jsonl"
+    config, graph = _pipeline(output)
+    clock = MockClock()
+    ticks = iter([4, 5, 6, 64, 65, 124, 125])
+    warnings: list[tuple[float, str]] = []
+
+    def use_clock(coordinator: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            monkeypatch.setattr(coordinator, "_clock", clock)
+            caplog.clear()
+
+    with _local_file_effects._lock_path(output).open("a+b") as handle, LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+        def wait(_delay: float) -> None:
+            now = clock.monotonic()
+            warnings.extend((now, record.getMessage()) for record in caplog.records if record.levelname == "WARNING")
+            caplog.clear()
+            if now == 125:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            else:
+                clock.advance(next(ticks) - now)
+
+        monkeypatch.setattr(SinkEffectCoordinator, "_fault", use_clock)
+        monkeypatch.setattr(_local_file_effects, "time", Mock(wraps=time, sleep=wait))
+        Orchestrator(db).run(config, graph=graph, payload_store=FilesystemPayloadStore(tmp_path / "payloads"), shutdown_event=Event())
+    assert warnings == [(at, "Output 'output' is waiting for its local file lock.") for at in (5, 65, 125)]
+    assert json.loads(output.read_text()) == {"id": 1, "value": "once"}
+
+
+@pytest.mark.parametrize(("stop_at", "release_at"), [(0, 1), (0, 5), (0, 6), (60, 61), (60, 66), (0, None)])
+def test_finished_row_gets_five_seconds_for_the_file_lock_after_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: int, release_at: int | None
+) -> None:
+    output = tmp_path / "finished.jsonl"
+    config, graph = _pipeline(output)
+    clock, stop = MockClock(), Event()
+
+    def before_write(coordinator: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            monkeypatch.setattr(coordinator, "_clock", clock)
+            if stop_at == 0:
+                stop.set()
+
+    with _local_file_effects._lock_path(output).open("a+b") as handle, LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+        def wait(_delay: float) -> None:
+            clock.advance(1)
+            if release_at is None:
+                # The signal handler delivers the second Ctrl-C as an interrupt.
+                raise KeyboardInterrupt
+            if clock.monotonic() == stop_at:
+                stop.set()
+            if clock.monotonic() == release_at:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(SinkEffectCoordinator, "_fault", before_write)
+        monkeypatch.setattr(_local_file_effects, "time", Mock(wraps=time, sleep=wait))
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        if release_at is None:
+            with pytest.raises(KeyboardInterrupt):
+                Orchestrator(db).run(config, graph=graph, payload_store=store, shutdown_event=stop)
+            assert clock.monotonic() == 1
+            assert not output.exists()
+        elif release_at <= stop_at + 5:
+            Orchestrator(db).run(config, graph=graph, payload_store=store, shutdown_event=stop)
+            assert clock.monotonic() == release_at
+            assert json.loads(output.read_text()) == {"id": 1, "value": "once"}
+        else:
+            with pytest.raises(GracefulShutdownError):
+                Orchestrator(db).run(config, graph=graph, payload_store=store, shutdown_event=stop)
+            assert clock.monotonic() == stop_at + 5
+            assert not output.exists()
+            with db.read_only_connection() as conn:
+                assert conn.scalars(select(runs_table.c.status)).one() == RunStatus.INTERRUPTED.value
+
+
+@pytest.mark.parametrize("stop_at", ["before_wait", "during_wait"])
+def test_stop_during_unanswered_renewal_after_publication_keeps_the_commit_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_at: str
+) -> None:
+    stop = Event()
+    config, graph = _pipeline(tmp_path / "output.jsonl")
+    renew = Mock(
+        spec=SinkEffectRepository.heartbeat_lease,
+        side_effect=[SQLiteBeginBusy("busy renewing the lease"), AssertionError("retried after stop")],
+    )
+
+    def cancel(_delay: float) -> bool:
+        stop.set()
+        return True
+
+    wait = Mock(spec=stop.wait, side_effect=cancel)
+
+    def stop_after_write(coordinator: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        if seam is not SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN:
+            return
+        monkeypatch.setattr(coordinator._effects, "heartbeat_lease", renew)
+        monkeypatch.setattr(stop, "wait", wait)
+        if stop_at == "before_wait":
+            stop.set()
+
+    monkeypatch.setattr(SinkEffectCoordinator, "_fault", stop_after_write)
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        with pytest.raises(GracefulShutdownError):
+            Orchestrator(db).run(config, graph=graph, payload_store=FilesystemPayloadStore(tmp_path / "payloads"), shutdown_event=stop)
+        renew.assert_called_once()
+        assert wait.call_count == (1 if stop_at == "during_wait" else 0)
+        with db.read_only_connection() as conn:
+            assert conn.scalars(select(runs_table.c.status)).one() == RunStatus.INTERRUPTED.value
+            attempts = sink_effect_attempts_table.c
+            assert conn.scalars(select(attempts.state).where(attempts.action == "commit")).all() == ["response_lost"]
 
 
 @pytest.mark.parametrize("lease_expired_during_reopen", [False, True])

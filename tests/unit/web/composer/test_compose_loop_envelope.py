@@ -194,7 +194,15 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # 306,717 -> 307,178), keeping the 68 B headroom: the skill and the tool
 # descriptions say when a review opens again and what a card covers. The turn
 # count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 307_246
+# Rebaselined 2026-12-28 by the measured growth of the largest turn (+629 B,
+# 307,178 -> 307,807), keeping the 68 B headroom: the skill explains changed
+# order, conditions that match no route, what a blocking finding means and the
+# work limit of the CSV check, and two tool descriptions name the order fields.
+# The turn count is unchanged.
+# On the combined tree the result_checks guidance and metadata description
+# bring the largest of the same two turns from 307,807 to 307,912 bytes.
+# Keep the measured 68 bytes of headroom.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 307_980
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

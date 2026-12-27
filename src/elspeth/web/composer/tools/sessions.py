@@ -111,7 +111,6 @@ from elspeth.web.composer.tools._common import (
     _missing_output_options_repair_error,
     _mutation_result,
     _normalize_echoed_interpretation_requirements,
-    _normalize_trusted_legacy_interpretation_requirements,
     _options_with_default_llm_reviews,
     _path_policy_refusal_message,
     _post_mutation_invariant_error,
@@ -925,12 +924,9 @@ def _build_set_pipeline_candidate(
             "sample_rows",
             "on_validation_failure",
         }
-        # ``content_hash_prefix`` (the content identity anchor added by
-        # elspeth-b3feba9a7c) is optional here: legacy persisted facts
-        # predate it.  Its VALUE is enforced by
-        # ``resolve_reviewed_source_authority`` against the live blob row
-        # before this authority object ever exists — this shape check only
-        # keeps the record closed.
+        # Owned composition sources omit the optional content_hash_prefix.
+        # resolve_reviewed_source_authority verifies a supplied prefix against
+        # the live blob row before this closed-shape check.
         reviewed_keys = set(reviewed)
         if not required_keys <= reviewed_keys or reviewed_keys - required_keys - {"content_hash_prefix"}:
             return None
@@ -1139,10 +1135,6 @@ def _build_set_pipeline_candidate(
                 component_id="source",
                 source=True,
                 existing_options=state.sources["source"].options if "source" in state.sources else None,
-            )
-        else:
-            legacy_src_options = _normalize_trusted_legacy_interpretation_requirements(
-                legacy_src_options,
             )
         source_blob_id = legacy_source_model.blob_id
         inline_blob = legacy_source_model.inline_blob
@@ -1469,12 +1461,6 @@ def _build_set_pipeline_candidate(
                         existing_options=state.sources[source_name].options if source_name in state.sources else None,
                     )
                 )
-            else:
-                src_options = dict(
-                    _normalize_trusted_legacy_interpretation_requirements(
-                        src_options,
-                    )
-                )
             canonical_error = _canonical_interpretation_requirement_error(
                 src_options,
                 tool_name="set_pipeline",
@@ -1770,10 +1756,6 @@ def _build_set_pipeline_candidate(
                 component_id=node_id,
                 existing_options=current_nodes[node_id].options if node_id in current_nodes else None,
             )
-        else:
-            node_options = _normalize_trusted_legacy_interpretation_requirements(
-                node_options,
-            )
         # prompt_template as text with prompt_template_parts: null REPLACES
         # that node's stored prompt (see _whole_prompt_text_replacement). Every
         # rejection still returns the untouched ``state``, and reviews
@@ -1795,7 +1777,12 @@ def _build_set_pipeline_candidate(
                     _failure_result(state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref)
                 )
                 continue
-            node_options = _written_options_for_prompt_replacement(node_options, replacement)
+            node_options, conflict = _written_options_for_prompt_replacement(node_options, current_nodes[node_id].options)
+            if conflict is not None:
+                _record_component_rejection(
+                    _failure_result(state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref)
+                )
+                continue
             superseded_review_ids.extend(replacement.superseded_review_ids)
         review_options = _options_with_default_llm_reviews(
             node_id=node_id,
@@ -3027,7 +3014,7 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
         "Use field_path for exact values; pass the hash to continue. "
         "When full diagnostics would crowd out any other page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
         "preview_pipeline returns the full diagnostics. "
-        "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`. "
+        "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`; `sources_order` or a node's `branches_order` is there only if that order changed. "
         'For the web set_pipeline tool, put the flat `set_pipeline_arguments` document inside {"pipeline": <document>}; do not send its source/nodes/edges/outputs fields at the top level. '
         "Full diagnostic reads include `inspection`: `requested_component`, `resolved_component` and `accepted_full_state_aliases`."
     ),

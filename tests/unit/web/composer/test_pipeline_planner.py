@@ -436,6 +436,10 @@ _GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES = 76
 # With only the description varied, both scaffolds measured at 145,079 vs 144,897 bytes.
 # Charge only the additional 106 bytes measured at 145,079 vs 144,973 with the shared-field rewrite.
 _GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES = 182 - _GET_PLUGIN_SCHEMA_SHARED_FIELDS_WITHIN_HEADROOM_BYTES
+# Teach the planner where to find the grammar for result_checks as well as gate and
+# value_transform expressions. Both catalogs measured 146,299 -> 146,383 bytes
+# (+66 in tools, +18 in the prompt). Keep the existing 10 bytes of headroom.
+_EXPRESSION_REFERENCE_CANONICAL_BYTES = 84
 _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     int(_FIXED_SCAFFOLDING_BASELINE_BYTES * 1.10)
     + _POWER_AUTOMATE_CATALOG_CANONICAL_BYTES
@@ -467,6 +471,7 @@ _FIXED_SCAFFOLDING_MAX_CANONICAL_BYTES = (
     + _GET_PIPELINE_STATE_DOCUMENT_REFUSAL_CANONICAL_BYTES
     + _GET_PIPELINE_STATE_VALIDATION_SUMMARY_CANONICAL_BYTES
     + _GET_PLUGIN_SCHEMA_RESULT_SHAPES_CANONICAL_BYTES
+    + _EXPRESSION_REFERENCE_CANONICAL_BYTES
 )
 
 

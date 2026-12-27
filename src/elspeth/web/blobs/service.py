@@ -39,6 +39,7 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, carries_audit_integrity_failure
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
+from elspeth.core.descriptor import close_on_error
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import (
     ALLOWED_MIME_TYPES,
@@ -981,11 +982,11 @@ def _open_stable_custody_root(custody_root: Path) -> int | None:
         )
     except OSError as exc:
         raise AuditIntegrityError(f"Blob custody root is not a stable directory: {custody_root}") from exc
-    observed = os.stat(custody_root, follow_symlinks=False)
-    opened = os.fstat(descriptor)
-    if not stat.S_ISDIR(observed.st_mode) or observed.st_dev != opened.st_dev or observed.st_ino != opened.st_ino:
-        os.close(descriptor)
-        raise AuditIntegrityError(f"Blob custody root is not a stable directory: {custody_root}")
+    with close_on_error(descriptor):
+        observed = os.stat(custody_root, follow_symlinks=False)
+        opened = os.fstat(descriptor)
+        if not stat.S_ISDIR(observed.st_mode) or observed.st_dev != opened.st_dev or observed.st_ino != opened.st_ino:
+            raise AuditIntegrityError(f"Blob custody root is not a stable directory: {custody_root}")
     return descriptor
 
 

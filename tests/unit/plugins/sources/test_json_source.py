@@ -41,6 +41,20 @@ class TestJSONSource:
         """Create a plugin context with proper FK records for validation error recording."""
         return make_source_context(plugin_name="json")
 
+    def test_record_admission_returns_field_evidence_without_publishing_rejected_names(self, ctx: PluginContext) -> None:
+        from elspeth.plugins.sources.json_source import JSONSource
+
+        source = JSONSource(
+            {"path": "data.json", "schema": DYNAMIC_SCHEMA, "field_mapping": {"code": "id"}, "on_validation_failure": "quarantine"}
+        )
+        source.admit_record({"n": 1}, ctx, source_row_index=0)
+        rejected, fields = source.admit_record({"n": "wrong", "code": 2}, ctx, source_row_index=1)
+        assert rejected is not None and rejected.is_quarantined
+        assert fields == {"n": "wrong", "id": 2}
+        accepted, fields = source.admit_record({"n": 2, "id": 4}, ctx, source_row_index=2)
+        assert accepted is not None and not accepted.is_quarantined
+        assert fields == {"n": 2, "id": 4}
+
     def test_has_required_attributes(self) -> None:
         """JSONSource has name and output_schema."""
         from elspeth.plugins.sources.json_source import JSONSource

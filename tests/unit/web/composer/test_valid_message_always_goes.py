@@ -661,7 +661,9 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
         budget = call.context_budget
         assert budget is not None
         assert budget.request_wire_bytes == _wire_bytes(request)
-        assert 760_000 <= budget.request_wire_bytes <= 804_215
+        # The result_checks guidance and metadata description add 105 bytes
+        # to the previous 804,844-byte peak with all 32 queries intact.
+        assert 760_000 <= budget.request_wire_bytes <= 804_949
         assert budget.request_wire_bytes <= service._context_budget_policy.max_request_bytes
         assert budget.max_prompt_tokens == _SETTING
         assert budget.estimated_tokens_after > _SETTING

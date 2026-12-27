@@ -189,20 +189,12 @@ Two optional settings are worth knowing about from the start:
 
 | Setting | What it is for |
 | ------- | -------------- |
-| `sso_admin_subjects` | Bootstrap only. A JSON array of provider subject identifiers seeded as the first `admin` at first login, and *only* while the deployment has no active human administrator. **Remove the list once that administrator is activated** — see the warning below. |
+| `sso_admin_subjects` | Bootstrap only. A JSON array of provider subject identifiers. The first listed subject to sign in can become `admin` only if this Sessions store has never recorded a deployment-wide human administrator grant. **Remove the list once that administrator is activated** — see the warning below. |
 | `sso_endpoint_origins` | Generic OIDC only. Extra HTTPS origins the discovered endpoints may use, beyond the issuer's own origin. |
 
 > **Remove `sso_admin_subjects` once the first administrator is activated.**
-> The seed is gated on a *live* count of active human administrators,
-> re-evaluated at every login — not on whether a bootstrap has ever happened.
-> While at least one active human administrator exists the list does nothing.
-> But if the deployment ever returns to zero — the sole administrator is
-> disabled, deleted, or removed during offboarding — every subject still
-> listed self-grants `admin` at their next login, bypassing the
-> pending-by-default admission entirely. Someone who has since left the
-> organisation is still on that list. Treat it as a one-shot seed you delete,
-> not a standing configuration entry — `elspeth composer users bootstrap-admin`
-> does the same job without leaving anything behind, and
+> The first deployment-wide human administrator grant consumes the seed
+> for this Sessions store, even if that grant later expires or is revoked.
 > [Admitting the first person](#admitting-the-first-person) covers both paths
 > and what neither of them recovers.
 
@@ -432,13 +424,12 @@ most likely to be missed, because nothing fails: the container starts, health
 and readiness pass, the login page appears, and the provider authenticates
 people correctly. They simply cannot get in.
 
-The reason is that a first SSO login lands **pending** by design. The provider
+By default a first SSO login lands **pending**. The provider
 established who someone is; it did not decide that this deployment admits them.
-An administrator activates them. On a new deployment there is no administrator
-to do it, and no amount of successful authentication creates one.
+An administrator activates them.
 
-Two ways to make the first administrator. Both are refused once an active human
-administrator exists, so neither is a way to escalate later.
+The operator command requires zero active human administrators. The seed
+requires no previous deployment-wide human administrator grant in this store.
 
 **The operator command, and the one to prefer.** With access to the deployment's
 sessions store, run:
@@ -455,15 +446,13 @@ row, and records an audit row, all in one transaction. Prefer this: it leaves
 nothing behind in your configuration.
 
 **The seed list.** Set `sso_admin_subjects` to a JSON array containing that same
-subject, deploy, and have that person log in. They are activated as `admin` on
-that login. **Then remove the setting and redeploy** — see the warning under
-[Settings every non-local provider needs](#settings-every-non-local-provider-needs)
-for why leaving it in place is not safe.
+subject, deploy, and have that person log in. An unused seed activates them as
+`admin`. **Then remove the setting and redeploy** — see the warning under
+[Settings every non-local provider needs](#settings-every-non-local-provider-needs).
 
 Neither path recovers a deployment whose administrator row is still active but
 whose administrator can no longer authenticate — a person who has lost their
-account at the provider, say. Both are gated on there being *zero* active human
-administrators. Keep more than one administrator activated once you can.
+account at the provider, say. Keep more than one administrator activated once you can.
 
 If your provider is a Cognito user pool created by this repository's Terraform,
 note that the pool is created with administrator-creation only and ships with no
@@ -668,9 +657,9 @@ These are settings-load refusals. The message names the setting.
 | ------- | ----- |
 | `/api/auth/sso/start` returns 404, and no sign-in button appears | `auth_provider=local`. The single sign-on routes do not exist on a local deployment. |
 | The sign-in page shows `Single sign-on is not configured on this deployment` instead of a sign-in button | No start URL was published for the selected provider. A provider whose single sign-on runtime cannot be built refuses to start — the log names `<provider> is not wired for single sign-on: missing <settings>` — so this banner should not appear on a deployment that is serving at all. |
-| The provider refuses before ELSPETH is reached, citing the redirect URI | The registered URI is not exactly `https://<public_base_url>/api/auth/sso/callback`. |
+| The provider refuses before ELSPETH is reached, citing the redirect URI | The registered URI must match `public_base_url` without a trailing slash plus `/api/auth/sso/callback`. |
 | `discovery document failed the exact issuer check` | `sso_issuer` does not exactly match the `issuer` in the provider's discovery document. Trailing slashes matter. |
-| `This account is awaiting approval` | Expected on a first login. The identity is pending until an administrator **activates** it, through the admin API. That is the design, not a fault. If this is the first person on a new deployment and there is no administrator yet to activate them, see [Admitting the first person](#admitting-the-first-person) — that is the step, and it is the one most often missed. |
+| `Your access is awaiting approval by an administrator.` | Expected on a first login without prior admission or an applicable seed. The identity is pending until an administrator **activates** it, through the admin API. That is the design, not a fault. If this is the first person on a new deployment and there is no administrator yet to activate them, see [Admitting the first person](#admitting-the-first-person) — that is the step, and it is the one most often missed. |
 | `This account has been disabled` | The person authenticated; the identity is disabled here. Either an administrator disabled it, or ELSPETH did over a rebound — see the `This account needs an administrator's attention` row, whose later sign-in attempts arrive as this message. |
 | `This account needs an administrator's attention before you can sign in` | The email address behind this provider subject is not the one first seen for it. ELSPETH refuses the login and disables the identity itself, recording the reason as `rebound` and no disabling administrator; the refusal deliberately names neither address. An administrator re-enabling a rebound-disabled identity rebases the baseline to the new address. The last active human administrator is the one exception: that identity is refused the login but is *not* disabled, so the deployment is not locked out. |
 | `This sign-in link has already been used or has expired` | The handoff code is single-use and short-lived, and it completes in the browser that started the sign-in, which must accept cookies from ELSPETH. Start the login again. |

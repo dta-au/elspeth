@@ -247,7 +247,16 @@ def _partly_converted(consumer: NodeSpec) -> Callable[[], _Findings]:
     return _csv(_TWO_ROWS, split, convert, _node("inbound", "queue", "inbound"), consumer)
 
 
-_MANY = tuple(f"c{i}" for i in range(generation._MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS + 1))
+def _more_types_than_listed() -> _Findings:
+    names = tuple(f"c{i}" for i in range(generation._MAX_LISTED_TYPE_FINDINGS + 1))
+    content = f"{','.join(names)}\n{','.join('1' * len(names))}\n".encode()
+    findings = _csv(content, _typed("rows", *names))()
+    expected = [(_DECLARED, "blocking")] * generation._MAX_LISTED_TYPE_FINDINGS
+    assert [(item["code"], item["severity"]) for item in findings] == [*expected, ("source_inspection_warning", "info")]
+    assert findings[len(expected) - 1]["message"].endswith("Further findings of this kind, not listed: 1.")
+    return findings
+
+
 _CASES = (
     _Case("gate, a row", ((_GATE, "blocking"),), _csv(_TWO_ROWS, _gate("row['x'] > 0"))),
     _Case("gate, a row and no field", ((_GATE, "blocking"),), _csv(_TWO_ROWS, _gate("1 / 0 == row['x']"))),
@@ -265,11 +274,7 @@ _CASES = (
     _Case("typed input", ((_DECLARED, "blocking"),), _csv(_TWO_ROWS, _typed("rows", "x"))),
     _Case("typed input, no plugin", ((_DECLARED, "blocking"),), _csv(_TWO_ROWS, _typed("rows", "x", plugin=None))),
     _Case("typed input, some rows", ((_DECLARED, "warning"),), _partly_converted(_typed("inbound", "x"))),
-    _Case(
-        "typed inputs over the limit",
-        ((_INSPECTION, "blocking"),),
-        _csv(f"{','.join(_MANY)}\n{','.join('1' * len(_MANY))}\n".encode(), _typed("rows", *_MANY)),
-    ),
+    _Case("more typed inputs than listed", ((_DECLARED, "blocking"),), _more_types_than_listed),
     _Case("too many sources", ((_INSPECTION, "blocking"),), _too_many_sources),
     _Case("no context", (("source_blob_unavailable", "blocking"),), lambda: _unavailable(with_context=False)),
     _Case("no file", (("source_blob_unavailable", "blocking"),), lambda: _unavailable(with_context=True)),

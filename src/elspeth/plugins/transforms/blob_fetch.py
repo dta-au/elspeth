@@ -44,9 +44,14 @@ from elspeth.core.security.web import (
 )
 from elspeth.core.security.web import NetworkError as SSRFNetworkError
 from elspeth.plugins.infrastructure.base import BaseTransform
-from elspeth.plugins.infrastructure.clients.fingerprinting import NOT_RETAINED_NON_ASCII_HEADER_VALUE, fingerprint_headers
+from elspeth.plugins.infrastructure.clients.fingerprinting import (
+    NOT_RETAINED_NON_ASCII_HEADER_VALUE,
+    fingerprint_headers,
+    row_url_fingerprint_refusal,
+)
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
+    HTTPRedirectFingerprintRefused,
     HTTPResponseBodyRefused,
     ResponseParse,
 )
@@ -323,7 +328,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:4764254585bee2f1"
+    source_file_hash: str | None = "sha256:bdab10e70243d1f2"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -551,6 +556,10 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
                 validate_row_url_syntax(url)
             validate_allowed_http_origin(url, self._allowed_origins)
             target = parse_http_target(url)
+            if self._url_field is not None:
+                refusal = row_url_fingerprint_refusal(url)
+                if refusal is not None:
+                    return TransformResult.error(refusal)
             session = ctx.call_mode_session
             if session is not None and session.mode is RunMode.REPLAY:
                 archived = session.replay_ssrf_request(
@@ -616,7 +625,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
             final_resolved_ip = _final_response_ip(response)
         except LimiterWaitExceeded as exc:
             return TransformResult.error(exc.to_transform_error_reason(), retryable=False)
-        except HTTPResponseBodyRefused as exc:
+        except (HTTPResponseBodyRefused, HTTPRedirectFingerprintRefused) as exc:
             return TransformResult.error(exc.as_transform_reason())
         except WebScrapeError as exc:
             if exc.retryable:

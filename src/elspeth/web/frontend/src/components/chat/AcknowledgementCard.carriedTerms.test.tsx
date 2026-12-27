@@ -363,6 +363,22 @@ describe("prompt card after stopping interpretation reviews", () => {
 });
 
 describe("prompt card — each slot by state (i)-(vi)", () => {
+  it("names no author while a carried term is missing or when it was amended", async () => {
+    const event = { ...PROMPT_EVENT, surface_origin: "composer_llm" as const };
+    setEvents([], [CATEGORY_EVENT]);
+    vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(snapshotOf(structuredSurface(TWO_TERMS, [CAT_REQ, AUD_REQ])));
+    await act(async () => {
+      render(<AcknowledgementCard event={event} sessionId={SESSION} stepLabel="Classify" />);
+    });
+    expect(approveButton()).toHaveAccessibleDescription(notLoaded("audience"));
+    expect(screen.getByTestId("acknowledgement-card")).not.toHaveTextContent("The LLM wrote");
+    act(() => setEvents([], [CATEGORY_EVENT, AUDIENCE_EVENT]));
+    expect(screen.getByTestId("acknowledgement-card")).toHaveTextContent("This step's instruction is waiting for your approval.");
+    expect(approveButton()).toHaveAccessibleDescription(/View prompt shows the instruction/);
+    await userEvent.setup().click(screen.getByRole("button", { name: "View prompt" }));
+    expect(slotTexts(screen.getByRole("region", { name: /prompt template review/i }))).toContain(amended("audience", AUDIENCE_AMENDED));
+  });
+
   it("(i) a term pending when the card was made: reviewed in its own card, pending, no definition", async () => {
     setEvents([baseEvent({ id: "evt-cat-open", user_term: "category", llm_draft: CATEGORY_DRAFT })], []);
     const region = await openCard(

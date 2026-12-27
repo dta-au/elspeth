@@ -309,9 +309,11 @@ status; health alone does not prove LLM or login setup.
 **Historical 0.8.6:** The 0.8.6 candidate expects session epoch 76 and Landscape epoch 49. An
 epoch-crossing candidate is unsupported under the temporary fresh-store-only
 policy. Stop without applying the candidate or altering either existing store.
-The [identity workflow cutover handoff](identity-workflow-cutover.md) is
-historical context, not authority to recreate a store. This retained image-only
-procedure cannot turn a `STALE` doctor result into an initialized store.
+For a separate fresh deployment, the
+[identity workflow cutover handoff](identity-workflow-cutover.md) describes how
+to admit the same people again. It is not authority to recreate a store. This
+retained image-only procedure cannot turn a `STALE` doctor result into an
+initialized store.
 
 ## Rollback
 

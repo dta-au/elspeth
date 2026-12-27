@@ -54,6 +54,7 @@ function makeEvent(
     resolved_at: null,
     actor: "system:composer",
     interpretation_source: "user_approved",
+    surface_origin: "composer_llm",
     model_identifier: "anthropic/claude-opus-4-7",
     model_version: "20260518",
     provider: "anthropic",
@@ -105,6 +106,27 @@ beforeEach(() => {
 });
 
 describe("AcknowledgementStack — projection", () => {
+  it.each(["yaml_import", "state_revert", null] as const)("shows decisions without attributing origin %s to the LLM", (surface_origin) => {
+    seedPending([
+      makeEvent("model", { surface_origin, kind: "llm_model_choice", llm_draft: "my-model" }),
+      makeEvent("choice", {
+        surface_origin, kind: "pipeline_decision", user_term: "drop_raw_html_fields", llm_draft: "Keep only links.",
+        decision: { shown_by_value: true, llm_gave_text: true, facts: [{ name: "mapping", label: "url", value: "address" }] },
+      }),
+    ]);
+    render(<AcknowledgementStack sessionId={SID} />);
+    expect(screen.getByText("my-model")).toBeVisible();
+    expect(screen.getByText(/Keep only links/)).toBeVisible();
+    expect(screen.getByTestId("acknowledgement-stack")).not.toHaveTextContent(/the LLM/i);
+    expect(screen.getByText("2 decisions — acknowledge each")).toBeVisible();
+  });
+
+  it("uses a neutral count when one prompt needs a snapshot to establish authorship", async () => {
+    seedPending([makeEvent("term"), makeEvent("prompt", { kind: "llm_prompt_template" })]);
+    await act(async () => { render(<AcknowledgementStack sessionId={SID} />); });
+    expect(screen.getByText("2 decisions — acknowledge each")).toBeVisible();
+  });
+
   it("renders pending decisions as native rows in the labelled approvals section", () => {
     seedPending([makeEvent("e1"), makeEvent("e2")]);
     render(<AcknowledgementStack sessionId={SID} />);

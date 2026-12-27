@@ -32,6 +32,10 @@ _REVIEW_ROW = {
     "user_term": RAW_HTML_CLEANUP_USER_TERM,
     "status": "pending",
     "draft": "Review this decision.",
+    "event_id": None,
+    "accepted_value": None,
+    "accepted_artifact_hash": None,
+    "resolved_prompt_template_hash": None,
 }
 
 
@@ -134,7 +138,10 @@ def test_the_type_alone_decides_how_review_rows_are_read() -> None:
     received = _execute("set_pipeline", _draft(), _empty_state(), catalog=_catalog())
     reviewed = _execute("set_pipeline", _draft(), _empty_state(), catalog=_catalog(), interpretation_requirements_are_internal=True)
     assert not received.success and reviewed.success, (received.validation.errors, reviewed.validation.errors)
-    assert ["includes resolver-owned field(s): id, status." in error.message for error in received.validation.errors] == [True]
+    expected = (
+        "includes resolver-owned field(s): accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status."
+    )
+    assert [expected in error.message for error in received.validation.errors] == [True]
 
 
 def test_the_checks_before_admission_get_exact_json(monkeypatch: pytest.MonkeyPatch) -> None:

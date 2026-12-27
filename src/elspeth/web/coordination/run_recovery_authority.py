@@ -95,13 +95,11 @@ def _recoverable_run_predicate() -> ColumnElement[bool]:
     finalization succeed, so a terminal status with ``cancel_pending`` means a
     crash, a missing event or a failed finalize (which may already have marked
     the blob ``error``), and nothing else would ever close it. A run whose
-    closing steps finished has saga ``terminal`` and is never revisited. A run
-    whose stored status is none of the known ones is visited too, unless its
-    saga is ``recovery_required``, so that its damaged record is reported.
+    closing steps finished has saga ``terminal``. An unknown status must be
+    reported as damage even for a closed run or one set aside for recovery.
     """
-    return (runs_table.c.saga_state != "recovery_required") & (
+    unfinished = (
         runs_table.c.status.in_(("pending", "running"))
-        | runs_table.c.status.not_in(sorted(SESSION_RUN_STATUS_VALUES))
         | runs_table.c.saga_state.in_(("running", "admission_refusal_pending"))
         | (
             (runs_table.c.saga_state == "cancel_pending")
@@ -109,6 +107,8 @@ def _recoverable_run_predicate() -> ColumnElement[bool]:
             & runs_table.c.session_id.in_(select(sessions_table.c.id).where(sessions_table.c.archived_at.is_(None)))
         )
     )
+    damaged_status = runs_table.c.status.not_in(sorted(SESSION_RUN_STATUS_VALUES))
+    return damaged_status | ((runs_table.c.saga_state != "recovery_required") & unfinished)
 
 
 @final

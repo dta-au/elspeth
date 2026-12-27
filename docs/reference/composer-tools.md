@@ -88,7 +88,8 @@ and is answered with
 
 Read the current graph, or set `since_start=true` to receive net field changes
 from the graph at the start of this turn. Changes use component identities as
-keys and report component ordering separately. `since_start` cannot be combined
+keys and report component ordering separately: `sources_order`, and
+`branches_order` of a merge, only when that order changed. `since_start` cannot be combined
 with `component` and requires a turn-start baseline.
 
 An oversized whole-graph read returns a structural `view` without option values
@@ -282,7 +283,7 @@ Compare the working pipeline with the newest validated state other than itself.
 
 **Parameters:** None
 
-**Returns:** `baseline_kind` (`last_validated`, or `request_start` when no validated state is used), `from_version`, `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs` and, when they changed, `sources`. Without a baseline the call fails with `error` and `error_code`.
+**Returns:** `baseline_kind` (`last_validated`, or `request_start` when no validated state is used), `from_version`, `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs` and, when they changed, `sources`. `order_changed` names the collections that stand in another order. A merge whose branches stand in another order is `modified`. Without a baseline the call fails with `error` and `error_code`.
 
 **When to use:** To tell the user what changed.
 
@@ -312,7 +313,7 @@ Export the current composition state as deterministic pipeline YAML.
 
 **Validation backstop:** The LLM-facing export surfaces re-run validation before emitting YAML.
 - The MCP `generate_yaml` session tool returns failure if the current composition state is invalid.
-- The MCP `generate_yaml` session tool also enforces generated-file controls such as explicit `collision_policy` on CSV/JSON sinks, so loaded older session state cannot bypass the mutation-tool checks.
+- The MCP `generate_yaml` session tool requires an explicit `collision_policy` on CSV and JSON sinks before export.
 - The HTTP `GET /api/sessions/{id}/state/yaml` endpoint returns `409` for invalid state.
 
 **Important:** This is an export step, not the primary validator. Use `preview_pipeline` first to inspect validation results and `edge_contracts`. The underlying serializer remains a pure serializer and is not universally validation-aware at every internal call site.

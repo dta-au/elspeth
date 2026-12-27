@@ -107,7 +107,7 @@ def counter_reconciliation_pairs(uninterrupted: RunResult, resumed: RunResult) -
         ("rows_sent_to_fallback", uninterrupted.rows_sent_to_fallback, resumed.rows_sent_to_fallback),
     )
     covered = {name for name, _, _ in pairs}
-    expected = {field.name for field in dataclass_fields(RunResult)} - {"run_id", "status", "routed_destinations"}
+    expected = {field.name for field in dataclass_fields(RunResult)} - {"run_id", "status", "routed_destinations", "sources_cut_short"}
     assert covered == expected, f"counter table drifted from RunResult: missing={expected - covered}, extra={covered - expected}"
     return pairs
 
@@ -1391,6 +1391,7 @@ class TestForkRecoveryInvariant:
                     f"F2 reconciliation failure on routed_destinations: "
                     f"uninterrupted={dict(run_a.routed_destinations)}, resumed={dict(run_b_resume.routed_destinations)}"
                 )
+                assert run_b_resume.sources_cut_short == run_a.sources_cut_short
 
     def test_rows_buffered_live_equals_derive_after_unification(self) -> None:
         """rows_buffered parity on the count==N mid-stream trigger (elspeth-e1dd5e1303 FIXED).

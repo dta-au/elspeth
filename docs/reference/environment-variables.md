@@ -45,7 +45,7 @@ Commands run with `--managed` load no `.env` file. The LiteLLM library has a
 
 | Variable | Purpose | When Required |
 |----------|---------|---------------|
-| `ELSPETH_FINGERPRINT_KEY` | Secret fingerprinting | Config contains API keys or passwords |
+| `ELSPETH_FINGERPRINT_KEY` | Secret fingerprinting | Config contains API keys or passwords, or a web address in a row or redirect needs a fingerprint |
 | `ELSPETH_SIGNING_KEY` | Example signed audit-export key | Named by `landscape.export.signing_secret_ref` when `signing_mode: hmac_sha256` |
 
 ### ELSPETH_FINGERPRINT_KEY
@@ -54,6 +54,7 @@ Used to HMAC-hash API keys and passwords before storing them in the audit trail.
 
 Without this key, ELSPETH will refuse to run if your config contains API keys. This prevents accidental secret leakage to audit databases.
 The same holds for a fixed web address with a credential in its query, such as `?api_key=...`, `?sig=...`, `?jwt=...` or the `?code=...` of an Azure function, in the `url` of `web_scrape` or `blob_fetch`.
+If a row supplies the address or a redirect leads to it, a missing key fails only that row. The reason names the variable and omits the address.
 
 ```bash
 # Generate and set a secure key, then persist it in the deployment secret store

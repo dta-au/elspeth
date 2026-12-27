@@ -597,7 +597,7 @@ SHIELD_OPTIONS = {
 
 def _shielded(state: CompositionState) -> CompositionState:
     """The same steps with an authorized shield between the scraped text and the LLM step."""
-    shield = _node("shield", "azure_prompt_shield", SHIELD_OPTIONS, input_name="scraped", output="checked")
+    shield = _node("shield", "azure_prompt_shield", {**SHIELD_OPTIONS, "fields": "all"}, input_name="scraped", output="checked")
     model = next(node for node in state.nodes if node.id == "model")
     return replace(state, nodes=(state.nodes[0], shield, replace(model, input="checked")))
 
@@ -704,7 +704,8 @@ def test_shield_that_stops_counting_leaves_the_decision_owed(accepted: bool) -> 
     model = _node("model", "llm", {"prompt_template": "Summarise {{ row.content }}", "schema": {"mode": "observed"}}, input_name="checked")
 
     def shield(analysis_type: str) -> NodeSpec:
-        return _node("shield", "azure_prompt_shield", {**SHIELD_OPTIONS, "analysis_type": analysis_type}, output="checked")
+        options = {**SHIELD_OPTIONS, "analysis_type": analysis_type, "fields": "all"}
+        return _node("shield", "azure_prompt_shield", options, output="checked")
 
     before = _decided(_state(shield("document"), model), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
     settled = _later(before, shield("both"), model)

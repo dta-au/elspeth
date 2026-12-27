@@ -297,7 +297,7 @@ class BlobCSVExpand(BaseTransform, TimeBoundedCall):
     name = "blob_csv_expand"
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:2b544458f4333271"
+    source_file_hash: str | None = "sha256:6775cd968774a855"
     config_model = BlobCSVExpandConfig
     usage_when_to_use: str = (
         "Use when each input row carries a payload-store reference to a CSV blob and you need to "
@@ -657,7 +657,7 @@ class BlobCSVExpand(BaseTransform, TimeBoundedCall):
             )
 
         try:
-            text = body.decode(decoding_codec(self._encoding))
+            text = body.decode(decoding_codec(self._encoding, body))
         except UnicodeDecodeError as exc:
             raise _BlobCSVParseError(
                 _csv_error_reason(

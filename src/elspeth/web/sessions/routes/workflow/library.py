@@ -26,6 +26,7 @@ from elspeth.web.coordination.library_authority import (
     LibraryCurationAction,
     LibraryCuratorIsPublisher,
     LibraryEntryAlreadyCurated,
+    LibraryEntryNeedsInlineText,
     LibraryEntryNeedsProfileBoundSource,
     LibraryEntryNotForkable,
     LibraryEntryNotFound,
@@ -37,6 +38,7 @@ from elspeth.web.coordination.library_authority import (
     LibraryPublished,
     LibraryPublisherNotActive,
     LibraryRejectionNoteRequired,
+    LibraryReservedOption,
     RepositoryLibraryAuthority,
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -74,11 +76,14 @@ class LibraryErrorDetail(TypedDict):
     error_type: str
     detail: str
     sources: NotRequired[list[str]]
+    options: NotRequired[dict[str, list[str]]]
     current_state: NotRequired[LibraryEntryState]
 
 
 _ERROR_TYPES: dict[type[LibraryAuthorityRefusal], str] = {
     LibraryCompartmentNotConfigured: "compartment_not_configured",
+    LibraryEntryNeedsInlineText: "library_entry_needs_inline_text",
+    LibraryReservedOption: "library_reserved_option",
     LibraryEntryNeedsProfileBoundSource: "library_entry_needs_profile_bound_source",
     LibraryPublisherNotActive: "library_publisher_not_active",
     LibraryForkerNotActive: "library_forker_not_active",
@@ -236,9 +241,11 @@ def _refused(exc: LibraryAuthorityRefusal) -> HTTPException:
     if type(exc) is LibraryEntryNotFound:
         return HTTPException(status_code=404, detail={"error_type": "library_entry_not_found", "detail": str(exc)})
     detail: LibraryErrorDetail = {"error_type": _ERROR_TYPES[type(exc)], "detail": str(exc)}
-    if isinstance(exc, LibraryEntryNeedsProfileBoundSource):
+    if type(exc) is LibraryEntryNeedsProfileBoundSource:
         detail["sources"] = list(exc.source_names)
-    if isinstance(exc, (LibraryEntryAlreadyCurated, LibraryEntryNotForkable)):
+    elif type(exc) is LibraryEntryNeedsInlineText:
+        detail["options"] = exc.options
+    elif type(exc) is LibraryEntryAlreadyCurated or type(exc) is LibraryEntryNotForkable:
         detail["current_state"] = exc.current_state
     return HTTPException(status_code=409, detail=detail)
 

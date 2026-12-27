@@ -927,6 +927,17 @@ def test_url_submit_sends_sas_verbatim_but_audits_it_fingerprinted(monkeypatch: 
     assert "sv=2024-11-04" in audit["urlSource"]  # non-credential parameters stay readable
 
 
+def test_missing_fingerprint_key_refuses_the_document_before_submission(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    fake = _FakeClient(_post_202(), [])
+    result = _run_with_fake(_t_for_lro(), fake, row=_row(url=_SAS_URL))
+    assert result.status == "error" and not result.retryable
+    assert "Set ELSPETH_FINGERPRINT_KEY" in result.reason["error"]
+    assert "SECRETSIGVALUE" not in repr(result.reason) and "blob.core" not in repr(result.reason)
+    assert not fake.posts
+
+
 def test_url_without_credentials_is_audited_unchanged() -> None:
     t = _t_for_lro()
     fake = _FakeClient(_post_202(), [_Resp(200, body={"status": "succeeded", "analyzeResult": {"content": "x"}})])

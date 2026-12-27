@@ -414,7 +414,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8e76916d89aaed95"
+    source_file_hash: str | None = "sha256:69fea13612406c7a"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -739,7 +739,8 @@ class AzureBlobSource(BaseSource):
         delimiter = self._csv_options.delimiter
         has_header = self._csv_options.has_header
         encoding = self._csv_options.encoding
-        line_codec = line_byte_codec_from_head(blob_data[:4], decoding_codec(encoding))
+        read_encoding = decoding_codec(encoding, blob_data)
+        line_codec = line_byte_codec_from_head(blob_data[:4], read_encoding)
 
         # THEIR DATA: Parsing blob content - wrap operations.
         # BYTE_ESCAPE_ERRORS (as _load_jsonl does) keeps every undecodable
@@ -748,17 +749,16 @@ class AzureBlobSource(BaseSource):
         # unit discarding every decodable row. A codec that refuses the
         # stream outright still raises and quarantines the whole blob.
         try:
-            text_data = blob_data.decode(decoding_codec(encoding), errors=BYTE_ESCAPE_ERRORS)
+            text_data = blob_data.decode(read_encoding, errors=BYTE_ESCAPE_ERRORS)
         except UnicodeDecodeError as e:
             return self._end_early(ctx, f"CSV decode error: the codec refuses the blob as {encoding} ({e.reason})")
         # Header-level quarantine previews must never carry lone surrogates.
         blob_preview = "".join("\ufffd" if contains_escaped_bytes(char) else char for char in text_data[:200])
 
-        # Preserve StringIO's LF framing and raw text for undecodable-byte
-        # evidence without retaining an unbounded list of physical lines.
+        # Preserve raw text for undecodable-byte evidence without retaining a list of physical lines.
         piece_size = 64 * 1024
         pieces = (text_data[start : start + piece_size] for start in range(0, len(text_data), piece_size))
-        reader = CSVRecordReader(pieces, delimiter=delimiter, lf_only=True)
+        reader = CSVRecordReader(pieces, delimiter=delimiter)
 
         # Determine headers
         if has_header:
@@ -959,7 +959,7 @@ class AzureBlobSource(BaseSource):
         # THEIR DATA: the document is one whole. If it cannot be read, none of
         # its rows can, and the source says so.
         try:
-            text_data = blob_data.decode(decoding_codec(encoding))
+            text_data = blob_data.decode(decoding_codec(encoding, blob_data))
         except UnicodeDecodeError as e:
             return self._end_early(ctx, json_document_fault(e, encoding))
 
@@ -1002,12 +1002,13 @@ class AzureBlobSource(BaseSource):
         encoding = self._json_options.encoding
 
         non_empty_count = 0
-        line_codec = line_byte_codec_from_head(blob_data[:4], decoding_codec(encoding))
+        read_encoding = decoding_codec(encoding, blob_data)
+        line_codec = line_byte_codec_from_head(blob_data[:4], read_encoding)
         line_num = 0
         try:
             text_stream = io.TextIOWrapper(
                 io.BytesIO(blob_data),
-                encoding=decoding_codec(encoding),
+                encoding=read_encoding,
                 errors=BYTE_ESCAPE_ERRORS,
                 newline="",
             )

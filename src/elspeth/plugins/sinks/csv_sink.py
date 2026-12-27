@@ -68,7 +68,13 @@ from elspeth.plugins.infrastructure.output_paths import (
 )
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabled
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
-from elspeth.plugins.infrastructure.text_decoding import decoding_codec, line_byte_codec_from_head
+from elspeth.plugins.infrastructure.text_decoding import (
+    LineByteCodec,
+    copy_for_append,
+    decoding_codec,
+    line_byte_codec,
+    line_byte_codec_from_head,
+)
 from elspeth.plugins.sinks._audit_export_bundle_effects import (
     commit_audit_export_bundle,
     inspect_audit_export_bundle,
@@ -130,6 +136,7 @@ def _unmapped_column_name(field: str, display_map: Mapping[str, str]) -> str:
 def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
     """Return the first record that is not blank, as the CSV source finds its header; empty if the file has none."""
     with target.open(encoding=decoding_codec(encoding), newline="") as stream:
+        line_byte_codec(stream, stream.encoding)
         return next((record for record in csv.reader(stream, delimiter=delimiter) if record), [])
 
 
@@ -177,6 +184,7 @@ def _scan_csv_end(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
 def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widening: bool, sink_node_id: str) -> bool:
     """Inspect record boundaries only. The byte copy preserves even undecodable cells."""
     with target.open(encoding=decoding_codec(encoding), errors="replace", newline="") as stream:
+        line_byte_codec(stream, stream.encoding)
         quoted, last = _scan_csv_end(iter(lambda: stream.read(64 * 1024), ""), delimiter)
     if quoted:
         message = f"Existing CSV output {sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
@@ -187,8 +195,10 @@ def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widenin
 
 
 @contextmanager
-def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequence[str]) -> Iterator[tuple[bytes, Iterator[str]]]:
-    """Provide the file's leading bytes and its records with ``added`` columns at the right.
+def _widened_records(
+    target: Path, *, encoding: str, delimiter: str, added: Sequence[str], sink_node_id: str
+) -> Iterator[tuple[LineByteCodec, Iterator[str]]]:
+    """Provide the file's codec and its records with ``added`` columns at the right.
 
     Records are found by the csv reader, because a quoted cell can hold line
     breaks. The text of each record is kept as it is and only gets empty cells
@@ -221,7 +231,7 @@ def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequ
                 return
             if ended:
                 # The reader wanted more text to finish this record.
-                raise ValueError("Existing CSV output ends inside a quoted cell; it cannot get further columns")
+                raise ValueError(f"Existing CSV output {sink_node_id} ends inside a quoted cell; it cannot get further columns")
             text = "".join(consumed)
             consumed.clear()
             if not record:
@@ -233,14 +243,14 @@ def _widened_records(target: Path, *, encoding: str, delimiter: str, added: Sequ
                 header_width = len(record)
                 yield body + delimiter + names.getvalue() + ending
             elif len(record) > header_width:
-                raise ValueError("Existing CSV output has a record with more cells than its header; it cannot get further columns")
+                raise ValueError(
+                    f"Existing CSV output {sink_node_id} has a record with more cells than its header; it cannot get further columns"
+                )
             else:
                 yield body + delimiter * (header_width - len(record) + len(added)) + ending
 
     with target.open(encoding=decoding_codec(encoding), newline="") as stream:
-        # Peek into the decoder's own buffer so it consumes the same mark.
-        assert isinstance(stream.buffer, io.BufferedReader)
-        yield stream.buffer.peek(4)[:4], records(stream)
+        yield line_byte_codec(stream, stream.encoding), records(stream)
 
 
 class CSVSinkConfig(SinkPathConfig):
@@ -368,7 +378,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8e3a708b8dc137e9"
+    source_file_hash: str | None = "sha256:c0fe8a15fca8a127"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -712,7 +722,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         if baseline_nonempty:
             validation = self.validate_output_target()
             if not validation.valid:
-                raise ValueError(f"Existing CSV output is incompatible: {validation.error_message}")
+                raise ValueError(f"Existing CSV output {ctx.sink_node_id} is incompatible: {validation.error_message}")
             columns = self._append_columns(
                 existing_headers,
                 emitted_members=emitted_members,
@@ -739,29 +749,25 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         diverted: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []
 
-        def header_encoder(head: bytes) -> tuple[bytes, codecs.IncrementalEncoder]:
+        def header_encoder(line_codec: LineByteCodec) -> tuple[bytes, codecs.IncrementalEncoder]:
             # Restore a mark the decoder consumed. A new file uses the configured encoder.
-            line_codec = line_byte_codec_from_head(head, decoding_codec(self._encoding))
             mark = line_codec.first_line_prefix
             return mark, codecs.getincrementalencoder(line_codec.codec if mark else self._encoding)()
 
         def chunks() -> Iterator[bytes]:
             if baseline_nonempty and not widening:
-                baseline = iter_path_chunks(target)
-                first = next(baseline, b"")
-                encoding = line_byte_codec_from_head(first[:4], self._encoding).codec
-                yield first
-                yield from baseline
-                encoder = codecs.getincrementalencoder(encoding)()
-                # ISO-2022 may need to switch back to ASCII after the last cell.
-                encoder.setstate(0)
+                encoder = yield from copy_for_append(iter_path_chunks(target), self._encoding)
                 if needs_ending:
                     yield encoder.encode("\r\n")
             elif baseline_nonempty:
                 with _widened_records(
-                    target, encoding=self._encoding, delimiter=self._delimiter, added=display_fields[len(existing_headers) :]
-                ) as (head, records):
-                    mark, encoder = header_encoder(head)
+                    target,
+                    encoding=self._encoding,
+                    delimiter=self._delimiter,
+                    added=display_fields[len(existing_headers) :],
+                    sink_node_id=ctx.sink_node_id,
+                ) as (line_codec, records):
+                    mark, encoder = header_encoder(line_codec)
                     yield mark
                     for text in records:
                         yield encoder.encode(text)
@@ -770,7 +776,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 if has_baseline:
                     with target.open("rb") as raw:
                         head = raw.read(4)
-                mark, encoder = header_encoder(head)
+                mark, encoder = header_encoder(line_byte_codec_from_head(head, decoding_codec(self._encoding, head)))
                 yield mark
                 buffer = io.StringIO(newline="")
                 csv.writer(buffer, delimiter=self._delimiter).writerow(display_fields)

@@ -79,6 +79,7 @@ def _fitting(content: bytes, given: str | None, **options: Any) -> str | None:
         pytest.param('[\n{"id": "é"}\n]'.encode("cp1252"), "jsonl", {"encoding": "cp1252"}, "json", id="document-in-cp1252"),
         pytest.param(_DOCUMENT_OF_ONE_SAMPLE, "jsonl", {}, "json", id="document-as-long-as-the-sample"),
         pytest.param(b'\xef\xbb\xbf[{"id": 1}]', "jsonl", {}, "json", id="document-on-one-line-with-a-byte-order-mark"),
+        pytest.param('\ufeff[{"id": 1}]'.encode("utf-16-be"), "jsonl", {"encoding": "utf-16-be"}, "json", id="marked-explicit-order"),
     ],
 )
 def test_the_other_format_is_named_when_the_given_one_cannot_read_the_file(

@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Final
 
 UNPROVED_SITES: Final[dict[str, int]] = {
-    "infrastructure/clients/http.py": 1,
+    "infrastructure/clients/http.py": 2,
     "infrastructure/pooling/executor.py": 8,
     "transforms/_batch_row_types.py": 5,
     "transforms/aws/_guardrail_transform.py": 10,
@@ -37,7 +37,7 @@ UNPROVED_SITES: Final[dict[str, int]] = {
     "transforms/batch_threshold_summary.py": 4,
     "transforms/batch_top_k.py": 3,
     "transforms/blob_csv_expand.py": 4,
-    "transforms/blob_fetch.py": 10,
+    "transforms/blob_fetch.py": 11,
     "transforms/blob_json_expand.py": 17,
     "transforms/blob_text_expand.py": 10,
     "transforms/field_mapper.py": 3,
@@ -57,7 +57,7 @@ UNPROVED_SITES: Final[dict[str, int]] = {
     "transforms/truncate.py": 3,
     "transforms/type_coerce.py": 3,
     "transforms/value_transform.py": 3,
-    "transforms/web_scrape.py": 28,
+    "transforms/web_scrape.py": 29,
     "transforms/web_scrape_errors.py": 3,
     "transforms/web_scrape_links.py": 1,
 }

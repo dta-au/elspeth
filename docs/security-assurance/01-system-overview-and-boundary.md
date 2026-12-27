@@ -266,8 +266,8 @@ subject to major change.
 An assessor should account for these product constraints:
 
 - **Schema boundaries.** Crossing a sessions or Landscape schema boundary
-  requires an archive/export decision and store recreation; the product does
-  not provide general in-place migration or safe rollback over a newer store
+  requires preserving the old stores and provisioning fresh targets. The product
+  does not provide general in-place migration or safe rollback over a newer store
   ([Platform Architecture § Operational Boundaries](../release/platform-architecture.md#operational-boundaries))
   [EV-003].
 - **Support window.** Security fixes target the current release branch and

@@ -115,12 +115,104 @@ def _shield_state(state: CompositionState) -> str:
     return prompt_shield_state_for_node(_model_of(state), state, shield_available=True)
 
 
+def _check_all_fields(state: CompositionState) -> CompositionState:
+    """Branch fixtures have no fixed list of prompt inputs."""
+    nodes = tuple(
+        replace(step, options={**step.options, "fields": "all"}) if step.plugin == "azure_prompt_shield" else step for step in state.nodes
+    )
+    return replace(state, nodes=nodes)
+
+
+def _check_after_join(state: CompositionState) -> CompositionState:
+    model = _model_of(state)
+    guard = _node("final_guard", "azure_prompt_shield", {**SHIELD_OPTIONS, "fields": "all"}, input_name=model.input, output="final_check")
+    return replace(state, nodes=(*state.nodes[:-1], guard, replace(model, input="final_check")))
+
+
 def _warnings(state: CompositionState) -> tuple[tuple[str, str], ...]:
     return prompt_shield_recommendation_warning_pairs(state, shield_available=True)
 
 
 def _statuses(state: CompositionState) -> list[str]:
     return [row["status"] for row in _rows(state, "model") if row["user_term"] == PROMPT_SHIELD_USER_TERM]
+
+
+@pytest.mark.parametrize(
+    ("fields", "inputs", "target", "reason"),
+    [
+        (["title"], ["title", "content"], None, "content"),
+        (["content"], ["content"], "content", "rewrite"),
+        ("all", [], "content", "rewrite"),
+        (["content"], [], None, "every field"),
+        (["content"], ["content"], "title", None),
+        ("all", [], None, None),
+    ],
+)
+def test_shield_warning_and_card_follow_the_prompt_inputs(
+    fields: list[str] | str, inputs: list[str], target: str | None, reason: str | None
+) -> None:
+    guard = _node("guard", "azure_prompt_shield", {**SHIELD_OPTIONS, "fields": fields}, output="checked")
+    steps = [guard]
+    if target is not None:
+        options = {**PASS, "operations": [{"target": target, "expression": "row['other']"}]}
+        steps.append(_node("rewrite", "value_transform", options, input_name="checked", output="edited"))
+    model = _model("edited" if target else "checked")
+    options = {**model.options, "required_input_fields": inputs, "prompt_template": "Summarise {{ row.content }}."}
+    state = _state(*steps, replace(model, options=options))
+    source = state.sources["source"]
+    schema = {"mode": "observed", "guaranteed_fields": ["title", "content", "other"]}
+    state = state.with_named_source("source", replace(source, options={**source.options, "schema": schema}))
+    staged = _decided(state, "model", PROMPT_SHIELD_USER_TERM, accepted=False)
+    after = reconcile_authoritative_reviews(state, staged, turn_start=state)
+
+    assert not state.validate().errors
+    assert bool(control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)) is (reason is not None)
+    if reason is None:
+        assert (_shield_state(state), _warnings(state), _statuses(after)) == ("A", (), [])
+    else:
+        assert (_shield_state(state), _statuses(after)) == ("B", ["pending"])
+        assert prompt_shield_state_for_node(_model_of(state), state, shield_available=False) == "C"
+        [(component, message)] = _warnings(state)
+        assert component == "node:model" and reason in message
+        facts = pipeline_decision_facts(_model_of(after), after, user_term=PROMPT_SHIELD_USER_TERM)
+        [detail] = [fact.value for fact in facts if fact.name == "shield_scope" and reason in fact.value]
+        assert detail in message
+        assert any(detail in warning.message for warning in state.validate().warnings)
+
+
+def test_unchanged_covered_pipeline_does_not_ask_for_the_decision_again() -> None:
+    guard = _step("guard", "shield", "rows", "checked")
+    mapper = _node("rename", "field_mapper", {**PASS, "mapping": {"content": "body"}}, input_name="checked", output="renamed")
+    model = _model("renamed")
+    options = {**model.options, "required_input_fields": ["body"], "prompt_template": "Summarise {{ row.body }}."}
+    state = _state(guard, mapper, replace(model, options=options))
+    source = state.sources["source"]
+    schema = {"mode": "observed", "guaranteed_fields": ["content"]}
+    state = state.with_named_source("source", replace(source, options={**source.options, "schema": schema}))
+    assert not state.validate().errors
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
+    decided = _decided(state, "model", PROMPT_SHIELD_USER_TERM, accepted=True)
+    settled = reconcile_authoritative_reviews(decided, decided, turn_start=decided)
+    assert _statuses(settled) == []
+    unchanged = reconcile_authoritative_reviews(settled, settled, turn_start=settled)
+    assert (_shield_state(unchanged), _warnings(unchanged), _statuses(unchanged)) == ("A", (), [])
+
+
+def test_a_shared_shield_checks_the_original_field_on_each_branch() -> None:
+    guard = _step("guard", "shield", "rows", "checked")
+    split = _fork("split", "checked", "a", "b")
+    first = _node("first", "field_mapper", {**PASS, "mapping": {"content": "body"}}, input_name="a", output="a_out")
+    second = _node("second", "field_mapper", {**PASS, "mapping": {"notes": "body"}}, input_name="b", output="b_out")
+    join = _join("joined", "row_union", {"a": "a_out", "b": "b_out"})
+    model = _model("joined")
+    options = {**model.options, "required_input_fields": ["body"], "prompt_template": "Summarise {{ row.body }}."}
+    state = _state(guard, split, first, second, join, replace(model, options=options))
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
+    [(_, message)] = _warnings(state)
+    assert "'notes'" in message and "'content'" not in message
+    covered = state.with_node(replace(guard, options={**guard.options, "fields": ["content", "notes"]}))
+    assert control_coverage_findings(covered, PluginCapability.PROMPT_SHIELD) == ()
+    assert _warnings(covered) == ()
 
 
 def _steps_named(state: CompositionState) -> set[str]:
@@ -143,7 +235,7 @@ F6 = pytest.mark.parametrize(
 
 @F6
 def test_one_shielded_branch_does_not_shield_the_other(kind: JoinKind, first: str, input_name: str) -> None:
-    state = _joined(kind, left="shield", right="web_scrape", first=first)
+    state = _check_all_fields(_joined(kind, left="shield", right="web_scrape", first=first))
     state = state.with_node(replace(state.nodes[-2], input=input_name))
     assert not state.validate().errors
     assert _shield_state(state) == "B"
@@ -156,17 +248,24 @@ def test_one_shielded_branch_does_not_shield_the_other(kind: JoinKind, first: st
         ("llm_step", "model", None),
         ("step_before", "join", None),
         ("shield_before", "left_step", "azure_prompt_shield"),
-        ("shield_field", "content", "left_step"),
+        ("shield_scope", "every field", "left_step"),
         ("step_before", "right_step", "web_scrape"),
     }
     assert _hash(state) == _hash(_joined(kind, left="shield", right="web_scrape", first=first))
 
 
 @F6
-def test_a_shield_on_every_branch_is_enough(kind: JoinKind, first: str, input_name: str) -> None:
-    state = _joined(kind, left="shield", right="shield", first=first)
+def test_shields_cover_a_row_union_but_a_coalesce_needs_a_check_after_it(kind: JoinKind, first: str, input_name: str) -> None:
+    state = _check_all_fields(_joined(kind, left="shield", right="shield", first=first))
     state = state.with_node(replace(state.nodes[-2], input=input_name))
     assert not state.validate().errors
+    if kind == "coalesce":
+        assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
+        assert _shield_state(state) == "B"
+        [(_, message)] = _warnings(state)
+        assert "join" in message
+        state = _check_after_join(state)
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
     assert _shield_state(state) == "A"
     assert _warnings(state) == ()
 
@@ -174,11 +273,15 @@ def test_a_shield_on_every_branch_is_enough(kind: JoinKind, first: str, input_na
 @pytest.mark.parametrize("inner_first", [True, False], ids=["inner_is_input", "inner_is_second"])
 def test_a_branch_inside_a_branch_counts(inner_first: bool) -> None:
     unshielded = _nested(inner="web_scrape", outer="shield", inner_first=inner_first)
-    shielded = _nested(inner="shield", outer="shield", inner_first=inner_first)
+    checked_branches = _check_all_fields(_nested(inner="shield", outer="shield", inner_first=inner_first))
 
     assert _shield_state(unshielded) == "B"
     [(_, message)] = _warnings(unshielded)
     assert "produced by web_scrape without" in message
+    assert _shield_state(checked_branches) == "B"
+    [(_, message)] = _warnings(checked_branches)
+    assert "outer_join" in message
+    shielded = _check_after_join(checked_branches)
     assert _shield_state(shielded) == "A"
     assert _warnings(shielded) == ()
 
@@ -206,13 +309,14 @@ def test_shielding_one_branch_leaves_the_decision_owed(kind: JoinKind, first: st
 @JOIN
 @FIRST_BRANCH
 @STATUS
-def test_shielding_every_branch_settles_the_decision(kind: JoinKind, first: str, accepted: bool) -> None:
+def test_covering_the_joined_inputs_settles_the_decision(kind: JoinKind, first: str, accepted: bool) -> None:
     before = _decided(_joined(kind, left="pass", right="web_scrape", first=first), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
 
-    after = reconcile_authoritative_reviews(
-        before, _with_rows_of(before, _joined(kind, left="shield", right="shield", first=first)), turn_start=before
-    )
-
+    changed = _check_all_fields(_joined(kind, left="shield", right="shield", first=first))
+    if kind == "coalesce":
+        assert _statuses(reconcile_authoritative_reviews(before, _with_rows_of(before, changed), turn_start=before)) == ["pending"]
+        changed = _check_after_join(changed)
+    after = reconcile_authoritative_reviews(before, _with_rows_of(before, changed), turn_start=before)
     assert _statuses(after) == []
 
 
@@ -377,7 +481,7 @@ def _hash(state: CompositionState) -> str:
 
 
 def test_a_source_straight_into_a_queue_is_not_shielded_by_the_step_beside_it() -> None:
-    covered, uncovered = _queue(sources=()), _queue(sources=("direct",))
+    covered, uncovered = _check_all_fields(_queue(sources=())), _check_all_fields(_queue(sources=("direct",)))
 
     assert _shield_state(covered) == "A"
     assert _warnings(covered) == ()
@@ -428,8 +532,12 @@ def test_the_card_distinguishes_every_field_from_a_field_named_all() -> None:
         facts = pipeline_decision_facts(_model_of(draft), draft, user_term=PROMPT_SHIELD_USER_TERM)
         return [(f.name, f.label, f.value) for f in facts if f.name in ("shield_scope", "shield_field")]
 
-    assert shown(["all"]) == [("shield_field", "first_step", "all")]
-    assert shown("all") == [("shield_scope", "first_step", "every field")]
+    named, scope = shown(["all"])
+    assert named == ("shield_field", "first_step", "all")
+    assert scope[:2] == ("shield_scope", "first_step") and "check every field" in scope[2]
+    every, path = shown("all")
+    assert every == ("shield_scope", "first_step", "every field")
+    assert path[:2] == ("shield_scope", "first_step") and "every input path" in path[2]
     facts = pipeline_decision_facts(_model_of(state), state, user_term=PROMPT_SHIELD_USER_TERM)
     assert [(f.value, f.feeds) for f in facts if f.name == "shield_before"] == [("first_step", ("pool",))]
 
@@ -443,9 +551,9 @@ def test_the_card_says_the_shield_requires_a_field(fields: str | list[str] | Non
         options["fields"] = fields
     draft = state.with_node(replace(shield, options=options))
     facts = pipeline_decision_facts(_model_of(draft), draft, user_term=PROMPT_SHIELD_USER_TERM)
-    assert [(f.name, f.label, f.value) for f in facts if f.name in ("shield_scope", "shield_field")] == [
-        ("shield_scope", "first_step", "The shield needs at least one field to run.")
-    ]
+    missing, scope = [(f.name, f.label, f.value) for f in facts if f.name in ("shield_scope", "shield_field")]
+    assert missing == ("shield_scope", "first_step", "The shield needs at least one field to run.")
+    assert scope[:2] == ("shield_scope", "first_step") and "check every field" in scope[2]
 
 
 def test_each_source_of_a_queue_counts_once() -> None:
@@ -490,9 +598,11 @@ def _joins(kind: JoinKind, pairs: int) -> CompositionState:
 @JOIN
 def test_the_description_grows_with_the_steps_not_with_the_ways_through_them(kind: JoinKind) -> None:
     def entries(pairs: int) -> int:
-        state = _joins(kind, pairs)
+        state = _check_all_fields(_joins(kind, pairs))
         assert not state.validate().errors
-        assert _shield_state(state) == "A"
+        expected = "A" if kind == "row_union" and pairs == 1 else "B"
+        assert _shield_state(state) == expected
+        assert _shield_state(_check_after_join(state)) == "A"
         return sum(len(path) for path in _prompt_shield_matter(_model_of(state), state)["upstream_paths"])
 
     one, two, three, thirty = entries(1), entries(2), entries(3), entries(30)
@@ -692,9 +802,9 @@ def test_a_second_source_into_a_queue_asks_the_decision_again(accepted: bool) ->
 
 @STATUS
 def test_a_queue_whose_only_open_way_is_taken_away_needs_no_decision(accepted: bool) -> None:
-    before = _decided(_queue(sources=("direct",)), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
+    before = _decided(_check_all_fields(_queue(sources=("direct",))), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
 
-    after = reconcile_authoritative_reviews(before, _with_rows_of(before, _queue(sources=())), turn_start=before)
+    after = reconcile_authoritative_reviews(before, _with_rows_of(before, _check_all_fields(_queue(sources=()))), turn_start=before)
 
     assert _statuses(after) == []
 
@@ -729,7 +839,7 @@ def test_a_removed_llm_steps_accepted_shield_decision_is_owed_by_the_next_llm_st
 def test_the_decision_reads_names_as_a_run_does(written: str) -> None:
     """Exercise the stream index directly. The draft editor requires already trimmed connections."""
     for step in ("web_scrape", "shield"):
-        state = _queue(sources=(), step=step)
+        state = _check_all_fields(_queue(sources=(), step=step))
         first, pool, model = state.nodes
         graph = build_output_stream_graph((replace(first, on_success=written), pool, model), state.sources)
         walk = _shield_upstream(model, graph)

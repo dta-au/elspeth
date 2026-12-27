@@ -835,7 +835,10 @@ that are not valid in the configured `encoding`, the source normally refuses
 that record alone, applies `on_validation_failure` and continues at the next
 one. The reason names the
 line and the encoding. The rejected row holds the bytes of the record in
-`__raw_bytes_hex__`. A header with such bytes gives no column names, so no row
+`__raw_bytes_hex__`. Known limit: if the input is a pipe in UTF-16 or UTF-32
+and its writer sends the byte-order mark in pieces, `__raw_bytes_hex__` can show
+the bytes of such a record in the other byte order. A header with bytes that do
+not fit the encoding gives no column names, so no row
 of the file is read, and [the run says
 so](#when-a-source-is-not-read-to-its-end).
 
@@ -3199,7 +3202,7 @@ quota-policy/secret-wiring admission evidence in the same prepared window as
 Sessions epoch 55. Epoch 41 replaces the fallback-template digest with the
 approved prompt artifact anchor, paired with session epoch 57. Epoch 42 requires
 admission evidence v2 with token quota usage and limits; its decoder rejects
-stored v1 evidence, requiring recreation even with an unchanged table layout.
+stored v1 evidence, so the store is refused even with an unchanged table layout.
 Epoch 43 gives every digest column a shape CHECK, paired with session epoch 63;
 SQLite ignores a declared `VARCHAR` width, so the width alone admitted any text.
 Epoch 44 records run mode and source-run lineage, links replayed calls to their
@@ -3212,19 +3215,19 @@ verdict's `failure_reason` is the closed `CollectorGroupFailureReason`
 vocabulary under a CHECK (`ck_collector_group_failures_failure_reason`), and
 each failed member's hold names its `group_id`. A Landscape store created by
 an earlier 0.8.1 pre-release build lacks that CHECK and is refused at startup
-even though it reports epoch 46; recreate it.
+even though it reports epoch 46. It stays unchanged; use a new database.
 Epoch 46 stores each valid source row's exact contract in `rows.source_contract_json`.
 Replay and verify use that row-level evidence when sparse sources add fields
-after the first row; older Landscape stores must be recreated.
+after the first row; older Landscape stores are refused and stay unchanged.
 Epoch 47 gives verification exports an index ordered by run, recorded time,
 and call ID, and indexes node states by run for corrupt verdict ownership
-checks. Populated epoch-46 stores must be recreated.
+checks. Populated epoch-46 stores are refused and stay unchanged.
 Epoch 48 writes a durable PENDING_SINK work item for every source-quarantined
 row in the transaction that records it, so resume re-drives quarantined rows
 like every other sink-bound token and never re-derives a source row. The
 `run_coordination_events.event_type` CHECK admits `resume_refused`, the
 value-free record of a resume refused because an undecided token has no
-covering scheduler work. Epoch-47 stores must be recreated.
+covering scheduler work. Epoch-47 stores are refused and stay unchanged.
 Epoch 49 admits `pending_identities_purged` to the closed authentication audit
 event vocabulary. The explicit administrator purge records the configured
 retention window and the exact identities deleted in each bounded batch.
@@ -3244,8 +3247,8 @@ Landscape epoch 25 makes artifact logical-effect identity structural. Fresh
 SQLite and PostgreSQL schemas carry a partial unique index on
 `artifacts(run_id, idempotency_key)` for rows whose idempotency key is non-null.
 
-An older SQLite or PostgreSQL Landscape schema missing this index is stale and
-must be recreated under the pre-1.0 policy above. Read-only and inspection-only
+An older SQLite or PostgreSQL Landscape schema missing this index is stale. Keep
+that store unchanged and use a new database, as described above. Read-only and inspection-only
 opens never alter schema. Code that only understands epoch 23 or 24 must not be
 rolled back over an epoch-25-or-newer database.
 
@@ -3256,8 +3259,8 @@ ownership. Fresh SQLite and PostgreSQL schemas enforce
 `tokens(row_id, run_id) -> rows(row_id, run_id)` in addition to the existing
 single-column references.
 
-An older SQLite or PostgreSQL Landscape schema missing this constraint is stale
-and must be recreated under the pre-1.0 policy above. Code that only
+An older SQLite or PostgreSQL Landscape schema missing this constraint is stale.
+Keep that store unchanged and use a new database, as described above. Code that only
 understands epoch 23 must not be rolled back over an epoch-24-or-newer
 database.
 
@@ -3273,10 +3276,9 @@ profile binding, or remote response payload. CLI runs correctly have no row.
 
 Epoch 23 is a deliberate pre-1.0 one-way compatibility boundary for SQLite
 and PostgreSQL. ELSPETH does not add this table to an existing pre-23
-Landscape database. A database owner must obtain archive/export approval where
-retention applies, stop writers, drop/recreate the Landscape schema, and run
-the fresh schema-owner initialization path. Runtime/DML roles must not receive
-DDL. Rolling code back to epoch-22 code after an epoch-23 recreation is unsafe;
+Landscape database. Keep that database unchanged. The database owner provides a
+new one and runs the fresh schema-owner initialization path on it. Runtime/DML
+roles must not receive DDL. Opening an epoch-23 store with epoch-22 code is unsafe;
 deployment and rollback decisions must cite an approved release/schema
 compatibility record rather than relying on a structural probe alone.
 
@@ -3405,8 +3407,8 @@ settings and code-owned defaults are:
 
 | Scope | Limit or setting | Current contract |
 |---|---|---|
-| Local file staging | bytes / rows | Code-owned maximum: 1 GiB and 10,000,000 rows per prepared effect |
-| Local file target lock | lock wait | Code-owned bounded wait: 5 seconds; timeout aborts without publication |
+| Local file staging | bytes / rows | No fixed byte limit. Each prepared effect can contain up to 10,000,000 rows. Storage quotas still apply. |
+| Local file target lock | lock wait | The run waits while it holds authority and a valid lease. It logs a warning after 5 seconds and every minute thereafter. After a stop request it waits up to 5 more seconds to write finished rows. A second Ctrl-C ends the wait immediately. |
 | S3 object | `max_object_bytes`, `max_record_chars` | Defaults: 256 MiB and 1,000,000 characters; hard maxima: 1 GiB and 8,000,000 characters |
 | Azure Blob object | `max_blob_bytes` | Default: 256 MiB; hard maximum: 1 GiB |
 | Effect ownership | lease TTL | Coordinator default: 5 minutes; takeover is allowed only after expiry and increments the generation |

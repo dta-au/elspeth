@@ -27,10 +27,12 @@ from elspeth.web.composer.advisor_abandonment import (
 from elspeth.web.composer.advisor_output import AbandonmentDecision, AdvisorAbandonmentResponse
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner, AdvisorVisibleTranscript
 from elspeth.web.composer.discovery_response import AdmittedDiscoveryResult, serialize_admitted_discovery_result
+from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import RetainedOperationContext
 from elspeth.web.composer.redaction import GetBlobContentDataModel
 from elspeth.web.composer.source_inspection import SourceKind, facts_from_dict
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state_comparison import is_reordered, reordered_branches, same_value
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions._persist_payload import CommittedCheckpointWitness
@@ -58,9 +60,8 @@ CHECKPOINT_SCOPE_TEMPLATES: Final = (
 
 
 def authored_state_hash(state: CompositionState) -> str:
-    payload = dict(state.to_dict())
-    del payload["version"]
-    return stable_hash(payload)
+    """The content of a draft without its version, in its declared order."""
+    return composition_content_hash(state)
 
 
 class _AbandonmentDecisionRecord(TypedDict):
@@ -162,7 +163,7 @@ def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[
     new = after.to_dict()
 
     def compare(old: object, new: object, prefix: str = "") -> tuple[str, ...]:
-        if old == new:
+        if same_value(old, new):
             return ()
         if type(old) is dict and type(new) is dict:
             fields = []
@@ -183,10 +184,12 @@ def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[
         *compare(old["metadata"]["name"], new["metadata"]["name"], "metadata.name"),
         *compare(old["metadata"]["description"], new["metadata"]["description"], "metadata.description"),
         *compare({node["id"]: node for node in old["nodes"]}, {node["id"]: node for node in new["nodes"]}, "nodes"),
+        *(f"nodes.{node_id}.branches_order" for node_id in reordered_branches(before, after)),
         *compare([node["id"] for node in old["nodes"]], [node["id"] for node in new["nodes"]], "nodes_order"),
         *compare({output["name"]: output for output in old["outputs"]}, {output["name"]: output for output in new["outputs"]}, "outputs"),
         *compare([output["name"] for output in old["outputs"]], [output["name"] for output in new["outputs"]], "outputs_order"),
         *compare(old["sources"], new["sources"], "sources"),
+        *(("sources_order",) if is_reordered(before.sources, after.sources) else ()),
     )
 
 

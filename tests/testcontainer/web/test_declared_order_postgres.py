@@ -9,7 +9,16 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import Engine
 from sqlalchemy.engine import make_url
-from tests.helpers.ordered_draft import DECLARED_ORDER, order_of, ordered_document, read_in_pages, stored_and_reloaded, submit
+from tests.helpers.ordered_draft import (
+    DECLARED_ORDER,
+    in_another_order,
+    order_of,
+    ordered_document,
+    read_in_pages,
+    saved_turn,
+    stored_and_reloaded,
+    submit,
+)
 
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
@@ -78,3 +87,21 @@ sinks:
     reloaded = await stored_and_reloaded(draft, session_engine)
     assert list(reloaded.outputs[0].options["note"].items()) == [("z", "a\x00b"), ("😀", "😀"), ("a", 1)]
     assert reloaded.to_dict() == preview.to_dict()
+
+
+_ORDER_ONLY = [("sources", "sources_order"), ("merge", "nodes.merge.branches_order"), ("union", "nodes.union.branches_order")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("part", "field"), _ORDER_ONLY)
+async def test_a_turn_that_changes_only_an_order_is_saved_and_verified(
+    session_engine: Engine, tmp_path: Path, part: str, field: str
+) -> None:
+    for name in ("in", "outputs"):
+        (tmp_path / name).mkdir()
+    after = submit(ordered_document(tmp_path), create_catalog_service(), tmp_path)
+
+    evidence = await saved_turn(in_another_order(after, part), after, session_engine)
+
+    assert (evidence.effects.verification, evidence.effects.changed_fields) == ("verified", (field,))
+    assert "no net authored change" not in evidence.render_saved_scope()

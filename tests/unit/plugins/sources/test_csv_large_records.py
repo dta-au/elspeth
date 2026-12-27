@@ -55,8 +55,9 @@ def test_large_cell_preserves_following_row(tmp_path: Path, plugin: str, case: s
     assert [row.row for row in rows] == [*prefix, {"id": "1", "body": body}, {"id": "2", "body": "after"}]
 
 
-def test_skip_consumes_one_complete_excluded_record_without_keeping_raw_text() -> None:
-    reader = CSVRecordReader(['"wide\n', "x" * 1_000_001, '"\r\nid,body\n'], delimiter=",", lf_only=True)
+@pytest.mark.parametrize("ending", ["\r", "\n", "\r\n"])
+def test_skip_consumes_one_complete_excluded_record_without_keeping_raw_text(ending: str) -> None:
+    reader = CSVRecordReader(['"wide\n', "x" * 1_000_001, '"', *ending, "id,body\n"], delimiter=",")
     assert reader.skip_record()
     assert reader.line_num == 2
     assert reader.raw_record == ""

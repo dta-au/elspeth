@@ -220,8 +220,7 @@ def test_preview_contract_admits_declared_input_type_budget_evidence(producer_re
     raw = deep_thaw(producer_results["preview_proof"].data)
     evidence = {
         "source": "pipeline",
-        "max_declared_input_type_checks": 256,
-        "max_declared_input_type_diagnostics": 16,
+        "max_declared_input_type_checks": 10_000,
     }
     raw["proof_diagnostics"][0]["evidence_locator"] = evidence
 
@@ -444,6 +443,17 @@ def test_raw_and_admitted_state_diff_keep_current_values_and_order() -> None:
     admitted = contract.admit(raw)
     assert json.dumps(admitted.to_wire()) == json.dumps(expected)
     assert json.dumps(admitted.readmit(contract).to_wire()) == json.dumps(expected)
+
+
+@pytest.mark.parametrize("order_changed", [None, [], ["sources", "metadata"], ["nodes", "nodes"], ["sources", "nodes", "edges"]])
+def test_diff_order_is_absent_or_names_reordered_collections(order_changed: object) -> None:
+    state, _ = state_cases()["full"]
+    validation = ValidationSummary(True, (), ())
+    raw = diff_states(state, state, baseline_validation=validation, current_validation=validation)
+    raw["total_changes"] = 2
+    responses.DIFF_PIPELINE_RESPONSE_CONTRACT.admit({**raw, "order_changed": ["sources", "nodes"]})
+    with pytest.raises(FrameworkBugError):
+        responses.DIFF_PIPELINE_RESPONSE_CONTRACT.admit({**raw, "order_changed": order_changed})
 
 
 @pytest.mark.parametrize("identity", ["node.id", "edge.id", "output.name"])

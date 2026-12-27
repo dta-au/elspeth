@@ -120,6 +120,12 @@ open_types:
     data: The envelopes of a stored audit row, before they are read as a control message.
     reason: Most rows hold another kind of envelope. The reader looks for its own kind and checks every field of it.
 owed:
+  - data: Prompt parts being compared before a replacement is admitted, including entries that have yet to pass validation.
+    closes_with: A comparison of parsed PromptPart records that distinguishes malformed entries from text and references.
+    sites:
+      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_joined_prompt_parts', position: 'annassign:joined', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_joined_prompt_parts', position: 'param:parts', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_joined_prompt_parts', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: The response data of a composer tool, built by its own handler.
     closes_with: 'The tool contracts: every handler returns its own response model.'
     sites:
@@ -313,6 +319,7 @@ owed:
   - data: The arguments of a composer tool call, passed on after they were received.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
+      - {file: src/elspeth/composer_mcp/server.py, context: '_audit_target', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/composer_mcp/server.py, context: '_dispatch_session_tool', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/composer_mcp/server.py, context: 'create_server.audited_call', position: 'param:arguments', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'project_composer_authority_payload', position: 'cast', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -664,11 +671,6 @@ owed:
     closes_with: The typing of the audit records.
     sites:
       - {file: src/elspeth/web/composer/redaction.py, context: 'walk_model_schema', position: 'param:model', form: 'erasure:Any', boundary: false, count: 1}
-  - data: Interpretation review rows that ELSPETH wrote, in an older field set.
-    closes_with: Removing this reader.
-    sites:
-      - {file: src/elspeth/web/composer/tools/_common.py, context: '_normalize_trusted_legacy_interpretation_requirements', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/_common.py, context: '_normalize_trusted_legacy_interpretation_requirements', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: 'One step of the path the redaction walks: an attribute, a list or a mapping.'
     closes_with: The typing of the audit records.
     sites:
@@ -822,10 +824,6 @@ owed:
     closes_with: A parameter for the route.
     sites:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_prevalidate_plugin_options', position: 'param:injected_fields', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: The two walks that look for a field that stays unchanged, passed on as functions.
-    closes_with: A protocol that names the arguments.
-    sites:
-      - {file: src/elspeth/web/composer/tools/generation.py, context: '_field_preservation_walker', position: 'return', form: 'erasure:open callable', boundary: false, count: 2}
   - data: A function of the session service, or the handler of a tool that uses it, called by argument name.
     closes_with: A protocol that names the arguments.
     sites:
@@ -1030,6 +1028,25 @@ owed:
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
 reasons:
+  - reason: The export walks nested plugin options to report omitted paths. Each plugin determines which keys and values occur.
+    sites:
+      - {file: src/elspeth/web/composer/yaml_generator.py, context: 'omitted_options.compare', position: 'param:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/yaml_generator.py, context: 'omitted_options.missing', position: 'param:projected', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/yaml_generator.py, context: 'omitted_options.missing', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/yaml_generator.py, context: 'uploaded_file_options.paths', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The plugin owns the option keys. The fork reads prompt parts and review rows into PromptPart and InterpretationRequirement records.
+    sites:
+      - {file: src/elspeth/web/interpretation_state.py, context: 'reopen_prompt_terms', position: 'param:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+  - reason: >-
+      The previous draft value can be any JSON scalar or container at any depth.
+      The comparison checks concrete types to distinguish booleans from numbers.
+    sites:
+      - {file: src/elspeth/web/composer/state_comparison.py, context: 'same_value', position: 'param:old', form: 'erasure:object', boundary: false, count: 1}
+  - reason: >-
+      The replacement draft value can have a different JSON type from the previous
+      value. The comparison descends only into pairs of dictionaries or lists.
+    sites:
+      - {file: src/elspeth/web/composer/state_comparison.py, context: 'same_value', position: 'param:new', form: 'erasure:object', boundary: false, count: 1}
   - reason: The sidecar verifier reads JSON values before it can check the tool name and the ordered canonical and digest pair.
     sites:
       - {file: src/elspeth/composer_mcp/audit.py, context: '_check_ordered_arguments', position: 'param:canonical', form: 'erasure:JsonValue', boundary: false, count: 1}
@@ -2688,6 +2705,7 @@ reasons:
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_whole_prompt_text_replacement', position: 'param:stored_options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_whole_prompt_text_replacement', position: 'param:written', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_written_options_for_prompt_replacement', position: 'annassign:remaining', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_written_options_for_prompt_replacement', position: 'param:stored_options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_written_options_for_prompt_replacement', position: 'param:written', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_written_options_for_prompt_replacement', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_written_options_keeping_an_unchanged_prompt', position: 'annassign:kept', form: 'mapping[str, JsonValue]', boundary: false, count: 1}

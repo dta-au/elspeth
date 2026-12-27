@@ -20,6 +20,8 @@ _NO_LINE_END = "no line end was found from line {line} to the end of the file"
 
 # name: (content, encoding it is read with)
 _MISREAD_HEADERS: dict[str, tuple[bytes, str]] = {
+    "UTF-32 with CR read as UTF-16": ("id\rA\rB\r".encode("utf-32-le"), "utf-16-be"),
+    "UTF-16 with CR in the other byte order": ("id,name\r2,Ā\r3,b\r".encode("utf-16-le"), "utf-16-be"),
     "UTF-16 in the other byte order": (_CSV.encode("utf-16-le"), "utf-16-be"),
     "UTF-16 in the other byte order, reversed": (_CSV.encode("utf-16-be"), "utf-16-le"),
     "UTF-8 as UTF-16": (b"id,name\n1,alpha\n2,beta\n3,gamma\n4,delta\n\n", "utf-16-le"),

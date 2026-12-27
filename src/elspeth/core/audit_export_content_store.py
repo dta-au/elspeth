@@ -26,6 +26,7 @@ from elspeth.contracts.audit_export import (
 )
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.core.config import AuditExportContentStoreSettings, LandscapeExportSettings
+from elspeth.core.descriptor import close_on_error
 
 _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW
@@ -213,10 +214,10 @@ class FilesystemAuditExportContentStore:
 
     def _open_root(self) -> int:
         descriptor = _open_absolute_directory(self._root)
-        observed = os.fstat(descriptor)
-        if observed.st_dev != self._root_identity.st_dev or observed.st_ino != self._root_identity.st_ino:
-            os.close(descriptor)
-            raise OSError("audit-export content-store root identity changed")
+        with close_on_error(descriptor):
+            observed = os.fstat(descriptor)
+            if observed.st_dev != self._root_identity.st_dev or observed.st_ino != self._root_identity.st_ino:
+                raise OSError("audit-export content-store root identity changed")
         return descriptor
 
     def _open_area(self, area: str, *, create: bool = False) -> tuple[int, int]:

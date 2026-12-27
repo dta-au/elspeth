@@ -901,9 +901,37 @@ class TestGetFailureContext:
         result = get_failure_context(db, factory, "retry-run")
 
         assert "error" not in result
-        assert len(result["failed_node_states"]) == 3  # FailureContextReport variant
+        assert [state["attempt"] for state in result["failed_node_states"]] == [2]
         assert result["patterns"]["has_retries"] is True  # FailureContextReport variant
-        assert result["patterns"]["failure_count"] == 3  # FailureContextReport variant
+        assert result["patterns"]["failure_count"] == 1
+
+    def test_failure_context_drops_a_failure_replaced_by_a_successful_resume(self) -> None:
+        p = _build_linear_pipeline(fail_transform=True, complete_token=False, complete_run=False)
+        factory, run_id, token_id = p["factory"], p["run_id"], p["token"].token_id
+        leader = leader_coordination_token(factory, run_id)
+        resumed = factory.execution.begin_node_state(
+            token_id,
+            p["transform_node_id"],
+            step_index=1,
+            input_data={"name": "Alice", "amount": 100},
+            attempt=NodeAttempt.begins_claim(1),
+            member_token=leader.membership,
+        )
+        factory.execution.complete_node_state(
+            resumed.state_id, NodeStateStatus.COMPLETED, output_data={"ok": True}, duration_ms=1.0, member_token=leader.membership
+        )
+        factory.data_flow.record_token_outcome_leader(
+            ref=TokenRef(token_id=token_id, run_id=run_id),
+            outcome=TerminalOutcome.SUCCESS,
+            path=TerminalPath.DEFAULT_FLOW,
+            sink_name="csv_sink",
+            coordination_token=leader,
+        )
+        factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader)
+        result = get_failure_context(p["db"], factory, run_id)
+        assert "error" not in result
+        assert result["failed_node_states"] == []
+        assert result["patterns"]["failure_count"] == 0
 
     def test_failure_context_detects_first_retry(self) -> None:
         """has_retries is True when only the first retry (attempt=1) exists."""

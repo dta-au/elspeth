@@ -47,6 +47,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.graph_recovery import read_editable_checkpoint
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
+    blobs_table,
     chat_messages_table,
     composer_completion_events_table,
     composition_states_table,
@@ -135,6 +136,22 @@ def _llm_call_envelope() -> dict[str, object]:
     return llm_call_audit_envelope(_llm_call_record())
 
 
+def _ready_blob(session_id: uuid.UUID, number: int) -> dict[str, object]:
+    return {
+        "id": str(uuid.uuid4()),
+        "session_id": str(session_id),
+        "filename": f"file-{number}.txt",
+        "mime_type": "text/plain",
+        "size_bytes": 1,
+        "content_hash": f"{number + 1:064x}",
+        "storage_path": f"stored/file-{number}.txt",
+        "created_at": datetime.now(UTC),
+        "created_by": "user",
+        "status": "ready",
+        "creation_modality": "verbatim",
+    }
+
+
 class TestSessionCRUD:
     """Tests for session create, get, list, and archive."""
 
@@ -196,6 +213,29 @@ class TestSessionCRUD:
         sessions = await service.list_sessions("alice", "local")
         # s1 should be first (most recently updated)
         assert sessions[0].id == s1.id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("session_count", [1, 50])
+    async def test_user_blob_content_hashes_use_one_statement(self, engine, service, session_count: int) -> None:
+        sessions = [await service.create_session("alice", f"Session {number}", "local") for number in range(session_count)]
+        rows = [_ready_blob(session.id, number) for number, session in enumerate(sessions)]
+        with engine.begin() as conn:
+            conn.execute(insert(blobs_table), rows)
+            conn.execute(update(sessions_table).where(sessions_table.c.id == str(sessions[0].id)).values(archived_at=datetime.now(UTC)))
+        statements: list[str] = []
+
+        def record_statement(_conn, _cursor, statement, _parameters, _context, _many) -> None:
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record_statement)
+        try:
+            content_hashes = await service.list_user_blob_content_hashes("alice", "local")
+        finally:
+            event.remove(engine, "before_cursor_execute", record_statement)
+
+        assert content_hashes == frozenset(row["content_hash"] for row in rows)
+        assert statements[0] == "BEGIN"  # a read takes no write lock
+        assert [statement.split()[0] for statement in statements[1:]] == ["SELECT"]
 
     @pytest.mark.asyncio
     async def test_archive_session_deletes_unrun_session(self, service) -> None:

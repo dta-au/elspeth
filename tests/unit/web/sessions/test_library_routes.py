@@ -27,6 +27,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer import source_demand
+from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import LibraryForkSource, RepositoryLibraryAuthority
@@ -38,6 +39,7 @@ from elspeth.web.interpretation_state import (
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    prompt_review_anchor_hash_from_options,
 )
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
@@ -331,6 +333,154 @@ def _assert_nothing_published(client: SyncASGITestClient, events: list[str]) -> 
     assert not any(client.app.state.library_authority._payload_store.base_path.iterdir())
     with client.app.state.session_engine.connect() as conn:
         assert conn.execute(select(library_entries_table)).first() is None
+
+
+def _assert_upload_refused(
+    client: SyncASGITestClient,
+    events: list[str],
+    session_id: UUID,
+    description: str,
+    options: dict[str, list[str]],
+    *,
+    inject: bool = False,
+) -> None:
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Ratings"})
+    assert refused.status_code == 409, refused.text
+    advice = (
+        "Remove the file_inject step, then publish again."
+        if inject
+        else "Write the content into the pipeline itself or remove the option or step, then publish again."
+    )
+    assert refused.json()["detail"] == {
+        "error_type": "library_entry_needs_inline_text",
+        "detail": f"Library entries cannot include uploaded files. {description}. {advice}",
+        "options": options,
+    }
+    _assert_nothing_published(client, events)
+
+
+@pytest.mark.parametrize(
+    ("path", "label"),
+    [
+        ("prompt_template", "The prompt"),
+        ("system_prompt", "The system prompt"),
+        ("queries.q2.template", "The prompt for query 'q2'"),
+        ("queries[1].template", "The prompt for query 2"),
+        ("lookup.guide", "Lookup 'guide'"),
+    ],
+)
+def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestClient, _Actor, list[str]], path: str, label: str) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    url = f"/api/sessions/{session_id}/library/publish"
+
+    def save(value: object) -> None:
+        options: dict[str, Any] = {"prompt_template": "Rate {{ row.review }}", "system_prompt": "Rate reviews."}
+        if path == "queries[1].template":
+            options["queries"] = [{"name": "q1", "template": "First"}, {"name": "q2", "template": value}]
+        else:
+            target = options
+            *parents, key = path.split(".")
+            for parent in parents:
+                target[parent] = {}
+                target = target[parent]
+            target[key] = value
+        if isinstance(options["prompt_template"], str):
+            review = _pending_requirement(InterpretationKind.LLM_PROMPT_TEMPLATE, component_id="rate")
+            review.update(
+                status="resolved",
+                event_id=str(uuid4()),
+                accepted_value=review["draft"],
+                resolved_prompt_template_hash=prompt_review_anchor_hash_from_options(options),
+            )
+            options[INTERPRETATION_REQUIREMENTS_KEY] = [review]
+        node = replace(state.nodes[0], id="rate", plugin="llm", options=options)
+        _persist_state(client, session_id, replace(state, nodes=(node,)))
+
+    save({"blob_ref": str(uuid4()), "mode": "inline_content", "sha256": "ab" * 32, "encoding": "utf-8"})
+    _assert_upload_refused(client, events, session_id, f"{label} in step 'rate' uses one", {"step:rate": [path]})
+
+    save("Give a score for {{ row.review }}")
+    published = client.post(url, json={"title": "Ratings"})
+    assert published.status_code == 201, published.text
+    inline = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    payload = client.app.state.library_authority._payload_store.retrieve(published.json()["payload_digest"])
+    assert payload == generate_public_yaml(inline).encode()
+    assert b"Give a score for {{ row.review }}" in payload
+    assert events == ["published"]
+
+
+_UPLOAD = {"blob_ref": str(uuid4()), "mode": "inline_content", "sha256": "ab" * 32}
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options", "path", "label"),
+    [
+        ("llm", {"lookup": _UPLOAD}, "lookup", "The lookup table"),
+        ("llm", {"lookup": {"blob_id": _UPLOAD}}, "lookup.blob_id", "Lookup 'blob_id'"),
+        ("llm", {"lookup": {"source_authoring": {"guide": _UPLOAD}}}, "lookup.source_authoring.guide", "Lookup 'source_authoring.guide'"),
+        ("file_inject", {"files": {"guide": {"content": _UPLOAD}}}, "files.guide.content", "The content of file 'guide'"),
+    ],
+)
+def test_publish_names_uploaded_step_options(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], plugin: str, options: dict[str, Any], path: str, label: str
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    node = replace(state.nodes[0], id="rate", plugin=plugin, options=options)
+    _persist_state(client, session_id, replace(state, nodes=(node,)))
+    _assert_upload_refused(
+        client, events, session_id, f"{label} in step 'rate' uses one", {"step:rate": [path]}, inject=plugin == "file_inject"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_plugin", "output_file", "description"),
+    [
+        ("llm", False, "The system prompt in source 'source' uses one"),
+        ("csv", False, "Option 'delimiter' in source 'source' uses one"),
+        (None, True, "Option 'delimiter' in output 'out' uses one"),
+        ("csv", True, "Option 'delimiter' in source 'source' and option 'delimiter' in output 'out' use one"),
+    ],
+)
+def test_publish_names_uploaded_source_and_output_options(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], source_plugin: str | None, output_file: bool, description: str
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    if source_plugin:
+        source = state.sources["source"]
+        options = {**source.options, "delimiter": _UPLOAD}
+        if source_plugin == "llm":
+            options = {"profile": "text-model", "prompt_template": "Supply a review.", "system_prompt": _UPLOAD, "response_field": "review"}
+        state = replace(state, sources={"source": replace(source, plugin=source_plugin, options=options)})
+    if output_file:
+        output = state.outputs[0]
+        state = replace(state, outputs=(replace(output, options={**output.options, "delimiter": _UPLOAD}),))
+    _persist_state(client, session_id, state)
+    expected = {"source:source": ["system_prompt" if source_plugin == "llm" else "delimiter"]} if source_plugin else {}
+    if output_file:
+        expected["output:out"] = ["delimiter"]
+    _assert_upload_refused(client, events, session_id, description, expected)
+
+
+@pytest.mark.parametrize("field", ["blob_ref", "blob_id"])
+def test_publish_names_a_reserved_field_without_claiming_an_upload(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], field: str
+) -> None:
+    client, _actor, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
+    node = replace(state.nodes[0], id="rate", plugin="field_mapper", options={"mapping": {field: "document"}})
+    _persist_state(client, session_id, replace(state, nodes=(node,)))
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Ratings"})
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]["detail"]
+    assert "step:rate.options.mapping" in detail and "uploaded" not in detail
+    _assert_nothing_published(client, events)
 
 
 def test_publish_review_drift_refuses_without_writing(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:

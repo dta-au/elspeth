@@ -14,7 +14,7 @@ files:
     dict[str, object]: 2
   src/elspeth/composer_mcp/server.py:
     dict[str, Any]: 4
-    mapping[str, JsonValue]: 2
+    mapping[str, JsonValue]: 3
   src/elspeth/config_loading.py:
     Mapping[str, object]: 2
     boundary: 2
@@ -470,8 +470,8 @@ files:
     mapping[str, JsonValue]: 3
   src/elspeth/plugins/sources/json_source.py:
     Mapping[str, object]: 1
-    dict[str, Any]: 2
-    mapping[str, JsonValue]: 2
+    dict[str, Any]: 1
+    mapping[str, JsonValue]: 3
   src/elspeth/plugins/sources/llm/config.py:
     dict[str, Any]: 5
   src/elspeth/plugins/sources/llm/source.py:
@@ -935,7 +935,7 @@ files:
   src/elspeth/web/composer/tool_dictionary/yaml_contracts.py:
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/tools/_common.py:
-    Mapping[str, Any]: 39
+    Mapping[str, Any]: 37
     Mapping[str, object]: 6
     dict[str, Any]: 12
     dict[str, object]: 1
@@ -957,7 +957,7 @@ files:
   src/elspeth/web/composer/tools/blobs.py:
     boundary: 4
     dict[str, Any]: 1
-    mapping[str, JsonValue]: 21
+    mapping[str, JsonValue]: 22
   src/elspeth/web/composer/tools/declarations.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/tools/generation.py:
@@ -1011,7 +1011,7 @@ files:
     Mapping[str, Any]: 4
     mapping[str, JsonValue]: 3
   src/elspeth/web/composer/yaml_generator.py:
-    mapping[str, JsonValue]: 14
+    mapping[str, JsonValue]: 15
   src/elspeth/web/composer/yaml_importer.py:
     Mapping[str, Any]: 3
     boundary: 5
@@ -1076,6 +1076,7 @@ files:
     PluginOptions: 1
     boundary: 10
     dict[str, Any]: 6
+    mapping[str, JsonValue]: 1
   src/elspeth/web/plugin_policy/coverage.py:
     Mapping[str, object]: 3
   src/elspeth/web/plugin_policy/profiles.py:
@@ -1174,14 +1175,14 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 632
+  Mapping[str, Any]: 630
   Mapping[str, object]: 356
   MutableMapping[str, Any]: 9
   PluginOptions: 11
   UnparsedObject: 10
   boundary: 69
-  dict[str, Any]: 790
+  dict[str, Any]: 789
   dict[str, object]: 387
-  mapping[str, JsonValue]: 210
+  mapping[str, JsonValue]: 215
   mapping[str, wider Any]: 18
-  soft: 2218
+  soft: 2215

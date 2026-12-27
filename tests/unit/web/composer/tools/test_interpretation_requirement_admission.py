@@ -1640,16 +1640,19 @@ def test_internal_revalidation_skips_raw_admission_but_never_canonical_invariant
     assert _SENSITIVE_SENTINEL not in result.validation.errors[0].message
 
 
-def test_internal_revalidation_normalizes_trusted_legacy_pending_row_once() -> None:
+@pytest.mark.parametrize("complete", [False, True])
+def test_internal_revalidation_requires_complete_pending_row(complete: bool) -> None:
     catalog = _catalog()
     state = _empty_state()
-    legacy_pending = {
-        "id": "trusted-legacy-id",
+    pending: dict[str, str | None] = {
+        "id": "review-id",
         "kind": "pipeline_decision",
         "user_term": "drop_raw_html_fields",
         "status": "pending",
         "draft": "Drop the scraped raw HTML and fingerprint fields before saving the output.",
     }
+    if complete:
+        pending.update(event_id=None, accepted_value=None, accepted_artifact_hash=None, resolved_prompt_template_hash=None)
 
     result = _execute(
         "set_pipeline",
@@ -1670,7 +1673,7 @@ def test_internal_revalidation_normalizes_trusted_legacy_pending_row_once() -> N
                     "on_error": "discard",
                     "options": {
                         "schema": {"mode": "observed"},
-                        INTERPRETATION_REQUIREMENTS_KEY: [legacy_pending],
+                        INTERPRETATION_REQUIREMENTS_KEY: [pending],
                     },
                 }
             ],
@@ -1682,21 +1685,13 @@ def test_internal_revalidation_normalizes_trusted_legacy_pending_row_once() -> N
         interpretation_requirements_are_internal=True,
     )
 
+    if not complete:
+        assert result.success is False
+        assert result.updated_state is state
+        assert "interpretation_requirements_invalid" in result.validation.errors[0].message
+        return
     assert result.success is True, result.to_dict()
-    requirement = result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]
-    assert set(requirement) == {
-        "id",
-        "kind",
-        "user_term",
-        "draft",
-        "status",
-        "event_id",
-        "accepted_value",
-        "accepted_artifact_hash",
-        "resolved_prompt_template_hash",
-    }
-    assert requirement["id"] == "trusted-legacy-id"
-    assert requirement["event_id"] is None
+    assert result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0] == pending
 
 
 def test_canonical_id_projection_normalizes_user_term_once() -> None:

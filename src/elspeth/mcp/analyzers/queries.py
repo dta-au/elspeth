@@ -19,6 +19,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads, repr_hash, stable_hash
 from elspeth.contracts.identity import path_branch_name, path_expand_group_id, path_fork_group_id
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.data_flow.serialization import read_node_error, read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
@@ -203,10 +204,12 @@ def list_tokens(
     from elspeth.core.landscape.schema import tokens_table
 
     with db.connection() as conn:
-        query = select(tokens_table).where(tokens_table.c.run_id == run_id).order_by(tokens_table.c.created_at).limit(limit)
-
+        in_run = tokens_table.c.run_id == run_id
+        query = select(tokens_table).order_by(tokens_table.c.created_at).limit(limit)
         if row_id is not None:
-            query = query.where(tokens_table.c.row_id == row_id)
+            query = query.where(tokens_table.c.row_id == row_id, checked_only(in_run))
+        else:
+            query = query.where(in_run)
 
         rows = conn.execute(query).fetchall()
 

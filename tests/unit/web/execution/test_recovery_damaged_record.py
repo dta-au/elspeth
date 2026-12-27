@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -31,7 +32,7 @@ from elspeth.web.execution.recovery import (
     interruption_entry_point,
     observe_run,
 )
-from elspeth.web.execution.settlement import RecoveryDeferralCause, RunRecoveryDeferred
+from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, RecoveryDeferralCause, RunRecoveryDeferred
 from elspeth.web.landscape_access import record_of_run
 from elspeth.web.sessions.protocol import (
     DamagedRunRecordError,
@@ -381,6 +382,38 @@ async def test_the_second_look_reads_the_permit_of_every_run_that_a_visit_hands_
     read = Mock(spec=recovery_module._read_interruption, return_value=(interrupted_by, landscape_status == RunStatus.INTERRUPTED))
     monkeypatch.setattr(recovery_module, "_read_interruption", read)
     assert await coordinator._still_damaged(str(run.id)) is handed_over
+
+
+@pytest.mark.parametrize(
+    ("interval", "middle_gap", "continues"),
+    [
+        (timedelta(hours=2), timedelta(hours=2), False),
+        (timedelta(hours=2), timedelta(days=1, seconds=-1), False),
+        (timedelta(hours=2), timedelta(days=1), True),
+        (timedelta(days=2), timedelta(days=2), True),
+    ],
+)
+def test_a_day_between_leaderships_restarts_the_count(tmp_path: Path, interval: timedelta, middle_gap: timedelta, continues: bool) -> None:
+    url = _landscape_with_run(tmp_path, "run-1")
+    with LandscapeDB.from_url(url, create_tables=False) as db, db.engine.begin() as connection:
+        taken = datetime.now(UTC) - 18 * interval - middle_gap
+        connection.execute(update(run_coordination_events_table).values(recorded_at=taken))
+        for epoch in range(2, 21):
+            taken += middle_gap if epoch == 11 else interval
+            connection.execute(
+                run_coordination_events_table.insert().values(
+                    event_id=f"{epoch:064x}",
+                    run_id="run-1",
+                    worker_id=f"worker-{epoch}",
+                    leader_epoch=epoch,
+                    event_type="leader_acquire",
+                    recorded_at=taken,
+                )
+            )
+    # Isolate the leadership decision from the separate refusal for an incomplete source.
+    observation = replace(observe_run(url, "run-1", create_tables=False), sources_complete=True)
+    expected = None if continues else CONTINUATIONS_USED_UP
+    assert recovery_module.ends_instead_of_continuing(observation, handovers=0) is expected
 
 
 def test_a_damaged_time_in_the_history_a_run_is_judged_by_names_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
