@@ -43,7 +43,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 from tests.unit.web.composer.tool_dictionary import binder
 from tests.unit.web.composer.tool_dictionary.binder import RULES, assess_tool, check_succession, runs_of_replaced_claim
 from tests.unit.web.composer.tool_dictionary.blocks import fold, unfold
-from tests.unit.web.composer.tool_dictionary.claim_rules import INSTRUCTED, MARKER, NO_OBJECT, OMITTED, constraint
+from tests.unit.web.composer.tool_dictionary.claim_rules import INSTRUCTED, MARKER, NO_OBJECT, OMITTED, constraint, failed_as_stated
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, had_none, rewritten, sample_record, stores
 from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
@@ -441,7 +441,11 @@ def test_the_surfaces_above_reach_every_claim(live: RegistrarSnapshot, entry: En
     assert {run.ref.variant_id for run in runs} == {*_SURFACES, *_WEB, *_STAGED, *_PLANNER, *_SENIOR}
     tool = binder._live_tool(live, sample_record(live, entry))
     for claim in entry.claims:
-        assert isinstance(claim, ReviewedClaim) and binder._answers(tool, claim, RULES[claim.assertion_id], runs), claim.id
+        assert isinstance(claim, ReviewedClaim)
+        if claim.id == "refusal.failed":
+            assert not claim.cases and {item.path for item in claim.out_of_reach} == {binder._place(s) for s in tool.callable}
+        else:
+            assert binder._answers(tool, claim, RULES[claim.assertion_id], runs), claim.id
 
 
 @pytest.mark.parametrize(
@@ -594,6 +598,8 @@ def test_a_rule_that_sees_nothing_is_an_error(
     monkeypatch.setattr(binder, "RULES", {**RULES, assertion: replace(rule, check=lambda run, cell, ground: None)})
     # The rule on the arguments is known by its check, so that another check loses the right to state constraints first.
     said = "only the claim on the arguments states constraints" if rule.check is constraint else "shows nothing of the claim that cites it"
+    if rule.check is failed_as_stated:
+        said = "claim has no cases"
     with pytest.raises(ValueError, match=said):
         _judge(live, entry, runs)
 
@@ -1127,6 +1133,14 @@ def test_a_run_that_contradicts_the_claim_does_not_lighten_the_debt(
     with pytest.raises(ValueError, match="and proves less"):
         check_succession(live, record, question, changed, (refused_only,), runs)
     check_succession(live, record, question, changed, (replace(call, id="evidence.repaired"),), runs)
+
+
+def test_a_question_replacing_a_question_must_say_why(live: RegistrarSnapshot, entry: EntryDocument, runs: tuple[Run, ...]) -> None:
+    old = replace(_taken_back(_claim(entry, "effects.whole_store"), None), cases=())
+    new = replace(old, id="effects.asked_again")
+    with pytest.raises(ValueError, match=r"does not say why.*effects\.asked_again"):
+        _succeed(live, entry, runs, old, new)
+    _succeed(live, entry, runs, old, _taken_back(old))
 
 
 def test_a_question_of_the_first_review_owes_nothing_to_its_successor(

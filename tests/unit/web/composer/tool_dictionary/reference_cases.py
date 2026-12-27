@@ -52,6 +52,8 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     ResourceObservation,
     VariantObservation,
     capture_step,
+    check_capture,
+    check_invocation,
     made,
 )
 
@@ -214,6 +216,10 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
         admitted = model.model_dump_json(exclude_unset=True)
         values = json.loads(admitted)
         supplied = tuple(values["patch"] if name == "set_metadata" else values)
+    if type(actual) is ToolResult:
+        check_capture(admission, admitted)
+    if invocation is not None:
+        check_invocation(invocation, admitted)
     after = actual.updated_state if type(actual) is ToolResult else passed
     return DirectExecution(ref, surface, before, after, actual, received, bool(calls), admitted, supplied, call_id, invocation)
 

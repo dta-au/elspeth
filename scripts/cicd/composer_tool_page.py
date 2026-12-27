@@ -141,7 +141,7 @@ def open_questions(entries: tuple[EntryDocument, ...]) -> dict[ClaimRef, Finding
 
 
 def paths_out_of_reach(entries: tuple[EntryDocument, ...]) -> tuple[tuple[ToolId, OutOfReach], ...]:
-    """Each path on which a claim says that no call can fail. A person read that in the code. No run has shown it."""
+    """Each path on which a claim says that no call can fail. A named test speaks for it, and no recorded call shows it."""
     return tuple(
         (entry.namespace, item)
         for entry in entries
@@ -237,7 +237,7 @@ def render_block(
         if about := sum(concerns(question, record) for question in shared):
             contract += f". {_count(about, 'open question')} about its paths"
         if unshown := sum(tool == record.tool for tool, _ in beyond):
-            contract += f". On {_count(unshown, 'path')} no call can fail, which was read and not run"
+            contract += f". On {_count(unshown, 'path')} no call can fail, which rests on a named test and on no recorded call"
         lines.append(f"| `{name}` | {_cell(summary)} | {_effect(record)} | {paths} | {contract} |")
     asked = [(claim, questions[claim]) for verdict in verdicts for claim in verdict.outstanding if claim in questions]
     if questions.keys() != {claim for claim, _ in asked}:
@@ -245,7 +245,7 @@ def render_block(
     if {tool for tool, _ in beyond} - {record.tool for record in records}:
         raise ValueError("a path out of reach belongs to no tool")
     if beyond:
-        lines += ["", "Paths on which no call of the tool can fail. This was read in the code, and no run has shown it:", ""]
+        lines += ["", "Paths on which no call of the tool can fail. No recorded call shows this. Each reason names a test:", ""]
     lines += [f"- `{tool.value}`, `{item.path}`: {_cell(item.reason)}" for tool, item in beyond]
     if asked:
         lines += ["", "The open questions. Nobody has settled yet which rule is right:", ""]

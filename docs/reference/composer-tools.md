@@ -1115,7 +1115,7 @@ For the tools that are not verified this proof is not complete. That alone does 
 | `get_audit_info` | Return facts about ELSPETH's Landscape audit trail. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `get_blob_content` | Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
 | `get_blob_metadata` | Get metadata for a specific blob (file) by ID: `id`, `filename`, `mime_type`, `size_bytes`, `content_hash`, and `status`. | Reads files | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
-| `get_expression_grammar` | Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Verified: one argument contract on 7 paths, with the shared difference below |
+| `get_expression_grammar` | Get the expression syntax reference for gate conditions, value_transform expressions and LLM result_checks. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Verified: one argument contract on 7 paths, with the shared difference below. On 5 paths no call can fail, which rests on a named test and on no recorded call |
 | `get_pipeline_state` | Inspect graph or since_start changes. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `get_plugin_assistance` | Retrieve plugin-owned guidance for a source, transform, or sink. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
 | `get_plugin_schema` | Get a plugin's configuration schema. | Reads | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict, mcp | Not yet verified: its rules are not reviewed |
@@ -1158,6 +1158,14 @@ For the tools that are not verified this proof is not complete. That alone does 
 | `validate_secret_ref` | Check if a secret reference exists and is accessible to the current user. | Reads secret names | direct, discovery, web.none, web.openai_strict, planner.none, planner.openai_strict | Not yet verified: its rules are not reviewed |
 | `wire_blob_inline_ref` | Author a widened blob_ref inline_content marker at a canonical field_path. | Changes files or their use | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
 | `wire_secret_ref` | Place a secret reference marker in the pipeline config. | Changes the draft | direct, web.none, web.openai_strict, approval-replay | Not yet verified: its rules are not reviewed |
+
+Paths on which no call of the tool can fail. No recorded call shows this. Each reason names a test:
+
+- `get_expression_grammar`, `direct`: tests/unit/web/composer/tool_dictionary/test_handler_success.py::test_handler_succeeds[get_expression_grammar]
+- `get_expression_grammar`, `discovery`: tests/unit/web/composer/tool_dictionary/test_handler_success.py::test_handler_succeeds[get_expression_grammar]
+- `get_expression_grammar`, `web`: tests/unit/web/composer/tool_dictionary/test_handler_success.py::test_handler_succeeds[get_expression_grammar]
+- `get_expression_grammar`, `planner`: tests/unit/web/composer/tool_dictionary/test_handler_success.py::test_handler_succeeds[get_expression_grammar]
+- `get_expression_grammar`, `mcp`: tests/unit/web/composer/tool_dictionary/test_handler_success.py::test_handler_succeeds[get_expression_grammar]
 
 The paths are:
 

@@ -74,6 +74,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     VariantObservation,
     WireObservation,
     capture_step,
+    check_invocation,
 )
 from tests.unit.web.composer.tool_dictionary.session_store import Holdings, counted, fill, held, stored_draft
 from tests.unit.web.composer.tool_dictionary.snapshot import _provider_names
@@ -446,6 +447,7 @@ async def _execute(snapshot: RegistrarSnapshot, tmp_path: Path, ref: Observation
         return PlannerExecution(ref, surface, attempts, (read,))
     steps = []
     for i, (actual, inv, raw) in enumerate(zip(outcomes, recorder.invocations, received, strict=True)):
+        check_invocation(inv, admissions.get(i))
         blocks = _feedback(requests[i + 1]["messages"], inv.tool_call_id)
         wire = WireObservation(blocks, inv.strict_sent, inv.wire_conformant, None, 1)
         steps.append(PlannerStep(drafts[i], drafts[i + 1], actual, admissions.get(i), raw, inv, wire, holdings[i], holdings[i + 1]))

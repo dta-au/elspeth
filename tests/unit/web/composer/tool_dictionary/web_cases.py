@@ -68,6 +68,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     WireBlock,
     WireObservation,
     capture_step,
+    check_invocation,
     made,
 )
 from tests.unit.web.composer.tool_dictionary.session_store import (
@@ -405,6 +406,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
     for index, call_id in enumerate(ids):
         initial, dispatch = batches[index]
         (invocation,) = dispatch.private_invocations
+        check_invocation(invocation, admissions.get(index))
         (function,) = [tool["function"] for tool in requests[index]["tools"] if tool["function"]["name"] == name]
         entry = entries[call_id]
         assert entry["function"]["name"] == responses[index]["tool_name"] == name

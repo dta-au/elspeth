@@ -39,6 +39,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Reach, SurfaceCapability, SurfaceKey, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
@@ -63,6 +64,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     VariantObservation,
     WireBlock,
     WireObservation,
+    check_capture,
     made,
 )
 from tests.unit.web.composer.tool_dictionary.reference_cases import assert_direct_meaning, run_direct_case
@@ -243,7 +245,7 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
     assert before == draft
     outcomes: list[ReturnedObservation | ToolArgumentErrorObservation] = []
     admitted: list[str] = []
-    revisions: list[str | None] = []
+    taken: list[tuple[str | None, str | None]] = []
     validate = server._validate_tool_arguments
     execute = server.execute_tool
     admit = ToolArgumentBinding.admit
@@ -256,13 +258,18 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
             raise
 
     def observe_execution(*args: Any, **kwargs: Any) -> ToolResult:
-        revisions.append(kwargs["current_state_id"])
+        start = len(admitted)
+        capture = kwargs["admission"]
+        assert isinstance(capture, AdmissionCapture)
         try:
             result = execute(*args, **kwargs)
         except ToolArgumentError as error:
             # The tool's own model refused what the schema admits.
             outcomes.append(ToolArgumentErrorObservation(error))
             raise
+        (seen,) = admitted[start:] if len(admitted) > start else (None,)
+        check_capture(capture, seen)
+        taken.append((seen, kwargs["current_state_id"]))
         outcomes.append(ReturnedObservation(result))
         return result
 
@@ -327,7 +334,6 @@ async def run_mcp_calls(snapshot: RegistrarSnapshot, root: Path, tool: ToolId, c
     after = SessionManager(root).checkout(_SESSION).state
     assert working[0] == before and not attempts
     runs = []
-    taken = list(zip(admitted, revisions, strict=True)) if admitted else []
     for index, (actual, wire, invocation, control, sent, raw) in enumerate(
         zip(outcomes, wires, invocations, controls, cases, received, strict=True)
     ):

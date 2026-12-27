@@ -1136,7 +1136,8 @@ def test_a_shared_question_with_another_form_is_refused(text: str, cause: str) -
         ("", _question(), None),
         (_question(), _question(), None),
         (_question(), _SETTLED, None),
-        (_question(), _question("turn.asked_again", old="turn.last_request"), None),
+        (_question(), _question("turn.asked_again", old="turn.last_request", because=True), None),
+        (_question(), _question("turn.asked_again", old="turn.last_request"), "does not say why"),
         (_SHARED_TURN, _question("turn.offer_open", old="turn.offered", because=True), None),
         (
             _question("turn.offer_open", old="gone.before", because=True),
@@ -1169,6 +1170,7 @@ def test_a_shared_question_with_another_form_is_refused(text: str, cause: str) -
         "kept",
         "settled",
         "asked-again",
+        "asked-again-without-a-reason",
         "taken-back",
         "taken-back-and-asked-again",
         "dropped",

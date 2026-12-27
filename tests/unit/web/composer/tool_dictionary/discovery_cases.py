@@ -26,11 +26,11 @@ from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
-from tests.helpers.tool_calls import execute_discovery_tool_with_context
+from tests.helpers.tool_calls import execute_discovery_tool_with_context, open_call
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS as _INPUTS
 from tests.unit.web.composer.tool_dictionary.drafts import draft_of
-from tests.unit.web.composer.tool_dictionary.observations import VariantObservation, made
+from tests.unit.web.composer.tool_dictionary.observations import VariantObservation, check_capture, made
 from tests.unit.web.composer.tool_dictionary.reference_cases import _REVISION, DirectExecution, assert_direct_meaning
 
 _DISCOVERY_INPUTS = {
@@ -74,6 +74,7 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
     actual: ToolResult | ToolArgumentError
     # The call gets the draft itself. What it was before the call is kept beside it.
     prior = CompositionState.from_dict(before.to_dict())
+    capture = open_call(name, before, request)
     assert prior == before
     with (
         pytest.MonkeyPatch.context() as observer,
@@ -82,12 +83,14 @@ def _execute(ref: ObservationRef, surface: SurfaceKey, before: CompositionState,
     ):
         observer.setattr(ToolArgumentBinding, "admit", observe)
         try:
-            actual = execute_discovery_tool_with_context(name, ReceivedToolArguments(json.loads(raw)), before, request)
+            actual = execute_discovery_tool_with_context(name, ReceivedToolArguments(json.loads(raw)), before, request, admission=capture)
         except ToolArgumentError as error:
             actual = error
     assert not records and not attempts and len(calls) <= 1
     after = actual.updated_state if type(actual) is ToolResult else before
     admitted = admissions[0] if admissions else None
+    if type(actual) is ToolResult:
+        check_capture(capture, admitted)
     fields = tuple(json.loads(admitted)) if admitted is not None else ()
     return DirectExecution(ref, surface, prior, after, actual, raw, bool(calls), admitted, fields, ref.variant_id)
 

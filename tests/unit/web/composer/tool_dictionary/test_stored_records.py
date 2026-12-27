@@ -5,19 +5,26 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from rfc8785 import IntegerDomainError
 
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.web.composer.audit import begin_dispatch_or_arg_error, finish_arg_error
+from elspeth.web.composer.call_arguments import CustodySafeArguments
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.yaml_contracts import EntryDocument, parse_entry
+from elspeth.web.composer.tool_error_payloads import argument_refusal_body
 from tests.unit.web.composer.tool_dictionary import binder
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, sample_record
 from tests.unit.web.composer.tool_dictionary.evidence import Run, approved_runs
+from tests.unit.web.composer.tool_dictionary.observations import Receipt, ToolArgumentErrorObservation
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 _REPO = Path(__file__).parents[5]
@@ -144,6 +151,61 @@ def test_the_one_tool_with_ordered_arguments_keeps_both_of_their_keys(
     assert binder._wrong_keys(run, run.steps[0]) == [f"evidence/{name}/{item}" for name in ("received", "settled") for item in wrong]
 
 
+def test_a_refused_set_pipeline_call_can_have_neither_authority_key(runs: tuple[Run, ...]) -> None:
+    """Both writers can refuse the arguments before they have a canonical form."""
+    tool = ToolId("set_pipeline")
+    arguments = {"extra": 2**53 + 1}
+    for variant, actor in (("web.none", "composer-web:anonymous"), ("planner.none", "planner-user")):
+        run = _one(runs, "extra", variant)
+        (step,) = run.steps
+        dispatch, error = begin_dispatch_or_arg_error(
+            step.call_id,
+            tool.value,
+            CustodySafeArguments.of_call(tool.value, arguments),
+            version_before=step.before["version"],
+            actor=actor,
+            wire_conformant=False,
+        )
+        assert isinstance(error, IntegerDomainError), variant
+        code = "argument_canonicalization_failed"
+        payload = argument_refusal_body(code=code, error="Tool 'set_pipeline' arguments are not canonical JSON (IntegerDomainError).")
+        row = finish_arg_error(
+            dispatch,
+            error_class=type(error).__name__,
+            error_message=type(error).__name__,
+            error_category=ToolArgumentErrorCategory.CANONICALIZATION,
+            error_payload=payload,
+        )
+        assert row.result_canonical is not None and row.result_hash is not None
+        assert set(row.to_dict()) == set(_KEYS)
+        received = Receipt(row.arguments_canonical, row.arguments_hash, row)
+        settled = Receipt(row.result_canonical, row.result_hash, row)
+        refusal = ToolArgumentError(
+            argument="set_pipeline arguments",
+            expected="numbers that JSON can represent exactly",
+            actual_type=type(error).__name__,
+            code=code,
+        )
+        wire = deepcopy(dict(step.wire))
+        for block in wire["blocks"]:
+            if block["call_id"] == step.call_id:
+                block["text"] = json.dumps(payload)
+        refused = replace(
+            step,
+            received=arguments,
+            actual={**step.actual, **asdict(ToolArgumentErrorObservation(refusal))},
+            wire=wire,
+            evidence={
+                "received": {"availability": "present", **asdict(received)},
+                "settled": {"availability": "present", **asdict(settled)},
+            },
+        )
+        call = replace(run, ref=replace(run.ref, tool=tool), steps=(refused,))
+        assert not refused.executed and refused.admitted is None and refused.refusal == code, variant
+        assert binder._wrong_keys(call, refused) == [], variant
+        binder._check_complete(call)
+
+
 # The notes on the wire form --------------------------------------------------------------------------------------------
 
 
@@ -197,6 +259,21 @@ def test_the_answer_and_the_record_make_the_same_note(runs: tuple[Run, ...], var
 
     run = _one(altered(runs, "read", variant, alter), "read", variant)
     assert binder._wrong_notes(run, run.steps[0]) == ["wire_conformant"]
+
+
+def test_opposite_boolean_notes_make_the_recording_incomplete(runs: tuple[Run, ...]) -> None:
+    for variant in ("web.openai_strict", "planner.none"):
+        original = _one(runs, "read", variant)
+        for answer in (True, False):
+
+            def disagree(step: dict[str, Any], answer: bool = answer) -> None:
+                step["wire"]["wire_conformant"] = answer
+                _rows(lambda row: row.update(wire_conformant=not answer))(step)
+
+            (run,) = altered((original,), "read", variant, disagree)
+            assert binder._wrong_notes(run, run.steps[0]) == ["wire_conformant"], (variant, answer)
+            with pytest.raises(ValueError, match=rf"is not complete: .*read/{variant}: call 1: \['wire_conformant'\]"):
+                binder._check_complete(run)
 
 
 def test_a_strict_request_says_of_each_tool_whether_it_can_be_strict(runs: tuple[Run, ...]) -> None:

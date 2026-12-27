@@ -18,6 +18,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, ValidationSummary
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tool_dictionary.eligibility import (
     AdmissionMode,
     Carrier,
@@ -32,6 +33,17 @@ from elspeth.web.composer.tool_dictionary.records import ObservationRef
 from elspeth.web.composer.tool_dictionary.yaml_contracts import _refuse_json_constant, _unique_json_object, decode_witness_identities
 from elspeth.web.composer.tools._common import ToolResult
 from tests.unit.web.composer.tool_dictionary.blocks import FORM, fold
+
+
+def check_capture(capture: AdmissionCapture, admitted: str | None) -> None:
+    """A returned call either bound its arguments or explicitly refused them."""
+    assert capture.refused is (admitted is None), f"{capture.tool_name}: admission differs from the capture"
+
+
+def check_invocation(invocation: ComposerToolInvocation, admitted: str | None) -> None:
+    """Audit keeps the operation only for an admitted call, including on failure."""
+    place = f"{invocation.tool_name}/{invocation.tool_call_id}"
+    assert (invocation.admission is None) is (admitted is None), f"{place}: admission differs from the invocation"
 
 
 def _identifier(value: str) -> None:

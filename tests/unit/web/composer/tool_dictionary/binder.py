@@ -67,7 +67,9 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     SharedDocument,
     StatedError,
 )
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from tests.unit.web.composer.tool_dictionary.claim_rules import (
+    FAILED,
     OMITTED,
     SHARED_RULES,
     WITH_STORE,
@@ -84,6 +86,7 @@ from tests.unit.web.composer.tool_dictionary.grammar_rules import GRAMMAR_RULES
 from tests.unit.web.composer.tool_dictionary.metadata_rules import METADATA_RULES
 from tests.unit.web.composer.tool_dictionary.observations import Missing
 from tests.unit.web.composer.tool_dictionary.snapshot import strict_capable
+from tests.unit.web.composer.tool_dictionary.test_handler_success import HANDLERS, handler_node
 
 # The rules that know the words of one tool. A claim of another tool cannot stand under them.
 _OWN_RULES: Mapping[str, Mapping[str, ClaimRule]] = MappingProxyType(
@@ -354,7 +357,7 @@ def _missing_parts(run: Run, step: Step) -> list[str]:
     wrong = [name for name, kept, none in due if (type(resources[name]) is not list if kept else resources[name] != none)]
     wrong += ["changed"] if with_store and any(type(rows) is not int for _, *counts in resources["changed"] for rows in counts) else []
     wrong += _broken_receipts(run, step)
-    if step.executed and (step.admitted is None) is not (step.refusal is not None):
+    if step.succeeded and step.admitted is None:
         wrong.append("admitted")
     if step.received is None and path is not EntryPath.MCP:
         # Only an MCP client can send null for the arguments, or no arguments at all.
@@ -378,7 +381,14 @@ def _check_complete(run: Run) -> None:
             raise ValueError(f"approved run has an outcome that nobody can approve: {place}: call {number}: {step.actual['kind']}")
     _check_receipts(run)
     for number, step in enumerate(run.steps, 1):
-        if wrong := _missing_parts(run, step):
+        try:
+            wrong = _missing_parts(run, step)
+            # A plain call may have no wire or record that would ask for its outcome.
+            if step.actual["kind"] == "returned" and step.admitted is None and not step.succeeded:
+                _ = step.outcome
+        except ValueError as error:
+            raise ValueError(f"approved run is not complete: {place}: call {number}: {error}") from error
+        if wrong:
             raise ValueError(f"approved run is not complete: {place}: call {number}: {wrong}")
 
 
@@ -406,7 +416,7 @@ def _rule(tool: str, claim: ReviewedClaim) -> ClaimRule:
     rule = RULES[claim.assertion_id]
     if rule.kind is not claim.kind:
         raise ValueError(f"claim and assertion speak of different things: {tool}/{claim.id}")
-    if not claim.cases:
+    if not claim.cases and rule.check is not failed_as_stated:
         raise ValueError(f"claim has no cases: {tool}/{claim.id}")
     return rule
 
@@ -560,18 +570,40 @@ def _reviewed(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule) -> tuple[Proof
     return tuple(cell for cell in _added(tool, claim.kind, rule.reviewed) if _place(cell.surface) not in beyond)
 
 
+def _check_handler(tool: ToolId, claim: ReviewedClaim) -> None:
+    """Only an argumentless handler in the test table can stand in for every failed call."""
+    place = f"{tool.value}/{claim.id}"
+    declaration = _DECLARATIONS_BY_NAME[tool.value]
+    if declaration.json_schema["properties"]:
+        raise ValueError(f"the tool has arguments and must show a failed call: {place}")
+    for entry in HANDLERS:
+        if entry.tool == tool and entry.declaration is declaration:
+            node = handler_node(entry)
+            for item in claim.out_of_reach:
+                if item.reason != node:
+                    raise ValueError(f"the reason must name the handler test: {place}/{item.path}: {node}")
+            return
+    raise ValueError(f"no handler test for this tool: {place}")
+
+
 def _check_reach(tool: _Tool, claim: ReviewedClaim, rule: ClaimRule, runs: tuple[Run, ...]) -> None:
     """Whether a tool can fail on a path is for the claim to say. No run may contradict it, and it names real paths."""
     if rule.check is failed_as_stated and tool.name in tool.snapshot.data_on_failure:
         raise ValueError(f"a failed call of this tool can return data, which needs an assertion of its own: {tool.name}/{claim.id}")
-    if not claim.out_of_reach:
-        return
     if rule.check is not failed_as_stated:
-        raise ValueError(f"only the claim on failed calls has paths out of reach: {tool.name}/{claim.id}")
+        if claim.out_of_reach:
+            raise ValueError(f"only the claim on failed calls has paths out of reach: {tool.name}/{claim.id}")
+        return
     beyond, places = {item.path for item in claim.out_of_reach}, {_place(surface) for surface in tool.callable}
     # A path that does not offer the tool is no place of it, so that nobody has to say so, and nobody can.
-    if not beyond < places:
-        raise ValueError(f"paths out of reach are some of {sorted(places)}, not all: {tool.name}/{claim.id}: {sorted(beyond)}")
+    if not beyond <= places:
+        raise ValueError(f"paths out of reach are some of {sorted(places)}: {tool.name}/{claim.id}: {sorted(beyond)}")
+    if beyond and beyond == places:
+        if claim.cases:
+            raise ValueError(f"a claim with all paths out of reach has no cases: {tool.name}/{claim.id}")
+        _check_handler(tool.record.tool, claim)
+    elif not claim.cases:
+        raise ValueError(f"claim has no cases: {tool.name}/{claim.id}")
     for run in runs:
         if _place(run.surface) in beyond and any(isinstance(step.outcome, Failed) for step in run.steps):
             raise ValueError(f"a call failed on a path out of reach: {tool.name}/{claim.id}: {run.ref.case_id}/{run.ref.variant_id}")
@@ -681,7 +713,13 @@ def _check_silence(tool: _Tool, claim: ReviewedClaim, answers: _Answers) -> None
 
 
 def assess_tool(
-    snapshot: RegistrarSnapshot, record: InventoryRecord, entry: EntryDocument, shared: SharedDocument, runs: tuple[Run, ...]
+    snapshot: RegistrarSnapshot,
+    record: InventoryRecord,
+    entry: EntryDocument,
+    shared: SharedDocument,
+    runs: tuple[Run, ...],
+    *,
+    repo: Path = Path(__file__).parents[5],
 ) -> FloorAssessment:
     """Bind every obligation that an approved run meets. What no run meets stays owed."""
     tool = _live_tool(snapshot, record)
@@ -694,12 +732,19 @@ def assess_tool(
     _check_one_place(tool.name, entry)
     bindings: list[Binding] = []
     reviewed: list[ProofCell] = []
+    failure_paths: set[str] = set()
+    handler_claims: set[ClaimRef] = set()
     met: dict[ProofCell, set[str]] = defaultdict(set)
     owed: dict[ProofCell, set[str]] = defaultdict(set)
     for claim in entry.claims:
         if not isinstance(claim, ReviewedClaim):
             continue
         _check_teaching(tool.name, claim, tool.facts)
+        for item in claim.out_of_reach:
+            place = f"{tool.name}/{claim.id}/{item.path}"
+            if not NAMED_TEST.search(item.reason):
+                raise ValueError(f"reason names no test: {place}")
+            check_named_tests(repo, place, item.reason)
         cited = {case.id: _stated_runs(tool.name, case, by_ref) for case in claim.cases}
         if isinstance(claim.basis, FindingBasis):
             # Nothing says yet what is right, so that no run can prove it. The claim stays owed.
@@ -709,6 +754,10 @@ def assess_tool(
             continue
         rule, ref = _rule(tool.name, claim), ClaimRef(entry.namespace, claim.id)
         _check_reach(tool, claim, rule, runs)
+        if rule.check is failed_as_stated:
+            failure_paths.update(item.path for item in claim.out_of_reach)
+            if not claim.cases:
+                handler_claims.add(ref)
         reviewed.extend(_reviewed(tool, claim, rule))
         _check_constraints(tool, claim, rule)
         _check_every_run(tool, claim, rule, runs)
@@ -725,6 +774,8 @@ def assess_tool(
                     assertion = "/".join((claim.assertion_id, cell.capability, cell.scenario, *cell.subject))
                     requirement = Requirement(ref, cell.kind, cell.surface, CaseRef(ref, case_id), assertion, refs)
                     bindings.append(Binding(cell, requirement))
+    # No claim at all leaves a failed call owed on every callable surface.
+    reviewed.extend(_added(tool, RequirementKind.REFUSAL, lambda surface: () if _place(surface) in failure_paths else (FAILED,)))
     proofs = [
         RequirementAssessment(binding.requirement, ProofOutcome.CONFORMS, binding.requirement.observations)
         if owed[binding.cell] <= met[binding.cell]
@@ -751,6 +802,7 @@ def assess_tool(
         tuple(proofs),
         tuple(witnesses),
         reviewed=tuple(dict.fromkeys(reviewed)),
+        handler_claims=frozenset(handler_claims),
         shared_claims=shared_claims_of(record.members),
     )
 
@@ -810,15 +862,14 @@ def check_succession(
     The old claim is measured with the runs of the base and with the surfaces of today, so that an obligation which the
     tool no longer has is not asked for. Its assertion has to stay in the code until the replacement is on the base.
 
-    A reviewed claim that proves false goes back to an open question. The question meets nothing, says why, and owes at
+    Every question that replaces a claim or question says why. The question meets nothing and owes at
     least what the claim had to meet: it cites runs that name the same obligations. The tool is then not verified, and
     whatever takes the place of the question later is measured by that debt.
     """
     tool = _live_tool(snapshot, record)
     place = f"{tool.name}/{old.id}"
-    reason_owed = not isinstance(old.basis, FindingBasis) or old.basis.because is not None
     for successor in successors:
-        if reason_owed and isinstance(successor.basis, FindingBasis) and successor.basis.because is None:
+        if isinstance(successor.basis, FindingBasis) and successor.basis.because is None:
             raise ValueError(f"an open question does not say why it takes the place of a claim: {place} -> {successor.id}")
     if isinstance(old.basis, FindingBasis) and not old.cases:
         # A question from the first review, which no run has ever answered.
@@ -863,7 +914,7 @@ def assess_entries(
         check_named_tests(repo, place, question.rule)
     records = {record.tool: record for record in inventory_records(snapshot, entries)}
     return tuple(
-        assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace))
+        assess_tool(snapshot, records[entry.namespace], entry, shared, approved_runs(repo, entry.namespace), repo=repo)
         for entry in entries
         if any(isinstance(claim, ReviewedClaim) for claim in entry.claims)
     )

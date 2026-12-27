@@ -15,6 +15,7 @@ from elspeth.web.composer.tool_dictionary.eligibility import EntryPath
 from elspeth.web.composer.tool_dictionary.owners import ToolId
 from elspeth.web.composer.tool_dictionary.records import FloorAssessment, ProofCell, Scenario
 from tests.unit.web.composer.tool_dictionary import binder, facts
+from tests.unit.web.composer.tool_dictionary.claim_rules import FAILED
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, assess_sample, rewritten, sample_entry, sample_record
 from tests.unit.web.composer.tool_dictionary.discovery_cases import discovery_observation, run_discovery_case
 from tests.unit.web.composer.tool_dictionary.evidence import Run, decode_runs
@@ -62,7 +63,10 @@ def runs(live: RegistrarSnapshot, tmp_path_factory: pytest.TempPathFactory) -> t
 
 
 def _owed(result: FloorAssessment) -> set[ProofCell]:
-    return {cell for cell in result.missing if cell.surface.member.path in (EntryPath.DIRECT, EntryPath.DISCOVERY)}
+    python = {cell for cell in result.missing if cell.surface.member.path in (EntryPath.DIRECT, EntryPath.DISCOVERY)}
+    failures = {cell for cell in python if cell.subject == (FAILED,)}
+    assert len(failures) == 4 and all(cell.surface.member.path is EntryPath.DIRECT for cell in failures)
+    return python - failures
 
 
 def _assess(live: RegistrarSnapshot, runs: tuple[Run, ...], claims: dict[str, tuple[str, ...]] | None = None) -> FloorAssessment:
@@ -73,6 +77,7 @@ def test_live_python_runs_meet_every_obligation_of_the_python_paths(live: Regist
     result = _assess(live, runs)
     assert not _owed(result) and not result.complete
     assert {cell.surface.member.path for cell in result.missing} == {
+        EntryPath.DIRECT,
         EntryPath.WEB,
         EntryPath.PLANNER,
         EntryPath.MCP,

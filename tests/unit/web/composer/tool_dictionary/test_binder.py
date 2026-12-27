@@ -41,7 +41,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from tests.unit.web.composer.tool_dictionary import binder, carried_envelope, facts
 from tests.unit.web.composer.tool_dictionary.binder import DESELECTED, RULES, check_claim_owner, check_claim_owners, check_named_tests
-from tests.unit.web.composer.tool_dictionary.claim_rules import COMPARED, Facet, Ground
+from tests.unit.web.composer.tool_dictionary.claim_rules import COMPARED, FAILED, Facet, Ground
 from tests.unit.web.composer.tool_dictionary.claim_samples import (
     altered,
     assess_sample,
@@ -100,7 +100,11 @@ def _assess(live: RegistrarSnapshot, runs: tuple[Run, ...], entry: EntryDocument
 
 
 def _owed(result: FloorAssessment) -> set[ProofCell]:
-    return {cell for cell in result.missing if cell.surface.member.path is EntryPath.DIRECT}
+    direct = {cell for cell in result.missing if cell.surface.member.path is EntryPath.DIRECT}
+    # The direct samples make no claim about failed calls.
+    failures = {cell for cell in direct if cell.subject == (FAILED,)}
+    assert len(failures) == 4
+    return direct - failures
 
 
 def test_live_direct_runs_meet_every_direct_obligation_and_no_other(live: RegistrarSnapshot, runs: tuple[Run, ...]) -> None:
@@ -109,7 +113,7 @@ def test_live_direct_runs_meet_every_direct_obligation_and_no_other(live: Regist
     assert not result.complete
     # The other paths have no run here, and nothing is assumed about them.
     others = {EntryPath.DISCOVERY, EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP, EntryPath.APPROVAL_REPLAY}
-    assert {cell.surface.member.path for cell in result.missing} == others
+    assert {cell.surface.member.path for cell in result.missing} == others | {EntryPath.DIRECT}
 
 
 @pytest.mark.parametrize("name", _CLAIMS)

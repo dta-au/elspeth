@@ -43,18 +43,6 @@ _WIRE_PATHS = frozenset({EntryPath.WEB, EntryPath.PLANNER, EntryPath.MCP})
 _WHEN_FILLED = ("runtime_preflight", "post_call_hints", "plugin_schemas", "validation_guidance", "applied_component")
 
 
-# The refusals that a Web turn gives before the tool receives the call. Their answer has the form of a result all the same.
-BEFORE_THE_TOOL = frozenset(
-    {
-        "approval_batch_not_atomic",
-        "approval_proposal_pending",
-        "batch_dependency_refused",
-        "inspect_after_uncheckpointed_mutation",
-        "interpretation_review_blocked",
-    }
-)
-
-
 def same(one: Any, other: Any) -> bool:
     """Equal as JSON. Python takes true, 1 and 1.0 for the same value, and a caller does not."""
     return json.dumps(one, sort_keys=True) == json.dumps(other, sort_keys=True)
@@ -108,12 +96,12 @@ class Step:
         if self.actual["kind"] != "returned":
             return Refused(str(self.actual["code"]))
         members = self.actual["members"]
-        if self.refused_arguments:
-            return Refused(str(members["data"]["error_code"]))
         errors = members["validation"]["errors"]
-        if errors and errors[0]["error_code"] in BEFORE_THE_TOOL:
-            # The refusal comes first. The errors behind it are those that the saved draft has anyway.
-            return Refused(errors[0]["error_code"])
+        if self.admitted is None:
+            code = errors[0]["error_code"] if errors and "error_code" in errors[0] else None
+            if type(code) is not str or not code.strip():
+                raise ValueError(f"refusal has no first error code: {self.call_id}")
+            return Refused(code)
         return Failed(
             tuple(
                 StatedError(None, entry["message"]) if entry["error_code"] is None else StatedError(entry["error_code"], None)

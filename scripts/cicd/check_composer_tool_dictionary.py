@@ -270,7 +270,7 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
     paths and only adds a demand. Any other shared claim needs such a predecessor.
 
     So an open question leaves only through a claim or a question that takes its place. A question takes the place of one
-    predecessor alone, so that no question is lost in another, and says why if that one was a claim.
+    predecessor alone, so that no question is lost in another. It says why it replaces that claim or question.
     """
     raw = _base_blob(repo, merge_base, SHARED_PATH)
     if raw is None:
@@ -301,8 +301,7 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
         if isinstance(new, SharedQuestion):
             if len(old) != 1:
                 raise ValueError(f"an open question takes the place of one other alone: {name}")
-            (gone,) = (before[lost] for lost in old)
-            if new.basis.because is None and not (isinstance(gone, SharedQuestion) and gone.basis.because is None):
+            if new.basis.because is None:
                 raise ValueError(f"an open question does not say why it takes the place of a claim: {name}")
         replaced |= old
     lost = before.keys() - after.keys() - replaced
@@ -313,7 +312,7 @@ def compare_shared_base(repo: Path, merge_base: str, current: SharedDocument) ->
 def completeness(verified: int, tools: int, shared_questions: int, out_of_reach: int) -> str:
     """A tool answers for its own claims. The dictionary also answers for its paths.
 
-    ``out_of_reach`` counts what a person read and no run has shown: each path on which a tool is said never to fail.
+    ``out_of_reach`` counts what rests on a named test and on no recorded call: each path on which a tool is said never to fail.
     """
     complete = verified == tools and not shared_questions
     return f"shared_questions={shared_questions} out_of_reach={out_of_reach} complete={'yes' if complete else 'no'}"

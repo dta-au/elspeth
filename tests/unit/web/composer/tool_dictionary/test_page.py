@@ -148,7 +148,7 @@ def test_the_page_shows_each_path_on_which_a_tool_is_said_never_to_fail(inventor
         (blobs, OutOfReach("web", "It has a session.")),
     )
     block = page.render_block(records, verdicts, {}, (), beyond)
-    listed = block.partition("This was read in the code, and no run has shown it:\n\n")[2].partition("\n\n")[0]
+    listed = block.partition("No recorded call shows this. Each reason names a test:\n\n")[2].partition("\n\n")[0]
     assert listed.split("\n") == [
         "- `get_expression_grammar`, `web`: It has a session.",
         "- `get_expression_grammar`, `planner`: It has a \\| session.",
@@ -156,9 +156,9 @@ def test_the_page_shows_each_path_on_which_a_tool_is_said_never_to_fail(inventor
     ]
     # A verified contract does not hide it.
     assert _row(block, "get_expression_grammar").endswith(
-        "with the shared difference below. On 2 paths no call can fail, which was read and not run |"
+        "with the shared difference below. On 2 paths no call can fail, which rests on a named test and on no recorded call |"
     )
-    assert _row(block, "list_blobs").endswith("On 1 path no call can fail, which was read and not run |")
+    assert _row(block, "list_blobs").endswith("On 1 path no call can fail, which rests on a named test and on no recorded call |")
     assert "no call" not in _row(block, "set_metadata")
     assert "read in the code" not in page.render_block(records, verdicts, {}, (), ())
     with pytest.raises(ValueError, match="belongs to no tool"):

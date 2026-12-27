@@ -61,6 +61,7 @@ from tests.unit.web.composer.tool_dictionary.observations import (
     VariantObservation,
     WireObservation,
     case_bytes,
+    check_invocation,
     made,
 )
 from tests.unit.web.composer.tool_dictionary.session_store import (
@@ -307,6 +308,7 @@ async def _compose(
         assert dispatch.state == drafts[index + 1], "the turn works on another draft than the saved one"
         (function,) = [tool["function"] for tool in calls[index]["tools"] if tool["function"]["name"] == "set_metadata"]
         (invocation,) = dispatch.private_invocations
+        check_invocation(invocation, admitted.get(index))
         (outcome,) = dispatch.tool_outcomes
         preview = previews[index]
         actual = preview if outcome.response is None else outcome.response

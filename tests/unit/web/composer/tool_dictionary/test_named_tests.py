@@ -16,6 +16,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import NAMED_TEST
 from tests.unit.web.composer.tool_dictionary import collected_tests
 from tests.unit.web.composer.tool_dictionary.binder import BYTE_TEST, FRAMING_TESTS, GUARDS
 from tests.unit.web.composer.tool_dictionary.evidence import WITNESS_ROOT
+from tests.unit.web.composer.tool_dictionary.test_handler_success import HANDLERS, handler_node
 
 _REPO = Path(__file__).parents[5]
 _FRAMING = f"{FRAMING_TESTS}::test_identifiable_framing"
@@ -31,6 +32,8 @@ def _collected(root: Path, *files: str) -> dict[str, list[list[str]]]:
     found: dict[str, list[list[str]]] = {}
     for item in json.loads(rows[0].removeprefix(collected_tests.LINE)):
         found.setdefault(item["id"].partition("[")[0], []).append(item["marks"])
+        if "[" in item["id"]:
+            found.setdefault(item["id"], []).append(item["marks"])
     return found
 
 
@@ -41,6 +44,7 @@ def _not_run(found: dict[str, list[list[str]]], names: set[str]) -> set[str]:
 def test_pytest_runs_every_test_that_the_dictionary_names() -> None:
     texts = [path.read_text(encoding="utf-8") for path in (_REPO / "config/cicd/composer-tool-contracts").glob("*.yaml")]
     named = {name for text in texts for name in NAMED_TEST.findall(text)} | {*GUARDS, _FRAMING}
+    named.update(handler_node(entry) for entry in HANDLERS)
     found = _collected(_REPO, *sorted({name.partition("::")[0] for name in named}))
     assert not _not_run(found, named)
     # One for each approved file, or a file is held to nothing.

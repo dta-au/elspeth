@@ -5,7 +5,6 @@ The answers come from the product's own builder and serializer. The errors that 
 
 from __future__ import annotations
 
-import ast
 import json
 from collections.abc import Callable, Iterable
 from copy import deepcopy
@@ -17,12 +16,11 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.session_tool import _INTERPRETATION_REVIEW_BLOCKED
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
-from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle
+from elspeth.web.composer.tool_dictionary.eligibility import AdmissionMode, Carrier, EntryPath, Lifecycle, Reach, eligibility_for
 from elspeth.web.composer.tool_dictionary.owners import ToolId
-from elspeth.web.composer.tool_dictionary.records import FloorAssessment, Scenario
+from elspeth.web.composer.tool_dictionary.records import FloorAssessment, InventoryVerdict, ObservationRef, Scenario, evaluate_inventory
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     Admitted,
     EntryDocument,
@@ -35,16 +33,21 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     StatedCall,
     StatedError,
     StatedRun,
+    parse_entry,
     parse_shared,
 )
 from elspeth.web.composer.tools._common import _failure_result
-from tests.unit.web.composer.tool_dictionary import binder
+from tests.helpers.tool_calls import open_call
+from tests.unit.web.composer.test_output_rejection_contracts import _context
+from tests.unit.web.composer.tool_dictionary import binder, reference_cases
+from tests.unit.web.composer.tool_dictionary.approval_cases import run_waiting_case
 from tests.unit.web.composer.tool_dictionary.binder import assess_tool, check_succession
+from tests.unit.web.composer.tool_dictionary.case_groups import INPUTS
 from tests.unit.web.composer.tool_dictionary.claim_rules import FAILED, ClaimRule
 from tests.unit.web.composer.tool_dictionary.claim_samples import altered, leaves, sample_claim, sample_record, stores
-from tests.unit.web.composer.tool_dictionary.drafts import is_unfinished
-from tests.unit.web.composer.tool_dictionary.evidence import BEFORE_THE_TOOL, Run, Step, approved_runs
-from tests.unit.web.composer.tool_dictionary.observations import ReturnedObservation
+from tests.unit.web.composer.tool_dictionary.drafts import complete, draft_of, is_unfinished
+from tests.unit.web.composer.tool_dictionary.evidence import Run, Step, approved_runs, decode_runs
+from tests.unit.web.composer.tool_dictionary.observations import REVISION, ReturnedObservation, case_bytes, check_capture, check_invocation
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 _REPO = Path(__file__).parents[5]
@@ -78,7 +81,9 @@ def _failing(step: Step, *, text: str = _TEXT, code: str | None = None, with_dra
     if wire["availability"] == "present":
         (block,) = (block for block in wire["blocks"] if block["call_id"] == step.call_id)
         body = json.loads(block["text"])
-        block["text"] = json.dumps({**payload, **({"state": body["state"]} if "state" in body else {})})
+        if "state" in body:
+            payload["state"] = body["state"]
+        block["text"] = json.dumps(payload)
         if wire["sdk_is_error"] is not None:
             wire["sdk_is_error"] = True
     if evidence["settled"]["availability"] == "present":
@@ -114,6 +119,9 @@ def failed(read: dict[_Place, Run]) -> tuple[Run, ...]:
     for place in _PLACES:
         if place[1] in _WEB:
             runs = altered(runs, *place, stores("composition_rejection_events", 0, 1))
+        if place[1] in _PLANNER and place[0] == _UNFINISHED:
+            # The first call of a repeated read would teach the planner the grammar. A failed call teaches it nothing.
+            runs = altered(runs, *place, lambda step: step["resources"].update(information=[["expression.grammar"], []]))
     return runs
 
 
@@ -278,6 +286,50 @@ def _another_text(body: dict[str, Any]) -> None:
     body["validation"]["errors"][2]["message"] = "Add a sink."
 
 
+@pytest.mark.parametrize(
+    ("variant", "change", "says"),
+    [
+        ("web.none", _answer(lambda b: b["validation"].update(is_valid=True)), "answer.*validation"),
+        ("mcp", _answer(lambda b: b["validation"].update(is_valid=True)), "answer.*validation"),
+        ("planner.none", _kept(lambda b: b["validation"].update(is_valid=True)), "record.*validation"),
+        ("mcp", _answer(lambda b: b["state"]["metadata"].update(name="Another")), "answer.*state"),
+        ("mcp", _answer(lambda b: b["state"].update(version=99)), "answer.*state"),
+        ("web.none", _answer(lambda b: b.update(plugin_schemas={"source/csv": {}})), "answer.*plugin_schemas"),
+        ("web.none", _answer(lambda b: b.update(runtime_preflight={"is_valid": True})), "answer.*runtime_preflight"),
+        (
+            "web.none",
+            _answer(lambda b: b["validation"]["warnings"].append({"component": "x", "message": "y", "severity": "low"})),
+            "answer.*validation",
+        ),
+        ("web.none", _answer(lambda b: b["validation"]["errors"][0].update(rejected_component="node:other")), "answer.*validation"),
+        ("planner.none", _kept(lambda b: b.update(version=99)), "record.*version"),
+        ("planner.none", _kept(lambda b: b.update(affected_nodes=["n1"])), "record.*affected_nodes"),
+        ("web.none", _everywhere(lambda b: b["validation"]["errors"][0].update(component="source")), "first error.*component"),
+        ("web.none", _everywhere(lambda b: b["validation"]["errors"][0].update(severity="low")), "first error.*severity"),
+    ],
+    ids=[
+        "web-valid",
+        "mcp-valid",
+        "record-valid",
+        "draft",
+        "revision",
+        "schemas",
+        "preflight",
+        "warning",
+        "rejected",
+        "version",
+        "affected",
+        "component",
+        "severity",
+    ],
+)
+def test_a_failed_call_agrees_in_every_member(
+    live: RegistrarSnapshot, failed: tuple[Run, ...], variant: str, change: Callable[[dict[str, Any]], None], says: str
+) -> None:
+    with pytest.raises(ValueError, match=rf"contradicts refusal\.failed: .*{_COMPLETE}/{variant}: .*{says}"):
+        _assess(live, altered(failed, _COMPLETE, variant, change), _stated())
+
+
 # Each row is tried on every draft that its path meets.
 _CHANGES: tuple[tuple[str, Callable[[dict[str, Any]], None], str], ...] = (
     ("direct.default", lambda step: step["actual"]["members"].update(data={"blob": None}), "the failed call returns data"),
@@ -349,12 +401,99 @@ def test_only_a_tool_that_judges_its_own_draft_leaves_out_the_errors_of_the_save
 # Where a call can fail -------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("change", ["no-call", "true", "mcp-order", "web-data", "planner-order", "direct-data"])
+def test_failure_is_owed_even_without_a_claim(live: RegistrarSnapshot, failed: tuple[Run, ...], change: str) -> None:
+    folder = _REPO / "config/cicd/composer-tool-contracts"
+    entry = parse_entry(folder / f"{_TOOL.value}.yaml")
+    claims = [claim for claim in entry.claims if isinstance(claim, ReviewedClaim) and claim.assertion_id != "failed_as_stated"]
+    runs = approved_runs(_REPO, _TOOL)
+    if change != "no-call":
+        if change == "mcp-order":
+            failed = altered(failed, _UNFINISHED, "mcp", _answer(_swap))
+        elif change == "web-data":
+            failed = altered(failed, _COMPLETE, "web.none", _answer(lambda body: body.update(data={})))
+        elif change == "planner-order":
+            failed = altered(failed, _UNFINISHED, "planner.none", _kept(_swap))
+        elif change == "direct-data":
+            failed = altered(failed, _COMPLETE, "direct.default", lambda step: step["actual"]["members"].update(data={}))
+        runs = (*runs, *failed)
+        (recorded,) = (claim for claim in claims if claim.assertion_id == "recorded")
+        claims[claims.index(recorded)] = replace(recorded, cases=(*recorded.cases, *_stated().cases))
+    entry = replace(entry, claims=tuple(claims))
+    record = sample_record(live, entry)
+    result = assess_tool(live, record, entry, parse_shared(folder / "shared.yaml"), runs)
+    assert evaluate_inventory(record, result).verdict is InventoryVerdict.INVENTORY_ONLY
+    assert {cell.surface for cell in result.missing if cell.subject == (FAILED,)} == set(binder._live_tool(live, record).callable)
+
+
+def test_a_tool_with_failure_data_owes_every_surface(live: RegistrarSnapshot) -> None:
+    entry = parse_entry(_REPO / "config/cicd/composer-tool-contracts/set_output.yaml")
+    record = sample_record(live, entry)
+    result = assess_tool(live, record, entry, parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml"), ())
+    assert evaluate_inventory(record, result).verdict is InventoryVerdict.INVENTORY_ONLY
+    assert _owed(result) == {"direct", "web", "web.stage", "approval-replay", "mcp"}
+    assert {cell.surface for cell in result.missing if cell.subject == (FAILED,)} == set(binder._live_tool(live, record).callable)
+
+
+_HANDLER = "tests/unit/web/composer/tool_dictionary/test_handler_success.py::test_handler_succeeds[get_expression_grammar]"
+_OTHER = "tests/unit/web/composer/tool_dictionary/test_failed_calls.py::test_a_tool_with_failure_data_owes_every_surface"
+_PATHS = ("direct", "discovery", "web", "planner", "mcp")
+
+
+def _never(paths: tuple[str, ...] = _PATHS) -> ReviewedClaim:
+    return replace(_stated(), cases=(), out_of_reach=tuple(OutOfReach(path, _HANDLER) for path in paths))
+
+
+def test_all_paths_require_the_handler_test_on_each_path(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
+    claim = _never()
+    assert not _owed(_assess(live, (), claim))
+    with pytest.raises(ValueError, match="a call failed on a path out of reach"):
+        _assess(live, failed, claim)
+    for reason in (_OTHER, _HANDLER + "other", _HANDLER.replace("grammar]", "grammar2]"), f"{_OTHER} {_HANDLER}"):
+        changed = replace(claim, out_of_reach=(*claim.out_of_reach[:-1], OutOfReach("mcp", reason)))
+        with pytest.raises(ValueError, match="must name the handler test"):
+            _assess(live, (), changed)
+
+
+def test_all_paths_cannot_have_a_case(live: RegistrarSnapshot) -> None:
+    runs = approved_runs(_REPO, _TOOL)
+    claim = replace(_never(), cases=sample_claim(_TOOL, "recorded", ("read",), runs).cases)
+    with pytest.raises(ValueError, match=r"all paths out of reach.*no cases"):
+        _assess(live, runs, claim)
+
+
+@pytest.mark.parametrize("paths", [(), ("web",)])
+def test_partial_reach_requires_a_case(live: RegistrarSnapshot, paths: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="has no cases"):
+        _assess(live, (), _never(paths))
+
+
+def test_a_tool_with_an_argument_must_show_a_failure(live: RegistrarSnapshot) -> None:
+    entry = EntryDocument(ToolId("set_metadata"), (_never(("direct", "web", "web.stage", "approval-replay", "mcp")),))
+    with pytest.raises(ValueError, match=r"has arguments.*set_metadata"):
+        assess_tool(live, sample_record(live, entry), entry, parse_shared(_REPO / "config/cicd/composer-tool-contracts/shared.yaml"), ())
+
+
+def test_an_argumentless_tool_must_be_in_the_table() -> None:
+    with pytest.raises(ValueError, match=r"no handler test.*list_secret_refs"):
+        binder._check_handler(ToolId("list_secret_refs"), _never())
+
+
 def test_a_path_without_a_failed_call_stays_owed_until_the_claim_says_why(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
     kept = tuple(run for run in failed if run.surface.member.path is EntryPath.DIRECT)
     claim = _stated(places=[place for place in _PLACES if place[1] in _DIRECT])
     assert _owed(_assess(live, kept, claim)) == {"discovery", "web", "planner", "mcp"}
-    beyond = tuple(OutOfReach(path, "The path always has a session.") for path in ("web", "planner"))
+    beyond = tuple(OutOfReach(path, _OTHER) for path in ("web", "planner"))
     assert _owed(_assess(live, kept, replace(claim, out_of_reach=beyond))) == {"discovery", "mcp"}
+
+
+def test_each_reason_has_to_name_a_test(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
+    kept = tuple(run for run in failed if run.surface.member.path is EntryPath.DIRECT)
+    claim = _stated(places=[place for place in _PLACES if place[1] in _DIRECT])
+    for reason, message in (("No.", "names no test"), (_OTHER + "_absent", "does not exist")):
+        paths = (OutOfReach("web", _OTHER), OutOfReach("planner", reason))
+        with pytest.raises(ValueError, match=rf"{message}.*refusal.failed/planner"):
+            _assess(live, kept, replace(claim, out_of_reach=paths))
 
 
 @pytest.mark.parametrize(
@@ -363,7 +502,7 @@ def test_a_path_without_a_failed_call_stays_owed_until_the_claim_says_why(live: 
         (("mcp",), rf"a call failed on a path out of reach: {_TOOL.value}/refusal\.failed: {_COMPLETE}/mcp"),
         (("web.stage",), "paths out of reach are some of"),
         (("canonical-commit",), "paths out of reach are some of"),
-        (("direct", "web", "planner", "mcp"), "paths out of reach are some of .*, not all"),
+        (_PATHS, "all paths out of reach.*no cases"),
     ],
     ids=["fails-there", "not-called-there", "cannot-be-called", "everywhere"],
 )
@@ -372,12 +511,12 @@ def test_a_path_is_out_of_reach_only_where_no_call_fails(
 ) -> None:
     tool = binder._live_tool(live, sample_record(live, EntryDocument(_TOOL, (_stated(),))))
     places = {binder._place(surface) for surface in tool.callable}
-    if says.endswith("not all"):
-        paths = tuple(sorted(places))
+    if paths == _PATHS:
+        assert set(paths) == places
     elif paths[0] in places and paths != ("mcp",):
         pytest.fail(f"{paths[0]} is a path of this tool")
     with pytest.raises(ValueError, match=says):
-        _assess(live, failed, replace(_stated(), out_of_reach=tuple(OutOfReach(path, "No.") for path in paths)))
+        _assess(live, failed, replace(_stated(), out_of_reach=tuple(OutOfReach(path, _HANDLER) for path in paths)))
 
 
 def test_a_tool_that_returns_data_with_a_failure_needs_an_assertion_of_its_own(live: RegistrarSnapshot, failed: tuple[Run, ...]) -> None:
@@ -399,7 +538,7 @@ def test_a_tool_that_returns_data_with_a_failure_needs_an_assertion_of_its_own(l
 
 def test_no_other_claim_has_paths_out_of_reach(live: RegistrarSnapshot) -> None:
     runs = approved_runs(_REPO, _TOOL)
-    claim = replace(sample_claim(_TOOL, "argument_refusal", ("extra",), runs), out_of_reach=(OutOfReach("web", "No."),))
+    claim = replace(sample_claim(_TOOL, "argument_refusal", ("extra",), runs), out_of_reach=(OutOfReach("web", _OTHER),))
     with pytest.raises(ValueError, match="only the claim on failed calls has paths out of reach"):
         _assess(live, runs, claim)
 
@@ -419,61 +558,135 @@ def test_a_successor_cannot_put_a_path_out_of_reach_that_its_predecessor_owed(li
 # What the tool never received ------------------------------------------------------------------------------------------
 
 
-def test_every_refusal_that_the_web_gives_before_the_tool_is_known() -> None:
-    """The product has no list of them, but each leaves through a record that says so. One more turns this red.
+@pytest.mark.asyncio
+async def test_real_refusals_and_a_failed_call(live: RegistrarSnapshot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inspect = ToolId("inspect_prompt_targets")
+    first = reference_cases.run_direct_case(live, inspect, "missing")[0]
+    (run,) = decode_runs(case_bytes(inspect, "missing", REVISION, (first.observation(),)), inspect, "missing")
+    assert run.steps[0].outcome == Failed((StatedError("node_not_found", None),))
 
-    So does one that is built in another way, or that is recorded in another place.
-    """
-    composer = _REPO / "src/elspeth/web/composer"
-    sources = {path.name: ast.parse(path.read_text(encoding="utf-8")) for path in composer.rglob("*.py")}
-    recorded = [
-        name
-        for name, source in sources.items()
-        for node in ast.walk(source)
-        if isinstance(node, ast.keyword) and node.arg == "refused_before_admission"
-    ]
-    # The record's own module hands the note on.
-    assert sorted(recorded) == ["audit.py", "session_tool.py", "tool_batch.py"]
-    built = [
-        node.value
-        for node in ast.walk(sources["tool_batch.py"])
-        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "blocked" for target in node.targets)
-    ]
-    refusals = [call for call in built if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "reject"]
-    # The one other assignment adds the usual parts of an answer to the refusal.
-    assert len(built) == len(refusals) + 1
-    before_a_review = [
-        call
-        for call in ast.walk(sources["session_tool.py"])
-        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "_saved_graph_rejection_result"
-    ]
-    codes = [
-        _INTERPRETATION_REVIEW_BLOCKED
-        if ast.unparse(keyword.value) == "_INTERPRETATION_REVIEW_BLOCKED"
-        else ast.literal_eval(keyword.value)
-        for call in (*refusals, *before_a_review)
-        for keyword in call.keywords
-        if keyword.arg == "error_code"
-    ]
-    assert len(codes) == len(refusals) + len(before_a_review) == 5
-    assert set(codes) == BEFORE_THE_TOOL
+    secret = ToolId("list_secret_refs")
+    monkeypatch.setitem(INPUTS, (secret.value, "absent"), "{}")
+    ref = ObservationRef(secret, "absent", "direct.default")
+    (surface,) = (
+        row.surface
+        for row in eligibility_for(live, secret.value).rows
+        if row.reach is Reach.ELIGIBLE and row.surface.member.path is EntryPath.DIRECT and row.surface.admission is AdmissionMode.DEFAULT
+    )
+    call = reference_cases._execute(ref, surface, complete(), _context(), ref.variant_id)
+    assert not call.binding_reached and call.admitted is None
+    (run,) = decode_runs(case_bytes(secret, "absent", REVISION, (call.observation(),)), secret, "absent")
+    assert run.steps[0].outcome == Refused("secret_context_unavailable")
+    binder._check_complete(run)
+
+    edit = ToolId("set_metadata")
+    waiting = await run_waiting_case(live, tmp_path, moved=False)
+    for turn in decode_runs(case_bytes(edit, "waiting", REVISION, waiting), edit, "waiting"):
+        assert turn.steps[1].outcome == Refused("approval_proposal_pending")
+
+
+def test_secret_tools_without_a_service_are_refused_on_every_direct_variant(
+    live: RegistrarSnapshot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(current_state_id=reference_cases._REVISION)
+    assert context.secret_service is None
+    for name, arguments in (("list_secret_refs", "{}"), ("validate_secret_ref", '{"name":"example"}')):
+        tool = ToolId(name)
+        monkeypatch.setitem(INPUTS, (name, "absent"), arguments)
+        observations = []
+        for row in eligibility_for(live, name).rows:
+            surface = row.surface
+            if row.reach is not Reach.ELIGIBLE or surface.member.path is not EntryPath.DIRECT:
+                continue
+            variant = "direct.audited" if surface.carrier is Carrier.AUDITED else f"direct.{surface.admission.value}"
+            ref = ObservationRef(tool, "absent", variant)
+            call = reference_cases._execute(ref, surface, draft_of("absent", variant), context, variant)
+            assert not call.binding_reached and call.admitted is None, ref
+            observations.append(call.observation())
+        raw = case_bytes(tool, "absent", REVISION, tuple(observations))
+        runs = decode_runs(raw, tool, "absent")
+        assert tuple(run.ref.variant_id for run in runs) == _DIRECT, name
+        for run in runs:
+            binder._check_complete(run)
+            (step,) = run.steps
+            assert step.actual["kind"] == "returned" and step.admitted is None, run.ref
+            assert step.outcome == Refused("secret_context_unavailable"), run.ref
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_the_case_distinguishes_a_refusal_from_a_failure(read: dict[_Place, Run], admitted: bool) -> None:
+    place = (_COMPLETE, "direct.default")
+    run = read[place]
+    step = replace(_failing(run.steps[0], code="node_not_found"), admitted={} if admitted else None)
+    recorded = replace(run, steps=(step,))
+    refused, failure = Refused("node_not_found"), Failed((StatedError("node_not_found", None),))
+    for outcome in (refused, failure):
+        (case,) = _stated({place: outcome}, (place,)).cases
+        if admitted == (outcome == failure):
+            assert binder._stated_runs(_TOOL.value, case, {run.ref: recorded}) == (recorded,)
+        else:
+            with pytest.raises(ValueError, match="approved run differs from its case"):
+                binder._stated_runs(_TOOL.value, case, {run.ref: recorded})
+
+
+@pytest.mark.parametrize("code", [None, "", " ", 1, "missing", "no-errors"])
+def test_a_refusal_needs_a_first_error_code(read: dict[_Place, Run], code: object) -> None:
+    run = read[_UNFINISHED, "direct.schema-raising"]
+    step = replace(_failing(run.steps[0]), admitted=None)
+    errors = step.actual["members"]["validation"]["errors"]
+    if code == "missing":
+        del errors[0]["error_code"]
+    elif code == "no-errors":
+        errors.clear()
+    else:
+        errors[0]["error_code"] = code
+    with pytest.raises(ValueError, match="refusal has no first error code"):
+        _ = step.outcome
+    with pytest.raises(ValueError, match=r"not complete.*refusal has no first error code"):
+        binder._check_complete(replace(run, steps=(step,)))
+
+
+def test_success_without_admission_is_incomplete(read: dict[_Place, Run]) -> None:
+    run = read[_COMPLETE, "direct.default"]
+    with pytest.raises(ValueError, match=r"not complete.*admitted"):
+        binder._check_complete(replace(run, steps=(replace(run.steps[0], admitted=None),)))
+
+
+def test_the_recorder_catches_a_lost_or_invented_admission(live: RegistrarSnapshot) -> None:
+    name = ToolId("inspect_prompt_targets")
+    failed = reference_cases.run_direct_case(live, name, "missing")[-1]
+    assert failed.invocation is not None
+    with pytest.raises(AssertionError, match="admission"):
+        check_invocation(failed.invocation, None)
+    capture = open_call(name.value, complete(), _context())
+    capture.refuse()
+    with pytest.raises(AssertionError, match="admission"):
+        check_capture(capture, "{}")
 
 
 @pytest.mark.parametrize("draft", _ERRORS)
-@pytest.mark.parametrize("code", sorted(BEFORE_THE_TOOL))
+@pytest.mark.parametrize(
+    "code",
+    [
+        "approval_batch_not_atomic",
+        "approval_proposal_pending",
+        "batch_dependency_refused",
+        "inspect_after_uncheckpointed_mutation",
+        "interpretation_review_blocked",
+        "another_code",
+    ],
+)
 def test_a_refusal_before_the_tool_is_no_failed_call(read: dict[_Place, Run], code: str, draft: str) -> None:
     """The answer of a refusal also lists the errors that the saved draft has. They do not make it a failed call."""
     run = read[draft, "web.none"]
     (step,) = run.steps
     received = _failing(step, text="Not now.", code=code)
     assert len(received.actual["members"]["validation"]["errors"]) == len(_ERRORS[draft])
-    assert received.outcome == Refused(code) and received.refusal == code
-    # The tool received nothing, and a recording that says otherwise is not complete. So is one of a failed call without it.
-    assert "admitted" in binder._missing_parts(run, received)
-    assert "admitted" not in binder._missing_parts(run, replace(received, admitted=None))
-    failed = _failing(step)
-    assert "admitted" not in binder._missing_parts(run, failed)
-    assert "admitted" in binder._missing_parts(run, replace(failed, admitted=None))
+    assert isinstance(received.outcome, Failed) and received.refusal is None
+    refused = replace(received, admitted=None)
+    assert refused.outcome == Refused(code) and refused.refusal == code
+    assert "admitted" not in binder._missing_parts(run, refused)
+    assert "admitted" not in binder._missing_parts(run, received)
 
 
 def test_a_staged_failure_is_named_apart_from_one_that_acts_at_once(read: dict[_Place, Run]) -> None:

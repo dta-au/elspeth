@@ -168,7 +168,7 @@ def test_dictionary_command_counts_an_open_shared_question_and_keeps_the_tool_ve
     args = ["--root", str(repo), "--dictionary-base", _git(repo, "rev-parse", "HEAD")]
     assert main(args) == 0
     before = capsys.readouterr().out
-    (count,) = re.findall(r"^shared_questions=(\d+) out_of_reach=0 complete=no$", before, re.M)
+    (count,) = re.findall(r"^shared_questions=(\d+) out_of_reach=5 complete=no$", before, re.M)
 
     def ask(rule: str, qualname: str) -> None:
         shared.write_text(_with_question(whole, rule, qualname), encoding="utf-8")
@@ -178,7 +178,7 @@ def test_dictionary_command_counts_an_open_shared_question_and_keeps_the_tool_ve
     assert "differs from the live tools" in capsys.readouterr().err
     assert main([*args, "--write-page"]) == 0
     after = capsys.readouterr().out
-    assert f"\nshared_questions={int(count) + 1} out_of_reach=0 complete=no\n" in after
+    assert f"\nshared_questions={int(count) + 1} out_of_reach=5 complete=no\n" in after
     # No tool loses its verdict by it, and the page shows the question.
     assert re.findall(r"^tools=.*$", after, re.M) == re.findall(r"^tools=.*$", before, re.M)
     assert "- `turn.asked_here`: Is it asked here?\n" in public.read_text(encoding="utf-8")
@@ -198,7 +198,7 @@ def test_dictionary_command_counts_an_open_shared_question_and_keeps_the_tool_ve
 def test_dictionary_command_counts_what_was_only_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """No approved file has such a path yet, so that the two stand in for the ones that a claim would name."""
+    """Use two paths to distinguish the count from the one in the approved file."""
     repo, public = _checkout(tmp_path)
     monkeypatch.setattr(sys, "path", sys.path.copy())
     beyond = tuple((ToolId("list_blobs"), OutOfReach(path, "It has a session.")) for path in ("web", "planner"))

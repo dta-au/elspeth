@@ -254,6 +254,19 @@ claims:
           - variants: [mcp]
             reason: >-
               The protocol library answers it. The claim refusal.mcp_not_an_object holds that.
+  - id: refusal.failed
+    kind: refusal
+    basis:
+      kind: implementation
+    rule: >-
+      The tool takes no arguments. Once called, it always returns the reference, even on an empty draft.
+    implementation_owner:
+      module: elspeth.web.composer.tools.generation
+      qualname: _handle_get_expression_grammar
+    assertion: failed_as_stated
+    out_of_reach:
+      - paths: [direct, discovery, web, planner, mcp]
+        reason: tests/unit/web/composer/tool_dictionary/test_handler_success.py::test_handler_succeeds[get_expression_grammar]
   - id: effects.whole_store
     kind: effects
     basis:

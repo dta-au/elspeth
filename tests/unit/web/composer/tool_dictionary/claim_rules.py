@@ -21,7 +21,7 @@ from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, ValidationEntryDict
 from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot
 from elspeth.web.composer.tool_dictionary.eligibility import EntryPath, Lifecycle, OfferProfile, SurfaceCapability, SurfaceKey
 from elspeth.web.composer.tool_dictionary.floor import DECIDED_KEYS, NEVER_ABSENT, NEVER_PRESENT, SurfaceFacts
@@ -395,6 +395,29 @@ def _told(product: Mapping[str, Any]) -> tuple[_Told, ...]:
     )
 
 
+def _compare_members(expected: Mapping[str, Any], actual: Mapping[str, Any], place: str, apart: frozenset[str] = frozenset()) -> None:
+    for key in (expected.keys() | actual.keys()) - apart:
+        assert key in expected and key in actual and same(expected[key], actual[key]), f"{place} differs at {key}"
+
+
+def _failed_result(run: Run, step: Step) -> dict[str, Any]:
+    """Show the Python result as the caller sees it on the two recorded drafts."""
+    result = dict(step.product("result"))
+    validation = result["validation"]
+    # Neither draft has a semantic contract or a duplicate consumer to repair.
+    assert not validation["semantic_contracts"] and not validation["edge_contracts"], "the draft has contracts"
+    shown = {"is_valid": validation["is_valid"], "semantic_contracts": [], "graph_repair_suggestions": []}
+    for name in ("errors", "warnings", "suggestions"):
+        shown[name] = [
+            {key: value for key, value in entry.items() if key in ValidationEntryDict.__annotations__ and value not in (None, [])}
+            for entry in validation[name]
+        ]
+    result["validation"] = shown
+    if run.surface.member.path is EntryPath.MCP:
+        result["state"] = step.actual["members"]["updated_state"]
+    return result
+
+
 def fails_cleanly(run: Run) -> None:
     """A failed call returns nothing and changes nothing. The tool's own error comes first, then those of the draft.
 
@@ -410,12 +433,15 @@ def fails_cleanly(run: Run) -> None:
         members = step.actual["members"]
         errors = _told(members)
         assert errors, "the failed call has no error"
+        assert errors[0][0] == "rejected_mutation", "the first error names another component"
+        assert errors[0][2] == "high", "the first error has another severity"
         assert "data" not in members, "the failed call returns data"
         own = () if members["_state_validation_withheld"] is True else findings(step.before).errors
         assert errors[1:] == own, f"the errors behind the tool's own are not those of the draft before the call: {errors[1:]}"
         assert members["validation"]["is_valid"] is False, "the failed call calls the draft valid"
         assert same(members["updated_state"], step.before), "the failed call returns another draft"
         _call_changes_nothing(run, step)
+        expected = _failed_result(run, step)
         if run.has_wire:
             answer = step.answer()
             assert answer["success"] is False, "the answer does not say that the call failed"
@@ -423,10 +449,12 @@ def fails_cleanly(run: Run) -> None:
             assert _told(answer) == errors, "the answer has other errors, or another order"
             assert same(answer["version"], step.before["version"]), "the answer names another version of the draft"
             assert step.wire["sdk_is_error"] is (True if run.surface.member.path is EntryPath.MCP else None), "the MCP flag"
+            _compare_members(expected, answer, "the answer")
         if step.receipt("settled") is not None:
             kept = json.loads(_record(step)["result_canonical"])
             assert kept["success"] is False and "data" not in kept, "the record says something else of the failed call"
             assert _told(kept) == errors, "the record has other errors, or another order"
+            _compare_members(expected, kept, "the record")
 
 
 def failed_as_stated(run: Run, cell: ProofCell, ground: Ground) -> Facet | None:
@@ -569,8 +597,7 @@ def carried_unchanged(run: Run, cell: ProofCell, ground: Ground) -> Facet | None
                 told, kept = _difference(product), recorded["validation_delta"]
                 assert told.keys() == kept.keys(), "validation_delta"
                 assert all([*map(_finding, told[name])] == [*map(_finding, kept[name])] for name in told), "validation_delta"
-            for key in (product.keys() | recorded.keys()) - _BESIDE_THE_RECORD[projection]:
-                assert key in product and key in recorded and same(product[key], recorded[key]), key
+            _compare_members(product, recorded, "the record", _BESIDE_THE_RECORD[projection])
         shown = Facet.SHOWN
     return shown
 
