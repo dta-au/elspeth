@@ -450,19 +450,35 @@ If the holder does not finish, find it as in step 1. To end the wait, stop
 the process: Ctrl-C, or a stop of the web server. The run then waits for up to
 80 seconds more, so that its finished rows are written if the lock is released
 by then. After that nothing of the waiting write has run, and each write that
-ends the run asks once, for about 5 seconds. A second Ctrl-C skips the rest of
-the 80 seconds. The run is recorded as interrupted if the database can be
-written by then. Otherwise its record keeps the status `running`, and you resume
-the run when the lock is released.
+ends the run asks once, for half a second or a little more. A second Ctrl-C
+skips the rest of the 80 seconds, and the command usually ends within five
+seconds. A third one ends the process within a few seconds. The run is recorded as
+interrupted if the database can be written by then, or as complete if only its
+last writes were missing. Otherwise its record keeps the status `running`. You
+resume the run when the lock is released and the ended process no longer counts
+as working on the run, at most 80 seconds after it ended. A resume before that
+is refused with `Run is in progress under live leader`. An export of the audit
+record comes after the run's end: one Ctrl-C ends it, and
+`elspeth export-resume` finishes it.
 
 The cancel action of the web service does not end the wait of a run that has
 begun to read its rows. The run stays at "cancelling" until the lock is
 released. Then it decides the row in work, writes its finished rows and ends
-as cancelled.
+as cancelled. If every row was finished before, it ends as complete.
 
-On PostgreSQL only a payload step and the start, takeover and join of a run
-report the wait and see a stop. Every other write of a run waits inside the
-server without a message, and a stop takes effect when the server answers.
+On PostgreSQL most writes of a run wait inside the server. A command line run
+looks for such a wait every five seconds and logs the same warning, which then
+names `a lock in the Landscape database`. A stop ends such a wait too, by the
+same rules: ELSPETH finds the session of the run by its name in
+`pg_stat_activity` and cancels the waiting statement. See
+[Database URLs](../reference/configuration.md#database-urls) for the name.
+
+The page of a run in the Web interface says that the run waits for the audit
+database, and since when, once the wait has lasted for five seconds. The notice
+goes away when the run goes on. With PostgreSQL every server process can tell
+it, whichever of them works the run. If the page says nothing, that does not
+prove that the run does not wait: behind a connection proxy that does not pass
+the name on, or while the database does not answer, ELSPETH cannot know.
 
 The start of a run, a resume and a join wait in the same way. If you stop
 one of these, the command does not wait for the lock. It says how far the

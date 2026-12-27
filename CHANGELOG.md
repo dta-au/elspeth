@@ -62,6 +62,18 @@ or an image.
   a message, and so were `DYNACONF_*` variables. A file named in a `*_FOR_DYNACONF` variable was merged or took its
   place. Move such values into the settings file or into `ELSPETH_*` variables. A marker that names a setting of the
   library itself, such as `@jinja {{ this.current_env }}`, is no longer filled in.
+- **On PostgreSQL, the audit database sessions of a run have a name of their own.** It is
+  `elspeth:<run id>:<process>`, for example `elspeth:4f0c…:9ab31c07`, and replaces an
+  `application_name` in the database URL while the run uses the session. Change a filter or
+  an alert that looks for your own name. See
+  [Database URLs](docs/reference/configuration.md#database-urls).
+- **A command no longer fails because a telemetry exporter failed with an error
+  of its own.** `elspeth run` could end with that error after a complete run. It
+  now ends with the run's own result. If you noticed broken telemetry by the exit
+  code, watch the log instead: "A telemetry exporter failed with an error of its
+  own", and at the end `events_dropped` with the number of lost events. Failed
+  connections are not affected: `fail_on_total_exporter_failure` keeps its
+  meaning. See [Telemetry](docs/guides/telemetry.md#an-exporter-failed-with-an-error-of-its-own).
 - **A run started from the Web may give other values than before, namely the
   ones its pipeline declares.** A Web run now follows the declared order of
   branches and sources, as the command line does. Before, they were sorted by
@@ -813,13 +825,21 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   (`snapshot_for_resume: true`); a run that stopped in the middle of a source
   without one cannot be resumed, and the report then says how many rows were
   in work and why a fresh run is needed. A second signal still ends the
-  process at once, except while another program holds the database. With a
-  SQLite database, a second Ctrl-C then ends the wait, the writes that end the
-  run ask once each, and the command ends after about half a minute at most. A
-  third Ctrl-C ends the process. With PostgreSQL, most writes wait inside the
-  server, and a Ctrl-C takes effect only when the lock is released; after a
-  second one the run is then recorded as `failed`. A follower started with `elspeth join` leaves its row to
-  the run, as before. A cancel in the Web interface stays final.
+  process at once, except while another program holds the database. A second
+  Ctrl-C then ends the wait, on SQLite and on PostgreSQL, and the command
+  usually ends within five seconds. The run is recorded as `interrupted` if the
+  lock is free by then. Otherwise its record stays `running`, as after a lost
+  process, and a resume is accepted once the ended process no longer counts as
+  working on the run, at most 80 seconds later. The command says so.
+  It is not recorded as `failed`. A third Ctrl-C ends the process. The same
+  holds until the run has recorded its end: a stop that finds the finished run
+  waiting for its last writes leaves them their time, and the run then ends as
+  complete. This holds for a cancel in the Web interface too. The export of
+  the audit record comes after that: one Ctrl-C ends it, and
+  `elspeth export-resume` finishes it. A follower
+  started with `elspeth join` leaves its row to the run, as before, and one
+  Ctrl-C ends it also while it waits for the database. A cancel in the Web
+  interface stays final.
 - LLM transforms record rejected attempts by call ID and reason on recovery
   and failure. Empty or malformed replies and invalid structured output can
   be retried. A length stop is retryable only for declared structured output.
@@ -936,6 +956,9 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   as the Web record does. Before, two calls that differ only in that order had the same record.
 - "Edit the list" tells the model when its message holds only the beginning of the file, how to read the rest, and to
   save the changed list as a new file. Before, the message did not tell the model that the rest was missing.
+- `elspeth resume` makes its first check of a run in the database that the resume itself uses, also when
+  `ELSPETH_LANDSCAPE__URL` names it or the settings file writes `LANDSCAPE` in capitals. It read another database then, so
+  a run whose payloads were purged was refused later, or a run that can be resumed was refused.
 - A relative `--settings` path reads the file under the directory where you start the command. If a file of the same
   relative path lay beside the installed command or in a folder above it, that file's values were used without a message.
 - A run started from the Web keeps the order in which its pipeline declares sources and branches, also after another
@@ -1295,9 +1318,11 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
 - Ctrl-C, a termination signal or a stop of the web server that finds a run in
   such a wait leaves the lock up to 80 seconds more, so that the finished rows
   are written if it is released by then. After that the writes that end the run
-  ask once each, about 5 seconds long. On SQLite a stop can thus take about
-  two minutes while another program holds the database. A run whose end could
+  ask once each, for half a second or a little more. A write that waits inside
+  a PostgreSQL server follows the same rule. A stop can thus take about a minute
+  and a half while another program holds the database. A run whose end could
   not be written stays `running` in its record until it is resumed.
+- After an interrupt, the summary shows how many rows the run took.
 - A cancel in the Web interface does not end that wait. The run stays at
   "cancelling" until the lock is released; then it decides the row in work,
   writes its finished rows and ends as cancelled. If the web server dies before
@@ -1311,6 +1336,30 @@ historical codes under `other`. HTTP status and progress reasons are unchanged.
   came and exits with code 3. A cancelled web run is recorded as cancelled by
   the next recovery pass. What a stopped start had reserved does not affect
   the next one; the first purge after 10 minutes removes it.
+- The page of a run says when the run waits for the audit database because
+  another program or run is using it, and since when. While a cancel is
+  pending, it says that the cancel takes effect when the database is free. The
+  notice appears after five seconds and goes away by itself. On PostgreSQL the
+  command line now gives its warning also for a wait inside the server.
+- A page that shows a run no longer holds a stop of the web server. With a
+  SQLite sessions database the server waited for the run's next event, also
+  when the page had been closed, and so for as long as a row was in work.
+- The page of a run shows its present state at once, however long the run has
+  been going. It was sent every earlier step first, on each connection.
+- A run in the Web interface that failed keeps its own error when the session
+  database gives no answer at the run's end. The error of that wait used to
+  take its place, also in the server log.
+- A Composer turn whose session has a damaged lease record no longer makes the
+  web server stop itself. That one turn stays as it is stored and is reported
+  in the server log; the other sessions go on.
+- A web server that is stopped just after the session database gave no answer
+  asks once more for the release of a run's lease, and then stops in order. It
+  used to end with an error, and the session stayed held for up to 30 seconds.
+- A telemetry exporter that fails with an error of its own, not with a failed
+  connection, no longer holds the end of a run. A finished run could wait for
+  ever if more events were queued. The export now ends for that process, the log
+  names the type of the error once and at the end the number of lost events. The
+  run keeps its own result.
 - A stop that ends a lock wait inside a row gives the row back to the queue,
   and a resume begins it again at once. The attempt that was cut off is
   recorded like that of any row a stop hands back: status `failed` with the

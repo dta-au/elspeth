@@ -1,6 +1,7 @@
 """Both ends of a Landscape connection probe a silent peer, and nothing about that can prevent a connection."""
 
 import socket
+import threading
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -15,6 +16,7 @@ from elspeth.core.landscape.connection_keepalive import (
     keep_connections_alive,
 )
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.held_locks import RunLockWaits
 
 pytestmark = pytest.mark.testcontainer
 
@@ -81,6 +83,16 @@ def test_a_landscape_connection_is_probed_from_both_ends(url: URL, opened: Calla
     with opened(url.render_as_string(hide_password=False)) as db:
         assert _both_ends(db.engine) == (_OURS, _OURS)
     assert _system(url) != _OURS
+
+
+def test_the_connection_that_looks_for_the_waits_of_a_run_is_probed_too(url: URL) -> None:
+    with LandscapeDB(url.render_as_string(hide_password=False)) as db:
+        stop = threading.Event()
+        waits = RunLockWaits(db.engine, run_id="a-run", stop=stop)
+        with waits.at_work(), waits.stopped_by(stop):
+            watch = waits._server
+            assert watch is not None
+            assert _both_ends(watch._looks) == (_OURS, _OURS)
 
 
 @pytest.mark.parametrize(

@@ -1597,6 +1597,79 @@ async def test_a_stop_ends_the_tries_of_a_close_at_once(store: _Store, execution
         assert not registry.has_pending_physical_owners()
 
 
+async def _stopped_in_the_pause_after(
+    store: _Store, verb: str, waiting: asyncio.Task[Any], registry: ExecutionLeaseReleaseRegistry
+) -> None:
+    """The first statement got no answer, and the server stops while the second one waits to be sent."""
+    draining = registry.recovery.instance_draining
+    pauses, wait = threading.Event(), draining.wait
+
+    def pausing(seconds: float | None = None) -> bool:
+        pauses.set()
+        return wait(seconds)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(draining, "wait", pausing)
+        async with asyncio.timeout(10):
+            while not pauses.is_set():
+                assert not waiting.done()
+                await asyncio.sleep(0.01)
+    assert len(store.planted) == 1
+    assert store.tries[verb] == 1
+    registry.recovery.begin_shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_in_the_pause_after_a_refused_release_sends_it_once_more_and_is_no_fault(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store)
+        store.refused["release"] = 1
+        closing = asyncio.create_task(lease.close())
+        await _stopped_in_the_pause_after(store, "release", closing, registry)
+        await closing
+        await _the_loop_has_run()
+        assert store.tries["release"] == 2
+        assert store.fence()["released_at"] is not None
+        assert registry._failures == []
+        assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_in_the_pause_after_a_refused_start_sends_it_once_more_and_is_no_fault(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    async with _registry(execution_fixture) as registry:
+        store.refused["acquire"] = 1
+        starting = asyncio.create_task(_start(execution_fixture, registry, store))
+        await _stopped_in_the_pause_after(store, "acquire", starting, registry)
+        lease = await starting
+        await lease.close()
+        await _the_loop_has_run()
+        assert (store.tries["acquire"], store.tries["release"]) == (2, 1)
+        assert store.fence()["released_at"] is not None
+        assert registry._failures == []
+        assert not registry.has_pending_physical_owners()
+
+
+@pytest.mark.asyncio
+async def test_a_stopping_server_sends_a_statement_that_gets_no_answer_no_third_time(
+    store: _Store, execution_fixture: ExecutionTestCustody
+) -> None:
+    async with _registry(execution_fixture) as registry:
+        lease = await _start(execution_fixture, registry, store)
+        store.refused["release"] = 2
+        closing = asyncio.create_task(lease.close())
+        await _stopped_in_the_pause_after(store, "release", closing, registry)
+        with pytest.raises(OperationalError):
+            await closing
+        await _the_loop_has_run()
+        assert store.tries["release"] == 2
+        _witness_all(execution_fixture, registry)
+        assert not registry.has_pending_physical_owners()
+
+
 # ---- the end of the registry's join -------------------------------------------------------------
 
 

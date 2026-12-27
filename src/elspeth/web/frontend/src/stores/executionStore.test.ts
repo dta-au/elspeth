@@ -1639,13 +1639,20 @@ describe("executionStore WebSocket lifecycle", () => {
     useExecutionStore.getState().connectWebSocket("run-1");
     const handlers = (connectToRun as ReturnType<typeof vi.fn>).mock.calls[0][2];
 
+    const since = "2026-04-26T05:31:00.000Z";
+    handlers.onWaiting(since);
+    expect(useExecutionStore.getState().auditWaitSince).toBe(since);
+
     handlers.onDisconnected();
     expect(useExecutionStore.getState().wsDisconnected).toBe(true);
+    // Nobody knows while the connection is lost. The new one says it again.
+    expect(useExecutionStore.getState().auditWaitSince).toBeNull();
 
     handlers.onConnected();
     expect(useExecutionStore.getState().wsDisconnected).toBe(false);
 
     handlers.onDisconnected();
+    handlers.onWaiting(since);
     const progressEvent: RunEvent = {
       run_id: "run-1",
       timestamp: "2026-04-26T05:32:00.000Z",
@@ -1661,6 +1668,15 @@ describe("executionStore WebSocket lifecycle", () => {
     };
     handlers.onProgress(progressEvent, progressEvent.data);
     expect(useExecutionStore.getState().wsDisconnected).toBe(false);
+    // The server says when the wait ends. An event does not.
+    expect(useExecutionStore.getState().auditWaitSince).toBe(since);
+    handlers.onWaiting(null);
+    expect(useExecutionStore.getState().auditWaitSince).toBeNull();
+
+    // The run is still live, but this connection was replaced.
+    useExecutionStore.getState().connectWebSocket("run-1");
+    handlers.onWaiting(since);
+    expect(useExecutionStore.getState().auditWaitSince).toBeNull();
   });
 
   it("surfaces run-unavailable websocket closes without leaving reconnect state active", () => {

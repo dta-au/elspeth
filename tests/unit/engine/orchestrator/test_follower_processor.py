@@ -49,6 +49,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.exc import DisconnectionError, InterfaceError
 from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 from sqlalchemy.exc import OperationalError as SQLAOperationalError
@@ -64,6 +65,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.dag.group_bindings import GroupBindingRegistry
+from elspeth.core.landscape.held_locks import HeldLockWait
 from elspeth.engine.orchestrator.follower import FollowerProcessor, _SeatDeadError
 
 # ---------------------------------------------------------------------------
@@ -411,6 +413,32 @@ def test_heartbeat_start_failure_departs_admitted_follower() -> None:
     assert raised.value is failure
     assert coord_repo.depart_calls == [{"worker_id": WORKER_ID}]
     assert processor.drain_calls == []
+
+
+def test_the_work_waits_for_a_held_lock_without_a_limit_and_the_departure_does_not() -> None:
+    """The run may be over when the worker departs, and its command must end."""
+    engine = create_engine("sqlite://")
+    follower, processor, coord_repo, _, heartbeat = _make_follower()
+    follower._engine = engine
+    waits_on: list[tuple[str, bool]] = []
+    drain, depart = processor.drain_follower_ready_work, coord_repo.depart_worker
+
+    def draining(*args: Any, **kwargs: Any) -> list[Any]:
+        waits_on.append(("work", HeldLockWait(engine, "a lock").may_repeat()))
+        return drain(*args, **kwargs)
+
+    def departing(**kwargs: Any) -> None:
+        waits_on.append(("departure", HeldLockWait(engine, "a lock").may_repeat()))
+        depart(**kwargs)
+
+    with (
+        patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+        patch.object(processor, "drain_follower_ready_work", draining),
+        patch.object(coord_repo, "depart_worker", departing),
+    ):
+        follower.run(_ctx())
+
+    assert waits_on == [("work", True), ("departure", False)]
 
 
 # ---------------------------------------------------------------------------

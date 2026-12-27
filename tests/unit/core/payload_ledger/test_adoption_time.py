@@ -865,7 +865,7 @@ class AdoptionTimeCases:
         _completed(ledger_db, tmp_path, payloads=8)
         context, pin = _begin(ledger_db, tmp_path, policy=RunPayloadPolicy(limits=limits(), operation_seconds=1.0, adopt_members=4))
         with (
-            RunLockWaits(ledger_db.engine, stop=Event()).at_work(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=Event()).at_work(),
             self._held_at_the_second_page(ledger_db, seconds=2.5, then=lambda: None),
         ):
             start = monotonic()
@@ -884,7 +884,7 @@ class AdoptionTimeCases:
             assert seen.wait(20)
 
         with (
-            RunLockWaits(ledger_db.engine, stop=stop).at_work(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=stop).at_work(),
             self._held_at_the_second_page(ledger_db, seconds=2.0, then=ask),
         ):
             start = monotonic()
@@ -911,7 +911,7 @@ class AdoptionTimeCases:
             raise OperationalError("SELECT 1", None, ConnectionResetError("no session"))
 
         with (
-            RunLockWaits(ledger_db.engine, stop=Event()).at_work(),
+            RunLockWaits(ledger_db.engine, run_id="a-run", stop=Event()).at_work(),
             patch.object(arbitration, "transient_reason", told),
             patch.object(ledger_store, "claim_on", claim),
             self._held_at_the_second_page(ledger_db, seconds=2.0, then=released.set),

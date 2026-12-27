@@ -26,10 +26,11 @@ import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
 from elspeth.cli_output import machine_document, reserve_stdout
 from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
-from elspeth.config_loading import load_settings
+from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import (
@@ -857,7 +858,6 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
     from elspeth.core.payload_ledger.inspection import run_is_marked
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
@@ -866,8 +866,12 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     mode = _raw_run_mode_before_secrets(raw_config)
     if mode is not RunMode.LIVE:
         raise ValueError("Replay/verify runs cannot be resumed until mode-aware resume is implemented")
-    raw_landscape = raw_config.get("landscape", {})
-    landscape = LandscapeSettings.model_validate(raw_landscape)
+    if any(
+        name.upper().startswith(("ELSPETH_LANDSCAPE", "ELSPETH_PAYLOAD_STORE")) for name in _parse_raw_secrets_config(raw_config).mapping
+    ):
+        return  # A secret names one of the stores. The resume checks both and the run there, once it is loaded.
+    # The resume itself opens the stores that the variables and the file name together.
+    landscape, payloads = load_store_settings(settings_path)
     if database is not None:
         database_path = Path(database).expanduser().resolve()
         if not database_path.exists():
@@ -877,7 +881,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
         if "${" in landscape.url:
             raise ValueError("Resume requires a literal Landscape URL before secret resolution")
         db_url = landscape.url
-    admit_pipeline_stores(landscape, PayloadStoreSettings.model_validate(raw_config.get("payload_store", {})))
+    admit_pipeline_stores(landscape, payloads)
     try:
         db = LandscapeDB.from_url(
             db_url,
@@ -3677,7 +3681,9 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_withou
     try:
         gate = check_source_lifecycle_resumable(db, run_id)
         _status, check = check_run_status_resumable(db, run_id)
-        if not check.can_resume:
+        # The process that led this run is the one that asks here.
+        end_not_recorded = check.cause is ResumeRefusalCause.LEADER_LIVE
+        if not check.can_resume and not end_not_recorded:
             return False, f"This run cannot be resumed: {check.reason}"
         version_check = check_run_canonical_version_resumable(db, run_id)
         if not version_check.can_resume:
@@ -3699,6 +3705,11 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_withou
             )
     except Exception as exc:  # guidance must not mask the interrupted exit (see docstring)
         return False, f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}"
+    if end_not_recorded:
+        return True, (
+            "The end of this run could not be recorded. A resume is refused until this process no longer counts as working on the run, "
+            f"at most {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds from now. Then resume with: elspeth resume {run_id} --execute"
+        )
     return True, f"Resume with: elspeth resume {run_id} --execute"
 
 

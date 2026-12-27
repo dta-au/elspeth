@@ -18,7 +18,7 @@ import asyncio
 import hashlib
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Coroutine, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,6 +104,7 @@ from elspeth.web.execution.schemas import (
     RunOutputsResponse,
     RunResultsResponse,
     RunStatusResponse,
+    RunWaitingFrame,
     ValidationResult,
     WebSocketTicketResponse,
     revalidated_with_discard_summary,
@@ -1779,10 +1780,12 @@ def create_execution_router() -> APIRouter:
             return
 
         reader = websocket.app.state.run_progress_reader
-        if reader is not None:
-            if not isinstance(reader, RepositoryRunProgressReader):
-                raise TypeError("Run progress reader is not configured")
-            await _stream_durable_run_progress(websocket, run_id, user, service, reader, after_sequence, binding)
+        if not isinstance(reader, RepositoryRunProgressReader):
+            raise TypeError("Run progress reader is not configured")
+        if not reader.runs_in_this_process:
+            await _until_either_side_ends(
+                websocket, _poll_durable_run_progress(websocket, run_id, user, service, reader, after_sequence, binding)
+            )
             return
 
         # IDOR protection: verify authenticated user owns this run's session
@@ -1827,168 +1830,9 @@ def create_execution_router() -> APIRouter:
             await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
             return
 
-        # Subscribe BEFORE checking terminal status to close the race
-        # window where a run finishes between get_status() and subscribe().
-        # If subscribed first, any terminal event broadcast during the check
-        # lands in the queue and won't be lost.
-        queue = broadcaster.subscribe(run_id)
-        try:
-            # Seed: if the run already reached a terminal state before the
-            # client connected (short runs, page refresh), send the terminal
-            # status immediately and close.
-            try:
-                current_snapshot = await _load_run_status_snapshot_with_accounting(UUID(run_id), app=websocket.app, service=service)
-            except _RunStatusNotFoundError:
-                await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
-                return
-            except DamagedRunRecordError as damage:
-                await _close_stream_of_damaged_run(websocket, run_id, phase="seed", damage=damage)
-                return
-            except (ValueError, _RunStatusIntegrityError) as integrity_exc:
-                # Tier-1 accounting projection failed integrity validation on
-                # the seed snapshot. The close frame is the routed outcome for
-                # the external client, but the operator needs the detail to
-                # diagnose the divergence — Landscape carries the run audit,
-                # not this projection failure, so slog is the only channel
-                # (the logging-telemetry-policy skill §Logging Policy:
-                # audit-system failure).
-                try:
-                    slog.error(
-                        "websocket_run_status_integrity_error",
-                        run_id=run_id,
-                        phase="seed",
-                        exc_class=type(integrity_exc).__name__,
-                    )
-                finally:
-                    try:
-                        await websocket.close(
-                            code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation"
-                        )
-                    finally:
-                        raise integrity_exc
-            current = current_snapshot.response
-            max_replayed_sequence = after_sequence
-            replayed_terminal = False
-            for persisted in await websocket.app.state.session_service.list_run_events(UUID(run_id)):
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                if persisted.sequence <= max_replayed_sequence:
-                    continue
-                replay_event = _run_event_from_record(persisted)
-                await websocket.send_json(replay_event.model_dump(mode="json"))
-                max_replayed_sequence = max(max_replayed_sequence, persisted.sequence)
-                if replay_event.event_type in ("completed", "cancelled", "failed"):
-                    replayed_terminal = True
-            if replayed_terminal:
-                await websocket.close(code=RunStreamCloseCode.NORMAL)
-                return
-            if current.status in RUN_STATUS_TERMINAL_VALUES:
-                event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                await websocket.send_json(event.model_dump(mode="json"))
-                await websocket.close(code=RunStreamCloseCode.NORMAL)
-                return
-            while True:
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=1.0)
-                except TimeoutError:
-                    # Idle timeout — a terminal broadcast may have been missed.
-                    # Re-check authoritative run status instead of sending an
-                    # ad-hoc payload outside the RunEvent contract.
-                    try:
-                        try:
-                            current_snapshot = await _load_run_status_snapshot_with_accounting(
-                                UUID(run_id), app=websocket.app, service=service
-                            )
-                        except _RunStatusNotFoundError as vanished_exc:
-                            # Tier-1 referential corruption, NOT the seed path's
-                            # client-facing not-found. The seed snapshot proved
-                            # this run row existed, and no ELSPETH writer deletes
-                            # a ``runs`` row: ``decide_and_soft_archive`` physically
-                            # deletes only a session with NO durable history and
-                            # soft-archives one that has a run, and run admission
-                            # shares the per-session ARCHIVE fence, so the
-                            # ``runs.session_id`` cascade never fires for an
-                            # existing run. A row that vanished mid-stream is
-                            # an invariant breach, reclassified here so the
-                            # integrity arm below records it, closes 1011 and
-                            # re-raises; closing 4004 would launder corruption
-                            # into a benign client answer.
-                            raise _RunStatusIntegrityError(
-                                f"Run {run_id} row vanished after the seed snapshot proved it existed"
-                            ) from vanished_exc
-                    except DamagedRunRecordError as damage:
-                        await _close_stream_of_damaged_run(websocket, run_id, phase="idle_recheck", damage=damage)
-                        return
-                    except (ValueError, _RunStatusIntegrityError) as integrity_exc:
-                        # Same Tier-1 integrity failure handling as the seed
-                        # path, on the idle-timeout recheck. Record the detail
-                        # before signalling internal-error close (see seed
-                        # handler above for the logging-channel rationale).
-                        try:
-                            slog.error(
-                                "websocket_run_status_integrity_error",
-                                run_id=run_id,
-                                phase="idle_recheck",
-                                exc_class=type(integrity_exc).__name__,
-                            )
-                        finally:
-                            try:
-                                await websocket.close(
-                                    code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation"
-                                )
-                            finally:
-                                raise integrity_exc
-                    current = current_snapshot.response
-                    if current.status in RUN_STATUS_TERMINAL_VALUES:
-                        terminal_event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
-                        if not await _run_stream_authorized(websocket, user, binding):
-                            await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                            return
-                        await websocket.send_json(terminal_event.model_dump(mode="json"))
-                        await websocket.close(code=RunStreamCloseCode.NORMAL)
-                        break
-                    continue
-                if event.event_sequence is not None and event.event_sequence <= max_replayed_sequence:
-                    continue
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                await websocket.send_json(event.model_dump(mode="json"))
-                if event.event_sequence is not None:
-                    max_replayed_sequence = event.event_sequence
-                # "error" events are non-terminal (per-row exceptions).
-                # "completed", "cancelled", and "failed" are terminal.
-                if event.event_type in ("completed", "cancelled", "failed"):
-                    await websocket.close(code=RunStreamCloseCode.NORMAL)
-                    break
-        except WebSocketDisconnect:
-            pass  # Client disconnected — fall through to finally
-        except (ConnectionError, OSError) as exc:
-            # Not split into BACKEND_UNAVAILABLE. This arm cannot see a backend
-            # outage: the only database read in the loop above is
-            # `_load_run_status_snapshot_with_accounting`, which raises
-            # SQLAlchemyError and so escapes past here entirely. What lands
-            # here is `send_json` to a socket the client has already dropped,
-            # which is why the close below is itself wrapped -- there is
-            # usually no longer a peer to receive any code at all.
-            slog.error(
-                "websocket_handler_error",
-                run_id=run_id,
-                error=str(exc),
-            )
-            try:
-                await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Internal server error")
-            except (WebSocketDisconnect, ConnectionError, OSError) as close_err:
-                slog.error("websocket_close_failed", run_id=run_id, error=str(close_err))
-        finally:
-            broadcaster.unsubscribe(run_id, queue)
+        await _until_either_side_ends(
+            websocket, _relay_live_run_progress(websocket, run_id, user, service, reader, broadcaster, after_sequence, binding)
+        )
 
     # NOTE on placement: the run-outputs endpoints sit AFTER
     # websocket_run_progress in this file rather than next to
@@ -2280,16 +2124,12 @@ async def _run_stream_authorized(websocket: WebSocket, user: UserIdentity, bindi
         return False
 
 
-async def _stream_durable_run_progress(
-    websocket: WebSocket,
-    run_id: str,
-    user: UserIdentity,
-    service: ExecutionService,
-    reader: RepositoryRunProgressReader,
-    after_sequence: int,
-    binding: SessionBinding,
-) -> None:
-    """Join the database poller when either peer or producer closes."""
+async def _until_either_side_ends(websocket: WebSocket, events: Coroutine[Any, Any, None]) -> None:
+    """Send the events of a run until they end or the browser does.
+
+    A stop of the server closes every socket and then waits for its handler.
+    One that only sends would notice neither before the run's next event.
+    """
 
     async def watch_disconnect() -> None:
         while True:
@@ -2298,17 +2138,15 @@ async def _stream_durable_run_progress(
                 return
 
     disconnect = asyncio.create_task(watch_disconnect(), name="run-progress-disconnect")
-    poller = asyncio.create_task(
-        _poll_durable_run_progress(websocket, run_id, user, service, reader, after_sequence, binding), name="run-progress-poll"
-    )
+    sender = asyncio.create_task(events, name="run-progress-events")
     try:
-        done, _ = await asyncio.wait((disconnect, poller), return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait((disconnect, sender), return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:
         disconnect.cancel()
-        poller.cancel()
-        await asyncio.gather(disconnect, poller, return_exceptions=True)
+        sender.cancel()
+        await asyncio.gather(disconnect, sender, return_exceptions=True)
 
 
 async def _close_stream_of_damaged_run(websocket: WebSocket, run_id: str, *, phase: str, damage: DamagedRunRecordError) -> None:
@@ -2320,6 +2158,191 @@ async def _close_stream_of_damaged_run(websocket: WebSocket, run_id: str, *, pha
         slog.error("websocket_run_status_integrity_error", run_id=run_id, phase=phase, exc_class=type(damage).__name__)
     finally:
         await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run record failed integrity validation")
+
+
+async def _say_whether_it_waits(websocket: WebSocket, run_id: str, said: datetime | None) -> datetime | None:
+    """Tell the listener when the run begins or ends to wait for the audit database. Return what the listener now knows."""
+    since: datetime | None = await run_sync_in_worker(websocket.app.state.audit_waits.since, run_id)
+    if since != said:
+        await websocket.send_json(RunWaitingFrame(run_id=run_id, since=since).model_dump(mode="json"))
+    return since
+
+
+async def _relay_live_run_progress(
+    websocket: WebSocket,
+    run_id: str,
+    user: UserIdentity,
+    service: ExecutionService,
+    reader: RepositoryRunProgressReader,
+    broadcaster: ProgressBroadcaster,
+    after_sequence: int,
+    binding: SessionBinding,
+) -> None:
+    """Send the present state of a run of this process, then its events as they happen."""
+    # Subscribe BEFORE checking terminal status to close the race
+    # window where a run finishes between get_status() and subscribe().
+    # If subscribed first, any terminal event broadcast during the check
+    # lands in the queue and won't be lost.
+    queue = broadcaster.subscribe(run_id)
+    try:
+        # Seed: if the run already reached a terminal state before the
+        # client connected (short runs, page refresh), send the terminal
+        # status immediately and close.
+        try:
+            current_snapshot = await _load_run_status_snapshot_with_accounting(UUID(run_id), app=websocket.app, service=service)
+        except _RunStatusNotFoundError:
+            await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
+            return
+        except DamagedRunRecordError as damage:
+            await _close_stream_of_damaged_run(websocket, run_id, phase="seed", damage=damage)
+            return
+        except (ValueError, _RunStatusIntegrityError) as integrity_exc:
+            # Tier-1 accounting projection failed integrity validation on
+            # the seed snapshot. The close frame is the routed outcome for
+            # the external client, but the operator needs the detail to
+            # diagnose the divergence — Landscape carries the run audit,
+            # not this projection failure, so slog is the only channel
+            # (the logging-telemetry-policy skill §Logging Policy:
+            # audit-system failure).
+            try:
+                slog.error(
+                    "websocket_run_status_integrity_error",
+                    run_id=run_id,
+                    phase="seed",
+                    exc_class=type(integrity_exc).__name__,
+                )
+            finally:
+                try:
+                    await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation")
+                finally:
+                    raise integrity_exc
+        current = current_snapshot.response
+        max_replayed_sequence = after_sequence
+        replayed_terminal = False
+        stored = await run_sync_in_worker(reader.read_newest, identity_id=user.user_id, run_id=UUID(run_id), after_sequence=after_sequence)
+        if stored is None:
+            await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
+            return
+        for persisted in stored:
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            replay_event = _run_event_from_record(persisted)
+            await websocket.send_json(replay_event.model_dump(mode="json"))
+            max_replayed_sequence = persisted.sequence
+            if replay_event.event_type in ("completed", "cancelled", "failed"):
+                replayed_terminal = True
+        if replayed_terminal:
+            await websocket.close(code=RunStreamCloseCode.NORMAL)
+            return
+        if current.status in RUN_STATUS_TERMINAL_VALUES:
+            event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            await websocket.send_json(event.model_dump(mode="json"))
+            await websocket.close(code=RunStreamCloseCode.NORMAL)
+            return
+        waiting_since: datetime | None = None
+        while True:
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=1.0)
+            except TimeoutError:
+                # Idle timeout — a terminal broadcast may have been missed.
+                # Re-check authoritative run status instead of sending an
+                # ad-hoc payload outside the RunEvent contract.
+                try:
+                    try:
+                        current_snapshot = await _load_run_status_snapshot_with_accounting(UUID(run_id), app=websocket.app, service=service)
+                    except _RunStatusNotFoundError as vanished_exc:
+                        # Tier-1 referential corruption, NOT the seed path's
+                        # client-facing not-found. The seed snapshot proved
+                        # this run row existed, and no ELSPETH writer deletes
+                        # a ``runs`` row: ``decide_and_soft_archive`` physically
+                        # deletes only a session with NO durable history and
+                        # soft-archives one that has a run, and run admission
+                        # shares the per-session ARCHIVE fence, so the
+                        # ``runs.session_id`` cascade never fires for an
+                        # existing run. A row that vanished mid-stream is
+                        # an invariant breach, reclassified here so the
+                        # integrity arm below records it, closes 1011 and
+                        # re-raises; closing 4004 would launder corruption
+                        # into a benign client answer.
+                        raise _RunStatusIntegrityError(
+                            f"Run {run_id} row vanished after the seed snapshot proved it existed"
+                        ) from vanished_exc
+                except DamagedRunRecordError as damage:
+                    await _close_stream_of_damaged_run(websocket, run_id, phase="idle_recheck", damage=damage)
+                    return
+                except (ValueError, _RunStatusIntegrityError) as integrity_exc:
+                    # Same Tier-1 integrity failure handling as the seed
+                    # path, on the idle-timeout recheck. Record the detail
+                    # before signalling internal-error close (see seed
+                    # handler above for the logging-channel rationale).
+                    try:
+                        slog.error(
+                            "websocket_run_status_integrity_error",
+                            run_id=run_id,
+                            phase="idle_recheck",
+                            exc_class=type(integrity_exc).__name__,
+                        )
+                    finally:
+                        try:
+                            await websocket.close(
+                                code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation"
+                            )
+                        finally:
+                            raise integrity_exc
+                current = current_snapshot.response
+                if current.status in RUN_STATUS_TERMINAL_VALUES:
+                    terminal_event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
+                    if not await _run_stream_authorized(websocket, user, binding):
+                        await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                        return
+                    await websocket.send_json(terminal_event.model_dump(mode="json"))
+                    await websocket.close(code=RunStreamCloseCode.NORMAL)
+                    break
+                continue
+            if event.event_sequence is not None and event.event_sequence <= max_replayed_sequence:
+                continue
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            await websocket.send_json(event.model_dump(mode="json"))
+            if event.event_sequence is not None:
+                max_replayed_sequence = event.event_sequence
+            # "error" events are non-terminal (per-row exceptions).
+            # "completed", "cancelled", and "failed" are terminal.
+            if event.event_type in ("completed", "cancelled", "failed"):
+                await websocket.close(code=RunStreamCloseCode.NORMAL)
+                break
+    except WebSocketDisconnect:
+        pass  # Client disconnected — fall through to finally
+    except InvalidRunEventCursorError:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+    except (ConnectionError, OSError) as exc:
+        # Not split into BACKEND_UNAVAILABLE. This arm cannot see a backend
+        # outage: the only database read in the loop above is
+        # `_load_run_status_snapshot_with_accounting`, which raises
+        # SQLAlchemyError and so escapes past here entirely. What lands
+        # here is `send_json` to a socket the client has already dropped,
+        # which is why the close below is itself wrapped -- there is
+        # usually no longer a peer to receive any code at all.
+        slog.error(
+            "websocket_handler_error",
+            run_id=run_id,
+            error=str(exc),
+        )
+        try:
+            await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Internal server error")
+        except (WebSocketDisconnect, ConnectionError, OSError) as close_err:
+            slog.error("websocket_close_failed", run_id=run_id, error=str(close_err))
+    finally:
+        broadcaster.unsubscribe(run_id, queue)
 
 
 async def _poll_durable_run_progress(
@@ -2340,14 +2363,16 @@ async def _poll_durable_run_progress(
         await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
         return
 
+    # A new listener gets the present state, and after that every event.
+    read = reader.read_newest
+    waiting_since: datetime | None = None
     try:
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
                 await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
                 return
-            records = await run_sync_in_worker(
-                reader.read_after, identity_id=user.user_id, run_id=parsed_run_id, after_sequence=after_sequence
-            )
+            records = await run_sync_in_worker(read, identity_id=user.user_id, run_id=parsed_run_id, after_sequence=after_sequence)
+            read = reader.read_after
             if records is None:
                 await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
                 return
@@ -2386,6 +2411,7 @@ async def _poll_durable_run_progress(
                 await websocket.send_json(terminal.model_dump(mode="json"))
                 await websocket.close(code=RunStreamCloseCode.NORMAL)
                 return
+            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
             await asyncio.sleep(0.25)
     except WebSocketDisconnect:
         return

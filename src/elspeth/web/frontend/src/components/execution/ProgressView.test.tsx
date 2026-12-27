@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProgressView } from "./ProgressView";
 import { useWebSocket } from "@/hooks/useWebSocket";
@@ -508,6 +508,38 @@ describe("ProgressView", () => {
 
     expect(screen.getByText("Live progress connection ended. Checking run status...")).toBeInTheDocument();
     expect(screen.queryByText(/Reconnecting/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [undefined, /^Waiting for the audit database since \S.*\. Another program or run is using it\. The pipeline goes on by itself when it is free\.$/],
+    [true, /^The cancel takes effect when the audit database is free\. The run has been waiting for it since \S.*, because another program or run is using it\.$/],
+  ])("says why nothing moves while the run waits for the audit database (cancel requested: %s)", (cancel_requested, text) => {
+    mountProgress({ status: "running", cancel_requested });
+    expect(screen.queryByText(/audit database/)).not.toBeInTheDocument();
+    act(() => useExecutionStore.setState({ auditWaitSince: new Date().toISOString() }));
+    expect(screen.getByText(text)).toBeInTheDocument();
+    act(() => useExecutionStore.setState({ auditWaitSince: null }));
+    expect(screen.queryByText(/audit database/)).not.toBeInTheDocument();
+  });
+
+  it("gives the day of a wait that did not begin today", () => {
+    useExecutionStore.setState({ auditWaitSince: new Date(2026, 2, 4, 14, 32).toISOString() });
+    mountProgress({ status: "pending" });
+    expect(screen.getByText(/since .*4.*32/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["the connection is lost", { status: "running" }, true],
+    ["the run has ended", { status: "completed" }, false],
+  ])("says nothing about the audit database when %s", (_case, progress, wsDisconnected) => {
+    useExecutionStore.setState({ auditWaitSince: new Date().toISOString() });
+    (useWebSocket as ReturnType<typeof vi.fn>).mockReturnValue({
+      activeRunId: "run-1",
+      wsDisconnected,
+      progress: progressFixture(progress),
+    });
+    render(<ProgressView />);
+    expect(screen.queryByText(/audit database/)).not.toBeInTheDocument();
   });
 
   it("hides the disconnect banner entirely once the run is terminal", () => {

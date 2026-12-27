@@ -66,6 +66,41 @@ sites:
     It rejects effective settings changes beyond run_mode, replay_from and the deliberate serial worker
     invocation. Composer YAML has no run_mode or replay_from surface and supplies no archive; these are
     run invocation concerns explicitly refused by yaml_importer and the web runtime loader.
+- key: 5076010af9143d9f
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: FileNotFoundError
+  message: 'Config file not found: {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: The file and variable part of load_settings, the CLI loader. Composer Stage 2 uses load_settings_from_yaml_string
+    and never touches a config path.
+- key: d78a6e11a862677c
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: 'Configuration file {} must be a YAML mapping (key: value), not {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read as the entry above; the composer path never reads a settings file.
+- key: 3d22c5f419677ea7
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: 'Unknown configuration keys in {}: {}. Check for typos. Valid top-level keys: {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read; the unknown-key check reads the YAML file from disk, which the composer
+    path never provides.
+- key: 4cfdf5299c4c371a
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: '{}: the key in line {} stands twice in its section; rename or remove one of them'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read. A composer draft holds its sections as mappings, in which a key cannot
+    stand twice, and its YAML import refuses such a text before a draft exists.
 - key: a307f6121d0b2460
   path: src/elspeth/config_loading.py
   qualname: _refuse_two_variables_for_one_setting
@@ -73,8 +108,9 @@ sites:
   message: The environment variables {} and {} name the same setting; remove one of them
   ordinal: 0
   disposition: not_authorable
-  note: load_settings is the CLI file loader and the only caller. The composer path reads no ELSPETH_
-    variables (load_settings_from_config_dict and load_settings_from_yaml_string skip Dynaconf).
+  note: The file and variable part of load_settings and load_store_settings, the CLI loaders, is the only
+    caller. The composer path reads no ELSPETH_ variables (load_settings_from_config_dict and load_settings_from_yaml_string
+    skip Dynaconf).
 - key: fe6f2834f0f46258
   path: src/elspeth/config_loading.py
   qualname: _reject_sensitive_plugin_env_placeholders_before_expansion
@@ -158,23 +194,6 @@ sites:
   note: This YAML-string loader requires a supplied PowerAutomateArchive and is a nonlive invocation path.
     Composer authoring uses load_settings_from_yaml_string without an archive and generate_yaml always
     serializes a mapping; it cannot select this entry point or supply a non-mapping generated document.
-- key: d4c584dc8e39ee9b
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: FileNotFoundError
-  message: 'Config file not found: {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: load_settings is the Dynaconf/file CLI loader. Composer Stage 2 uses load_settings_from_yaml_string
-    (validation.py:222) and never touches a config path.
-- key: 16b3eec7848c2216
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: ValueError
-  message: 'Configuration file {} must be a YAML mapping (key: value), not {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: Same CLI-only file loader (config.py:2908); the composer path never reads a settings file (validation.py:221-223).
 - key: bfc5095fd105e6bd
   path: src/elspeth/config_loading.py
   qualname: load_settings
@@ -184,24 +203,6 @@ sites:
   disposition: not_authorable
   note: load_settings is the CLI file loader. The rejected Power Automate replay or verify invocation
     requires archived evidence; composer authoring neither loads a file nor emits run_mode or replay_from.
-- key: 82c333f93d15d482
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: ValueError
-  message: 'Unknown configuration keys in {}: {}. Check for typos. Valid top-level keys: {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: Same CLI-only file loader (config.py:2912); the unknown-key check reads the YAML file from disk,
-    which the composer path never provides (validation.py:221-223).
-- key: 3c6324b2a507c9c7
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: ValueError
-  message: '{}: the key in line {} stands twice in its section; rename or remove one of them'
-  ordinal: 0
-  disposition: not_authorable
-  note: load_settings is the CLI file loader. A composer draft holds its sections as mappings, in which
-    a key cannot stand twice, and its YAML import refuses such a text before a draft exists.
 - key: 76fae481860b23b9
   path: src/elspeth/config_loading.py
   qualname: load_settings_from_config_dict
@@ -1966,6 +1967,17 @@ sites:
     Probed: Stage 1 is_valid=True, Stage 2 (validate_pipeline_for_trained_operator) raises ValueError
     "YAML parse failed: ComposerError". Stage 1 bounds no options nesting depth. elspeth-2ed41f0a4a census
     2026-08-17.'
+- key: cb8a0eafc1ec1c26
+  path: src/elspeth/core/config.py
+  qualname: _clean_web_address_for_audit
+  exception: SecretFingerprintError
+  message: The option '{}' of plugin '{}' has a part that can be a credential, but ELSPETH_FINGERPRINT_KEY
+    is not set. Either set the environment variable or use ELSPETH_A
+  ordinal: 0
+  disposition: structural
+  note: The raise needs a server without ELSPETH_FINGERPRINT_KEY and without ELSPETH_ALLOW_RAW_SECRETS=true,
+    as at _fingerprint_process_value. It depends on the server environment, not on the authored shape,
+    and no authoring check can observe that environment.
 - key: df03266db0be88a1
   path: src/elspeth/core/config.py
   qualname: _expand_env_string.replacer
@@ -3022,6 +3034,19 @@ sites:
   note: FrameworkBugError at builder.py:258 — every producer node is given an output_schema_config at
     add_node time (sources/transforms/aggregations from config, gates and coalesce via _assign_schema).
     A None here is a builder defect, not authored input.
+- key: 0c5f4f3fce87b35c
+  path: src/elspeth/core/dag/builder.py
+  qualname: build_execution_graph.node_id
+  exception: GraphValidationError
+  message: <call:str>
+  ordinal: 0
+  disposition: unmirrored
+  note: 'elspeth-96e2dd023f (parity residue ticket). The collision of X and X_fingerprint in a nested
+    option, raised by _recurse, now also stops the graph build and names the component. Measured 2026-12-27
+    with an llm lookup that holds both names: Stage 1 accepts the draft, the web validation refuses it
+    at graph_structure for that node, and the same lookup without the second name passes. That is Stage
+    2 coverage, not a mirror. One Stage 1 check of nested option names closes this entry and the one of
+    _recurse.'
 - key: 142f133d74e795e8
   path: src/elspeth/core/dag/builder.py
   qualname: build_execution_graph.node_id

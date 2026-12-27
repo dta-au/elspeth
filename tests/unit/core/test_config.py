@@ -2058,10 +2058,12 @@ class TestLoadSettingsYamlDocumentShape:
 
     @pytest.mark.parametrize("doc", ["false\n", "0\n", "[]\n"])
     def test_falsy_non_mapping_yaml_file_rejected(self, tmp_path: Path, doc: str) -> None:
-        from elspeth.config_loading import load_settings
+        from elspeth.config_loading import _merge_file_and_variables, load_settings
 
         config_file = tmp_path / "settings.yaml"
         config_file.write_text(doc)
+        with pytest.raises(ValueError, match="must be a YAML mapping"):
+            _merge_file_and_variables(config_file)
         with pytest.raises(ValueError, match="must be a YAML mapping"):
             load_settings(config_file)
 

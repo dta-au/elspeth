@@ -3061,6 +3061,20 @@ table. For `bad_port`, check that the port is a number.
   `file:` path with `uri=true`, such as
   `sqlite:///file:out.db?uri=true&cache=shared`.
 
+While a run uses a PostgreSQL audit database, its sessions have the
+`application_name` `elspeth:<run id>:<process>`. The last part is eight
+hexadecimal digits that differ between the processes of a run, for example
+between `elspeth run` and an `elspeth join`. A run ID longer than 46
+characters, or with characters other than letters, digits, `.`, `_` and `-`,
+is given by its beginning and a short digest. The name replaces an
+`application_name` in the URL. Find the sessions of a run with
+`SELECT * FROM pg_stat_activity WHERE application_name LIKE 'elspeth:<run id>:%'`.
+ELSPETH uses the name to say that a run waits for a lock, and to end the wait
+of a run that you stop. It looks for such waits over one connection of its
+own, beside those that the run uses. Behind a connection proxy that does not pass the name
+on, nothing is said of such a wait, and a second Ctrl-C takes effect only when
+the lock is released.
+
 Audit records derive the URL from the driver's connection arguments. They
 omit passwords and retain only public parameters. PostgreSQL uses libpq's
 public connection keywords. SQLite records URI parameters such as `mode`

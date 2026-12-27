@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -15,12 +17,13 @@ import pytest
 import structlog
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import create_engine, delete, insert, text
 from starlette.websockets import WebSocketDisconnect
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.unit.web.execution.test_websocket import FakeBroadcaster, FakeSettings
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.landscape.server_lock_waits import let_a_run_name_its_sessions, name_sessions
 from elspeth.web.auth.models import IdentityClaims, UserIdentity
 from elspeth.web.auth.session_token import SessionTokenIssuer
 from elspeth.web.auth.sso import SsoAuthProvider
@@ -29,6 +32,7 @@ from elspeth.web.coordination.approval_lifecycle_authority import RepositoryAppr
 from elspeth.web.coordination.auth_session_authority import RepositoryAuthSessionAuthority
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
+from elspeth.web.execution.audit_waits import AuditWaits
 from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.execution.schemas import FailedData, ProgressData, RunAccounting, RunStatusResponse
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
@@ -195,6 +199,7 @@ def _websocket_route_process(url: str, identity_id: str, run_id: str, pipe: Conn
         broadcaster = FakeBroadcaster()
         app = FastAPI()
         app.state.run_progress_reader = RepositoryRunProgressReader(engine)
+        app.state.audit_waits = AuditWaits(url)
         app.state.broadcaster = broadcaster
         app.state.execution_service = _RouteStatusService(pipe)
         app.state.session_service = SessionServiceImpl(
@@ -444,3 +449,105 @@ def test_websocket_route_streams_peer_commit_without_local_broadcast(
                 assert _receive(read) == ("closed", 4001, 1)
             reader.join(30)
             assert reader.exitcode == 0
+
+
+def test_a_page_served_by_another_process_gets_the_present_state_and_since_when_the_run_waits(
+    external_deployment_postgres_url: str, progress_identity: tuple[str, str]
+) -> None:
+    url = external_deployment_postgres_url
+    lock = text("SELECT pg_advisory_xact_lock(149)")
+    audit, other = create_engine(url), create_engine(url)
+    let_a_run_name_its_sessions(audit)
+
+    def wait_for_the_lock() -> None:
+        with audit.begin() as conn:
+            conn.execute(lock)
+
+    waiter = threading.Thread(target=wait_for_the_lock)
+    try:
+        with _process(_writer_process, (url, progress_identity[0])) as (_writer, write):
+            run_id, _session_id = _receive(write)
+            for sequence in range(1, 5):
+                write.send("progress")
+                assert _receive(write) == sequence
+            name_sessions(audit, run_id)
+            with other.begin() as held:
+                held.execute(lock)
+                began = datetime.now(UTC)
+                waiter.start()
+                with _process(_websocket_route_process, (url, progress_identity[0], run_id)) as (_reader, read):
+                    assert [_receive(read)["event_sequence"] for _ in range(2)] == [3, 4]
+                    assert _receive(read) == "empty-poll-completed"
+                    told = _receive(read)
+                    assert (told["run_id"], told["event_type"]) == (run_id, "waiting")
+                    assert abs((datetime.fromisoformat(told["since"]) - began).total_seconds()) < 2
+                    held.rollback()
+                    assert _receive(read) == {"run_id": run_id, "event_type": "waiting", "since": None}
+                    waiter.join(10)
+                    write.send("failed")
+                    assert _receive(write) == 5
+                    assert _receive(read)["event_type"] == "failed"
+    finally:
+        other.dispose()
+        waiter.join(10)
+        audit.dispose()
+
+
+def test_a_listener_reads_the_same_after_1000_stored_events_as_after_10(
+    external_deployment_postgres_url: str, progress_identity: tuple[str, str]
+) -> None:
+    """Both its first read, which gives the present state, and each later look for something new."""
+    identity_id, _subject = progress_identity
+    engine = create_session_engine(external_deployment_postgres_url)
+    service = SessionServiceImpl(
+        engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test.pg-progress"), owner_instance_id=f"progress-{uuid4()}"
+    )
+
+    def entries_read() -> int:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT pg_stat_clear_snapshot()"))
+            return conn.execute(
+                text(
+                    "SELECT (SELECT sum(idx_tup_read) FROM pg_stat_user_indexes WHERE relname = 'run_events')"
+                    " + (SELECT seq_tup_read FROM pg_stat_user_tables WHERE relname = 'run_events')"
+                )
+            ).scalar_one()
+
+    try:
+        run, _context = asyncio.run(_seed_run(service, identity_id))
+        costs: dict[int, int] = {}
+        have = 0
+        for stored in (10, 1000):
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(run_events_table),
+                    [
+                        {
+                            "id": str(uuid4()),
+                            "run_id": str(run.id),
+                            "sequence": sequence,
+                            "timestamp": datetime.now(UTC),
+                            "event_type": "progress",
+                            "data": _event_data("progress"),
+                        }
+                        for sequence in range(have + 1, stored + 1)
+                    ],
+                )
+            have = stored
+            # A short table is read as a whole otherwise. A backend that ends has reported what it read.
+            listener = create_engine(external_deployment_postgres_url, connect_args={"options": "-c enable_seqscan=off"})
+            engine.dispose()
+            before = entries_read()
+            reader = RepositoryRunProgressReader(listener)
+            newest = reader.read_newest(identity_id=identity_id, run_id=run.id, after_sequence=0)
+            assert newest is not None
+            assert [record.sequence for record in newest] == [stored - 1, stored]
+            assert reader.read_after(identity_id=identity_id, run_id=run.id, after_sequence=stored) == ()
+            listener.dispose()
+            deadline = time.monotonic() + 10
+            while (read := entries_read() - before) == 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            costs[stored] = read
+        assert 0 < costs[1000] == costs[10] < 10
+    finally:
+        engine.dispose()

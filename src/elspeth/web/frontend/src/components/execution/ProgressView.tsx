@@ -27,6 +27,23 @@ import {
 } from "./runTerminalPhrases";
 import { isTerminalRunStatus, type RunAccounting, type RunProgress } from "@/types/index";
 
+const WAIT_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const WAIT_DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+function auditWaitNotice(since: string, cancelRequested: boolean): string {
+  const start = new Date(since);
+  const today = start.toDateString() === new Date().toDateString();
+  const time = (today ? WAIT_TIME_FORMATTER : WAIT_DATE_TIME_FORMATTER).format(start);
+  return cancelRequested
+    ? `The cancel takes effect when the audit database is free. The run has been waiting for it since ${time}, because another program or run is using it.`
+    : `Waiting for the audit database since ${time}. Another program or run is using it. The pipeline goes on by itself when it is free.`;
+}
+
 function formattedCount(value: number): string {
   return value.toLocaleString();
 }
@@ -124,6 +141,7 @@ function ProgressAccountingDetails({
 export function ProgressView() {
   const { progress, wsDisconnected, activeRunId } = useWebSocket();
   const wsStreamEnded = useExecutionStore((s) => s.wsStreamEnded);
+  const auditWaitSince = useExecutionStore((s) => s.auditWaitSince);
   const cancel = useExecutionStore((s) => s.cancel);
   const runs = useExecutionStore((s) => s.runs);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
@@ -176,6 +194,13 @@ export function ProgressView() {
           {wsStreamEnded
             ? "Live progress connection ended. Checking run status..."
             : "Live progress connection lost. Reconnecting..."}
+        </div>
+      )}
+
+      {/* Why nothing moves. While the connection is lost nobody knows, so only the banner above speaks. */}
+      {auditWaitSince !== null && !wsDisconnected && !isTerminal && (
+        <div role="status" className="progress-ws-banner">
+          {auditWaitNotice(auditWaitSince, cancelRequested)}
         </div>
       )}
 

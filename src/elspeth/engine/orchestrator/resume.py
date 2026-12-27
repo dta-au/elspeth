@@ -117,7 +117,7 @@ from elspeth.engine.orchestrator.outcomes import (
     handle_row_union_timeouts,
 )
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
-from elspeth.engine.orchestrator.run_finalization import RunFinalization
+from elspeth.engine.orchestrator.run_finalization import RunFinalization, cleanup_after_the_end
 from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 from elspeth.engine.orchestrator.run_state import (
     GraphArtifacts,
@@ -432,9 +432,8 @@ def _resume_failure_result_from_baseline(
     """Build the FAILED resume's live result from pre-resume audit + resume-local partials.
 
     The FAILED ceremony reads only ``rows_processed`` from this result; its
-    outcome counts come from the audit after the FAILED stamp. The sum can
-    over-count rows processed when the resume re-drives work for a row the
-    baseline already counted (e.g. a fork parent's children).
+    outcome counts come from the audit after the FAILED stamp. The processing
+    loop limits the partial count to the ingested rows left after the baseline.
 
     ``None`` when the baseline read degraded: the resume-local partial alone is
     not a cumulative count, so the ceremony gets no live result and its summary
@@ -923,7 +922,8 @@ class ResumeCoordinator:
         # Delete checkpoints on successful completion. LEADER WORK: the
         # delete is epoch-fenced (ADR-030 §C.4 row 5) and must run BEFORE
         # the seat release vacates the fence's CAS target.
-        self._checkpoints.delete_checkpoints(coordination_token=coordination_token)
+        with cleanup_after_the_end(run_id):
+            self._checkpoints.delete_checkpoints(coordination_token=coordination_token)
 
         # ADR-030 §A.3: stop the heartbeat thread BEFORE releasing the
         # seat — the thread must not beat the seat after it is vacated.
@@ -1173,7 +1173,9 @@ class ResumeCoordinator:
             caller_authority.check()
 
         # The same wait policy as a fresh run, from the takeover on.
-        lock_waits = RunLockWaits(self._db.engine, stop=shutdown_event, check_authority=check_authority_while_waiting)
+        lock_waits = RunLockWaits(
+            self._db.engine, run_id=resume_point.checkpoint.run_id, stop=shutdown_event, check_authority=check_authority_while_waiting
+        )
         lock_waits.start()
         try:
             state = self.reconstruct_resume_state(
@@ -1210,6 +1212,8 @@ class ResumeCoordinator:
         resume_failure_counter_baseline: ExecutionCounters | None = None
         prior_follower_results: Counter[FollowerResultFact] = Counter()
         trace_stack = ExitStack()
+        # As in a fresh run: one rule for a stop, until the last write.
+        until_the_last_write = ExitStack()
         try:
             if isinstance(payload_store, FilesystemPayloadStore):
                 active = factory.payload_store
@@ -1235,7 +1239,7 @@ class ResumeCoordinator:
             prior_follower_results.update(factory.scheduler.reads.follower_results(run_id=run_id))
             # The token reaches each fenced collaborator by value (ADR-048 §3).
             resume_checkpoint_id = resume_point.checkpoint.checkpoint_id
-            shutdown_ctx = stop_signal_context(shutdown_event, stop_cause)
+            shutdown_ctx = stop_signal_context(shutdown_event, stop_cause, ends_waits=lock_waits.second_signal)
 
             durable_run = factory.run_lifecycle.get_run(run_id)
             if durable_run is None:
@@ -1311,6 +1315,10 @@ class ResumeCoordinator:
             has_owed_group_work = bool(
                 pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss or has_owed_group_failure
             )
+            active_event, active_cause = until_the_last_write.enter_context(shutdown_ctx)
+            until_the_last_write.enter_context(
+                lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits, tells=shutdown_event is None)
+            )
             if state.has_restored_barrier_work or has_active_scheduler_work or has_owed_group_work or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
             else:
@@ -1337,35 +1345,35 @@ class ResumeCoordinator:
                     duration_seconds=0.0,
                 )
 
-            with shutdown_ctx as (active_event, active_cause), lock_waits.stopped_by(active_event, ends_waits=stop_ends_waits):
-                check_combined_coordination_latch()
-                # F1: bundle the journal-restore inputs (checkpoint scalars +
-                # batch remap) for the processor's construction-time restore
-                # sweep (BarrierRecoveryCoordinator.restore_from_journal).
-                barrier_restore = BarrierJournalRestoreContext(
-                    resume_checkpoint_id=resume_checkpoint_id,
-                    barrier_scalars=resume_point.barrier_scalars,
-                    batch_id_remap=state.batch_id_remap,
-                )
-                # Return value (the loop's resume-local counters) is deliberately
-                # unused: finalization derives everything from the audit trail
-                # below (single bookkeeper, elspeth-7294de558e).
-                self.process_resumed_rows(
-                    factory=factory,
-                    run_id=run_id,
-                    config=config,
-                    graph=graph,
-                    barrier_restore=barrier_restore,
-                    settings=settings,
-                    payload_store=payload_store,
-                    shutdown_event=active_event,
-                    coordination_token=coordination_token,
-                    answered_beats=answered_beats,
-                    check_coordination_latch=check_combined_coordination_latch,
-                    stop_cause=active_cause,
-                    source_snapshot_rows=snapshot_rows,
-                    next_ingest_sequence=next_ingest_sequence,
-                )
+            check_combined_coordination_latch()
+            # F1: bundle the journal-restore inputs (checkpoint scalars +
+            # batch remap) for the processor's construction-time restore
+            # sweep (BarrierRecoveryCoordinator.restore_from_journal).
+            barrier_restore = BarrierJournalRestoreContext(
+                resume_checkpoint_id=resume_checkpoint_id,
+                barrier_scalars=resume_point.barrier_scalars,
+                batch_id_remap=state.batch_id_remap,
+            )
+            # Return value (the loop's resume-local counters) is deliberately
+            # unused: finalization derives everything from the audit trail
+            # below (single bookkeeper, elspeth-7294de558e).
+            self.process_resumed_rows(
+                factory=factory,
+                run_id=run_id,
+                config=config,
+                graph=graph,
+                barrier_restore=barrier_restore,
+                settings=settings,
+                payload_store=payload_store,
+                shutdown_event=active_event,
+                coordination_token=coordination_token,
+                answered_beats=answered_beats,
+                check_coordination_latch=check_combined_coordination_latch,
+                stop_cause=active_cause,
+                source_snapshot_rows=snapshot_rows,
+                next_ingest_sequence=next_ingest_sequence,
+                baseline_rows_processed=None if resume_failure_counter_baseline is None else resume_failure_counter_baseline.rows_processed,
+            )
 
             check_combined_coordination_latch()
             # 6. Complete the run with reproducibility grade
@@ -1418,10 +1426,13 @@ class ResumeCoordinator:
                 duration_seconds=time.perf_counter() - resume_start_time,
             )
         except BaseException as caught:
-            lock_waits.limit()
             exc = interrupted_run(run_id) if isinstance(caught, LockWaitStopped) else caught
-            with best_effort("Stop resume heartbeat during failure", run_id=run_id):
-                finalization.stop_heartbeat(_heartbeat)
+            if not isinstance(exc, GracefulShutdownError):
+                # A failure is recorded with ordinary limits.
+                until_the_last_write.close()
+                lock_waits.limit()
+                with best_effort("Stop resume heartbeat during failure", run_id=run_id):
+                    finalization.stop_heartbeat(_heartbeat)
             pending = exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc
             caller_authority.raise_on_loss(pending)
             if finalization.status is RunStatus.RUNNING:
@@ -1439,7 +1450,7 @@ class ResumeCoordinator:
                 )
             if finalization.status is RunStatus.RUNNING and not left_for_successor:
                 if isinstance(exc, GracefulShutdownError):
-                    with best_effort("Interrupted ceremony on resume", run_id=run_id):
+                    with finalization.may_be_left_open(run_id), best_effort("Interrupted ceremony on resume", run_id=run_id):
                         self._ceremony.emit_interrupted_ceremony(
                             run_id,
                             factory,
@@ -1466,11 +1477,12 @@ class ResumeCoordinator:
                         )
             if isinstance(exc, _RunFailedWithPartialResultError):
                 raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
+            if finalization.left_open_by is not None:
+                raise exc from finalization.left_open_by
             if exc is not caught:
                 raise exc from caught
             raise
         finally:
-            lock_waits.end()
             try:
                 with best_effort("Stop resume heartbeat during cleanup", run_id=run_id):
                     finalization.stop_heartbeat(_heartbeat)
@@ -1482,12 +1494,16 @@ class ResumeCoordinator:
                 )
             finally:
                 try:
-                    self._ceremony.safe_flush_telemetry()
+                    until_the_last_write.close()
                 finally:
+                    lock_waits.end()
                     try:
-                        trace_stack.close()
+                        self._ceremony.safe_flush_telemetry()
                     finally:
-                        finalization.check_final_heartbeat(_heartbeat)
+                        try:
+                            trace_stack.close()
+                        finally:
+                            finalization.check_final_heartbeat(_heartbeat)
 
     def process_resumed_rows(
         self,
@@ -1506,6 +1522,7 @@ class ResumeCoordinator:
         stop_cause: Callable[[], StopCause] | None,
         source_snapshot_rows: tuple[tuple[str, NodeID, int, SourceRow], ...] = (),
         next_ingest_sequence: int = 0,
+        baseline_rows_processed: int | None = None,
     ) -> RunResult:
         """Re-drive a resumed run's durable scheduler work and restored barriers.
 
@@ -1749,12 +1766,16 @@ class ResumeCoordinator:
                 stopped = interrupted_run(run_id, loop_ctx.counters)
                 cleanup_pending_exc = stopped
                 raise stopped from exc
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt) as exc:
+                if baseline_rows_processed is not None:
+                    # A recovered child can share a row with an already counted fork parent.
+                    # The zero-based ingest sequence advances only for new source rows.
+                    loop_ctx.counters.rows_processed = min(loop_ctx.counters.rows_processed, next_ingest_sequence - baseline_rows_processed)
                 outgoing_exc = _RunFailedWithPartialResultError(
                     original_error=exc,
                     partial_result=loop_ctx.counters.to_run_result(run_id, status=RunStatus.FAILED),
                 )
-                cleanup_pending_exc = outgoing_exc
+                cleanup_pending_exc = outgoing_exc if isinstance(exc, Exception) else exc
                 raise outgoing_exc from exc
             except BaseException as exc:
                 cleanup_pending_exc = exc

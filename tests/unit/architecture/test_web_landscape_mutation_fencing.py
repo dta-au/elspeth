@@ -6446,8 +6446,9 @@ def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     # wait: a best-effort event never waits as long as an ordinary write. Same engine.
     # Its handler also takes SQLiteBeginBusy, a refused BEGIN on SQLCipher, as the declared
     # lost result. The transaction and the event it writes are unchanged.
+    # A wait for a held lock that the stop of the run ended is one more declared lost result.
     if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
-        "774b84eb59bca751896f4fc25720ff74d0aa99c64fca51de331322ee50be0b1d"
+        "7bf7e0b641ed084d57d261e97bf4b30fd635d2032b8230b157c72baf14b2b71d"
     ):
         return False
     resolver = _resolver_for_unit(owner)
@@ -6825,7 +6826,7 @@ _reserve_CANCEL_ROUTE_SHA256 = "d765fb0354e409b65dd6214f176c45b2015431ed11def9b3
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "e55e114c8686f3002d8f3dac3ad102e1dd0b302d3634392a2bb9418bfbda9555",
-    "src/elspeth/web/sessions/composer_async_worker.py": "f9df82606e0046c73cff90bb4f43c5b09df2c6bc430239f693a3043556182db9",
+    "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
 
@@ -11992,7 +11993,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
             # writer is asked for its file before a publication; the owner's transaction asks the ledger.
             # The checks that write nothing go through one repeated transaction.
-            "09cc35ab8e64af311efb4267d9fd85e07bdef510537841c675c1195398897ac1",
+            "feca231338ec101f8fc6fd83ae6529c2b6f9b97b3109f7682aabb54829b2fb64",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -12013,7 +12014,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "src/elspeth/web/execution/service.py",
             # Reviewed: the wait policy around the staging above. It hands on no store and no callback but the lease's guard.
             "_waits_of_a_start",
-            "66dc72942cd5d9fe4d636cfda672f7e39c7ad59cedb06048d8dcfefeacac07cd",
+            # It names the run, so that its sessions can be told from others in the server.
+            "e1e3a30493cae948696c44fb5164b22cb4de700410d60d4c529cef4a3c0c544d",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
@@ -16437,8 +16439,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # A run at work asks for a busy write lock as long as it is held, and engines probe a silent
     # server. Locked EMPTY admission, occupancy and stamping are unchanged.
     # run_sources.cut_short_error_id joins the required entries with its foreign key and its check.
-    # Those three entries are the whole difference; admission and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "87565fc2b8098ee0b91c4c9a5a982a15eb0a8e35e68e527d638f5151c9dd2acc",
+    # Two more engine listeners, and a shorter lock request of a stopped run that writes its end.
+    # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "025714cbe665707551ba548ed7f1555e71adf08563b292f6f3ceab85e0ea89b4",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18568,8 +18571,11 @@ _REVIEWED_REGISTRY_MODULES = {
     # The diff is those entries; guard installation and order and clock issuance are unchanged.
     # node_states.claim_first_attempt joins _REQUIRED_COLUMNS.
     # run_sources.cut_short_error_id joins the required entries with its foreign key and its check.
-    # Those three entries are the whole difference; admission and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "e50caa81d6f8afcad69db9d0670d06657604ceaa287b54d19bda29f22f54cfdc",
+    # A run names its database sessions, and a server wait that its stop ended is reported as that
+    # stop: both writable constructors install these two listeners after keep_connections_alive.
+    # begin_write notes how long a run holds the lock itself, and a stopped run that writes its end
+    # asks with a shorter limit. Guard installation and order, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "a09bf7e5a9120484be63c4b85bc385095718b02e4f4e79c014876d0fcc6041e4",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -18580,7 +18586,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # they were, and a failure at or after the commit is still never repeated.
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
-    _PAYLOAD_DURABILITY_PATH: "481997718d7442b3fd8a3780126371e651f733473bf96bf857c0cb36fe6f5a09",
+    _PAYLOAD_DURABILITY_PATH: "fa8272c93cfb162938b33f66b21d0d9ba00811277f3521a193a21c71e60f55c5",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
@@ -18608,7 +18614,12 @@ _REVIEWED_REGISTRY_MODULES = {
     # are unchanged.
     # 05e3bf75… -> the value below: repeat_while_held repeats a whole step of a run's start under the same
     # rules, and start_transaction is write_connection with a lock timeout. No other function changed.
-    _PAYLOAD_ARBITRATION_PATH: "ab7272f2165145209cb82d52afff7fc3ab4e11b8c144b0e59436cc4a96cac76e",
+    # ab7272f2… -> the value below: a statement that the stop of the run cancelled while it waited in
+    # the server counts as a held lock in transient_reason. The import and that branch are the whole
+    # difference; the openers and "never repeat after COMMIT was sent" are unchanged.
+    # In dd2f85fa24, PhaseWaits.absorb records exhaustion and re-raises the lock error
+    # without retrying when the stopped run asks for the lock only once (asks_once).
+    _PAYLOAD_ARBITRATION_PATH: "ff6a793a98f2b4eab0d73cfaa6d5c7555b9dfeb7d67eedc048a5d2b6658606d3",
     # The rule for a session that no server judged, which the arbitration digest held until it moved
     # here. Reviewed: a connect error with no statement counts only when the failed connection reports
     # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from
@@ -23547,7 +23558,7 @@ _PREPARATION_TRANSACTIONS = {
     # require_inherited) share one repeated transaction.
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check"): (
         "_transaction",
-        "717be58718cf9de0cfe60e00737b20cf05225d875dd45e47668a257c5be2bc43",
+        "1da898a17fdb8b32d3d36dd5cf5273955fb189e9f90eef40c089b9919c78c84c",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore._claim"): (
         "durable_phase",

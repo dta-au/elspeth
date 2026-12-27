@@ -676,6 +676,18 @@ class FailedData(_StrictResponse):
     node_id: str | None
 
 
+class RunWaitingFrame(_StrictResponse):
+    """Says on a run's stream since when the run waits for the audit database, or with None that it does not.
+
+    No event of the run: it is not stored and has no sequence number. A new
+    listener gets the present value, so nothing is lost with a connection.
+    """
+
+    run_id: str
+    event_type: Literal["waiting"] = "waiting"
+    since: datetime | None
+
+
 class RunEvent(_StrictResponse):
     """WebSocket event payload for live progress streaming.
 

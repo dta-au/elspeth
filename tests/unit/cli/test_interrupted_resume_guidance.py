@@ -10,11 +10,11 @@ the interrupted exit contract (exit 3) survives any check failure.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import pytest
-from sqlalchemy import Connection
+from sqlalchemy import Connection, update
 
 from elspeth.cli import _emit_interrupted, _emit_interrupted_from_url, _emit_interrupted_resume_guidance
 from elspeth.contracts import Determinism, NodeType, RunStatus
@@ -25,7 +25,7 @@ from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import nodes_table, run_sources_table, runs_table
+from elspeth.core.landscape.schema import nodes_table, run_coordination_table, run_sources_table, runs_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import insert_crashed_leader_seat, leader_token_for, make_landscape_db
 from tests.helpers.checkpoint import checkpoint_draft, current_run_manifest_json, remove_recorded_engine_version
@@ -107,6 +107,34 @@ def test_baseline_without_recorded_sources_prints_refusal(db: LandscapeDB, capsy
     out = capsys.readouterr().out
     assert "--execute" not in out
     assert f"This run cannot be resumed: {EmptyResumeStateError(run_id=run_id)}" in out
+
+
+@pytest.mark.parametrize("lifecycle_state", ["exhausted", "interrupted"])
+def test_a_run_whose_end_was_not_recorded_says_when_its_resume_is_accepted(
+    db: LandscapeDB, capsys: pytest.CaptureFixture[str], lifecycle_state: str
+) -> None:
+    """The leader that still counts as live is the process that prints this. What rules out a resume for good is still said."""
+    run_id = "run-guidance-end-not-recorded"
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, run_id, lifecycle_state=lifecycle_state)
+    _create_checkpoint(db, run_id)
+    with db.write_connection() as conn:
+        conn.execute(update(runs_table).values(status=RunStatus.RUNNING))
+        conn.execute(update(run_coordination_table).values(leader_heartbeat_expires_at=datetime.now(UTC) + timedelta(seconds=60)))
+
+    _emit_interrupted_resume_guidance(db, run_id, rows_in_work=2)
+
+    out = capsys.readouterr().out
+    assert "live leader" not in out and "elspeth join" not in out
+    if lifecycle_state == "interrupted":
+        assert "This run cannot be resumed:" in out and "--execute" not in out
+        return
+    assert "cannot be resumed" not in out
+    assert "Rows in work, waiting for resume: 2" in out
+    assert (
+        "The end of this run could not be recorded. A resume is refused until this process no longer counts as working on the run, "
+        f"at most 80 seconds from now. Then resume with: elspeth resume {run_id} --execute"
+    ) in out
 
 
 def test_incomplete_source_prints_refusal_not_execute_suggestion(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
