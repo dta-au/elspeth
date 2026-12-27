@@ -184,6 +184,7 @@ class SinkEffectRepository:
         generation: int,
         ttl: timedelta,
         coordination_token: CoordinationToken,
+        retry: bool = False,
     ) -> SinkEffectLease:
         return self._lifecycle.heartbeat_lease(
             effect_id,
@@ -191,6 +192,7 @@ class SinkEffectRepository:
             generation=generation,
             ttl=ttl,
             coordination_token=coordination_token,
+            retry=retry,
         )
 
     def reopen_plan(self, effect_id: str, *, lease: SinkEffectLease, coordination_token: CoordinationToken) -> SinkEffect:

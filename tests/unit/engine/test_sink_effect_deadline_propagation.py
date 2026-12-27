@@ -2,18 +2,79 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, timedelta
+from threading import Event
+from unittest.mock import patch
 
 import pytest
 
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptState, SinkEffectLease
+from elspeth.core.landscape.database import SQLiteBeginBusy
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, _SinkEffectLeaseHeartbeat
-from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
+from tests.fixtures.landscape import expire_sink_effect_lease, leader_coordination_token, make_factory, make_landscape_db
 from tests.unit.core.landscape.test_sink_effect_lifecycle import _claim, _reserved
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members
 from tests.unit.engine.test_sink_effect_executor import _CumulativeObservableSink, _CumulativeTarget, _execution_request
+
+
+@pytest.mark.parametrize("outcome", ["live", "background", "final_refresh", "expired", "expires_under_lock"])
+def test_unanswered_renewal_requires_a_live_lease_to_retry(outcome: str) -> None:
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db)
+        effect = _reserved(factory)
+        claim = _claim(factory, effect.effect_id, run_id=effect.run_id)
+        token = leader_coordination_token(factory, effect.run_id)
+        repo = factory.execution.sink_effects
+        renewed = Event()
+        heartbeat = _SinkEffectLeaseHeartbeat(effects=repo, claim=claim, ttl=timedelta(minutes=5), coordination_token=token)
+        renew = repo.heartbeat_lease
+        unanswered = SQLiteBeginBusy("no answer")
+
+        def beat(
+            effect_id: str, *, owner: str, generation: int, ttl: timedelta, coordination_token: CoordinationToken, retry: bool = False
+        ) -> SinkEffectLease:
+            if not retry:
+                if outcome == "expired":
+                    expire_sink_effect_lease(db.engine, effect_id)
+                raise unanswered
+            if outcome == "expires_under_lock":
+                expire_sink_effect_lease(db.engine, effect_id)
+            result = renew(effect_id, owner=owner, generation=generation, ttl=ttl, coordination_token=coordination_token, retry=retry)
+            renewed.set()
+            return result
+
+        with patch.object(repo, "heartbeat_lease", side_effect=beat) as calls:
+            if outcome in {"live", "final_refresh", "background"}:
+                if outcome == "final_refresh":
+                    heartbeat.start()
+                    heartbeat.stop()
+                if outcome == "background":
+                    heartbeat._interval_seconds = 0.01
+                    heartbeat.start()
+                    try:
+                        assert renewed.wait(5)
+                    finally:
+                        heartbeat.stop()
+                    heartbeat.check_and_raise()
+                else:
+                    heartbeat.refresh_and_check(coordination_token=token)
+                stored = repo.get_effect(effect.effect_id)
+                assert stored is not None and stored.lease_expires_at is not None
+                assert stored.lease_expires_at.replace(tzinfo=UTC) > claim.expires_at
+                assert calls.call_count >= 2
+            elif outcome == "expires_under_lock":
+                with pytest.raises(LandscapeRecordError, match="stale owner or generation"):
+                    heartbeat.refresh_and_check(coordination_token=token)
+            else:
+                with pytest.raises(SQLiteBeginBusy) as caught:
+                    heartbeat.refresh_and_check(coordination_token=token)
+                assert caught.value is unanswered and calls.call_count == 1
+    finally:
+        db.close()
 
 
 def test_background_heartbeat_latches_original_completion_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

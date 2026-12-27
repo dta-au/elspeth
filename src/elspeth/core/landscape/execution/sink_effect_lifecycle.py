@@ -57,6 +57,7 @@ from elspeth.core.landscape.schema import (
     sink_effect_streams_table,
     sink_effects_table,
 )
+from elspeth.core.landscape.unanswered import watch_engine_errors
 
 _LOWER_HEX_64: Final = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -652,9 +653,12 @@ class SinkEffectLifecycle:
         generation: int,
         ttl: timedelta,
         coordination_token: CoordinationToken,
+        retry: bool = False,
     ) -> SinkEffectLease:
         self._validate_owner(owner)
         _require_positive_ttl(ttl)
+        # CLI runs also need to distinguish this store's unanswered writes.
+        watch_engine_errors(self._db.engine)
         with fenced_leader_transaction(
             self._db.engine,
             token=coordination_token,
@@ -667,12 +671,13 @@ class SinkEffectLifecycle:
             # Expiry alone does not depose a RESERVED preparation holder. A
             # competing claim wins by changing owner/generation under this
             # same row lock; an otherwise unchanged claim may revive, matching
-            # complete_plan(). Preserve the stricter IN_FLIGHT lease contract.
+            # complete_plan(). A retry of an unanswered renewal, like every
+            # IN_FLIGHT heartbeat, must still be live after taking the lock.
             if (
                 row.state not in {SinkEffectState.RESERVED.value, SinkEffectState.IN_FLIGHT.value}
                 or row.lease_owner != owner
                 or row.generation != generation
-                or (row.state == SinkEffectState.IN_FLIGHT.value and not lease_live)
+                or ((retry or row.state == SinkEffectState.IN_FLIGHT.value) and not lease_live)
             ):
                 raise LandscapeRecordError("sink effect lease heartbeat has stale owner or generation")
             # Bind eligibility and issuance to this one post-lock sample.
