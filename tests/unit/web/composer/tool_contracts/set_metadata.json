@@ -1,0 +1,459 @@
+{
+  "teaching": [
+    ["Update pipeline metadata (name and description only).", "effect", "Draft equality outside patch and version"],
+    ["Omit description to leave it unchanged.", "effect", "Saved description after rename and strict null"],
+    ["Pass an empty string to clear it.", "effect", "Stored empty description"],
+    ["Name can only be replaced with a nonblank string.", "answer", "Blank and replacement names"],
+    ["When the change is applied, `changed_fields` lists the fields whose values changed.", "answer", "Patch against the prior metadata"],
+    ["When nothing changed it is empty, and `message` says so.", "answer", "Repeated name and unchanged receipt"],
+    ["- **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_source_from_blob`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`", "test_teaching", "Registered edit tools"],
+    ["Partial metadata update.", "effect", "Rename and clear separately"],
+    ["Only included fields are changed.", "effect", "Fields outside the patch"],
+    ["Pipeline name.", "effect", "Saved name after rename"],
+    ["Cannot be cleared; a pipeline always has a name.", "answer", "Blank name refused"],
+    ["Remove unsupported root properties.", "answer", "Extra rejected and corrected call applied"],
+    ["Allowed properties: patch.", "test_teaching", "Closed root schema"]
+  ],
+  "web": {
+    "variants": [
+      {
+        "steps": [
+          {
+            "case": "extra",
+            "arguments": {
+              "extra": true,
+              "patch": {
+                "name": "Dispatch"
+              }
+            },
+            "answer": {
+              "$block": "e5237bf5992a43a9"
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "6555af10b8a71d80"
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_rejection_events": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "arg_error",
+              "args": {
+                "extra": true,
+                "patch": {
+                  "name": "Dispatch"
+                }
+              },
+              "result": {
+                "$block": "e5237bf5992a43a9"
+              },
+              "hit": false,
+              "conform": false,
+              "strict": null
+            }
+          },
+          {
+            "case": "blank",
+            "arguments": {
+              "patch": {
+                "name": "  "
+              }
+            },
+            "answer": {
+              "$block": "8c2be38413a1e5e7"
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "6555af10b8a71d80"
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_rejection_events": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "arg_error",
+              "args": {
+                "patch": {
+                  "name": "  "
+                }
+              },
+              "result": {
+                "$block": "8c2be38413a1e5e7"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
+            }
+          },
+          {
+            "case": "edit",
+            "arguments": {
+              "patch": {
+                "name": "Dispatch"
+              }
+            },
+            "answer": {
+              "$block": "8d02cc2a9e0066d4"
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "c38611cc1ed51406"
+            },
+            "changes": {
+              "approvals": 0,
+              "chat_messages.added": 6,
+              "composition_states": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "success",
+              "args": {
+                "patch": {
+                  "name": "Dispatch"
+                }
+              },
+              "result": {
+                "$block": "8d02cc2a9e0066d4"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
+            }
+          },
+          {
+            "case": "same",
+            "arguments": {
+              "patch": {
+                "name": "Dispatch"
+              }
+            },
+            "answer": {
+              "$block": "2760f4ed3cd6ff11"
+            },
+            "before": {
+              "$block": "c38611cc1ed51406"
+            },
+            "after": {
+              "$block": "1af7fafff49a666a"
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_states": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "success",
+              "args": {
+                "patch": {
+                  "name": "Dispatch"
+                }
+              },
+              "result": {
+                "$block": "2760f4ed3cd6ff11"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
+            }
+          },
+          {
+            "case": "clear",
+            "arguments": {
+              "patch": {
+                "description": ""
+              }
+            },
+            "answer": {
+              "$block": "775c0b45b99cc10a"
+            },
+            "before": {
+              "$block": "1af7fafff49a666a"
+            },
+            "after": {
+              "version": 4,
+              "metadata": {
+                "name": "Dispatch",
+                "description": ""
+              },
+              "sources": {
+                "source": {
+                  "plugin": "csv",
+                  "on_success": "main",
+                  "options": {
+                    "schema": {
+                      "mode": "observed"
+                    },
+                    "blob_id": "00000000-0000-4000-8000-00000000000f"
+                  },
+                  "on_validation_failure": "discard"
+                }
+              },
+              "nodes": [],
+              "edges": [],
+              "outputs": [
+                {
+                  "name": "main",
+                  "plugin": "csv",
+                  "options": {
+                    "schema": {
+                      "mode": "observed"
+                    },
+                    "mode": "write",
+                    "collision_policy": "fail_if_exists"
+                  },
+                  "on_write_failure": "discard"
+                }
+              ]
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_states": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
+            },
+            "receipt": {
+              "status": "success",
+              "args": {
+                "patch": {
+                  "description": ""
+                }
+              },
+              "result": {
+                "$block": "775c0b45b99cc10a"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {
+      "e5237bf5992a43a9": {
+        "success": false,
+        "error_code": "schema_validation",
+        "error": "Tool 'set_metadata' arguments do not match the declared schema.",
+        "validation_errors": [
+          {
+            "loc": [],
+            "msg": "Unexpected value",
+            "type": "unexpected"
+          }
+        ],
+        "repair_instruction": "Remove unsupported root properties. Allowed properties: patch."
+      },
+      "6555af10b8a71d80": {
+        "version": 1,
+        "metadata": {
+          "name": "Orders",
+          "description": "Keep"
+        },
+        "sources": {
+          "source": {
+            "plugin": "csv",
+            "on_success": "main",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "blob_id": "00000000-0000-4000-8000-00000000000f"
+            },
+            "on_validation_failure": "discard"
+          }
+        },
+        "nodes": [],
+        "edges": [],
+        "outputs": [
+          {
+            "name": "main",
+            "plugin": "csv",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "mode": "write",
+              "collision_policy": "fail_if_exists"
+            },
+            "on_write_failure": "discard"
+          }
+        ]
+      },
+      "8c2be38413a1e5e7": {
+        "success": false,
+        "error_code": "invalid_metadata_name",
+        "error": "Tool 'set_metadata' requires a nonblank patch.name.",
+        "validation_errors": [
+          {
+            "loc": [
+              "patch",
+              "name"
+            ],
+            "msg": "Value is invalid",
+            "type": "invalid_value"
+          }
+        ]
+      },
+      "9e169d287b7a0ba2": {
+        "is_valid": true,
+        "errors": [],
+        "warnings": [
+          {
+            "component": "output:main",
+            "message": "Output 'main' (csv) has no path configured — cannot write to file.",
+            "severity": "medium"
+          }
+        ],
+        "suggestions": [],
+        "semantic_contracts": [],
+        "graph_repair_suggestions": []
+      },
+      "8d02cc2a9e0066d4": {
+        "success": true,
+        "validation": {
+          "$block": "9e169d287b7a0ba2"
+        },
+        "affected_nodes": [],
+        "version": 2,
+        "data": {
+          "changed_fields": [
+            "name"
+          ]
+        },
+        "validation_delta": {
+          "new_errors": [],
+          "resolved_errors": [],
+          "new_warnings": [],
+          "resolved_warnings": []
+        }
+      },
+      "c38611cc1ed51406": {
+        "version": 2,
+        "metadata": {
+          "name": "Dispatch",
+          "description": "Keep"
+        },
+        "sources": {
+          "source": {
+            "plugin": "csv",
+            "on_success": "main",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "blob_id": "00000000-0000-4000-8000-00000000000f"
+            },
+            "on_validation_failure": "discard"
+          }
+        },
+        "nodes": [],
+        "edges": [],
+        "outputs": [
+          {
+            "name": "main",
+            "plugin": "csv",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "mode": "write",
+              "collision_policy": "fail_if_exists"
+            },
+            "on_write_failure": "discard"
+          }
+        ]
+      },
+      "2760f4ed3cd6ff11": {
+        "success": true,
+        "validation": {
+          "$block": "9e169d287b7a0ba2"
+        },
+        "affected_nodes": [],
+        "version": 3,
+        "data": {
+          "changed_fields": [],
+          "message": "No field changed: the supplied values match the saved metadata."
+        },
+        "validation_delta": {
+          "new_errors": [],
+          "resolved_errors": [],
+          "new_warnings": [],
+          "resolved_warnings": []
+        }
+      },
+      "1af7fafff49a666a": {
+        "version": 3,
+        "metadata": {
+          "name": "Dispatch",
+          "description": "Keep"
+        },
+        "sources": {
+          "source": {
+            "plugin": "csv",
+            "on_success": "main",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "blob_id": "00000000-0000-4000-8000-00000000000f"
+            },
+            "on_validation_failure": "discard"
+          }
+        },
+        "nodes": [],
+        "edges": [],
+        "outputs": [
+          {
+            "name": "main",
+            "plugin": "csv",
+            "options": {
+              "schema": {
+                "mode": "observed"
+              },
+              "mode": "write",
+              "collision_policy": "fail_if_exists"
+            },
+            "on_write_failure": "discard"
+          }
+        ]
+      },
+      "775c0b45b99cc10a": {
+        "success": true,
+        "validation": {
+          "$block": "9e169d287b7a0ba2"
+        },
+        "affected_nodes": [],
+        "version": 4,
+        "data": {
+          "changed_fields": [
+            "description"
+          ]
+        },
+        "validation_delta": {
+          "new_errors": [],
+          "resolved_errors": [],
+          "new_warnings": [],
+          "resolved_warnings": []
+        }
+      }
+    }
+  }
+}

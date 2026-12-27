@@ -633,7 +633,7 @@ def taught(n: str, live: Any) -> list[str]:
     description = _DECLARATIONS_BY_NAME[n].description
     assert next(t["description"] for t in _dispatch.get_tool_definitions() if t["name"] == n) == description
     passages = teaching_blocks(build_system_prompt(None), frozenset(live.flat), site="system-prompt")
-    texts = [description, STRICT_TEXT]
+    texts = [description, STRICT_TEXT] if n in TOOLS else [description]
     texts.extend(
         " ".join(b.text.split())
         for b in passages
@@ -716,7 +716,7 @@ def renew(n: str, doc: Row, answers: dict[str, Calls], destination: Path) -> Non
 def inventory(live: Any) -> dict[str, Row]:
     files = {file.stem: file for file in HERE.glob("*.json")}
     backlog = (HERE / "not_begun.txt").read_text().split()
-    assert set(files) == set(TOOLS)
+    assert set(files) == {*TOOLS, "set_metadata", "update_blob"}
     assert sorted([*files, *backlog]) == sorted(live.universe)
     return {n: json.loads(file.read_text(), object_pairs_hook=_unique_json_object) for n, file in files.items()}
 
