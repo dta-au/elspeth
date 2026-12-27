@@ -1,0 +1,274 @@
+{
+  "teaching": [
+    [
+      "List available transform plugins as a selection index: each entry carries only `name`, `description`, `capability_tags`, `web_config_authority` and `policy_capabilities` (`capability`, `control_role`, `blocks_positive_detection`), with no configuration.",
+      "check_inventory",
+      "registry classes and exact index and capability keys"
+    ],
+    [
+      "Use `details_tool` (get_plugin_schema) for one plugin's configuration and get_plugin_assistance for its guidance.",
+      "check_details",
+      "plugin schema, hints and assistance tools"
+    ],
+    [
+      "The result's `prohibited` array names any transform categorically banned from the web authoring surface by security policy, with its closed `reason` and `explanation` — cite it when a user asks why a specific plugin is unavailable.",
+      "check_disclosure",
+      "injected policy reasons and discovery digest"
+    ],
+    [
+      "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing only for a fact it lacks.",
+      "check_inventory",
+      "digest entries compared with visible registry classes"
+    ],
+    [
+      "This tool takes no semantic arguments.",
+      "check_rules",
+      "closed argument model and wire decoder"
+    ],
+    [
+      "Call it with {\"_elspeth_no_arguments\": true} exactly.",
+      "check_rules",
+      "closed argument model and wire decoder"
+    ],
+    [
+      "When a user names a specific plugin and asks why it cannot be used, check the supplied discovery digest's `plugins.prohibited` entries first, or the relevant discovery tool's `prohibited` array if that tool is offered and the fact is missing.",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "A plugin listed there is closed by standing security policy, not by anything an operator can configure — state its `reason` and `explanation` verbatim rather than guessing, retrying, or silently dropping the question.",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "A plugin absent from both `available` and `prohibited` has some other cause (not installed, not authorized, missing credential, no operator profile); name that distinction instead of collapsing every unavailability into \"policy-denied.\"",
+      "check_disclosure",
+      "policy reasons and discovery digest with and without categorical exclusion"
+    ],
+    [
+      "An absent policy-visible plugin is different from an unsupported pipeline shape.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "Say that a plugin is unavailable or policy-denied only when live discovery proves it — use the supplied discovery digest's `prohibited` entries first, an offered `list_sources` / `list_transforms` / `list_sinks` tool when that fact is missing, or an attempt failure (e.g. a rejected `set_source`), never a bare assertion.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "Do not turn a stage timing question or an unloaded schema into a capability denial.",
+      "check_disclosure",
+      "catalog membership and distinct policy reasons, compared with the discovery digest"
+    ],
+    [
+      "- **Discovery:** `list_sources`, `get_plugin_schema`, `get_expression_grammar`, `get_plugin_assistance`, `get_audit_info`, `list_models`, `list_transforms`, `list_sinks`, `inspect_prompt_targets`",
+      "check_discovery",
+      "discovery tool registry"
+    ],
+    [
+      "This tool takes no arguments.",
+      "check_rules",
+      "closed semantic model and successful empty call"
+    ],
+    [
+      "Call it with {}.",
+      "check_rules",
+      "closed semantic model and successful empty call"
+    ]
+  ],
+  "recorded, not proved": [
+    "validation details and message wording",
+    "refusal wording",
+    "Web configuration authority",
+    "policy capability details"
+  ],
+  "web": {
+    "variants": [
+      {
+        "start": "ordinary",
+        "steps": [
+          {
+            "tool": "list_transforms",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "1a7d144c00b17a4d"
+            }
+          },
+          {
+            "tool": "list_transforms",
+            "arguments": {},
+            "answer": {
+              "affected_nodes": [],
+              "data": {
+                "$block": "003da473de66ca3b"
+              },
+              "success": true,
+              "validation": {
+                "errors": [],
+                "graph_repair_suggestions": [],
+                "is_valid": true,
+                "semantic_contracts": [],
+                "suggestions": [
+                  {
+                    "component": "pipeline",
+                    "message": "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review.",
+                    "severity": "low"
+                  }
+                ],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
+                    "severity": "medium"
+                  }
+                ]
+              },
+              "version": 1
+            }
+          }
+        ]
+      },
+      {
+        "start": "empty",
+        "steps": [
+          {
+            "tool": "list_transforms",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "1a7d144c00b17a4d"
+            }
+          },
+          {
+            "tool": "list_transforms",
+            "arguments": {},
+            "answer": {
+              "affected_nodes": [],
+              "data": {
+                "$block": "003da473de66ca3b"
+              },
+              "success": true,
+              "validation": {
+                "errors": [
+                  {
+                    "component": "source",
+                    "error_code": "no_source_configured",
+                    "message": "No source configured.",
+                    "severity": "high"
+                  },
+                  {
+                    "component": "pipeline",
+                    "error_code": "no_sinks_configured",
+                    "message": "No sinks configured.",
+                    "severity": "high"
+                  }
+                ],
+                "graph_repair_suggestions": [],
+                "is_valid": false,
+                "semantic_contracts": [],
+                "suggestions": [],
+                "warnings": []
+              },
+              "version": 1
+            }
+          }
+        ]
+      },
+      {
+        "start": "policy",
+        "steps": [
+          {
+            "tool": "list_transforms",
+            "arguments": {
+              "extra": true
+            },
+            "answer": {
+              "$block": "1a7d144c00b17a4d"
+            }
+          },
+          {
+            "tool": "list_transforms",
+            "arguments": {},
+            "answer": {
+              "affected_nodes": [],
+              "data": {
+                "available": [
+                  {
+                    "$block": "3b99e3e266a23a92"
+                  }
+                ],
+                "details_tool": "get_plugin_schema",
+                "prohibited": []
+              },
+              "success": true,
+              "validation": {
+                "errors": [],
+                "graph_repair_suggestions": [],
+                "is_valid": true,
+                "semantic_contracts": [],
+                "suggestions": [],
+                "warnings": []
+              },
+              "version": 1
+            }
+          }
+        ]
+      }
+    ],
+    "blocks": {
+      "1a7d144c00b17a4d": {
+        "error": "Tool 'list_transforms' arguments do not match the declared schema.",
+        "error_code": "schema_validation",
+        "repair_instruction": "This tool takes no arguments. Call it with {}.",
+        "success": false,
+        "validation_errors": [
+          {
+            "loc": [],
+            "msg": "Unexpected value",
+            "type": "unexpected"
+          }
+        ]
+      },
+      "3b99e3e266a23a92": {
+        "capability_tags": [
+          "llm",
+          "generation",
+          "structured-output"
+        ],
+        "description": "Unified LLM transform with provider dispatch and strategy selection.",
+        "name": "llm",
+        "policy_capabilities": [
+          {
+            "blocks_positive_detection": false,
+            "capability": "llm",
+            "control_role": null
+          }
+        ],
+        "web_config_authority": "operator_profiled"
+      },
+      "003da473de66ca3b": {
+        "available": [
+          {
+            "capability_tags": [
+              "wiring",
+              "schema",
+              "debugging"
+            ],
+            "description": "Pass rows through unchanged.",
+            "name": "passthrough",
+            "policy_capabilities": [],
+            "web_config_authority": "user_configurable"
+          },
+          {
+            "$block": "3b99e3e266a23a92"
+          }
+        ],
+        "details_tool": "get_plugin_schema",
+        "prohibited": []
+      }
+    }
+  }
+}

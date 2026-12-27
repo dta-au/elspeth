@@ -1676,6 +1676,15 @@ class OperatorProfileRegistry:
                 "      schema: {mode: observed}\n"
                 "      on_validation_failure: discard"
             )
+        elif (
+            type(resolver) is _LLMProfileResolver
+            and plugin_id.kind == "source"
+            and available_aliases
+            and full_summary.example_use is not None
+        ):
+            updates["example_use"] = full_summary.example_use.replace(
+                "profile: approved-generation", f"profile: {json.dumps(available_aliases[0])}"
+            )
         elif type(resolver) is _TextractProfileResolver:
             example_alias = available_aliases[0] if available_aliases else "operator-approved-profile"
             updates["example_use"] = (

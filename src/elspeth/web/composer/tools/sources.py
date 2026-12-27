@@ -207,13 +207,13 @@ _LIST_SOURCES_DECLARATION = ToolDeclaration(
     binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_sources, label="list_sources arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "List available source plugins. Each entry carries its full `config_fields` "
+        "List available source plugins. Each entry summarizes its options in `config_fields` "
         "(name, type, required, description, default per option), usage guidance, "
         "and `secret_requirements`. "
         "The result's `prohibited` array names any source categorically banned from "
         "the web authoring surface by security policy, with its closed reason and "
         "explanation — cite it when a user asks why a specific plugin is unavailable. "
-        "The request's `authoring_aids.discovery_digest` is the plugin index: call this listing "
+        "If the request carries `authoring_aids.discovery_digest`, that is the plugin index: call this listing "
         "only for a fact it lacks. Call get_plugin_schema for a chosen plugin's option contract and hints."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
