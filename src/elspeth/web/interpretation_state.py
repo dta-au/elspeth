@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import heapq
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
@@ -2621,6 +2621,7 @@ DecisionFactName = Literal[
     "step_before",
     "shield_before",
     "shield_field",
+    "shield_scope",
     "source_before",
     "branch_order",
     "mapping",
@@ -2637,6 +2638,16 @@ class DecisionFact:
     name: DecisionFactName
     value: str
     label: str | None = None
+    feeds: tuple[str, ...] = ()
+
+
+def _shield_field_facts(step: NodeSpec) -> tuple[DecisionFact, ...]:
+    fields = declared_control_scan_scopes(step)
+    if fields == "all":
+        return (DecisionFact("shield_scope", "every field", step.id),)
+    if not fields:
+        return (DecisionFact("shield_scope", "The shield needs at least one field to run.", step.id),)
+    return tuple(DecisionFact("shield_field", field, step.id) for field in fields)
 
 
 class DecisionValuesMissingError(ValueError):
@@ -2703,16 +2714,24 @@ def pipeline_decision_facts(
         stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
         shield = _prompt_shield_matter(node, state, graph=stream_graph)
         walk = _shield_upstream(node, stream_graph)
-        steps = dict.fromkeys((step_id, plugin) for path in shield["upstream_paths"] for step_id, plugin in path)
-        shielding = set(shield["shielding_steps"])
+        # A fork can feed several steps, or feed one join on several branches.
+        feeds: dict[str, set[str]] = defaultdict(set)
+        for consumer, ways in walk.inputs.items():
+            for producer in ways:
+                if producer is not None:
+                    feeds[producer.id].add(consumer)
         return (
             DecisionFact("llm_step", shield["llm_node_id"]),
-            *(DecisionFact("shield_before" if step_id in shielding else "step_before", step_id, plugin) for step_id, plugin in steps),
             *(
-                DecisionFact("shield_field", field, step_id)
-                for step_id in sorted(shielding)
-                for field in declared_control_scan_scopes(walk.steps[step_id])
+                DecisionFact(
+                    "shield_before" if step_id in walk.shielding_steps else "step_before",
+                    step_id,
+                    walk.steps[step_id].plugin,
+                    feeds=tuple(sorted(feeds[step_id])),
+                )
+                for step_id in sorted(feeds)
             ),
+            *(fact for step_id in shield["shielding_steps"] for fact in _shield_field_facts(walk.steps[step_id])),
             *(DecisionFact("source_before", name, step_id) for step_id, name in shield["sources"]),
             *(
                 DecisionFact(

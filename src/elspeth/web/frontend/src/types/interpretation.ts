@@ -173,28 +173,32 @@ export function isInterpretationKind(value: unknown): value is InterpretationKin
  * One value an open decision is about, as it stands in the draft of its card.
  * Mirrors `DecisionFactResponse` in src/elspeth/web/sessions/schemas.py.
  */
-export interface DecisionFact {
-  name:
-    | "condition"
-    | "route"
-    | "fork_to"
-    | "on_error"
-    | "abuse_contact"
-    | "scraping_reason"
-    | "allowed_hosts"
-    | "llm_step"
-    | "step_before"
-    | "shield_before"
-    | "shield_field"
-    | "source_before"
-    | "branch_order"
-    | "select_only"
-    | "mapping"
-    | "removed_field";
+export type DecisionFact = {
   value: string;
   /** Route name, source field, upstream plugin, receiving step, or merge step. */
   label: string | null;
-}
+} & (
+  | { name: "step_before" | "shield_before"; feeds: string[] }
+  | {
+      name:
+        | "condition"
+        | "route"
+        | "fork_to"
+        | "on_error"
+        | "abuse_contact"
+        | "scraping_reason"
+        | "allowed_hosts"
+        | "llm_step"
+        | "shield_field"
+        | "shield_scope"
+        | "source_before"
+        | "branch_order"
+        | "select_only"
+        | "mapping"
+        | "removed_field";
+      feeds?: [];
+    }
+);
 
 /**
  * What an open decision card puts before the user. The facts come from the

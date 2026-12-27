@@ -560,9 +560,12 @@ def sources_into(node: NodeSpec, graph: OutputStreamGraph) -> tuple[str, ...]:
     return tuple(sorted({name for stream in streams if stream in graph.sources_by_stream for name in graph.sources_by_stream[stream]}))
 
 
-def declared_control_scan_scopes(node: NodeSpec) -> tuple[str, ...]:
-    """Return the field names the control says it checks, for neutral display only."""
-    return tuple(sorted(_declared_scan_scopes(node.options)))
+def declared_control_scan_scopes(node: NodeSpec) -> Literal["all"] | tuple[str, ...]:
+    """For display only, distinguish all fields from a list containing the name 'all'."""
+    if "fields" in node.options and node.options["fields"] == "all":
+        return "all"
+    fields = _declared_scan_scopes(node.options)
+    return tuple(sorted(fields)) if all(field.strip() for field in fields) else ()
 
 
 def _ways_past_the_control(

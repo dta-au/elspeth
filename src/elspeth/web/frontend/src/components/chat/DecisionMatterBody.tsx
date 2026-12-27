@@ -12,6 +12,7 @@ const FACT_NAMES: Readonly<Record<DecisionFact["name"], string>> = {
   step_before: "Step before it",
   shield_before: "Prompt shield before it",
   shield_field: "Field checked by the prompt shield",
+  shield_scope: "Top-level text fields for prompt shield",
   source_before: "Source before it",
   branch_order: "Order of merged branches",
   select_only: "Keep only the mapped fields",
@@ -23,6 +24,7 @@ function factName(fact: DecisionFact): string {
   if (fact.name === "mapping" && fact.label !== null) return `Save ${fact.label} as`;
   if (fact.name === "route") return `When ${fact.label ?? "(unnamed)"}, rows go to`;
   if (fact.name === "shield_field" && fact.label !== null) return `Field checked by prompt shield ${JSON.stringify(fact.label)}`;
+  if (fact.name === "shield_scope") return `${FACT_NAMES.shield_scope} ${JSON.stringify(fact.label)}`;
   if (fact.name === "branch_order" && fact.label !== null) return `Order of merged branches in ${JSON.stringify(fact.label)}`;
   return FACT_NAMES[fact.name];
 }
@@ -32,7 +34,9 @@ function factValue(fact: DecisionFact): string {
   if (fact.name === "llm_step" || fact.name === "shield_field") return JSON.stringify(fact.value);
   if (fact.name === "step_before" || fact.name === "shield_before") {
     const step = JSON.stringify(fact.value);
-    return fact.label === null ? step : `${step} (${JSON.stringify(fact.label)})`;
+    const plugin = fact.label === null ? "" : ` (${JSON.stringify(fact.label)})`;
+    const feeds = fact.feeds.map((name) => JSON.stringify(name)).join(", ");
+    return `${step}${plugin} (feeds ${feeds})`;
   }
   if (fact.name === "source_before" && fact.label !== null) {
     return `${JSON.stringify(fact.value)} (feeds ${JSON.stringify(fact.label)})`;

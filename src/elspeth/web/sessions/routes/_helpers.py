@@ -1213,7 +1213,7 @@ def _open_decision_matter(
         return DecisionMatterResponse(shown_by_value=True, facts=(), llm_gave_text=llm_gave_text, refusal=exc.refusal)
     return DecisionMatterResponse(
         shown_by_value=True,
-        facts=tuple(DecisionFactResponse(name=fact.name, value=fact.value, label=fact.label) for fact in facts),
+        facts=tuple(DecisionFactResponse(name=fact.name, value=fact.value, label=fact.label, feeds=fact.feeds) for fact in facts),
         llm_gave_text=llm_gave_text,
     )
 

@@ -310,6 +310,36 @@ def test_the_order_of_the_branches_of_a_row_union_does_not_change_the_decision()
     assert _hash(states[0]) == _hash(states[1])
 
 
+def test_moving_a_step_between_branches_changes_the_links_on_the_card() -> None:
+    def draft(after: str) -> CompositionState:
+        return _state(
+            _fork("split", "rows", "left", "right"),
+            _step("a", "pass", "left", "a_out"),
+            _step("b", "pass", "right", "b_out"),
+            _step("c", "pass", f"{after}_out", "c_out"),
+            _join("join", "row_union", {"left": "c_out" if after == "a" else "a_out", "right": "c_out" if after == "b" else "b_out"}),
+            _model("join"),
+        )
+
+    before, after = draft("b"), draft("a")
+    assert not before.validate().errors and not after.validate().errors
+    assert _hash(before) != _hash(after)
+    old = pipeline_decision_facts(_model_of(before), before, user_term=PROMPT_SHIELD_USER_TERM)
+    new = pipeline_decision_facts(_model_of(after), after, user_term=PROMPT_SHIELD_USER_TERM)
+    assert set(old) != set(new)
+    for state, facts, a_feeds, b_feeds in ((before, old, "join", "c"), (after, new, "c", "join")):
+        reordered = replace(state, nodes=tuple(reversed(state.nodes)))
+        assert _hash(reordered) == _hash(state)
+        assert pipeline_decision_facts(_model_of(reordered), reordered, user_term=PROMPT_SHIELD_USER_TERM) == facts
+        assert sorted((f.value, f.feeds) for f in facts if f.name == "step_before") == [
+            ("a", (a_feeds,)),
+            ("b", (b_feeds,)),
+            ("c", ("join",)),
+            ("join", ("model",)),
+            ("split", ("a", "b")),
+        ]
+
+
 @FIRST_BRANCH
 def test_a_composer_write_on_the_other_branch_asks_again(first: str) -> None:
     """The same through the tool: the write names only the step on the branch."""
@@ -386,6 +416,36 @@ def test_the_card_names_each_shields_fields_without_binding_its_options() -> Non
     assert fields(state) == {("first_step", "content")}
     assert fields(other_fields) == {("first_step", "other"), ("first_step", "title")}
     assert _hash(state) == _hash(other_fields)
+
+
+def test_the_card_distinguishes_every_field_from_a_field_named_all() -> None:
+    state = _queue(sources=("direct",))
+    shield = state.nodes[0]
+
+    def shown(fields: str | list[str]) -> list[tuple[str, str | None, str]]:
+        draft = state.with_node(replace(shield, options={**shield.options, "fields": fields}))
+        assert _hash(draft) == _hash(state)
+        facts = pipeline_decision_facts(_model_of(draft), draft, user_term=PROMPT_SHIELD_USER_TERM)
+        return [(f.name, f.label, f.value) for f in facts if f.name in ("shield_scope", "shield_field")]
+
+    assert shown(["all"]) == [("shield_field", "first_step", "all")]
+    assert shown("all") == [("shield_scope", "first_step", "every field")]
+    facts = pipeline_decision_facts(_model_of(state), state, user_term=PROMPT_SHIELD_USER_TERM)
+    assert [(f.value, f.feeds) for f in facts if f.name == "shield_before"] == [("first_step", ("pool",))]
+
+
+@pytest.mark.parametrize("fields", [None, [], "", "  ", [""]], ids=["missing", "empty_list", "empty_text", "blank", "empty_name"])
+def test_the_card_says_the_shield_requires_a_field(fields: str | list[str] | None) -> None:
+    state = _queue(sources=("direct",))
+    shield = state.nodes[0]
+    options = {key: value for key, value in shield.options.items() if key != "fields"}
+    if fields is not None:
+        options["fields"] = fields
+    draft = state.with_node(replace(shield, options=options))
+    facts = pipeline_decision_facts(_model_of(draft), draft, user_term=PROMPT_SHIELD_USER_TERM)
+    assert [(f.name, f.label, f.value) for f in facts if f.name in ("shield_scope", "shield_field")] == [
+        ("shield_scope", "first_step", "The shield needs at least one field to run.")
+    ]
 
 
 def test_each_source_of_a_queue_counts_once() -> None:
