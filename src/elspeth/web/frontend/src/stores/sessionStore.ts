@@ -16,7 +16,7 @@ import type {
   ApiError,
   ComposerRecoveryError,
 } from "@/types/api";
-import { isComposerRecoveryError } from "@/types/recovery";
+import { isComposerRecoveryError, unfinishedVersionMessage } from "@/types/recovery";
 import type {
   SessionOperationRetryAcquisition,
   SessionOperationRetryHandle,
@@ -94,9 +94,7 @@ const CONVERGENCE_BUDGET_MESSAGE =
  *
  * A wall-clock timeout is a different event from a turn-budget exhaustion and
  * needs different copy: nothing was "attempted multiple times" — the clock ran
- * out — and the route handler has already persisted whatever pipeline the run
- * had built as a new composition-state version, which the next turn resumes
- * from. Saying otherwise sends the user off to rebuild work that still exists.
+ * out. Saved work remains in history until the user chooses to restore it.
  *
  * Three honesty rules encoded here:
  *  - the elapsed budget is named only when the body reported it
@@ -112,37 +110,23 @@ function formatConvergenceError(apiErr: ApiError): string {
   if (apiErr.failure_code === COMPOSE_CONTEXT_BUDGET_EXCEEDED) {
     return apiErr.detail;
   }
+  const outcome = apiErr.partial_state && !apiErr.partial_state_save_failed
+    ? unfinishedVersionMessage(apiErr.partial_state.version)
+    : "Your pipeline is unchanged.";
   if (apiErr.reason !== "convergence_wall_clock_timeout") {
-    return CONVERGENCE_BUDGET_MESSAGE;
+    return `${CONVERGENCE_BUDGET_MESSAGE} ${outcome}`;
   }
   const seconds = apiErr.timeout_seconds;
   const elapsed =
     typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
       ? ` (${Math.round(seconds)}s)`
       : "";
-  const outcome =
-    apiErr.partial_state != null
-      ? "Your partial pipeline was saved — continue from it or retry."
-      : "No pipeline changes had been saved yet — retry, or try a smaller request.";
   const recovery =
     typeof apiErr.recovery_text === "string" ? apiErr.recovery_text.trim() : "";
   const headline = `ELSPETH ran out of time${elapsed}. ${outcome}`;
   return recovery ? `${headline} ${recovery}` : headline;
 }
 
-/**
- * Fold a convergence 422's salvaged draft into the store.
- *
- * The route handler saved `partial_state` as a NEW composition-state version
- * (provenance `convergence_persist`) and `get_current_state` returns the
- * highest version, so the partial IS what the next turn resumes from. Keeping
- * the pre-request graph on screen contradicts the server and the copy above.
- *
- * `recoveryStartedCompositionVersion` moves with it: that baseline exists to
- * catch a CONCURRENT third-party edit before RecoveryPanel's Apply overwrites
- * it, and this fold-in is neither concurrent nor third-party — leaving it
- * behind would make every timeout Apply raise a false alarm.
- */
 // Human names for the pending action in a live custody conflict — the copy
 // must tell the user WHAT is unsettled, because "retry the same action" is
 // only actionable when they know which action it means (session 09cde460:
@@ -527,7 +511,10 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   const localFailureCode = earlierReleaseConversation !== null
     ? EARLIER_RELEASE_CONVERSATION
     : terminalFailure?.error_type === "stale_compose_state" ? "stale_compose_state" : terminalFailure?.failure_code ?? terminalFailure?.error_type;
-  const errorText = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
+  const failureDetail = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
+  const errorText = error?.partial_state && !error.partial_state_save_failed && error.error_type !== "convergence"
+    ? `${failureDetail} ${unfinishedVersionMessage(error.partial_state.version)}`
+    : failureDetail;
   const terminalIdentity = terminalFailure?.composer_operation;
   const observedFailure: ComposerOperationFailureNotice | null = terminalFailure === null || terminalIdentity === undefined ? null : {
     session_id: sessionId, operation_id: terminalIdentity.operation_id, kind: terminalIdentity.kind, user_message_id: null,
@@ -566,18 +553,18 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
       if (error && error.error_type !== "audit_integrity_error" && (failure instanceof ComposerActiveAttachment || !hasGenuineReplyForUser(messages, index))) return { ...row, local_status: "failed", local_error: errorText ?? undefined, local_failure_code: localFailureCode };
       return { ...row, local_status: undefined, local_error: undefined, local_failure_code: undefined };
     });
-    const savedPartial = error?.partial_state_save_failed !== true ? error?.partial_state : null;
-    const candidates = [state.compositionState, result?.state, authoritativeState, savedPartial].filter((candidate): candidate is CompositionState => candidate !== null && candidate !== undefined && candidate.session_id === sessionId);
+    // A partial belongs to history. Only a committed response can advance the displayed graph.
+    const candidates = [state.compositionState, result?.state, authoritativeState].filter((candidate): candidate is CompositionState => candidate !== null && candidate !== undefined && candidate.session_id === sessionId);
     const latestState = candidates.reduce<CompositionState | null>((latest, candidate) => latest === null || candidate.version > latest.version ? candidate : latest, null);
     const retainedHead = unavailableHead ?? (unavailableHead === undefined ? state.unavailableCompositionHead : null);
     const nextUnavailableHead = retainedHead?.sessionId === sessionId && (latestState === null || retainedHead.version >= latestState.version) ? retainedHead : null;
     const nextState = nextUnavailableHead === null ? latestState : null;
     const changed = nextState?.version !== beforeVersion && nextState !== null;
     const terminalErrorText = error?.error_type === "request_cancelled"
-      ? "Composition stopped. Review the current draft before deciding what to do next."
+      ? "Composition stopped. Your pipeline is unchanged."
       : errorText;
     if (changed && (surface === "terminal" || surface === "state")) getExecutionStore().clearValidation();
-    const recovery = error && isComposerRecoveryError(error) ? { recoveryError: error, recoveryStartedCompositionVersion: nextState?.id === error.partial_state.id ? nextState.version : beforeVersion } : {};
+    const recovery = error && isComposerRecoveryError(error) ? { recoveryError: error, recoveryStartedCompositionVersion: beforeVersion } : {};
     const confirmedRecovery = result?.recovery_notice != null && result.state != null && nextState !== null;
     const nextProposals = proposals !== null ? proposalSnapshot.reconcile(state.compositionProposals, mergeCompositionProposals(proposals, result?.proposals ?? [])) : proposalSnapshot.isCurrent() ? mergeCompositionProposals(state.compositionProposals, result?.proposals ?? []) : state.compositionProposals;
     const head = { compositionState: nextState, unavailableCompositionHead: nextUnavailableHead, compositionStateLoaded: refreshed || confirmedRecovery, ...(state.selectedNodeId && componentOptionsById(nextState, state.selectedNodeId) === null ? { selectedNodeId: null } : {}) };
@@ -923,11 +910,11 @@ interface SessionState {
   ) => boolean;
   applyRecoveredState: (
     options?: ApplyRecoveredStateOptions,
-  ) => ApplyRecoveredStateResult;
+  ) => Promise<ApplyRecoveredStateResult>;
   discardRecovery: () => void;
   loadStateVersions: () => Promise<void>;
   historyStatus: "idle" | "loading" | "settled" | "unsettled" | "failed";
-  revertToVersion: (stateId: string, expectedCurrentStateId?: string) => Promise<void>;
+  revertToVersion: (stateId: string, expectedCurrentStateId?: string | null) => Promise<void>;
   applyResolvedInterpretation: (newState: CompositionState | null) => void;
 
   clearError: () => void;
@@ -1994,7 +1981,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     return true;
   },
 
-  applyRecoveredState(options) {
+  async applyRecoveredState(options) {
     const { recoveryError, recoveryStartedCompositionVersion, compositionState } =
       get();
     if (recoveryError === null) {
@@ -2021,18 +2008,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       });
       return { applied: false, needsConfirmation: false };
     }
-    getExecutionStore().clearValidation();
-    set((state) => {
-      const nodeStillExists =
-        !state.selectedNodeId ||
-        recoveredState.nodes.some((node) => node.id === state.selectedNodeId);
-      return {
-        compositionState: recoveredState,
-        ...(nodeStillExists ? {} : { selectedNodeId: null }),
-        ...clearedRecoveryState(),
-      };
-    });
-    return { applied: true, needsConfirmation: false };
+    if (get().activeSessionId !== recoveredState.session_id) return { applied: false, needsConfirmation: false };
+    await get().revertToVersion(recoveredState.id, compositionState?.id ?? null);
+    return { applied: get().activeSessionId === recoveredState.session_id && get().recoveryError === null, needsConfirmation: false };
   },
 
   discardRecovery() {
@@ -2077,7 +2055,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  async revertToVersion(stateId: string, expectedCurrentStateId?: string) {
+  async revertToVersion(stateId: string, expectedCurrentStateId?: string | null) {
     const { activeSessionId, unavailableCompositionHead: unavailable, compositionState: headAtDispatch } = get();
     if (!activeSessionId || get().isComposing || get().earlierReleaseConversation !== null) return;
     const targetUnavailable = () => get().stateVersions.some((row) => row.id === stateId && "error_type" in row);
@@ -2086,12 +2064,12 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const target = unavailable.revert_target;
       if (!get().compositionStateLoaded || headAtDispatch !== null || unavailable.sessionId !== activeSessionId ||
         unavailable.state_id !== expectedCurrentStateId || (target === "empty" ? "empty" : target.state_id) !== stateId) return;
-    } else if (expectedCurrentStateId !== undefined || stateId === "empty") return;
+    } else if (stateId === "empty" || (expectedCurrentStateId !== undefined && expectedCurrentStateId !== (headAtDispatch?.id ?? null))) return;
     const publicationGeneration = sessionPublicationGeneration;
     const authGeneration = currentAuthGeneration();
     const isCurrent = () => isCurrentAuthGeneration(authGeneration) && sessionPublicationIsCurrent(activeSessionId, publicationGeneration);
     const sameHead = () => isCurrent() && get().unavailableCompositionHead === unavailable;
-    const identity = unavailable ? [stateId, unavailable.state_id] : [stateId];
+    const identity = expectedCurrentStateId !== undefined ? [stateId, expectedCurrentStateId] : [stateId];
     let acquisition = acquireSessionOperationRetry("state_revert", activeSessionId, identity);
     if (acquisition.status === "conflict") {
       const reconciled = await reconcileOrphanedSessionOperationRetry(acquisition.existing, activeSessionId);
@@ -2115,8 +2093,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       // A recovery replaces an unreadable head. Block another submission
       // against it until the fenced operation settles.
       if (unavailable) set({ compositionStateLoaded: false });
-      const compositionState = unavailable
-        ? await api.revertToVersion(activeSessionId, stateId, retry.operationId, unavailable.state_id)
+      const compositionState = expectedCurrentStateId !== undefined
+        ? await api.revertToVersion(activeSessionId, stateId, retry.operationId, expectedCurrentStateId)
         : await api.revertToVersion(activeSessionId, stateId, retry.operationId);
       // Drop a result that settles after the user switches sessions.
       if (!sameHead()) {
@@ -2129,7 +2107,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         if (current !== null && current.session_id === activeSessionId && (current.version > compositionState.version || (current !== headAtDispatch && current.version === compositionState.version))) return {};
         return {
           compositionState, selectedNodeId: null,
-          ...(unavailable ? { ...clearedRecoveryState(), compositionStateLoaded: true, error: null, errorDetails: null } : {}),
+          ...(unavailable || state.recoveryError?.partial_state.id === stateId ? { ...clearedRecoveryState(), compositionStateLoaded: true, error: null, errorDetails: null } : {}),
         };
       });
       void get().loadCompositionProposals(activeSessionId);

@@ -133,6 +133,7 @@ def _seed(client: TestClient) -> tuple[str, str, _Audit, _CompiledExecution]:
                 created_at=now,
             )
         )
+        conn.execute(sessions_table.update().where(sessions_table.c.id == session_id).values(current_state_id=state_id))
         conn.execute(
             insert(session_operation_fences_table).values(
                 session_id=session_id,
@@ -332,9 +333,10 @@ def test_closed_request_reports_terminal_state_after_new_state(closed_local_app:
     with client.app.state.phase3_engine.begin() as conn:
         now = database_now(conn)
         assert supersede_open_approvals(conn, session_id=session_id, now=now, record=audit.record_approval_superseded) == (approval_id,)
+        next_id = str(uuid4())
         conn.execute(
             insert(composition_states_table).values(
-                id=str(uuid4()),
+                id=next_id,
                 session_id=session_id,
                 version=2,
                 is_valid=True,
@@ -342,6 +344,7 @@ def test_closed_request_reports_terminal_state_after_new_state(closed_local_app:
                 created_at=now,
             )
         )
+        conn.execute(sessions_table.update().where(sessions_table.c.id == session_id).values(current_state_id=next_id))
 
     _principal(client, "cover")
     stale = client.post(f"/api/approvals/{approval_id}/decide", json={"decision": "approved"})

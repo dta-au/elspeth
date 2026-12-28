@@ -76,6 +76,8 @@ from elspeth.web.sessions.composer_operations import (
     composer_operation_result_hash,
     require_canonical_operation_id,
 )
+from elspeth.web.sessions.current_state import PUBLISHING_ENDS
+from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -1204,6 +1206,7 @@ class ComposerAsyncOperationAuthority:
                 .where(*_key(session_id, operation_id), jobs.c.status == "running")
                 .values(**_terminal_values(failure, now=now, settled_by=settled_by))
             )
+            _retire_unpublished_work(conn, session_id=str(session_id), failed_fence=row.session_operation_id, now=now)
             if release_lapsed_fence:
                 # The arm above proved this exact lapsed, unreleased fence belongs
                 # to the job just settled; release it in the same transaction.
@@ -1541,6 +1544,15 @@ def bind_composer_operation_user_message_on_connection(
         raise AuditIntegrityError("composer user message binding was not fresh")
 
 
+def _retire_unpublished_work(conn: Connection, *, session_id: str, failed_fence: str, now: datetime) -> None:
+    from elspeth.web.sessions.proposal_authority import reject_unpublished_proposals
+
+    supersede_dead_site_pending_interpretation_events(
+        conn, session_id=session_id, build_state_record=None, failed_fence=failed_fence, now=now
+    )
+    reject_unpublished_proposals(conn, session_id=session_id, failed_fence=failed_fence, now=now)
+
+
 def settle_composer_operation_on_connection(
     conn: Connection,
     running: ComposerOperationRunning,
@@ -1575,6 +1587,13 @@ def settle_composer_operation_on_connection(
     if result.rowcount != 1:
         raise ComposerOperationFenceLost(
             session_id=running.claim.session_id, operation_id=running.claim.operation_id, attempt=running.claim.attempt
+        )
+    if isinstance(outcome, ComposerOperationError) and outcome.failure_code not in PUBLISHING_ENDS:
+        _retire_unpublished_work(
+            conn,
+            session_id=str(running.claim.session_id),
+            failed_fence=running.session_operation_context.fence.operation_id,
+            now=now,
         )
     settled = _read(conn, running.claim.session_id, running.claim.operation_id)
     if settled is None:

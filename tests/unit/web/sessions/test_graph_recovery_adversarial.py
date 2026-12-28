@@ -5,7 +5,7 @@ from sys import getrecursionlimit
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, insert, select
+from sqlalchemy import event, insert, select, update
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -19,7 +19,7 @@ from elspeth.web.sessions.composer_operations import ComposerOperationCancelledD
 from elspeth.web.sessions.composer_turn import persist_cancelled_turn_audit
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.graph_recovery import empty_recovery_state
-from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table
+from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table, sessions_table
 from elspeth.web.sessions.protocol import StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.state_envelope import envelope_state_column
@@ -54,6 +54,7 @@ def _insert_unreadable_head(engine, session_id, *, corruption: str):
                 provenance="session_seed",
             )
         )
+        conn.execute(update(sessions_table).where(sessions_table.c.id == str(session_id)).values(current_state_id=str(state_id)))
         if corruption not in {"invalid-envelope", "wrong-sources-shape"}:
             # Deliberately bypass the JSON encoder: corruption can fail in the
             # result processor before _row_to_state_record ever runs.
@@ -211,6 +212,9 @@ async def test_graph_read_never_attributes_old_damage_to_newer_healthy_head(oper
                     created_at=datetime.now(UTC),
                     provenance="session_seed",
                 )
+            )
+            read_connections[-1].execute(
+                update(sessions_table).where(sessions_table.c.id == str(session_id)).values(current_state_id=str(healthy_id))
             )
         return original_convert(row)
 

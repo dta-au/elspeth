@@ -277,7 +277,7 @@ export function RecoveryDiff({
     return (
       <section className="recovery-diff" aria-labelledby="recovery-diff-title">
         <h3 id="recovery-diff-title">Pipeline changes</h3>
-        <p>No pipeline changes to apply.</p>
+        <p>No changes to pipeline components or connections.</p>
       </section>
     );
   }

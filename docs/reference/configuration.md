@@ -3150,8 +3150,8 @@ once for `db+quoted://`. The artifact metadata retains the original name.
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 85 alongside Landscape and the new payload folder. Earlier
-epoch-85 stores have a different `shared_imports` layout.
+at epoch 86 alongside Landscape and the new payload folder. The Sessions
+store records the current pipeline version separately from history.
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
 source that was [not read to its end](#when-a-source-is-not-read-to-its-end),

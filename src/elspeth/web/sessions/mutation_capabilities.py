@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, final
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import Connection, desc, insert, select, update
+from sqlalchemy import Connection, insert, select, update
 
 from elspeth.contracts.composer_admission import AdmissionRecord, AdmittedOperation
 from elspeth.contracts.errors import AuditIntegrityError
@@ -30,6 +30,7 @@ from elspeth.web.coordination.contracts import (
 )
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.converters import state_from_committed_record
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_proposals_table,
@@ -236,7 +237,7 @@ class _SessionComposerMutations:
         current_row = connection.execute(
             select(composition_states_table)
             .where(composition_states_table.c.session_id == session_id)
-            .order_by(desc(composition_states_table.c.version))
+            .where(composition_states_table.c.id == selected_state_id(session_id, self.__state._require_active()[3]))
             .limit(1)
         ).one_or_none()
         if type(proposal.base) is AbsentBase:
@@ -499,7 +500,7 @@ class _SessionComposerMutations:
         current_row = connection.execute(
             select(composition_states_table)
             .where(composition_states_table.c.session_id == session_id)
-            .order_by(desc(composition_states_table.c.version))
+            .where(composition_states_table.c.id == selected_state_id(session_id, self.__state._require_active()[3]))
             .limit(1)
         ).one_or_none()
         actual_current_state_id = UUID(current_row.id) if current_row is not None else None

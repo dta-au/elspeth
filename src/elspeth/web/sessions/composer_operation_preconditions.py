@@ -11,6 +11,7 @@ from sqlalchemy import Connection, select
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.sessions.composer_operations import ComposerOperationError, ComposerOperationPreconditionRefused, ComposerOperationRecord
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.models import (
     chat_messages_table,
     composition_proposals_table,
@@ -74,7 +75,7 @@ def check_composer_operation_preconditions_on_connection(
     current = conn.execute(
         select(composition_states_table.c.id)
         .where(composition_states_table.c.session_id == sid)
-        .order_by(composition_states_table.c.version.desc())
+        .where(composition_states_table.c.id == selected_state_id(sid))
         .limit(1)
     ).one_or_none()
     if (current.id if current is not None else None) != (str(job.base_state_id) if job.base_state_id is not None else None):

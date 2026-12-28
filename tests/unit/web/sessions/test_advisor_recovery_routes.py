@@ -87,8 +87,9 @@ async def test_metadata_recovery_save_does_not_reattribute_prior_advisor_note(tm
         settled = await submit_and_settle(client, app, path=f"/api/sessions/{session.id}/{route}", body=request_body)
         status, response_body = settled.error()
     assert status == 422, response_body
-    after = await service.get_current_state(session.id)
-    assert after is not None
+    assert await service.get_current_state(session.id) == before
+    original, after = await service.get_state_versions(session.id)
+    assert original.id == before.id
     assert after.id != before.id
     assert after.version == before.version + 1
     assert response_body["detail"]["error_type"] == "convergence"
@@ -104,7 +105,7 @@ async def test_metadata_recovery_save_does_not_reattribute_prior_advisor_note(tm
     assert blocker.detail == (ADVISOR_SIGNOFF_PENDING_DETAIL if patch else facts.advisor_signoff.detail)
     assert blocker.note == (None if patch else facts.advisor_signoff.note)
     assert blocker.suggestion == (None if patch else facts.advisor_signoff.suggestion)
-    # The next unchanged turn must not skip review of the changed intent.
+    # Restoring this partial must not skip review of the changed intent.
     assert advisor_block_covers_unchanged_graph(reloaded_facts, rebuilt, initial_version=rebuilt.version) is (not patch)
 
 

@@ -83,7 +83,8 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # Epoch 84 binds admitted Composer operations to tool calls and private evidence.
 # Epoch 85 records credential findings with detector version 3 and advisor
 # checkpoint passes without a count of removed e-mail addresses.
-SESSION_SCHEMA_EPOCH = 85
+# Epoch 86 separates published state from turn checkpoints in history.
+SESSION_SCHEMA_EPOCH = 86
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"
@@ -271,6 +272,13 @@ sessions_table = Table(
     "sessions",
     metadata,
     Column("id", String, primary_key=True),
+    Column("current_state_id", String, nullable=True),
+    ForeignKeyConstraint(
+        ["current_state_id", "id"],
+        ["composition_states.id", "composition_states.session_id"],
+        name="fk_sessions_current_state",
+        use_alter=True,
+    ),
     # The historical column name is retained; values are canonical identity IDs.
     Column("user_id", String, ForeignKey("identities.identity_id", ondelete="RESTRICT"), nullable=False, index=True),
     Column("auth_provider_type", String, nullable=False, default="local"),
@@ -790,6 +798,7 @@ composition_states_table = Table(
     # constraint exists solely so SQL engines (including Postgres) will
     # accept (id, session_id) as an FK reference.
     UniqueConstraint("id", "session_id", name="uq_composition_state_id_session"),
+    Index("ix_composition_states_turn", "session_id", "creator_operation_id", "version"),
     # Closed enum: every value corresponds to a documented writer path
     # in spec §4.1.2 (``session_fork`` is the cross-session fork-copy
     # value).
@@ -4153,6 +4162,11 @@ Index(
     composer_async_operations_table.c.created_at,
     sqlite_where=composer_async_operations_table.c.status == "queued",
     postgresql_where=composer_async_operations_table.c.status == "queued",
+)
+Index(
+    "ix_composer_async_operations_checkpoint_owner",
+    composer_async_operations_table.c.session_id,
+    composer_async_operations_table.c.session_operation_id,
 )
 Index(
     "uq_composer_async_operations_bound_fence",
