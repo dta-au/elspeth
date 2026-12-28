@@ -10,6 +10,33 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from mcp.types import JSONRPCResponse
 from sqlalchemy import select, update
+
+from elspeth.composer_mcp import server
+from elspeth.composer_mcp.audit import events_sidecar_path
+from elspeth.composer_mcp.session import SessionManager
+from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.core.canonical import stable_hash
+from elspeth.web.blobs.service import _row_to_blob_record
+from elspeth.web.composer import tool_batch
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
+from elspeth.web.composer.tools import _dispatch, blobs
+from elspeth.web.composer.tools._common import ToolContext, ToolResult
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
+from elspeth.web.composer.tools.discovery import is_mutation_tool
+from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
+from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+from elspeth.web.sessions import models
+from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.routes.composer import proposals
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.proposal_admission import staged_admission
 from tests.helpers.session_fences import acquire_compose_context
@@ -39,33 +66,6 @@ from tests.unit.web.composer.tool_dictionary.surfaces import (
     executable_surfaces,
 )
 from tests.unit.web.sessions import test_routes as routes
-
-from elspeth.composer_mcp import server
-from elspeth.composer_mcp.audit import events_sidecar_path
-from elspeth.composer_mcp.session import SessionManager
-from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
-from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
-from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
-from elspeth.core.canonical import stable_hash
-from elspeth.web.blobs.service import _row_to_blob_record
-from elspeth.web.composer import tool_batch
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tool_error_payloads import arg_error_payload
-from elspeth.web.composer.tools import _dispatch, blobs
-from elspeth.web.composer.tools._common import ToolContext, ToolResult
-from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.discovery import is_mutation_tool
-from elspeth.web.composer.tools.mutation_responses import MutationResponseContract
-from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
-from elspeth.web.sessions import models
-from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.routes.composer import proposals
 
 FILE = "update_blob"
 META = "set_metadata"

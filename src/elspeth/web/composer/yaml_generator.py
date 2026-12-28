@@ -224,7 +224,7 @@ class LoweredGateEntry(TypedDict):
     input: str
     condition: str
     routes: dict[str, str]
-    on_error: NotRequired[str]
+    on_error: str
     fork_to: NotRequired[list[str]]
 
 
@@ -367,17 +367,17 @@ def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, 
         for g in gates:
             _require_node_key(g, "condition", "Gate")
             _require_node_key(g, "routes", "Gate")
+            if g["on_error"] is None or not g["on_error"].strip():
+                raise PipelineLoweringError(
+                    f"Gate '{g['id']}' has no on_error. " + on_error_guidance(g["input"], state.sources, state.nodes)
+                )
             entry: LoweredGateEntry = {
                 "name": g["id"],
                 "input": g["input"],
                 "condition": g["condition"],
                 "routes": g["routes"],
+                "on_error": g["on_error"],
             }
-            if g["on_error"] is None or not g["on_error"].strip():
-                raise PipelineLoweringError(
-                    f"Gate '{g['id']}' has no on_error. " + on_error_guidance(g["input"], state.sources, state.nodes)
-                )
-            entry["on_error"] = g["on_error"]
             # fork_to is conditionally present — only on fork gates
             if "fork_to" in g:
                 entry["fork_to"] = g["fork_to"]

@@ -171,7 +171,7 @@ describe("deriveVersionLabel", () => {
       ]),
     ];
     expect(deriveVersionLabel(version, [version], messages)).toBe(
-      "Applied: Adds or replaces a connection between two nodes in the pipeline.",
+      "Applied: Draws a connection. A link to an output can also change where rows go.",
     );
   });
 

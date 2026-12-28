@@ -199,9 +199,9 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # order, conditions that match no route, what a blocking finding means and the
 # work limit of the CSV check, and two tool descriptions name the order fields.
 # The turn count is unchanged.
-# On the combined tree the result_checks guidance and metadata description
-# bring the largest of the same two turns from 307,807 to 307,912 bytes.
-# Keep the measured 68 bytes of headroom.
+# The joined tree measures 303,062 and 305,380 bytes for the same two turns.
+# The corrected proposal guidance saves four bytes on each turn, leaving
+# 2,600 bytes of headroom under the existing per-turn limit.
 ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 307_980
 
 # Keep the existing two-payload allowance for catalog discovery followed by a

@@ -20,6 +20,24 @@ from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
+
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import SecretInventoryItem
+from elspeth.web.composer import pipeline_planner, tool_batch
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.source_inspection import inspect_blob_content
+from elspeth.web.composer.state import ValidationEntry, ValidationSummary
+from elspeth.web.composer.tools import _dispatch
+from elspeth.web.composer.tools._common import ToolContext
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
+from elspeth.web.composer.tools.binding import BoundToolCall
+from elspeth.web.composer.tools.discovery import is_cacheable_discovery_tool
+from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.helpers.tool_calls import execute_tool
@@ -40,24 +58,6 @@ from tests.unit.web.composer.tool_dictionary.observations import _json
 from tests.unit.web.composer.tool_dictionary.surfaces import _unique_json_object
 from tests.unit.web.composer.tool_dictionary.web_cases import _STRICT, _feedback
 from tests.unit.web.conftest import _make_session
-
-from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.secrets import SecretInventoryItem
-from elspeth.web.composer import pipeline_planner, tool_batch
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.source_inspection import inspect_blob_content
-from elspeth.web.composer.state import ValidationEntry, ValidationSummary
-from elspeth.web.composer.tools import _dispatch
-from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.binding import BoundToolCall
-from elspeth.web.composer.tools.discovery import is_cacheable_discovery_tool
-from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import blobs_table
-from elspeth.web.sessions.schema import initialize_session_schema
 
 PAGE, META, ALL, READY = "get_blob_content", "get_blob_metadata", "list_blobs", "list_composer_blobs"
 INSPECT, REFS, CHECK, WHOLE = "inspect_source", "list_secret_refs", "validate_secret_ref", "read_attachment"

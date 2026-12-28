@@ -293,7 +293,7 @@ def test_skill_texts_state_the_tool_limits() -> None:
         # test_authoring_reconciliation.py::test_named_blob_source_reports_round_trip_unavailable
         (composer, "(`round_trip_unavailable`): read the step by its id instead"),
         # test_explicit_approval_containment.py: "can no longer be accepted"
-        (composer, "a conflict at acceptance rejects the proposal. Reload and propose again."),
+        (composer, "accepting is refused: ask the user to reject it, then propose again."),
         # test_request_interpretation_review_tool.py: accepts a named source component.
         (composer, 'or `"source:<name>"` for a named source'),
         (composer, 'use `on_miss: "null"` (that string; a bare `null` means unset'),

@@ -10,6 +10,12 @@ from uuid import UUID
 
 import pytest
 from mcp.types import JSONRPCResponse, TextContent
+
+from elspeth.composer_mcp import server, session
+from elspeth.composer_mcp.audit import verify_events_sidecar_integrity
+from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.web.composer.state import CompositionState
+from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.tool_contracts.test_contracts import HERE, REDACTED, Row
 from tests.unit.web.composer.tool_dictionary import blocks
 from tests.unit.web.composer.tool_dictionary import mcp_cases as mcp
@@ -17,12 +23,6 @@ from tests.unit.web.composer.tool_dictionary.observations import _json
 from tests.unit.web.composer.tool_dictionary.reference_sentences import sentences
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 from tests.unit.web.composer.tool_dictionary.surfaces import _unique_json_object
-
-from elspeth.composer_mcp import server, session
-from elspeth.composer_mcp.audit import verify_events_sidecar_integrity
-from elspeth.config_loading import load_settings_from_yaml_string
-from elspeth.web.composer.state import CompositionState
-from elspeth.web.dependencies import create_catalog_service
 
 NEW, SAVE, LOAD, LIST, DELETE, YAML = TOOLS = (
     "new_session",
@@ -158,7 +158,10 @@ class Walk:
                 assert block.text.startswith(f"Corrupt session file for {BAD}: invalid JSON")
                 before[f".{BAD}.lock"] = b""
             else:
-                assert f"Refusing stale save for {sid}. Reload the session before saving." in block.text
+                assert prior == 5
+                assert block.text == (
+                    f"Refusing stale save for {sid}: both copies are version 5 but their contents differ. Reload the session before saving."
+                )
             step["answer"] = block.text
             self.audit(before, step)
             return {}

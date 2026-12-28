@@ -64,7 +64,7 @@ describe("ToolCallCard", () => {
   it.each([
     ["get_blob_content", /text content of a session file/],
     ["get_blob_metadata", /session file's name, size, and status/],
-    ["inspect_source", /headers, inferred types, and sample-row count/],
+    ["inspect_source", /columns and their likely types/],
     ["set_source_from_blob", /session file as the pipeline's data source/],
     ["set_source_from_blobs", /files containing user-provided content/],
     ["wire_blob_inline_ref", /session file's content/],
@@ -141,7 +141,7 @@ describe("ToolCallCard", () => {
         }}
       />,
     );
-    expect(screen.getByText("Proposed: Asks you to review an assumption the planner made before it is built into the pipeline.")).toBeInTheDocument();
+    expect(screen.getByText("Proposed: Records an assumption the planner made, so that it can be reviewed.")).toBeInTheDocument();
     expect(screen.getByText(rationale)).toBeInTheDocument();
     expect(screen.queryByText(/subjective|underspecified|prompt template/)).not.toBeInTheDocument();
   });
@@ -222,7 +222,7 @@ describe("ToolCallCard", () => {
           proposal={null}
         />,
       );
-      expect(screen.getByText("Applied: Adds a new transform or gate node, or replaces an existing one with the same id.")).toBeInTheDocument();
+      expect(screen.getByText("Applied: Adds or replaces a step, or changes an existing transform’s routing.")).toBeInTheDocument();
       expect(screen.getByText("v3")).toBeInTheDocument();
       expect(screen.queryByText(/Looked up/)).not.toBeInTheDocument();
     });
@@ -234,7 +234,7 @@ describe("ToolCallCard", () => {
           proposal={null}
         />,
       );
-      expect(screen.getByText("Applied: Adds a new transform or gate node, or replaces an existing one with the same id.")).toBeInTheDocument();
+      expect(screen.getByText("Applied: Adds or replaces a step, or changes an existing transform’s routing.")).toBeInTheDocument();
       expect(screen.queryByText(/^v\d+$/)).not.toBeInTheDocument();
     });
 
@@ -247,7 +247,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Attempted: Adds a new transform or gate node, or replaces an existing one with the same id. (not applied)",
+          "Attempted: Adds or replaces a step, or changes an existing transform’s routing. (not applied)",
         ),
       ).toBeInTheDocument();
       expect(screen.queryByText(/Looked up/)).not.toBeInTheDocument();
@@ -262,7 +262,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Failed: Adds a new transform or gate node, or replaces an existing one with the same id.",
+          "Failed: Adds or replaces a step, or changes an existing transform’s routing.",
         ),
       ).toBeInTheDocument();
     });
@@ -276,7 +276,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Cancelled: Adds a new transform or gate node, or replaces an existing one with the same id.",
+          "Cancelled: Adds or replaces a step, or changes an existing transform’s routing.",
         ),
       ).toBeInTheDocument();
     });
@@ -295,7 +295,7 @@ describe("ToolCallCard", () => {
       );
       expect(
         screen.getByText(
-          "Ran: Adds a new transform or gate node, or replaces an existing one with the same id.",
+          "Ran: Adds or replaces a step, or changes an existing transform’s routing.",
         ),
       ).toBeInTheDocument();
       expect(screen.queryByText(/Completed/)).not.toBeInTheDocument();
@@ -389,7 +389,7 @@ describe("ToolCallCard humanised primary label (elspeth-af559a0bab)", () => {
     );
     expect(
       screen.getByText(
-        "Applied: Adds a new transform or gate node, or replaces an existing one with the same id.",
+        "Applied: Adds or replaces a step, or changes an existing transform’s routing.",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("upsert_node", { selector: "code" })).toBeInTheDocument();
@@ -405,7 +405,7 @@ describe("ToolCallCard humanised primary label (elspeth-af559a0bab)", () => {
     );
     expect(
       screen.getByText(
-        "Attempted: Adds a new transform or gate node, or replaces an existing one with the same id. (not applied)",
+        "Attempted: Adds or replaces a step, or changes an existing transform’s routing. (not applied)",
       ),
     ).toBeInTheDocument();
   });
@@ -443,7 +443,7 @@ describe("ToolCallCard humanised primary label (elspeth-af559a0bab)", () => {
     );
     expect(
       screen.getByText(
-        "Completed: Asks you to review an assumption the planner made before it is built into the pipeline.",
+        "Completed: Records an assumption the planner made, so that it can be reviewed.",
       ),
     ).toBeInTheDocument();
     expect(
