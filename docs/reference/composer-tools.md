@@ -183,7 +183,7 @@ Get the expression syntax reference for gate conditions, value_transform express
 
 **When to use:** Before writing any of these expressions. Expressions are security-validated — only a restricted subset of Python is allowed. Types come from upstream declarations (source, conversions, and authored outputs); expressions never coerce.
 
-**Not yet met in 0.8.22:** `True` and `False` count as 1 and 0 in arithmetic, and text `%` formats its operand.
+**Not yet met in 0.8.22:** `True` and `False` count as 1 and 0 in arithmetic and comparisons, and text `%` formats its operand.
 
 ---
 
@@ -540,7 +540,7 @@ Apply a shallow merge-patch to a node's options.
 
 **Replacing an LLM prompt with new text.** A patch that carries changed `prompt_template` text together with `prompt_template_parts: null` replaces the node's whole prompt. A structured prompt's `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, the applied result lists them in `superseded_review_ids`, and the new text gets its own pending `llm_prompt_template` review card. Old approvals do not apply. Other reviews on the node (model choice, pipeline decisions) are kept. Leave `interpretation_requirements` out of the patch; sent as `null` it is refused. Text exactly equal to the node's existing prompt (the stored text, or the text `get_pipeline_state` returns for it; the same characters, whitespace and line endings included) preserves the prompt's structure when `prompt_template_parts` is absent or null and in all three tools; the applied result lists these nodes in `prompt_unchanged_node_ids`, and never also in `superseded_review_ids`. `upsert_node` and `set_pipeline` accept the explicit pair in a node's `options`, and refuse a changed `prompt_template` on a structured prompt without `prompt_template_parts: null` (`prompt_template_parts_required`), because a whole node re-sent with stale text must not flatten a reviewed prompt. A file marker is never accepted this way: bind a file with `wire_blob_inline_ref`.
 
-**Not yet met in 0.8.22:** review can be automatic or deferred while other validation errors remain.
+**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card. Other validation errors can delay the card.
 
 ---
 
@@ -625,7 +625,7 @@ Change exact text in one inline prompt of an LLM node.
 
 **Once applied:** `target`, `changed`, `replacement_count`, `length_chars`, `size_bytes` and `sha256`. The prompt review reopens after a change.
 
-**Not yet met in 0.8.22:** review can be automatic or deferred, so a new card may not appear.
+**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card. Other validation errors can delay the card.
 
 **When to use:** For partial edits. Inspect first, edit in another batch and inspect after application for the revision ID.
 
@@ -643,7 +643,7 @@ List uploaded/created files (blobs) in this session with metadata.
 |-----------|------|----------|-------------|
 | `offset` | integer | No | Number of newer files to skip; default 0 |
 
-**Returns:** Array of blob records with ID, filename, MIME type, size, creation time, status, creator and creation modality. Pages list up to 50 files, newest first. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older files not listed. It also gives the next offset or marks the end. An unlisted file still works by its ID.
+**Returns:** Array of blob records with ID, filename, MIME type, size, creation time, status, creator and creation modality. Pages list up to 50 files, newest first. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older files not listed. It also gives the next offset or marks the end. An unlisted ready file still works by its ID.
 
 **Not yet met in 0.8.21:** the records carry no creation time, and on later pages the hint gives the total and the offset, not the number of older files.
 
@@ -714,7 +714,7 @@ Wire a blob as the pipeline source. For mixed documents with `set_source_from_bl
 | `source_name` | string | No | Name of the source to bind; default `"source"` |
 | `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them once applied. Supplied options replace them all. When a CSV or JSON file changes, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. For headerless files (`columns`), check the layout yourself. The result also says when a column promise given for the earlier file was dropped. The file binding, its reviews and values derived from the earlier file always follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
 
-**Not yet met in 0.8.22:** an explicit setting that matches the old file’s default can be dropped.
+**Not yet met in 0.8.22:** a stored `delimiter` or `format` can be replaced by the new file's own. The result names both values.
 
 **Not yet met in 0.8.22:** an incompatible encoding can pass as unchecked and stay on the new file.
 
@@ -736,7 +736,7 @@ Wire a ready blob into a plugin option as audited inline content.
 | `blob_id` | string | **Yes** | Ready inline-text blob ID to wire; for prompts, upload or create plain text (.txt or .md) |
 | `encoding` | string | No | One of `utf-8`, `utf-8-sig`, `utf-16`, or `latin-1`; defaults to `utf-8` |
 
-**When to use:** When a long-form config field, such as an LLM prompt template or SQL query, should be supplied from a session blob without exposing the bytes to the composer LLM. The tool pins `sha256` from blob metadata. A user-created or agent-authored UTF-8 text file may bind to `llm` `prompt_template`, `system_prompt`, or one `queries.<name>.template` / `queries.<index>.template` scalar. Binding opens a mandatory card with the full file text. The user approves it before validation or Run admits the file. A content change or re-point opens a new card and requires another approval. The server checks current file bytes again at run admission and records their hash in Landscape.
+**When to use:** When a long-form config field, such as an LLM prompt template or SQL query, should be supplied from a session blob without exposing the bytes to the composer LLM. The tool pins `sha256` from blob metadata. A user-created or agent-authored UTF-8 text file may bind to `llm` `prompt_template`, `system_prompt`, or one `queries.<name>.template` / `queries.<index>.template` scalar. Binding opens a mandatory card with the full file text. The user approves it before validation or Run admits the file. A content change or re-point opens a new card and requires another approval, except for a Save by the session owner in the node inspector, described below. The server checks current file bytes again at run admission and records their hash in Landscape.
 
 Binary MIME, `model`, whole `queries` and malformed markers are refused. `wire_blob_inline_ref` onto `prompt_template` replaces the whole prompt, including a structured one: its `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card, which supersedes them. Onto `system_prompt` or one query template it replaces only that text and removes no term review. A query template is refused with `vague_term_query_override` while the node-level prompt has a pending term review; approve that review first, then wire again. Bind the file to `prompt_template` instead only if it is meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. To keep a structured prompt, edit its text parts in place with `change_substring` or `patch_node_options`, preserving `interpretation_ref` entries; the prompt review card reopens, and a term whose row is still `resolved` kept its definition. To replace it with new text rather than a file, see `patch_node_options`. A file marker written straight onto a structured prompt by `patch_node_options`, `upsert_node`, `set_pipeline` or imported YAML is refused (`prompt_template_parts_required`) and the refusal points at `wire_blob_inline_ref`. `change_substring` accepts only inline prompt options (`node_option`) and structured prompt text parts (`prompt_part`), not files.
 
@@ -957,7 +957,7 @@ Leave secrets and personal data out of every field.
 
 **When to use:** Before `set_pipeline` for security, safety or red-listed plugins. Use `cannot_complete` at the first blocker. The advisor either confirms a stop or gives a concrete supported action.
 
-**Not yet met in 0.8.22:** a time limit, exhausted budget or failed call can leave the advisor without a decision.
+**Not yet met in 0.8.22:** a time limit, an exhausted budget, or a failed or unreadable answer can leave the advisor without a decision.
 
 ---
 
@@ -1077,7 +1077,7 @@ Delete a saved session. Its event history stays.
 
 Every tool returns a `ToolResult`. A failure carries `error`, and `error_code` when the failure has a closed code.
 
-**Not yet met in 0.8.22:** standalone MCP session and export tools return their own responses. Advisor replies use `status`. Some failures give only `validation.errors`.
+**Not yet met in 0.8.22:** ordinary failures give the reason in `validation.errors`, with an `error_code` where the entry has one, and carry no `error`. Advisor replies use `status`. Standalone MCP session and export tools return their own responses.
 
 Argument refusals carry `error` and `error_code`. Recovery ends the turn. For each model or MCP request, Composer
 delivers hints as strings only when the request offers all the tools each hint
@@ -1119,7 +1119,7 @@ Always present:
 | `affected_nodes` | Component ids the call touched |
 | `version` | Pipeline state version after this call (increments on each pipeline state mutation) |
 
-**Not yet met in 0.8.22:** advisor replies and standalone MCP session and export results have their own formats.
+**Not yet met in 0.8.22:** an argument refusal can carry only `success`, `error`, `error_code` and repair details. Advisor replies and standalone MCP session and export results have their own formats.
 
 Present only when set:
 
@@ -1133,7 +1133,7 @@ Present only when set:
 | `validation_guidance` | failed mutations | `codes`: each `error_code` → `explanation` and `suggested_fix`; `explain_tool` when a code had no catalogue entry |
 | `applied_component` | successful incremental mutations | The stored `source` / `sources` / `nodes` / `outputs` / `edges` the call touched — the authoritative post-change state, so no confirming read is needed. The mutation echo shows which rows exist. |
 
-**Not yet met in 0.8.22:** some failures report `validation.errors` instead of `data.error`. The echo can omit a structured prompt review.
+**Not yet met in 0.8.22:** ordinary failures report in `validation.errors`, not in `data.error`. The echo gives no review status, can omit a structured prompt review, and is left out when it is too large or has no exact form. Then read the component with `get_pipeline_state`.
 
 `set_pipeline` results additionally carry `pipeline_content_hash_schema` and
 `pipeline_content_hash`, attached after dispatch for recovery.
