@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.row_data import RowDataResult, RowDataState
+from elspeth.core.canonical import canonical_json
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.replay_payload_store import collect_source_payload_refs
 from tests.unit.core.test_replay_local_io import _MemoryStore
@@ -35,7 +36,12 @@ def test_replay_blob_fields_include_textract_llm_images_and_web_multipart() -> N
     factory = SimpleNamespace(
         query=SimpleNamespace(
             iter_rows_for_run=lambda _: [
-                [SimpleNamespace(row_id=key, source_node_id=key, source_row_index=0, source_data_ref=None) for key in rows]
+                [
+                    SimpleNamespace(
+                        row_id=key, source_node_id=key, source_row_index=0, source_data_ref=store.store(canonical_json(data).encode())
+                    )
+                    for key, data in rows.items()
+                ]
             ],
             get_row_data=lambda key: RowDataResult(state=RowDataState.AVAILABLE, data=rows[key]),
             get_all_tokens_for_run=lambda _: [],

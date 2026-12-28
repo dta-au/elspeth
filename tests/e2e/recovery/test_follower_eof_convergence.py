@@ -11,6 +11,7 @@ from typing import Any, Literal
 import pytest
 from sqlalchemy import select
 
+from elspeth.cli_payload import payload_policy
 from elspeth.contracts import PipelineRow, RunStatus
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.plugin_context import PluginContext
@@ -77,7 +78,13 @@ def join_as_follower(env: dict[str, Any], run_id: str, *, item_heartbeat_seconds
     config, settings, graph = env["config"], env["settings"], env["graph"]
     binding = require_ready_payload_root(env["db"], env["payload_store"].base_path)
     member = env["orchestrator"].join_run(run_id, settings, config=config, graph=graph, payload_binding=binding)
-    store = member_payload_store(env["db"], binding=binding, member_token=member, dependencies=PayloadDependencyPlan.from_graph(graph))
+    store = member_payload_store(
+        env["db"],
+        binding=binding,
+        member_token=member,
+        dependencies=PayloadDependencyPlan.from_graph(graph),
+        policy=payload_policy(settings.payload_store, continuation=(env["db"], run_id)),
+    )
     factory = RecorderFactory(env["db"], payload_store=store)
     processor = build_follower_processor(
         factory=factory,
