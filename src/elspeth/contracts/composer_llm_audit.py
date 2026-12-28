@@ -58,6 +58,9 @@ ComposerLLMProviderCostSource = Literal[
     "litellm.cost_per_token",
 ]
 
+ComposerRefusalCostSource = Literal["request_refused", "rate_limited"]
+ComposerCallCostSource = ComposerLLMProviderCostSource | ComposerRefusalCostSource
+
 PROVIDER_COST_SOURCE_NOT_AVAILABLE: ComposerLLMProviderCostSource = "not_available"
 PROVIDER_COST_SOURCE_RESPONSE_USAGE_COST: ComposerLLMProviderCostSource = "response_usage.cost"
 PROVIDER_COST_SOURCE_HIDDEN_PARAMS_RESPONSE_COST: ComposerLLMProviderCostSource = "_hidden_params.response_cost"
@@ -67,6 +70,7 @@ _VALID_PROVIDER_COST_SOURCES = {
     PROVIDER_COST_SOURCE_RESPONSE_USAGE_COST,
     PROVIDER_COST_SOURCE_HIDDEN_PARAMS_RESPONSE_COST,
     PROVIDER_COST_SOURCE_COST_PER_TOKEN,
+    *get_args(ComposerRefusalCostSource),
 }
 
 # Recorded in place of a served-endpoint name that is present but outside the
@@ -577,7 +581,7 @@ class ComposerLLMCall:
     provider_cost: float | None = None
     # Catalog identity configured for fallback pricing, independent of routing.
     pricing_model: str | None = None
-    provider_cost_source: ComposerLLMProviderCostSource = PROVIDER_COST_SOURCE_NOT_AVAILABLE
+    provider_cost_source: ComposerCallCostSource = PROVIDER_COST_SOURCE_NOT_AVAILABLE
     max_completion_tokens_requested: int | None = None
     planner_policy_hash: str | None = None
     planner_call_ordinal: int | None = None
@@ -709,7 +713,15 @@ class ComposerLLMCall:
         if self.provider_cost is None and self.provider_cost_source != PROVIDER_COST_SOURCE_NOT_AVAILABLE:
             raise ValueError("provider_cost_source must be not_available when provider_cost is None")
         if self.provider_cost is not None and self.provider_cost_source == PROVIDER_COST_SOURCE_NOT_AVAILABLE:
-            raise ValueError("provider_cost_source must identify the provider metadata field when provider_cost is set")
+            raise ValueError("provider_cost_source must identify the cost evidence when provider_cost is set")
+        if self.provider_cost_source in get_args(ComposerRefusalCostSource):
+            matching_failure = (
+                self.status is ComposerLLMCallStatus.BAD_REQUEST_ERROR
+                if self.provider_cost_source == "request_refused"
+                else self.status is ComposerLLMCallStatus.API_ERROR
+            )
+            if not matching_failure or self.provider_cost != 0.0:
+                raise ValueError("A refusal cost source requires the matching failure and zero cost")
         # The public projection drops private evidence. Reject a contradictory
         # refusal before the quota ledger can receive that narrower projection.
         if self.error_class == InvalidHTTPHeaderValue.__name__ and not self.is_header_refusal:

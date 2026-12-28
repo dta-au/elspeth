@@ -156,6 +156,23 @@ def test_provider_cost_fields_are_serialized_without_fabricating_cost() -> None:
     assert payload["provider_cost_source"] == "response_usage.cost"
 
 
+@pytest.mark.parametrize(
+    ("source", "status", "cost"),
+    [
+        ("request_refused", ComposerLLMCallStatus.BAD_REQUEST_ERROR, 0.01),
+        ("rate_limited", ComposerLLMCallStatus.TIMEOUT, 0.0),
+        ("rate_limited", ComposerLLMCallStatus.BAD_REQUEST_ERROR, 0.0),
+        ("request_refused", ComposerLLMCallStatus.AUTH_ERROR, 0.0),
+        ("request_refused", ComposerLLMCallStatus.API_ERROR, 0.0),
+    ],
+)
+def test_refusal_cost_requires_matching_failure_and_zero(source: str, status: ComposerLLMCallStatus, cost: float) -> None:
+    with pytest.raises(ValueError, match="matching failure and zero cost"):
+        _make_call(
+            status=status, error_class="ProviderError", error_message="ProviderError", provider_cost=cost, provider_cost_source=source
+        )
+
+
 def test_pricing_identity_is_retained_in_serialized_audit() -> None:
     call = _make_call(model_requested="openai/operator-datazone", pricing_model="azure/gpt-4o")
     payload = call.to_dict()

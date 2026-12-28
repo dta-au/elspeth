@@ -4037,9 +4037,6 @@ async def _plan_pipeline_inner(
             received: tuple[PrivateReceivedDiagnostic, ...] = (),
         ) -> ComposerLLMCall:
             nonlocal continuation_cost_known
-            # Preserve the historical validated-success accumulator. Unknown
-            # earlier transport cost cannot become free END allowance.
-            continuation_cost_known = False
             # A size rejection is a rejected request: named only on a call recorded as one.
             size_rejection = request_size_rejection(exc) if status is ComposerLLMCallStatus.BAD_REQUEST_ERROR else None
             header_refused = isinstance(exc, InvalidHTTPHeaderValue)
@@ -4070,6 +4067,10 @@ async def _plan_pipeline_inner(
                 provider_custody=provider_custody,
                 context_budget=context_budget,
             )
+            # A proven refusal costs zero. A later refusal cannot restore
+            # headroom lost to an earlier attempt whose cost is unknown.
+            if failed_call.provider_cost is None:
+                continuation_cost_known = False
             if received:
                 failed_call = replace(
                     failed_call,
