@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
@@ -54,8 +53,16 @@ def test_readme_upgrading_section_states_the_standing_policy() -> None:
 
 
 def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
-    """Current release guidance names its epochs and preservation policy."""
-    version = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    text = _upgrade_notes(_readme_text(), "0.8.22")
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records which pipeline version is current" in text
+    assert (
+        f"Provision a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH}), a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH})" in text
+    )
+    assert "The new application refuses earlier Sessions stores. There is no migration." in text
+
+
+def test_readme_0821_cutover_keeps_its_own_epochs() -> None:
+    version = "0.8.21"
     readme = _readme_text()
     text = _section(readme, f"\n## What changed in {version}\n")
 
@@ -63,7 +70,7 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     assert "ELSPETH removes no stored payload files in this release" in text
     assert "docs/runbooks/database-maintenance.md#payload-retention" in text
     assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the version of the credential check as 3" in text
+    assert "Sessions epoch 85 records the version of the credential check as 3" in text
     assert "Epoch 84 records the operation that every completed web Composer tool call was admitted as" in text
     assert "Epoch 83 records the tools required by each post-call hint" in text
     assert "Epoch 82 records shared pipeline imports, their files and publication attempts" in text
@@ -75,10 +82,9 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     assert "refuses Landscape epochs 52 through 56 from earlier 0.8.21 builds" in text
     assert "Preserve the old installation with its databases and payload folder" in text
     assert (
-        f"Provision a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH}), an empty payload folder "
-        f"and a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH}) together"
+        "Provision a fresh Landscape database (epoch 57), an empty payload folder and a fresh Sessions store (epoch 85) together"
     ) in text
-    assert f"earlier builds of Sessions epoch {SESSION_SCHEMA_EPOCH}, where `shared_imports` had a different layout" in text
+    assert "earlier builds of Sessions epoch 85, where `shared_imports` had a different layout" in text
     assert "There is no migration" in text
     assert "Earlier releases refuse stores created by 0.8.21" in text
     assert "`audit-export-v4`" in text

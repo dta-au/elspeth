@@ -94,9 +94,7 @@ def test_cli_quota_policy_is_not_disabled_by_absent_issuance_defaults(tmp_path, 
         if explicit_quota:
             # An explicit operator policy remains authoritative even when the
             # boot settings do not issue new identity policies.  An empty
-            # ledger is measured zero, so the first operation is admitted;
-            # ``TOKEN_ACCOUNTING_UNAVAILABLE`` is reserved for unknown or
-            # pending provider evidence.
+            # ledger is measured zero, so the first operation is admitted.
             assert decision.refusal_reason is None
             assert decision.evidence.identity_policy_id == quota_id
             assert decision.evidence.quota_disposition is QuotaDisposition.WITHIN_CAP

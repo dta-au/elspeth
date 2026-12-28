@@ -961,6 +961,19 @@ def test_collector_preserves_jsonb_concatenation_grouping() -> None:
     assert any(issue.subject.endswith("CHECK constraint SQL mismatch") for issue in issues)
 
 
+def test_postgres_restored_varchar_in_check_preserves_literal_values() -> None:
+    declared = "value_text IN ('live', 'bundled')"
+    restored = "value_text::text = ANY (ARRAY[('live'::character varying)::text, ('bundled'::character varying)::text])"
+    assert _static_check_issues(declared, restored) == ()
+
+
+@pytest.mark.parametrize("first", ["'Live'::character varying", "'live'::character varying(2)", "'live'::integer", "'live'::bpchar"])
+def test_postgres_restored_varchar_in_check_rejects_changed_operand(first: str) -> None:
+    restored = f"value_text::text = ANY (ARRAY[({first})::text, ('bundled'::character varying)::text])"
+    issues = _static_check_issues("value_text IN ('live', 'bundled')", restored)
+    assert any(issue.subject.endswith("CHECK constraint SQL mismatch") for issue in issues)
+
+
 def test_collector_preserves_explicit_varchar_cast_inside_function_argument() -> None:
     issues = _static_check_issues("trusted.f(value_text::text) = true", "trusted.f(value_text) = true")
 

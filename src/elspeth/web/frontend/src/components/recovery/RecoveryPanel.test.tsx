@@ -56,6 +56,13 @@ function renderPanel(
   return { ...result, props };
 }
 
+it("offers a named unfinished version without requiring transcript evidence", async () => {
+  const { props } = renderPanel({ currentState: null, recoveryError: { ...makeRecoveryError(), failed_turn: null } });
+  expect(screen.getByRole("dialog")).toHaveTextContent("Your pipeline is unchanged. Unfinished version 3 is in the version history.");
+  await userEvent.setup().click(screen.getByRole("button", { name: "Restore version 3" }));
+  expect(props.onApply).toHaveBeenCalledOnce();
+});
+
 function Harness({
   onApply,
   onDiscard,
@@ -74,8 +81,8 @@ function Harness({
           activeSessionId="session-1"
           currentState={makeState(1)}
           recoveryError={makeRecoveryError()}
-          onApply={(options) => {
-            const result = onApply(options);
+          onApply={async (options) => {
+            const result = await onApply(options);
             if (result.applied) {
               setOpen(false);
             }
@@ -107,10 +114,10 @@ describe("RecoveryPanel", () => {
     const dialog = within(screen.getByRole("dialog"));
 
     expect(dialog.getByRole("alert")).toHaveTextContent(
-      "The partial draft was not saved on the server. Discard recovery and retry the composer step.",
+      "No version was saved. Close this dialog and retry the Composer step.",
     );
-    expect(dialog.queryByRole("button", { name: "Apply partial draft" })).not.toBeInTheDocument();
-    expect(dialog.queryByRole("button", { name: "Apply anyway" })).not.toBeInTheDocument();
+    expect(dialog.queryByRole("button", { name: /Restore version/ })).not.toBeInTheDocument();
+    expect(dialog.queryByRole("button", { name: "Restore version 3 anyway" })).not.toBeInTheDocument();
     await waitFor(() => expect(dialog.getByRole("button", { name: "Discard recovery" })).toHaveFocus());
     await user.keyboard("{Enter}");
     expect(props.onDiscard).toHaveBeenCalledTimes(1);
@@ -122,7 +129,7 @@ describe("RecoveryPanel", () => {
     renderPanel();
 
     expect(
-      screen.getByRole("dialog", { name: "Recover partial composer draft" }),
+      screen.getByRole("dialog", { name: "Restore version 3" }),
     ).toHaveAttribute("aria-modal", "true");
     expect(screen.getByText("Composer failed after a tool call")).toBeInTheDocument();
     // The reason badge carries a visually-hidden "Recovery reason:" prefix
@@ -137,7 +144,7 @@ describe("RecoveryPanel", () => {
     expect(screen.getByText("1 tool response persisted")).toBeInTheDocument();
     expect(screen.getByText("Pipeline changes")).toBeInTheDocument();
     expect(screen.getByText("Tool transcript")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply partial draft" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore version 3" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Discard recovery" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "View raw transcript controls" })).toBeInTheDocument();
   });
@@ -145,14 +152,14 @@ describe("RecoveryPanel", () => {
   it("omits the raw transcript and its controls with the flag off; keeps the diff and both actions (elspeth-f1394307e3)", () => {
     const { container } = renderPanel();
     expect(screen.getByText("Pipeline changes")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply partial draft" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore version 3" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Discard recovery" })).toBeInTheDocument();
     expect(screen.queryByText("Tool transcript")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "View raw transcript controls" })).not.toBeInTheDocument();
     expectNoIdentifiersInDefaultDom(container);
   });
 
-  it("does not auto-apply when Enter is pressed on the dialog", async () => {
+  it("does not restore automatically when Enter is pressed on the dialog", async () => {
     const user = userEvent.setup();
     const onApply = vi.fn(() => ({ applied: true, needsConfirmation: false }));
     renderPanel({ onApply });
@@ -179,7 +186,7 @@ describe("RecoveryPanel", () => {
     expect(onApply).not.toHaveBeenCalled();
   });
 
-  it("opens inline confirmation when apply reports a concurrent edit", async () => {
+  it("opens inline confirmation when restore reports a concurrent edit", async () => {
     const user = userEvent.setup();
     const onApply = vi
       .fn()
@@ -187,16 +194,16 @@ describe("RecoveryPanel", () => {
       .mockReturnValueOnce({ applied: true, needsConfirmation: false });
     renderPanel({ onApply });
 
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "The current pipeline changed after this failed turn started.",
+      "The current pipeline changed after this turn started. Restoring version 3 will replace the current pipeline.",
     );
 
-    await user.click(screen.getByRole("button", { name: "Apply anyway" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3 anyway" }));
     expect(onApply).toHaveBeenNthCalledWith(2, { confirmed: true });
   });
 
-  it("discard closes without invoking apply", async () => {
+  it("discard closes without restoring", async () => {
     const user = userEvent.setup();
     const onApply = vi.fn(() => ({ applied: true, needsConfirmation: false }));
     const onDiscard = vi.fn();
@@ -220,15 +227,15 @@ describe("RecoveryPanel", () => {
     expect(onDiscard).not.toHaveBeenCalled();
   });
 
-  it("initial focus lands on the safe apply action", async () => {
+  it("initial focus lands on the restore action", async () => {
     renderPanel();
 
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Apply partial draft" })).toHaveFocus(),
+      expect(screen.getByRole("button", { name: "Restore version 3" })).toHaveFocus(),
     );
   });
 
-  it("restores focus after discard apply confirm and cancel confirmation", async () => {
+  it("restores focus after discard restore confirm and cancel confirmation", async () => {
     const user = userEvent.setup();
 
     const discardApply = vi.fn(() => ({ applied: true, needsConfirmation: false }));
@@ -248,7 +255,7 @@ describe("RecoveryPanel", () => {
     const applyReturn = screen.getByRole("button", { name: "Return target" });
     applyReturn.focus();
     await user.click(applyReturn);
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     await waitFor(() => expect(applyReturn).toHaveFocus());
     applyRender.unmount();
 
@@ -260,8 +267,8 @@ describe("RecoveryPanel", () => {
     const confirmReturn = screen.getByRole("button", { name: "Return target" });
     confirmReturn.focus();
     await user.click(confirmReturn);
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
-    await user.click(screen.getByRole("button", { name: "Apply anyway" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3 anyway" }));
     await waitFor(() => expect(confirmReturn).toHaveFocus());
     confirmRender.unmount();
 
@@ -270,7 +277,7 @@ describe("RecoveryPanel", () => {
     const cancelReturn = screen.getByRole("button", { name: "Return target" });
     cancelReturn.focus();
     await user.click(cancelReturn);
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Discard recovery" }));

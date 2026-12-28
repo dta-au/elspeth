@@ -161,8 +161,20 @@ def test_scenario_a_runbook_record_matches_live_new_store_derivation() -> None:
 
     assert record["schema"] == "elspeth.aws-ecs-compatibility-record.v3"
     assert record["scenario_id"] == "A"
-    assert record["candidate_package_version"] == receipt_contracts._CANDIDATE_PACKAGE_VERSION == _project_version()
-    assert record["schema_facts"] == receipt_contracts._expected_schema_facts("A")
+    assert record["candidate_package_version"] == "0.8.21"
+    assert _project_version() == receipt_contracts._CANDIDATE_PACKAGE_VERSION
+    live = receipt_contracts._expected_schema_facts("A")
+    assert live["candidate"] == {
+        "session_epoch": SESSION_SCHEMA_EPOCH,
+        "landscape_epoch": SQLITE_SCHEMA_EPOCH,
+        "run_web_plugin_policy_present": True,
+    }
+    runbook = " ".join(_text("docs/runbooks/aws-ecs-deployment.md").split())
+    assert f"session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} in the candidate record" in runbook
+    assert record["schema_facts"] == {
+        **live,
+        "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": True},
+    }
     assert record["new_store_compatible"] is True
     assert record["backward_compatible"] is False
     assert record["rollback_permitted"] is False

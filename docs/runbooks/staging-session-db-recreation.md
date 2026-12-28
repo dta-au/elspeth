@@ -9,7 +9,10 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 57)
+## Current Cutover: 0.8.22 candidate (session epoch 86, Landscape epoch 57)
+
+Sessions epoch 86 records the current pipeline version in the session.
+Earlier Sessions stores are refused at startup.
 
 Sessions epoch 85 records the version of the credential check as 3 and stores
 advisor checkpoint records without `email_redactions`. Epoch 84 records the
@@ -19,9 +22,8 @@ Epoch 82 records shared pipeline
 imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish pending exports and imports with the earlier application. Preserve
-it with its databases and files. Provision a new epoch-85 Sessions store,
-epoch-57 Landscape database and empty payload directory together. Replace
-Sessions stores from earlier epoch-85 builds too, as `shared_imports` changed.
+it with its databases and files. Provision a new epoch-86 Sessions store,
+epoch-57 Landscape database and empty payload directory together.
 There is no migration. Reissue review links in version 3.
 Drain and isolate old and new deployments.
 They must not share either store, and compatibility keys do not automatically
@@ -69,7 +71,7 @@ store automatically.
 2. From 0.8.20, [finish work and export pipelines](../../CHANGELOG.md#before-stopping-0820)
    before shutdown. Stop all clients and back up both databases, payloads,
    change journals and Web data together. Keep them with the old application.
-   Move from Sessions 79 to 85 and Landscape 51 to 57 on fresh targets.
+   Use Sessions 86 and Landscape 57 on fresh targets.
    Choose a new Web data directory and a separate empty or absent payload
    directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
    enrol with database files and sidecars absent before writes, account setup or startup.
@@ -80,12 +82,12 @@ store automatically.
    create a database:
 
 ```bash
-sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 85 (== SESSION_SCHEMA_EPOCH)
+sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 86 (== SESSION_SCHEMA_EPOCH)
 sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 57 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-85/Landscape-epoch-57 result for the candidate. On a
+Record the session-epoch-86/Landscape-epoch-57 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.
@@ -93,6 +95,10 @@ Do not reset an existing user's tutorial or data to perform this verification.
 
 The procedures of earlier releases below are kept as a record and must not be
 run for this upgrade — their reset, deletion, and recreation instructions are not applicable.
+
+## Prior Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 57)
+
+The 0.8.21 candidate required fresh stores and an empty payload directory.
 
 ## Prior Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)
 
@@ -411,15 +417,14 @@ create missing identity policy rows when both issuance defaults are
 configured. Do not widen registration to admit the cohort or bypass these
 paths with the historical SQL workaround.
 
-**Token admission is fail-closed.** A configured
-`quota_default_tokens_per_day` requires an active identity policy; a configured
+**Daily token limits.** A configured
+`quota_default_tokens_per_day` requires an active identity policy. A configured
 `quota_container_tokens_per_day` requires an active container policy. A
 missing required slot refuses chargeable work with `quota_policy_missing`.
-For an applicable active identity or container policy, admission compares
-the measured UTC-day total with each limit. A known empty day is zero; a
-pending attempt, unknown reported usage, or an accounting-query failure
-refuses with `token_accounting_unavailable`. Exhaustion refuses with
-`quota_exceeded`. Explicit policy rows apply even without boot defaults.
+Admission sums reported prompt and completion counts for the UTC day.
+Open calls and missing figures add nothing. Once the personal or container
+total reaches its limit, new calls are refused with `quota_exceeded`.
+Explicit policy rows apply even without boot defaults.
 Only an active identity with no configured token-policy requirements and no
 applicable active policies receives the explicit no-quota allowance. Keep
 the deployment's intended policy posture; do not remove policies as a
@@ -427,7 +432,7 @@ recovery shortcut.
 
 Verify that an admitted account can log in again, and separately verify the
 expected chargeable-admission result before reopening ordinary traffic.
-Successful login does not prove token-accounting availability.
+Successful login does not prove that model calls are admitted.
 
 ### What the derived keys change across this boundary
 

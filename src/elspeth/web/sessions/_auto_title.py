@@ -18,8 +18,8 @@ Landscape audit entry is emitted — this is UI metadata, not a pipeline
 decision. See docs/guides/data-trust-and-error-handling.md §The Three-Tier
 Trust Model for the rationale.
 
-Every dispatched call is included in the identity's daily token ledger;
-missing usage remains unknown and subsequent admission fails closed.
+Every dispatched call is recorded in the identity's daily token ledger.
+Missing usage remains unknown there and adds nothing to the daily total.
 """
 
 from __future__ import annotations
@@ -301,7 +301,7 @@ async def _charge_auto_title_response(
     """Charge one returned auto-title completion to the token ledger (R14, Task I1).
 
     A returned completion is spend whether or not it makes a usable title, and
-    unreported usage is charged as unknown, never as zero. A timeout or malformed
+    unreported usage is recorded as unknown, never as zero. A timeout or malformed
     response does not prove that the provider did not perform billable work.
     """
     usage = token_usage_from_response(response)

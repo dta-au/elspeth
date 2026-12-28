@@ -147,7 +147,7 @@ async def _create_test_blob(
             filename=filename,
             content=content,
             mime_type="text/plain",
-            created_by="user",
+            created_by="assistant",
             session_operation_context=context,
             origin=UserRequest(),
         )

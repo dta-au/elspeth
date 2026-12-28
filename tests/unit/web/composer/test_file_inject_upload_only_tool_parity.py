@@ -449,14 +449,9 @@ def test_session_fork_copy_of_a_user_upload_is_still_accepted(blob_env: dict[str
 
 
 @pytest.mark.parametrize("tool", (*_NODE_OPTION_TOOLS, "wire_blob_inline_ref"))
-def test_user_upload_the_composer_rewrote_with_its_own_words_is_refused(blob_env: dict[str, Any], tool: str) -> None:
-    """An agent write is an agent write, even when the new bytes are a substring of the user's message.
-
-    ``update_blob`` with content copied from the user's message records
-    ``VERBATIM`` (no LLM provenance), so modality alone would still call the
-    rewritten upload an upload. The creator flips to ``assistant`` at the rewrite.
-    """
-    marker = _upload(blob_env, content="Original upload.\n")
+def test_assistant_file_rewritten_verbatim_is_still_refused(blob_env: dict[str, Any], tool: str) -> None:
+    """A verbatim update changes the modality but keeps the assistant as creator."""
+    marker = _composer_blob(blob_env, CreationModality.LLM_GENERATED, content="Original content.\n")
     rewritten = "Check the totals.\n"
     updated = blob_tools.execute_tool(
         "update_blob",

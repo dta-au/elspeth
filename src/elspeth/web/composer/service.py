@@ -184,6 +184,7 @@ from elspeth.web.composer.provider_errors import (
     request_size_rejection,
 )
 from elspeth.web.composer.provider_gateway import (
+    INCOMPLETE_ANSWER_NOTICE,
     ProviderGateway,
     _BadRequestLLMError,
     _MalformedLLMResponseError,
@@ -754,6 +755,8 @@ _ELIDE_ADVISOR_EXCHANGE_AT_FINALIZE: Final[bool] = True
 
 
 def _unusable_response_notice(reason: str) -> str:
+    if reason == INCOMPLETE_ANSWER_NOTICE:
+        return reason
     return (
         f"Your previous response was discarded and none of its tool calls ran: {reason}. "
         "Send the intended tool calls again. Give each call a new unique ID, a declared tool name and one JSON object of arguments."

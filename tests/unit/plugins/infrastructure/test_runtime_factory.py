@@ -12,6 +12,7 @@ import pytest
 
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.runtime_factory import (
     _expand_env_placeholder_value,
     instantiate_plugins_from_config,
@@ -80,6 +81,22 @@ _BASE_DOC: dict[str, object] = {
         },
     ],
 }
+
+
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("invalid", [{"encoding": "no-such-codec"}, {"delimiter": "too long"}, {"headers": {"id": "x__fallback"}}])
+def test_csv_output_config_error(raw: bool, invalid: dict[str, object]) -> None:
+    options = {"path": "result.csv", "schema": {"mode": "observed"}, **invalid}
+    doc = {**_BASE_DOC, "sinks": {"report": {"plugin": "csv", "options": options, "on_write_failure": "discard"}}}
+    with pytest.raises(PluginConfigError) as caught:
+        if raw:
+            validate_sink_effect_eligibility_from_raw_config(doc, purpose=SinkEffectExecutionPurpose.FRESH)
+        else:
+            instantiate_plugins_from_config(load_settings_from_config_dict(doc), preflight_mode=True)
+    error = caught.value
+    assert "Output 'report'" in str(error)
+    assert (error.plugin_name, error.plugin_class, error.component_type) == ("csv", "CSVSinkConfig", "sink")
+    assert error.cause and next(iter(invalid)) in error.cause
 
 
 def _settings_with_illegal_llm_aggregation():

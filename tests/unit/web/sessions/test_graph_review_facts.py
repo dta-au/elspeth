@@ -517,7 +517,8 @@ async def test_authored_writer_and_review_terminal_serialize_without_stale_fact(
         assert succeeded.id != base.id
         assert facts(store) == []
         assert [row["role"] for row in rows(store)] == ["user"]
-        assert (await store[3].get_current_state(store[4])).id == succeeded.id
+        assert (await store[3].get_state_versions(store[4]))[-1].id == succeeded.id
+        assert (await store[3].get_current_state(store[4])).id == base.id
 
 
 @pytest.mark.asyncio

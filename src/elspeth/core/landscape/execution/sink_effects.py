@@ -32,6 +32,8 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution.sink_effect_chain import decode_sink_effect_plan
 from elspeth.core.landscape.execution.sink_effect_finalization import (
     SinkEffectFinalization,
 )
@@ -296,6 +298,39 @@ class SinkEffectRepository:
         )
         rows = sorted((row for chunk in chunk_rows for row in chunk), key=lambda row: (row.effect_id, row.ordinal))
         return tuple(self._member_loader.load(row) for row in rows)
+
+    def first_publication(self, effect: SinkEffect, first: SinkEffectMember) -> SinkEffectPlan:
+        """Look up the first accepted snapshot member by its unique binding.
+
+        The snapshot already omits diverted rows. This point lookup also
+        skips any number of leading effects that published nothing.
+        """
+        member = sink_effect_members_table.c
+        published = sink_effects_table.c
+        role = SinkEffectRole.PRIMARY if first.primary_effect_id is None else SinkEffectRole.FAILSINK
+        row = self._ops.execute_fetchone(
+            select(published.effect_id, published.plan_json, published.plan_hash, member.ordinal)
+            .select_from(sink_effect_members_table.join(sink_effects_table, member.effect_id == published.effect_id))
+            .where(
+                member.run_id == effect.run_id,
+                member.sink_node_id == effect.sink_node_id,
+                member.role == role.value,
+                member.token_id == first.token_id,
+                member.prepared_disposition == "accepted",
+                published.stream_id == effect.stream_id,
+                published.run_id == effect.run_id,
+                published.sink_node_id == effect.sink_node_id,
+                published.role == role.value,
+                published.state == SinkEffectState.FINALIZED.value,
+                published.publication_performed.is_(True),
+            )
+        )
+        if row is None:
+            raise LandscapeRecordError("first accepted sink member has no finalized publication in its stream")
+        plan = decode_sink_effect_plan(row.plan_json)
+        if plan.effect_id != row.effect_id or plan.plan_hash != row.plan_hash or plan.input_kind is not effect.input_kind:
+            raise LandscapeRecordError("first publication plan does not match its effect")
+        return plan
 
     def get_stream(self, stream_id: str | None) -> SinkEffectStream | None:
         if stream_id is None:

@@ -11,7 +11,7 @@ import pytest
 from elspeth.plugins.transforms.batch_duplicate_annotator import BatchDuplicateAnnotator
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.web.composer.pipeline_planner import _PLANNER_DECLARED_TOOL_NAMES
-from elspeth.web.composer.state import CompositionState, ValidationSummary
+from elspeth.web.composer.state import CompositionState, EdgeSpec, ValidationSummary
 from elspeth.web.composer.tools import generation, get_tool_definitions
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.generation import explain_validation_code
@@ -213,10 +213,17 @@ def test_unknown_endpoint_explains_removing_the_stale_edge(field: str, endpoint:
     assert dropped.success
     assert dropped.validation.is_valid, dropped.validation.errors
 
-    # The incremental tools can save the same edge; removing it by id repairs that draft.
+    # A draft may await a consumer. A sink cannot produce a new edge, but
+    # removing a stale edge from that graph must still work.
     saved = execute_tool("upsert_edge", stale, dropped.updated_state, _mock_catalog())
     assert any(entry.error_code == "edge_unknown_node" for entry in saved.validation.errors)
-    repaired = execute_tool("remove_edge", {"id": "e1"}, saved.updated_state, _mock_catalog())
+    if field == "from_node":
+        assert not saved.success and saved.updated_state == dropped.updated_state
+        draft = dropped.updated_state.with_edge(EdgeSpec(**stale))
+    else:
+        assert saved.success
+        draft = saved.updated_state
+    repaired = execute_tool("remove_edge", {"id": "e1"}, draft, _mock_catalog())
     assert repaired.success
     assert repaired.validation.is_valid, repaired.validation.errors
 

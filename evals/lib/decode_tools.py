@@ -142,14 +142,10 @@ def _main(argv: list[str]) -> int:
         sys.stderr.write("usage: python -m evals.lib.decode_tools <db_path> <session_id>\n")
         return 64  # EX_USAGE
     from elspeth.contracts.errors import AuditIntegrityError
-    from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 
     db_path, session_id = argv
     try:
         sequence = decode_tool_sequence(db_path, session_id)
-    except EarlierReleaseStoredToolInvocationError:
-        sys.stderr.write("Cannot decode tool evidence from an earlier release.\n")
-        return 65
     except AuditIntegrityError:
         sys.stderr.write("Cannot decode malformed tool evidence.\n")
         return 65

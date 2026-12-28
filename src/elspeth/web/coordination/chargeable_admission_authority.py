@@ -12,7 +12,6 @@ from elspeth.contracts.chargeable_admission import (
     QuotaDisposition,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.membership_authority import _ensure_utc
 from elspeth.web.coordination.mutation_connection_registry import _resolve_mutation_connection
@@ -21,7 +20,7 @@ from elspeth.web.sessions.models import identities_table, identity_roles_table, 
 
 
 class RepositoryChargeableAdmissionAuthority:
-    """No incomplete ledger can grant permission to consume shared tokens."""
+    """Check the session owner and apply daily limits to reported token usage."""
 
     @staticmethod
     def assess(
@@ -29,10 +28,7 @@ class RepositoryChargeableAdmissionAuthority:
         *,
         session_id: str,
         policy: ChargeableAdmissionPolicy,
-        live_operation_context: SessionOperationContext | None = None,
     ) -> ChargeableAdmissionDecision:
-        if live_operation_context is not None and live_operation_context.fence.session_id != session_id:
-            raise AuditIntegrityError("Quota admission live operation belongs to another session")
         conn = _resolve_mutation_connection(connection_token)
         session = conn.execute(
             select(sessions_table.c.user_id, sessions_table.c.auth_provider_type).where(sessions_table.c.id == session_id)
@@ -126,32 +122,15 @@ class RepositoryChargeableAdmissionAuthority:
             )
         day_start_utc = utc_day_start(now)
         identity_usage = (
-            RepositoryQuotaAuthority.daily_token_total(
-                connection_token,
-                identity_id=session.user_id,
-                day_start_utc=day_start_utc,
-                live_operation_context=live_operation_context,
-            )
+            RepositoryQuotaAuthority.daily_token_total(connection_token, identity_id=session.user_id, day_start_utc=day_start_utc)
             if identity_policy is not None
             else None
         )
         container_usage = (
-            RepositoryQuotaAuthority.container_daily_token_total(
-                connection_token, day_start_utc=day_start_utc, live_operation_context=live_operation_context
-            )
+            RepositoryQuotaAuthority.container_daily_token_total(connection_token, day_start_utc=day_start_utc)
             if container_policy is not None
             else None
         )
-        if (identity_policy is not None and identity_usage is None) or (container_policy is not None and container_usage is None):
-            return ChargeableAdmissionDecision(
-                refusal_reason=AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE,
-                evidence=AdmissionPolicyEvidence(
-                    identity_policy_id=identity_policy.policy_id if identity_policy is not None else None,
-                    container_policy_id=container_policy.policy_id if container_policy is not None else None,
-                    quota_disposition=QuotaDisposition.ACCOUNTING_UNAVAILABLE,
-                    secret_wiring_hash=policy.secret_wiring_hash,
-                ),
-            )
         cap = identity_policy.tokens_per_day if identity_policy is not None else None
         ceiling = container_policy.tokens_per_day if container_policy is not None else None
         identity_exceeded = identity_policy is not None and identity_usage is not None and identity_usage >= identity_policy.tokens_per_day

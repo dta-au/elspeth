@@ -139,16 +139,10 @@ async def test_slow_title_sdk_times_out_before_original_operation_deadline(tmp_p
             client, app, path=f"/api/sessions/{session.id}/messages", body=message_body("What can you help me build?")
         )
     elapsed = time.monotonic() - started
-    if quota_enabled:
-        # An unknown billable title outcome must not become invented zero usage.
-        status, body = settled.error()
-        assert status == 403 and body["detail"]["failure_code"] == "admission_refused", body
-        assert body["detail"]["detail"] == "Composer admission refused: token_accounting_unavailable."
-        assert primary_times == []
-    else:
-        assert settled.final.json()["status"] == "completed", settled.final.json()
-        assert settled.result()["message"]["content"].startswith("I can help build a pipeline.")
-        assert primary_times and primary_times[0] >= title_times[-1]
+    # The title timeout retains NULL usage and leaves the primary call eligible.
+    assert settled.final.json()["status"] == "completed", settled.final.json()
+    assert settled.result()["message"]["content"].startswith("I can help build a pipeline.")
+    assert primary_times and primary_times[0] >= title_times[-1]
     assert len(title_kwargs) == 1 and title_kwargs[0]["timeout"] == 5.0
     assert title_kwargs[0]["num_retries"] == title_kwargs[0]["max_retries"] == 0
     assert 5.0 <= title_times[1] - title_times[0] < 8.0

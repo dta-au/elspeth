@@ -109,6 +109,14 @@ def test_accepted_selector_resolves_authoritative_canonical_blob(resource, spell
         assert result.data["redacted_identity"]["blob_id"] == BLOB_UUID
 
 
+@pytest.fixture
+def mutable(resource):
+    engine, *_ = resource
+    with engine.begin() as conn:
+        conn.execute(blobs_table.update().where(blobs_table.c.id == BLOB_UUID).values(created_by="assistant"))
+    return resource
+
+
 @pytest.mark.parametrize("spelling", UUID_SPELLINGS)
 @pytest.mark.parametrize("tool", ["update_blob", "delete_blob"])
 @pytest.mark.parametrize("binding", ["blob_ref", "sentinel", "nested"])
@@ -157,8 +165,8 @@ def test_bound_selector_alias_refuses_admission_and_effect_without_resource_chan
 
 @pytest.mark.parametrize("spelling", UUID_SPELLINGS)
 @pytest.mark.parametrize("tool", ["update_blob", "delete_blob"])
-def test_unbound_selector_alias_admits_and_mutates_with_canonical_echo(resource, spelling, tool):
-    engine, session_id, path, root = resource
+def test_unbound_selector_alias_admits_and_mutates_with_canonical_echo(mutable, spelling, tool):
+    engine, session_id, path, root = mutable
     arguments = {"blob_id": uuid_spelling(BLOB_UUID, spelling)}
     if tool == "update_blob":
         arguments["content"] = "new"

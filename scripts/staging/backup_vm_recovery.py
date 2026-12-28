@@ -16,7 +16,8 @@ Safety properties (each is named by a test in
 * Before pausing application writers it WAITS until no Composer operation and
   no run is queued or running on any cluster. After pausing it re-reads the
   activity counts and aborts if anything changed since the drain check; it
-  re-reads them again after capture and aborts if the snapshot raced a write.
+  re-reads them again after capture. Each cluster's complete transaction
+  snapshot must match before and after all logical dumps, inventories and globals.
 * Writers are unpaused in a ``finally`` block, whatever happens. A writer is
   listed as possibly paused BEFORE its pause is issued; every listed writer is
   tried, each with retries, a timed-out or failed ``docker unpause`` is
@@ -28,13 +29,10 @@ Safety properties (each is named by a test in
 * Every artifact is read back from the destination and its SHA-256 compared
   before it is recorded; a failed command leaves no partial artifact.
 * Source archives are fingerprinted before and after; a change aborts.
-* Each logical dump is decoded by ``pg_restore --list``. Each physical backup is
-  extracted and checked with ``pg_verifybackup``, including a corruption
-  negative control -- unless the verification disk lacks the archive's
-  rounded size plus a reserve, in which case that cluster is reported as
-  ``not_run_insufficient_local_space``, never as passed.
-* The ``CURRENT.json`` pointer is published only after everything above, and
-  it states which clusters were physically verified and which were not.
+* Each logical dump is listed, restored into a fresh offline cluster and
+  checked against ELSPETH's schema and its source counts and foreign keys.
+  Each physical backup must pass ``pg_verifybackup`` and a corruption control.
+* The ``CURRENT.json`` pointer is published only after everything above.
 
 Dry run by default: without ``--execute`` it prints the plan and runs nothing.
 """
@@ -46,14 +44,15 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
-import traceback
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -102,6 +101,94 @@ ACTIVITY_SQL = (
     "'blobs',(select count(*) from blobs))"
 )
 
+SNAPSHOT_SQL = "select pg_current_snapshot()"
+LOCK_WAIT = "10s"
+RESTORE_FINISH_SECONDS = 3600
+DATABASES_SQL = "select json_agg(datname order by datname) from pg_database where not datistemplate"
+SIZE_SQL = "select max(pg_database_size(oid)) from pg_database where not datistemplate"
+
+# Fixed search path makes pg_get_constraintdef independent of the login.
+# Quote identifiers on the server and count each physical relation only once.
+INVENTORY_SQL = rb"""
+begin isolation level repeatable read read only;
+set local search_path = pg_catalog;
+select coalesce(json_agg(json_build_array(n.nspname, c.relname, k.conname,
+       pg_get_constraintdef(k.oid), k.convalidated) order by n.nspname, c.relname, k.conname), '[]')
+from pg_constraint k join pg_class c on c.oid = k.conrelid
+join pg_namespace n on n.oid = c.relnamespace
+where k.contype = 'f' and n.nspname !~ '^pg_' and n.nspname <> 'information_schema';
+select format('select json_build_array(%L, %L, count(*), %L) from only %I.%I',
+              n.nspname, c.relname, c.relpersistence, n.nspname, c.relname)
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r','p','m') and n.nspname !~ '^pg_' and n.nspname <> 'information_schema'
+\gexec
+commit;
+"""
+
+
+@dataclass(frozen=True)
+class DatabaseInventory:
+    rows: dict[tuple[str, str], int]
+    foreign_keys: frozenset[tuple[str, str, str, str]]
+
+    @classmethod
+    def parse(cls, output: bytes) -> DatabaseInventory:
+        lines = iter(output.splitlines())
+        keys: set[tuple[str, str, str, str]] = set()
+        for key in require_list(json.loads(next(lines)), "foreign keys"):
+            match key:
+                case [str(schema), str(table), str(name), str(definition), True]:
+                    keys.add((schema, table, name, definition))
+                case _:
+                    raise OperationFailed("invalid or unvalidated foreign key")
+        rows: dict[tuple[str, str], int] = {}
+        for line in lines:
+            match json.loads(line):
+                case [str(schema), str(table), int(count), "p"] if type(count) is int and count >= 0 and (schema, table) not in rows:
+                    rows[schema, table] = count
+                case _:
+                    raise OperationFailed("invalid count or non-WAL-logged table")
+        return cls(rows, frozenset(keys))
+
+
+def load_restore_probe() -> Callable[[Path, str, str], None]:
+    """Resolve the deployed probes and driver without connecting to a store."""
+    from sqlalchemy import URL, create_engine
+
+    from elspeth.web.schema_probe import SchemaState, probe_landscape_schema, probe_session_schema
+
+    driver = "postgresql+psycopg"
+    create_engine(URL.create(driver)).dispose()
+
+    def admit_restored_store(socket_dir: Path, user: str, kind: str) -> None:
+        url = URL.create(driver, username=user, database="postgres", query={"host": str(socket_dir), "port": "5432"})
+        engine = create_engine(url)
+        try:
+            with engine.connect() as connection:
+                connection.exec_driver_sql("SET TRANSACTION READ ONLY")
+                if kind == "maintenance":
+                    if probe_session_schema(connection) is not SchemaState.MISSING:
+                        raise OperationFailed("expected an empty maintenance database")
+                else:
+                    probe = probe_session_schema if kind == "session" else probe_landscape_schema
+                    if probe(connection) is not SchemaState.CURRENT:
+                        raise OperationFailed("schema or epoch mismatch")
+        finally:
+            engine.dispose()
+
+    return admit_restored_store
+
+
+@contextmanager
+def defer_stop() -> Iterator[None]:
+    """Finish assigning or releasing ownership before delivering a stop."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, (*STOP_SIGNALS, signal.SIGINT))
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 # Runs as root (sudo -n python3 -B -c ...). argv: <root> <json list of excluded names>.
 SOURCE_FINGERPRINT = """\
 import hashlib, json, os, sys
@@ -146,9 +233,9 @@ Load instance/images.tar.gz; reconstruct networks, volumes, environment, ports a
 policies from instance/*.private.json. These files and the configuration archives contain secrets.
 Each postgres/<container>/physical.tar.gz holds its whole cluster and recovery WAL; restore it with
 the matching saved PostgreSQL image and the original volume ownership. Logical dumps and
-globals.sql are an alternative path. manifest.json records, per cluster, whether pg_verifybackup
-passed or was NOT RUN for lack of local space; an unverified physical archive must be verified
-before it is relied on.
+globals.sql are a verified alternative. Restore globals once into a fresh cluster with a
+distinct bootstrap role. Use pg_restore --exit-on-error for each dump in its own empty
+database. Check logical_verification and physical_verification in manifest.json.
 Restore volumes/*.tar.gz to their volumes, preserving ownership. They were captured with
 application writers paused. Restore bind mounts and host configuration from their maps.
 filesystems/*.tar.gz preserve each application container's writable layer; assess them together
@@ -173,11 +260,15 @@ class BackupStore(Protocol):
     def publish_pointer(self, key: str, data: bytes) -> None: ...
 
 
+def valid_key_segment(part: str) -> bool:
+    return part not in ("", ".", "..") and set(part) <= _KEY_SEGMENT_CHARS
+
+
 def check_key(key: str) -> str:
     """Refuse a key that is absolute, has an empty or dot segment, or unusual characters."""
     parts = key.split("/")
     for part in parts:
-        if part in ("", ".", "..") or not set(part) <= _KEY_SEGMENT_CHARS:
+        if not valid_key_segment(part):
             raise OperationFailed(f"artifact key {key!r} is not a safe relative path")
     return key
 
@@ -294,6 +385,7 @@ class RecoveryCapture:
     monotonic: Callable[[], float] = time.monotonic
     label: str = field(default_factory=lambda: datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8])
     report: JsonObject = field(default_factory=dict)
+    inventories: dict[tuple[str, str], DatabaseInventory] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         self.report = {
@@ -316,13 +408,16 @@ class RecoveryCapture:
         return self.privileged("docker", *argv)
 
     def pg_command(self, container: str, *argv: str, interactive: bool = False) -> list[str]:
+        # A paused writer cannot release a conflicting lock. Bound acquisition,
+        # leaving scans and transfers free to run for as long as they need.
+        options = f'PGOPTIONS="-c lock_timeout={LOCK_WAIT}" ' if container in self.config.postgres else ""
         return self.docker(
             "exec",
             *(["-i"] if interactive else []),
             container,
             "sh",
             "-c",
-            'PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD" exec "$@"',
+            options + 'PGUSER="$POSTGRES_USER" PGPASSWORD="$POSTGRES_PASSWORD" exec "$@"',
             "backup",
             *argv,
         )
@@ -374,6 +469,81 @@ class RecoveryCapture:
     def all_activity(self) -> dict[str, JsonObject]:
         return {name: self.activity(name) for name in self.config.postgres}
 
+    def cluster_query(self, name: str, sql: str) -> bytes:
+        return capture(self.runner, self.pg_command(name, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-Atc", sql))
+
+    def check_restore_space(self, name: str, image: str) -> None:
+        # Only one disposable cluster exists at a time. Allow a second copy
+        # for WAL/index builds and the reserve for initdb and its catalogs.
+        largest = int(self.cluster_query(name, SIZE_SQL))
+        if largest <= 0:
+            raise OperationFailed(f"{name}: cannot size the largest database")
+        required = largest * 2 + self.config.space_reserve_bytes
+        with defer_stop():
+            listing = capture(
+                self.runner,
+                self.docker(
+                    "run",
+                    "--rm",
+                    "--name",
+                    "elspeth-space-" + uuid4().hex,
+                    "--network",
+                    "none",
+                    "--pull",
+                    "never",
+                    "--volume",
+                    POSTGRES_DATA_DIR,
+                    "--entrypoint",
+                    "df",
+                    image,
+                    "-Pk",
+                    POSTGRES_DATA_DIR,
+                ),
+            )
+        available = int(listing.splitlines()[-1].split()[3]) * 1024
+        emit("logical_restore_space", container=name, required_bytes=required, available_bytes=available, largest_database_bytes=largest)
+        if required > available:
+            raise OperationFailed(f"{name}: logical restore needs {required} bytes on Docker volume storage, {available} bytes available")
+
+    def snapshot(self, name: str) -> str:
+        snapshot = self.cluster_query(name, SNAPSHOT_SQL).removesuffix(b"\n")
+        if not re.fullmatch(rb"[0-9]+:[0-9]+:(?:[0-9]+(?:,[0-9]+)*)?", snapshot):
+            raise OperationFailed(f"{name}: invalid PostgreSQL snapshot")
+        return snapshot.decode("ascii")
+
+    def inventory(self, name: str, database: str) -> DatabaseInventory:
+        command = self.pg_command(name, "psql", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-d", database, "-f", "-", interactive=True)
+        return DatabaseInventory.parse(capture(self.runner, command, stdin=INVENTORY_SQL))
+
+    def capture_logical(self) -> dict[str, list[str]]:
+        databases: dict[str, list[str]] = {}
+        start = {name: self.snapshot(name) for name in self.config.postgres}
+        for name in self.config.postgres:
+            listing = require_list(json.loads(self.cluster_query(name, DATABASES_SQL)), "database names")
+            if self.config.sessions_database not in listing:
+                raise OperationFailed(f"{name}: Sessions database missing from dump inventory")
+            databases[name] = []
+            for database in listing:
+                if type(database) is not str or database.startswith("-") or not valid_key_segment(database):
+                    raise OperationFailed(f"{name}: invalid database name for logical dump")
+                databases[name].append(database)
+                artifact = f"postgres/{name}/{database}.dump"
+                try:
+                    self.inventories[name, database] = self.inventory(name, database)
+                except Exception:
+                    raise OperationFailed(f"{artifact}: source row counts and foreign keys failed") from None
+                self.stream_artifact(
+                    artifact, self.pg_command(name, "pg_dump", "--format=custom", f"--lock-wait-timeout={LOCK_WAIT}", database)
+                )
+            self.stream_artifact(f"postgres/{name}/globals.sql", self.pg_command(name, "pg_dumpall", "--globals-only"))
+        # A transaction already open at the start can commit without
+        # advancing xmax. Compare the in-progress list as well as the bounds.
+        for name, snapshot in start.items():
+            if self.snapshot(name) != snapshot:
+                raise OperationFailed(f"postgres/{name}/*.dump: snapshot changed during logical capture, retry when idle")
+        self.report["stable_snapshot"] = start
+        return databases
+
     def wait_for_drain(self) -> dict[str, JsonObject]:
         """Block until no Composer operation and no run is active on any cluster."""
         started = self.monotonic()
@@ -412,7 +582,6 @@ class RecoveryCapture:
         pg_volumes = {
             mount["Name"] for name in self.config.postgres for mount in by_name[name]["Mounts"] if mount["Destination"] == POSTGRES_DATA_DIR
         }
-        databases: dict[str, list[str]] = {}
         paused: list[str] = []
         try:
             for name in self.config.writers:
@@ -423,23 +592,8 @@ class RecoveryCapture:
             emit("application_writers_paused", containers=paused)
             if self.all_activity() != before:
                 raise OperationFailed("activity changed before writers were paused; retry when idle")
+            databases = self.capture_logical()
             for name in self.config.postgres:
-                listing = capture(
-                    self.runner,
-                    self.pg_command(
-                        name,
-                        "psql",
-                        "-X",
-                        "-d",
-                        "postgres",
-                        "-Atc",
-                        "select datname from pg_database where not datistemplate order by datname",
-                    ),
-                )
-                databases[name] = listing.decode().splitlines()
-                for database in databases[name]:
-                    self.stream_artifact(f"postgres/{name}/{database}.dump", self.pg_command(name, "pg_dump", "--format=custom", database))
-                self.stream_artifact(f"postgres/{name}/globals.sql", self.pg_command(name, "pg_dumpall", "--globals-only"))
                 self.stream_artifact(
                     f"postgres/{name}/physical.tar.gz",
                     self.pg_command(
@@ -487,13 +641,15 @@ class RecoveryCapture:
                 if self.runner.run(self.docker("unpause", name), timeout=60).returncode == 0:
                     return True
             except (subprocess.TimeoutExpired, OSError) as exc:
-                emit("unpause_attempt_failed", container=name, attempt=attempt + 1, error=type(exc).__name__)
+                with suppress(OSError):
+                    emit("unpause_attempt_failed", container=name, attempt=attempt + 1, error=type(exc).__name__)
             # A container whose pause never took effect refuses an unpause: it is not paused either.
             if self.is_paused(name) is False:
                 return True
             self.sleep(1)
         return False
 
+    @defer_stop()
     def unpause(self, paused: Sequence[str]) -> None:
         """Unpause every listed writer; report loudly any that may still be paused."""
         failed: list[str] = []
@@ -509,25 +665,164 @@ class RecoveryCapture:
                 failed.append(name)
         if failed:
             manual = " ".join(self.docker("unpause", *failed))
-            emit("writers_still_paused", containers=failed, manual_command=manual)
-            print(f"\nWARNING: application containers may still be paused: {', '.join(failed)}\nRun: {manual}\n", file=sys.stderr)
+            with suppress(OSError):
+                emit("writers_still_paused", containers=failed, manual_command=manual)
+            with suppress(OSError):
+                print(f"\nWARNING: application containers may still be paused: {', '.join(failed)}\nRun: {manual}\n", file=sys.stderr)
         if interrupted is not None:
             raise interrupted
         if failed:
             raise OperationFailed(f"containers still paused and need a manual unpause: {failed}")
         if paused:
-            emit("application_writers_resumed", containers=list(paused))
+            with suppress(OSError):
+                emit("application_writers_resumed", containers=list(paused))
 
     # -- verification ----------------------------------------------------
 
-    def verify_logical(self, container: str, key: str) -> None:
+    @contextmanager
+    def disposable_cluster(self, image: str, key: str) -> Iterator[tuple[str, Path, str]]:
+        name = "elspeth-restore-" + uuid4().hex
+        user = "restore_" + uuid4().hex
+        owner = uuid4().hex
+        label = f"elspeth.restore={owner}"
+        with tempfile.TemporaryDirectory() as directory:
+            # Only the socket directory crosses the container boundary. The
+            # host-side parent remains private to this process's user.
+            socket_dir = Path(directory) / "s"
+            socket_dir.mkdir()
+            socket_dir.chmod(0o1777)
+            created = False
+            verified = False
+            try:
+                with defer_stop():
+                    capture(
+                        self.runner,
+                        self.docker(
+                            "create",
+                            "--name",
+                            name,
+                            "--label",
+                            label,
+                            "--network",
+                            "none",
+                            "--pull",
+                            "never",
+                            "--log-driver",
+                            "none",
+                            "--volume",
+                            POSTGRES_DATA_DIR,
+                            "--mount",
+                            f"type=bind,source={socket_dir},target=/proof",
+                            "-e",
+                            "POSTGRES_HOST_AUTH_METHOD=trust",
+                            "-e",
+                            f"POSTGRES_USER={user}",
+                            "-e",
+                            "POSTGRES_DB=postgres",
+                            "-e",
+                            "PGHOST=/proof",
+                            image,
+                            "postgres",
+                            "-c",
+                            "listen_addresses=",
+                            "-k",
+                            "/var/run/postgresql,/proof",
+                        ),
+                    )
+                    created = True
+                capture(self.runner, self.docker("start", name))
+                # The entrypoint runs a temporary server during initdb.
+                # Wait for the final server to take over PID 1.
+                ready = self.docker(
+                    "exec",
+                    name,
+                    "sh",
+                    "-c",
+                    'test "$(cat /proc/1/comm)" = postgres && exec pg_isready -h /proof -U "$POSTGRES_USER" -d postgres',
+                )
+                for _ in range(120):
+                    if self.runner.run(ready).returncode == 0:
+                        break
+                    self.sleep(0.5)
+                else:
+                    raise OperationFailed("disposable PostgreSQL did not start")
+                yield name, socket_dir, user
+                verified = True
+            finally:
+                with defer_stop():
+                    try:
+                        if not created:
+                            # Docker may have created the container before the
+                            # client lost its reply. Never remove a name collision.
+                            self.report["unconfirmed_create"] = name
+                            inspect = self.docker("container", "inspect", "--format", '{{index .Config.Labels "elspeth.restore"}}', name)
+                            if capture(self.runner, inspect).strip() != owner.encode():
+                                raise OperationFailed("cannot confirm disposable cluster ownership")
+                        capture(self.runner, self.docker("rm", "--force", "--volumes", name))
+                    except (OperationFailed, OSError, subprocess.TimeoutExpired):
+                        self.report["restore_cleanup_failed"] = name
+                        self.report["restore_owner_label"] = label
+                        with suppress(OSError):
+                            emit("restore_cleanup_failed", dump=key, container=name, restore_owner_label=label)
+                        if verified:
+                            raise OperationFailed(f"{key}: disposable cluster cleanup failed for {name}") from None
+
+    def verify_logical(
+        self, container: str, database: str, image: str, admit_restored_store: Callable[[Path, str, str], None]
+    ) -> JsonObject:
+        key = self.base + f"postgres/{container}/{database}.dump"
+        expected = self.inventories[container, database]
+        step = "start disposable cluster"
+        started = self.monotonic()
         try:
-            self.runner.feed(self.pg_command(container, "pg_restore", "--list", interactive=True), read_chunks(self.store, key))
-        except CommandFailed as exc:
-            self.small(
-                "verification-error-" + uuid4().hex + ".json", {"exit_code": exc.returncode, "stderr": exc.stderr.decode(errors="replace")}
-            )
-            raise OperationFailed(f"pg_restore could not decode {key}") from None
+            with self.disposable_cluster(image, key) as (target, socket_dir, user):
+                step = "pg_restore --list"
+                self.runner.feed(self.pg_command(target, "pg_restore", "--list", interactive=True), read_chunks(self.store, key))
+                step = "restore globals.sql"
+                self.runner.feed(
+                    self.pg_command(target, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-f", "-", interactive=True),
+                    read_chunks(self.store, self.base + f"postgres/{container}/globals.sql"),
+                )
+                step = "pg_restore --exit-on-error"
+                self.runner.feed(
+                    self.pg_command(target, "pg_restore", "--exit-on-error", "-d", "postgres", interactive=True),
+                    read_chunks(self.store, key),
+                    # feed waits after EOF. Indexes and FK validation can
+                    # still have a full store to process at that point.
+                    timeout=RESTORE_FINISH_SECONDS,
+                )
+                step = "schema and epoch admission"
+                if database == self.config.sessions_database:
+                    kind = "session"
+                elif database == "postgres" and not expected.rows:
+                    kind = "maintenance"
+                else:
+                    kind = "landscape"
+                admit_restored_store(socket_dir, user, kind)
+                step = "read restored row counts and foreign keys"
+                actual = self.inventory(target, "postgres")
+                step = "compare row counts"
+                if actual.rows != expected.rows:
+                    raise OperationFailed("table inventory mismatch")
+                step = "compare foreign keys"
+                if actual.foreign_keys != expected.foreign_keys:
+                    raise OperationFailed("constraint inventory mismatch")
+                step = "remove disposable cluster"
+        except KeyboardInterrupt:
+            emit("logical_restore_interrupted", dump=key, step=step)
+            raise
+        except Exception as exc:
+            # PostgreSQL diagnostics may quote data or role definitions.
+            self.small("verification-error-" + uuid4().hex + ".json", {"dump": key, "step": step, "error": type(exc).__name__})
+            raise OperationFailed(f"{key}: {step} failed") from None
+        result: JsonObject = {
+            "store": kind,
+            "tables": len(actual.rows),
+            "foreign_keys": len(actual.foreign_keys),
+            "elapsed_seconds": round(self.monotonic() - started, 3),
+        }
+        emit("logical_restore_passed", dump=key, **result)
+        return result
 
     def verify_physical(self, container: str, image: str, key: str, portal_volume: str, portal_root: str) -> JsonObject:
         """Check one physical archive natively, or report that the check was not run."""
@@ -549,6 +844,7 @@ class RecoveryCapture:
             *("--mount", f"type=volume,source={portal_volume},target=/recovery,readonly"),
             *("--entrypoint", "pg_verifybackup", image, "/recovery/" + relative),
         )
+        verified = False
         try:
             self.runner.feed(self.python(EXTRACT, target), read_chunks(self.store, key))
             capture(self.runner, verify)
@@ -557,8 +853,17 @@ class RecoveryCapture:
                 raise OperationFailed(f"pg_verifybackup accepted a corrupted copy of {container}; verification is not trustworthy")
             capture(self.runner, self.python(RESTORE_PG_VERSION, target, original))
             capture(self.runner, verify)
+            verified = True
         finally:
-            self.runner.run(self.python(REMOVE_TREE, target))
+            with defer_stop():
+                try:
+                    capture(self.runner, self.python(REMOVE_TREE, target))
+                except (OperationFailed, OSError, subprocess.TimeoutExpired):
+                    self.report["physical_cleanup_failed"] = target
+                    with suppress(OSError):
+                        emit("physical_cleanup_failed", container=container, target=target)
+                    if verified:
+                        raise OperationFailed(f"physical cleanup failed for {target}") from None
         return {"pg_verifybackup": "passed", "corruption_negative_control": "rejected", "restored_copy_reverified": True}
 
     def archive_name(self, key: str) -> str:
@@ -575,6 +880,14 @@ class RecoveryCapture:
             raise OperationFailed(f"named containers are not running: {missing}")
         if any(value.startswith(HMAC_ENV_PREFIX) for item in infos for value in item["Config"]["Env"] or []):
             raise OperationFailed("a running container holds the judge-metadata HMAC key; refusing to copy it into a backup")
+        try:
+            admit = load_restore_probe()
+        except ImportError:
+            raise OperationFailed(
+                "cannot load restore dependencies, use the deployed ELSPETH environment with SQLAlchemy and psycopg"
+            ) from None
+        for name in config.postgres:
+            self.check_restore_space(name, by_name[name]["Image"])
         self.report["activity_at_start"] = self.all_activity()
         self.report["containers"] = sorted(by_name)
         self.small("instance/containers.private.json", infos)
@@ -618,14 +931,27 @@ class RecoveryCapture:
         if portal is None or portal["Type"] != "volume":
             raise OperationFailed(f"{config.verification_container} has no volume mounted at {config.verification_mount}")
         verification: dict[str, JsonObject] = {}
-        for name in config.postgres:
-            for database in databases[name]:
-                self.verify_logical(name, self.base + f"postgres/{name}/{database}.dump")
-            verification[name] = self.verify_physical(
-                name, by_name[name]["Image"], self.base + f"postgres/{name}/physical.tar.gz", portal["Name"], portal["Source"]
-            )
-            emit("database_archives_checked", container=name, physical=verification[name]["pg_verifybackup"])
+        logical: dict[str, dict[str, JsonObject]] = {}
+        self.report["logical_verification"] = logical
         self.report["physical_verification"] = verification
+        for name in config.postgres:
+            logical[name] = {}
+            for database in databases[name]:
+                logical[name][database] = self.verify_logical(name, database, by_name[name]["Image"], admit)
+            physical = self.base + f"postgres/{name}/physical.tar.gz"
+            try:
+                verification[name] = self.verify_physical(name, by_name[name]["Image"], physical, portal["Name"], portal["Source"])
+            except OperationFailed as exc:
+                raise OperationFailed(f"{physical}: physical verification failed ({exc})") from None
+            except (OSError, tarfile.TarError, EOFError, subprocess.TimeoutExpired):
+                raise OperationFailed(f"{physical}: physical archive read or extraction failed") from None
+            emit("database_archives_checked", container=name, physical=verification[name]["pg_verifybackup"])
+        passed = sorted(name for name, value in verification.items() if value["pg_verifybackup"] == "passed")
+        not_run = sorted(name for name, value in verification.items() if value["pg_verifybackup"] != "passed")
+        self.report.update(physical_verification_passed=passed, physical_verification_not_run=not_run)
+        if not_run:
+            archives = ", ".join(f"postgres/{name}/physical.tar.gz" for name in not_run)
+            raise OperationFailed(f"{archives}: insufficient physical verification space")
         for name in config.writers:
             self.stream_artifact(f"filesystems/{name}.tar.gz", self.docker("export", name), gzip=True)
         bindings: list[JsonObject] = []
@@ -647,21 +973,18 @@ class RecoveryCapture:
                 "source/worktrees.txt", capture(self.runner, ["git", "-C", str(config.source_root), "worktree", "list", "--porcelain"])
             )
         self.small("RESTORE.txt", RESTORE_TEXT.encode())
-        passed = sorted(name for name, value in verification.items() if value["pg_verifybackup"] == "passed")
-        not_run = sorted(name for name, value in verification.items() if value["pg_verifybackup"] != "passed")
         self.report.update(
             status="complete",
             completed_at=datetime.now(UTC).isoformat(),
             all_remote_readbacks_verified=True,
             all_logical_archives_native_readable=True,
-            physical_verification_passed=passed,
-            physical_verification_not_run=not_run,
         )
         manifest = self.store.write_stream(self.base + "manifest.json", [json.dumps(self.report, indent=2, default=str).encode()])
         pointer: JsonObject = {
             "status": "complete",
             "prefix": self.base,
             "manifest": manifest,
+            "logical_restores_passed": databases,
             "physical_verification_passed": passed,
             "physical_verification_not_run": not_run,
             "completed_at": self.report["completed_at"],
@@ -677,11 +1000,14 @@ class RecoveryCapture:
         return pointer
 
     def record_failure(self, exc: BaseException) -> None:
-        self.report.update(status="failed", exception=type(exc).__name__, traceback=traceback.format_exc())
+        self.report.update(status="failed", exception=type(exc).__name__)
+        if isinstance(exc, OperationFailed):
+            self.report["reason"] = str(exc)
         try:
             self.store.write_stream(self.base + "failure.json", [json.dumps(self.report, indent=2, default=str).encode()])
         finally:
-            emit("backup_failed", exception=type(exc).__name__, prefix=self.base)
+            with suppress(OSError):
+                emit("backup_failed", exception=type(exc).__name__, prefix=self.base)
 
 
 # ── command line ───────────────────────────────────────────────────────────
@@ -784,6 +1110,8 @@ def plan(config: BackupConfig, destination: str) -> JsonObject:
         "wait_for_drain_on": list(config.postgres),
         "pause_then_unpause": list(config.writers),
         "postgres_dumps_and_physical_backups": list(config.postgres),
+        "logical_verification": "restore each dump on an isolated Docker volume and check schema, counts and foreign keys",
+        "logical_space_bytes": f"2 * largest database + {config.space_reserve_bytes}",
         "physical_verification_volume_of": f"{config.verification_container}:{config.verification_mount}",
         "source_root": str(config.source_root) if config.source_root is not None else None,
         "host_config": list(config.host_config),

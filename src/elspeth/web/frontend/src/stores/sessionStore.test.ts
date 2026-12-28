@@ -29,6 +29,7 @@ vi.mock("@/api/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/api/client")>(),
   submitComposerOperation: vi.fn(),
   fetchComposerOperation: vi.fn(),
+  fetchComposerOperationFailures: vi.fn().mockImplementation(async (session_id: string) => ({ session_id, items: [], next_cursor: null })),
   fetchComposerOperationStream: vi.fn(),
   cancelComposerOperation: vi.fn(),
   fetchCurrentUser: vi.fn(),
@@ -153,10 +154,7 @@ function makeRecoveryError(
 
 // ── R2-F9: wall-clock timeout 422 (elspeth-114dd261bc) ─────────────────────
 //
-// The route handler persists the salvaged partial pipeline as a NEW
-// composition-state version and the next turn resumes from it, so the partial
-// IS the session's current state. Leaving the pre-request graph on screen —
-// under copy that says nothing was kept — is a lie the user acts on.
+// The timeout saves a version in history. Only a successful restore selects it.
 function makeTimeoutError(overrides: Partial<ApiError> = {}): ApiError {
   return {
     status: 422,
@@ -284,7 +282,7 @@ async function proveDetachedOperation(kind: "compose_message" | "compose_recompo
   expect(api.submitComposerOperation).toHaveBeenCalledTimes(1);
   expect(useSessionStore.getState().messages.some((row) => row.id === durableReplyId)).toBe(true);
 }
-async function proveStoppedOperation(saved = true, kind: "compose_message" | "compose_recompose" = "compose_message") {
+async function proveStoppedOperation(saved = true, kind: "compose_message" | "compose_recompose" = "compose_message", concurrentEdit = false) {
   const api = await armDurableTransport();
   const terminal = deferred<import("@/types/composerOperations").ComposerOperationSnapshot>();
   vi.mocked(api.fetchComposerOperation).mockReturnValueOnce(terminal.promise);
@@ -299,11 +297,23 @@ async function proveStoppedOperation(saved = true, kind: "compose_message" | "co
   expect(findComposerOperationCustody(durableScope, durableSession).foreground?.operationId).toBe(descriptor.operationId);
   expect(api.fetchCompositionState).not.toHaveBeenCalled();
   vi.mocked(api.fetchMessages).mockResolvedValue([durableUser(descriptor.operationId)]);
-  vi.mocked(api.fetchCompositionState).mockResolvedValue(makeCompositionState(saved ? 3 : 1));
+  const saved_revisions = {
+    attribution: "fenced" as const, count: saved ? 1 : 0,
+    latest_state_id: saved ? makeCompositionState(2).id : null, latest_version: saved ? 2 : null,
+  };
+  vi.mocked(api.fetchComposerOperationFailures).mockResolvedValueOnce({
+    session_id: durableSession, next_cursor: null, items: [{
+      session_id: durableSession, operation_id: descriptor.operationId, kind, user_message_id: durableUserId,
+      settled_at: "2026-10-06T00:00:02Z", failure_code: "request_cancelled", error_type: "request_cancelled",
+      diagnostic_id: null, request_id: null, saved_revisions,
+    }],
+  });
+  vi.mocked(api.fetchCompositionState).mockResolvedValue(makeCompositionState(concurrentEdit ? 3 : 1));
   terminal.resolve({ ...durableCompleted(descriptor.operationId, kind), status: "failed", result: null, cancel_requested: true, error: { http_status: 409, failure_code: "request_cancelled", error_type: "request_cancelled", diagnostic_id: null, body: { error_type: "request_cancelled", detail: "Composer request was stopped." } } });
   await pending;
   expect(useSessionStore.getState().isComposing).toBe(false);
-  expect(useSessionStore.getState().compositionState?.version).toBe(saved ? 3 : 1);
+  expect(useSessionStore.getState().compositionState?.version).toBe(concurrentEdit ? 3 : 1);
+  expect(useSessionStore.getState().composerFailureOutcomes[0].saved_revisions).toEqual(saved_revisions);
   expect(useSessionStore.getState().messages.some((row) => row.id === durableReplyId)).toBe(false);
   expect(findComposerOperationCustody(durableScope, durableSession).foreground).toBeNull();
   expect(api.submitComposerOperation).toHaveBeenCalledTimes(1);
@@ -1314,7 +1324,7 @@ describe("sessionStore", () => {
 
       const state = useSessionStore.getState();
       expect(state.error).toContain(
-        "ELSPETH ran out of time (240s). Your partial pipeline was saved — continue from it or retry.",
+        "ELSPETH ran out of time (240s). Your pipeline is unchanged. Unfinished version 6 is in the version history.",
       );
       // The body's own recovery_text names the next practical action.
       expect(state.error).toContain(
@@ -1323,7 +1333,7 @@ describe("sessionStore", () => {
       expect(state.error).not.toContain("after multiple attempts");
     });
 
-    it("shows the salvaged partial pipeline instead of the stale graph", async () => {
+    it("keeps the marked graph when a timeout saves a newer draft", async () => {
       const { sendMessage: mockSendMessage } = await import("@/api/client");
       const timeoutError = makeTimeoutError();
       (mockSendMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
@@ -1337,13 +1347,9 @@ describe("sessionStore", () => {
       await useSessionStore.getState().sendMessage("hello");
 
       const state = useSessionStore.getState();
-      expect(state.compositionState).toEqual(timeoutError.partial_state);
-      // The recovery panel is now reachable (failed_turn rides the 422)...
+      expect(state.compositionState).toEqual(makeCompositionState(5));
       expect(state.recoveryError).toMatchObject(timeoutError);
-      // ...and its apply-confirmation gate exists to catch a CONCURRENT
-      // third-party edit. Our own fold-in of the partial is not one, so the
-      // baseline moves with the store rather than firing a false alarm.
-      expect(state.recoveryStartedCompositionVersion).toBe(6);
+      expect(state.recoveryStartedCompositionVersion).toBe(5);
     });
 
     it("does not claim a saved draft when the timeout salvaged nothing", async () => {
@@ -1361,7 +1367,8 @@ describe("sessionStore", () => {
 
       const state = useSessionStore.getState();
       expect(state.error).toContain("ELSPETH ran out of time (240s).");
-      expect(state.error).not.toContain("partial pipeline was saved");
+      expect(state.error).toContain("Your pipeline is unchanged.");
+      expect(state.error).not.toMatch(/saved|version/i);
       expect(state.compositionState).toBe(before);
     });
 
@@ -1376,7 +1383,7 @@ describe("sessionStore", () => {
 
       // Never name a number the response did not stand behind.
       expect(useSessionStore.getState().error).toContain(
-        "ELSPETH ran out of time. Your partial pipeline was saved",
+        "ELSPETH ran out of time. Your pipeline is unchanged. Unfinished version 6",
       );
     });
 
@@ -1557,6 +1564,10 @@ describe("sessionStore", () => {
       await proveStoppedOperation(true);
     });
 
+    it("shows another tab's committed edit after a stop with a saved draft", async () => {
+      await proveStoppedOperation(true, "compose_message", true);
+    });
+
     it("states that nothing was saved when a stopped turn had not advanced the pipeline (elspeth-2784531888)", async () => {
       // Durable replacement: the exact operation terminal owns settlement.
       await proveStoppedOperation(false);
@@ -1729,7 +1740,7 @@ describe("sessionStore", () => {
       expect(state.recoveryError).toMatchObject(recoveryError);
       expect(state.recoveryStartedCompositionVersion).toBe(5);
       expect(state.messages[0].local_status).toBe("failed");
-      expect(state.messages[0].local_error).toBe("compose failed");
+      expect(state.messages[0].local_error).toBe("compose failed Your pipeline is unchanged. Unfinished version 2 is in the version history.");
     });
 
     it("does not open recovery state for convergence errors without recovery fields", async () => {
@@ -3121,27 +3132,52 @@ describe("sessionStore", () => {
   });
 
   describe("recovery state actions", () => {
-    it("applies recovered state locally and clears validation selection and recovery state", () => {
+    it("restores on the server and clears validation selection and recovery state", async () => {
+      const { revertToVersion } = await import("@/api/client");
+      const restored = makeCompositionState(3, ["kept"]);
+      vi.mocked(revertToVersion).mockResolvedValueOnce(restored);
       const recovered = makeCompositionState(2, ["kept"]);
       useSessionStore.setState({
+        activeSessionId: durableSession,
         compositionState: makeCompositionState(1, ["stale"]),
         selectedNodeId: "stale",
         recoveryError: makeRecoveryError(recovered),
         recoveryStartedCompositionVersion: 1,
       });
 
-      const result = useSessionStore.getState().applyRecoveredState();
+      const result = await useSessionStore.getState().applyRecoveredState();
 
       const state = useSessionStore.getState();
       expect(result).toEqual({ applied: true, needsConfirmation: false });
-      expect(state.compositionState).toBe(recovered);
+      expect(revertToVersion).toHaveBeenCalledWith(durableSession, recovered.id, expect.any(String), makeCompositionState(1).id);
+      expect(state.compositionState).toBe(restored);
       expect(state.selectedNodeId).toBeNull();
       expect(state.recoveryError).toBeNull();
       expect(state.recoveryStartedCompositionVersion).toBeNull();
       expect(clearValidationMock).toHaveBeenCalledTimes(1);
     });
 
-    it("refuses to apply a recovered state that was not saved server-side", () => {
+    it("restores a first unfinished version with no transcript from an empty session", async () => {
+      const apiClient = await import("@/api/client");
+      const partial = makeCompositionState(1);
+      vi.mocked(apiClient.sendMessage).mockRejectedValueOnce({ ...makeRecoveryError(partial), failed_turn: null });
+      vi.mocked(apiClient.fetchCompositionState).mockResolvedValueOnce(null);
+      useSessionStore.setState({ activeSessionId: durableSession, compositionStateLoaded: true, compositionState: null });
+      await useSessionStore.getState().sendMessage("create a pipeline");
+      expect(useSessionStore.getState().compositionState).toBeNull();
+      expect(useSessionStore.getState().recoveryError?.partial_state).toEqual(partial);
+      vi.mocked(apiClient.revertToVersion).mockRejectedValueOnce(new Error("offline"));
+      expect((await useSessionStore.getState().applyRecoveredState()).applied).toBe(false);
+      expect(useSessionStore.getState().compositionState).toBeNull();
+      expect(useSessionStore.getState().recoveryError).not.toBeNull();
+      const restored = makeCompositionState(2);
+      vi.mocked(apiClient.revertToVersion).mockResolvedValueOnce(restored);
+      expect((await useSessionStore.getState().applyRecoveredState()).applied).toBe(true);
+      expect(apiClient.revertToVersion).toHaveBeenCalledWith(durableSession, partial.id, expect.any(String), null);
+      expect(useSessionStore.getState().compositionState).toBe(restored);
+    });
+
+    it("refuses to apply a recovered state that was not saved server-side", async () => {
       const current = makeCompositionState(1, ["current"]);
       const recovered = { ...makeCompositionState(2, ["recovered"]), id: "" };
       const recoveryError: ComposerRecoveryError = {
@@ -3154,7 +3190,7 @@ describe("sessionStore", () => {
         recoveryStartedCompositionVersion: 1,
       });
 
-      const result = useSessionStore.getState().applyRecoveredState();
+      const result = await useSessionStore.getState().applyRecoveredState();
 
       const state = useSessionStore.getState();
       expect(result).toEqual({ applied: false, needsConfirmation: false });
@@ -3164,23 +3200,27 @@ describe("sessionStore", () => {
       expect(clearValidationMock).not.toHaveBeenCalled();
     });
 
-    it("requires confirmation when current version differs from compose-start version", () => {
+    it("requires confirmation when current version differs from compose-start version", async () => {
+      const { revertToVersion } = await import("@/api/client");
+      const restored = makeCompositionState(4, ["next"]);
+      vi.mocked(revertToVersion).mockResolvedValueOnce(restored);
       const recovered = makeCompositionState(3, ["next"]);
       useSessionStore.setState({
+        activeSessionId: durableSession,
         compositionState: makeCompositionState(2, ["current"]),
         recoveryError: makeRecoveryError(recovered),
         recoveryStartedCompositionVersion: 1,
       });
 
-      const first = useSessionStore.getState().applyRecoveredState();
+      const first = await useSessionStore.getState().applyRecoveredState();
       expect(first).toEqual({ applied: false, needsConfirmation: true });
       expect(useSessionStore.getState().compositionState?.version).toBe(2);
 
-      const confirmed = useSessionStore
+      const confirmed = await useSessionStore
         .getState()
         .applyRecoveredState({ confirmed: true });
       expect(confirmed).toEqual({ applied: true, needsConfirmation: false });
-      expect(useSessionStore.getState().compositionState).toBe(recovered);
+      expect(useSessionStore.getState().compositionState).toBe(restored);
     });
 
     it("discardRecovery closes local recovery state without API calls or state mutation", async () => {
@@ -3206,7 +3246,7 @@ describe("sessionStore", () => {
     it("replaces stale recovery state with the newest recovery failure", async () => {
       const { sendMessage: mockSendMessage, fetchMessages, fetchCompositionState, fetchCompositionProposals } = await import("@/api/client");
       vi.mocked(fetchMessages).mockResolvedValue([]);
-      vi.mocked(fetchCompositionState).mockResolvedValueOnce(makeCompositionState(2)).mockResolvedValueOnce(makeCompositionState(3));
+      vi.mocked(fetchCompositionState).mockResolvedValueOnce(makeCompositionState(1)).mockResolvedValueOnce(makeCompositionState(1));
       vi.mocked(fetchCompositionProposals).mockResolvedValue([]);
       const first = makeRecoveryError(makeCompositionState(2));
       const second = makeRecoveryError(makeCompositionState(3));
@@ -3223,7 +3263,7 @@ describe("sessionStore", () => {
       await useSessionStore.getState().sendMessage("second");
 
       expect(useSessionStore.getState().recoveryError).toMatchObject(second);
-      expect(useSessionStore.getState().recoveryStartedCompositionVersion).toBe(3);
+      expect(useSessionStore.getState().recoveryStartedCompositionVersion).toBe(1);
     });
 
     it("successful compose while recovery is open makes later apply require confirmation", async () => {
@@ -3249,7 +3289,7 @@ describe("sessionStore", () => {
       });
 
       await useSessionStore.getState().sendMessage("new work");
-      const result = useSessionStore.getState().applyRecoveredState();
+      const result = await useSessionStore.getState().applyRecoveredState();
 
       expect(result).toEqual({ applied: false, needsConfirmation: true });
       expect(useSessionStore.getState().compositionState?.version).toBe(3);
@@ -3585,11 +3625,11 @@ describe("sessionStore", () => {
 
       const state = useSessionStore.getState();
       expect(state.error).toContain(
-        "ELSPETH ran out of time (240s). Your partial pipeline was saved — continue from it or retry.",
+        "ELSPETH ran out of time (240s). Your pipeline is unchanged. Unfinished version 6 is in the version history.",
       );
-      expect(state.compositionState).toEqual(timeoutError.partial_state);
+      expect(state.compositionState).toEqual(makeCompositionState(5));
       expect(state.recoveryError).toMatchObject(timeoutError);
-      expect(state.recoveryStartedCompositionVersion).toBe(6);
+      expect(state.recoveryStartedCompositionVersion).toBe(5);
     });
 
     it("resyncs durable server state after an aborted retry (elspeth-06a23adfcc)", async () => {

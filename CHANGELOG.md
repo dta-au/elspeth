@@ -1157,6 +1157,16 @@ requested output to stdout. Read stderr by line. JSON log records have
 - For `runtime_plugin_placement_invalid` check the step kind, trigger and
   output mode. For `runtime_plugin_instantiation_failed` check the step
   options, stored values and deployment settings.
+- A daily token limit counts the usage providers report. A model call
+  without usage figures, for example after a 429 or 500, no longer blocks
+  the user's later calls for the rest of the UTC day. It is still recorded
+  as unknown. Calls already open can take the total over the limit, and a
+  provider that never reports usage is not limited. The usage view for
+  administrators still shows such a day as unknown.
+- Composer keeps the finished answer when an earlier model call in the same
+  turn was refused with 429 or 413, or with 400 and a machine-readable size
+  code. After a lost connection, a time-out or a size refusal in words only,
+  the cost stays unknown and the answer can still be withheld.
 - A temporary server outage offers a sign-in retry. Switching chats opens
   the latest message.
 - Composer MCP allows 30 seconds for startup and two seconds for normal

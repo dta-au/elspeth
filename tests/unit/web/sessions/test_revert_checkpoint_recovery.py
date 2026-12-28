@@ -231,6 +231,8 @@ async def test_ordinary_revert_keeps_its_receipt_request_shape(tmp_path: Path) -
     _, _, target, _ = await _seed(tmp_path)
     request = RevertStateRequest(operation_id=str(uuid4()), state_id=target.id)
     assert request.model_dump(mode="json", exclude={"operation_id"}) == {"state_id": str(target.id)}
+    guarded = RevertStateRequest(operation_id=request.operation_id, state_id=target.id, expected_current_state_id=None)
+    assert guarded.model_dump(mode="json", exclude={"operation_id"}) == {"state_id": str(target.id), "expected_current_state_id": None}
 
 
 @pytest.mark.parametrize("field", ["expected_current_state_id", "expected_current_state_version"])

@@ -12,18 +12,20 @@ from __future__ import annotations
 import hmac
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 from elspeth.contracts.blobs import (
     AllowedMimeType,
     BlobContentMissingError,
+    BlobQuotaExceededError,
     BlobRecord,
+    IdentityStorageQuotaExceededError,
     InlineCustodyRequest,
 )
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
@@ -33,6 +35,7 @@ from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.service import (
     BlobServiceImpl,
+    _blob_custody_session_lock,
     _normalized_inline_custody_fields,
     _persist_blob_content,
     content_hash,
@@ -45,7 +48,9 @@ from elspeth.web.composer.authority_hashing import canonical_json_and_hash, comp
 from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
 from elspeth.web.composer.received_arguments import DispatchableArguments
-from elspeth.web.sessions.protocol import SessionOperationAuthority
+from elspeth.web.coordination.quota_authority import session_storage_bytes_on_connection, storage_bytes_used_on_connection
+from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.protocol import SessionOperationAuthority, SessionOperationMutationTransaction
 
 if TYPE_CHECKING:
     from elspeth.web.composer.tools.blobs import _PreparedBlobCreate
@@ -186,6 +191,25 @@ def prompt_call_arguments_hash(arguments: Mapping[str, JsonValue], prepared_sour
     return composer_authority_hash(skeleton)
 
 
+def _inline_request(session_uuid: UUID, item: _PreparedBlobCreate) -> InlineCustodyRequest:
+    if type(item.description) not in {str, type(None)}:
+        raise AuditIntegrityError("Prepared inline custody description must be str or None")
+    return InlineCustodyRequest(
+        session_id=session_uuid,
+        filename=item.filename,
+        content=item.content_bytes,
+        mime_type=cast(AllowedMimeType, item.mime_type),
+        source_description=item.description,
+        creation_modality=item.creation_modality,
+        created_from_message_id=item.created_from_message_id or "",
+        creating_model_identifier=item.creating_model_identifier,
+        creating_model_version=item.creating_model_version,
+        creating_provider=item.creating_provider,
+        creating_composer_skill_hash=item.creating_composer_skill_hash,
+        creating_arguments_hash=item.creating_arguments_hash,
+    )
+
+
 def prepare_pipeline_custody(
     arguments: DispatchableArguments,
     prepared: _PreparedBlobCreate | None,
@@ -216,24 +240,6 @@ def prepare_pipeline_custody(
     if prepared is None and not prompt_blobs:
         raise AuditIntegrityError("Pipeline custody requires at least one prepared file")
 
-    def _request(item: _PreparedBlobCreate) -> InlineCustodyRequest:
-        if type(item.description) not in {str, type(None)}:
-            raise AuditIntegrityError("Prepared inline custody description must be str or None")
-        return InlineCustodyRequest(
-            session_id=session_uuid,
-            filename=item.filename,
-            content=item.content_bytes,
-            mime_type=cast(AllowedMimeType, item.mime_type),
-            source_description=item.description,
-            creation_modality=item.creation_modality,
-            created_from_message_id=item.created_from_message_id or "",
-            creating_model_identifier=item.creating_model_identifier,
-            creating_model_version=item.creating_model_version,
-            creating_provider=item.creating_provider,
-            creating_composer_skill_hash=item.creating_composer_skill_hash,
-            creating_arguments_hash=item.creating_arguments_hash,
-        )
-
     requests: list[InlineCustodyRequest] = []
     prompt_markers: list[dict[str, str]] = []
     if prepared is not None:
@@ -251,7 +257,7 @@ def prepare_pipeline_custody(
             raise AuditIntegrityError("Pipeline custody requires canonical source.options arguments")
         if type(options) is dict and "blob_ref" in options:
             raise AuditIntegrityError("Pipeline custody refuses caller-authored source.options.blob_ref")
-        source_request = _request(prepared)
+        source_request = _inline_request(session_uuid, prepared)
         requests.append(source_request)
         del source["inline_blob"]
         source["blob_id"] = str(inline_custody_blob_id(source_request))
@@ -289,7 +295,7 @@ def prepare_pipeline_custody(
         if type(member) is not dict or type(member.get("inline_blob")) is not dict:
             raise AuditIntegrityError("Pipeline custody prompt inline_blob is missing")
         _validate_prepared_inline_blob(_DraftInlineContent.parse(member["inline_blob"]), item)
-        prompt_request = _request(item)
+        prompt_request = _inline_request(session_uuid, item)
         requests.append(prompt_request)
         marker = {
             "blob_ref": str(inline_custody_blob_id(prompt_request)),
@@ -328,6 +334,109 @@ def prepare_pipeline_custody(
     )
 
 
+def storage_quota_message(used: int, needed: int, limit: int) -> str:
+    return (
+        f"Storage quota exceeded. {used} bytes used, {needed} bytes needed for new files, limit {limit} bytes. "
+        "No new files were saved. Shorten the files or delete unused files you created."
+    )
+
+
+def pipeline_quota_message(
+    error: BlobQuotaExceededError,
+    preparation: PipelineCustodyPreparation,
+    engine: Engine,
+    *,
+    direct_source: _PreparedBlobCreate | None = None,
+) -> str:
+    """Report the complete request after rollback, excluding repeated and previously settled files."""
+    sizes = {inline_custody_blob_id(item): len(item.content) for item in (preparation.request, *preparation.additional_requests)}
+    if direct_source is not None:
+        sizes[UUID(direct_source.blob_id)] = len(direct_source.content_bytes)
+    used = error.current_bytes
+    if len(sizes) > 1:
+        sid = str(preparation.request.session_id)
+        with engine.connect() as connection:
+            existing = connection.scalars(
+                select(blobs_table.c.id).where(blobs_table.c.session_id == sid, blobs_table.c.id.in_([str(key) for key in sizes]))
+            )
+            for key in existing:
+                del sizes[UUID(key)]
+            # The quota evidence includes reservations made earlier in this
+            # transaction. Report usage after rollback for the same limit.
+            if type(error) is IdentityStorageQuotaExceededError:
+                used = storage_bytes_used_on_connection(connection, identity_id=error.identity_id if error.scope == "identity" else None)
+            elif type(error) is BlobQuotaExceededError:
+                used = session_storage_bytes_on_connection(connection, session_id=sid)
+            else:
+                raise error
+    return storage_quota_message(used, sum(sizes.values()), error.limit_bytes)
+
+
+def reserve_pipeline_files(
+    preparation: PipelineCustodyPreparation,
+    *,
+    engine: Engine,
+    data_dir: str | Path,
+    origin: EffectOrigin,
+    context: SessionOperationContext,
+    authority: SessionOperationAuthority,
+    direct_source: _PreparedBlobCreate | None = None,
+) -> None:
+    """Reserve the entire call before publishing any file.
+
+    One fenced transaction rolls back every new reservation on quota refusal.
+    Existing deterministic files cost nothing on retry. The direct tool's
+    source keeps its fresh ID and must be new at this first reservation.
+    """
+    if not preparation.additional_requests and direct_source is None:
+        return
+    session = preparation.request.session_id
+    pending: list[tuple[BlobRecord, bool]] = []
+    requests = [(request, inline_custody_blob_id(request), True) for request in (preparation.request, *preparation.additional_requests)]
+    if direct_source is not None:
+        requests.insert(0, (_inline_request(session, direct_source), UUID(direct_source.blob_id), False))
+    for request, key, reusable in requests:
+        fields = _normalized_inline_custody_fields(request)
+        path = inline_custody_storage_path(Path(data_dir), session_id=fields["session_id"], blob_id=str(key), filename=fields["filename"])
+        pending.append(
+            (
+                BlobRecord(
+                    id=key,
+                    session_id=request.session_id,
+                    filename=fields["filename"],
+                    mime_type=fields["mime_type"],
+                    size_bytes=fields["size_bytes"],
+                    content_hash=fields["content_hash"],
+                    storage_path=str(path),
+                    created_at=datetime.now(UTC),
+                    created_by="assistant",
+                    status="pending",
+                    source_description=fields["source_description"],
+                    creation_modality=request.creation_modality,
+                    created_from_message_id=fields["created_from_message_id"],
+                    creating_model_identifier=fields["creating_model_identifier"],
+                    creating_model_version=fields["creating_model_version"],
+                    creating_provider=fields["creating_provider"],
+                    creating_composer_skill_hash=fields["creating_composer_skill_hash"],
+                    creating_arguments_hash=fields["creating_arguments_hash"],
+                ),
+                reusable,
+            )
+        )
+
+    def reserve(transaction: SessionOperationMutationTransaction) -> None:
+        for record, reusable in pending:
+            transaction.blobs.reserve_blob(
+                record=record, max_storage_per_session=preparation.max_storage_per_session, idempotent=reusable, origin=origin
+            )
+
+    service = BlobServiceImpl(engine, Path(data_dir), session_operation_authority=authority)
+    with _blob_custody_session_lock(engine, str(session)):
+        service._reconcile_blob_deletions_locked(context)
+        service._reconcile_abandoned_creations_locked(context)
+        authority.mutate(context, reserve)
+
+
 async def finalize_pipeline_custody(
     preparation: PipelineCustodyPreparation,
     *,
@@ -354,6 +463,16 @@ async def finalize_pipeline_custody(
         max_storage_per_session=max_storage_per_session,
         session_operation_authority=session_operation_authority,
     )
+    if preparation.additional_requests:
+        await run_sync_in_worker(
+            reserve_pipeline_files,
+            preparation,
+            engine=engine,
+            data_dir=data_dir,
+            origin=origin,
+            context=session_operation_context,
+            authority=session_operation_authority,
+        )
     records: list[BlobRecord] = []
     for request in (preparation.request, *preparation.additional_requests):
         record = await service.reserve_inline_custody(

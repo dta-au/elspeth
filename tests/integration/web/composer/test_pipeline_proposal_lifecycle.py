@@ -41,7 +41,6 @@ from elspeth.web.composer.pipeline_proposal import (
 from elspeth.web.composer.redaction import redact_tool_call_arguments, semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
@@ -1166,7 +1165,7 @@ def test_pipeline_dispatch_binding_refuses_pre_upgrade_stored_text() -> None:
         },
     }
 
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
         PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
 

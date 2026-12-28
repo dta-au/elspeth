@@ -70,7 +70,7 @@ async def test_flat_receipt_hash_covers_effective_fields(
                 session_id, trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
             )
             with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as seed:
-                blob = await EFFECT_RECEIPTS.create_user_blob(BlobServiceImpl(harness.engine, tmp_path), seed)
+                blob = await EFFECT_RECEIPTS.create_test_blob(BlobServiceImpl(harness.engine, tmp_path), seed, created_by="assistant")
             args = {"blob_id": blob.id.hex.upper()}
             expected = {"blob_id": str(blob.id)}
             if tool_name == "update_blob":

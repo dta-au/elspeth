@@ -576,6 +576,7 @@ async def _compose_effect_receipt_case(
     fail_audit: bool,
     refuse_proposal: bool = False,
     expected_status: ComposerToolStatus = ComposerToolStatus.SUCCESS,
+    feedback: list[str] | None = None,
 ) -> str:
     existing_source = tmp_path / "blobs" / harness.session_id / "existing.csv"
     existing_source.parent.mkdir(parents=True, exist_ok=True)
@@ -585,6 +586,8 @@ async def _compose_effect_receipt_case(
 
     async def completion(**_kwargs: Any) -> Any:
         if attempts:
+            if feedback is not None:
+                feedback.extend(m["content"] for m in _kwargs["messages"] if m["role"] == "tool" and m["tool_call_id"] == call_id)
             return _raw_fake_llm_response(content="Done.")
         attempts.append(admitted_provider_attempt(harness.engine, context))
         return _raw_fake_llm_response(tool_calls=({"id": call_id, "name": tool_name, "arguments": wire},))
@@ -662,7 +665,9 @@ async def test_blob_effect_is_bound_to_its_tool_call(
             UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
         )
         with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as seed_context:
-            seeded_blob = await EFFECT_RECEIPTS.create_user_blob(BlobServiceImpl(harness.engine, tmp_path), seed_context)
+            seeded_blob = await EFFECT_RECEIPTS.create_test_blob(
+                BlobServiceImpl(harness.engine, tmp_path), seed_context, created_by="assistant"
+            )
         args = {"blob_id": str(seeded_blob.id)}
         if tool_name == "update_blob":
             args["content"] = "Updated notes.\n"
@@ -918,7 +923,8 @@ async def test_unsettled_effect_receipt_is_excluded_from_readiness_while_fence_i
     [
         pytest.param("auto_commit", True, False, False, "missing_evidence", id="direct-p4-fault"),
         pytest.param("auto_commit", False, False, False, "settled", id="direct-p4-success"),
-        pytest.param("auto_commit", False, False, True, "audited_partial", id="direct-prompt-quota"),
+        pytest.param("auto_commit", False, False, True, "settled", id="direct-prompt-quota"),
+        pytest.param("explicit_approve", False, False, True, "settled", id="approval-prompt-quota"),
         pytest.param("explicit_approve", True, True, False, "missing_evidence", id="approval-no-proposal-p4-fault"),
         pytest.param("explicit_approve", True, False, False, "proposal_backed", id="approval-proposal-p4-fault"),
         pytest.param("explicit_approve", False, False, False, "proposal_backed", id="approval-p4-success"),
@@ -939,13 +945,15 @@ async def test_set_pipeline_custody_is_bound_to_its_tool_call(
             UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
         )
     args, files = _multi_file_pipeline_args(tmp_path)
+    feedback: list[str] = []
+    needed = sum(map(len, files.values()))
+    limit = len(files["candidate.csv"])
     if prompt_quota_failure:
-        files = {"candidate.csv": files["candidate.csv"]}
-        harness.service._settings = harness.service._settings.model_copy(
-            update={"max_blob_storage_per_session_bytes": len(files["candidate.csv"])}
-        )
+        harness.service._settings = harness.service._settings.model_copy(update={"max_blob_storage_per_session_bytes": limit})
+        # The call must leave neither files nor effect receipts, even if the source alone would fit.
+        files = {}
     call_id = "call_set_pipeline_custody"
-    proposal_exists = trust_mode == "explicit_approve" and not refuse_proposal
+    proposal_exists = trust_mode == "explicit_approve" and not refuse_proposal and not prompt_quota_failure
     with (
         _approval_job(harness)
         if proposal_exists
@@ -964,6 +972,7 @@ async def test_set_pipeline_custody_is_bound_to_its_tool_call(
             fail_audit=fail_audit,
             refuse_proposal=refuse_proposal,
             expected_status=ComposerToolStatus.FAILED if prompt_quota_failure else ComposerToolStatus.SUCCESS,
+            feedback=feedback if prompt_quota_failure else None,
         )
     resources = _effect_resources(harness, files)
     with harness.engine.connect() as connection:
@@ -982,6 +991,11 @@ async def test_set_pipeline_custody_is_bound_to_its_tool_call(
     if prompt_quota_failure:
         persisted = json.loads(_persisted_tool_content(harness, call_id))
         assert persisted["validation"]["errors"][0]["error_code"] == "blob_quota_exceeded"
+        assert feedback
+        assert all(
+            part in feedback[0]
+            for part in ("Storage quota exceeded. 0 bytes used", f"{needed} bytes needed", f"limit {limit} bytes", "Shorten")
+        ), feedback
     await assert_effect_receipts(
         harness.sessions,
         context=context,
@@ -1045,10 +1059,10 @@ async def test_compose_blob_creation_refuses_user_request_origin(tmp_path: Path)
     with fenced_operation_context(harness.engine, harness.session_id) as compose:
         await harness.sessions.begin_provider_attempt(session_operation_context=compose, source="composer")
         with pytest.raises(AuditIntegrityError, match="User effect origin has Composer provider custody"):
-            await EFFECT_RECEIPTS.create_user_blob(service, compose)
+            await EFFECT_RECEIPTS.create_test_blob(service, compose, created_by="user")
     assert _effect_resources(harness, {}) == ()
     with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as create:
-        allowed = await EFFECT_RECEIPTS.create_user_blob(service, create)
+        allowed = await EFFECT_RECEIPTS.create_test_blob(service, create, created_by="user")
     assert _effect_resources(harness, {"notes.txt": b"Original notes.\n"}) == (EffectResource(str(allowed.id), b"Original notes.\n"),)
 
 
@@ -2801,6 +2815,7 @@ async def test_proposal_cap_counts_only_admitted_changes(tmp_path: Path, call_ki
                 f"retained-{i}.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )
@@ -3427,6 +3442,7 @@ async def test_durable_blob_mutations_admit_and_stage_without_executing_effect_h
             "retained.txt",
             b"original bytes",
             "text/plain",
+            created_by="assistant",
             session_operation_context=operation,
             origin=UserRequest(),
         )
@@ -3486,6 +3502,7 @@ async def test_blob_admission_refuses_known_ineligible_effect_once_without_propo
             "retained.txt",
             b"original bytes",
             "text/plain",
+            created_by="assistant",
             session_operation_context=operation,
             origin=UserRequest(),
         )
@@ -4079,6 +4096,7 @@ async def test_publication_resource_race_refuses_once_then_allows_valid_repair(t
                 "retained.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )

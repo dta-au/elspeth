@@ -1,8 +1,7 @@
 """QuotaAuthority: the sole writer of ``token_usage_ledger`` and the reader of applicable quota policy.
 
-R14 (sso-design.md:1161-1167) refuses chargeable work that would take an
-identity over its ``tokens_per_day`` or the container ceiling. The measurement
-lives here and nowhere else:
+R14 refuses new chargeable work once reported usage reaches the identity's
+``tokens_per_day`` or the container ceiling.
 
 * ``record_token_usage_on_connection`` appends one ledger row per provider call,
   attributed to the session's owning identity, on the CALLER's connection so the
@@ -17,12 +16,9 @@ lives here and nowhere else:
   finds the few that are not.
 * ``RepositoryQuotaAuthority.daily_token_total`` sums one identity's UTC day,
   while ``container_daily_token_total`` sums all identity-attributed usage in
-  the container. NULL measures mean the provider reported no usage: unknown,
-  never zero, so a day containing one returns ``None`` and admission refuses
-  with ``token_accounting_unavailable``. Durable pending attempts also make
-  the applicable day unknown, except concurrent attempts under the same
-  validated live fence. Completed calls are charged on their audit timestamp's
-  UTC day.
+  the container. The call's audit timestamp determines the UTC day for
+  each reported prompt or completion count. Missing figures stay NULL in the
+  ledger. Open attempts contribute nothing until settlement.
 * ``RepositoryQuotaAuthority.active_policy`` locks and returns the identity
   policy row and the container ceiling row in force.
 
@@ -41,7 +37,7 @@ from decimal import Decimal
 from hashlib import sha256
 from typing import Any, Final, Literal, final
 
-from sqlalchemy import BigInteger, and_, case, cast, func, insert, or_, select, update
+from sqlalchemy import BigInteger, case, cast, func, insert, select, update
 from sqlalchemy.engine import Connection, Row
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -173,9 +169,7 @@ def begin_provider_attempt_on_connection(
             raise AuditIntegrityError("Provider attempt run belongs to another session")
     token = _register_mutation_connection(connection)
     try:
-        decision = RepositoryChargeableAdmissionAuthority.assess(
-            token, session_id=fence.session_id, policy=policy, live_operation_context=session_operation_context
-        )
+        decision = RepositoryChargeableAdmissionAuthority.assess(token, session_id=fence.session_id, policy=policy)
     finally:
         _unregister_mutation_connection(token)
     if not decision.allowed:
@@ -421,36 +415,10 @@ def _daily_token_total_on_connection(
     *,
     identity_id: str | None,
     day_start_utc: datetime,
-    live_operation_context: SessionOperationContext | None,
-) -> int | None:
+) -> int:
     """Measure one identity or all identity-attributed usage for a UTC day."""
-    pending = quota_provider_attempts_table.c
-    pending_conditions = [
-        pending.started_at >= day_start_utc,
-        pending.started_at < day_start_utc + timedelta(days=1),
-        pending.settled_at.is_(None),
-    ]
-    if identity_id is None:
-        pending_conditions.append(pending.identity_id.is_not(None))
-    else:
-        pending_conditions.append(pending.identity_id == identity_id)
-    pending_query = select(pending.attempt_id).where(*pending_conditions)
-    if live_operation_context is not None:
-        fence = live_operation_context.fence
-        pending_query = pending_query.where(
-            ~and_(
-                pending.session_id == fence.session_id,
-                pending.operation_id == fence.operation_id,
-                pending.operation_epoch == fence.operation_epoch,
-                pending.lease_token == fence.lease_token,
-            )
-        )
-    if connection.execute(pending_query.limit(1)).first() is not None:
-        return None
-
     ledger = token_usage_ledger_table.c
     measured = cast(func.coalesce(ledger.prompt_tokens, 0), BigInteger) + cast(func.coalesce(ledger.completion_tokens, 0), BigInteger)
-    unknown = case((or_(ledger.prompt_tokens.is_(None), ledger.completion_tokens.is_(None)), 1), else_=0)
     ledger_conditions = [
         ledger.recorded_at >= day_start_utc,
         ledger.recorded_at < day_start_utc + timedelta(days=1),
@@ -461,18 +429,8 @@ def _daily_token_total_on_connection(
         ledger_conditions.append(ledger.identity_id.is_not(None))
     else:
         ledger_conditions.append(ledger.identity_id == identity_id)
-    row = connection.execute(
-        select(
-            func.count().label("row_count"),
-            func.coalesce(func.sum(unknown), 0).label("unknown_count"),
-            func.coalesce(func.sum(measured), 0).label("measured_total"),
-        ).where(*ledger_conditions)
-    ).one()
-    if row.row_count == 0:
-        return 0
-    if row.unknown_count:
-        return None
-    return int(row.measured_total)
+    total = connection.execute(select(func.coalesce(func.sum(measured), 0)).where(*ledger_conditions)).scalar_one()
+    return int(total)
 
 
 def token_usage_entry_from_llm_call_envelope(envelope: Mapping[str, Any]) -> TokenUsageEntry | None:
@@ -761,16 +719,14 @@ class RepositoryQuotaAuthority:
         *,
         identity_id: str,
         day_start_utc: datetime,
-        live_operation_context: SessionOperationContext | None = None,
-    ) -> int | None:
-        """``prompt + completion`` over ``[day_start_utc, day_start_utc + 1 day)``; ``None`` when any row is unknown."""
+    ) -> int:
+        """Sum the identity's reported prompt and completion counts for the UTC day."""
         if utc_day_start(day_start_utc) != day_start_utc or day_start_utc.utcoffset() != timedelta(0):
             raise ValueError("day_start_utc must be a UTC midnight")
         return _daily_token_total_on_connection(
             _resolve_mutation_connection(connection_token),
             identity_id=identity_id,
             day_start_utc=day_start_utc,
-            live_operation_context=live_operation_context,
         )
 
     @staticmethod
@@ -778,8 +734,7 @@ class RepositoryQuotaAuthority:
         connection_token: str,
         *,
         day_start_utc: datetime,
-        live_operation_context: SessionOperationContext | None = None,
-    ) -> int | None:
+    ) -> int:
         """Sum known token usage for every identity in the container's UTC day."""
         if utc_day_start(day_start_utc) != day_start_utc or day_start_utc.utcoffset() != timedelta(0):
             raise ValueError("day_start_utc must be a UTC midnight")
@@ -787,7 +742,6 @@ class RepositoryQuotaAuthority:
             _resolve_mutation_connection(connection_token),
             identity_id=None,
             day_start_utc=day_start_utc,
-            live_operation_context=live_operation_context,
         )
 
     @staticmethod

@@ -620,8 +620,10 @@ even after their issuance defaults are removed.
 If Composer refuses a request header before calling the provider SDK, the
 audit records the refusal without a provider measurement. The attempt uses
 zero tokens against the quota. Correct the header and retry. Once the SDK
-starts, an error without usage data leaves the daily total unknown. With an
-applicable token ceiling, that blocks further chargeable work for the UTC day.
+starts, an error without usage data is recorded as unknown usage. It adds
+nothing to the daily total and does not block further work. The daily total
+counts only usage the provider reported, so calls still open can take it over
+the limit, and a provider that never reports usage is not limited.
 
 Storage usage includes retained run outputs and admitted output/stage reservations,
 as well as uploaded blobs, across the identity's sessions. The container ceiling
@@ -1131,6 +1133,15 @@ output, in every mode. In a CSV failsink, a diverted row adds the columns it
 needs at the right of the header (its own fields, `__diversion_reason`,
 `__diverted_from` and `__diversion_timestamp`), and all other records have
 empty cells there, including those of an earlier file in `mode: append`.
+
+When an output appends to a file that already exists, a direct row may
+use an existing fallback column if its schema permits that field. This also
+applies when another output created the file in the same run. A fixed schema
+limits direct rows to its declared fields.
+
+In a CSV `headers` mapping, do not rename a field to a name ending in
+`__fallback` or to any of the three diversion names above. Settings checks
+identify the output and the header to change. A field may keep its own name.
 
 A failsink's own `on_write_failure` is always `discard`. A row that it cannot
 write either, or that lacks a field its schema requires, is dropped and counted
@@ -2098,9 +2109,9 @@ inline `content` and in `default_content` before expansion. Text read from a
 In Composer, `content` must be a file the user uploaded, attached at
 `node:<node_id>.options.files.<entry_name>.content`. Anything else there is
 refused, including in imported YAML: literal text, a file the planner created,
-a file a pipeline wrote as output, an upload the planner has since rewritten
-with `update_blob` (it becomes the planner's file), and a session-fork copy of
-any of these.
+a file a pipeline wrote as output and a session-fork copy of either file.
+To change the content, upload the new file and connect it with
+`wire_blob_inline_ref`. Composer leaves the original upload intact.
 `default_content` is refused in any form.
 
 An upload can only be attached to an entry whose name starts with a letter or
@@ -3148,8 +3159,8 @@ once for `db+quoted://`. The artifact metadata retains the original name.
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 85 alongside Landscape and the new payload folder. Earlier
-epoch-85 stores have a different `shared_imports` layout.
+at epoch 86 alongside Landscape and the new payload folder. The Sessions
+store records the current pipeline version separately from history.
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
 source that was [not read to its end](#when-a-source-is-not-read-to-its-end),

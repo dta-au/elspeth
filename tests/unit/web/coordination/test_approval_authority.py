@@ -126,6 +126,7 @@ def _seed(fenced_session) -> None:
             created_at=NOW,
         )
     )
+    conn.execute(update(sessions_table).where(sessions_table.c.id == fenced_session.session_id).values(current_state_id="state-1"))
 
 
 def _request(fenced_session, events: list, *, state_id: str = "state-1"):
@@ -285,6 +286,7 @@ def test_failed_rejection_audit_batch_rolls_back_decision_and_retirement(tmp_pat
                 id="state-1", session_id="session-1", version=1, is_valid=True, provenance="session_seed", created_at=NOW
             )
         )
+        conn.execute(update(sessions_table).where(sessions_table.c.id == "session-1").values(current_state_id="state-1"))
     authority = ApprovalTransactionAuthority(engine)
 
     def request():
@@ -431,6 +433,7 @@ def test_inbox_includes_role_eligible_requests_with_addressed_first(tmp_path) ->
                     created_at=now,
                 )
             )
+            conn.execute(update(sessions_table).where(sessions_table.c.id == session_id).values(current_state_id=f"state-{session_id}"))
     authority = ApprovalTransactionAuthority(engine)
 
     def request(session_id: str, approver: str):
