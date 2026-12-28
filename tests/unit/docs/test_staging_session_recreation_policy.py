@@ -50,6 +50,7 @@ def test_replica_schema_cutover_belongs_to_0_8_1() -> None:
     release_0_8_0 = release_0_8_0.split("\n## ", maxsplit=1)[0]
 
     assert "## Current Cutover: 0.8.22 candidate" in runbook
+    assert "## Prior Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 57)" in runbook
     assert "## Prior Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)" in runbook
     assert "## Prior Cutover: 0.8.9 candidate (session epoch 78, Landscape epoch 50)" in runbook
     assert "## Prior Cutover: 0.8.6 candidate" in runbook

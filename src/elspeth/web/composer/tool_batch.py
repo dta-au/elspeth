@@ -34,7 +34,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.prompt_guard import PromptGuardToolArgumentParts
 from elspeth.contracts.session_operation import SessionOperationContext
-from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH
+from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH, is_utf8_encodable
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import canonical_json
 from elspeth.web.async_workers import run_sync_in_worker
@@ -127,6 +127,7 @@ from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.no_tool_policy import is_pending_interpretation_handoff
 from elspeth.web.composer.pipeline_custody import (
     finalize_pipeline_custody,
+    pipeline_quota_message,
     prepare_pipeline_custody,
 )
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
@@ -371,6 +372,8 @@ def _admit_tool_batch(tool_calls: Sequence[Any]) -> _AdmittedToolBatch:
             {"tool_call_id": call_id},
             surface="composer_provider_response",
         )
+        if not is_utf8_encodable(call_id):
+            raise UnusableModelResponse("Composer tool-call ID contains an incomplete Unicode character")
         if not call_id.strip():
             raise UnusableModelResponse("Composer tool batch contains a blank provider tool-call ID")
         if len(call_id) > PROVIDER_TOOL_CALL_ID_MAX_LENGTH:
@@ -387,6 +390,8 @@ def _admit_tool_batch(tool_calls: Sequence[Any]) -> _AdmittedToolBatch:
             {"tool_name": function_name},
             surface="composer_provider_response",
         )
+        if not is_utf8_encodable(function_name):
+            raise UnusableModelResponse("Composer tool name contains an incomplete Unicode character")
         if not function_name.strip():
             raise UnusableModelResponse("Composer tool batch contains blank provider function name")
 
@@ -556,7 +561,7 @@ async def _try_finalize_proposal_custody(
     origin: ComposerToolCall,
     session_operation_context: SessionOperationContext | None,
     session_operation_authority: SessionOperationAuthority | None,
-) -> Literal["ready", "quota_exceeded"]:
+) -> str | None:
     """Return an explicit quota outcome while preserving other failures."""
     try:
         await finalize_pipeline_custody(
@@ -569,9 +574,9 @@ async def _try_finalize_proposal_custody(
             session_operation_context=session_operation_context,
             session_operation_authority=session_operation_authority,
         )
-    except BlobQuotaExceededError:
-        return "quota_exceeded"
-    return "ready"
+    except BlobQuotaExceededError as exc:
+        return await run_sync_in_worker(pipeline_quota_message, exc, custody, engine)
+    return None
 
 
 @trust_boundary(
@@ -2201,7 +2206,7 @@ async def run_tool_batch(
                                 admission=capture,
                                 proposal_locator=preallocated_proposal_id,
                             )
-                            custody_outcome = await _try_finalize_proposal_custody(
+                            quota_refusal = await _try_finalize_proposal_custody(
                                 custody,
                                 engine=ctx.custody.session_engine,
                                 data_dir=ctx.custody.data_dir,
@@ -2210,12 +2215,12 @@ async def run_tool_batch(
                                 session_operation_context=ctx.session_operation_context,
                                 session_operation_authority=ctx.session_operation_authority,
                             )
-                            if custody_outcome == "quota_exceeded":
+                            if quota_refusal is not None:
                                 proposal_acceptable = False
                                 finalized_candidate_result = finalize_tool_result(
                                     _candidate_rejection_result(
                                         state,
-                                        "Session blob quota exceeded while reserving inline proposal custody.",
+                                        quota_refusal,
                                         error_code="blob_quota_exceeded",
                                         rejected_component="source",
                                     ),

@@ -6784,7 +6784,7 @@ _reserve_CANCEL_CONSUMERS = {
     # step 5: this digest holds it.
     # If a damaged lease record prevents recovery after failed adoption, the
     # worker completes the projection, clears pending recovery and re-raises.
-    "src/elspeth/web/sessions/composer_turn.py": "b09e80a6c30154f44b51c80a056e5287f2fc56a5cc598c1f2bfc4433471456de",
+    "src/elspeth/web/sessions/composer_turn.py": "fa6f3788c0ed3255d13c4d3e77f9110c84c80996b50143b1e27eb3af6f964a88",
     "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
@@ -10971,8 +10971,8 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
     ):
         return ["composer turn function annotations have unreviewed definition effects"], None
     title_task, title = title_tasks[0], titles[0]
-    prefix = outer.body[4:index] + outer.body[index + 1 : 21]
-    if index != 15 or not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
+    prefix = outer.body[4:index] + outer.body[index + 1 : 22]
+    if index != 16 or not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["captured composer receiver interval has an unreviewed effect"], None
     session_service_stores = [
         node
@@ -10988,7 +10988,7 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
     suffix = outer.body[index + 1 : index + 7]
     dispatch = _reserve_composer_receiver.composer_dispatch_calls(suffix[5]) if len(suffix) == 6 else None
     if (
-        index != 15
+        index != 16
         or [type(statement).__name__ for statement in prelude] != ["ImportFrom", "AsyncFunctionDef"]
         or [type(statement).__name__ for statement in suffix] != ["AnnAssign", "AnnAssign", "Assign", "Assign", "If", "Try"]
         or not isinstance(prelude[0], ast.ImportFrom)
@@ -12568,7 +12568,7 @@ def _reserve_retained_failure_transfer_receipts(units):
     failure = _reserve_node_at(index[service_path], "SessionServiceImpl.fail_composer_async_operation")
     # Keep the independently checked history/cancellation structure even when a
     # caller grammar is deliberately rebound by an adversarial control.
-    prefix = turn.body[37].body[4:15] + turn.body[37].body[16:21]
+    prefix = turn.body[37].body[4:16] + turn.body[37].body[17:22]
     if not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["retained/private transfer history ownership or cancellation changed"], frozenset()
     expected = {
@@ -16243,7 +16243,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
     # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
     "src/elspeth/core/landscape/database.py": "1bc5e3693d00086b3e36de46dd743d8a5fb0fbab3a91db55207877171e7f7672",
-    "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
+    # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
+    "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
 
 

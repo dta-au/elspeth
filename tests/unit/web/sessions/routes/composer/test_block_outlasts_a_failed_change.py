@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -26,6 +27,7 @@ from tests.unit.web.sessions.routes.composer.test_block_outlasts_an_automatic_de
     _block,
     _blocked_with_an_open_card,
 )
+from tests.unit.web.sessions.routes.composer.test_decisions_stay_known_to_the_session import _post
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import _Harness
 
 import elspeth.web
@@ -142,7 +144,13 @@ async def test_block_goes_along_however_the_turn_ends(tmp_path: Path, monkeypatc
     assert (await end(harness, monkeypatch)).status_code != 200
 
     assert _origins(harness, after=before.version)[-1] == last_origin
-    assert (await harness.service.get_current_state(harness.session_id)).metadata_["name"] == "Rated rows"
+    versions = await harness.service.get_state_versions(harness.session_id)
+    unfinished = [version for version in versions if version.version > before.version]
+    assert unfinished[-1].metadata_["name"] == "Rated rows"
+    for draft in unfinished:
+        gates = parse_completion_gates(draft.composer_meta)
+        assert gates is not None and gates.advisor_signoff == block
+    assert (await harness.service.get_current_state(harness.session_id)).id == before.id
     assert await _block(harness) == block
 
 
@@ -170,6 +178,11 @@ async def test_passed_review_is_not_turned_back_into_a_block(tmp_path: Path, mon
     harness, _advisor, block = await _blocked_with_an_open_card(tmp_path, monkeypatch, "flagged")
     assert (await _provider_fails(harness, monkeypatch)).status_code != 200
     assert await _block(harness) == block
+    # Only the unfinished version stores the inherited block. Open it before
+    # reviewing that same version so the stored and effective verdicts differ.
+    unfinished = (await harness.service.get_state_versions(harness.session_id))[-1]
+    restored = await _post(harness, "/state/revert", {"operation_id": str(uuid4()), "state_id": str(unfinished.id)})
+    assert restored["derived_from_state_id"] == str(unfinished.id)
     assert (await _message(harness, CHECK)).status_code == 200
     head = await harness.service.get_current_state(harness.session_id)
     assert head.review_projection is not None
@@ -179,7 +192,11 @@ async def test_passed_review_is_not_turned_back_into_a_block(tmp_path: Path, mon
 
     assert (await _message(harness, DESCRIBE, RuntimeError("provider down"))).status_code != 200
 
-    assert (await harness.service.get_current_state(harness.session_id)).version > head.version
+    saved = (await harness.service.get_state_versions(harness.session_id))[-1]
+    assert saved.version > head.version
+    gates = parse_completion_gates(saved.composer_meta)
+    assert gates is None or gates.advisor_signoff is None
+    assert (await harness.service.get_current_state(harness.session_id)).id == head.id
     assert await _block(harness) is None
 
 

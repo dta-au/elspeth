@@ -90,6 +90,7 @@ def _seed(engine: Engine) -> None:
                 created_at=now,
             )
         )
+        conn.execute(sessions_table.update().where(sessions_table.c.id == "session-1").values(current_state_id="state-1"))
 
 
 def _open_request(engine: Engine) -> str:

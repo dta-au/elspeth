@@ -161,6 +161,7 @@ class RetainedOperationContext:
     availability: Literal["available", "unavailable", "unknown"]
     outcomes: tuple[ComposerOperationFailureOutcome, ...] = ()
     has_more: bool = False
+    previous_turn_unfinished: bool = False
 
     def __post_init__(self) -> None:
         if type(self.session_id) is not UUID or type(self.actor_user_id) is not str or not self.actor_user_id:
@@ -187,6 +188,12 @@ class RetainedOperationContext:
                         "Saved revision counts describe operation-local persistence, not requested edits or request satisfaction. "
                         "Unknown attribution is not zero progress. No retained failure does not establish prior success. "
                         "These outcomes do not describe the current session head or this request's effects."
+                        + (
+                            " The previous turn did not finish and left the pipeline unchanged, so continue from the current pipeline "
+                            "unless the user restores the unfinished version from history."
+                            if self.previous_turn_unfinished
+                            else ""
+                        )
                     ),
                 }
             },

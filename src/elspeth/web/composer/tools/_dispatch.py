@@ -81,7 +81,7 @@ from elspeth.web.composer.tools.sessions import (
     ADVISOR_TRIGGER_VALUES,
 )
 from elspeth.web.credential_guard import require_no_credential_material_for_tool
-from elspeth.web.interpretation_state import server_staged_review_preservation_error
+from elspeth.web.interpretation_state import server_staged_review_preservation_error, source_demand_refusal
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
@@ -810,6 +810,12 @@ def _enforce_composition_interpretation_gate(
     if not result.success:
         return result
     if EffectDomain.GRAPH in effects.domains:
+        if tool_name != "set_pipeline":
+            refusal = source_demand_refusal(result.updated_state, result.validation)
+            if refusal is not None:
+                return _saved_graph_rejection_result(
+                    prior_state, refusal, error_code="source_data_contract_analysis_limit_exceeded", rejected_component=None
+                )
         canonical_error = _composition_canonical_interpretation_requirement_error(
             result.updated_state,
             tool_name=tool_name,

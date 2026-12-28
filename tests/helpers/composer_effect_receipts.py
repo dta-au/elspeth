@@ -60,12 +60,15 @@ class EffectReceiptContract:
     async def readiness(self, sessions: SessionServiceImpl, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
         return await sessions.unsettled_effect_receipts(session_id)
 
-    async def create_user_blob(self, service: BlobServiceImpl, context: SessionOperationContext) -> BlobRecord:
+    async def create_test_blob(
+        self, service: BlobServiceImpl, context: SessionOperationContext, *, created_by: Literal["user", "assistant"]
+    ) -> BlobRecord:
         return await service.create_blob(
             UUID(context.fence.session_id),
             "notes.txt",
             b"Original notes.\n",
             "text/plain",
+            created_by=created_by,
             session_operation_context=context,
             origin=UserRequest(),
         )

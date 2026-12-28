@@ -359,10 +359,10 @@ def receiver_transfer_prefix(statements):
     The deferred settlement body is a separate captured-function effect premise.
     """
     nodes = [n for n in statements if not isinstance(n, ast.Pass)]
-    if len(nodes) != 16:
+    if len(nodes) != 17:
         return False
     imp, deferred = nodes[:2]
-    history = nodes[2:11]
+    history = nodes[2:12]
     expected_history = ast.parse(
         "history_task = lease.create_task(\n"
         "    _capture_retained_operation_read(_read_retained_operation_context(\n"
@@ -386,12 +386,20 @@ def receiver_transfer_prefix(statements):
         "retained_operation_context = history_outcome.context\n"
         "if retained_operation_context is None:\n"
         "    raise AuditIntegrityError('Retained history success lacks its actual projected context')\n"
+        "if retained_operation_context.outcomes:\n"
+        "    failure = retained_operation_context.outcomes[0]\n"
+        "    previous_user = (next((row.id for row in reversed(records) if row.role == 'user' and row.id != turn_user_message_id), None)\n"
+        "                     if isinstance(request, SendMessageRequest) else turn_user_message_id)\n"
+        "    if (previous_user is not None and failure.user_message_id == previous_user\n"
+        "        and failure.saved_revisions.latest_version is not None\n"
+        "        and failure.saved_revisions.latest_version > recovery_context.turn_start_version):\n"
+        "        retained_operation_context = replace(retained_operation_context, previous_turn_unfinished=True)\n"
     )
     if ast.dump(ast.Module(body=history, type_ignores=[]), include_attributes=False) != ast.dump(
         expected_history, include_attributes=False
     ):
         return False
-    error, settled, budget, state, guard = nodes[11:]
+    error, settled, budget, state, guard = nodes[12:]
     if not (
         isinstance(imp, ast.ImportFrom)
         and imp.module == "openai"
@@ -1032,10 +1040,10 @@ def composer_receiver_local_contracts(units):
                 bi = next(i for i, n in enumerate(owner.body) if n is bindings[0])
                 ci = next(i for i, n in enumerate(owner.body) if n is invoke)
                 oi = next(i for i, n in enumerate(turn.body) if n is owner)
-                active_path = bi == 15 and ci == 21 and not early_abrupt(owner.body[:ci]) and not early_abrupt(turn.body[:oi])
+                active_path = bi == 16 and ci == 22 and not early_abrupt(owner.body[:ci]) and not early_abrupt(turn.body[:oi])
                 # The exact import/deferred/history operations precede capture;
                 # only the five scalar/deadline statements follow it. Preserve
-                # all sixteen operation checks; the separately closed title
+                # all seventeen operation checks; the separately closed title
                 # prelude is the only admitted suspended interval afterwards.
                 prefix = owner.body[4:bi] + owner.body[bi + 1 : ci]
                 active_path = active_path and receiver_transfer_prefix(prefix)

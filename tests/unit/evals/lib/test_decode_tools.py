@@ -20,7 +20,7 @@ from evals.lib.decode_tools import _main, decode_tool_sequence
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.audit import finish_cancelled, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, StoredToolInvocationEnvelope
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocationEnvelope
 from tests.helpers.tool_calls import begin_dispatch
 
 _SCHEMA = """
@@ -214,7 +214,7 @@ def test_standalone_invocation_preserves_canonical_result_or_absence(db_path: Pa
 
 
 @pytest.mark.parametrize("bad_hash", [False, True])
-def test_decode_refuses_earlier_release_before_hash_validation(db_path: Path, bad_hash: bool) -> None:
+def test_decode_refuses_missing_variant_before_hash_validation(db_path: Path, bad_hash: bool) -> None:
     envelope = _stored_envelope(db_path)
     payload = envelope["invocation"]
     assert isinstance(payload, dict)
@@ -222,7 +222,7 @@ def test_decode_refuses_earlier_release_before_hash_validation(db_path: Path, ba
     if bad_hash:
         payload["arguments_hash"] = "0" * 64
     _replace_envelope(db_path, envelope)
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
         decode_tool_sequence(str(db_path), "S1")
 
 
@@ -309,22 +309,21 @@ def test_decode_refuses_malformed_tool_calls(db_path: Path, raw: str) -> None:
         decode_tool_sequence(str(db_path), "S1")
 
 
-@pytest.mark.parametrize("earlier_release", [True, False])
+@pytest.mark.parametrize("missing_variant", [True, False])
 def test_cli_refuses_without_echoing_values_or_partial_output(
-    db_path: Path, capsys: pytest.CaptureFixture[str], earlier_release: bool
+    db_path: Path, capsys: pytest.CaptureFixture[str], missing_variant: bool
 ) -> None:
     envelope = _stored_envelope(db_path)
     payload = envelope["invocation"]
     assert isinstance(payload, dict)
     payload["status"] = "do-not-print" * 100
-    if earlier_release:
+    if missing_variant:
         del payload["display_result_variant"]
     _replace_envelope(db_path, envelope)
     assert _main([str(db_path), "S1"]) != 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    reason = "earlier release" if earlier_release else "malformed"
-    assert reason in captured.err
+    assert "malformed" in captured.err
     assert "do-not-print" not in captured.err and len(captured.err) < 150
 
 

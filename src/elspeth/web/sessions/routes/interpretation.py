@@ -324,7 +324,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
         """
         await _verify_session_ownership(session_id, user, raw_request)  # 404 on IDOR
         service: SessionServiceProtocol = raw_request.app.state.session_service
-        events = await service.list_interpretation_events(session_id, status=status)
+        events = await service.list_interpretation_events(session_id, status=status, published_only=True)
         matters = await _open_decision_matters(service, session_id, events)
         return ListInterpretationEventsResponse(
             events=[_interpretation_event_response(e, matters[e.id] if e.id in matters else None) for e in events],

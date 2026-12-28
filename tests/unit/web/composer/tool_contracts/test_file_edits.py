@@ -135,7 +135,10 @@ def upload(c: Any, root: Path, sid: str, key: str, name: str, mime: str, data: b
     path = root / "blobs" / sid / f"{key}_{name}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
-    row = models.blobs_table.insert().values(created_by="user", status="ready", created_at=datetime.now(UTC))
+    # The proposal holds TABLE against deletion even though it belongs to the assistant.
+    row = models.blobs_table.insert().values(
+        created_by="assistant" if key == TABLE else "user", status="ready", created_at=datetime.now(UTC)
+    )
     row = row.values(id=key, session_id=sid, filename=name, mime_type=mime, storage_path=str(path))
     c.execute(row.values(size_bytes=len(data), content_hash=sha256(data).hexdigest()))
 
@@ -216,7 +219,7 @@ def expected(s: Any, n: str) -> CompositionState:
 
 
 def seed(s: Any, n: str) -> None:
-    edits.seed(s)
+    edits.seed(s, assistant=n == DELETE)
     (s.root / "outputs" / str(s.sid)).mkdir(parents=True, exist_ok=True)
     (s.folder / "previous.csv").write_bytes(b"order|total\n63|17\n")
     with s.engine.begin() as c:
@@ -379,7 +382,10 @@ def refusal(n: str, k: str, staged: bool) -> Row:
         msg = f"Blob {key} not found" if n == DELETE and not staged else f"Blob '{key}' not found."
         code = {DELETE: "", PROMPT: "inline_blob_missing"}.get(n, "source_blob_unavailable")
     elif k == "bound":
-        msg = f"Blob '{COPY}' is referenced by the current composition and cannot be deleted; unbind it first."
+        msg = (
+            f"Blob '{COPY}' is referenced by the current composition and cannot be deleted. "
+            "Disconnect it from the pipeline first, then delete it."
+        )
         code = "blob_bound_delete"
     elif k == "file_delimiter":
         msg = "A CSV delimiter cannot come from a file. Write the character into the source options."
@@ -937,7 +943,7 @@ def record(s: Any, n: str, out: Row) -> None:
         tag = ("open", "recorded, not proved")
         if text.startswith(("Report any change the answer names", "If refused, check the named setting")):
             tag = ("test_rebind_table", "Named refusal with advice or changed file default with both values")
-        elif text.startswith(("Create a new file", "Delete a blob", "Returns the new blob", "Returns the deleted")):
+        elif text.startswith(("Create a new file", "Delete an unbound blob", "Returns the new blob", "Returns the deleted")):
             tag = ("file_effect", "Bytes, metadata, answer and receipt")
         elif text.startswith(("Blob ID to use", "Blob IDs in authoring", "Wire one or more READY", "Ready inline-text blob")):
             tag = ("consume", "Bound file, ordered payloads or reviewed prompt")

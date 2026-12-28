@@ -40,8 +40,7 @@ ContextBudgetSurface = Literal["compose_loop", "reply", "planner", "hatch"]
 # call earlier in this exchange, the session's stored calls, or neither (the
 # policy's fallback rate).
 ContextBudgetDensitySource = Literal["live_call", "stored_call", "fallback"]
-# How the byte rate was priced: from the previous call, from the policy, or from the authored prefix.
-ContextBudgetPricingMode = Literal["anchored", "conservative", "authored_prefix"]
+ContextBudgetPricingMode = Literal["anchored", "authored_prefix"]
 ReasoningArtifactField = Literal["reasoning_content", "reasoning_details", "thinking_blocks"]
 
 ContextBudgetAnchorStatus = Literal[
@@ -370,11 +369,8 @@ class ComposerContextBudgetRecord:
     shed; never any content. ``bytes_per_token`` records the byte rate the
     estimate applied: the policy fallback, or the anchor's measured density
     when that is denser, for the byte arm (``pricing_mode`` ``authored_prefix``,
-    which since policy schema v4 prices every byte, not only an authored
-    prefix); ``"1.0"`` for anchored pricing, which uses a measured prompt count
-    plus one token per non-shared byte. ``conservative`` (one token per byte)
-    is no longer written. Older records carry the older meanings and remain
-    readable; ``policy_hash`` tells the two apart.
+    which prices every byte). Anchored pricing records ``"1.0"`` and uses a
+    measured prompt count plus one token per non-shared byte.
     ``request_wire_bytes`` is the size of the request this
     call sent: the canonical JSON of its ``{messages, tools}``, which counts
     content, tool-call arguments, thinking blocks and tool definitions. The
@@ -383,7 +379,7 @@ class ComposerContextBudgetRecord:
     UPPER BOUND on the estimate of the request sent, not that estimate: it
     credits each shed segment with a lower bound of what shedding it saves
     and includes the decision's re-render allowance, so it can be larger
-    than ``request_wire_bytes`` over the persisted conservative or fallback
+    than ``request_wire_bytes`` over the persisted byte
     rate. ``request_byte_split`` on the call stays the content split.
     The shed decisions are by position
     (``shed_history_indices``, ``shed_hatch_event_indices``, ascending) or by
@@ -409,9 +405,8 @@ class ComposerContextBudgetRecord:
     authored_refuted: bool | None = None
     # Whether this request was sent although its estimate was above
     # ``max_prompt_tokens`` (the token setting it was judged against), with
-    # everything that could be left out already left out. ``None`` on a record
-    # written before these fields existed, or by a path that still refuses
-    # over the estimate: absence never means "false".
+    # everything that could be left out already left out. Absence means
+    # that the decision did not report this comparison.
     over_estimate: bool | None = None
     max_prompt_tokens: int | None = None
     # ``True`` on the one retry sent after the provider rejected the previous
@@ -424,8 +419,7 @@ class ComposerContextBudgetRecord:
     # margin), set exactly when one was used; ``bytes_per_token`` stays the rate
     # the estimate applied, which an anchor may lower. The call's own status,
     # ``error_message`` and ``rejection_reason_source`` say whether the request
-    # was accepted. ``None`` on a record written before these were kept:
-    # absence means unknown.
+    # was accepted. Absent evidence is unknown.
     surface: ContextBudgetSurface | None = None
     density_source: ContextBudgetDensitySource | None = None
     measured_bytes_per_token: str | None = None
@@ -703,8 +697,7 @@ class ComposerLLMCall:
     (``http_status``), or ELSPETH's fixed-wording match on the provider's
     message (``message_pattern``). ``sdk_class`` is not typed evidence: on some
     routes (Anthropic, Bedrock, OpenAI-compatible) litellm itself assigns that
-    class by matching the provider's wording. ``None`` on every other call, and
-    on records written before it was kept.
+    class by matching the provider's wording. ``None`` on every other call.
     """
 
     model_requested: str

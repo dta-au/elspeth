@@ -926,10 +926,16 @@ def test_graph_remove_source_sink_edge_keeps_its_required_route(source_name: str
 
 @pytest.mark.parametrize("surface", ["handler", "dispatch"])
 @pytest.mark.parametrize("producer", ["before", "not_yet_authored"])
-def test_graph_advisory_and_unresolved_edges_still_succeed_without_scalar_rewrite(surface: GraphSurface, producer: str) -> None:
+def test_graph_advisory_edges_require_a_producer_but_can_await_a_consumer(surface: GraphSurface, producer: str) -> None:
     state, context = rejection_fixtures._saved_state(), rejection_fixtures._context()
     before = state.to_dict()
     result = _invoke_graph(surface, "upsert_edge", _edge_args("advisory", producer, "future_node", "on_success"), state, context)
+    if producer == "not_yet_authored":
+        assert not result.success and result.updated_state == state and state.to_dict() == before
+        error = result.validation.errors[0]
+        assert error.error_code == "edge_unknown_node"
+        assert producer in error.message and "before" in error.message
+        return
     assert result.success and result.updated_state.version > state.version
     assert result.updated_state.nodes == state.nodes and result.updated_state.sources == state.sources
     assert _edge(result.updated_state, "advisory").from_node == producer

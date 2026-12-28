@@ -111,7 +111,7 @@ async def test_failed_turn_keeps_only_editable_partial_checkpoints(tmp_path: Pat
         else:
             assert history == [prior]
             assert "partial_state" not in body
-        assert await service.get_current_state(session.id) == history[-1]
+        assert await service.get_current_state(session.id) == prior
         if required:
             work = job.observation.required_work
             assert work is not None

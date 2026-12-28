@@ -144,7 +144,13 @@ async def _seed_session_with_blob(
     session = await service.create_session(owner_id, "Lock domain", "local")
     async with _operation(service, session.id, SessionOperationKind.CREATE) as create:
         blob = await blob_service.create_blob(
-            session.id, "tickets.csv", _BLOB_CONTENT, "text/csv", session_operation_context=create, origin=UserRequest()
+            session.id,
+            "tickets.csv",
+            _BLOB_CONTENT,
+            "text/csv",
+            created_by="assistant",
+            session_operation_context=create,
+            origin=UserRequest(),
         )
     sources = {
         "tickets": {

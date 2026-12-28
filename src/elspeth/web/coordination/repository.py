@@ -127,6 +127,8 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationPreconditionRefused,
 )
 from elspeth.web.sessions.converters import pipeline_dict_from_record
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
+from elspeth.web.sessions.current_state import in_composer_turn, publish_state
 from elspeth.web.sessions.locking import locked_session_transaction, process_session_lock, transaction_session_lock
 from elspeth.web.sessions.models import (
     approvals_table,
@@ -1067,7 +1069,7 @@ class _RepositoryCompositionStateMutations:
             head = connection.execute(
                 select(composition_states_table.c.id)
                 .where(composition_states_table.c.session_id == state._session_id)
-                .order_by(composition_states_table.c.version.desc())
+                .where(composition_states_table.c.id == selected_state_id(state._session_id, context))
                 .limit(1)
                 .with_for_update()
             ).scalar_one_or_none()
@@ -1130,6 +1132,9 @@ class _RepositoryCompositionStateMutations:
             derived_from_state_id=derived_from_state_id,
             composer_meta=data.composer_meta,
         )
+        if in_composer_turn(connection, context):
+            return record
+        publish_state(connection, state._session_id, str(record.id))
         # The locked session head owns supersession authority, so a head that
         # extinguishes a review site must retire that review in THIS
         # transaction. ``SessionServiceImpl._insert_composition_state`` runs the
@@ -1381,6 +1386,7 @@ class _RepositoryInterpretationMutations:
         self._require_pending_creation_authority()
         if type(command) is not SessionPendingInterpretationCommand:
             raise TypeError("pending interpretation command must be exact")
+        from elspeth.web.sessions.dead_site_supersession import review_anchor_fence
         from elspeth.web.sessions.pending_interpretation import (
             _SessionPendingInterpretationPlanner,
             _SessionPendingInterpretationValidator,
@@ -1399,7 +1405,7 @@ class _RepositoryInterpretationMutations:
         live_state_id = connection.execute(
             select(composition_states_table.c.id)
             .where(composition_states_table.c.session_id == state._session_id)
-            .order_by(composition_states_table.c.version.desc())
+            .where(composition_states_table.c.id == selected_state_id(state._session_id, state._operation_context))
             .limit(1)
             .with_for_update()
         ).scalar_one()
@@ -1407,7 +1413,7 @@ class _RepositoryInterpretationMutations:
         if live_state is None:
             raise AuditIntegrityError("create_pending_interpretation_event: locked session head row disappeared")
         pending_rows = connection.execute(
-            select(interpretation_events_table)
+            select(interpretation_events_table, review_anchor_fence().label("anchor_fence"))
             .where(
                 interpretation_events_table.c.session_id == state._session_id,
                 interpretation_events_table.c.affected_node_id == command.affected_node_id,
@@ -1525,6 +1531,16 @@ class _RepositoryInterpretationMutations:
         }
         if not set(decision.superseded_event_ids).issubset(matching_term_ids):
             raise SessionDerivedCustodyError
+        if (
+            decision.superseded_event_ids
+            and state._operation_context is not None
+            and in_composer_turn(connection, state._operation_context)
+        ):
+            # Replace cards on this turn's own revisions immediately. Keep
+            # published cards until the reply transaction publishes the edit.
+            fence = state._operation_context.fence.operation_id
+            staged = {UUID(row.id) for row in pending_rows if row.anchor_fence == fence}
+            decision = replace(decision, superseded_event_ids=tuple(eid for eid in decision.superseded_event_ids if eid in staged))
         # Every prompt card stores the surface it shows (an inline one with no
         # bindings), so the resolve can require the approval to name this
         # snapshot's anchor. Derive it before this method's first write (the
@@ -1715,9 +1731,7 @@ class _RepositoryInterpretationMutations:
                 ).scalar_one()
             )
             data = appended_state.data
-            # This append is a genuine session HEAD (version MAX+1, derived_from
-            # set), so retire pending reviews whose site the new head extinguished
-            # in this transaction.
+            # An automatic decision can be private to a composing turn.
             connection.execute(
                 insert(composition_states_table).values(
                     id=str(appended_state.id),
@@ -1756,18 +1770,20 @@ class _RepositoryInterpretationMutations:
                 derived_from_state_id=appended_state.derived_from_state_id,
                 composer_meta=data.composer_meta,
             )
-            supersede_dead_site_pending_interpretation_events(
-                connection,
-                session_id=state._session_id,
-                build_state_record=lambda: appended_record,
-                now=state._database_now,
-            )
-            supersede_open_approvals(
-                connection,
-                session_id=state._session_id,
-                now=state._database_now,
-                record=state._approval_supersession_recorder,
-            )
+            if not in_composer_turn(connection, state._operation_context):
+                publish_state(connection, state._session_id, str(appended_state.id))
+                supersede_dead_site_pending_interpretation_events(
+                    connection,
+                    session_id=state._session_id,
+                    build_state_record=lambda: appended_record,
+                    now=state._database_now,
+                )
+                supersede_open_approvals(
+                    connection,
+                    session_id=state._session_id,
+                    now=state._database_now,
+                    record=state._approval_supersession_recorder,
+                )
         row = connection.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(command.event_id))).one()
         return PendingInterpretationCreationResult(
             event=self._event_record(row),
@@ -4862,6 +4878,8 @@ class _ForkChildSessionMutations:
             )
         )
 
+        publish_state(connection, self.__child_session_id, str(creation.id))
+
     def append_child_messages(
         self,
         messages: tuple[SessionForkChildMessageCreation, ...],
@@ -5316,7 +5334,7 @@ class _ForkCreationTransaction:
         state = connection.execute(
             select(composition_states_table)
             .where(composition_states_table.c.session_id == self.__child_session_id)
-            .order_by(composition_states_table.c.version.desc())
+            .where(composition_states_table.c.id == selected_state_id(self.__child_session_id))
             .limit(1)
         ).one_or_none()
         return child, messages, state
@@ -6979,9 +6997,9 @@ class _RepositoryComposerCompletionMutations:
             latest_id = connection.execute(
                 select(composition_states_table.c.id)
                 .where(composition_states_table.c.session_id == state._session_id)
-                .order_by(composition_states_table.c.version.desc())
+                .where(composition_states_table.c.id == selected_state_id(state._session_id))
                 .limit(1)
-            ).scalar_one()
+            ).scalar_one_or_none()
             if latest_id != str(composition_state_id):
                 raise SessionDerivedCustodyError
 

@@ -1741,6 +1741,9 @@ class SinkEffectPrepareRequest:
     effect_id: str
     effect_input: SinkEffectPipelineMembersInput | SinkEffectAuditExportSnapshotInput
     inspection: SinkEffectInspection
+    # Transient context for an append sink. An earlier attempt that
+    # published nothing cannot establish the origin of the target.
+    first_publication: SinkEffectPlan | None = None
 
     def __post_init__(self) -> None:
         _require_nonempty_string(self.effect_id, "effect_id")
@@ -1748,6 +1751,8 @@ class SinkEffectPrepareRequest:
             raise TypeError("effect_input must be an exact member of the closed sink effect input union")
         if type(self.inspection) is not SinkEffectInspection:
             raise TypeError("inspection must be an exact SinkEffectInspection")
+        if self.first_publication is not None and type(self.first_publication) is not SinkEffectPlan:
+            raise TypeError("first_publication must be an exact SinkEffectPlan")
 
     @property
     def input_kind(self) -> SinkEffectInputKind:
@@ -2080,6 +2085,14 @@ class RestagingSinkEffectCapability:
         raise NotImplementedError
 
 
+class FirstPublicationCapability:
+    """Opt in to the plan that established the target for this stream."""
+
+    @property
+    def needs_first_publication(self) -> bool:
+        raise NotImplementedError
+
+
 class ReplanningSinkEffectCapability:
     """Nominal opt-in for sinks whose first write replaces its target, whatever the target holds."""
 
@@ -2106,6 +2119,7 @@ __all__ = [
     "AuditExportSignedManifestInput",
     "AuditExportSigningMode",
     "AuditExportSnapshotChunkInput",
+    "FirstPublicationCapability",
     "FreshMemberReconcileCapability",
     "MemberSinkEffectCapability",
     "ReplanningSinkEffectCapability",

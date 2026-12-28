@@ -885,7 +885,10 @@ def test_approved_unbound_blob_can_be_deleted_with_evidence_retained(tmp_path: P
             session_operation_context=operation,
             session_operation_authority=service.session_operation_authority,
         )
-        assert deleted.success, deleted.to_dict()
+        assert not deleted.success
+        assert "Only the user can delete it, on the page." in deleted.validation.errors[0].message
+    response = client.delete(f"/api/sessions/{session_id}/blobs/{first['id']}")
+    assert response.status_code == 204, response.text
     with blob_service._engine.connect() as conn:
         assert conn.execute(select(blobs_table.c.id).where(blobs_table.c.id == first["id"])).one_or_none() is None
         rows = conn.execute(select(prompt_file_approvals_table).where(prompt_file_approvals_table.c.blob_id == first["id"])).all()

@@ -166,10 +166,10 @@ def test_stored_history_keeps_the_newest_plausible_density_per_model_and_dialect
     rows = [
         _audit_row(1, _dialect_call(None, total_bytes=4_000, prompt_tokens=1_000)),
         _audit_row(2, _dialect_call(None, total_bytes=4_400, prompt_tokens=1_000)),
-        # Newer, but failed, implausible (9 B/token) or without a stored size: none gives a density.
+        # Newer, but failed, implausible (9 B/token) or without a token count.
         _audit_row(3, _dialect_call(None, status="api_error", total_bytes=5_000, prompt_tokens=1_000)),
         _audit_row(4, _dialect_call(None, total_bytes=9_000, prompt_tokens=1_000)),
-        _audit_row(5, _dialect_call(None, total_bytes=None, prompt_tokens=1_000)),
+        _audit_row(5, _dialect_call(None, total_bytes=4_100, prompt_tokens=None)),
         _audit_row(6, _dialect_call(None, total_bytes=3_500, prompt_tokens=1_000, model=other_model)),
         _audit_row(7, _dialect_call(ToolContractDialect.NONE.value, total_bytes=2_500, prompt_tokens=1_000)),
     ]
@@ -196,9 +196,13 @@ def test_a_density_from_this_exchange_is_named_a_live_call_and_wins_over_the_sto
     assert history.measured_rate(calls=(), model=_COMPOSER, dialect=None) == MeasuredRate(4.4, "stored_call")
 
 
-def test_a_record_without_a_dialect_key_is_read_as_dialect_free() -> None:
+def test_an_explicit_null_dialect_is_dialect_free() -> None:
     history = ContextBudgetHistory.from_records([_audit_row(1, _call(total_bytes=4_000, prompt_tokens=1_000))])
     assert history.measured == (MeasuredDensity(_COMPOSER, None, 4.0),)
+    damaged = _call()
+    del damaged["tool_contract_dialect"]
+    with pytest.raises(AuditIntegrityError, match="tool_contract_dialect"):
+        ContextBudgetHistory.from_records([_audit_row(1, damaged)])
 
 
 def test_a_stored_dialect_outside_the_vocabulary_is_corruption() -> None:

@@ -892,8 +892,8 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 @pytest.mark.asyncio
 # At a fixed token count, shorter shared text lowers the measured bytes per token.
 # The same 17,662 extra bytes then cost more. At 40,000 tokens the byte estimate wins.
-# ceil(163,776 / (0.9 * 146,114 / 40,000)) = 49,817. At 100,000 the anchored estimate wins at 117,688.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_817)])
+# ceil(163,966 / (0.9 * 146,304 / 40,000)) = 49,810. At 100,000 the anchored estimate wins at 117,688.
+@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_810)])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
 ) -> None:

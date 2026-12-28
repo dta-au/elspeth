@@ -17,7 +17,13 @@ from elspeth.web.coordination.approval_lifecycle_authority import RepositoryAppr
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.review_authority import RepositoryReviewAuthority, ReviewerRoleRequired, ReviewParticipantNotActive
-from elspeth.web.sessions.models import composition_states_table, identities_table, identity_relationships_table, identity_roles_table
+from elspeth.web.sessions.models import (
+    composition_states_table,
+    identities_table,
+    identity_relationships_table,
+    identity_roles_table,
+    sessions_table,
+)
 from elspeth.web.sessions.routes.workflow.mailbox import create_mailbox_router, decision_is_unseen
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.conftest import _make_session
@@ -92,6 +98,7 @@ def _request(client: TestClient, *, addressed_to: str) -> tuple[str, str, str]:
                 created_at=now,
             )
         )
+        conn.execute(update(sessions_table).where(sessions_table.c.id == session_id).values(current_state_id=state_id))
 
     def create(token: str) -> str:
         record = RepositoryApprovalAuthority.request(

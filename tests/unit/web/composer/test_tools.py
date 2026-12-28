@@ -771,7 +771,9 @@ def test_execute_create_blob_honors_configured_session_quota(tmp_path: Path) -> 
         )
 
     assert result.success is False
-    assert "3 byte limit" in result.validation.errors[0].message
+    message = result.validation.errors[0].message
+    assert "0 bytes used, 7 bytes needed for new files, limit 3 bytes." in message
+    assert "No new files were saved. Shorten the files or delete unused files you created." in message
     assert list((tmp_path / "blobs" / session_id).glob("*")) == []
 
 
