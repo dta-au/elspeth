@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import secrets
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -119,14 +120,18 @@ class Deployment:
         return client
 
     def session_with_the_graph(self) -> str:
+        client, session = self.new_session()
+        graph = lgf.load_fixture(lgf.write_fixture(lgf.build_fixture(SMALL_GRAPH), self.tmp_path / "graph"))
+        setup_fixture(client, session, graph, emit=lambda *_args, **_fields: None)
+        return session
+
+    def new_session(self) -> tuple[WebClient, str]:
         admin, user = self.client("admin"), self.client("tester")
         identity = user.get_json("/api/auth/me")["user_id"]
         admin.post_json("/api/auth/admin/roles", {"identity_id": identity, "role": "user", "note": "test"})
         client = self.client("tester")
         session: str = client.post_json("/api/sessions", {"title": "battery"})["id"]
-        graph = lgf.load_fixture(lgf.write_fixture(lgf.build_fixture(SMALL_GRAPH), self.tmp_path / "graph"))
-        setup_fixture(client, session, graph, emit=lambda *_args, **_fields: None)
-        return session
+        return client, session
 
     def battery(self, session_id: str, overrides: Mapping[str, str]) -> ScriptedBattery:
         run = ScriptedBattery(
@@ -149,12 +154,13 @@ def plugins() -> tuple[str, ...]:
     return PLUGINS
 
 
-@pytest.fixture
-def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugins: tuple[str, ...]) -> Iterator[Deployment]:
+def server_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugins: tuple[str, ...], **overrides: Any) -> WebSettings:
     # The working directory is empty, so neither the command line nor the app finds a .env file.
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", secrets.token_urlsafe(40))
     monkeypatch.setenv("TEST_BATTERY_PASSWORD", "test-password")
+    # Composer checks its own provider setting before dispatching to the scripted model.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "invented-composer-key")
     monkeypatch.setenv(PROVIDER_KEY, "invented-provider-key")
     for name in (FIRST_SECRET, SECOND_SECRET):
         monkeypatch.setenv(name, f"postgresql+psycopg://writer:invented@database.invalid/{name.lower()}")
@@ -198,17 +204,34 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugins: tuple[s
                 {"secret": name, "component_type": "sink", "plugin": "database", "option_key": "url"}
                 for name in (FIRST_SECRET, SECOND_SECRET)
             ],
+            **overrides,
         }
     )
 
     async def no_live_price_list(**_request: object) -> bool:
         return False
 
-    model = ScriptedModel()
     monkeypatch.setattr(web_app, "prime_openrouter_catalog_from_live", no_live_price_list)
+    return settings
+
+
+@contextmanager
+def running_app(settings: WebSettings, monkeypatch: pytest.MonkeyPatch, model: ScriptedModel) -> Iterator[Deployment]:
     monkeypatch.setattr(litellm, "acompletion", model)
-    with TestClient(web_app.create_app(settings, process_watchdog_factory=OwnedTestProcessWatchdog), base_url=BASE) as server:
-        yield Deployment(server, model, tmp_path)
+    app = web_app.create_app(settings, process_watchdog_factory=OwnedTestProcessWatchdog)
+    with TestClient(app, base_url=BASE) as server:
+        try:
+            yield Deployment(server, model, settings.data_dir.parent)
+        finally:
+            # A terminal operation can be readable before its worker releases the lease.
+            assert server.portal is not None
+            server.portal.call(app.state.composer_async_worker.run_until_idle)
+
+
+@pytest.fixture
+def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugins: tuple[str, ...]) -> Iterator[Deployment]:
+    with running_app(server_settings(tmp_path, monkeypatch, plugins), monkeypatch, ScriptedModel()) as app:
+        yield app
 
 
 def test_every_edit_of_the_plan_passes_in_a_row_with_the_current_tools(deployment: Deployment) -> None:
