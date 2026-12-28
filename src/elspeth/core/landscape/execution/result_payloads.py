@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import batched
+from itertools import batched, groupby
 from typing import TYPE_CHECKING, NamedTuple
 
 from sqlalchemy import func, select
@@ -118,8 +118,12 @@ def prepare_aggregation(
         batch_rows = _token_rows_on(conn, token.run_id, batch_token_ids)
 
     references = {row_id: RowReferences(writer, row_id=row_id, settled=replay, batch_rows=batch_rows) for row_id in row_ids}
+    supplied: dict[str, bytes] = {}
+    for ref, body in zip(refs, payloads, strict=True):
+        if not replay and supplied.setdefault(ref, body) != body:
+            raise AuditIntegrityError("Aggregation outputs differ under one content address")
     prepared = {}
-    for ordinal, (row_id, row, content, ref) in enumerate(zip(row_ids, rows, payloads, refs, strict=True)):
+    for ordinal, (row_id, row, ref) in enumerate(zip(row_ids, rows, refs, strict=True)):
         key = canonical_json((batch_id, ordinal))
         identity = site_prefix(run_id=token.run_id, table="aggregation_result_outputs", durable_key=key)
         manifest = writer.dependencies.classify(row, node_id=node_id, after_node=True)
@@ -128,7 +132,7 @@ def prepare_aggregation(
         prepared[identity] = references[row_id].prepare(
             manifest,
             direct=(("token_data_ref", ref),),
-            content=None if replay else {ref: content},
+            content=supplied,
             refused=refused,
             owner_table="aggregation_result_outputs",
             prefix=identity,
@@ -290,44 +294,57 @@ class BarrierRead:
         self.store.verify(accepted.digests)
 
 
-def _barrier_token_on(
-    conn: Connection, store: RunPayloadStore, *, node_id: str, token_id: str, digest: str, coalesce_effect_id: str | None
+def require_barrier_tokens_on(
+    conn: Connection, run_id: str, expected: Mapping[str, tuple[str, str]], *, effect_id: str | None = None, merged: bool
 ) -> None:
-    """Check the actual token, its source determinism and any independent coalesce receipt."""
+    """Check one barrier result or one page of merged replay tokens and their ordered parent receipts."""
     t, r, n = tokens_table.c, rows_table.c, nodes_table.c
-    token = conn.execute(
-        select(t.row_id, t.join_group_id, t.step_in_pipeline, n.determinism)
-        .join_from(tokens_table, rows_table, (t.row_id == r.row_id) & (t.run_id == r.run_id))
-        .join(nodes_table, (r.source_node_id == n.node_id) & (r.run_id == n.run_id))
-        .where(t.run_id == store.run_id, t.token_id == token_id, t.token_data_ref == digest)
-    ).one_or_none()
-    if token is None or (token.join_group_id is None) != (coalesce_effect_id is None):
+    tokens = {
+        row.token_id: row
+        for row in conn.execute(
+            select(t.token_id, t.row_id, t.join_group_id, t.step_in_pipeline, t.token_data_ref, n.determinism)
+            .join_from(tokens_table, rows_table, (t.row_id == r.row_id) & (t.run_id == r.run_id))
+            .join(nodes_table, (r.source_node_id == n.node_id) & (r.run_id == n.run_id))
+            .where(t.run_id == run_id, t.token_id.in_(tuple(expected)))
+        )
+    }
+    if tokens.keys() != expected.keys() or any(
+        (row.join_group_id is not None) != merged or row.token_data_ref != expected[key][1] for key, row in tokens.items()
+    ):
         raise AuditIntegrityError("Barrier token differs from the recorded result")
-    if coalesce_effect_id is not None:
-        e = coalesce_effects_table.c
-        effect = conn.execute(
-            select(e.parent_set_hash, e.effect_hash).where(
-                e.run_id == store.run_id,
-                e.effect_id == coalesce_effect_id,
-                e.coalesce_node_id == node_id,
-                e.result_token_id == token_id,
-                e.row_id == token.row_id,
-                e.result_join_group_id == token.join_group_id,
-                e.expected_token_data_ref == digest,
-                e.step_in_pipeline == token.step_in_pipeline,
-            )
-        ).one_or_none()
-        if effect is None or not token.join_group_id:
-            raise AuditIntegrityError("Coalesce receipt differs from its result token")
-        m = coalesce_effect_members_table.c
-        members = conn.execute(
-            select(m.ordinal, m.parent_token_id).where(m.run_id == store.run_id, m.effect_id == coalesce_effect_id).order_by(m.ordinal)
-        ).all()
-        if any(row.ordinal != index for index, row in enumerate(members)):
-            raise AuditIntegrityError("Incomplete coalesce parent sequence")
-        parents = tuple(row.parent_token_id for row in members)
-        require_coalesce_hashes(parents, token.step_in_pipeline, digest, effect.parent_set_hash, effect.effect_hash)
-    _validate_node_determinism_values((token.determinism,), run_id=store.run_id)
+    _validate_node_determinism_values(tuple(row.determinism for row in tokens.values()), run_id=run_id)
+    if not merged:
+        return
+
+    e, m = coalesce_effects_table.c, coalesce_effect_members_table.c
+    query = (
+        select(coalesce_effects_table, m.ordinal, m.parent_token_id)
+        .join_from(coalesce_effects_table, coalesce_effect_members_table, (m.run_id == e.run_id) & (m.effect_id == e.effect_id))
+        .where(e.run_id == run_id, e.status == "completed", e.result_token_id.in_(tuple(expected)))
+        .order_by(e.result_token_id, m.ordinal)
+    )
+    if effect_id is not None:
+        query = query.where(e.effect_id == effect_id)
+    for token_id, group in groupby(conn.execute(query), key=lambda row: row.result_token_id):
+        token = tokens.pop(token_id)
+        node_id, digest = expected[token_id]
+        parents: list[str] = []
+        for effect in group:
+            if effect.ordinal != len(parents):
+                raise AuditIntegrityError("Incomplete coalesce parent sequence")
+            parents.append(effect.parent_token_id)
+            if (
+                not token.join_group_id
+                or effect.coalesce_node_id != node_id
+                or effect.row_id != token.row_id
+                or effect.result_join_group_id != token.join_group_id
+                or effect.expected_token_data_ref != digest
+                or effect.step_in_pipeline != token.step_in_pipeline
+            ):
+                raise AuditIntegrityError("Coalesce receipt differs from its result token")
+        require_coalesce_hashes(tuple(parents), token.step_in_pipeline, digest, effect.parent_set_hash, effect.effect_hash)
+    if tokens:
+        raise AuditIntegrityError("Missing completed coalesce receipt or members")
 
 
 def hold_barrier_output(
@@ -345,7 +362,9 @@ def hold_barrier_output(
         if token_id is not None and aggregation_slot is None:
             table, key = "tokens", token_id
             member_token_id = token_id
-            _barrier_token_on(conn, store, node_id=node_id, token_id=token_id, digest=digest, coalesce_effect_id=coalesce_effect_id)
+            require_barrier_tokens_on(
+                conn, store.run_id, {token_id: (node_id, digest)}, effect_id=coalesce_effect_id, merged=coalesce_effect_id is not None
+            )
         elif aggregation_slot is not None and token_id is None and coalesce_effect_id is None:
             batch_id, ordinal = aggregation_slot
             output, batch = aggregation_result_outputs_table.c, batches_table.c

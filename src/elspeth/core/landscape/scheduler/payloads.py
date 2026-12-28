@@ -11,6 +11,7 @@ from sqlalchemy import Connection, RowMapping, func, or_, select
 
 from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.identity import lineage_path_to_json
 from elspeth.contracts.payload_dependencies import DependencyManifest
 from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore
@@ -29,6 +30,7 @@ from elspeth.core.payload_ledger.row_references import RowReferences, Uses, sett
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.uses import site_prefix, site_uses, sites_on
 
+type _Cursor = tuple[int, str | None, str, str | None, str | None, str | None, str | None]
 type PreparedImage = tuple[str, Uses]
 
 if TYPE_CHECKING:
@@ -49,6 +51,7 @@ class _Envelope:
     row_payload_json: str
     attempt: int
     on_success_sink: str | None
+    cursor: _Cursor
     pending_sink_name: str | None = None
     held_queue: str | None = None
     held_barrier: str | None = None
@@ -65,6 +68,15 @@ class _Envelope:
             row["row_payload_json"],
             row["attempt"],
             row["on_success_sink"],
+            (
+                row["ingest_sequence"],
+                row["join_group_id"],
+                row["lineage_path_json"],
+                row["coalesce_node_id"],
+                row["coalesce_name"],
+                row["row_union_name"],
+                row["collector_name"],
+            ),
             row["pending_sink_name"],
             row["queue_key"] if blocked else None,
             row["barrier_key"] if blocked else None,
@@ -81,7 +93,7 @@ class _Envelope:
 
     @classmethod
     def from_emission(cls, run_id: str, emission: BarrierEmission) -> _Envelope:
-        if emission.row_id is None or emission.step_index is None:
+        if emission.row_id is None or emission.step_index is None or emission.ingest_sequence is None:
             raise AuditIntegrityError("Scheduler payload emission requires a complete resume cursor")
         return cls(
             run_id,
@@ -92,6 +104,15 @@ class _Envelope:
             emission.row_payload_json,
             emission.attempt,
             emission.on_success_sink,
+            (
+                emission.ingest_sequence,
+                emission.join_group_id,
+                lineage_path_to_json(emission.lineage_path),
+                emission.coalesce_node_id,
+                emission.coalesce_name,
+                emission.row_union_name,
+                emission.collector_name,
+            ),
             emission.sink_name,
         )
 
@@ -119,6 +140,7 @@ class _Envelope:
                 self.row_id,
                 self.node_id,
                 self.step_index,
+                self.cursor,
                 self.attempt,
                 self.on_success_sink,
                 self.pending_sink_name,
@@ -184,11 +206,12 @@ class SchedulerPayloads:
         row_payload_json: str,
         attempt: int,
         on_success_sink: str | None,
+        cursor: _Cursor,
         initial: PreparedSourceRow | None = None,
     ) -> PreparedImage | None:
         if not isinstance(self.store, RunPayloadStore):
             return None
-        image = _Envelope(run_id, token_id, row_id, node_id, step_index, row_payload_json, attempt, on_success_sink)
+        image = _Envelope(run_id, token_id, row_id, node_id, step_index, row_payload_json, attempt, on_success_sink, cursor)
         if initial is not None:
             if (initial.row.run_id, initial.row.row_id, initial.token_id) != (run_id, row_id, token_id):
                 raise AuditIntegrityError("Initial cursor belongs to another source row")
@@ -276,7 +299,21 @@ class SchedulerPayloads:
             with self.store.db.read_only_connection() as conn:
                 for chunk in bind_budget_chunks(tuple(e.token_id for e in pending)):
                     for row in conn.execute(
-                        select(items.token_id, items.row_id, items.node_id, items.step_index, items.attempt, items.on_success_sink).where(
+                        select(
+                            items.token_id,
+                            items.row_id,
+                            items.node_id,
+                            items.step_index,
+                            items.attempt,
+                            items.on_success_sink,
+                            items.ingest_sequence,
+                            items.join_group_id,
+                            items.lineage_path_json,
+                            items.coalesce_node_id,
+                            items.coalesce_name,
+                            items.row_union_name,
+                            items.collector_name,
+                        ).where(
                             items.run_id == run_id,
                             items.status == TokenWorkStatus.BLOCKED.value,
                             items.barrier_key == barrier_key,
@@ -298,6 +335,15 @@ class SchedulerPayloads:
                     emission.row_payload_json,
                     cursor["attempt"],
                     cursor["on_success_sink"],
+                    (
+                        cursor["ingest_sequence"],
+                        cursor["join_group_id"],
+                        cursor["lineage_path_json"],
+                        cursor["coalesce_node_id"],
+                        cursor["coalesce_name"],
+                        cursor["row_union_name"],
+                        cursor["collector_name"],
+                    ),
                     emission.sink_name,
                 )
             else:

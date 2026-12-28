@@ -11,6 +11,7 @@ from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads, is_lower_sha256_hex
+from elspeth.contracts.identity import lineage_path_to_json
 from elspeth.contracts.pending_decision import PendingDecisionKind, pending_decision_context
 from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.model_loaders import SchedulerEventLoader
@@ -54,6 +55,15 @@ def _check_park(event: SchedulerEvent, item: TokenWorkItem) -> str | None:
         item.row_payload_json,
         item.attempt,
         item.on_success_sink,
+        (
+            item.ingest_sequence,
+            item.join_group_id,
+            lineage_path_to_json(item.lineage_path),
+            item.coalesce_node_id,
+            item.coalesce_name,
+            item.row_union_name,
+            item.collector_name,
+        ),
         item.pending_sink_name,
     )
     if (

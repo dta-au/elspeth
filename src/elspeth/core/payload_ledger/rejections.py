@@ -17,9 +17,10 @@ from elspeth.contracts.errors import AuditIntegrityError, PayloadNotYetVisibleEr
 from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyFailure, DependencyKind, DependencyRejection
 from elspeth.contracts.payload_identity import _check_digest, _validate_id
 from elspeth.contracts.payload_store import PayloadNotFoundError
-from elspeth.core.canonical import canonical_json
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.schema import payload_refusals_table as refusals
+from elspeth.core.landscape.schema import rows_table
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_ledger.uses import reader_refusal, refusal_key
 
@@ -133,6 +134,66 @@ def refusal_for_step_on(
     return reader_refusal(row_ids=row_ids, digest=sha256, step=step, decisions=found, accepted_before_batch=accepted_before_batch)
 
 
+def source_row_id(run_id: str, node_id: str, index: int) -> str:
+    """A retry before the source owner committed must find the same decisions."""
+    return stable_hash((run_id, node_id, index))[:32]
+
+
+def _source_evidence(encoded: str, position: str, digest: str) -> str | None:
+    evidence = json.loads(encoded)
+    if evidence["owner_table"] == "rows" and (evidence["owner_key"], evidence["envelope_sha256"]) != (position, digest):
+        raise AuditIntegrityError("Source refusal belongs to a different envelope")
+    step: str | None = evidence["step"]
+    return step
+
+
+def source_is_current_on(conn: Connection, ledger: LedgerStore, row_id: str, position: str, digest: str) -> bool:
+    """Read any prior refusals in the same indexed statement as the preparation fence."""
+    f = refusals.c
+    query = (
+        ledger._current_query(conn)
+        .outerjoin(refusals, (f.namespace == ledger.binding.namespace) & (f.run_id == ledger.authority.run_id) & (f.row_id == row_id))
+        .add_columns(f.decision_key, f.digest, f.worker_id, f.evidence_json)
+    )
+    current = False
+    for record in conn.execute(query):
+        current = True
+        if record.decision_key is not None:
+            _decode(record.decision_key, row_id, record.digest, record.worker_id, record.evidence_json)
+            _source_evidence(record.evidence_json, position, digest)
+    return current
+
+
+def prepare_source_refusals(
+    ledger: LedgerStore, row_id: str, node_id: str, index: int, position: str, digest: str, parent: str | None
+) -> None:
+    """Check the original source envelope and carry parent decisions into a replay's own row."""
+    run_id, namespace = ledger.authority.run_id, ledger.binding.namespace
+    f, r = refusals.c, rows_table.c
+    planned: dict[str, tuple[str, str | None, str, str]] = {}
+    with ledger.db.read_only_connection() as conn:
+        origin = row_id
+        if parent is not None:
+            parent_id = conn.execute(
+                select(r.row_id).where(
+                    r.run_id == parent, r.source_node_id == node_id, r.source_row_index == index, r.source_data_hash == digest
+                )
+            ).scalar_one_or_none()
+            if parent_id is None:
+                raise AuditIntegrityError("Replay source row differs from its recorded position or contents")
+            origin = parent_id
+        query = select(refusals).where(f.namespace == namespace, f.run_id == (parent or run_id), f.row_id == origin)
+        for row in conn.execute(query):
+            decision = _decode(row.decision_key, origin, row.digest, row.worker_id, row.evidence_json)
+            step = _source_evidence(row.evidence_json, position, digest)
+            # Malformed fields are classified from the original bytes again.
+            if parent is not None and decision is not None:
+                key = refusal_key(row_id=row_id, reference=decision.sha256, step=step)
+                planned[key] = (row_id, decision.sha256, ledger.authority.worker_id, row.evidence_json)
+    if planned:
+        _save_refusals(ledger, row_id, planned)
+
+
 def record_refused_references(
     ledger: LedgerStore,
     *,
@@ -158,7 +219,7 @@ def record_refused_references(
     _validate_id(owner_table, 64)
     _validate_id(owner_key, 128)
     _validate_id(row_id, 64)
-    namespace, run_id, actor = ledger.binding.namespace, ledger.authority.run_id, ledger.authority.worker_id
+    actor = ledger.authority.worker_id
     planned: dict[str, tuple[str, str | None, str, str]] = {}
 
     def plan(digest: str | None, refused: tuple[DependencyRejection, ...], step: str | None = None) -> None:
@@ -186,6 +247,12 @@ def record_refused_references(
     for rejection in malformed:
         plan(None, (rejection,))
 
+    _save_refusals(ledger, row_id, planned)
+
+
+def _save_refusals(ledger: LedgerStore, row_id: str, planned: dict[str, tuple[str, str | None, str, str]]) -> None:
+    namespace, run_id = ledger.binding.namespace, ledger.authority.run_id
+
     def save(conn: Connection) -> dict[str, tuple[str, str | None, str, str]]:
         existing = _load_on(conn, namespace, run_id, planned)
         missing = [
@@ -195,7 +262,7 @@ def record_refused_references(
                 "decision_key": key,
                 "row_id": row_id,
                 "digest": planned[key][1],
-                "worker_id": actor,
+                "worker_id": planned[key][2],
                 "evidence_json": planned[key][3],
             }
             for key in sorted(planned.keys() - existing.keys())

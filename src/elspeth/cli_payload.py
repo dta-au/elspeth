@@ -28,11 +28,23 @@ def _root(settings: PayloadStoreSettings) -> Path:
     return settings.base_path.expanduser()
 
 
-def payload_policy(settings: PayloadStoreSettings) -> RunPayloadPolicy:
+def payload_policy(settings: PayloadStoreSettings, *, continuation: tuple[LandscapeDB, str] | None = None) -> RunPayloadPolicy:
     """CLI storage visibility is a deployment setting, independent of dialect."""
     from elspeth.contracts.payload_policy import RunPayloadPolicy
 
-    return RunPayloadPolicy.for_storage(shared=settings.shared)
+    policy = RunPayloadPolicy.for_storage(shared=settings.shared)
+    if continuation is None:
+        return policy
+    from dataclasses import replace
+
+    from elspeth.core.landscape.factory import RecorderFactory
+
+    db, run_id = continuation
+    identity = RecorderFactory.read_only(db).run_lifecycle.get_run_attribution(run_id)
+    if identity is None:
+        return policy
+    # Operators may continue even a retired user's run with its recorded identity and accepted content, without new Sessions access.
+    return replace(policy, read_user_id=identity[0], read_auth_provider_type=identity[1], continuation_run_id=run_id)
 
 
 def ready_binding(db: LandscapeDB, settings: PayloadStoreSettings) -> PayloadBinding:

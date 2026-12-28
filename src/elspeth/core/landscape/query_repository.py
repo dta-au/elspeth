@@ -61,6 +61,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.row_references import require_direct_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -214,6 +215,8 @@ class QueryRepository:
         # execution_repository.get_call_response_data().
         try:
             payload_bytes = self._payload_store.retrieve(source_data_ref)
+        except MissingPayloadError as exc:
+            raise PayloadNotFoundError(source_data_ref) from exc
         except PayloadIntegrityError as e:
             raise AuditIntegrityError(f"Payload integrity check failed for row {row_id} (ref={source_data_ref}): {e}") from e
         except OSError as e:

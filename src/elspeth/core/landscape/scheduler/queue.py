@@ -17,7 +17,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, RunWorkerEvictedError
 from elspeth.contracts.hashing import is_lower_sha256_hex
-from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.identity import LineageFrame, lineage_path_to_json
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import Tier1Engine
@@ -97,6 +97,15 @@ class SchedulerQueueRepository:
         run_id = member_token.run_id
         work_item_id = make_work_item_id(run_id, token_id, node_id, attempt)
         prepared = self._payloads.for_member(member_token).prepare(
+            cursor=(
+                ingest_sequence,
+                join_group_id,
+                lineage_path_to_json(lineage_path),
+                coalesce_node_id,
+                coalesce_name,
+                row_union_name,
+                collector_name,
+            ),
             run_id=run_id,
             token_id=token_id,
             row_id=row_id,
@@ -243,6 +252,15 @@ class SchedulerQueueRepository:
         if lease_owner != member_token.worker_id:
             raise ValueError("enqueue lease owner must match membership token")
         prepared = self._payloads.for_member(member_token).prepare(
+            cursor=(
+                ingest_sequence,
+                join_group_id,
+                lineage_path_to_json(lineage_path),
+                coalesce_node_id,
+                coalesce_name,
+                row_union_name,
+                collector_name,
+            ),
             run_id=run_id,
             token_id=token_id,
             row_id=row_id,
@@ -452,6 +470,15 @@ class SchedulerQueueRepository:
         with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="ingest_row_with_initial_claim"):
             prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source)
             prepared_scheduler = self._payloads.prepare(
+                cursor=(
+                    source.ingest_sequence,
+                    join_group_id,
+                    lineage_path_to_json(lineage_path),
+                    coalesce_node_id,
+                    coalesce_name,
+                    row_union_name,
+                    collector_name,
+                ),
                 initial=prepared if data_flow.tokens._payload_store is self._payloads.store else None,
                 run_id=run_id,
                 token_id=source.token_id,

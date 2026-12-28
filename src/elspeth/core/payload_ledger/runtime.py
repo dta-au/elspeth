@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -41,6 +42,7 @@ from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.files import _verify_identity
 from elspeth.core.payload_ledger.inheritance import _source_on, inherit_on
 from elspeth.core.payload_ledger.provisioning import _open_root, _owned_fd, provision_payload_root, require_ready_registration_on
+from elspeth.core.payload_ledger.rejections import refusal_for_step_on, source_is_current_on
 from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_ledger.uses import PayloadUse, membership_uses, recorded_on, registered_on, sites_on, web_eligible
 
@@ -82,6 +84,7 @@ class _Receipts:
     supplied: set[str] = field(default_factory=set)
     hits: set[tuple[str, str, str, str]] = field(default_factory=set)
     roles: set[PayloadAssociation] = field(default_factory=set)
+    accepted_before_batch: frozenset[tuple[str, str, str]] = frozenset()
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -164,15 +167,55 @@ class RunPayloadStore:
             web_run=self.policy.read_user_id is not None,
         )
 
-    def _check(self, keys: Collection[str] = (), *, owned: bool = False, preparing: bool = False) -> tuple[frozenset[str], set[str]]:
-        """Check authority even for an empty selection. Return denied and locally supplied digests."""
+    def _check(
+        self,
+        keys: Collection[str] = (),
+        *,
+        owned: bool = False,
+        preparing: bool = False,
+        source: tuple[str, str, str] | None = None,
+        row_ids: tuple[str, ...] = (),
+        step: str | None = None,
+        declared: bool | None = None,
+    ) -> tuple[frozenset[str], bool]:
+        """Return denied digests and whether a plugin read already has durable membership."""
+        require_no_active_transaction(self.db.engine)
         requested = frozenset(keys)
         for key in requested:
             _check_digest(key)
+        policy = self.policy
+        hits: set[tuple[str, str, str, str]] = set()
+        with self._receipts.lock:
+            # A preflight can use its own bytes. Deferred active writes are
+            # settlement work only, never authority for another operation.
+            supplied = set() if self.authority.active_run else self._receipts.supplied.intersection(requested)
+            if policy.read_user_id is not None and policy.read_auth_provider_type is not None:
+                scope = self.binding.namespace, policy.read_user_id, policy.read_auth_provider_type
+                hits = {(*scope, d) for d in requested if (*scope, d) in self._receipts.hits}
+        borrowed = requested if owned and self.source_run_id is not None else requested - supplied
 
-        def check_on(conn: Connection) -> tuple[frozenset[str], set[str]] | None:
+        def check_on(conn: Connection) -> tuple[frozenset[str], bool] | None:
+            if declared is not None:
+                (digest,) = requested
+                if row_ids:
+                    refusal = refusal_for_step_on(
+                        conn,
+                        namespace=self.binding.namespace,
+                        run_id=self.run_id,
+                        row_ids=row_ids,
+                        sha256=digest,
+                        step=step,
+                        accepted_before_batch=self._receipts.accepted_before_batch,
+                    )
+                    if refusal is not None:
+                        raise refusal.error()
+                visible, member = self._ledger.plugin_registration_on(conn, digest, declared=declared)
+                if visible and policy.read_user_id is not None and not (member and policy.continuation_run_id == self.run_id):
+                    visible = digest in web_eligible(conn, self.binding.namespace, policy, requested, hits)
+                return (frozenset() if visible else requested), member
             if self.authority.active_run:
-                if not self._ledger._current_on(conn):
+                current = self._ledger._current_on(conn) if source is None else source_is_current_on(conn, self._ledger, *source)
+                if not current:
                     if preparing:
                         return None
                     raise PayloadAuthorityError("Worker no longer owns this RUN")
@@ -182,21 +225,16 @@ class RunPayloadStore:
                 if conn.scalar(select(runs.c.run_id).where(runs.c.run_id == self.run_id)) is not None:
                     raise PayloadAdmissionError("An admitted start cannot acquire new preflight inputs")
                 owner = self.source_run_id
-            with self._receipts.lock:
-                supplied = self._receipts.supplied.intersection(requested)
-                # A locally staged copy cannot establish the replay parent's
-                # registration or the child's inherited membership.
-                borrowed = requested if owned and self.source_run_id is not None else requested - supplied
-                if borrowed and not self.authority.active_run:
-                    if owner is None:
-                        return borrowed, supplied
-                    _source_on(conn, self.binding, owner)
-                registered = registered_on(conn, self.binding.namespace, borrowed, run_id=owner)
-                if registered and self.policy.read_user_id is not None:
-                    registered = registered.intersection(supplied) | web_eligible(
-                        conn, self.binding.namespace, self.policy, registered.difference(supplied), self._receipts.hits
-                    )
-                return borrowed - registered, supplied
+            if borrowed and not self.authority.active_run:
+                if owner is None:
+                    return borrowed, False
+                _source_on(conn, self.binding, owner)
+            registered = registered_on(conn, self.binding.namespace, borrowed, run_id=owner)
+            if registered and policy.read_user_id is not None and not (owned and policy.continuation_run_id == self.run_id):
+                registered = registered.intersection(supplied) | web_eligible(
+                    conn, self.binding.namespace, policy, registered.difference(supplied), hits
+                )
+            return borrowed - registered, False
 
         deadline = self.policy.deadline(members=len(requested))
         with PhaseWaits(self.db, deadline, "check") as waits:
@@ -207,6 +245,9 @@ class RunPayloadStore:
                     with _transaction(self.db, self.policy.limits, deadline, read_only=True) as conn:
                         result = check_on(conn)
                     if result is not None:
+                        if hits:
+                            with self._receipts.lock:
+                                self._receipts.hits.update(hits)
                         return result
                     with _transaction(self.db, self.policy.limits, deadline) as conn:
                         self._ledger._authorize(conn)
@@ -244,14 +285,16 @@ class RunPayloadStore:
             self._receipts.supplied.add(key)
         return key
 
-    def verify(self, keys: Collection[str], *, content: Mapping[str, bytes] | None = None) -> tuple[PayloadUse, ...]:
+    def verify(
+        self, keys: Collection[str], *, content: Mapping[str, bytes] | None = None, source: tuple[str, str, str] | None = None
+    ) -> tuple[PayloadUse, ...]:
         """Check a page's authority once, then verify every supplied or borrowed file."""
         self._active_only()
         requested = frozenset(keys)
         fresh = {} if content is None else content
         if not requested.issuperset(fresh):
             raise IntegrityError("Supplied bytes must belong to the prepared payloads")
-        missing, supplied = self._check(requested.difference(fresh), preparing=True)
+        missing, _ = self._check(requested.difference(fresh), preparing=True, source=source)
         if missing:
             raise PayloadUnregisteredError(tuple(sorted(missing)))
         for key in sorted(requested):
@@ -259,10 +302,9 @@ class RunPayloadStore:
                 files.install(self.binding, key, fresh[key], policy=self.policy.reopen_policy)
                 with self._receipts.lock:
                     self._receipts.supplied.add(key)
-                supplied.add(key)
             else:
                 files.read(self.binding, key, policy=self.policy.reopen_policy, collect=False)
-        return self._facts((), supplied)
+        return self._facts((), fresh.keys())
 
     def settle_staged(self) -> tuple[int, int]:
         """Settle verified, still local supply at an orderly end under live authority."""
@@ -279,7 +321,9 @@ class RunPayloadStore:
             unsaved = {use.digest for use in set(supply) - recorded_on(conn, supply)}
         outstanding = missing | unsaved
         if outstanding:
-            self.verify(outstanding)
+            self._check(preparing=True)
+            for key in sorted(outstanding):
+                files.read(self.binding, key, policy=self.policy.reopen_policy, collect=False)
             self._ledger.register(self._facts(missing, unsaved))
         with self._receipts.lock:
             self._receipts.supplied.difference_update(keys)
@@ -359,31 +403,47 @@ class RunPayloadStore:
             raise PayloadAuthorityError("Cannot change the RUN operation for a scoped writer")
         if self._ledger.open_operation_id == operation_id:
             return self
-        return replace(self, _ledger=replace(self._ledger, open_operation_id=operation_id), _receipts=_Receipts())
+        return replace(
+            self,
+            _ledger=replace(self._ledger, open_operation_id=operation_id),
+            _receipts=_Receipts(accepted_before_batch=self._receipts.accepted_before_batch),
+        )
 
     def disallowed_user_digests(self, content_hashes: Collection[str]) -> frozenset[str]:
         """Check policy and registration before any file access, including cache hits."""
         self._active_only()
         return self._check(content_hashes)[0]
 
-    def read_registered(self, key: str, *, declared: bool, max_bytes: int | None = None, collect: bool = True) -> bytes | None:
+    def read_registered(
+        self,
+        key: str,
+        *,
+        declared: bool,
+        row_ids: tuple[str, ...] = (),
+        step: str | None = None,
+        max_bytes: int | None = None,
+        collect: bool = True,
+    ) -> bytes | None:
         """A successful undeclared read becomes this consumer's CONTENT before bytes escape."""
         self._active_only()
-        missing, supplied = self._check((key,), owned=declared)
-        registered = declared and not missing and not supplied
-        if declared and missing:
-            # A transform can introduce a reference after the last persisted
-            # envelope. Such reads still need independent consumer membership.
-            missing, supplied = self._check((key,))
-        if missing:
-            raise PayloadNotFoundError(key)
+        try:
+            missing, registered = self._check((key,), declared=declared, row_ids=row_ids, step=step)
+            if missing:
+                raise PayloadNotFoundError(key)
+        except PayloadNotFoundError as exc:
+            if self.policy.continuation_run_id is None:
+                raise
+            # Some transforms route a missing file without preserving its message.
+            detail = "Continue through the web interface to use new session files."
+            logging.getLogger(__name__).warning("Payload unavailable during command-line continuation. %s", detail)
+            raise PayloadNotFoundError(key, detail=detail) from exc
         data = files.read(self.binding, key, policy=self.policy.reopen_policy, max_bytes=max_bytes, collect=collect)
         if collect and data is None:
             return None
         if registered:
             self._check()
         else:
-            self._ledger.register(self._facts((key,), supplied))
+            self._ledger.register(self._facts((key,), ()))
         return data
 
 

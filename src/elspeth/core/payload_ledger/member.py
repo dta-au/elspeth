@@ -15,7 +15,7 @@ from elspeth.core.landscape.transaction_ownership import require_no_active_trans
 from elspeth.core.payload_ledger.admission import load_admission_on
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.inheritance import inherit_on
-from elspeth.core.payload_ledger.runtime import RunPayloadStore, _policy, _verify_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore, _policy, _Receipts, _verify_root
 from elspeth.core.payload_ledger.store import LedgerStore
 
 
@@ -57,7 +57,12 @@ def for_member(store: RunPayloadStore, *, member_token: WorkerMembershipToken) -
     if authority.token is None or authority.token.membership != member_token:
         raise PayloadAuthorityError("Payload writer belongs to a different worker")
     member = replace(authority, token=None, member_token=member_token)
-    return RunPayloadStore(replace(store._ledger, authority=member), store.source_run_id, dependencies=store.dependencies)
+    return RunPayloadStore(
+        replace(store._ledger, authority=member),
+        store.source_run_id,
+        dependencies=store.dependencies,
+        _receipts=_Receipts(accepted_before_batch=store._receipts.accepted_before_batch),
+    )
 
 
 def for_claim(store: RunPayloadStore, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> RunPayloadStore:
@@ -66,4 +71,9 @@ def for_claim(store: RunPayloadStore, *, member_token: WorkerMembershipToken, wo
         raise PayloadAuthorityError("Expected an exact claimed work item")
     member = for_member(store, member_token=member_token)
     authority = replace(member.authority, item=work_item)
-    return RunPayloadStore(replace(member._ledger, authority=authority), member.source_run_id, dependencies=member.dependencies)
+    return RunPayloadStore(
+        replace(member._ledger, authority=authority),
+        member.source_run_id,
+        dependencies=member.dependencies,
+        _receipts=_Receipts(accepted_before_batch=member._receipts.accepted_before_batch),
+    )

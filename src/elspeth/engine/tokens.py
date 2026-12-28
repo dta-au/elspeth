@@ -29,6 +29,7 @@ from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.dag.group_bindings import GroupBinding, GroupBindingRegistry
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
+from elspeth.core.payload_ledger.rejections import source_row_id
 from elspeth.engine._error_hash import compute_error_hash
 
 if TYPE_CHECKING:
@@ -91,7 +92,11 @@ def ingest_source_quarantine(
     accumulator; the outcome itself is recorded after sink durability.
     """
     pipeline_row = quarantine_pipeline_row(row, header_contract)
-    token = TokenInfo(row_id=generate_id(), token_id=generate_id(), row_data=pipeline_row)
+    token = TokenInfo(
+        row_id=source_row_id(coordination_token.run_id, str(source_node_id), source_row_index),
+        token_id=generate_id(),
+        row_data=pipeline_row,
+    )
     error_hash = compute_error_hash(quarantine_error)
     source_state_id = generate_id()
     divert_event = execution.node_states.prepare_routing_event_for_new_state(

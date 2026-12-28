@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from sqlalchemy import Connection, func, select, tuple_
+from sqlalchemy import Connection, select, tuple_, union_all
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from elspeth.contracts.errors import AuditIntegrityError
@@ -71,8 +71,10 @@ def sites_on(conn: Connection, *, namespace: str, run_id: str, prefixes: Collect
     base = select(uses).where(u.namespace == namespace, u.owner_kind == "RUN", u.owner_id == run_id, u.purpose == "CONTENT")
     return {
         PayloadUse(*row)
-        for page in bind_budget_chunks(sorted(set(prefixes)))
-        for row in conn.execute(base.where(func.substr(u.site, 1, 64).in_(page)))
+        # Each site ends in exactly 64 lowercase hex digits. Separate ranges
+        # keep both engines on the primary key even for a large prefix page.
+        for page in bind_budget_chunks(sorted(set(prefixes)), binds_per_item=6)
+        for row in conn.execute(union_all(*(base.where(u.site.between(p + "0" * 64, p + "f" * 64)) for p in page)))
     }
 
 
@@ -276,6 +278,9 @@ def web_eligible(
             a.auth_provider_type == provider,
         )
     )
+    if policy.continuation_run_id is not None:
+        accepted = registered_on(conn, namespace, pending, run_id=policy.continuation_run_id)
+        pending = [d for d in pending if d not in accepted]
     found = {d for page in bind_budget_chunks(pending) for d in conn.scalars(query.where(u.digest.in_(page)))}
     positive_hits.update((*scope, digest) for digest in found)
     return frozenset(registered).difference(pending) | found

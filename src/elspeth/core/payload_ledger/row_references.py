@@ -24,7 +24,15 @@ from elspeth.core.payload_ledger.files import PayloadUnavailableError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.rejections import RefusedReference, record_refused_references, refused_references_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from elspeth.core.payload_ledger.uses import PayloadUse, recorded_on, settled_dependencies, site_uses, sites_on, write_uses_on
+from elspeth.core.payload_ledger.uses import (
+    PayloadUse,
+    reader_refusal,
+    recorded_on,
+    settled_dependencies,
+    site_uses,
+    sites_on,
+    write_uses_on,
+)
 
 type Uses = tuple[PayloadUse, ...]
 
@@ -36,9 +44,10 @@ def prepare_uses(
     direct: tuple[tuple[str, str], ...] = (),
     manifest: DependencyManifest,
     content: Mapping[str, bytes] | None = None,
+    source: tuple[str, str, str] | None = None,
 ) -> Uses:
     facts = site_uses(namespace=store.binding.namespace, run_id=store.run_id, prefix=prefix, direct=direct, manifest=manifest)
-    return facts + store.verify({fact.digest for fact in facts}, content=content) if facts or content else ()
+    return facts + store.verify({fact.digest for fact in facts}, content=content, source=source) if facts or content else ()
 
 
 def require_sites_on(conn: Connection, *, namespace: str, run_id: str, prefixes: Collection[str], facts: Iterable[PayloadUse]) -> None:
@@ -310,17 +319,48 @@ class RowReferences:
                 raise AuditIntegrityError("Cannot refuse a producer's payload as a row input")
             refuse(decided)
         while True:
-            if further := self._further_steps(manifest):
-                refuse({}, further_steps=further)
-            accepted = manifest.refuse({d: r.failure for d, r in self._refused.items()}).require_row_reads()
+            if store.source_run_id is None:
+                if further := self._further_steps(manifest):
+                    refuse({}, further_steps=further)
+                accepted = manifest.refuse({d: r.failure for d, r in self._refused.items()}).require_row_reads()
+            else:
+                # Reapply inherited decisions per reader. A later batch or late
+                # file decision cannot erase an earlier step's accepted site.
+                decisions: dict[tuple[str, ...], RefusedReference] = {(self._row_id, d): r for d, r in self._refused.items()}
+                accepted = DependencyManifest(
+                    tuple(
+                        entry
+                        for entry in manifest.entries
+                        if entry.kind not in ROW_READ_KINDS
+                        or reader_refusal(
+                            row_ids=(self._row_id,),
+                            digest=entry.sha256,
+                            step=entry.node_id,
+                            decisions=decisions,
+                            accepted_before_batch=store._receipts.accepted_before_batch,
+                        )
+                        is None
+                    )
+                )
             try:
-                return prepare_uses(store, prefix, direct=direct, manifest=accepted, content=content)
+                # A sibling output may supply a nested input in either order.
+                # Only bytes supplied by this preparation can be installed here.
+                fresh = None
+                if content is not None:
+                    wanted = accepted.digests.union(d for _, d in direct)
+                    fresh = {d: content[d] for d in wanted if d in content}
+                source = (self._row_id, *refused()) if owner_table == "rows" and store.source_run_id is None else None
+                return prepare_uses(store, prefix, direct=direct, manifest=accepted, content=fresh, source=source)
             except PayloadUnregisteredError as exc:
-                if any(d in exc.digests for _, d in direct) or not refuse_unregistered(accepted, exc.digests):
+                if (
+                    self._refused.keys() & exc.digests
+                    or any(d in exc.digests for _, d in direct)
+                    or not refuse_unregistered(accepted, exc.digests)
+                ):
                     raise
             except PayloadUnavailableError as exc:
                 # The lookup waited as long as it may. Without an observation the storage failed, which is no fact about a row.
-                if exc.unseen_digest is None or any(d == exc.unseen_digest for _, d in direct):
+                if exc.unseen_digest is None or exc.unseen_digest in self._refused or any(d == exc.unseen_digest for _, d in direct):
                     raise
                 unreadable = self._row_reads(accepted, {exc.unseen_digest: DependencyFailure.NOT_YET_VISIBLE})
                 if unreadable is None:

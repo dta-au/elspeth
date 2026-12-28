@@ -75,7 +75,7 @@ from elspeth.core.landscape.verification_reads import (
     get_verification_decisions_for_run,
     iter_verification_decisions_for_run,
 )
-from elspeth.core.payload_ledger.files import PayloadUnavailableError
+from elspeth.core.payload_ledger.files import MissingPayloadError, PayloadUnavailableError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.member import for_claim
 from elspeth.core.payload_ledger.row_references import Uses, require_direct_on, require_sites_on, settle_on
@@ -1949,7 +1949,7 @@ class CallAuditRepository:
                 raise AuditIntegrityError("Call request ref differs from its hash")
             self._require_call_role(call_id, row.request_ref, "request_ref")
             payload_bytes = self._payload_store.retrieve(row.request_ref)
-        except PayloadNotFoundError:
+        except (PayloadNotFoundError, MissingPayloadError):
             return CallDataResult(state=CallDataState.MISSING, data=None)
         except (PayloadIntegrityError, PayloadLedgerError, OSError) as exc:
             if isinstance(exc, PayloadUnavailableError) and exc.unseen_digest is not None:
@@ -2000,7 +2000,7 @@ class CallAuditRepository:
                 raise AuditIntegrityError("Call response ref differs from its hash")
             owner = self._require_call_role(call_id, row.response_ref, "response_ref")
             payload_bytes = self._payload_store.retrieve(row.response_ref)
-        except PayloadNotFoundError:
+        except (PayloadNotFoundError, MissingPayloadError):
             return CallDataResult(state=CallDataState.MISSING, data=None)
         except (PayloadIntegrityError, PayloadLedgerError) as e:
             if isinstance(e, PayloadUnavailableError) and e.unseen_digest is not None:

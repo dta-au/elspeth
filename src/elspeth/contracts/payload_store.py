@@ -28,11 +28,11 @@ class IntegrityError(Exception):
 class PayloadNotFoundError(Exception):
     """Raised when the requested content cannot be found."""
 
-    def __init__(self, content_hash: str) -> None:
+    def __init__(self, content_hash: str, *, detail: str = "") -> None:
         if not content_hash:
             raise ValueError("PayloadNotFoundError requires a non-empty content_hash")
         self.content_hash = content_hash
-        super().__init__(f"Payload not found: {content_hash}")
+        super().__init__(f"Payload not found: {content_hash}" + (f". {detail}" if detail else ""))
 
 
 @runtime_checkable

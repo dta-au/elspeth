@@ -29,9 +29,10 @@ from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.execution.operation_payloads import _source_output_child
+from elspeth.core.landscape.execution.result_payloads import require_barrier_tokens_on
 from elspeth.core.landscape.schema import rows_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.rejections import RefusedReference, refusal_for_step_on
+from elspeth.core.payload_ledger.rejections import RefusedReference, refusal_for_step_on, source_row_id
 from elspeth.core.payload_ledger.row_references import Uses, require_direct_on, settled_page_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.uses import site_prefix, site_uses
@@ -307,6 +308,7 @@ def collect_source_payload_refs(
     outputs: set[str] = set()
 
     accepted_readers: set[tuple[str, str, str]] = set()
+    replay_rows: dict[str, str] = {}
 
     def record_inputs(page: SourcePage, published: Uses) -> None:
         if isinstance(source_store, RunPayloadStore):
@@ -334,6 +336,8 @@ def collect_source_payload_refs(
         with source_page(source_store, source_run_id=source_run_id, owner_table="rows", refs=row_refs) as published:
             page: SourcePage = {}
             for row in batch:
+                if isinstance(source_store, RunPayloadStore):
+                    replay_rows[row.row_id] = source_row_id(source_store.run_id, row.source_node_id, row.source_row_index)
                 data = factory.query.get_row_data(row.row_id)
                 if data.state is not RowDataState.AVAILABLE or data.data is None:
                     raise AuditIntegrityError(f"Source run {source_run_id}: row {row.row_id} payload unavailable")
@@ -353,7 +357,10 @@ def collect_source_payload_refs(
     steps: dict[int, list[str]] = {}
     for node_id, step in graph.get_node_step_map().items():
         steps.setdefault(step, []).append(node_id)
-    tokens = [token for token in factory.query.get_all_tokens_for_run(source_run_id) if token.token_data_ref is not None]
+    all_tokens = factory.query.get_all_tokens_for_run(source_run_id)
+    if any(token.join_group_id is not None and token.token_data_ref is None for token in all_tokens):
+        raise AuditIntegrityError("Merged replay token lacks its payload reference")
+    tokens = [token for token in all_tokens if token.token_data_ref is not None]
     producers: dict[str, str] = {}
     for token in tokens:
         step_index = token.step_in_pipeline
@@ -361,11 +368,20 @@ def collect_source_payload_refs(
             raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} lacks an unambiguous producer step")
         producers[token.token_id] = steps[step_index][0]
     for token_page in batched(tokens, SOURCE_PAGE, strict=False):
+        merged = {
+            token.token_id: (producers[token.token_id], _audited_ref(token.token_data_ref, location="tokens.token_data_ref"))
+            for token in token_page
+            if token.join_group_id is not None
+        }
+        if merged and isinstance(source_store, RunPayloadStore):
+            with source_store.db.read_only_connection() as conn:
+                require_barrier_tokens_on(conn, source_run_id, merged, merged=True)
         token_refs = [PublishedRef(token.token_id, "token_data_ref", token.token_data_ref) for token in token_page]
         with source_page(source_store, source_run_id=source_run_id, owner_table="tokens", refs=token_refs) as published:
             page = {}
             for token in token_page:
-                token_data = source_store.retrieve(_audited_ref(token.token_data_ref, location="tokens.token_data_ref"))
+                digest = _audited_ref(token.token_data_ref, location="tokens.token_data_ref")
+                token_data = source_store.retrieve(digest)
                 if hashlib.sha256(token_data).hexdigest() != token.token_data_ref:
                     raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} payload hash mismatch")
                 try:
@@ -421,6 +437,12 @@ def collect_source_payload_refs(
                 content = source_store.retrieve(ref)
                 if hashlib.sha256(content).hexdigest() != ref:
                     raise AuditIntegrityError(f"Source run {source_run_id}: blob {ref} failed integrity check")
+    if isinstance(source_store, RunPayloadStore):
+        # The child writer needs the same proven earlier readers as the
+        # source-bound plugin, with the child's row identities.
+        source_store._receipts.accepted_before_batch = frozenset(
+            (replay_rows[row_id], step, digest) for row_id, step, digest in accepted_readers
+        )
     return SourcePayloadRefs(
         input_refs=frozenset(inputs | multipart),
         output_refs=frozenset(outputs),

@@ -1321,6 +1321,11 @@ class RunCoordinationRepository:
                 "begin_run creates it atomically with the run. The audit DB is corrupt "
                 "or was written by incompatible code."
             )
+        # A member holds its worker before registering content against the run.
+        # Lock the worker we may evict before locking that same header.
+        if seat.leader_worker_id is not None and seat.leader_worker_id != worker_id:
+            worker = run_workers_table.c
+            conn.execute(select(worker.worker_id).where(worker.worker_id == seat.leader_worker_id).with_for_update())
         database_now = read_landscape_decision_time(conn)
         prior_worker: str | None = seat.leader_worker_id
         expires = database_now + timedelta(seconds=window_seconds)
@@ -1545,6 +1550,7 @@ class RunCoordinationRepository:
 
         try:
             with durable_engine_transaction(self._engine, confirm=confirm) as conn:
+                bound_server_waits(conn, one_try=True)
                 token = self._acquire_terminal_leadership_on(
                     conn,
                     run_id=run_id,
@@ -1585,6 +1591,7 @@ class RunCoordinationRepository:
 
         try:
             with durable_engine_transaction(self._engine, confirm=confirm) as conn:
+                bound_server_waits(conn, one_try=True)
                 token = self._acquire_terminal_leadership_on(
                     conn,
                     run_id=run_id,
@@ -1627,6 +1634,11 @@ class RunCoordinationRepository:
                 "begin_run creates it atomically with the run. The audit DB is corrupt "
                 "or was written by incompatible code."
             )
+        # A member holds its worker before registering content against the run.
+        # Lock the worker we may evict before locking that same header.
+        if seat.leader_worker_id is not None and seat.leader_worker_id != worker_id:
+            worker = run_workers_table.c
+            conn.execute(select(worker.worker_id).where(worker.worker_id == seat.leader_worker_id).with_for_update())
         database_now = read_landscape_decision_time(conn)
         header = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id).with_for_update()).one()
         run_status = header.status

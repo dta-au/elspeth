@@ -3360,7 +3360,7 @@ def _execute_resume_with_instances(
             config=ctx.pipeline_config,
             graph=graph,
             payload_store=payload_store,
-            payload_policy=payload_policy(config.payload_store),
+            payload_policy=payload_policy(config.payload_store, continuation=(db, resume_point.checkpoint.run_id)),
             settings=config,
         )
 
@@ -4963,6 +4963,7 @@ def join(
         cleanup_pending_exc: BaseException | None = None
 
         try:
+            continuation_policy = payload_policy(settings_config.payload_store, continuation=(db, run_id))
             member_token = orchestrator.join_run(
                 run_id, settings_config, config=pipeline_config, graph=execution_graph, payload_binding=binding
             )
@@ -5065,7 +5066,7 @@ def join(
                 binding=binding,
                 member_token=member_token,
                 dependencies=PayloadDependencyPlan.from_graph(execution_graph),
-                policy=payload_policy(settings_config.payload_store),
+                policy=continuation_policy,
             )
             factory = RecorderFactory(active_db, payload_store=payload_store)
 

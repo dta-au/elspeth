@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from functools import partial
 
-from sqlalchemy import ColumnElement, Connection, select
+from sqlalchemy import ColumnElement, Connection, Select, select
 
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import RunStatus
@@ -22,7 +23,7 @@ from elspeth.contracts.payload_identity import (
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.fenced_proofs import proofs_on
 from elspeth.core.landscape.journal import defer_journal_delivery
 from elspeth.core.landscape.run_coordination_repository import verify_and_extend_leader_fence, verify_membership_fence
@@ -32,6 +33,7 @@ from elspeth.core.landscape.schema import (
     PayloadProvisioningState,
     payload_namespaces_table,
     payload_store_identity_table,
+    payload_uses_table,
     token_work_items_table,
 )
 from elspeth.core.landscape.schema import operations_table as operations
@@ -41,7 +43,7 @@ from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.arbitration import _transaction
-from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from elspeth.core.payload_ledger.binding import PayloadBindingError, recheck_payload_binding
 from elspeth.core.payload_ledger.durability import durable_phase
 from elspeth.core.payload_ledger.provisioning import require_ready_registration_on
 from elspeth.core.payload_ledger.uses import PayloadUse, recorded_on, write_uses_on
@@ -72,6 +74,8 @@ class LedgerStore:
     open_operation_id: str | None = None
 
     def __post_init__(self) -> None:
+        if self.policy.continuation_run_id is not None and self.policy.continuation_run_id != self.authority.run_id:
+            raise PayloadAuthorityError("Continuation policy belongs to another run")
         if self.prepared_permit is not None and (
             self.authority.token is None
             or type(self.prepared_permit) is not RunStartPermitBinding
@@ -87,6 +91,17 @@ class LedgerStore:
         """Fence before writing. A follower locks its worker and item before the run, never the seat."""
         if conn.engine is not self.db.engine or not self.authority.active_run:
             raise PayloadAuthorityError("Expected this RUN's active writer")
+        options = conn.get_execution_options()
+        if (
+            not conn.in_transaction()
+            or WRITE_INTENT_OPTION not in options
+            or options[WRITE_INTENT_OPTION] is not True
+            or conn.dialect.name not in ("sqlite", "postgresql")
+            or not isinstance(self.binding, PayloadBinding)
+            or not isinstance(self.binding.store_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", self.binding.store_id) is None
+        ):
+            raise PayloadBindingError("Expected a payload binding and a write transaction")
         member, item = self.authority.member_token, self.authority.item
         if member is not None:
             verify_membership_fence(conn, member_token=member, verb="payload_acquisition")
@@ -108,16 +123,23 @@ class LedgerStore:
                 )
                 if current != self.open_operation_id:
                     raise PayloadAuthorityError("Output acquisition requires the RUN's open operation")
-        r = runs.c
-        conn.execute(select(r.run_id).where(r.run_id == self.authority.run_id).with_for_update()).one()
-        recheck_payload_binding(conn, self.binding)
-        if not self._current_on(conn, binding_locked=True):
+        # BEGIN IMMEDIATE already serializes SQLite writers. Its joined
+        # authority read checks the header, namespace and singleton together.
+        locked = conn.dialect.name == "postgresql"
+        if locked:
+            r = runs.c
+            conn.execute(select(r.run_id).where(r.run_id == self.authority.run_id).with_for_update()).one()
+            recheck_payload_binding(conn, self.binding)
+        if not self._current_on(conn, binding_locked=locked):
             epoch = conn.scalar(select(seats.c.leader_epoch).where(seats.c.run_id == self.authority.run_id))
             if member is not None and self.authority.seat_epoch is not None and epoch is not None and epoch > self.authority.seat_epoch:
                 raise RunTakenOverError
             raise PayloadAuthorityError("Worker no longer owns this RUN")
 
     def _current_on(self, conn: Connection, *, binding_locked: bool = False) -> bool:
+        return conn.scalar(self._current_query(conn, binding_locked=binding_locked)) == self.authority.run_id
+
+    def _current_query(self, conn: Connection, *, binding_locked: bool = False) -> Select[tuple[str]]:
         auth = self.authority
         r, seat, worker, permit = runs.c, seats.c, workers.c, permits.c
         live = (
@@ -190,7 +212,21 @@ class LedgerStore:
             # The seat is already fenced. Hold the header and registration
             # while the owner composes multiple payload writes.
             live = live.with_for_update(read=True, of=(runs, payload_namespaces_table))
-        return conn.scalar(live) == auth.run_id
+        return live
+
+    def plugin_registration_on(self, conn: Connection, key: str, *, declared: bool) -> tuple[bool, bool]:
+        """Check current authority, registration and this reader's membership in one snapshot."""
+        u = payload_uses_table.c
+        content = select(u.digest).where(
+            u.namespace == self.binding.namespace, u.owner_kind == "RUN", u.purpose == "CONTENT", u.digest == key
+        )
+        own = content.where(u.owner_id == self.authority.run_id)
+        if not declared:
+            own = own.where(u.site == "")
+        row = conn.execute(self._current_query(conn).add_columns(content.exists(), own.exists())).one_or_none()
+        if row is None:
+            raise PayloadAuthorityError("Worker no longer owns this RUN")
+        return row[1], row[2]
 
     def register(self, facts: Collection[PayloadUse]) -> None:
         def save(conn: Connection) -> None:

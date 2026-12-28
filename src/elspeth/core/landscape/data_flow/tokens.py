@@ -76,6 +76,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.rejections import prepare_source_refusals, source_row_id
 from elspeth.core.payload_ledger.row_references import RowReferences, Uses, settle_on, settled_on, settled_page_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.uses import site_prefix, site_uses, sites_on
@@ -484,6 +485,7 @@ class RowTokenRepository:
                 manifests.append(manifest)
             references = RowReferences(store, row_id=row_id, settled=replay)
             references.load(manifests)
+        supplied = {} if replay else {item.digest: item.content for item in envelopes}
         prepared = []
         for ordinal, envelope in enumerate(envelopes):
             token_id = winners[ordinal] if winners else generate_id()
@@ -500,7 +502,7 @@ class RowTokenRepository:
                 uses = references.prepare(
                     manifests[ordinal],
                     direct=(("token_data_ref", envelope.digest),),
-                    content=None if replay else {envelope.digest: envelope.content},
+                    content=supplied,
                     prefix=site_prefix(run_id=store.run_id, table="tokens", durable_key=token_id),
                     owner_table="tokens",
                     refused=partial(_refused_envelope, (verb, node_id, parent_key, ordinal), envelope.digest),
@@ -541,7 +543,6 @@ class RowTokenRepository:
         if not isinstance(coordination_token, CoordinationToken):
             raise TypeError("prepare_source_row requires a CoordinationToken")
         run_id = coordination_token.run_id
-        row_id = row_id or generate_id()
         missing_identity_fields = []
         if source_row_index is None:
             missing_identity_fields.append("source_row_index")
@@ -555,6 +556,10 @@ class RowTokenRepository:
             )
         assert source_row_index is not None
         assert ingest_sequence is not None
+        expected_id = source_row_id(run_id, source_node_id, source_row_index)
+        if row_id is not None and row_id != expected_id:
+            raise AuditIntegrityError("Source row ID differs from its run, source and position")
+        row_id = expected_id
 
         # Quarantined rows are Tier-3 external data that may contain non-canonical
         # values (NaN, Infinity). The coerce-and-record helper returns the canonical
@@ -584,6 +589,8 @@ class RowTokenRepository:
                 dependencies = DependencyManifest() if quarantined else _row_dependencies(store, data, node_id=source_node_id)
                 refused = partial(_refused_envelope, (source_node_id, source_row_index, ingest_sequence), data_hash)
                 dependencies.require_row_reads()
+                if store.source_run_id is not None or dependencies.rejections:
+                    prepare_source_refusals(store._ledger, row_id, source_node_id, source_row_index, *refused(), store.source_run_id)
                 final_payload_ref = sha256(payload_bytes).hexdigest()
                 facts = RowReferences(store, row_id=row_id).prepare(
                     dependencies,
@@ -691,6 +698,8 @@ class RowTokenRepository:
         row = prepared.row
         if row.run_id != run_id:
             raise AuditIntegrityError("Prepared source row belongs to a different run")
+        if row.row_id != source_row_id(run_id, row.source_node_id, row.source_row_index):
+            raise AuditIntegrityError("Prepared source row ID differs from its source position")
         store = self._payload_store
         if isinstance(store, RunPayloadStore):
             if (

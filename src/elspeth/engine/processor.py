@@ -182,6 +182,7 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
+from elspeth.core.payload_ledger.rejections import source_row_id
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import (
     OwedWork,
@@ -2974,7 +2975,7 @@ class RowProcessor:
             )
         pipeline_row = source_row.to_pipeline_row()
         token = TokenInfo(
-            row_id=generate_id(),
+            row_id=source_row_id(self._run_id, str(effective_source_node_id), source_row_index),
             token_id=generate_id(),
             row_data=pipeline_row,
         )

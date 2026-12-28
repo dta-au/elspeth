@@ -762,11 +762,6 @@ def _install_payload_guards(table: Table, allow_update: str) -> tuple[str, ...]:
     same_key = " AND ".join(f"{column.name} = NEW.{column.name}" for column in table.primary_key.columns)
     if table is payload_namespaces_table:
         same_key += " OR root_id = NEW.root_id"
-    elif table is payload_uses_table:
-        same_key += (
-            " OR (NEW.site <> '' AND namespace = NEW.namespace AND owner_kind = NEW.owner_kind "
-            "AND owner_id = NEW.owner_id AND site = NEW.site)"
-        )
     elif table is sidecar_journal_receipts_table:
         same_key += " OR (journal_owner = NEW.journal_owner AND batch_id = NEW.batch_id)"
     elif table is payload_imports_table:
@@ -783,6 +778,12 @@ def _install_payload_guards(table: Table, allow_update: str) -> tuple[str, ...]:
             "WHERE i.import_id = NEW.owner_id AND i.accepted AND g.namespace = NEW.namespace))"
         )
     invalid = f"NOT ({owner}) OR " if owner else ""
+    if table is payload_uses_table:
+        # A single OR in the primary key lookup scans every use of this owner.
+        invalid += (
+            "(NEW.site <> '' AND EXISTS (SELECT 1 FROM payload_uses WHERE site <> '' AND namespace = NEW.namespace "
+            "AND owner_kind = NEW.owner_kind AND owner_id = NEW.owner_id AND site = NEW.site)) OR "
+        )
     event.listen(
         table,
         "after_create",

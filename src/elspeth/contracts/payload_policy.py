@@ -129,6 +129,7 @@ class RunPayloadPolicy:
     read_user_id: str | None = None
     read_auth_provider_type: str | None = None
     read_content_hashes: frozenset[str] = frozenset()
+    continuation_run_id: str | None = None
     # Only waits count against this budget. Held locks and the operation's
     # own work are timed separately.
     operation_seconds: float = 30
@@ -140,6 +141,15 @@ class RunPayloadPolicy:
             not isinstance(self.limits, ArbitrationLimits)
             or not isinstance(self.reopen_policy, ReopenPolicy)
             or (read_identity != (None, None) and any(type(value) is not str or not value.strip() for value in read_identity))
+            or (
+                self.continuation_run_id is not None
+                and (
+                    type(self.continuation_run_id) is not str
+                    or not self.continuation_run_id
+                    or self.read_user_id is None
+                    or self.read_content_hashes
+                )
+            )
             or type(self.read_content_hashes) is not frozenset
             or any(type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in self.read_content_hashes)
             or any(type(s) not in (int, float) or not 0 < s < float("inf") for s in (self.operation_seconds, self.window_seconds))
