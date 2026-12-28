@@ -11,10 +11,12 @@ from elspeth.contracts.enums import TerminalOutcome
 from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads, is_lower_sha256_hex
+from elspeth.contracts.identity import lineage_path_to_json
 from elspeth.contracts.pending_decision import PendingDecisionKind, pending_decision_context
 from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.model_loaders import SchedulerEventLoader
 from elspeth.core.landscape.scheduler.events import scheduler_event_id
+from elspeth.core.landscape.scheduler.payloads import _Envelope
 from elspeth.core.landscape.scheduler.pending_routing import validate_pending_routes
 from elspeth.core.landscape.scheduler.pending_transform import validate_pending_transforms
 from elspeth.core.landscape.schema import scheduler_events_table
@@ -44,6 +46,26 @@ def _park_events(conn: Connection, run_id: str, items: Sequence[TokenWorkItem]) 
 
 def _check_park(event: SchedulerEvent, item: TokenWorkItem) -> str | None:
     """Even a purported success must still agree with the original journal."""
+    image = _Envelope(
+        item.run_id,
+        item.token_id,
+        item.row_id,
+        item.node_id,
+        item.step_index,
+        item.row_payload_json,
+        item.attempt,
+        item.on_success_sink,
+        (
+            item.ingest_sequence,
+            item.join_group_id,
+            lineage_path_to_json(item.lineage_path),
+            item.coalesce_node_id,
+            item.coalesce_name,
+            item.row_union_name,
+            item.collector_name,
+        ),
+        item.pending_sink_name,
+    )
     if (
         event.run_id != item.run_id
         or event.token_id != item.token_id
@@ -51,7 +73,7 @@ def _check_park(event: SchedulerEvent, item: TokenWorkItem) -> str | None:
         or event.to_status is not TokenWorkStatus.PENDING_SINK
         or event.to_attempt != item.attempt
         or type(event.context_json) is not str
-        or event.event_id != scheduler_event_id(event, event.context_json)
+        or event.event_id != scheduler_event_id(event, event.context_json, image.prefix)
     ):
         raise AuditIntegrityError("Original pending sink event differs from its work item or identity")
     try:

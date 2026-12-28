@@ -30,7 +30,6 @@ from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.sql.selectable import SelectBase
 
 from elspeth.core.landscape.schema import (
-    payload_holders_table,
     payload_namespaces_table,
     payload_store_identity_table,
     run_coordination_table,
@@ -46,7 +45,6 @@ PROVEN_TABLES: frozenset[Table] = frozenset(
         run_coordination_table,
         run_workers_table,
         runs_table,
-        payload_holders_table,
         run_start_admissions_table,
         token_work_items_table,
         payload_namespaces_table,
@@ -74,7 +72,14 @@ def _observe(conn: Connection, clauseelement: object, multiparams: object, param
     # releases the row locks taken inside it, so it ends every proof as well.
     if isinstance(clauseelement, (SelectBase, FunctionElement, SavepointClause, ReleaseSavepointClause)):
         return
-    if isinstance(clauseelement, UpdateBase) and clauseelement.table not in PROVEN_TABLES:
+    if isinstance(clauseelement, UpdateBase):
+        # A leader publishing its row and initial queue image does not
+        # depend on an item lease. Keep only proofs with an explicit set
+        # of dependencies that excludes the table being written.
+        for key, tables in tuple(proofs.items()):
+            watched = tables if isinstance(tables, frozenset) else PROVEN_TABLES
+            if clauseelement.table in watched:
+                del proofs[key]
         return
     proofs.clear()
 

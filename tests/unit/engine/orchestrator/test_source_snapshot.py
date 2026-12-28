@@ -21,6 +21,7 @@ from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.source_end import SourceNotReadToEndError, SourceReading, SourceStop
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
+from elspeth.core.landscape.execution.operation_payloads import source_snapshot_ref
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -275,7 +276,12 @@ def test_a_copy_without_a_valid_end_is_refused(end: str) -> None:
         decode_source_snapshot(f"{header}\n{end}".encode(), source_name="primary")
 
 
-def test_snapshot_metadata_requires_decodable_json(snapshot_run: tuple[RecorderSetup, RunPayloadStore]) -> None:
+def test_snapshot_metadata_requires_decodable_json() -> None:
+    with pytest.raises(AuditIntegrityError, match="snapshot metadata is invalid"):
+        source_snapshot_ref(b"\xff", expected_hash=None)
+
+
+def test_snapshot_rejects_substituted_metadata_before_decoding(snapshot_run: tuple[RecorderSetup, RunPayloadStore]) -> None:
     setup, store = snapshot_run
     operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
     snapshot_ref = store.for_operation(operation.operation_id).store(encode_source_snapshot((), source_name="primary", max_bytes=4096))
@@ -291,8 +297,9 @@ def test_snapshot_metadata_requires_decodable_json(snapshot_run: tuple[RecorderS
     factory.execution = MagicMock(spec=ExecutionRepository)
     factory.execution.get_operations_for_run.return_value = [replace(record, output_data_ref=store.store(b"\xff"))]
 
-    with pytest.raises(AuditIntegrityError, match="snapshot metadata is invalid"):
+    with pytest.raises(AuditIntegrityError, match="Source metadata differs from its committed hash"):
         load_committed_source_snapshot(factory, store, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary")
+    assert setup.factory.execution.get_operations_for_run(setup.run_id) == [record]
 
 
 @pytest.mark.parametrize("version", [True, 2, 3.0, 3])

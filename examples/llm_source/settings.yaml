@@ -7,7 +7,7 @@ sources:
     options:
       provider: openrouter
       api_key: ${OPENROUTER_API_KEY}
-      model: openai/gpt-4.1-mini
+      model: openai/gpt-4o-mini
       timeout_seconds: 20
       prompt_template: >-
         Explain in one concise sentence why an auditable data pipeline matters.

@@ -440,26 +440,19 @@ class TestWebSettingsValidation:
                 shareable_link_signing_key=b"\x00" * 32,
             )
 
-    def test_payload_store_retention_days_describes_cli_settings(self) -> None:
-        description = WebSettings.model_fields["payload_store_retention_days"].description
-        assert description is not None
-        assert "Web does not schedule" in description
-        assert "elspeth --managed purge" in description
-        assert "payload_store.retention_days" in description
-        assert "--retention-days" in description
+    def test_payload_retention_has_no_default(self) -> None:
+        assert "payload_store_retention_days" not in _settings().model_dump()
 
-    def test_payload_store_retention_days_zero_rejected(self) -> None:
-        """Web still requires a positive retention interval."""
-        with pytest.raises(ValidationError):
-            WebSettings(
-                payload_store_retention_days=0,
-                composer_max_composition_turns=15,
-                composer_context_max_prompt_tokens=200_000,
-                composer_max_discovery_turns=10,
-                composer_timeout_seconds=85.0,
-                composer_rate_limit_per_minute=10,
-                shareable_link_signing_key=b"\x00" * 32,
-            )
+    @pytest.mark.parametrize("value", [90, 1, 0, None, "90"])
+    def test_explicit_payload_retention_is_refused(self, value: object) -> None:
+        with pytest.raises(ValidationError, match="Remove payload_store_retention_days because this build cannot clean up payloads"):
+            _settings(payload_store_retention_days=value)
+
+    def test_payload_retention_environment_is_refused(self, required_web_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        variable = "ELSPETH_WEB__PAYLOAD_STORE_RETENTION_DAYS"
+        monkeypatch.setenv(variable, "90")
+        with pytest.raises(RuntimeError, match=f"Remove {variable} because this build cannot clean up payloads"):
+            web_config.settings_from_env()
 
 
 class TestDeploymentSettings:

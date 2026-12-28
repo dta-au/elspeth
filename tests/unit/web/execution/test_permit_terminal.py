@@ -14,14 +14,13 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import CANONICAL_VERSION, stable_hash
 from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
-from elspeth.core.landscape.schema import PayloadHolderState
-from elspeth.core.landscape.schema import payload_holders_table as holders
-from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import payload_uses_table as uses
 from elspeth.core.landscape.schema import run_attributions_table as attributions
 from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import runs_table as runs
@@ -110,13 +109,15 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
 
     def promote() -> None:
         with LandscapeDB.from_url(settings.landscape_url) as db:
-            stage = stage_for_permit(db, root=settings.payload_store_path, permit=permit)
+            policy = RunPayloadPolicy(read_user_id="alice", read_auth_provider_type="local")
+            stage = stage_for_permit(db, root=settings.payload_store_path, permit=permit, policy=policy)
             RecorderFactory(db).run_lifecycle.begin_run(
                 config,
                 CANONICAL_VERSION,
                 run_id=run_id,
                 run_start_permit=permit,
                 payload_admission=stage.admission,
+                payload_policy=policy,
                 openrouter_catalog_sha256="b" * 64,
                 openrouter_catalog_source="bundled",
                 initiated_by_user_id="alice",
@@ -187,23 +188,22 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
     with LandscapeDB.from_url(settings.landscape_url, create_tables=False) as db:
         record = RunStartAdmissionRepository(db).observe(permit)
         with db.read_only_connection() as conn:
-            holder = conn.execute(select(holders).where(holders.c.holder_id == run_id)).one()
+            assert conn.scalar(select(uses.c.digest).where(uses.c.owner_id == run_id)) is None
             run = conn.execute(select(runs).where(runs.c.run_id == run_id)).one_or_none()
             if case in ("prepared", "promoted_before_the_audit_read", "raced", "late_promotion"):
                 assert run is not None and run.payload_mode == PayloadRunMode.RUNNABLE and run.status == RunStatus.RUNNING
-                assert holder.state == PayloadHolderState.ACTIVE
                 assert record is not None and record.state is RunStartAdmissionState.PREPARED
                 return
             if case != "issued":
                 assert record is None and run is None
-                assert holder.state == (PayloadHolderState.RETIRED if case == "direct" else PayloadHolderState.STAGING)
                 return
             assert record is not None and record.state is RunStartAdmissionState.PREPARED
             assert run is not None and run.payload_mode == PayloadRunMode.CANCELLED
             assert run.status == RunStatus.INTERRUPTED and run.completed_at is not None
-            assert run.payload_generation == holder.generation and holder.state == PayloadHolderState.RETIRED
             assert run.config_hash == stable_hash(config) and run.openrouter_catalog_sha256 == envelope.openrouter_catalog_sha256
             assert conn.execute(select(attributions.c.initiated_by_user_id, attributions.c.auth_provider_type)).one() == ("alice", "local")
             assert conn.execute(select(seats.c.leader_worker_id, seats.c.leader_heartbeat_expires_at)).one() == (None, None)
-            assert conn.scalar(select(publications.c.publication_id)) is None
-        assert cancellation_for_permit(db, root=settings.payload_store_path, permit=permit).cancellation_id == holder.retirement_id
+        admission = cancellation_for_permit(db, root=settings.payload_store_path, permit=permit)
+        assert (
+            admission.inputs == () and admission.staging.staging_permit == permit and admission.fingerprint() == run.payload_admission_hash
+        )

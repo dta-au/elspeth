@@ -60,7 +60,7 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     text = _section(readme, f"\n## What changed in {version}\n")
 
     assert f"In {version} the Web Composer no longer adds a required prompt-shield or content-safety control for you" in text
-    assert "Payload purge requires an enrolled single-host Linux deployment" in text
+    assert "ELSPETH removes no stored payload files in this release" in text
     assert "docs/runbooks/database-maintenance.md#payload-retention" in text
     assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
     assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the version of the credential check as 3" in text
@@ -71,10 +71,15 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     assert "retains the Composer tool effect receipt table introduced in epoch 80" in text
     assert "refuses Sessions stores from earlier releases on open" in text
     assert "refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds" in text
-    assert f"Preserve the old store and provision a new epoch-{SESSION_SCHEMA_EPOCH} Sessions store" in text
-    assert "There is no migration" in text
     assert "ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20" in text
-    assert f"Preserve the old Landscape store and provision a new epoch-{SQLITE_SCHEMA_EPOCH} Landscape store" in text
+    assert "refuses Landscape epochs 52 through 56 from earlier 0.8.21 builds" in text
+    assert "Preserve the old installation with its databases and payload folder" in text
+    assert (
+        f"Provision a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH}), an empty payload folder "
+        f"and a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH}) together"
+    ) in text
+    assert f"earlier builds of Sessions epoch {SESSION_SCHEMA_EPOCH}, where `shared_imports` had a different layout" in text
+    assert "There is no migration" in text
     assert "Earlier releases refuse stores created by 0.8.21" in text
     assert "`audit-export-v4`" in text
     assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in text
@@ -180,7 +185,7 @@ def test_readme_keeps_the_0_8_14_python_move_as_a_historical_pin() -> None:
     assert "Web runs admitted before the upgrade also refuse to resume" in text
     assert "it has no `/usr/bin/python3`" in text
     assert "insert `line_explode`" in text
-    assert "`purge --payload-dir` must never point at `shares/`" in text
+    assert "New shares are stored under `shares/` in the payload store" in text
     assert "Library entries published earlier must be republished before they can be forked" in text
     assert "the repository ruleset must be updated to match" in text
     assert "Package metadata is" not in text

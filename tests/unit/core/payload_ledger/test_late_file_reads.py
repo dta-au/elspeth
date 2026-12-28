@@ -7,7 +7,6 @@ import os
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
 from typing import Any
 
 import pytest
@@ -15,10 +14,10 @@ import pytest
 from elspeth.contracts.errors import PluginRetryableError
 from elspeth.contracts.payload_policy import ReopenPolicy, RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadNotFoundError
-from elspeth.core.payload_ledger import files, inline
+from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from tests.unit.core.landscape.test_call_payload_publication import _Run, _run
+from tests.fixtures.payload_calls import _Run, _run
 
 _CONTENT = b"registered bytes"
 _DIGEST = sha256(_CONTENT).hexdigest()
@@ -31,22 +30,17 @@ def _no_waits(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _shared(run: _Run) -> RunPayloadStore:
-    """A second worker of the same RUN on shared storage. It holds nothing yet."""
+    """A second worker of the same RUN on shared storage. Its cache is cold."""
     return RunPayloadStore.resume(run.db, binding=run.store.binding, token=run.token, policy=RunPayloadPolicy.for_storage(shared=True))
-
-
-def _registered(store: RunPayloadStore) -> None:
-    """Commit the claims of this process, as another server's are when its file is late here."""
-    inline.settle_naming(store._ledger, [_DIGEST], deadline=monotonic() + 10)
 
 
 def _file(root: Path, digest: str) -> Path:
     return root / "payloads" / digest[:2] / digest
 
 
-@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("method", ["retrieve", "retrieve_bounded", "exists"])
-def test_the_plugin_port_reports_a_late_file_as_a_row_error_and_reads_it_later(tmp_path: Path, held: bool, method: str) -> None:
+def test_the_plugin_port_reports_a_late_file_as_a_row_error_and_reads_it_later(tmp_path: Path, warm: bool, method: str) -> None:
     calls: dict[str, Callable[[PluginPayloadStore], object]] = {
         "retrieve": lambda port: port.retrieve(_DIGEST),
         "retrieve_bounded": lambda port: port.retrieve_bounded(_DIGEST, max_bytes=1024),
@@ -56,9 +50,8 @@ def test_the_plugin_port_reports_a_late_file_as_a_row_error_and_reads_it_later(t
         assert run.store.store(_CONTENT) == _DIGEST
         store = _shared(run)
         port = PluginPayloadStore(store)
-        if held:
+        if warm:
             assert port.retrieve(_DIGEST) == _CONTENT
-        _registered(store)
         path = _file(tmp_path, _DIGEST)
         hidden = path.with_name("not-shown-yet")
         path.rename(hidden)
@@ -77,13 +70,18 @@ def test_the_plugin_port_keeps_a_storage_failure_without_a_lookup_result(tmp_pat
         port = PluginPayloadStore(_shared(run))
         assert port.retrieve(_DIGEST) == _CONTENT
 
+        target = _file(tmp_path, _DIGEST).stat()
+        read = os.read
+
         def fail(fd: int, count: int) -> bytes:
-            raise OSError(errno.EIO, "injected")
+            if os.path.samestat(target, os.fstat(fd)):
+                raise OSError(errno.EIO, "injected")
+            return read(fd, count)
 
         monkeypatch.setattr(os, "read", fail)
         with pytest.raises(files.PayloadUnavailableError) as refused:
             port.retrieve(_DIGEST)
-        assert refused.value.observation is None
+        assert refused.value.unseen_digest is None
 
 
 @pytest.mark.parametrize("step", ["read", "stat"])
@@ -94,7 +92,6 @@ def test_a_stale_handle_is_looked_up_again_from_the_first_byte(
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
         run.store.store(_CONTENT)
         store = _shared(run)
-        store.hold_registered(_DIGEST)
         target = _file(tmp_path, _DIGEST).stat()
         read, stat = os.read, os.stat
         seen: list[str] = []
@@ -129,7 +126,6 @@ def test_a_file_that_goes_away_after_a_stale_read_is_late_and_not_missing_on_loc
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
         run.store.store(_CONTENT)
         store = _shared(run)
-        (member,) = store._ledger.adopt(_DIGEST, deadline=monotonic() + 10).members
         path = _file(tmp_path, _DIGEST)
         target = path.stat()
         read = os.read
@@ -142,9 +138,8 @@ def test_a_file_that_goes_away_after_a_stale_read_is_late_and_not_missing_on_loc
 
         monkeypatch.setattr(os, "read", stale)
         with pytest.raises(files.PayloadUnavailableError) as refused:
-            files.read_held(store.binding, member, policy=policy)
-        assert refused.value.observation is not None
-        assert refused.value.observation.kind is files.MissKind.VISIBILITY
+            files.read(store.binding, _DIGEST, policy=policy)
+        assert refused.value.unseen_digest == _DIGEST
 
 
 def test_a_handle_that_stays_stale_ends_as_not_shown_yet_inside_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,7 +147,6 @@ def test_a_handle_that_stays_stale_ends_as_not_shown_yet_inside_the_budget(tmp_p
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
         run.store.store(_CONTENT)
         store = _shared(run)
-        (member,) = store._ledger.adopt(_DIGEST, deadline=monotonic() + 10).members
         target = _file(tmp_path, _DIGEST).stat()
         read = os.read
         attempts: list[int] = []
@@ -165,7 +159,6 @@ def test_a_handle_that_stays_stale_ends_as_not_shown_yet_inside_the_budget(tmp_p
 
         monkeypatch.setattr(os, "read", stale)
         with pytest.raises(files.PayloadUnavailableError) as refused:
-            files.read_held(store.binding, member, policy=policy)
-        assert refused.value.observation is not None
-        assert refused.value.observation.kind is files.MissKind.VISIBILITY
+            files.read(store.binding, _DIGEST, policy=policy)
+        assert refused.value.unseen_digest == _DIGEST
         assert len(attempts) == policy.max_reopens + 1

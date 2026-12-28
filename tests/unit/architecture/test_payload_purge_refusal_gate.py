@@ -1,4 +1,4 @@
-"""Pin the managed purge path from CLI to ledger and inventory deletion sites across production.
+"""Pin maintenance refusal before CLI setup and inventory deletion sites across production.
 
 The runtime tests exercise deployment state and data effects. This source gate checks
 the authority, ordering and operands at each transition, including unused references.
@@ -28,11 +28,9 @@ from tests.unit.architecture.payload_purge_sites import (
 SRC_ROOT = Path(__file__).resolve().parents[3] / "src"
 PACKAGE_ROOT = SRC_ROOT / "elspeth"
 CLI = PACKAGE_ROOT / "cli.py"
-MANAGER = PACKAGE_ROOT / "core/retention/purge.py"
-LEFTOVER_MANAGER = PACKAGE_ROOT / "core/retention/leftovers.py"
 RETENTION_PACKAGE = "elspeth.core.retention"
 
-# Production deletes payloads through ledger effects. No direct store.delete is admitted.
+# Retain unrelated deletion routes only.
 EXPECTED_DELETE_SITES: Counter[tuple[str, str, str]] = Counter(
     {
         ("elspeth/composer_mcp/server.py", "_dispatch_session_tool", "manager"): 1,
@@ -50,31 +48,25 @@ EXPECTED_DELETE_SITES: Counter[tuple[str, str, str]] = Counter(
 # Keep the authority inventory separate from .delete. It also catches a bound
 # method passed as a callback, imports under a different name and literal lookups.
 type Reference = tuple[str, str, str]
-_MANAGER_IMPORT = "from elspeth.core.retention.purge import PurgeManager"
-_ENTRY_NAMES = frozenset({"PurgeManager", "purge_payloads", "preview_purge", "execute_purge_pass", "execute_purge_batch"})
-_EXPECTED_REFERENCES = Counter(
+_ENTRY_NAMES = frozenset(
     {
-        ("core/retention/purge.py", "<module>", "define PurgeManager"): 1,
-        ("core/retention/purge.py", "PurgeManager", "define purge_payloads"): 1,
-        ("core/payload_ledger/executor.py", "<module>", "define execute_purge_pass"): 1,
-        ("core/payload_ledger/executor.py", "<module>", "define execute_purge_batch"): 1,
-        ("core/payload_ledger/discovery.py", "<module>", "define preview_purge"): 1,
-        ("cli.py", "purge", _MANAGER_IMPORT): 1,
-        ("cli.py", "purge", "PurgeManager"): 1,
-        ("cli.py", "purge", "manager.purge_payloads"): 1,
-        ("cli.py", "reconcile_payloads", "from elspeth.core.retention.leftovers import LeftoverManager"): 1,
-        ("cli.py", "reconcile_payloads", "from elspeth.core.retention.report import leftover_removal_line"): 1,
-        ("core/retention/leftovers.py", "<module>", "from elspeth.core.retention.purge import PurgeManager"): 1,
-        ("core/retention/leftovers.py", "<module>", "from elspeth.core.retention.purge import _POLICY"): 1,
-        ("core/retention/leftovers.py", "LeftoverManager", "PurgeManager"): 1,
-        ("cli_purge.py", "<module>", "from elspeth.core.retention.report import leftover_summary"): 1,
-        ("cli_purge.py", "<module>", "from elspeth.core.retention.report import purge_summary"): 1,
-        ("core/retention/purge.py", "<module>", "from elspeth.core.payload_ledger.discovery import preview_purge"): 1,
-        ("core/retention/purge.py", "<module>", "from elspeth.core.payload_ledger.executor import execute_purge_pass"): 1,
-        ("core/retention/purge.py", "PurgeManager.preview", "preview_purge"): 1,
-        ("core/retention/purge.py", "PurgeManager.purge_payloads", "execute_purge_pass"): 1,
+        "PurgeManager",
+        "LeftoverManager",
+        "purge_payloads",
+        "report_leftovers",
+        "remove_leftovers",
+        "preview_purge",
+        "execute_purge_pass",
+        "execute_purge_batch",
+        "run_sweep",
+        "LeftoverSweep",
+        "execute_reconcile_batch",
+        "ReconciliationScan",
+        "purge_summary",
+        "leftover_summary",
     }
 )
+_EXPECTED_REFERENCES: Counter[Reference] = Counter()
 
 
 def _retention(name: str) -> bool:
@@ -143,6 +135,13 @@ def purge_references(tree: ast.AST, path: Path) -> Counter[Reference]:
         "def f(PurgeManager): pass",
         "def f(): global execute_purge_pass",
         "class PurgeManager: pass",
+        "class LeftoverManager: pass",
+        "def f(m): return m.remove_leftovers",
+        "def f(m): return m.report_leftovers",
+        "from ..payload_ledger.leftovers import run_sweep as sweep",
+        "def f(): return leftovers.LeftoverSweep",
+        "def f(): return reconciliation.ReconciliationScan",
+        "def f(): return executor.execute_reconcile_batch",
         "def execute_purge_pass(): pass",
         "PurgeManager = substitute",
         "import shim as PurgeManager",
@@ -167,281 +166,23 @@ def _body(function: ast.FunctionDef) -> list[ast.stmt]:
     return function.body[1:] if ast.get_docstring(function) is not None else function.body
 
 
-def _single(statements: list[ast.stmt]) -> str:
-    assert len(statements) == 1
-    return ast.unparse(statements[0])
-
-
-def _with(statement: ast.stmt, context: str) -> list[ast.stmt]:
-    assert isinstance(statement, ast.With)
-    assert [ast.unparse(item) for item in statement.items] == [context]
-    return statement.body
-
-
-def _guard(statement: ast.stmt, condition: str) -> None:
-    assert isinstance(statement, ast.If)
-    assert ast.unparse(statement.test) == condition
-    assert not statement.orelse and len(statement.body) == 1 and isinstance(statement.body[0], ast.Raise)
-
-
-def _check_manager(tree: ast.Module) -> None:
-    """Both operations must use the verified binding and DB cutoff inside the launch lease."""
-    managers = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PurgeManager"]
-    assert len(managers) == 1
-    manager = managers[0]
-    constructor = _body(_function(manager, "__init__"))
-    assert len(constructor) == 3
-    _guard(constructor[0], "not isinstance(db, LandscapeDB) or not isinstance(payload_store, FilesystemPayloadStore)")
-    assert [ast.unparse(statement) for statement in constructor[1:]] == ["self._db = db", "self._root = payload_store.base_path"]
-    admission = _body(_function(manager, "_admit"))
-    _guard(admission[0], "not isinstance(active, ActiveDeployment) or type(retention_days) is not int or retention_days < 1")
-    assert ast.unparse(admission[1]) == "require_no_active_transaction(self._db.engine)"
-    lease = admission[2:]
-    assert [ast.unparse(statement) for statement in lease[:4]] == [
-        "active.require_payload_root(self._root)",
-        "active.require_open_database(self._db)",
-        "binding = require_ready_payload_root(self._db, self._root)",
-        "active.require_binding(binding)",
+def _check_cli(tree: ast.Module) -> None:
+    """Both command names must exit before activation or option validation."""
+    main = _function(tree, "main")
+    first = _body(main)[0]
+    assert isinstance(first, ast.If) and not first.orelse
+    assert ast.unparse(first.test) == "ctx.invoked_subcommand in {'purge', 'reconcile-payloads'}"
+    assert [ast.unparse(stmt) for stmt in first.body] == ["_refuse_payload_cleanup()"]
+    refusal = _function(tree, "_refuse_payload_cleanup")
+    assert [ast.unparse(item) for item in refusal.decorator_list] == [
+        "app.command('purge', cls=ElspethCommand)",
+        "app.command('reconcile-payloads', cls=ElspethCommand)",
     ]
-    assert len(lease) == 7
-    clock = _with(lease[4], "self._db.read_only_connection() as conn")
-    assert _single(clock) == "now = read_landscape_decision_time(conn)"
-    calculation = lease[5]
-    assert isinstance(calculation, ast.Try) and not calculation.orelse and not calculation.finalbody
-    assert _single(calculation.body) == "cutoff = now - timedelta(days=retention_days)"
-    assert ast.unparse(lease[6]) == "return (binding, cutoff)"
-
-    preview_body = _body(_function(manager, "preview"))
-    _guard(preview_body[0], "type(active) is not ActiveDeployment")
-    assert [ast.unparse(stmt) for stmt in preview_body[1:]] == [
-        "active.require_inspection()",
-        "binding, cutoff = self._admit(active, retention_days)",
-        "return preview_purge(self._db, binding, cutoff=cutoff, cursor=PurgeCursor(), limit=_POLICY.page_size)",
+    assert not ast.unparse(refusal.args)
+    assert [ast.unparse(stmt) for stmt in _body(refusal)] == [
+        "typer.echo('Payload cleanup is unavailable in this build, so no files were removed.', err=True)",
+        "raise typer.Exit(2)",
     ]
-
-    purge = _body(_function(manager, "purge_payloads"))
-    assert len(purge) == 3
-    _guard(purge[0], "type(actor_id) is not str or not 1 <= len(actor_id) <= 128 or '\\x00' in actor_id")
-    _guard(purge[1], "not isinstance(target, ActivationTarget)")
-    launched = _with(purge[2], "target.launch() as active")
-    assert [ast.unparse(stmt) for stmt in launched[:2]] == [
-        "binding, cutoff = self._admit(active, retention_days)",
-        "activation_id = active.activation_id",
-    ]
-    execution = launched[2:]
-    assert len(execution) == 4
-    assert ast.unparse(execution[0]) == "mount = effects.observe_mount(binding)"
-    _guard(
-        execution[1],
-        "supervisor is not None and (type(supervisor) is not LocalSupervisor or "
-        "not supervisor.matches(binding=binding, activation_id=activation_id, mount=mount))",
-    )
-    assert ast.unparse(execution[2]) == (
-        "qualification = PurgeQualification(db=self._db, binding=binding, storage=effects.StorageProfile.LOCAL, "
-        "mount=mount, activation_id=activation_id, supervisor=supervisor)"
-    )
-    assert ast.unparse(execution[3]) == (
-        "return execute_purge_pass(self._db, binding, cutoff=cutoff, actor_id=actor_id, policy=_POLICY, "
-        "qualification=qualification, max_batches=10, stop=stop)"
-    )
-
-
-def test_manager_admits_preview_and_qualified_execution() -> None:
-    _check_manager(ast.parse(MANAGER.read_text(encoding="utf-8")))
-
-
-def _check_leftovers(tree: ast.Module) -> None:
-    """Reporting needs the inspection lease. Removal needs the launch lease and a qualification for this root."""
-    managers = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-    assert len(managers) == 1 and [ast.unparse(base) for base in managers[0].bases] == ["PurgeManager"]
-    manager = managers[0]
-    assert [node.name for node in manager.body if isinstance(node, ast.FunctionDef)] == ["report_leftovers", "remove_leftovers"]
-
-    report = _body(_function(manager, "report_leftovers"))
-    assert len(report) == 4
-    _guard(report[0], "type(active) is not ActiveDeployment")
-    assert [ast.unparse(statement) for statement in report[1:3]] == ["active.require_inspection()", "binding, _ = self._admit(active, 1)"]
-    listed = _with(report[3], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as sweep")
-    assert _single(listed) == "return run_sweep(sweep, observe)"
-
-    remove = _body(_function(manager, "remove_leftovers"))
-    assert len(remove) == 2
-    _guard(remove[0], "not isinstance(target, ActivationTarget)")
-    launched = _with(remove[1], "target.launch() as active")
-    assert len(launched) == 7
-    assert ast.unparse(launched[0]) == "binding, _ = self._admit(active, 1)"
-    # A full pass with no qualification changes nothing. The caller confirms its counts before any removal.
-    counted = _with(launched[1], "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, stop=stop) as survey")
-    assert _single(counted) == "found = run_sweep(survey, _unobserved)"
-    assert ast.unparse(launched[2]) == "if not found.complete:\n    return found"
-    # Files later than every run on record stop the removal before the question, unless the caller states the database is current.
-    assert ast.unparse(launched[3]) == "if found.later and (not database_is_current):\n    found.refused = True\n    return found"
-    assert ast.unparse(launched[4]) == "confirm(found)"
-    assert ast.unparse(launched[5]) == (
-        "qualification = PurgeQualification(db=self._db, binding=binding, storage=effects.StorageProfile.LOCAL, "
-        "mount=effects.observe_mount(binding), activation_id=active.activation_id)"
-    )
-    removed = _with(
-        launched[6],
-        "LeftoverSweep(self._db, binding, min_age_seconds=min_age_seconds, policy=_POLICY, actor_id=actor_id, "
-        "qualification=qualification, database_is_current=database_is_current, stop=stop) as sweep",
-    )
-    assert _single(removed) == "return run_sweep(sweep, observe)"
-
-
-def test_leftover_manager_uses_the_purge_admission() -> None:
-    _check_leftovers(ast.parse(LEFTOVER_MANAGER.read_text(encoding="utf-8")))
-
-
-@pytest.mark.parametrize(
-    ("before", "after"),
-    [
-        ("class LeftoverManager(PurgeManager):", "class LeftoverManager:"),
-        ("        active.require_inspection()\n", "        pass\n"),
-        ("        binding, _ = self._admit(active, 1)\n        with", "        binding = other\n        with"),
-        ("            binding, _ = self._admit(active, 1)\n", "            binding = other\n"),
-        ("with target.launch() as active:", "with other.launch() as active:"),
-        ("mount=effects.observe_mount(binding),", "mount=None,"),
-        ("storage=effects.StorageProfile.LOCAL,", "storage=other,"),
-        ("activation_id=active.activation_id,", "activation_id=other,"),
-        ("                qualification=qualification,\n", ""),
-        ("            confirm(found)\n", ""),
-        ("            if not found.complete:\n                return found\n", ""),
-        ("            if found.later and not database_is_current:\n", "            if found.later and not other:\n"),
-        ("                found.refused = True\n                return found\n", "                found.refused = True\n"),
-        ("                database_is_current=database_is_current,\n", ""),
-        ("policy=_POLICY, stop=stop) as survey:", "policy=_POLICY, stop=stop, qualification=other) as survey:"),
-        ("    def remove_leftovers(", "    def _admit(self, active, days):\n        return other\n\n    def remove_leftovers("),
-    ],
-)
-def test_leftover_manager_rejects_changed_admission(before: str, after: str) -> None:
-    source = LEFTOVER_MANAGER.read_text(encoding="utf-8")
-    assert source.count(before) == 1, before
-    _check_leftovers(ast.parse(source))
-    with pytest.raises(AssertionError):
-        _check_leftovers(ast.parse(source.replace(before, after)))
-
-
-@pytest.mark.parametrize(
-    ("before", "after"),
-    [
-        ("self._db = db", "self._db = other"),
-        ("retention_days < 1", "retention_days < 0"),
-        ("target.launch()", "other.launch()"),
-        ("active.require_payload_root(self._root)", "pass"),
-        ("active.require_open_database(self._db)", "active.require_open_database(other)"),
-        ("active.require_binding(binding)", "pass"),
-        ("now = read_landscape_decision_time(conn)", "now = datetime.now()"),
-        ("return binding, cutoff", "return other, cutoff"),
-        ("active.require_inspection()", "pass"),
-        ("activation_id = active.activation_id", "activation_id = other.activation_id"),
-        ("effects.observe_mount(binding)", "effects.observe_mount(other)"),
-        ("not supervisor.matches", "supervisor.matches"),
-        ("storage=effects.StorageProfile.LOCAL", "storage=other"),
-        ("qualification=qualification", "qualification=None"),
-    ],
-)
-def test_manager_rejects_changed_admission_or_dispatch(before: str, after: str) -> None:
-    source = MANAGER.read_text(encoding="utf-8")
-    assert source.count(before) == 1
-    _check_manager(ast.parse(source))
-    with pytest.raises(AssertionError):
-        _check_manager(ast.parse(source.replace(before, after)))
-
-
-def _check_cli_options(entry: ast.FunctionDef) -> None:
-    """Only the settings file selects the stores. Execution must be an explicit choice."""
-    assert [ast.unparse(item) for item in entry.decorator_list] == ["app.command(cls=ElspethCommand)"]
-    args = entry.args
-    assert not args.posonlyargs and not args.kwonlyargs and not args.vararg and not args.kwarg
-    assert [param.arg for param in args.args] == ["ctx", "settings", "retention_days", "dry_run", "yes"]
-    expected = {"--settings": "...", "--retention-days": "None", "--dry-run": "False", "--yes": "False"}
-    assert len(args.defaults) == len(expected)
-    for param, default in zip(args.args[1:], args.defaults, strict=True):
-        flag = "--" + param.arg.replace("_", "-")
-        assert isinstance(default, ast.Call) and ast.unparse(default.func) == "typer.Option"
-        assert len(default.args) == 2 and ast.unparse(default.args[0]) == expected[flag]
-        assert isinstance(default.args[1], ast.Constant) and default.args[1].value == flag
-        if flag == "--retention-days":
-            assert "min=1" in [ast.unparse(keyword) for keyword in default.keywords]
-
-
-def _check_cli(entry: ast.FunctionDef) -> None:
-    """Pin the launch lease through database teardown, including preview and error exits."""
-    _check_cli_options(entry)
-    body = _body(entry)
-    assert {ast.unparse(item) for item in body[:-4]} == {
-        "import sqlite3",
-        "from sqlalchemy.exc import SQLAlchemyError",
-        "from elspeth.cli_helpers import resolve_audit_passphrase",
-        "from elspeth.cli_purge import report_preview, report_purge, stop_after_disposition",
-        "from elspeth.contracts.payload_store import IntegrityError as PayloadFolderError",
-        "from elspeth.core.landscape import LandscapeDB",
-        "from elspeth.core.payload_store import FilesystemPayloadStore",
-        _MANAGER_IMPORT,
-        "from elspeth.managed import activation_target",
-    }
-    assert ast.unparse(body[-4]) == "options = ctx.find_root().obj"
-    _guard(body[-3], "type(options) is not _LaunchOptions or not options.managed")
-    _guard(body[-2], "yes and dry_run")
-    attempt = body[-1]
-    assert isinstance(attempt, ast.Try) and not attempt.finalbody and not attempt.orelse
-    assert attempt.handlers and all(isinstance(handler.body[-1], ast.Raise) for handler in attempt.handlers)
-    assert len(attempt.body) == 2 and ast.unparse(attempt.body[0]) == "target = activation_target()"
-    lease = _with(attempt.body[1], "target.launch(inspect_only=dry_run) as active")
-    assert len(lease) == 10
-    assert ast.unparse(lease[0]) == "config = load_settings(settings)"
-    assert ast.unparse(lease[1]) == "store = config.payload_store"
-    _guard(lease[2], "store.shared or store.backend != 'filesystem'")
-    assert [ast.unparse(stmt) for stmt in lease[3:7]] == [
-        "days = store.retention_days if retention_days is None else retention_days",
-        "active.require_payload_root(store.base_path.expanduser())",
-        "url = config.landscape.url",
-        "active.require_landscape(url)",
-    ]
-    setup = lease[8]
-    assert isinstance(setup, ast.Try) and not setup.orelse and not setup.finalbody
-    assert len(setup.handlers) == 1 and isinstance(setup.handlers[0].body[-1], ast.Raise)
-    assert len(setup.body) == 3
-    assert [ast.unparse(stmt) for stmt in setup.body[:2]] == [
-        "passphrase = resolve_audit_passphrase(config.landscape)",
-        "active.verify_existing(landscape_url=url, passphrase=passphrase)",
-    ]
-    web = setup.body[2]
-    assert isinstance(web, ast.If) and ast.unparse(web.test) == "active.has_web_stores" and not web.orelse
-    assert [ast.unparse(stmt) for stmt in web.body] == [
-        "from elspeth.web.managed_launch import admit_managed_web",
-        "admit_managed_web(active)",
-    ]
-    prompt = lease[7]
-    assert isinstance(prompt, ast.If) and ast.unparse(prompt.test) == "not (dry_run or yes)" and not prompt.orelse
-    assert len(prompt.body) == 1 and isinstance(prompt.body[0], ast.Expr)
-    confirm = prompt.body[0].value
-    assert isinstance(confirm, ast.Call) and ast.unparse(confirm.func) == "typer.confirm"
-    assert [ast.unparse(keyword) for keyword in confirm.keywords] == ["default=False", "abort=True"]
-
-    database = _with(
-        lease[9],
-        "LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, read_only=True) if dry_run "
-        "else _open_writable_landscape(config, db_url=url, passphrase=passphrase, create_tables=False) as db",
-    )
-    assert len(database) == 4
-    assert ast.unparse(database[0]) == "binding = ready_binding(db, store)"
-    assert ast.unparse(database[1]) == "manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))"
-    preview = database[2]
-    assert isinstance(preview, ast.If) and ast.unparse(preview.test) == "dry_run" and not preview.orelse
-    assert [ast.unparse(stmt) for stmt in preview.body] == [
-        "report_preview(manager.preview(active=active, retention_days=days))",
-        "return",
-    ]
-    execute = _with(database[3], "stop_after_disposition() as stop")
-    assert len(execute) == 3
-    assert ast.unparse(execute[0]) == (
-        "result = manager.purge_payloads(target=target, retention_days=days, actor_id='purge-' + generate_id(), stop=stop)"
-    )
-    assert ast.unparse(execute[1]) == "report_purge(binding.root_id, result)"
-    _guard(execute[2], "result.exit_code")
-    assert isinstance(execute[2], ast.If) and _single(execute[2].body) == "raise typer.Exit(result.exit_code)"
 
 
 def _check_landscape_writer(writer: ast.FunctionDef) -> None:
@@ -466,9 +207,9 @@ def _check_landscape_writer(writer: ast.FunctionDef) -> None:
     )
 
 
-def test_cli_reaches_the_enrolled_manager() -> None:
+def test_cli_refuses_maintenance_before_opening_the_landscape() -> None:
     tree = ast.parse(CLI.read_text(encoding="utf-8"))
-    _check_cli(_function(tree, "purge"))
+    _check_cli(tree)
     _check_landscape_writer(_function(tree, "_open_writable_landscape"))
 
 
@@ -495,53 +236,29 @@ def test_cli_rejects_changed_writer(before: str, after: str) -> None:
 @pytest.mark.parametrize(
     ("before", "after"),
     [
-        ("..., '--settings'", "None, '--settings'"),
-        ("'--retention-days', min=1", "'--retention-days', min=0"),
-        ("False, '--yes'", "True, '--yes'"),
-        ("'--settings'", "'--database'"),
-        ("not options.managed", "options.managed"),
-        ("yes and dry_run", "yes and not dry_run"),
-        ("target.launch(inspect_only=dry_run)", "other.launch(inspect_only=dry_run)"),
-        ("inspect_only=dry_run", "inspect_only=False"),
-        ("active.require_landscape(url)", "pass"),
-        ("manager.preview(active=active", "manager.preview(active=other"),
-        ("store.shared or", "store.shared and"),
-        ("active.require_payload_root(store.base_path.expanduser())", "pass"),
-        ("active.verify_existing(landscape_url=url, passphrase=passphrase)", "pass"),
-        ("admit_managed_web(active)", "pass"),
-        ("not (dry_run or yes)", "not dry_run and yes"),
-        ("abort=True", "abort=False"),
-        ("create_tables=False, read_only=True", "create_tables=True, read_only=True"),
-        ("read_only=True", "read_only=False"),
-        ("if dry_run else _open_writable_landscape", "if not dry_run else _open_writable_landscape"),
-        ("_open_writable_landscape(config,", "_open_writable_landscape(other,"),
-        ("db_url=url,", "db_url=other.url,"),
-        ("create_tables=False) as db", "create_tables=True) as db"),
-        ("ready_binding(db, store)", "ready_binding(other, store)"),
-        ("open_existing(binding)", "open_existing(other)"),
-        ("return", "pass"),
-        ("manager.purge_payloads(target=target", "manager.purge_payloads(target=other"),
-        ("typer.Exit(result.exit_code)", "typer.Exit(0)"),
+        ('{"purge", "reconcile-payloads"}', '{"purge"}'),
+        ('{"purge", "reconcile-payloads"}', '{"reconcile-payloads"}'),
+        ("    if ctx.invoked_subcommand in {", "    activation_configured()\n    if ctx.invoked_subcommand in {"),
+        ("        _refuse_payload_cleanup()", "        load_settings(path)"),
+        ('@app.command("purge", cls=ElspethCommand)', '@app.command("other", cls=ElspethCommand)'),
+        ('@app.command("reconcile-payloads", cls=ElspethCommand)', '@app.command("other", cls=ElspethCommand)'),
+        ("def _refuse_payload_cleanup()", "def _refuse_payload_cleanup(settings: Path)"),
+        ('no files were removed.", err=True', 'no files were removed.", err=False'),
+        ('no files were removed.", err=True)\n    raise typer.Exit(2)', 'no files were removed.", err=True)\n    raise typer.Exit(0)'),
     ],
 )
 def test_cli_rejects_changed_controls(before: str, after: str) -> None:
-    entry = _function(ast.parse(CLI.read_text(encoding="utf-8")), "purge")
-    _check_cli(entry)
-    source = ast.unparse(entry)
+    source = CLI.read_text(encoding="utf-8")
     assert source.count(before) == 1
-    changed = _function(ast.parse(source.replace(before, after)), "purge")
+    _check_cli(ast.parse(source))
     with pytest.raises(AssertionError):
-        _check_cli(changed)
+        _check_cli(ast.parse(source.replace(before, after)))
 
 
-def test_cli_keeps_confirmation_and_preview_flags_distinct() -> None:
-    entry = _function(ast.parse(CLI.read_text(encoding="utf-8")), "purge")
-    _check_cli_options(entry)
-    dry_run, yes = entry.args.defaults[-2:]
-    assert isinstance(dry_run, ast.Call) and isinstance(yes, ast.Call)
-    dry_run.args[1], yes.args[1] = yes.args[1], dry_run.args[1]
-    with pytest.raises(AssertionError):
-        _check_cli_options(entry)
+def test_public_maintenance_modules_are_absent() -> None:
+    assert not (PACKAGE_ROOT / "cli_purge.py").exists()
+    for module in ("__init__", "purge", "leftovers", "report"):
+        assert not (PACKAGE_ROOT / "core" / "retention" / f"{module}.py").exists()
 
 
 def delete_sites(tree: ast.AST, module: str) -> Counter[tuple[str, str, str]]:
@@ -592,7 +309,7 @@ def _checked_delete_sites(tree: ast.Module, module: str) -> Counter[tuple[str, s
     return delete_sites(tree, module)
 
 
-def test_only_the_managed_command_reaches_the_purge_manager_and_only_the_manager_executes() -> None:
+def test_no_production_callers_reach_ledger_maintenance_from_outside_the_ledger() -> None:
     references: Counter[Reference] = Counter()
     for parsed in iter_gate_sources(PACKAGE_ROOT):
         references.update(purge_references(parsed.tree, parsed.path))
@@ -602,7 +319,7 @@ def test_only_the_managed_command_reaches_the_purge_manager_and_only_the_manager
     )
 
 
-def test_ledger_effects_replace_all_direct_store_deletes() -> None:
+def test_payload_removal_is_absent() -> None:
     """Pin the static deletion and payload inventory, without claiming dynamic dispatch coverage."""
     found: Counter[tuple[str, str, str]] = Counter()
     scanned: set[str] = set()
@@ -612,7 +329,7 @@ def test_ledger_effects_replace_all_direct_store_deletes() -> None:
     assert len(scanned) > 500, f"the gate scanned only {len(scanned)} modules; it is not measuring the tree"
     assert not EXPECTED_SITES.keys() - scanned, f"Missing payload inventory modules: {EXPECTED_SITES.keys() - scanned}"
     assert found == EXPECTED_DELETE_SITES, (
-        "Review changes to .delete sites. Payload removal belongs to the ledger. "
+        "Review changes to .delete sites. No payload removal is permitted. "
         f"Added {dict(found - EXPECTED_DELETE_SITES)}, removed {dict(EXPECTED_DELETE_SITES - found)}"
     )
 
@@ -775,20 +492,16 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
     ("path", "before", "after"),
     [
         ("web/readiness.py", '".readiness-probe-"', '".another-probe-"'),
-        ("core/payload_store.py", "os.unlink(path.name, dir_fd=dir_fd)", "os.unlink(path.name)"),
+        ("core/payload_store.py", "src_dir_fd=dir_fd, dst_dir_fd=dir_fd", "src_dir_fd=dir_fd, dst_dir_fd=other_fd"),
         (
             "core/landscape/data_flow/tokens.py",
             "for_claim(store, member_token=member_token, work_item=work_item)\n                if work_item is not None",
             "for_claim(store, member_token=member_token, work_item=other)\n                if work_item is not None",
         ),
-        ("core/payload_ledger/effects.py", "os.unlink(key, dir_fd=shard_fd)", "os.unlink(key, dir_fd=root_fd)"),
-        ("core/payload_ledger/effects.py", "os.unlink(name, dir_fd=shard_fd)", "os.unlink(key, dir_fd=shard_fd)"),
-        ("core/payload_ledger/effects.py", "os.unlink(expected.name, dir_fd=shard_fd)", "os.unlink(expected.name, dir_fd=root_fd)"),
-        (
-            "core/payload_ledger/effects.py",
-            "self._confirm_active(self._scope, permit, for_dispatch=True)",
-            "self._confirm_active(self._scope, permit, for_dispatch=False)",
-        ),
+        ("core/payload_ledger/admission.py", "write_uses_on(conn, facts, new_run=True)", "write_uses_on(other, facts, new_run=True)"),
+        ("core/payload_ledger/grants.py", "write_uses_on(conn, expected)", "write_uses_on(other, expected)"),
+        ("core/payload_ledger/plugin_access.py", "declared=declared, row_ids=self._row_ids", "declared=True, row_ids=self._row_ids"),
+        ("core/payload_ledger/inspection.py", "run_id=self.run_id", "run_id=other"),
         ("core/payload_ledger/files.py", "src_dir_fd=shard_fd, dst_dir_fd=shard_fd", "src_dir_fd=shard_fd, dst_dir_fd=root_fd"),
         ("web/app.py", "provision_share_root(db, parent)", "provision_share_root(db, other)"),
         ("web/app.py", "grants=share_grants,", "grants=other.share_grants,"),
@@ -839,16 +552,21 @@ def test_payload_operand_change(path: str, before: str, after: str) -> None:
 @pytest.mark.parametrize(
     ("path", "scope", "kind", "expression"),
     [
-        ("core/payload_store.py", "FilesystemPayloadStore.delete", "filesystem", "os.unlink(path.name, dir_fd=dir_fd)"),
+        (
+            "core/payload_store.py",
+            "FilesystemPayloadStore.store",
+            "filesystem",
+            "os.replace(temp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)",
+        ),
         (
             "core/landscape/data_flow/tokens.py",
             "RowTokenRepository.expand_token",
             "route",
             "for_claim(store, member_token=member_token, work_item=work_item)",
         ),
-        ("core/payload_ledger/effects.py", "PayloadIssuer.dispatch", "filesystem", "os.unlink(key, dir_fd=shard_fd)"),
-        ("core/payload_ledger/effects.py", "cleanup_temp", "filesystem", "os.unlink(name, dir_fd=shard_fd)"),
-        ("core/payload_ledger/effects.py", "cleanup_orphan_temp", "filesystem", "os.unlink(expected.name, dir_fd=shard_fd)"),
+        ("core/payload_ledger/admission.py", "_check_header", "route", "write_uses_on(conn, facts, new_run=True)"),
+        ("core/payload_ledger/grants.py", "ShareGrants._decide_import", "route", "write_uses_on(conn, expected)"),
+        ("core/payload_ledger/store.py", "LedgerStore.register.save", "route", "write_uses_on(conn, facts)"),
         ("web/readiness.py", "_probe_directory", "filesystem", "tempfile.mkstemp(prefix='.readiness-probe-', dir=directory)"),
         ("cli.py", "abandon", "argument", "ready_binding[1] = settings_config.payload_store"),
         (

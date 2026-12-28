@@ -9,7 +9,7 @@ from elspeth.core.payload_ledger.activation import ActivationError, ActivationTa
 from elspeth.web.config import WebSettings, settings_from_env
 from elspeth.web.enroll import enroll
 from elspeth.web.local_store_admission import admit_local_stores
-from tests.unit.core.payload_ledger.test_activation import _preserve_sidecars
+from tests.fixtures.payload_restore import _preserve_sidecars
 from tests.unit.web import test_enroll
 
 profile = test_enroll.settings
@@ -71,5 +71,6 @@ def test_web_restore_interrupted_after_each_replacement(
     with successor.launch() as active:
         active.require_web(profile.get_session_db_url(), profile.data_dir, local_auth=True)
         active.verify_existing(landscape_url=profile.get_landscape_url())
+        test_enroll.check_empty_pair(profile, successor)
         admit_local_stores(profile, require_current=True)
         assert (profile.data_dir / "blobs" / "marker").read_bytes() == b"incoming"

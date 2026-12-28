@@ -277,8 +277,6 @@ files:
     dict[str, Any]: 2
   src/elspeth/core/payload_ledger/dependencies.py:
     Mapping[str, object]: 6
-  src/elspeth/core/payload_ledger/inline.py:
-    mapping[str, wider Any]: 1
   src/elspeth/core/quarantine_storable.py:
     dict[str, object]: 1
   src/elspeth/core/schema_shape.py:
@@ -1188,5 +1186,5 @@ totals:
   dict[str, Any]: 789
   dict[str, object]: 387
   mapping[str, JsonValue]: 209
-  mapping[str, wider Any]: 18
-  soft: 2216
+  mapping[str, wider Any]: 17
+  soft: 2215

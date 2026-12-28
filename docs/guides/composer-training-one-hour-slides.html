@@ -557,7 +557,7 @@ Keep the same routing.</pre>
   <ul>
     <li>Clear the cards → <code>Validation: Passed</code> → <code>Run pipeline</code></li>
     <li>Run tab: LLM calls appear in the accounting; outputs now carry <code>llm_category</code></li>
-    <li>Every LLM call's request and response is recorded (hashed, payload stored) — that is what makes the run <strong>replayable</strong></li>
+    <li><strong>Replay</strong> of a successful LLM call needs the recorded request and response. A hash alone cannot reproduce the response.</li>
   </ul>
   <div class="spacer"></div>
   <div class="alert warn">Run disclosure: "This run leaves the composer and uses your stored credentials" — read it before confirming.</div>
@@ -706,13 +706,12 @@ Keep the same routing.</pre>
     <li>Run accounting closes the books: every row reached exactly one terminal outcome, or the run says so (<code>Audit closure</code>)</li>
     <li>Deeper questions live outside the browser: <code>elspeth explain --run latest --row 2</code> — the lineage tree for Bob's $1500</li>
   </ul>
-  <div class="cols w3" style="flex:0 0 auto;margin:14px 0">
+  <div class="cols" style="flex:0 0 auto;margin:14px 0">
     <div class="card"><h3 style="color:var(--color-success)">FULL</h3><p class="mini">Deterministic. Re-run and get identical results.</p></div>
     <div class="card" style="border-color:var(--c-source)"><h3 style="color:var(--c-source)">REPLAY</h3><p class="mini">Any LLM step. Replay from recorded responses. <strong>Yours, by construction.</strong></p></div>
-    <div class="card"><h3 style="color:var(--color-warning)">ATTRIBUTABLE ONLY</h3><p class="mini">Payloads purged. Hashes survive; the content does not.</p></div>
   </div>
-  <div class="quote" style="font-size:18px">Hashes survive payload deletion.<span class="cite">docs/release/guarantees.md §1.4</span></div>
-  <aside class="notes"><p>Be honest about the boundary: the web UI shows accounting, artefacts and fork/expand lineage frames; the full per-row lineage explorer is the CLI / MCP surface. The three grades are the runs table's reproducibility_grade.</p></aside>
+  <div class="quote" style="font-size:18px">A missing file leaves its recorded hash available.<span class="cite">docs/release/guarantees.md §1.4</span></div>
+  <aside class="notes"><p>Be honest about the boundary: the web UI shows accounting, artefacts and fork/expand lineage frames; the full per-row lineage explorer is the CLI / MCP surface. The two grades are the runs table's reproducibility_grade.</p></aside>
 </section>
 
 <!-- ═══════════════════════════ SEGMENT 8 — Getting work out (53–58) ════ -->

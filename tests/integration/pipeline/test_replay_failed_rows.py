@@ -31,10 +31,13 @@ type Answer = str | OSError
 type Names = dict[str, Answer | list[Answer]]
 
 
-def _dns(names: Names) -> AbstractContextManager[Any]:
+def _dns(names: Names, *, database_host: str | None = None) -> AbstractContextManager[Any]:
     turns = {host: iter(answer) for host, answer in names.items() if isinstance(answer, list)}
+    getaddrinfo = socket.getaddrinfo
 
-    def resolve(host: str, port: int | None, *_args: object, **_kwargs: object) -> list[tuple[object, ...]]:
+    def resolve(host: str, port: int | None, *args: Any, **kwargs: Any) -> list[tuple[object, ...]]:
+        if database_host is not None and host == database_host and host not in names:
+            return list(getaddrinfo(host, port, *args, **kwargs))
         answer = next(turns[host]) if host in turns else names[host]
         if isinstance(answer, OSError):
             raise answer

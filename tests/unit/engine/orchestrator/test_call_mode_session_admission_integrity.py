@@ -106,7 +106,7 @@ def test_preflight_refuses_incomplete_request_without_lookup_or_verdict(state: C
     assert factory.execution.get_call_request_data.return_value is missing
 
 
-@pytest.mark.parametrize("state", [CallDataState.PURGED, CallDataState.HASH_ONLY, CallDataState.CALL_NOT_FOUND])
+@pytest.mark.parametrize("state", [CallDataState.MISSING, CallDataState.HASH_ONLY, CallDataState.CALL_NOT_FOUND])
 def test_error_archive_requires_retained_response_or_genuine_absence(state: CallDataState) -> None:
     factory, call = _archive(status=CallStatus.ERROR, error_json=canonical_json(_ERROR))
     missing = CallDataResult(state=state, data=None)
@@ -197,7 +197,7 @@ def test_replay_rechecks_response_retention_without_consuming_refused_call(statu
     factory, call = _archive(status=status, error_json=canonical_json(_ERROR) if status is CallStatus.ERROR else None)
     session = _session(factory)
     retained = factory.execution.get_call_response_data.return_value
-    factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.PURGED, data=None)
+    factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.MISSING, data=None)
     with pytest.raises(AuditIntegrityError, match="retained response"):
         _replay(session)
     with pytest.raises(AuditIntegrityError, match="unconsumed"):
@@ -383,14 +383,14 @@ def test_verify_refuses_source_changed_after_admission_without_persisting_verdic
         session.assert_complete()
 
 
-@pytest.mark.parametrize("drift", ["none", "status", "error", "purged-response"])
+@pytest.mark.parametrize("drift", ["none", "status", "error", "missing-response"])
 def test_error_verification_distinguishes_exact_failure_from_live_drift(drift: str) -> None:
     factory, call = _archive(status=CallStatus.ERROR, error_json=canonical_json(_ERROR))
     factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.NEVER_STORED, data=None)
     session = _session(factory, RunMode.VERIFY)
     assert _admit(session) == call.call_id
-    if drift == "purged-response":
-        factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.PURGED, data=None)
+    if drift == "missing-response":
+        factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.MISSING, data=None)
     live_status = CallStatus.SUCCESS if drift == "status" else CallStatus.ERROR
     live_error = {**_ERROR, "message": "different failure"} if drift == "error" else _ERROR
     decision = _verify(session, status=live_status, response=None, error=live_error)
@@ -399,10 +399,10 @@ def test_error_verification_distinguishes_exact_failure_from_live_drift(drift: s
         expected = {"status": {"source": "error", "current": "success"}}
     elif drift == "error":
         expected = {"error_hash": {"source": stable_hash(_ERROR), "current": stable_hash(live_error)}}
-    elif drift == "purged-response":
-        expected = {"source_response": "purged"}
+    elif drift == "missing-response":
+        expected = {"source_response": "missing"}
     assert decision.differences == expected
-    assert decision.is_match is (True if drift == "none" else None if drift == "purged-response" else False)
+    assert decision.is_match is (True if drift == "none" else None if drift == "missing-response" else False)
     recorded = factory.execution.record_verification_decision.call_args.kwargs
     assert recorded["source_call_id"] == call.call_id
     assert recorded["is_match"] is decision.is_match
@@ -442,7 +442,7 @@ def test_nested_transport_preflight_refuses_ambiguous_or_out_of_order_attempts(c
     factory.execution.record_verification_decision.assert_not_called()
 
 
-@pytest.mark.parametrize("changed", ["purged", "divergent"])
+@pytest.mark.parametrize("changed", ["missing", "divergent"])
 def test_nested_transport_preflight_rechecks_retained_request(changed: str) -> None:
     factory, call = _archive()
     session = _session(factory, RunMode.VERIFY)
@@ -453,8 +453,8 @@ def test_nested_transport_preflight_rechecks_retained_request(changed: str) -> N
         == call.call_id
     )
     factory.execution.get_call_request_data.return_value = (
-        CallDataResult(state=CallDataState.PURGED, data=None)
-        if changed == "purged"
+        CallDataResult(state=CallDataState.MISSING, data=None)
+        if changed == "missing"
         else CallDataResult(state=CallDataState.AVAILABLE, data={**_REQUEST, "url": "https://different.example/"})
     )
     with pytest.raises(AuditIntegrityError, match=r"unavailable|disagrees"):
@@ -472,7 +472,7 @@ def test_archived_request_refuses_disappearing_call_or_payload(missing: str) -> 
     if missing == "call":
         factory.execution.find_call_for_current_parent.return_value = None
     else:
-        factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.PURGED, data=None)
+        factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.MISSING, data=None)
     with pytest.raises(AuditIntegrityError, match=r"missing|unavailable"):
         session.archived_call_request(
             call_type=CallType.HTTP, current_state_id="current-state", current_operation_id=None, current_call_index=0

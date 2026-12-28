@@ -1,9 +1,9 @@
-"""A disposable, enrolled Landscape and payload root for public retention tests."""
+"""A disposable, enrolled Landscape and payload root for restore and file tests."""
 
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
 
 from elspeth.contracts import Determinism, NodeType, ReproducibilityGrade, RunStatus, TerminalOutcome, TerminalPath
@@ -12,18 +12,13 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
-from elspeth.core.landscape.schema import runs_table
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.discovery import PurgeProjection
-from elspeth.core.payload_ledger.executor import PurgePass
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.core.retention.purge import PurgeManager
 from tests.fixtures.landscape import make_factory
 from tests.fixtures.run_payload_admission import active_run_payload
 
@@ -87,33 +82,16 @@ class RetentionLandscape:
         )
         return RetentionRun(store, factory, leader)
 
-    def preview(self, days: int) -> PurgeProjection:
-        # End the simulated service, including pooled connections. Keep the
-        # engine object so existing test writers can reconnect after restart.
-        self.db.engine.dispose()
-        self.clients.close()
-        try:
-            with (
-                self.target.launch(inspect_only=True) as active,
-                LandscapeDB.from_url(self.db.connection_string, read_only=True, create_tables=False) as inspection,
-            ):
-                return PurgeManager(inspection, self.store).preview(active=active, retention_days=days)
-        finally:
-            self.clients.enter_context(self.target.launch())
-
-    def purge(self, days: int) -> PurgePass:
-        return PurgeManager(self.db, self.store).purge_payloads(target=self.target, retention_days=days, actor_id="retention-test")
-
-    def age(self, run_id: str, elapsed: timedelta) -> None:
-        """Backdate only a completed fixture. Purge itself always uses the database clock."""
-        with self.db.write_connection() as conn:
-            completed = read_landscape_decision_time(conn) - elapsed
-            result = conn.execute(
-                runs_table.update()
-                .where(runs_table.c.run_id == run_id, runs_table.c.completed_at.is_not(None))
-                .values(started_at=completed - timedelta(seconds=1), completed_at=completed)
-            )
-            assert result.rowcount == 1
+    def damage_file(self, digest: str, *, replacement: bytes | None = None) -> Path:
+        """Remove or alter only a known file in this disposable deployment."""
+        assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+        path = self.store.base_path / digest[:2] / digest
+        assert sha256(path.read_bytes()).hexdigest() == digest
+        if replacement is None:
+            path.unlink()
+        else:
+            path.write_bytes(replacement)
+        return path
 
 
 @contextmanager

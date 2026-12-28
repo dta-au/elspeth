@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import pytest
 
-from elspeth.contracts.payload_identity import HolderKey, PayloadHolderKind, ShareGrant
+from elspeth.contracts.payload_identity import ShareGrant
 from elspeth.web.shareable_reviews.signer import (
     InvalidToken,
     ShareTokenPayload,
@@ -26,13 +26,13 @@ from elspeth.web.shareable_reviews.signer import (
 
 
 def _grant(expires_at: datetime) -> ShareGrant:
-    return ShareGrant("shares", HolderKey(PayloadHolderKind.SHARE, str(uuid4()), 1), "inspect", "ab" * 32, expires_at)
+    return ShareGrant("shares", str(uuid4()), "inspect", "ab" * 32, expires_at)
 
 
 def _make_payload() -> ShareTokenPayload:
     now = datetime.now(UTC)
     return ShareTokenPayload(
-        version=2,
+        version=3,
         grant=_grant(now + timedelta(days=7)),
         session_id=uuid4(),
         state_id=uuid4(),
@@ -55,25 +55,31 @@ def test_round_trip() -> None:
 def test_shorter_token_retains_the_exact_grant_and_original_expiry() -> None:
     signer = ShareTokenSigner(b"k" * 32)
     original = _make_payload()
-    grant = replace(original.grant, holder=replace(original.grant.holder, generation=3), scope="import")
+    grant = replace(original.grant, scope="import")
     shorter = replace(original, grant=grant, expires_at=original.created_at + timedelta(hours=1))
     decoded = signer.verify(signer.sign(shorter))
     assert decoded.grant == grant
     assert decoded.expires_at < decoded.grant.expires_at
 
 
-@pytest.mark.parametrize("defect", ["scope", "namespace", "digest", "extension", "interval", "naive"])
+@pytest.mark.parametrize("defect", ["scope", "grant_id", "namespace", "digest", "extension", "interval", "naive"])
 def test_inconsistent_grant_envelope_is_refused(defect: str) -> None:
     signer = ShareTokenSigner(b"k" * 32)
     original = _make_payload()
-    malformed = {
-        "scope": replace(original, grant=replace(original.grant, scope="unknown")),
-        "namespace": replace(original, grant=replace(original.grant, namespace="parent")),
-        "digest": replace(original, payload_digest="sha256:" + "01" * 32),
-        "extension": replace(original, expires_at=original.grant.expires_at + timedelta(seconds=1)),
-        "interval": replace(original, created_at=original.expires_at),
-        "naive": replace(original, expires_at=original.expires_at.replace(tzinfo=None)),
-    }[defect]
+    if defect in ("scope", "grant_id"):
+        object.__setattr__(original.grant, defect, "unknown" if defect == "scope" else "")
+        malformed = original
+    elif defect == "namespace":
+        malformed = replace(original, grant=replace(original.grant, namespace="parent"))
+    elif defect == "digest":
+        malformed = replace(original, payload_digest="sha256:" + "01" * 32)
+    elif defect == "extension":
+        malformed = replace(original, expires_at=original.grant.expires_at + timedelta(seconds=1))
+    elif defect == "interval":
+        malformed = replace(original, created_at=original.expires_at)
+    else:
+        assert defect == "naive"
+        malformed = replace(original, expires_at=original.expires_at.replace(tzinfo=None))
     with pytest.raises(InvalidToken):
         signer.verify(signer.sign(malformed))
 
@@ -141,7 +147,7 @@ def test_expired_token_rejected() -> None:
     signer = ShareTokenSigner(b"k" * 32)
     now = datetime.now(UTC)
     expired = ShareTokenPayload(
-        version=2,
+        version=3,
         grant=_grant(now - timedelta(seconds=1)),
         session_id=uuid4(),
         state_id=uuid4(),
@@ -233,23 +239,9 @@ def test_malformed_base64_rejected() -> None:
         signer.verify("!!!not-base64!!!")
 
 
-@pytest.mark.parametrize("version", [1, 99])
+@pytest.mark.parametrize("version", [1, 2, 99])
 def test_payload_with_unknown_version_rejected(version: int) -> None:
-    """A signed payload with a future version must reject (defense against
-    forward-compat bypass attempts)."""
     signer = ShareTokenSigner(b"k" * 32)
-    now = datetime.now(UTC)
-    p = ShareTokenPayload(
-        version=version,
-        grant=_grant(now + timedelta(days=7)),
-        session_id=uuid4(),
-        state_id=uuid4(),
-        created_at=now,
-        expires_at=now + timedelta(days=7),
-        nonce_hex="ff" * 16,
-        payload_digest="sha256:" + ("ab" * 32),
-        created_by_user_id="user-1",
-    )
-    token = signer.sign(p)
+    token = signer.sign(replace(_make_payload(), version=version))
     with pytest.raises(InvalidToken, match="unsupported version"):
         signer.verify(token)

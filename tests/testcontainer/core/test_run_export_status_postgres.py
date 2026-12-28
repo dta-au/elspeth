@@ -22,6 +22,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.database import LandscapeDB
@@ -72,6 +73,7 @@ def test_admission_waiting_for_seat_reads_committed_run_status(
                     started_at=datetime.now(UTC),
                     config_hash=fake_sha256("config"),
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="failed" if transition == "resume-before-export" else "running",

@@ -13,16 +13,17 @@ from elspeth.contracts import Determinism, Operation, OperationType
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
+from elspeth.contracts.payload_dependencies import DependencyManifest
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore, PayloadStore
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _validate_node_determinism_values
+from elspeth.core.landscape.reproducibility import _validate_node_determinism_values
 from elspeth.core.landscape.schema import nodes_table, operations_table, runs_table
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger.publication import SourceLoadDeclaration
-from elspeth.core.payload_ledger.published import hold_published
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.row_references import Uses, prepare_uses, require_direct_on, settle_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import recorded_on, site_prefix, site_uses
 
 SOURCE_SNAPSHOT_VERSION = 3
 
@@ -77,7 +78,10 @@ class OperationPayload:
     mode: PayloadRunMode
     determinism: Determinism
     plugin_name: str
-    publication: RunPayloadPublication | None
+    store: RunPayloadStore | None
+    prefix: str
+    uses: Uses
+    prior: Uses
 
     def _record_on(self, conn: Connection, operation: Operation) -> Row[Any] | None:
         """Match the entire operation and the grade basis in the same read."""
@@ -101,28 +105,25 @@ class OperationPayload:
         row = self._record_on(conn, operation)
         if row is None:
             raise AuditIntegrityError("Operation row differs from its prepared payload or ownership")
-        if self.publication is not None:
-            self.publication.publish_on(conn)
+        if self.store is not None:
+            settle_on(conn, self.store, {self.prefix: self.prior}, prior=True)
+            settle_on(conn, self.store, {self.prefix: self.prior + self.uses}, prior=False)
         return row
 
     def matches_on(self, conn: Connection, operation: Operation) -> bool:
-        return self._record_on(conn, operation) is not None and (self.publication is None or self.publication.matches_on(conn))
-
-
-def _begin_identity(operation_id: str) -> tuple[str, str]:
-    return stable_hash(("operations", operation_id, "begin")), f"begin:{operation_id}"
+        if self._record_on(conn, operation) is None:
+            return False
+        if self.store is None:
+            return True
+        settle_on(conn, self.store, {self.prefix: self.prior + self.uses}, prior=True)
+        return recorded_on(conn, self.uses) == set(self.uses)
 
 
 def hold_operation_input(store: RunPayloadStore, *, operation_id: str, ref: str) -> None:
-    """Hold this RUN's own recorded operation input before a read."""
-    hold_published(
-        store,
-        owner_table="operations",
-        owner_key=operation_id,
-        field_name="input_data_ref",
-        ref=ref,
-        identities=(_begin_identity(operation_id),),
-    )
+    """Check the original operation's input before hydration."""
+    prefix = site_prefix(run_id=store.run_id, table="operations", durable_key=operation_id)
+    with store.db.read_only_connection() as conn:
+        require_direct_on(conn, store, prefix, "input_data_ref", ref)
 
 
 def _require_non_snapshot(store: RunPayloadStore, input_ref: str) -> None:
@@ -155,7 +156,10 @@ def prepare_operation_payload(
     require_no_active_transaction(db.engine)
     with db.read_only_connection() as conn:
         mode, determinism, plugin_name = _owner_on(conn, token.run_id, node_id)
-    fields: list[PayloadAssociation] = []
+    fields: list[tuple[str, str]] = []
+    dependencies = DependencyManifest()
+    prefix = site_prefix(run_id=token.run_id, table="operations", durable_key=operation_id)
+    owner = store
     if mode is PayloadRunMode.RUNNABLE:
         if not isinstance(store, RunPayloadStore) or store.db is not db or store.authority.token != token:
             raise AuditIntegrityError("A RUNNABLE operation requires its leader's bound payload store")
@@ -163,7 +167,7 @@ def prepare_operation_payload(
             if opened.input_data_ref != opened.input_data_hash or opened.output_data_ref is not None or opened.output_data_hash is not None:
                 raise AuditIntegrityError("Invalid payload bindings on the open operation")
             store = store.for_operation(operation_id)
-        elif operation_type == "source_load" and plugin_name == "blob_rows":
+        if operation_type == "source_load" and plugin_name == "blob_rows":
             # The plugin checks the entire configured list before the first
             # row, including for local execution with no staged Web copies.
             if store.dependencies is None:
@@ -171,7 +175,6 @@ def prepare_operation_payload(
             dependencies = store.dependencies.source_dependencies(node_id).require_runnable()
             if not dependencies.entries:
                 raise AuditIntegrityError("Missing blob_rows descriptor dependencies")
-            fields.extend(PayloadAssociation(entry.location, entry.sha256, True) for entry in dependencies.entries)
     elif store is not None and not isinstance(store, EphemeralPayloadStore):
         raise AuditIntegrityError("An audit-only operation cannot use a durable payload store")
 
@@ -183,39 +186,26 @@ def prepare_operation_payload(
         if source:
             child = _source_output_child(content, digest)
         if store is not None:
-            ref = store.store(content)
+            ref = digest if isinstance(store, RunPayloadStore) else store.store(content)
             if ref != digest:
                 raise AuditIntegrityError("Operation payload store returned a different content hash")
-    if not isinstance(store, RunPayloadStore) or (ref is None and not source and not fields):
-        return OperationPayload(ref, digest, mode, determinism, plugin_name, None)
+    if not isinstance(store, RunPayloadStore):
+        return OperationPayload(ref, digest, mode, determinism, plugin_name, None, prefix, (), ())
 
-    # The D19 grade query includes hashed operation fields on replay-only
-    # nodes. The embedded child itself is used only by finite-source resume.
-    critical = determinism in _REPLAY_ONLY_DETERMINISM
-    if ref is not None:
-        fields.append(PayloadAssociation("input_data_ref" if opened is None else "output_data_ref", ref, critical))
-    declaration = None
-    classification_input = None
-    if source and opened is not None:
+    prior: Uses = ()
+    if opened is not None:
+        inputs = () if opened.input_data_ref is None else (("input_data_ref", opened.input_data_ref),)
+        prior = site_uses(namespace=store.binding.namespace, run_id=store.run_id, prefix=prefix, direct=inputs, manifest=dependencies)
+        with db.read_only_connection() as conn:
+            settle_on(conn, store, {prefix: prior}, prior=True)
+        dependencies = DependencyManifest()
         if child is not None:
-            fields.append(PayloadAssociation("source_snapshot_ref", child, False))
-        elif ref is not None:
-            classification_input = opened.input_data_ref
-            if classification_input is not None:
-                fields.append(PayloadAssociation("input_data_ref", classification_input, critical))
-        declaration = SourceLoadDeclaration(ref, snapshot_child_sha256=child, classification_input_sha256=classification_input)
-
-    publication_id, publication_operation = (
-        _begin_identity(operation_id) if opened is None else (stable_hash(("operations", operation_id, "complete")), operation_id)
-    )
-    publication = store.prepare(
-        tuple(fields),
-        operation_id=publication_operation,
-        publication_id=publication_id,
-        owner_table="operations",
-        owner_key=operation_id,
-        source_load=declaration,
-    )
-    if classification_input is not None:
-        _require_non_snapshot(store, classification_input)
-    return OperationPayload(ref, digest, mode, determinism, plugin_name, publication)
+            fields.append(("source_snapshot_ref", child))
+        elif source and ref is not None and opened.input_data_ref is not None:
+            _require_non_snapshot(store, opened.input_data_ref)
+    if ref is not None:
+        fields.append(("input_data_ref" if opened is None else "output_data_ref", ref))
+    fresh = {ref: content} if ref is not None and content is not None else None
+    uses = prepare_uses(store, prefix, direct=tuple(fields), manifest=dependencies, content=fresh)
+    assert isinstance(owner, RunPayloadStore)
+    return OperationPayload(ref, digest, mode, determinism, plugin_name, owner, prefix, uses, prior)

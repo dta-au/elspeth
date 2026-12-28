@@ -34,7 +34,7 @@ from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.landscape.schema import node_states_table, runs_table, token_outcomes_table, tokens_table
 from elspeth.core.landscape.schema import token_work_items_table as work_items
 from elspeth.core.payload_ledger import runtime
-from elspeth.core.payload_ledger.store import LedgerStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline import test_run_waits_for_held_locks as waits
@@ -117,7 +117,7 @@ class Stopped:
 
     def __call__(self, step: str, then: Callable[[], None]) -> GracefulShutdownError:
         """Take the lock in the second row's work, just before the next payload step or record, and call ``then``."""
-        process, acquire = ValueTransform.process, LedgerStore.acquire_many
+        process, acquire = ValueTransform.process, RunPayloadStore.verify
 
         def second(transform: ValueTransform, row: Any, ctx: Any) -> Any:
             self._before -= 1
@@ -128,15 +128,15 @@ class Stopped:
                     self._armed = True
             return process(transform, row, ctx)
 
-        def acquiring(store: LedgerStore, **request: Any) -> Any:
+        def acquiring(store: RunPayloadStore, *args: Any, **request: Any) -> Any:
             if self._armed:
                 self._armed = False
                 self._reached(then)
-            return acquire(store, **request)
+            return acquire(store, *args, **request)
 
         with self._patch.context() as patch:
             patch.setattr(ValueTransform, "process", second)
-            patch.setattr(LedgerStore, "acquire_many", acquiring)
+            patch.setattr(RunPayloadStore, "verify", acquiring)
             patch.setattr(self._env["orchestrator"], *self._entry)
             with pytest.raises(GracefulShutdownError) as stopped:
                 self._execute(self._env)
@@ -373,9 +373,9 @@ import sys, time
 from pathlib import Path
 
 from elspeth.cli import app
-from elspeth.core.payload_ledger import inline
+from elspeth.core.payload_ledger import files
 
-folder, stage, begun = Path(sys.argv[1]), inline.stage, 0
+folder, stage, begun = Path(sys.argv[1]), files.install, 0
 
 
 def staged(*args, **kwargs):
@@ -389,7 +389,7 @@ def staged(*args, **kwargs):
     return result
 
 
-inline.stage = staged
+files.install = staged
 sys.argv = ["elspeth", "run", "--settings", str(folder / "settings.yaml"), "--execute"]
 app()
 """

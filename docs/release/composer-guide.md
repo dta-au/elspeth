@@ -99,7 +99,7 @@ safe to move forward?"
 | Validation | Whether the current YAML shape passes runtime-oriented validation. |
 | Plugin trust | Whether the chosen plugins fit the expected trust and capability model. |
 | Provenance | Whether source and composition evidence can be traced. |
-| Retention | Explains that Web schedules no cleanup. Operators can [purge eligible local payloads](../runbooks/database-maintenance.md#payload-retention) on enrolled deployments. |
+| Retention | Reports that [payload cleanup](../runbooks/database-maintenance.md#payload-retention) is unavailable in this build. |
 | LLM interpretations | Whether subjective LLM interpretation points have been reviewed or opted out. |
 | Secrets | Whether credentials are referenced safely and resolvably. |
 

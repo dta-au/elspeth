@@ -45,7 +45,7 @@ from elspeth.contracts.blobs_inline import ContentEncoding
 from elspeth.contracts.composer_effect_receipts import SnapshotImport
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.payload_identity import PayloadPinError
+from elspeth.contracts.payload_identity import PayloadGrantError
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_ledger.files import MissingPayloadError
@@ -420,7 +420,7 @@ async def _prepare(
     settings: WebSettings,
     session_service: SessionServiceProtocol,
 ) -> ImportRecord:
-    """Commit the exact transfer decision while the original grant is held."""
+    """Commit the exact transfer decision under the original grant."""
     async with service.hold_snapshot(token=token) as (payload, snapshot, held):
         # Reject an unreadable graph before allocating durable storage.
         await run_pinned_worker(_plan_seed, snapshot, repository.engine.dialect)
@@ -433,7 +433,7 @@ async def _prepare(
         await run_pinned_worker(repository.discard_unclaimed, limit=_CLEANUP_PAGE, idle_seconds=_ORPHAN_AFTER_SECONDS)
         manifest = CopyManifest(
             key,
-            held.pin_id,
+            held.import_id,
             uuid4(),
             payload.grant,
             payload.session_id,
@@ -586,5 +586,5 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         raise HTTPException(status_code=410, detail="The shared import is no longer available") from None
     except ImportCapacityExceeded:
         raise HTTPException(status_code=413, detail="Outstanding shared imports exceed this account's private copy limit") from None
-    except (ImportConflict, PayloadPinError):
+    except (ImportConflict, PayloadGrantError):
         raise HTTPException(status_code=409, detail="The shared import conflicts with another request or is still pending") from None

@@ -480,7 +480,20 @@ def test_nested_fork_effect_records_the_closing_group_not_the_enclosing_one() ->
     )
     assert residual is not None
     assert residual.result_token_id == merged.token_id
+    # The merged token belongs to the still-open outer group.
     assert (
+        reads.get_committed_coalesce_residual(
+            setup.run_id,
+            coalesce_node_id=_COALESCE_NODE_ID,
+            coalesce_name="merge",
+            group_id="g-outer",
+            blocked_token_ids=(merged.token_id,),
+        )
+        is None
+    )
+    # Inner parents already have coalesced outcomes. Pairing them with the
+    # outer group would leave those outcomes without their matching receipt.
+    with pytest.raises(AuditIntegrityError, match="Coalesced parent lacks a completed effect receipt"):
         reads.get_committed_coalesce_residual(
             setup.run_id,
             coalesce_node_id=_COALESCE_NODE_ID,
@@ -488,5 +501,3 @@ def test_nested_fork_effect_records_the_closing_group_not_the_enclosing_one() ->
             group_id="g-outer",
             blocked_token_ids=tuple(ref.token_id for ref in refs),
         )
-        is None
-    )

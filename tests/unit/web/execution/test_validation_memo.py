@@ -110,10 +110,6 @@ class _Inventory:
         return []
 
 
-class _RetentionSettings:
-    payload_store_retention_days = 90
-
-
 def _state(tmp_path: Path, session_id: UUID, *, name: str = "memo") -> CompositionState:
     blobs_dir = tmp_path / "blobs" / str(session_id)
     outputs_dir = tmp_path / "outputs" / str(session_id)
@@ -186,7 +182,6 @@ def _readiness(service: ExecutionServiceImpl, state: CompositionState) -> Readin
         execution_service=service,
         session_service=cast(Any, _ReadinessSessionService()),
         scoped_secret_resolver=cast(Any, _Inventory()),
-        settings=cast(Any, _RetentionSettings()),
         state_from_record=lambda _record: state,
     )
 

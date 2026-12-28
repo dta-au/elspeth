@@ -1441,7 +1441,7 @@ class RowLineage:
     Used by LineageResult.source_row for complete explain output.
 
     Supports graceful payload degradation - hash always preserved,
-    actual data may be unavailable after retention purge.
+    actual data may be unavailable if the file is missing.
     """
 
     # From Row (DB record fields)
@@ -1453,7 +1453,7 @@ class RowLineage:
     created_at: datetime
 
     # Resolved payload (from PayloadStore)
-    source_data: Mapping[str, object] | None  # None if purged
+    source_data: Mapping[str, object] | None  # None if unavailable
     payload_available: bool
     # Mandatory source-scoped identity (G22 fabrication ban): the rows table
     # declares both NOT NULL and they anchor the (run_id, source_node_id,

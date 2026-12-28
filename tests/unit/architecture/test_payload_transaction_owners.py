@@ -8,7 +8,6 @@ from collections.abc import Sequence
 
 import pytest
 
-from tests.unit.architecture import _payload_transaction_owners as owners
 from tests.unit.architecture import test_web_landscape_mutation_fencing as gate
 from tests.unit.architecture._payload_transaction_owners import (
     _phase_owner,
@@ -35,13 +34,11 @@ def test_ledger_ownership_covers_writers_and_relays_only(graph: _Graph) -> None:
         (s.path, s.symbol) for s in dml if s.path.startswith(_P) and s.table in gate._PAYLOAD_LEDGER_TABLES
     } - gate._PAYLOAD_PROVISIONING_WRITERS
     assert writers and writers <= proven, ledger_ownership_problems(units, dml)
-    assert (_P + "closure.py", "_discover") in proven
-    assert (_P + "publication.py", "store_staged_rows_on") in proven
-    assert (_P + "publication.py", "publish_staging_on") not in proven
-    assert (_P + "inline.py", "_register_on") in proven
-    assert (_P + "inline.py", "_settle") not in proven
-    assert (_P + "retirement.py", "_mark") not in proven
-    assert (_P + "store.py", "LedgerStore._claim") not in proven
+    assert (_P + "row_references.py", "settle_on") in proven
+    assert (_P + "store.py", "LedgerStore.register.save") in proven
+    assert (_P + "store.py", "LedgerStore.record_file_failure.save") in proven
+    assert (_P + "store.py", "LedgerStore.settle") not in proven
+    assert (_P + "grants.py", "ShareGrants._transaction") not in proven
     assert not proven & gate._PAYLOAD_PROVISIONING_WRITERS
     assert all(path.startswith(_P) for path, _ in proven)
 
@@ -53,135 +50,76 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
     return tuple(changed if u is original else u for u in units)
 
 
+def test_file_event_requires_authority_before_save(graph: _Graph) -> None:
+    units, dml = graph
+    changed = _change(units, _P + "store.py", "self._authorize(conn)\n            return save(conn)", "return save(conn)")
+    assert any("fence must precede the write" in issue for issue in ledger_ownership_problems(changed, dml))
+    violations = gate._transaction_order_violations(changed, dml)
+    assert any(
+        "record_coordination_event subordinate caller" in issue and "LedgerStore.record_file_failure.save" in issue for issue in violations
+    )
+
+
 @pytest.mark.parametrize(
     ("module", "before", "after"),
     [
-        ("seat", "changed = conn.execute(", "changed = other.execute("),
-        ("seat", "while remaining:", "while True:"),
-        ("seat", "_PAGE = 100", "_PAGE = 100000"),
-        ("closure", "or not 1 <= limit <= 100:", "or not 1 <= limit:"),
-        ("closure", "def advance_closure_on(conn: Connection", "def advance_closure_on(other: Connection"),
-        ("cleanup", "reap_on(conn, scope.binding,", "reap_on(other, scope.binding,"),
-        ("cleanup", "before_binding=lock", "before_binding=other"),
-        ("cleanup", "expire_pin_on(conn, scope.binding, pin)", "expire_pin_on(other, scope.binding, pin)"),
-        (
-            "pins",
-            "_renew_live_pin(conn, pin, page=page, contiguous=contiguous)",
-            "_renew_live_pin(other, pin, page=page, contiguous=contiguous)",
-        ),
-        ("store", "renew_staging_on(conn, self.binding, self.authority)", "renew_staging_on(other, self.binding, self.authority)"),
-        ("inheritance", "renew_staging_on(conn, binding, stage)", "renew_staging_on(other, binding, stage)"),
-        ("cleanup", "return min(limit, _PAGE)", "return limit"),
-        ("closure", "_add_member(conn, plan, sha256,", "_add_member(other, plan, sha256,"),
-        ("closure", "from sqlalchemy import ColumnElement, Connection", "from foreign import ColumnElement, Connection"),
-        ("closure", "_add_member(conn, plan, sha256,", "conn = other\n    _add_member(conn, plan, sha256,"),
-        ("closure", "_add_member(conn, plan, sha256,", "with db.write_connection() as other:\n        _add_member(conn, plan, sha256,"),
-        ("attempts", "remaining -= len(ids)", "remaining += len(ids)"),
-        ("attempts", "conn.execute(update.where(", "other.execute(update.where("),
-        ("arbitration", "saved = conn.execute(", "saved = other.execute("),
-        ("store", "partial(self._authorize, admitting=True)", "partial(self._authorize, admitting=False)"),
-        (
-            "store",
-            "partial(scope.transaction, before_binding=self._authorize,",
-            "partial(other.transaction, before_binding=self._authorize,",
-        ),
+        ("uses", "conn.execute(stmt,", "other.execute(stmt,"),
+        ("uses", "conn.execute(uses.insert().returning(uses)", "other.execute(uses.insert().returning(uses)"),
+        ("uses", "conn.execute(uses.insert(),", "other.execute(uses.insert(),"),
+        ("uses", "conn.execute(stmt,", "conn.commit()\n        conn.execute(stmt,"),
+        ("uses", "conn.execute(stmt,", "conn = other\n        conn.execute(stmt,"),
+        ("uses", "conn.execute(stmt,", "with db.write_connection() as other:\n            conn.execute(stmt,"),
+        ("uses", "def write_uses_on(conn: Connection", "def write_uses_on(other: Connection"),
+        ("admission", "write_uses_on(conn, facts, new_run=True)", "write_uses_on(other, facts, new_run=True)"),
+        ("admission", "inherit_on(conn, admission.binding,", "inherit_on(other, admission.binding,"),
+        ("inheritance", "conn.execute(uses.insert()", "other.execute(uses.insert()"),
+        ("member", "existing=True", "existing=False"),
+        ("runtime", "existing=True", "existing=False"),
+        ("row_references", "write_uses_on(conn, facts)", "write_uses_on(other, facts)"),
+        ("row_references", "write_uses_on(conn, facts)", "conn.commit()\n                write_uses_on(conn, facts)"),
+        ("row_references", "if rollback_owner:", "if True:"),
+        ("row_references", "conn.rollback()", "other.rollback()"),
+        ("row_references", "with conn.begin_nested() if", "with other.begin_nested() if"),
         ("store", "from functools import partial", "from foreign import partial"),
         ("store", "from elspeth.core.landscape.run_coordination_repository import", "from foreign import"),
-        (
-            "store",
-            "from elspeth.core.payload_ledger.admission import resolve_run_authority_on",
-            "from foreign import resolve_run_authority_on",
-        ),
-        ("publication", "require_seals_on(conn, binding, authority, seals)", "require_seals_on(other, binding, authority, seals)"),
-        ("attempts", "now = require_authority_on(conn, binding, authority)", "now = require_authority_on(other, binding, authority)"),
-        ("runtime", "publish_receipt_page_on(\n                conn,", "publish_receipt_page_on(\n                other,"),
-        ("landscape/execution/result_payloads", "publish_page_on(conn, evidence)", "publish_page_on(other, evidence)"),
-        ("publication", "require_authority_on(conn, binding, authority)", "require_authority_on(other, binding, authority)"),
-        (
-            "publication",
-            "from elspeth.core.payload_ledger.authority import _require_writer, require_authority_on",
-            "from foreign import _require_writer, require_authority_on",
-        ),
-        (
-            "store",
-            "from elspeth.core.payload_ledger.durability import durable_phase",
-            "from foreign import durable_phase",
-        ),
-        ("store", "return claim_on(conn,", "return claim_on(other,"),
-        ("store", "return claim_on(conn,", "conn.commit()\n            return claim_on(conn,"),
-        ("store", "body=claim,", "body=other,"),
-        ("store", "def claim(conn: Connection)", "def claim(other: Connection)"),
-        ("grants", "confirm=confirm, transaction=self._transaction", "confirm=confirm, transaction=other._transaction"),
-        ("rejections", "partial(_transaction, ledger.db,", "partial(_transaction, other.db,"),
-        ("rejections", "ledger._authorize(conn)", "ledger._authorize(other)"),
-        ("executor", "transaction=self.scope.transaction, confirm=confirm", "transaction=scope.transaction, confirm=confirm"),
-        ("executor", "before_binding=lock_holder", "before_binding=other"),
-        ("executor", "closure.begin_closure_on(conn,", "closure.begin_closure_on(other,"),
-        ("executor", ".limit(joined.batch_limit + 1)", ".limit(joined.batch_limit)"),
-        ("executor", "issuance.close_epoch_on(conn,", "issuance.close_epoch_on(other,"),
-        (
-            "executor",
-            "issuance.transfer_on(conn, self.binding, previous, issuer.epoch, proof=proof)",
-            "issuance.transfer_on(other, self.binding, previous, issuer.epoch, proof=proof)",
-        ),
-        ("executor", "proof = supervisor.proof_for(pending)", "proof = supervisor.proof_for(other)"),
-        ("executor", "if state != PayloadPermitState.ISSUING:", "if state == PayloadPermitState.ISSUING:"),
-        ("executor", "self._quarantine_on(conn, previous.member.work_id)", "self._quarantine_on(other, previous.member.work_id)"),
-        ("executor", "range(self.policy.disposition_attempts):", "range(100000):"),
-        ("executor", "from elspeth.core.landscape.transaction_ownership import", "from foreign import"),
-        (
-            "executor",
-            "with durable_transaction(self.db, transaction=self.scope.transaction, confirm=confirm) as conn:",
-            "with durable_transaction(self.db, transaction=self.scope.transaction, confirm=confirm) as unrelated:",
-        ),
-        ("effects", "issuance.issue_on(conn,", "issuance.issue_on(other,"),
-        ("runtime", "return publish_on(\n            conn,", "return publish_on(\n            other,"),
-        ("runtime", "inline.record_on(conn, decision, () if", "inline.record_on(other, decision, () if"),
-        ("runtime", "inline.record_on(conn, decision, ())", "inline.record_on(other, decision, ())"),
-        ("runtime", "inline.record_on(conn, _decide_page_on(conn, part), ())", "inline.record_on(other, _decide_page_on(conn, part), ())"),
-        ("runtime", "publish_page_on(conn, (self,))", "publish_page_on(other, (self,))"),
-        ("landscape/data_flow/tokens", "rebound.require_prior_on(conn)", "rebound.require_prior_on(other)"),
-        ("landscape/data_flow/tokens", "_require_prior_on(conn, effect_publication,", "_require_prior_on(other, effect_publication,"),
-        ("landscape/execution_repository", "publication.require_prior_on(conn)", "publication.require_prior_on(other)"),
-        ("landscape/scheduler/payloads", "prepared.require_prior_on(conn)", "prepared.require_prior_on(other)"),
-        (
-            "inline",
-            "_register_on(conn, owner.binding, missing, _clock(view), frozenset(view.rows), view.open_installs())",
-            "_register_on(other, owner.binding, missing, _clock(view), frozenset(view.rows), view.open_installs())",
-        ),
-        ("inline", "owner._authorize(conn)", "owner._authorize(other)"),
-        (
-            "inline",
-            "_register_on(conn, decision.binding, decision.staged, decision.now, decision.present, decision.open_installs)",
-            "_register_on(other, decision.binding, decision.staged, decision.now, decision.present, decision.open_installs)",
-        ),
-        ("inline", "write_publications_on(conn, receipts, decision.now)", "write_publications_on(other, receipts, decision.now)"),
-        (
-            "inline",
-            "with conn.begin_nested():\n        _record_on(conn, decision, receipts)",
-            "with other.begin_nested():\n        _record_on(conn, decision, receipts)",
-        ),
-        ("inline", "conn.execute(\n        attempts.insert(),", "other.execute(\n        attempts.insert(),"),
-        ("inline", "durability import POSTGRES_DURABILITY_COLUMNS,", "foreign import POSTGRES_DURABILITY_COLUMNS,"),
-        (
-            "landscape/run_lifecycle_repository",
-            "with admit_run_on(\n                    conn,",
-            "with admit_run_on(\n                    other,",
-        ),
-        ("landscape/data_flow/tokens", "self.publication.publish_on(conn)", "self.publication.publish_on(other)"),
-        ("landscape/scheduler/payloads", "prepared.publish_on(conn)", "prepared.publish_on(other)"),
+        ("store", "from elspeth.core.payload_ledger.durability import durable_phase", "from foreign import durable_phase"),
+        ("store", "write_uses_on(conn, facts)", "write_uses_on(other, facts)"),
+        ("store", "write_uses_on(conn, facts)", "conn.commit()\n            write_uses_on(conn, facts)"),
+        ("store", "def save(conn: Connection)", "def save(other: Connection)"),
+        ("store", "self.settle(save, confirmed,", "self.settle(save, other,"),
+        ("store", "return save(conn)", "return save(other)"),
+        ("store", "return save(conn)", "conn.commit()\n            return save(conn)"),
+        ("store", "partial(_transaction, self.db,", "partial(_transaction, other.db,"),
+        ("store", "body=fenced,", "body=other,"),
+        ("store", "body=fenced,", "body=lambda conn: fenced(conn),"),
+        ("store", "confirm=confirmed,", "confirm=fenced,"),
+        ("store", "with defer_journal_delivery(", "self.later = fenced\n        with defer_journal_delivery("),
+        ("grants", "write_uses_on(conn, facts)", "write_uses_on(other, facts)"),
+        ("grants", "write_uses_on(conn, expected)", "write_uses_on(other, expected)"),
+        ("grants", "with self._decision(confirmed) as conn:", "with self._transaction() as conn:"),
+        ("rejections", "ledger.settle(save, saved)", "ledger.settle(save, other)"),
+        ("rejections", "conn.execute(refusals.insert()", "other.execute(refusals.insert()"),
+        ("landscape/run_lifecycle_repository", "with admit_run_on(conn,", "with admit_run_on(other,"),
+        ("landscape/data_flow/tokens", "_settle_children_on(conn, prepared,", "_settle_children_on(other, prepared,"),
+        ("landscape/execution/result_payloads", "settle_on(conn, self.store, page,", "settle_on(other, self.store, page,"),
+        ("landscape/execution/result_payloads", "tuple(existing), prior=True", "tuple(existing), prior=False"),
+        ("landscape/execution/result_payloads", "publish_on(conn, tuple(existing)", "publish_on(other, tuple(existing)"),
+        ("landscape/scheduler/payloads", "settle_on(conn, self.store, page,", "settle_on(other, self.store, page,"),
         (
             "landscape/scheduler/leases",
-            "scoped.publish_on(conn, prepared, work_item=claimed",
-            "conn = other\n            scoped.publish_on(conn, prepared, work_item=claimed",
+            "scoped.publish_on(conn, prepared,",
+            "conn = other\n                scoped.publish_on(conn, prepared,",
         ),
     ],
 )
 def test_ledger_owner_requires_exact_connection_and_opener(graph: _Graph, module: str, before: str, after: str) -> None:
-    units, dml = graph
+    units, _ = graph
     path = (_L + module.removeprefix("landscape/") if module.startswith("landscape/") else _P + module) + ".py"
-    unexpected = proven_ledger_writers(_change(units, path, before, after), dml)
-    assert not unexpected
+    original = next(u for u in units if u.path == path)
+    changed = next(u for u in _change(units, path, before, after) if u.path == path)
+    # Check the form independently of the final production inventory.
+    assert not _unit_problems(original)
+    assert _unit_problems(changed)
 
 
 _PHASE = """
@@ -192,7 +130,7 @@ def owner(db, deadline, opener, check):
     def body(conn: Connection) -> int:
         return write_on(conn)
 
-    return durable_phase(db, deadline, "claim", transaction=opener, body=body, confirm=check)
+    return durable_phase(db, deadline, transaction=opener, body=body, confirm=check)
 """
 
 
@@ -214,7 +152,7 @@ def test_a_phase_body_belongs_to_the_function_that_runs_the_phase() -> None:
         ("body=body,", "body=lambda conn: body(conn),"),
         ("body=body,", "body=other,"),
         ("transaction=opener, body=body,", "transaction=opener, confirm=body,"),
-        ('"claim", transaction=opener, body=body, confirm=check', '"claim", **{"transaction": opener, "body": body, "confirm": check}'),
+        ("transaction=opener, body=body, confirm=check", '**{"transaction": opener, "body": body, "confirm": check}'),
         ("def body(conn: Connection)", "def body(conn)"),
         ("def body(conn: Connection)", "def body(other: Connection)"),
         ("def body(conn: Connection)", "def body(conn: Connection, extra=None)"),
@@ -231,7 +169,7 @@ def test_a_phase_body_belongs_to_the_function_that_runs_the_phase() -> None:
         ("    return durable_phase(", "    body = other\n    return durable_phase("),
         (
             "    return durable_phase(",
-            "    for _ in range(2):\n        durable_phase(db, deadline, 'claim', transaction=opener, body=body, confirm=check)\n    return other(",
+            "    for _ in range(2):\n        durable_phase(db, deadline, transaction=opener, body=body, confirm=check)\n    return other(",
         ),
         ("    return durable_phase(", "    return 0\n    durable_phase("),
         ("    def body(conn: Connection)", "    @wrapped\n    def body(conn: Connection)"),
@@ -246,80 +184,28 @@ def test_a_phase_body_needs_its_exact_form(before: str, after: str) -> None:
     assert _phase_owner_name(_PHASE.replace(before, after, 1)) is None
 
 
-_CLAIM = "return claim_on(conn, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)"
-_PHASE_CALL = "        return durable_phase(\n            self.db,\n            deadline,"
-
-
-def _store_problems(graph: _Graph, monkeypatch: pytest.MonkeyPatch, before: str, after: str) -> tuple[str, ...]:
-    """Change the store and rebind its owners' fingerprints, so that only the rules on the form can object."""
-    units, _ = graph
-    (changed,) = (u for u in _change(units, _P + "store.py", before, after) if u.path == _P + "store.py")
-    for node in ast.walk(changed.tree):
-        if isinstance(node, ast.FunctionDef) and (symbol := "store." + gate._symbol(node)) in owners._SHAPES:
-            monkeypatch.setitem(owners._SHAPES, symbol, owners._fingerprint(node))
-    return _unit_problems(changed)
-
-
-def test_a_rebound_fingerprint_admits_a_change_that_keeps_the_form(graph: _Graph, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert not _store_problems(
-        graph, monkeypatch, "attempt_id=uuid4().hex, members=requests)", "attempt_id=uuid4().hex.lower(), members=requests)"
-    )
-
-
-@pytest.mark.parametrize(
-    ("before", "after"),
-    [
-        # A second connection from the closure, in place of the one handed in and beside it.
-        (_CLAIM, _CLAIM.replace("claim_on(conn,", "claim_on(scope.other,")),
-        (_CLAIM, "claim_on(scope.other, self.binding, self.authority, attempt_id=uuid4().hex, members=requests)\n            " + _CLAIM),
-        (_CLAIM, "with self.db.write_connection() as other:\n                " + _CLAIM.replace("claim_on(conn,", "claim_on(other,")),
-        # A body that is kept or handed out and can be called later, outside the phase.
-        (_PHASE_CALL, "        self._later = claim\n" + _PHASE_CALL),
-        (_PHASE_CALL, "        return claim\n" + _PHASE_CALL.replace("return ", "")),
-        ("            body=claim,", "            body=self._keep(claim),"),
-        ("            body=claim,", "            body=lambda conn: claim(conn),"),
-        ("            body=claim,\n            confirm=self._matches,", "            body=self._matches,\n            confirm=claim,"),
-        # A body that is not handed to the bounded phase of the ledger.
-        (_PHASE_CALL, _PHASE_CALL.replace("durable_phase", "other_phase")),
-        (
-            "        def claim(conn: Connection) -> PendingAttempt:",
-            "        def claim(conn: Connection, other: Connection = None) -> PendingAttempt:",
-        ),
-        (_CLAIM, "conn.commit()\n            " + _CLAIM),
-    ],
-)
-def test_a_phase_body_is_refused_by_its_form_when_its_fingerprint_is_rebound(
-    graph: _Graph, monkeypatch: pytest.MonkeyPatch, before: str, after: str
-) -> None:
-    assert _store_problems(graph, monkeypatch, before, after)
-
-
 @pytest.mark.parametrize(
     "source",
     [
-        "from elspeth.core.payload_ledger.attempts import reap_on as reap\ndef unexpected(conn): reap(conn, binding, attempt_id=attempt)",
-        "from elspeth.core.payload_ledger import closure as owner\ndef unexpected(conn): owner.admit_closure_on(conn, binding, plan)",
-        "from elspeth.core.payload_ledger.discrepancy import clear_quarantine_on\ndef unexpected(): return clear_quarantine_on",
-        "import elspeth.core.payload_ledger.attempts as ledger\ndef unexpected(conn): ledger.claim_on(conn, binding, authority)",
-        "from elspeth.core.payload_ledger import pins\ndef unexpected(conn): return partial(pins.release_pin_on, conn)",
-        "from elspeth.core.payload_ledger.closure import admit_closure_on as exported\n__all__ = ['exported']",
-        "from elspeth.core.payload_ledger.attempts import *\ndef unexpected(conn): reap_on(conn, binding, attempt_id=attempt)",
+        "from elspeth.core.payload_ledger.uses import write_uses_on as write\ndef unexpected(conn): write(conn, facts)",
+        "from elspeth.core.payload_ledger import inheritance as owner\ndef unexpected(conn): owner.inherit_on(conn,binding,run,parent)",
+        "from elspeth.core.payload_ledger.admission import admit_run_on\ndef unexpected(): return admit_run_on",
+        "import elspeth.core.payload_ledger.uses as ledger\ndef unexpected(conn): ledger.write_uses_on(conn, facts)",
+        "from elspeth.core.payload_ledger import row_references\ndef unexpected(conn): return partial(row_references.settle_on, conn)",
+        "from elspeth.core.payload_ledger.uses import write_uses_on as exported\n__all__ = ['exported']",
+        "from elspeth.core.payload_ledger.uses import *\ndef unexpected(conn): write_uses_on(conn, facts)",
         "def unexpected(conn): prepared.publish_on(conn)",
-        "def unexpected(conn): prepared.require_prior_on(conn)",
-        "from elspeth.core.payload_ledger import inline\ndef unexpected(conn): inline.record_on(conn, decision, ())",
+        "def unexpected(conn): prepared.publish_rotations_on(conn)",
     ],
 )
-def test_unknown_caller_or_callable_escape_requires_review(graph: _Graph, source: str) -> None:
-    units, dml = graph
-    extra = gate._parse_source("src/elspeth/web/extra.py", source)
-    unexpected = proven_ledger_writers((*units, extra), dml)
-    assert not unexpected
+def test_unknown_caller_or_callable_escape_requires_review(source: str) -> None:
+    assert _unit_problems(gate._parse_source("src/elspeth/web/extra.py", source))
 
 
 def test_ledger_requires_one_unconditional_definition(graph: _Graph) -> None:
     units, _ = graph
-    unit = next(u for u in units if u.path == _P + "attempts.py")
-    original, marker, body = unit.source.partition("def reap_on(")
+    unit = next(u for u in units if u.path == _P + "uses.py")
+    original, marker, body = unit.source.partition("def write_uses_on(")
     assert marker
     assert not _unit_problems(unit)
     operation = marker + body
@@ -330,9 +216,9 @@ def test_ledger_requires_one_unconditional_definition(graph: _Graph) -> None:
 
 def test_ledger_owner_rejects_missing_or_repeated_evidence(graph: _Graph) -> None:
     units, dml = graph
-    claims = next(s for s in dml if s.path == _P + "attempts.py" and s.symbol == "claim_on")
-    issuer = next(u for u in units if u.path == _P + "effects.py")
-    assert not proven_ledger_writers(tuple(u for u in units if u is not issuer), dml)
-    assert not proven_ledger_writers((*units, issuer), dml)
-    assert not proven_ledger_writers(units, tuple(s for s in dml if s is not claims))
-    assert not proven_ledger_writers(units, (*dml, claims))
+    writes = next(s for s in dml if s.path == _P + "uses.py" and s.symbol == "write_uses_on")
+    grants = next(u for u in units if u.path == _P + "grants.py")
+    assert ledger_ownership_problems(tuple(u for u in units if u is not grants), dml) == ("incomplete ledger sources",)
+    assert ledger_ownership_problems((*units, grants), dml) == ("duplicate source unit",)
+    assert ledger_ownership_problems(units, tuple(s for s in dml if s is not writes)) == ("ledger DML does not match source",)
+    assert ledger_ownership_problems(units, (*dml, writes)) == ("ledger DML does not match source",)

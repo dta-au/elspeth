@@ -1,40 +1,26 @@
 """Inspection consumes only the exact run's currently published payload bytes."""
 
-from collections.abc import Iterator
-from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select
 
-from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
+from elspeth.contracts.payload_store import IntegrityError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import runs_table
+from elspeth.core.landscape.schema import payload_refusals_table as refusals
+from elspeth.core.landscape.schema import payload_uses_table as uses
 from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.arbitration import NestedAcquisitionError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
-from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError
-from elspeth.core.payload_ledger.runtime import RunPayloadContext
-from tests.unit.core.payload_ledger.test_runtime import promoted
-
-
-def _admit(db: LandscapeDB, root: Path, run_id: str, data: bytes) -> str:
-    context = RunPayloadContext.stage(db, root=root, run_id=run_id)
-    key = context.store.store_as(data, field_name="test", critical=True)
-    promoted(context)
-    return key
-
-
-def _mark(db: LandscapeDB) -> None:
-    with db.write_connection() as conn:
-        marked = conn.execute(update(runs_table).where(runs_table.c.run_id == "first").values(payloads_purged_at=datetime.now(UTC)))
-        assert marked.rowcount == 1
+from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
+from tests.fixtures.run_payload_admission import _admit
 
 
 class InspectionCases:
-    def test_read_uses_only_current_generation_and_exact_published_claim(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+    def test_read_uses_only_current_binding_and_exact_run_content(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
 
         root = tmp_path / "owned"
         key = _admit(ledger_db, root, "first", b"published")
@@ -54,45 +40,32 @@ class InspectionCases:
             DiagnosticPayloadStore(ledger_db, tmp_path / "wrong", run_id="first")
         assert not (tmp_path / "wrong").exists()
 
-    @pytest.mark.parametrize("fail_on_read", [False, True])
-    def test_mark_during_read_is_observed_even_if_query_returns_bytes(
-        self, ledger_db: LandscapeDB, tmp_path: Path, fail_on_read: bool
-    ) -> None:
-        from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
-
-        root = tmp_path / "owned"
-        key = _admit(ledger_db, root, "first", b"shared")
-        assert _admit(ledger_db, root, "second", b"shared") == key
-        reader = DiagnosticPayloadStore(ledger_db, root, run_id="first")
-        read = files.read_held
-
-        def mark_and_return(*args, **kwargs):
-            _mark(ledger_db)
-            if fail_on_read:
-                raise IntegrityError("bytes unavailable")
-            return read(*args, **kwargs)
-
-        with patch.object(files, "read_held", side_effect=mark_and_return) as lookup:
-            with pytest.raises(PayloadNotFoundError):
-                reader.retrieve(key)
-            assert not reader.exists(key)
-            lookup.assert_called_once()
-        assert DiagnosticPayloadStore(ledger_db, root, run_id="second").retrieve(key) == b"shared"
-
-    def test_unexplained_absence_is_not_classified_as_purge(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
-
+    @pytest.mark.parametrize("damage", ["absent", "unreadable", "corrupt"])
+    def test_inspection_is_read_only(self, ledger_db: LandscapeDB, tmp_path: Path, damage: str) -> None:
         root = tmp_path / "owned"
         key = _admit(ledger_db, root, "first", b"published")
         reader = DiagnosticPayloadStore(ledger_db, root, run_id="first")
-        (root / key[:2] / key).unlink()
-        with pytest.raises(IntegrityError):
-            reader.retrieve(key)
-        assert not (root / key[:2] / key).exists()
+        path = root / key[:2] / key
+        with ledger_db.read_only_connection() as conn:
+            before = conn.execute(select(uses)).all()
+        if damage == "absent":
+            path.unlink()
+            with pytest.raises(files.MissingPayloadError):
+                reader.retrieve(key)
+            assert not path.exists()
+        elif damage == "unreadable":
+            with patch.object(files, "_verify_bytes", side_effect=PermissionError("denied")), pytest.raises(files.PayloadUnavailableError):
+                reader.retrieve(key)
+            assert reader.retrieve(key) == b"published"
+        else:
+            path.write_bytes(b"damaged")
+            with pytest.raises(IntegrityError, match="digest"):
+                reader.retrieve(key)
+            assert path.read_bytes() == b"damaged"
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(select(uses)).all() == before
+            assert conn.scalar(select(refusals.c.run_id)) is None
 
 
 class TestSQLiteInspection(InspectionCases):
-    @pytest.fixture
-    def ledger_db(self, tmp_path: Path) -> Iterator[LandscapeDB]:
-        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'inspect.db'}") as db:
-            yield db
+    """Read real registered files."""

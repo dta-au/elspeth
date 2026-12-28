@@ -147,7 +147,7 @@ def test_disappeared_operation_is_never_permission_to_skip_archive_admission(mod
         _session(factory, mode)
 
 
-@pytest.mark.parametrize("state", [CallDataState.PURGED, CallDataState.HASH_ONLY])
+@pytest.mark.parametrize("state", [CallDataState.MISSING, CallDataState.HASH_ONLY])
 def test_error_archive_rejects_lost_response_before_plugin_lifecycle(state: CallDataState) -> None:
     factory, call = _factory()
     call.status = CallStatus.ERROR
@@ -160,8 +160,8 @@ def test_error_archive_rejects_lost_response_before_plugin_lifecycle(state: Call
 @pytest.mark.parametrize(
     ("status", "response_state", "error_json", "reason"),
     [
-        (CallStatus.SUCCESS, CallDataState.PURGED, None, "complete retained response"),
-        (CallStatus.ERROR, CallDataState.PURGED, '{"message":"failed"}', "incomplete retained response"),
+        (CallStatus.SUCCESS, CallDataState.MISSING, None, "complete retained response"),
+        (CallStatus.ERROR, CallDataState.MISSING, '{"message":"failed"}', "incomplete retained response"),
         (CallStatus.ERROR, CallDataState.NEVER_STORED, "[]", "error evidence is malformed"),
         (CallStatus.ERROR, CallDataState.NEVER_STORED, "{", "error evidence is malformed"),
         (CallStatus.ERROR, CallDataState.NEVER_STORED, None, "reconstructable error evidence"),
@@ -260,7 +260,7 @@ def test_nested_transport_preflight_revalidates_retained_request(corruption: str
     factory.execution.list_source_calls_for_current_parent.return_value = [call]
     session = _session(factory)
     if corruption == "missing":
-        factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.PURGED, data=None)
+        factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.MISSING, data=None)
     else:
         factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data={"url": "other"})
     with pytest.raises(AuditIntegrityError, match="payload"):
@@ -268,7 +268,7 @@ def test_nested_transport_preflight_revalidates_retained_request(corruption: str
     factory.execution.record_verification_decision.assert_not_called()
 
 
-@pytest.mark.parametrize("response_state", [CallDataState.NEVER_STORED, CallDataState.PURGED])
+@pytest.mark.parametrize("response_state", [CallDataState.NEVER_STORED, CallDataState.MISSING])
 def test_verify_error_records_absent_or_lost_evidence_without_claiming_success(response_state: CallDataState) -> None:
     factory, call = _factory()
     call.status = CallStatus.ERROR
@@ -292,7 +292,7 @@ def test_verify_error_records_absent_or_lost_evidence_without_claiming_success(r
         assert set(decision.differences) == {"status", "response_hash", "error_hash"}
     else:
         assert decision.is_match is None
-        assert decision.differences == {"source_response": "purged"}
+        assert decision.differences == {"source_response": "missing"}
     recorded = factory.execution.record_verification_decision.call_args.kwargs
     assert recorded["coordination_token"] is _CURRENT_TOKEN
     assert json.loads(recorded["differences_json"]) == decision.differences
@@ -345,7 +345,7 @@ def test_managed_identity_admission_binds_pre_token_request_and_source(operation
 def test_managed_identity_preflight_refuses_retention_loss(operation: bool) -> None:
     factory, _, request = _http_factory(operation=operation)
     session = _session(factory)
-    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.PURGED, data=None)
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.MISSING, data=None)
     with pytest.raises(AuditIntegrityError, match="unavailable"):
         if operation:
             session.preflight_verify_operation_http_managed_identity(request_data=request, current_operation_id="current-operation")
@@ -437,7 +437,7 @@ def test_replay_dns_refuses_corrupt_evidence_and_hostname(corruption: str) -> No
     factory, _, request = _http_factory()
     session = _session(factory, RunMode.REPLAY)
     if corruption == "retention":
-        factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.PURGED, data=None)
+        factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.MISSING, data=None)
     else:
         if corruption == "pin":
             request.pop("resolved_ip")
@@ -793,13 +793,13 @@ def test_replay_cannot_grant_live_verification_dispatch(entry: object, kwargs: d
     factory.execution.list_source_calls_for_current_parent.assert_not_called()
 
 
-def test_archived_request_lookup_refuses_missing_and_purged_parent_local_occurrences() -> None:
+def test_archived_request_lookup_refuses_missing_call_or_missing_request() -> None:
     factory, _ = _factory()
     session = _session(factory)
     factory.execution.find_call_for_current_parent.return_value = None
     with pytest.raises(AuditIntegrityError, match="Exact source request is missing"):
         session.archived_call_request(call_type=CallType.HTTP, current_call_index=0, **_PARENT)
     factory.execution.find_call_for_current_parent.return_value = SimpleNamespace(call_id="source-call")
-    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.PURGED, data=None)
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.MISSING, data=None)
     with pytest.raises(AuditIntegrityError, match="unavailable"):
         session.archived_call_request(call_type=CallType.HTTP, current_call_index=0, **_PARENT)

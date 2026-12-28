@@ -142,7 +142,7 @@ def test_a_replay_starts_after_a_lock_that_is_held_longer_than_its_limits(
 
 
 @pytest.mark.parametrize("way", ["event", "ctrl-c"])
-@pytest.mark.parametrize("step", ["stage", "pin", "check", "header"])
+@pytest.mark.parametrize("step", ["stage", "check", "header"])
 def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
     settings: Path, database_url: str, monkeypatch: pytest.MonkeyPatch, step: str, way: str
 ) -> None:

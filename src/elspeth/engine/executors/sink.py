@@ -1160,7 +1160,7 @@ class SinkExecutor:
                 )
             )
         candidates = tuple(candidates_list)
-        members = resolve_sink_effect_members(self._factory, candidates)  # type: ignore[arg-type]
+        members = resolve_sink_effect_members(self._factory, candidates)
         config_hash, requested_target_hash = compute_pipeline_effect_request_hashes(
             run_id=self._run_id,
             sink_node_id=sink_node_id,
@@ -1778,7 +1778,7 @@ class SinkExecutor:
             )
             for (token, row), index, _state in fallback_rows
         )
-        members = resolve_sink_effect_members(self._factory, candidates)  # type: ignore[arg-type]
+        members = resolve_sink_effect_members(self._factory, candidates)
         config_hash, requested_target_hash = compute_pipeline_effect_request_hashes(
             run_id=self._run_id,
             sink_node_id=failsink_node_id,

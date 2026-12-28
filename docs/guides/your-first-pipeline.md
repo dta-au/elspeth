@@ -169,7 +169,7 @@ payload_store:
 | `landscape` | **AUDIT** - Record everything |
 | `payload_store` | **AUDIT** - Keep the recorded payloads |
 
-**One payload folder per database:** A payload folder belongs to one audit database. When you write a second pipeline with its own `landscape.url`, give it its own `payload_store.base_path` too. If you delete a database, delete its payload folder with it.
+**One payload folder per database:** A payload folder belongs to one audit database. When you write a second pipeline with its own `landscape.url`, give it its own `payload_store.base_path` too. Keep the pair together. See [payload storage](../runbooks/database-maintenance.md#payload-retention).
 
 **Gate errors:** Every gate needs `on_error`. If the comparison fails or the
 result has no matching route, only that row goes to `gate_errors.csv`, with

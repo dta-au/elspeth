@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from sqlalchemy import event, insert, select, update
+from sqlalchemy import RowMapping, event, insert, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 
@@ -18,6 +18,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import AuditIntegrityError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkItem, TokenWorkStatus
@@ -138,6 +139,56 @@ def test_scheduler_events_schema_is_required_run_scoped_contract() -> None:
     assert all(fk.column.table.name != "token_work_items" for fk in scheduler_events_table.foreign_keys)
 
 
+def assert_image_event(item: RowMapping, transition: RowMapping, roles: tuple[tuple[str, str], ...]) -> set[tuple[str, str]]:
+    """Rebuild the image from persisted columns and independently expected roles."""
+    from hashlib import sha256
+
+    phase = "pending_sink" if item["pending_sink_name"] is not None else "blocked" if item["status"] == "blocked" else "ready"
+    cursor = tuple(
+        item[name]
+        for name in (
+            "ingest_sequence",
+            "join_group_id",
+            "lineage_path_json",
+            "coalesce_node_id",
+            "coalesce_name",
+            "row_union_name",
+            "collector_name",
+        )
+    )
+    prefix = stable_hash(
+        (
+            f"token_work_items:{item['work_item_id']}:{phase}",
+            item["run_id"],
+            item["token_id"],
+            item["row_id"],
+            item["node_id"],
+            item["step_index"],
+            cursor,
+            item["attempt"],
+            item["on_success_sink"],
+            item["pending_sink_name"],
+            item["queue_key"] if phase == "blocked" else None,
+            item["barrier_key"] if phase == "blocked" else None,
+            sha256(item["row_payload_json"].encode()).hexdigest(),
+        )
+    )
+    sites = {(prefix + stable_hash(role), digest) for role, digest in roles}
+    fields = {key: value for key, value in transition.items() if key not in ("seq", "recorded_at", "event_id")}
+    for key in ("from_lease_expires_at", "to_lease_expires_at"):
+        if fields[key] is not None:
+            fields[key] = fields[key].isoformat()
+    assert (
+        transition["run_id"],
+        transition["token_id"],
+        transition["work_item_id"],
+        transition["node_id"],
+        transition["to_attempt"],
+    ) == tuple(item[key] for key in ("run_id", "token_id", "work_item_id", "node_id", "attempt"))
+    assert transition["event_id"] == stable_hash((stable_hash(fields), stable_hash((prefix, sorted(sites))) if sites else prefix))
+    return sites
+
+
 def test_enqueue_ready_records_single_idempotent_scheduler_event() -> None:
     from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -168,6 +219,8 @@ def test_enqueue_ready_records_single_idempotent_scheduler_event() -> None:
 
     events = _scheduler_events(engine)
     assert duplicate.work_item_id == item.work_item_id
+    with engine.connect() as conn:
+        assert assert_image_event(conn.execute(select(token_work_items_table)).mappings().one(), events[0], ()) == set()
     assert [(event.event_type, event.work_item_id) for event in events] == [(SchedulerEventType.ENQUEUE.value, item.work_item_id)]
     event = events[0]
     assert event.token_id == "token-1"
@@ -2331,6 +2384,7 @@ def _insert_scheduler_prerequisites(engine: Tier1Engine, *, now: datetime, leade
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
@@ -2423,6 +2477,7 @@ def _insert_foreign_scheduler_prerequisites(engine: Tier1Engine, *, now: datetim
                 started_at=now,
                 config_hash=fake_sha256("config-foreign"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
@@ -2655,6 +2710,7 @@ def test_scheduler_event_store_wraps_database_rejection_as_landscape_record_erro
         store.record(
             cast(Connection, _RejectingConn()),
             event_type=SchedulerEventType.RECOVER_EXPIRED_LEASE,
+            image_hash="a" * 64,
             run_id="run-1",
             token_id="token-1",
             work_item_id="work-1",
@@ -2684,6 +2740,7 @@ def test_scheduler_event_store_rejects_unexpected_returned_identity() -> None:
         store.record(
             cast(Connection, _WrongIdentityConn()),
             event_type=SchedulerEventType.RECOVER_EXPIRED_LEASE,
+            image_hash="a" * 64,
             run_id="run-1",
             token_id="token-1",
             work_item_id="work-1",

@@ -6,7 +6,7 @@ managed blobs, payload objects and, for local authentication, `auth.db`.
 Restoring only one member can produce a structurally valid but semantically
 inconsistent service.
 
-For an [enrolled deployment](database-maintenance.md#payload-retention),
+For an [enrolled deployment](database-maintenance.md#enroll-before-first-use),
 drain all clients and storage requests before taking a matched backup or
 restoring it. Keep the permanent control directory and operator generation
 pin outside the recovery set. **Before moving any installed component**,
@@ -230,10 +230,8 @@ PostgreSQL restore. Keep an enrolled PostgreSQL installation offline if it
 requires recovery and consult the deployment's recovery authority.
 
 1. Stop every managed client and exclude all other access. Keep the outgoing
-   Landscape, sidecars, payload root and control directory in place. Restore
-   checks both the outgoing and incoming Landscape for outstanding requests
-   and unclosed purge epochs. An OPEN epoch can require operator investigation
-   even without an issuance ID. A later successful purge does not prove drain.
+   Landscape, sidecars, payload root and control directory in place.
+   Check that all storage requests have finished.
 2. Select one verified offline backup. Check its provenance, database integrity
    and archive manifests. [Stage the trees](#restore-file-trees-safely) without
    moving installed files. Keep a separate, unchanged copy of the selected
@@ -510,16 +508,14 @@ Keep writers stopped until every applicable check succeeds:
    reference does not prove the recovery point.
 3. Check a recovered run and one of its recorded tokens. For enrolled SQLite
    use `elspeth --managed explain --settings settings.yaml --run "$RUN_ID" --token "$TOKEN_ID" --database "$LANDSCAPE_DB" --json`
-   in the managed launch environment with the new pin. For Web reuse the
-   [maintenance unit](../../deploy/linux-systemd/README.md#payload-maintenance)
-   with the `explain` command and the matching maintenance YAML in place
-   of the purge arguments. Omit `--managed` for
-   unenrolled installations.
+   in the managed launch environment with the new pin. For managed Web,
+   run as the service account with the service's environment and pipeline
+   settings matching its Landscape and payload paths. Omit `--managed`
+   for unenrolled installations.
 4. Retrieve and re-hash payloads with retained references through
    `FilesystemPayloadStore`; the AWS deployment's maintained equivalent is the
    `verify-payloads` acceptance command. Treat a missing required payload as
-   recovery loss. Check intentionally retired associations separately against
-   the ledger, including any still protected by another holder.
+   recovery loss.
 5. Through an authorised session/service path, retrieve representative ready
    managed blobs and prove their stored paths, sizes and content hashes agree
    with Sessions. ELSPETH does not currently ship a comprehensive offline
@@ -534,7 +530,7 @@ Keep writers stopped until every applicable check succeeds:
 does not enumerate existing payloads or blobs, re-hash restored content, or
 prove a cross-store recovery point.
 
-For an interrupted CLI run, choose an eligible, unmarked run and its original
+For an interrupted CLI run, choose an eligible run and its original
 settings. Inspect the dry-run result before executing. For enrolled SQLite
 use the updated launch environment. Omit `--managed` for unenrolled stores.
 
@@ -551,10 +547,9 @@ authorised restore from a verified active generation.
 ## Retention
 
 Set backup and quarantine retention from deployment policy, legal requirements
-and tested recovery objectives. The default payload retention setting is 90
-days. It governs [manual payload purge](database-maintenance.md#payload-retention)
-on enrolled local deployments. Audit data and backups have independent
-retention policies. Allow space for protected payloads and deferred cleanup.
+and tested recovery objectives. Keep backup policy separate from
+[audit retention](database-maintenance.md#audit-database-retention) and
+[payload storage](database-maintenance.md#payload-retention).
 
 ## See Also
 

@@ -3,10 +3,11 @@
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, make_url
+from sqlalchemy import create_engine, make_url, select
 from tests.helpers.postgres_target import postgres_test_target
 
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.schema import schema_identity_table
 from elspeth.core.payload_ledger.activation import ActivationError, ActivationTarget, BackupSet
 from elspeth.core.payload_ledger.durability import PayloadDurabilityError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -43,6 +44,8 @@ def test_postgres_cold_enrollment_binds_one_empty_target_but_cannot_attest_resto
     root = tmp_path / "payloads"
     with postgres_test_target(driver="psycopg") as url:
         with target.provision(url, root) as cold, LandscapeDB.from_url(url) as db:
+            with db.read_only_connection() as conn:
+                assert conn.scalar(select(schema_identity_table.c.schema_epoch)) == 57
             binding = provision_payload_root(db, root)
             cold.bind(binding)
         with target.launch() as active:

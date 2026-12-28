@@ -46,7 +46,7 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
-from typing import Any, BinaryIO, NotRequired, Protocol, TextIO, TypedDict, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NotRequired, Protocol, TextIO, TypedDict, cast
 from uuid import uuid4
 
 import structlog
@@ -59,12 +59,15 @@ from sqlalchemy.pool import ConnectionPoolEntry
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.landscape._helpers import now
-from elspeth.core.landscape.journal_payloads import JOURNAL_CALLS, JournalBinding, JournalHold, PreparedJournalCall, prepare_field
+from elspeth.core.landscape.journal_payloads import JOURNAL_CALLS, JournalBinding, PreparedJournalCall, prepare_field
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard, rollback_failed_commit
 from elspeth.core.landscape.schema import sidecar_journal_outbox_table, sidecar_journal_receipts_table
 from elspeth.core.landscape.serialization import serialize_datetime
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_store import FilesystemPayloadStore
+
+if TYPE_CHECKING:
+    from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 logger = structlog.get_logger(__name__)
 
@@ -251,10 +254,9 @@ class LandscapeJournal:
         *,
         request_ref: str | None,
         response_ref: str | None,
-        source: FilesystemPayloadStore | None = None,
+        source: RunPayloadStore | None = None,
         request_bytes: bytes | None = None,
         response_bytes: bytes | None = None,
-        hold: JournalHold | None = None,
     ) -> PreparedJournalCall | None:
         """Snapshot exact call refs before entering a writer's fenced transaction."""
         reader = self._payload_store
@@ -263,22 +265,26 @@ class LandscapeJournal:
         if self._engine is None or reader is None:
             raise RuntimeError("Attach the configured journal before preparing call payloads")
         require_no_active_transaction(self._engine)
-        if hold is not None and not isinstance(hold, JournalHold):
-            raise TypeError("Expected a journal payload hold")
-        if hold is not None and hold.store.db.engine is not self._engine:
-            raise AuditIntegrityError("Journal hold belongs to another Landscape")
-        same_hold = hold if hold is not None and reader.base_path.samefile(hold.store.binding.root) else None
-        same_source = (
-            source is not None
-            and (request_bytes is not None or response_bytes is not None)
-            and (hold is None or same_hold is not None)
-            and reader.base_path.samefile(source.base_path)
-        )
+        if source is not None and source.db.engine is not self._engine:
+            raise AuditIntegrityError("Journal payload belongs to a different Landscape")
+        same_source = source is not None and reader.base_path.samefile(source.binding.root)
         limit = _MAX_INLINE_BYTES[self._engine.dialect.name]
         return PreparedJournalCall(
             self._payload_owner,
-            prepare_field(reader, request_ref, supplied=request_bytes if same_source else None, hold=same_hold, max_bytes=limit),
-            prepare_field(reader, response_ref, supplied=response_bytes if same_source else None, hold=same_hold, max_bytes=limit),
+            prepare_field(
+                reader,
+                request_ref,
+                supplied=request_bytes if same_source else None,
+                max_bytes=limit,
+                source=source if same_source else None,
+            ),
+            prepare_field(
+                reader,
+                response_ref,
+                supplied=response_bytes if same_source else None,
+                max_bytes=limit,
+                source=source if same_source else None,
+            ),
         )
 
     def attach(self, engine: Engine) -> None:

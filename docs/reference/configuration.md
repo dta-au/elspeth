@@ -3122,7 +3122,13 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 56
+### Landscape schema epoch 57
+
+Epoch 57 records each run's payload mode and, for runs with a payload
+store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
+records file use and refusals. For Web, provision a fresh Sessions store
+at epoch 85 alongside Landscape and the new payload folder. Earlier
+epoch-85 stores have a different `shared_imports` layout.
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
 source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
@@ -3130,10 +3136,7 @@ and the column `run_sources.cut_short_error_id`, which names the validation
 error that says why.
 It replaces `loaded`, which no run recorded.
 
-Epoch 55 has these changes:
-
-- The end of a payload pin and of a run's reservation can move later while the
-  run that owns them makes progress. It never moves back.
+Epoch 55 added `node_states.claim_first_attempt`.
 
 Epoch 54 records the decision that routed a failed row to a sink. The
 scheduler stores the decision kind, reference and, for a transform error,
@@ -3165,12 +3168,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epochs 51 to 55.
+This release refuses earlier Landscape stores, including epochs 51 to 56.
 Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-56 store. PostgreSQL schema-owner and
+older application back over an epoch-57 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3350,7 +3353,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-56). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-57). The `sink_effect_stream` record has no
 `role` field; the `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
@@ -3499,7 +3502,7 @@ paths. Changing destinations leaves the original backlog with its owner.
 Reopen with the original path to drain it. Landscape serializes concurrent
 drains for the same owner across processes.
 
-Confirmed managed purge and the `--execute` forms of `resume`, `export-resume`
+The `--execute` forms of `resume`, `export-resume`
 and `abandon` honor these settings. Their previews leave the journal untouched.
 For a recovery command with a SQLite `--database` override, relative journal
 paths resolve from the selected database directory. ELSPETH refuses execution
@@ -3635,7 +3638,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-56) for the complete policy.
+See [Landscape](#landscape-schema-epoch-57) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -4094,7 +4097,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 Configure storage for large binary payloads. When upgrading to 0.8.21,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-56). Preserve the old pair together.
+database](#landscape-schema-epoch-57). Preserve the old pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.
@@ -4107,22 +4110,18 @@ payload_store:
   backend: filesystem
   base_path: .elspeth/payloads
   shared: false
-  retention_days: 90
 ```
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `backend` | string | `filesystem` | Storage backend |
 | `base_path` | path | `.elspeth/payloads` | Base path for filesystem backend. One directory for each Landscape database |
-| `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. ELSPETH looks again for a missing payload file for up to a second. If a step reads a file that still does not show, [only that row fails](../runbooks/resume-failed-run.md#the-storage-has-not-shown-this-file-yet). The run still stops if the late file belongs to a `blob_rows` source, holds the run's own records, or is named by a recorded row that another worker or a resume takes over. This setting grants no deletion authority. |
-| `retention_days` | int | `90` | Positive whole days for explicit managed purge. Override with `--retention-days` for new work. |
+| `shared` | boolean | `false` | Set to `true` for a shared mount or if local visibility is uncertain. ELSPETH looks again for a missing payload file for up to a second. If a step reads a file that still does not show, [only that row fails](../runbooks/resume-failed-run.md#the-storage-has-not-shown-this-file-yet). The run still stops if the late file belongs to a `blob_rows` source, holds the run's own records, or is named by a recorded row that another worker or a resume takes over. |
 
-Set `payload_store.retention_days` to a positive YAML integer such as `90`.
-Quoted numbers, floats and booleans are rejected.
-ELSPETH schedules no automatic cleanup. The Web setting
-`payload_store_retention_days` also requires a positive value but does not
-set the purge cutoff. For manual cleanup, [enroll before first use](../runbooks/database-maintenance.md#payload-retention)
-and keep `shared: false` on supported local storage. Purge refuses shared stores.
+Remove `payload_store.retention_days`, the Web setting
+`payload_store_retention_days` and the environment variable
+`ELSPETH_WEB__PAYLOAD_STORE_RETENTION_DAYS`. Any value is refused.
+See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ---
 
@@ -4364,7 +4363,6 @@ payload_store:
   backend: filesystem
   base_path: .elspeth/payloads
   shared: false
-  retention_days: 90
 
 telemetry:
   enabled: true

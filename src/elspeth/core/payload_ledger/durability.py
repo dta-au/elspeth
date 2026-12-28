@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
-from functools import partial
 from threading import Lock
 
 from sqlalchemy import Connection, Engine, event, func, or_
@@ -24,11 +23,9 @@ from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB, _m
 from elspeth.core.landscape.lease_deadlines import install_deadline_guard, rollback_failed_commit
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger.arbitration import (
-    ArbitrationScope,
     ConfirmationReader,
     PayloadContentionError,
     PayloadDeadlineError,
-    Phase,
     PhaseWaits,
     confirmation_reader,
 )
@@ -40,10 +37,6 @@ class PayloadDurabilityError(PayloadLedgerError):
 
 class PayloadCommitUnknown(PayloadDurabilityError):
     """A stable commit was attempted but its operation is unconfirmed."""
-
-
-class PayloadRemovalRefused(PayloadDurabilityError):
-    """The server accepts runs, but a payload removal on it could not be confirmed after a failover."""
 
 
 class _CommitRoute(Enum):
@@ -144,23 +137,6 @@ def require_postgres_route(fsync: object, pages: object, sync: object, standbys:
             f"Landscape database cannot confirm durable commits: {', '.join(_refused_settings(*settings))}. {_observed(*settings)} {_GUIDANCE}"
         )
     return route
-
-
-def require_removal_route(conn: Connection) -> None:
-    """Refuse a payload removal while an ordinary server names synchronous standbys.
-
-    A removal cannot be undone. A cancelled standby wait still returns driver
-    success, so a failover can lose the record that permitted it. This release
-    has no verifier for the standby's copy. Every other write stays allowed.
-    """
-    if conn.dialect.name == "sqlite":
-        return
-    settings = conn.exec_driver_sql(POSTGRES_DURABILITY_SQL).one()
-    if require_postgres_route(*settings) is _CommitRoute.POSTGRES_LOCAL and settings[3]:
-        raise PayloadRemovalRefused(
-            "Payload removal is refused while the Landscape database has synchronous standbys: synchronous_standby_names=set "
-            f"(required: empty). {_observed(*settings)} {_GUIDANCE}"
-        )
 
 
 def postgres_commit_profile(conn: Connection) -> str:
@@ -331,7 +307,6 @@ def durable_transaction(
 def durable_phase[T](
     db: LandscapeDB,
     deadline: float,
-    phase: Phase,
     *,
     transaction: Callable[[], AbstractContextManager[Connection]],
     body: Callable[[Connection], T],
@@ -347,7 +322,7 @@ def durable_phase[T](
     body of the same attempt returned. Work that follows the commit, such as
     journal delivery, belongs after this call.
     """
-    with PhaseWaits(db, deadline, phase) as waits:
+    with PhaseWaits(db, deadline, "settle") as waits:
         while True:
             try:
                 return _attempt(db, transaction, body, confirm)
@@ -453,7 +428,6 @@ def durable_engine_transaction(
     *,
     confirm: Callable[[Connection], bool],
     reserved: Connection | None = None,
-    arbitration: ArbitrationScope | None = None,
 ) -> Iterator[Connection]:
     """Stable engine-only leadership operation with optional reserved capacity.
 
@@ -466,20 +440,6 @@ def durable_engine_transaction(
     # Coordination repositories can own a standalone, configured Tier-1 engine.
     install_deadline_guard(engine)
     install_durability_guard(engine)
-
-    if arbitration is not None:
-        if reserved is not None or type(arbitration) is not ArbitrationScope:
-            raise PayloadDurabilityError("Arbitration requires its own coordination transactions")
-        # The scope bounds both shared-connection serialization and DB waits.
-        # Retain the same durability guard and independent commit confirmation.
-        with _stable_write(
-            engine,
-            partial(arbitration.coordination_transaction, engine),
-            partial(arbitration.coordination_transaction, engine, read_only=True),
-            confirm,
-        ) as conn:
-            yield conn
-        return
 
     def writer() -> AbstractContextManager[Connection]:
         return begin_write(engine) if reserved is None else _reserved_transaction(engine, reserved, writing=True)

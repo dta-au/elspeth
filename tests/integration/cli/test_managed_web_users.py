@@ -40,6 +40,9 @@ def closed_web(target: ActivationTarget, monkeypatch: pytest.MonkeyPatch, tmp_pa
 
 
 def test_managed_first_account_and_audited_bootstrap(closed_web: WebSettings, target: ActivationTarget, tmp_path: Path) -> None:
+    from tests.unit.web.test_enroll import check_empty_pair
+
+    check_empty_pair(closed_web, target)
     runner = CliRunner()
     create = LocalAuthProvider.create_user
 
@@ -195,20 +198,18 @@ def test_nonlocal_web_does_not_create_a_local_account_store(
     assert not (settings.data_dir / "auth.db").exists()
 
 
-def test_managed_purge_reports_local_storage_refusal(closed_web: WebSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_purge_refuses_before_local_storage_checks(closed_web: WebSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     settings = _write_settings(tmp_path, "sqlite", closed_web.get_payload_store_path())
     monkeypatch.setenv("PURGE_TEST_URL", closed_web.get_landscape_url())
     (closed_web.data_dir / "auth.db").chmod(0o644)
     result = CliRunner().invoke(app, ["--managed", "purge", "--dry-run", "--settings", str(settings)])
-    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
-    assert "local auth" in result.output.lower()
+    assert result.exit_code == 2 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+    assert result.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
     assert "Traceback" not in result.output
 
 
 @pytest.mark.parametrize("fault", ["unknown-setting", "missing-key", "local-schema"])
-def test_purge_setup_failure_is_actionable_and_does_not_open_the_manager(
-    closed_web: WebSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
+def test_purge_refuses_before_web_setup(closed_web: WebSettings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
     backend = "sqlcipher" if fault == "missing-key" else "sqlite"
     settings = _write_settings(tmp_path, backend, closed_web.get_payload_store_path())
     monkeypatch.setenv("PURGE_TEST_URL", closed_web.get_landscape_url())
@@ -222,9 +223,9 @@ def test_purge_setup_failure_is_actionable_and_does_not_open_the_manager(
 
         with closing(sqlite3.connect(closed_web.data_dir / "auth.db")) as conn, conn:
             conn.execute("CREATE TABLE unrelated (item TEXT)")
-    with patch("elspeth.core.retention.purge.PurgeManager") as manager:
+    with patch("elspeth.cli.load_settings") as load:
         result = CliRunner().invoke(app, ["--managed", "purge", "--yes", "--settings", str(settings)])
-        manager.assert_not_called()
-    assert result.exit_code == 1 and isinstance(result.exception, SystemExit), (result.output, result.exception)
-    assert "Purge setup" in result.output and "settings" in result.output
+        load.assert_not_called()
+    assert result.exit_code == 2 and isinstance(result.exception, SystemExit), (result.output, result.exception)
+    assert result.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
     assert "Traceback" not in result.output and "private-value" not in result.output

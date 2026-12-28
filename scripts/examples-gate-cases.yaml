@@ -838,10 +838,10 @@ cases:
   - id: retention_purge
     example: retention_purge
     command: elspeth run --settings examples/retention_purge/settings.yaml --execute && elspeth purge --settings examples/retention_purge/settings.yaml --dry-run
-    expect_exit: [1]
+    expect_exit: [2]
     configs: [examples/retention_purge/settings.yaml]
-    expectation_source: "AGENTS.md and retention_purge README step 3 require a completed five-row run and refusal of an unmanaged preview."
-    log_markers: ["Use elspeth --managed purge on the enrolled host."]
+    expectation_source: "AGENTS.md and retention_purge README step 3 require a completed five-row run followed by the cleanup refusal."
+    log_markers: ["Payload cleanup is unavailable in this build, so no files were removed."]
     audit:
       - {db: examples/retention_purge/runs/audit.db, runs: 1, status: [completed], source_rows: 5}
 
@@ -861,12 +861,12 @@ cases:
       - examples/blob_transforms/settings_expand_text_blobs.yaml
       - examples/blob_transforms/settings_expand_inline_csv.yaml
       - examples/blob_transforms/settings_expand_inline_json.yaml
-    expectation_source: "AGENTS.md L52: five offline configs, all COMPLETED/exit 0, 2 -> 200 / 3 / 5 / 5 / 3"
+    expectation_source: "AGENTS.md L52: five offline configs, all COMPLETED/exit 0, 2 -> 200 / 3 / 5 / 5 / 3; a stored-file case has its preparation run first, the last run is checked"
     log_markers: [{text: "OK: ", count: 5}]
     audit:
-      - {label: csv_blobs, db: examples/blob_transforms/runs/offline_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 200}}
-      - {label: json_blobs, db: examples/blob_transforms/runs/json_blob_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 3}}
-      - {label: text_blobs, db: examples/blob_transforms/runs/text_blob_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 5}}
+      - {label: csv_blobs, db: examples/blob_transforms/runs/offline_audit.db, runs: 2, status: [completed], source_rows: 2, sinks: {output: 200}}
+      - {label: json_blobs, db: examples/blob_transforms/runs/json_blob_audit.db, runs: 2, status: [completed], source_rows: 2, sinks: {output: 3}}
+      - {label: text_blobs, db: examples/blob_transforms/runs/text_blob_audit.db, runs: 2, status: [completed], source_rows: 2, sinks: {output: 5}}
       - {label: inline_csv, db: examples/blob_transforms/runs/inline_csv_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 5}}
       - {label: inline_json, db: examples/blob_transforms/runs/inline_json_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 3}}
 
@@ -879,9 +879,9 @@ cases:
         - examples/pdf_rasterize/input/pdf_manifest.csv
     expect_exit: [1]
     configs: [examples/pdf_rasterize/settings.yaml]
-    expectation_source: "AGENTS.md L53, L73: 2 documents, PARTIAL/exit 1, 1 quarantined, 3 page rows"
+    expectation_source: "AGENTS.md L53, L73: 2 documents, PARTIAL/exit 1, 1 quarantined, 3 page rows; a stored-file case has its preparation run first, the last run is checked"
     audit:
-      - {db: examples/pdf_rasterize/runs/audit.db, runs: 1, status: [completed_with_failures], source_rows: 2, sinks: {pages: 3, quarantine: 1}}
+      - {db: examples/pdf_rasterize/runs/audit.db, runs: 2, status: [completed_with_failures], source_rows: 2, sinks: {pages: 3, quarantine: 1}}
 
   - id: schema_contracts_demo
     example: schema_contracts_demo

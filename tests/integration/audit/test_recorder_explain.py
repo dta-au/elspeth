@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from elspeth.contracts import Determinism, NodeType, PipelineRow
 from elspeth.contracts.audit import NodeStateCompleted, Row
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.identity import path_branch_name
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.config import CoalesceSettings, GateSettings
 from elspeth.core.landscape.data_flow import tokens
@@ -23,6 +23,8 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.lineage import explain
 from elspeth.core.landscape.query_repository import QueryRepository
+from elspeth.core.landscape.schema import payload_refusals_table, payload_uses_table, rows_table
+from elspeth.core.payload_ledger.files import PayloadUnavailableError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -58,11 +60,9 @@ def _reader(deployment: RetentionLandscape, row: Row) -> QueryRepository:
     return RecorderFactory.read_only(deployment.db, payload_store=store).query
 
 
-def _purge(deployment: RetentionLandscape, row: Row) -> None:
-    deployment.age(row.run_id, timedelta(days=40))
-    result = deployment.purge(30)
-    assert result.complete and result.physical_removals == 1
-    assert row.source_data_ref is not None and not deployment.store.exists(row.source_data_ref)
+def _facts(deployment: RetentionLandscape) -> tuple[list[str], ...]:
+    with deployment.db.read_only_connection() as conn:
+        return tuple(sorted(map(repr, conn.execute(select(table)))) for table in (rows_table, payload_uses_table, payload_refusals_table))
 
 
 def _malformed_row(deployment: RetentionLandscape, monkeypatch: pytest.MonkeyPatch, serialized: str) -> Row:
@@ -79,37 +79,24 @@ class TestExplainGracefulDegradation:
     """Tests for explain_row() when payloads are unavailable."""
 
     def test_explain_with_missing_row_payload(self, deployment: RetentionLandscape) -> None:
-        """The source hash survives physical removal of the payload."""
         data = {"name": "test", "value": 42}
         row = _published_row(deployment, data)
-        _purge(deployment, row)
-        lineage = _reader(deployment, row).explain_row(row.run_id, row.row_id)
-
-        assert lineage is not None
-        assert lineage.source_data_hash == row.source_data_hash == stable_hash(data)
-        assert lineage.source_data is None
-        assert lineage.payload_available is False
-
-    def test_explain_reports_payload_status(self, deployment: RetentionLandscape) -> None:
-        """A reader reports availability before purge and absence after it."""
-        row = _published_row(deployment, {"name": "test"})
+        before = _facts(deployment)
         reader = _reader(deployment, row)
-        before = reader.explain_row(row.run_id, row.row_id)
-        assert before is not None and before.payload_available is True
-
-        _purge(deployment, row)
+        available = reader.explain_row(row.run_id, row.row_id)
+        assert available is not None and available.payload_available is True and available.source_data == data
+        assert row.source_data_ref is not None
+        path = deployment.damage_file(row.source_data_ref)
+        shared = DiagnosticPayloadStore(
+            deployment.db, deployment.store.base_path, run_id=row.run_id, policy=RunPayloadPolicy.for_storage(shared=True)
+        )
+        with pytest.raises(PayloadUnavailableError):
+            RecorderFactory.read_only(deployment.db, payload_store=shared).query.explain_row(row.run_id, row.row_id)
         lineage = reader.explain_row(row.run_id, row.row_id)
         assert lineage is not None
-        assert lineage.payload_available is False
-
-    def test_explain_with_available_payload(self, deployment: RetentionLandscape) -> None:
-        row_data = {"name": "test", "value": 123}
-        row = _published_row(deployment, row_data)
-        lineage = _reader(deployment, row).explain_row(row.run_id, row.row_id)
-
-        assert lineage is not None
-        assert lineage.source_data == row_data
-        assert lineage.payload_available is True
+        assert lineage.source_data_hash == row.source_data_hash == stable_hash(data)
+        assert lineage.source_data is None and lineage.payload_available is False
+        assert _facts(deployment) == before and not path.exists()
 
     def test_explain_row_not_found(self) -> None:
         """explain_row() returns None when row doesn't exist."""

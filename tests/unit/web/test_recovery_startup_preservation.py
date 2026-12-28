@@ -90,8 +90,8 @@ def _incomplete_landscape(path, kind):
         conn.execute(
             text(
                 "INSERT INTO runs (run_id, started_at, config_hash, settings_json, canonical_version, status, "
-                "openrouter_catalog_sha256, openrouter_catalog_source, rate_limit_policy_json) VALUES "
-                "('retained-run', CURRENT_TIMESTAMP, :config_hash, '{}', 'v1', 'completed', :catalog_hash, 'bundled', :policy)"
+                "openrouter_catalog_sha256, openrouter_catalog_source, rate_limit_policy_json, payload_mode) VALUES "
+                "('retained-run', CURRENT_TIMESTAMP, :config_hash, '{}', 'v1', 'completed', :catalog_hash, 'bundled', :policy, 'AUDIT_ONLY')"
             ),
             {"config_hash": "a" * 64, "catalog_hash": "b" * 64, "policy": NO_RATE_LIMIT_REGISTRY.to_json()},
         )

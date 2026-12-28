@@ -148,21 +148,16 @@ class TestStorageIdempotenceProperties:
 
     @given(content=nonempty_binary)
     @settings(max_examples=100)
-    def test_store_then_delete_then_store(self, content: bytes) -> None:
-        """Property: Delete then re-store produces same hash.
-
-        After deleting content, storing it again should work
-        and produce the same hash.
-        """
+    def test_reinstall_missing_content(self, content: bytes) -> None:
+        """Reinstalling missing bytes preserves their content address."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             store = FilesystemPayloadStore(Path(tmp_dir) / "payloads")
-
-            # Store, delete, store again
             hash1 = store.store(content)
-            deleted = store.delete(hash1)
+            (store.base_path / hash1[:2] / hash1).unlink()
+            assert not store.exists(hash1)
             hash2 = store.store(content)
 
-            assert deleted, "Delete should return True for existing content"
+            assert store.retrieve(hash2) == content
             assert hash1 == hash2, "Re-stored content has different hash"
             assert store.exists(hash2), "Re-stored content should exist"
 

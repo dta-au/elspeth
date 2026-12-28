@@ -23,6 +23,7 @@ from elspeth.contracts.audit_export import (
     derive_audit_export_bundle,
 )
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.sink_effects import AuditExportFormat, AuditExportSigningMode
 from elspeth.core.landscape.database import LandscapeDB
@@ -64,6 +65,7 @@ def _seed_run(db: LandscapeDB) -> None:
                 completed_at=COMPLETED_AT,
                 config_hash="0" * 64,
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="completed",

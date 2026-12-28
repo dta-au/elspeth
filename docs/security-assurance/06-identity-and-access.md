@@ -641,18 +641,16 @@ into a new session of their own (ADR-022 D9).
 
 - **Issue.** Only the session owner can mark a composition ready for review
   or fetch its link (session ownership check, § 2.4). Marking is refused
-  unless the composition passes validation and has no readiness errors. An
-  audit record is written before the snapshot is stored, and the snapshot is
-  content-addressed in the payload store. When import is allowed, every
-  uploaded file the composition uses is read under the owner's session,
-  checked against its recorded hash and size, and stored in the payload store
-  before the audit record is written. Only a ready file the user uploaded
-  verbatim is accepted; a file the assistant wrote or a pipeline run produced
-  refuses the link (409). Stored bytes that fail their hash check, or are
-  missing, fail the request with 500; no link is issued either way.
-- **Token.** HMAC-SHA256 over a canonical-JSON envelope: version, session,
-  state, creation and expiry times, a random nonce, the snapshot's digest and
-  the creator's identity. The key is `shareable_link_signing_key`, separate
+  unless the composition passes validation and has no readiness errors.
+  For import links the service checks each file against its recorded hash
+  and size. Only ready files uploaded verbatim by the user qualify (409
+  otherwise). Missing or mismatched bytes stop issuance (500). The service
+  records the completion event in Sessions, then stores the snapshot and
+  frozen files and opens a Landscape grant with that event ID.
+- **Token.** The version 3 envelope binds the grant ID, namespace, scope,
+  snapshot digest and expiry ceiling to the session, composition state,
+  creator, creation and expiry times and a nonce. The service signs the
+  canonical JSON with HMAC-SHA256 using `shareable_link_signing_key`, separate
   from `secret_key`. The service does not start without it; it must be at
   least 32 bytes and, outside local test hosts, not a single repeated byte
   (`src/elspeth/web/config.py`). Signatures are compared in constant time;
@@ -663,8 +661,7 @@ into a new session of their own (ADR-022 D9).
   the route returns 401 without a session token (measured, [EV-105]). Any
   `active` identity in the deployment who has the link can open it.
   Tampering with the stored snapshot is detected because it is read back by
-  its digest. A view-only link, and any link minted before import existed,
-  is read-only and refuses import (403).
+  its digest. A view-only link refuses import (403).
 - **Import.** On a link that allows it, any `active` identity with the
   deployment-wide `user` role who has the link can import it
   (`POST /api/sessions/shared/{token}/import`); without that role the request
@@ -680,10 +677,11 @@ into a new session of their own (ADR-022 D9).
   recorded on the owner's side and the owner is not notified.
 - **Expiry.** The owner picks 1, 7 or 30 days for each link, up to
   `shareable_link_lifetime_seconds` (default 30 days), which is the maximum;
-  the server refuses a longer lifetime. An expired link stops working for
-  viewing and import alike. Expiry leaves imported copies intact.
-  Share grants refer to `<web payload store base>/shares`, separate from the
-  Landscape parent store targeted by purge. Old links stop working at upgrade.
+  the server refuses a longer lifetime. Expiry stops new views and imports.
+  Recipients can finish an accepted import after expiry using the same
+  request key. Imported copies remain intact.
+  Earlier link versions are invalid. [Stored review files](../runbooks/database-maintenance.md#payload-retention)
+  cannot currently be removed.
 - **Revocation.** Rotating `shareable_link_signing_key` invalidates every
   outstanding link at once. Copies already imported are separate sessions and
   are not affected. The deployment records its treatment of link

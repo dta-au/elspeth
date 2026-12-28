@@ -56,6 +56,13 @@ RECOVERY_WRITE = "session_operation_context=session_operation_context, required_
 
 MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     # terminal SQL
+    (
+        terminal.SERVICE,
+        "SessionServiceImpl._run_composer_terminal_sql",
+        "scope.durable_operation_id != running.claim.operation_id",
+        "False",
+    ),
+    (terminal.SERVICE, "SessionServiceImpl._run_composer_terminal_sql", "scope.claim_attempt != running.claim.attempt", "False"),
     (terminal.SERVICE, "SessionServiceImpl._run_composer_terminal_sql", " or (scope.proposal_id is not None)", ""),
     (
         terminal.SERVICE,

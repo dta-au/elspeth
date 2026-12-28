@@ -17,6 +17,7 @@ from elspeth.contracts import RunStatus
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError, check_run_open_to_command_line_resume
@@ -33,6 +34,7 @@ from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from tests.e2e.recovery.harness import _SOURCE_ROWS, _T0, _build_pipeline, _coordination_events, _run_to_interrupted_checkpoint
 from tests.fixtures.plugins import CollectSink
+from tests.fixtures.run_payload_admission import WEB_POLICY
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,7 @@ class _ServiceRun:
     run_id: str
     payload_root: Path
     checkpoint_config: RuntimeCheckpointConfig
+    payload_policy: RunPayloadPolicy | None = None
 
     def resume(self, **resume_arguments: bool) -> tuple[RunStatus, CollectSink]:
         """Resume through the public entry, as a new process would."""
@@ -53,7 +56,14 @@ class _ServiceRun:
             orchestrator = Orchestrator(
                 fresh_db, checkpoint_manager=checkpoints, checkpoint_config=self.checkpoint_config, clock=MockClock(start=_T0)
             )
-            result = orchestrator.resume(point, config, graph, payload_store=FilesystemPayloadStore(self.payload_root), **resume_arguments)
+            result = orchestrator.resume(
+                point,
+                config,
+                graph,
+                payload_store=FilesystemPayloadStore(self.payload_root),
+                payload_policy=self.payload_policy,
+                **resume_arguments,
+            )
             return result.status, sink
         finally:
             fresh_db.close()
@@ -79,8 +89,8 @@ def _service_admitted_run(tmp_path: Path, status: RunStatus) -> _ServiceRun:
     """
     db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
     permit = RunStartPermitBinding("service-admitted-run", "permit-1", 1, "a" * 64)
-    payload = stage_for_permit(db, root=tmp_path / "payloads", permit=permit).admission
-    payload_root = payload.binding.root
+    payload = stage_for_permit(db, root=tmp_path / "payloads", permit=permit, policy=WEB_POLICY)
+    payload_root = payload.store.binding.root
     checkpoint_config = RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row"))
     stop = threading.Event()
     config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS, shutdown_event=stop, interrupt_after=len(_SOURCE_ROWS))
@@ -91,11 +101,14 @@ def _service_admitted_run(tmp_path: Path, status: RunStatus) -> _ServiceRun:
         orchestrator.run(
             config,
             graph,
-            payload_store=FilesystemPayloadStore(payload_root),
-            payload_admission=payload,
+            payload_store=payload.store,
+            payload_context=payload,
+            payload_policy=WEB_POLICY,
             shutdown_event=stop,
             run_id=permit.run_id,
             run_start_permit=permit,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -115,7 +128,9 @@ def _service_admitted_run(tmp_path: Path, status: RunStatus) -> _ServiceRun:
             conn.execute(header.values(status=RunStatus.RUNNING, completed_at=None, reproducibility_grade=None))
         else:
             conn.execute(header.values(status=status))
-    return _ServiceRun(db=db, run_id=permit.run_id, payload_root=payload_root, checkpoint_config=checkpoint_config)
+    return _ServiceRun(
+        db=db, run_id=permit.run_id, payload_root=payload_root, checkpoint_config=checkpoint_config, payload_policy=WEB_POLICY
+    )
 
 
 def test_resume_of_a_running_service_run_is_refused_with_nothing_written(tmp_path: Path) -> None:

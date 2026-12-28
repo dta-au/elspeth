@@ -188,9 +188,19 @@ def test_verification_read_rejects_persisted_corruption(corruption: str, read_ma
     )
     # Model corrupted persisted Tier-1 data, bypassing write-time checks deliberately.
     with factory._db.engine.begin() as conn:
+        restore = None
+        if corruption.startswith("UPDATE runs "):
+            restore = conn.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_run_payload_update'"
+            ).scalar_one()
+            conn.exec_driver_sql("DROP TRIGGER trg_run_payload_update")
         conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
-        conn.execute(text(corruption))
-        conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+        try:
+            conn.execute(text(corruption))
+        finally:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+            if restore is not None:
+                conn.exec_driver_sql(restore)
     with pytest.raises(AuditIntegrityError):
         if read_many:
             factory.execution.get_verification_decisions_for_run("current")

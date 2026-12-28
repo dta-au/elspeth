@@ -25,7 +25,6 @@ What a real run leaves before the worker starts, per case:
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import patch
@@ -38,18 +37,14 @@ from sqlalchemy import func, select
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import checkpoints_table, run_start_admissions_table
-from elspeth.core.landscape.schema import runs_table as audit_runs
 from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.activation import ActivationTarget
-from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
-from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.core.retention.purge import PurgeManager
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.service import close_execute_lease_before_transfer
 from elspeth.web.sessions.models import runs_table, session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.fixtures.public_purge import _database_rows, assert_refused, tree_listing
 from tests.integration.web import test_execute_terminal_write_held as held
 from tests.integration.web.test_execute_terminal_write_held import (
     _bounded,
@@ -281,14 +276,10 @@ async def test_a_resume_worker_leaves_a_failed_run_to_recovery_and_frees_the_ses
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("purge", [False, True], ids=["intact", "purged"])
+@pytest.mark.parametrize("cleanup", [False, True], ids=["intact", "cleanup-refused"])
 @_bounded
-async def test_resume_worker_after_failed_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purge: bool) -> None:
-    """An exhausted source makes this failure resumable until its payloads are retired.
-
-    Submit the same stale recovery decision as the other ended-run cases.
-    Only the intact worker may hydrate the snapshot and publish output.
-    """
+async def test_resume_worker_after_failed_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup: bool) -> None:
+    """An exhausted source remains resumable even after a refused cleanup."""
     control = tmp_path / "control"
     control.mkdir(mode=0o700)
     target = ActivationTarget(control / "record", "web", 1)
@@ -303,24 +294,12 @@ async def test_resume_worker_after_failed_snapshot(tmp_path: Path, monkeypatch: 
         assert _audit_facts(run)["checkpoints"] > 0
         assert _output(run) is None
         with LandscapeDB.from_url(run.settings.get_landscape_url(), create_tables=False) as db:
-            header = select(audit_runs).where(audit_runs.c.run_id == run.run_id)
-            with db.write_connection() as conn:
-                finished = read_landscape_decision_time(conn) - timedelta(days=100)
-                conn.execute(
-                    audit_runs.update()
-                    .where(audit_runs.c.run_id == run.run_id)
-                    .values(started_at=finished - timedelta(seconds=1), completed_at=finished)
-                )
-                assert conn.execute(header).one().payloads_purged_at is None
-            if purge:
-                binding = require_ready_payload_root(db, run.settings.get_payload_store_path())
-                manager = PurgeManager(db, FilesystemPayloadStore.open_existing(binding))
-                result = manager.purge_payloads(target=target, retention_days=90, actor_id="operator")
-                assert result.complete and result.physical_removals > 0, result
-            with db.read_only_connection() as conn:
-                before = conn.execute(header).one()
-                assert (before.payloads_purged_at is not None) is purge
-            with structlog.testing.capture_logs() as logs, patch.object(files, "read_held", wraps=files.read_held) as reads:
+            if cleanup:
+                root = run.settings.get_payload_store_path()
+                before = (_database_rows(db), tree_listing(root), _saga(run))
+                assert_refused(["purge", "--yes"])
+                assert (_database_rows(db), tree_listing(root), _saga(run)) == before
+            with structlog.testing.capture_logs() as logs, patch.object(files, "read", wraps=files.read) as reads:
                 assert await _submit_resume_worker(run)
                 await run.until(lambda: _fence_released(run))
                 await run.until(run.thread_has_left_the_run)
@@ -329,20 +308,9 @@ async def test_resume_worker_after_failed_snapshot(tmp_path: Path, monkeypatch: 
                     for entry in logs
                     if entry["event"] == "run_worker_refusal_deferred_to_recovery"
                 ]
-                if purge:
-                    assert deferrals == [(run.run_id, "engine", "payloads_purged")]
-                    assert run.stored_status() == "running"
-                    with db.read_only_connection() as conn:
-                        assert conn.execute(header).one() == before
-                    await _recover_until_settled(run)
-                    reads.assert_not_called()
-                    assert _output(run) is None
-                    with db.read_only_connection() as conn:
-                        assert conn.execute(header).one() == before
-                else:
-                    assert not deferrals
-                    assert reads.called
-                    assert _output(run) is not None
-            expected = "failed" if purge else "completed"
+                assert not deferrals and reads.called
+                output = _output(run)
+                assert output is not None and output.splitlines() == held.TEST_CSV.read_bytes().splitlines()
+            expected = "completed"
             assert run.audit_status() == run.stored_status() == (await run.status())["status"] == expected
             assert run.stored_terminal_events() == [expected]

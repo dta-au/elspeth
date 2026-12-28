@@ -12,6 +12,7 @@ from sqlalchemy import delete, event, insert, select, update
 from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -34,8 +35,7 @@ RUN_ID = "run-pending-sink-admission"
 NOW = datetime(2026, 7, 16, 9, 0, tzinfo=UTC)
 
 # Explicit accessors for every column a legal PENDING_SINK bundle may carry. The
-# parametrized bundles below are keyed by column name (they are written straight
-# into the table), so the readback resolves through this table rather than a
+# parametrized bundles below are keyed by column name, so the readback resolves through this table rather than a
 # reflective attribute lookup on the owned TokenWorkItem: an unlisted key raises
 # KeyError here instead of silently reading nothing.
 _BUNDLE_FIELD_READERS: dict[str, Callable[[TokenWorkItem], object]] = {
@@ -48,11 +48,18 @@ _BUNDLE_FIELD_READERS: dict[str, Callable[[TokenWorkItem], object]] = {
 
 
 @pytest.fixture
-def pending_sink() -> Iterator[tuple[Tier1Engine, TokenSchedulerRepository, str, str]]:
+def bundle_values() -> dict[str, object]:
+    return {"pending_path": TerminalPath.DEFAULT_FLOW.value}
+
+
+@pytest.fixture
+def pending_sink(bundle_values: dict[str, object]) -> Iterator[tuple[Tier1Engine, TokenSchedulerRepository, str, str]]:
     db = LandscapeDB.in_memory()
     repo = TokenSchedulerRepository(db.engine)
-    payload = _seed_prerequisites(db.engine)
-    work_item_id = _seed_pending_sink(repo, payload=payload)
+    path = TerminalPath(bundle_values["pending_path"])
+    join_group_id = "join-1" if path is TerminalPath.COALESCED else None
+    payload = _seed_prerequisites(db.engine, join_group_id=join_group_id)
+    work_item_id = _seed_pending_sink(repo, payload=payload, path=path, join_group_id=join_group_id)
     try:
         yield db.engine, repo, work_item_id, payload
     finally:
@@ -171,8 +178,6 @@ def test_claim_pending_sink_accepts_complete_legal_bundle(
     bundle_values: dict[str, object],
 ) -> None:
     engine, repo, work_item_id, payload = pending_sink
-    with engine.begin() as conn:
-        conn.execute(update(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id).values(**bundle_values))
 
     before = landscape_database_now(engine)
     claimed = repo.claim_pending_sink(
@@ -266,7 +271,7 @@ def test_claim_pending_sink_update_rechecks_bundle_atomically(
     assert _durable_image(engine, work_item_id) == before
 
 
-def _seed_prerequisites(engine: Tier1Engine) -> str:
+def _seed_prerequisites(engine: Tier1Engine, *, join_group_id: str | None) -> str:
     payload = TokenSchedulerRepository.serialize_row_payload(
         PipelineRow({"id": 1}, SchemaContract(mode="OBSERVED", fields=(), locked=True))
     )
@@ -277,6 +282,7 @@ def _seed_prerequisites(engine: Tier1Engine) -> str:
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
@@ -313,7 +319,9 @@ def _seed_prerequisites(engine: Tier1Engine) -> str:
                 created_at=NOW,
             )
         )
-        conn.execute(insert(tokens_table).values(token_id="token-1", row_id="row-1", run_id=RUN_ID, created_at=NOW))
+        conn.execute(
+            insert(tokens_table).values(token_id="token-1", row_id="row-1", run_id=RUN_ID, created_at=NOW, join_group_id=join_group_id)
+        )
         database_now = datetime.now(UTC)
         for worker_id, role in (("producer-worker", "follower"), ("redrive-worker", "leader")):
             conn.execute(
@@ -339,11 +347,12 @@ def _seed_prerequisites(engine: Tier1Engine) -> str:
     return payload
 
 
-def _seed_pending_sink(repo: TokenSchedulerRepository, *, payload: str) -> str:
+def _seed_pending_sink(repo: TokenSchedulerRepository, *, payload: str, path: TerminalPath, join_group_id: str | None) -> str:
     item = repo.enqueue_ready(
         member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id="producer-worker"),
         token_id="token-1",
         row_id="row-1",
+        join_group_id=join_group_id,
         node_id="normalize",
         step_index=1,
         ingest_sequence=0,
@@ -359,7 +368,7 @@ def _seed_pending_sink(repo: TokenSchedulerRepository, *, payload: str) -> str:
         row_payload_json=payload,
         sink_name="sink-a",
         outcome=TerminalOutcome.SUCCESS.value,
-        path=TerminalPath.DEFAULT_FLOW.value,
+        path=path.value,
         error_hash=None,
         error_message=None,
         expected_lease_owner="producer-worker",

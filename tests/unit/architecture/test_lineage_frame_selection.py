@@ -105,6 +105,11 @@ _EXCEPTIONS: dict[tuple[str, str, str], str] = {
         _BRANCH_CLOSER_MAP,
     ): "Routes a just-forked child, whose innermost frame is its own fork.",
     (
+        "core/landscape/data_flow/tokens.py",
+        "RowTokenRepository.read_committed_expansion",
+        _LAST_FRAME,
+    ): "Reads the group that a committed expansion gave its own children, then compares every child's whole path; selects no owner.",
+    (
         "core/landscape/lineage_text.py",
         "LineageTextFormatter.format",
         _KIND_ACCESSOR,

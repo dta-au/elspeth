@@ -13,7 +13,6 @@ import inspect
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
 from typing import Any
 
 import pytest
@@ -22,7 +21,7 @@ from elspeth.contracts.errors import ROW_SCOPED_PLUGIN_ERRORS
 from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyKind, DependencyRejection
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
-from elspeth.core.payload_ledger import files, inline
+from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.rejections import record_refused_references
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -32,8 +31,8 @@ from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig, resolv
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.factories import make_context
+from tests.fixtures.payload_calls import _run
 from tests.helpers.tree_gate import iter_gate_sources
-from tests.unit.core.landscape.test_call_payload_publication import _run
 from tests.unit.plugins.transforms.aws.test_textract_inline_analysis import FakeInlineClient, _transform_for_client
 from tests.unit.plugins.transforms.aws.test_textract_inline_analysis import _row as _textract_row
 from tests.unit.plugins.transforms.aws.test_textract_inline_analysis import _run as _run_textract
@@ -151,10 +150,9 @@ def test_reader_stops_only_the_row_when_the_file_is_not_shown_yet(name: str, tmp
         digest = run.store.store(_CONTENT)
         policy = RunPayloadPolicy.for_storage(shared=True)
         port = PluginPayloadStore(RunPayloadStore.resume(run.db, binding=run.store.binding, token=run.token, policy=policy))
-        # Another server's file is late only after its claim is committed.
-        inline.settle_naming(run.store._ledger, [digest], deadline=monotonic() + 10)
         path = tmp_path / "payloads" / digest[:2] / digest
-        path.rename(path.with_name("not-shown-yet"))
-        # The engine records this class as the failure of the row and follows on_error.
+        hidden = path.rename(path.with_name("not-shown-yet"))
         with pytest.raises(ROW_SCOPED_PLUGIN_ERRORS, match="has not shown this file yet"):
             _READERS[name](port, digest)
+        hidden.rename(path)
+        assert port.retrieve(digest) == _CONTENT

@@ -50,6 +50,7 @@ from elspeth.engine.coalesce_executor import (
     CoalesceMergePlan,
     CoalesceOutcome,
     _BranchEntry,
+    _merge_data,
     _PendingCoalesce,
     build_coalesce_merge,
 )
@@ -447,6 +448,25 @@ def _blocked_item(
 
 
 class TestBuildCoalesceMerge:
+    @pytest.mark.parametrize(
+        ("branches", "expected_answer"),
+        [(["copy", "updated"], "short"), (["updated", "copy"], "complete")],
+    )
+    def test_union_order_selects_answer_and_preserves_distinct_copy(
+        self,
+        branches: list[str],
+        expected_answer: str,
+    ) -> None:
+        settings = _settings(branches=branches, merge="union")
+        entries = {
+            "copy": _BranchEntry(_make_token(branch_name="copy", data={"answer": "complete", "full_answer": "complete"}), 1.0, "copy"),
+            "updated": _BranchEntry(_make_token(branch_name="updated", data={"answer": "short"}), 2.0, "updated"),
+        }
+
+        merged, _, _, _ = _merge_data(settings, entries)
+
+        assert merged == {"answer": expected_answer, "full_answer": "complete"}
+
     def test_union_first_wins_plan_canonicalizes_consumed_tokens_but_preserves_arrival_order(self) -> None:
         settings = _settings(
             branches=["a", "b"],

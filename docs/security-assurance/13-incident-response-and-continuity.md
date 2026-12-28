@@ -292,7 +292,7 @@ decision explicit. A normal set is:
 | Landscape audit database | Database or provider snapshot, relevant journals/exports, connection target and integrity result | It is the authoritative run record. Never coerce Tier-1 rows to make a read or verification pass. |
 | Sessions database | Database or provider snapshot and schema/release identity | Holds session, identity, Composer, governance and session-operation coordination state. |
 | Local `auth.db`, when local authentication is enabled | Owner-only copy or platform snapshot | It is a separate credential store; restrict access as credential material. |
-| Payload store | Referenced content, hashes, retention state and storage metadata | A hash without content does not permit later rehydration. Preserve referenced payloads before purge. |
+| Payload store | Referenced content, hashes and storage metadata | A hash without content does not permit later rehydration. [Stored payload files](../runbooks/database-maintenance.md#payload-retention) cannot currently be removed. |
 | Managed blob directory | Affected session subtrees, file metadata and content hashes | Treat uploaded and generated content according to its classification. |
 | Pipeline outputs and external sinks | Output objects, target audit/version history and sink-effect records | Preserve target-side evidence before correction; do not manually repeat an uncertain effect. |
 | Configuration and release identity | Effective redacted configuration, settings file, commit, package/image digest, plugin inventory and deployment history | Store secret references, not plaintext secret values, in the general incident record. |
@@ -444,7 +444,7 @@ database structure, referenced-content checks and representative behaviour
 from `/api/ready` [EV-007]. It does not prove that a real backup ran or restored
 successfully, provide an atomic cross-store snapshot, choose provider PITR or
 object-store recovery, recover secret/key material, or recover every external
-output. The payload-retention default is not a backup-retention commitment.
+output. Set backup retention independently.
 
 ### 8.1 Backup inventory and ownership
 

@@ -209,3 +209,22 @@ def test_exact_parsed_pg16_wrapper_is_admitted() -> None:
 def test_parsed_body_cannot_acquire_a_general_sql_exception(mutation: dict[str, object]) -> None:
     with pytest.raises(SQLPolicyError):
         _admit_routine(replace(_parsed_wrapper(), **mutation))
+
+
+@pytest.mark.parametrize(
+    "table", ["payload_store_identity", "payload_namespaces", "payload_grants", "payload_imports", "payload_uses", "payload_refusals"]
+)
+def test_payload_trigger_requires_exact_owner_and_body(table: str) -> None:
+    name = f"fn_{table}_guard"
+    attachments = [f"trg_{table}_delete:{table}:11", f"trg_{table}_update:{table}:19"]
+    if table == "payload_uses":
+        attachments.insert(1, "trg_payload_uses_insert:payload_uses:7")
+    routine = replace(_trigger(), name=name, source=_trigger_body(name), attachments=attachments, attachment_count=len(attachments))
+    _admit_routine(routine)
+    for wrong in (
+        replace(routine, source="BEGIN RETURN NEW; END;"),
+        replace(routine, attachments=[item.replace(f":{table}:", ":runs:") for item in attachments]),
+        replace(routine, name="fn_payload_attempts_guard"),
+    ):
+        with pytest.raises(SQLPolicyError):
+            _admit_routine(wrong)

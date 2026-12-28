@@ -52,7 +52,7 @@ _FILES = frozenset(
         "TemporaryDirectory",
     ]
 )
-_STORES = frozenset(["store", "store_as", "retrieve", "retrieve_bounded", "read_held", "read_output", "restore_output"])
+_STORES = frozenset(["store", "store_as", "retrieve", "retrieve_bounded", "read_registered", "read_output", "restore_output"])
 _FACTORIES = frozenset(
     [
         "FilesystemPayloadStore",
@@ -109,8 +109,16 @@ _ROUTES = frozenset(
         "require_ready_payload_root",
         "require_ready_registration_on",
         "open_existing",
-        "publish_page_on",
-        "publish_receipt_page_on",
+        "write_uses_on",
+        "registered_on",
+        "sites_on",
+        "load_admission_on",
+        "admit_run_on",
+        "inherit_on",
+        "require_direct_on",
+        "settle_staged",
+        "prepare_uses",
+        "web_eligible",
         "stage_for_permit",
         "cancellation_for_permit",
         "member_payload_store",

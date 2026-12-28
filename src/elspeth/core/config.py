@@ -2017,12 +2017,13 @@ class PayloadStoreSettings(BaseModel):
         strict=True,
         description="Use bounded shared-filesystem retries for CLI payload reads and treat unresolved visibility as transient.",
     )
-    retention_days: int = Field(
-        default=90,
-        gt=0,
-        strict=True,
-        description="Default age in days for explicit managed payload purge. No automatic cleanup is scheduled.",
-    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_payload_retention(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "retention_days" in data:
+            raise ValueError("Remove payload_store.retention_days because this build cannot clean up payloads.")
+        return data
 
 
 class ExporterSettings(BaseModel):

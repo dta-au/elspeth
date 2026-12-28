@@ -539,12 +539,13 @@ before claim lets the reader consume the recipient's one verification claim.
 Recipient correctness, delivery/mailbox security and outbox lifecycle remain
 deployment controls [EV-018].
 
-A share link is intentionally replayable by any active signed-in identity that
-holds it. HMAC integrity, expiry, rate limiting, no-referrer policy and a
-digest-bound read-only snapshot constrain it, but the nonce is not replay
-defence and there is no intended-recipient binding, one-time use, per-token
-revocation or invalidation of older tokens on re-mint. Payload removal or
-global signing-key rotation invalidates access [EV-117].
+An active signed-in identity can reuse a version 3 link while the link
+and its grant are valid. The service checks the signature, scope, expiry
+and snapshot digest. It rate-limits requests and serves the review page
+with a no-referrer policy.
+Re-minting leaves existing links valid. Global signing-key rotation
+invalidates them [EV-117]. [Stored payload files](../runbooks/database-maintenance.md#payload-retention)
+cannot currently be removed.
 
 Risk references: `R-017` for share-capability theft/replay and `R-018` for
 email-verification token theft/substitution.
@@ -644,7 +645,7 @@ controlled register.
 | T-027 | S, T, R, D, E | Compromised dependency, action or image | 4.11 | Release artefacts and runtime (I, A) | SHA and digest pinning, scanning, provenance and signing | Residual | Critical — a compromised artefact executes with product authority | `R-015` |
 | T-028 | S, T, I, D, E | Unsafe deployment configuration undermines a product control | 4.12 | All deployment assets (C, I, A) | Fail-closed profiles, start-up checks and readiness | Deployment | Critical — the affected control may be a primary trust boundary | `R-016` if applicable |
 | T-029 | S, E | Reuse of a valid stolen session token | 4.1 | Identities and session tokens (C, I) | Bounded token/refresh lifetime and per-request identity-state check | Residual | High — the bearer can impersonate the identity until the credential loses authority | `R-001` |
-| T-030 | S, I | Stolen share capability replayed by another active identity | 4.14 | Frozen review content and participant privacy (C) | HMAC, sign-in/active check, expiry, rate limit, digest-bound read-only view, payload removal/global rotation | Residual | High — a bearer can repeatedly disclose sensitive review content during the capability lifetime | `R-017` |
+| T-030 | S, I | Stolen share capability replayed by another active identity | 4.14 | Frozen review content and participant privacy (C) | HMAC, sign-in/active check, expiry, rate limit, digest-bound read-only view, grant checks and global key rotation | Residual | High — a bearer can repeatedly disclose sensitive review content during the capability lifetime | `R-017` |
 | T-031 | S, I | Email-verification token theft or substitution wins the one valid claim | 4.14 | Verification attribution (I) | 24-hour expiry, transactional single-use claim, rate limit, owner-only outbox; a claim issues no session token, and sign-in needs the password and admission | Residual | Medium — the wrong actor can mark an address as verified | `R-018` |
 | T-032 | T, I, D, E | Untrusted MCP host/model abuses trained-operator mutation authority | 4.15 | Composition state and generated pipeline (C, I, A) | Local stdio, closed schemas, path guards, no blob/secret tools; dedicated host/scratch is deployment-controlled | Deployment | High — no app identity separates the host from all sessions in its scratch directory | `R-019` if applicable |
 | T-033 | T, R, I | Filesystem actor coherently tampers with Composer MCP state or evidence | 4.15 | Composition and local event evidence (C, I) | CAS, atomic replacement and byte/hash consistency checks | Deployment | High — coherent state/hash rewriting or shared writers defeats the application checks | `R-020` if applicable |

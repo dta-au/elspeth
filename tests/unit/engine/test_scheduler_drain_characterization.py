@@ -66,6 +66,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.results import FailureInfo
@@ -787,7 +788,8 @@ def test_recovery_statements_per_waiting_row() -> None:
         event.remove(setup.db.engine, "before_cursor_execute", note)
         counts[waiting] = len(statements)
 
-    assert counts[6] - counts[4] == counts[4] - counts[2] == 2 * 20, counts
+    # A run without stored files reads its mode at the lock and again at the claim.
+    assert counts[6] - counts[4] == counts[4] - counts[2] == 2 * 21, counts
 
 
 def test_recovery_notices_a_lost_leadership_at_the_next_claim() -> None:
@@ -1855,6 +1857,7 @@ def test_production_maintenance_evicts_only_stale_same_run_follower() -> None:
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",

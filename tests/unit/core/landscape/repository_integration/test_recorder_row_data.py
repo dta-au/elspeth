@@ -3,7 +3,6 @@
 
 import json
 from collections.abc import Iterator
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -82,18 +81,13 @@ class TestGetRowDataExplicitStates:
         assert result.state == RowDataState.STORE_NOT_CONFIGURED
         assert result.data is None
 
-    def test_purged(self, deployment: RetentionLandscape) -> None:
-        """The managed reader reports PURGED after retention removes the payload."""
+    def test_confirmed_absence(self, deployment: RetentionLandscape) -> None:
         row = _publish_row(deployment)
         assert _read(deployment, row).state == RowDataState.AVAILABLE
-        deployment.age(row.run_id, timedelta(days=40))
-        purge = deployment.purge(30)
-        assert purge.complete and purge.physical_removals == 1
-        assert row.source_data_ref is not None and not deployment.store.exists(row.source_data_ref)
-        result = _read(deployment, row)
-
-        assert result.state == RowDataState.PURGED
-        assert result.data is None
+        assert row.source_data_ref is not None
+        path = deployment.damage_file(row.source_data_ref)
+        assert _read(deployment, row) == RowDataResult(RowDataState.MISSING, None)
+        assert not path.exists()
 
     def test_available(self, deployment: RetentionLandscape) -> None:
         """Returns AVAILABLE with data when payload exists."""
@@ -122,14 +116,6 @@ class TestGetRowDataTier1Corruption:
         assert ref is not None
         payload_path = deployment.store.base_path / ref[:2] / ref
         payload_path.write_bytes(b"corrupted data that won't match hash")
-
-        with pytest.raises(AuditIntegrityError, match=f"Payload integrity check failed for row {row.row_id}"):
-            _read(deployment, row)
-
-    def test_missing_live_payload_is_not_a_purge(self, deployment: RetentionLandscape) -> None:
-        row = _publish_row(deployment)
-        assert row.source_data_ref is not None
-        assert deployment.store.delete(row.source_data_ref)
 
         with pytest.raises(AuditIntegrityError, match=f"Payload integrity check failed for row {row.row_id}"):
             _read(deployment, row)

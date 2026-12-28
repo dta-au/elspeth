@@ -874,11 +874,11 @@ class ResumeCoordinator:
         run, permit = runs_table.c, run_start_admissions_table.c
         with self._db.read_only_connection() as conn:
             row = conn.execute(
-                select(run.payload_mode, run.payloads_purged_at, permit.state)
+                select(run.payload_mode, permit.state)
                 .outerjoin(run_start_admissions_table, permit.run_id == run.run_id)
                 .where(run.run_id == run_id)
             ).one_or_none()
-        if row is None or row.payloads_purged_at is not None or row.state not in (None, RunStartAdmissionState.EXECUTING):
+        if row is None or row.state not in (None, RunStartAdmissionState.EXECUTING):
             raise PayloadAdmissionError("Checkpoint resume requires an executable run with retained payloads")
         if row.payload_mode == PayloadRunMode.AUDIT_ONLY and row.state is None and isinstance(payload_store, EphemeralPayloadStore):
             return None

@@ -7,7 +7,7 @@ durably before signing. An interrupted attempt without an active grant has
 an audit row but cannot issue a link.
 
 Readers accept the current ten-key snapshot only. Each inspect or import
-holds the exact grant under a bounded pin until its work settles. A new
+checks the exact grant and bearer expiry around each read. A new
 token for the same decision retains the grant's original expiry ceiling.
 
 Sink paths: when import is allowed, each sink path option that lies inside the
@@ -54,7 +54,7 @@ from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol, TypedDict
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy import desc, select
@@ -71,7 +71,7 @@ from elspeth.contracts.composer_state import CompositionMetadataPayload, Composi
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import declared_json, declared_json_loads
-from elspeth.contracts.payload_identity import PayloadPinError, ShareGrant
+from elspeth.contracts.payload_identity import PayloadGrantError, ShareGrant
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.canonical import canonical_json
@@ -314,6 +314,14 @@ class ParsedSnapshot:
     import_allowed: bool
     files: tuple[ShareFileEntry, ...]
     sink_paths: tuple[SinkPathEntry, ...]
+
+    def require_issue(self, held: HeldShare, user_id: str) -> None:
+        if (
+            self.import_allowed != (held.grant.scope == "import")
+            or self.blob["created_by_user_id"] != user_id
+            or tuple(entry["sha256"] for entry in self.files) != held.file_sha256s
+        ):
+            raise InvalidToken("share snapshot does not match grant")
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,7 +677,7 @@ def _build_snapshot(
 
 
 async def run_pinned_worker[**P, T](func: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-    """Join the worker before propagating cancellation and releasing its read pin."""
+    """Join the worker before propagating cancellation."""
     work = run_sync_in_worker(func, *args, **kwargs)
     try:
         worker = asyncio.create_task(work)
@@ -935,7 +943,7 @@ class ShareableReviewService:
             files=tuple(frozen.content for frozen in frozen_files),
         )
         if (
-            grant.holder.holder_id != str(event_id)
+            grant.grant_id != str(event_id)
             or grant.scope != scope
             or grant.grant_hash != snapshot.digest_hex
             or grant.expires_at != expires_at
@@ -970,7 +978,7 @@ class ShareableReviewService:
         envelope ensures the byte sequence varies).
 
         Reuse the current state's completion event and exact active grant.
-        A temporary read pin protects the snapshot during verification.
+        Check the live issue on both sides of snapshot verification.
         If the state drifts, the owner must mark ready again.
         """
         state_record = await self._session_service.get_current_state(session_id)
@@ -1005,21 +1013,22 @@ class ShareableReviewService:
         if not payload_digest.startswith(_DIGEST_PREFIX):
             raise RuntimeError("Unexpected share digest in review audit event")
         try:
-            grant = await run_sync_in_worker(
+            held, raw = await run_sync_in_worker(
                 self.grants.remint,
                 grant_id=event.id,
                 snapshot_sha256=payload_digest.removeprefix(_DIGEST_PREFIX),
                 expires_at=recorded_expires_at,
+                bearer_expires_at=expires_at,
             )
-        except (PayloadPinError, MissingPayloadError):
+            snapshot = await run_sync_in_worker(self.parse_snapshot, raw)
+            snapshot.require_issue(held, user_id)
+            await run_sync_in_worker(held.require_live)
+            grant = held.grant
+        except (PayloadGrantError, MissingPayloadError, InvalidToken):
             # An interrupted mark can leave an audit event without a grant.
             # Never substitute an older grant, even for the same digest.
             raise CompositionNotRunnableError(reason="not_marked_ready", detail=_NOT_MARKED_READY_DETAIL) from None
-        if (
-            grant.holder.holder_id != event.id
-            or _DIGEST_PREFIX + grant.grant_hash != payload_digest
-            or grant.expires_at != recorded_expires_at
-        ):
+        if grant.grant_id != event.id or _DIGEST_PREFIX + grant.grant_hash != payload_digest or grant.expires_at != recorded_expires_at:
             raise RuntimeError("Recovered share grant disagrees with the audited snapshot")
         token = self._sign_token(
             grant=grant,
@@ -1058,10 +1067,15 @@ class ShareableReviewService:
         return await run_pinned_worker(self._inspect, self._signer.verify(token))
 
     def _inspect(self, payload: ShareTokenPayload) -> SharedInspectResponse:
-        """Read, project and release in one worker, even if the caller disconnects."""
+        """Check the bearer again before returning the public projection."""
         with ExitStack() as stack:
-            snapshot, _held = self._open_snapshot(stack, payload)
-            return self._public_response(payload, snapshot)
+            snapshot, held = self._open_snapshot(stack, payload)
+            response = self._public_response(payload, snapshot)
+            try:
+                held.require_live()
+            except PayloadGrantError as exc:
+                raise InvalidToken("unavailable share grant") from exc
+            return response
 
     @staticmethod
     def _public_response(payload: ShareTokenPayload, snapshot: ParsedSnapshot) -> SharedInspectResponse:
@@ -1097,25 +1111,20 @@ class ShareableReviewService:
     def _open_snapshot(self, stack: ExitStack, payload: ShareTokenPayload) -> tuple[ParsedSnapshot, HeldShare]:
         grant = payload.grant
         try:
-            held = stack.enter_context(self.grants.hold(grant, owner_id=uuid4().hex))
+            held = stack.enter_context(self.grants.hold(grant, expires_at=payload.expires_at))
             if held.grant != grant or held.snapshot_sha256 != grant.grant_hash or payload.expires_at <= datetime.now(UTC):
                 raise InvalidToken("unavailable share grant")
             snapshot = self.parse_snapshot(held.retrieve(held.snapshot_sha256))
-        except PayloadPinError as exc:
+        except PayloadGrantError as exc:
             raise InvalidToken("unavailable share grant") from exc
         except MissingPayloadError as exc:
             raise PayloadNotFoundError(grant.grant_hash) from exc
-        if (
-            snapshot.import_allowed != (grant.scope == "import")
-            or snapshot.blob["created_by_user_id"] != payload.created_by_user_id
-            or tuple(entry["sha256"] for entry in snapshot.files) != held.file_sha256s
-        ):
-            raise InvalidToken("share snapshot does not match grant")
+        snapshot.require_issue(held, payload.created_by_user_id)
         return snapshot, held
 
     @asynccontextmanager
     async def hold_snapshot(self, *, token: str) -> AsyncIterator[tuple[ShareTokenPayload, ParsedSnapshot, HeldShare]]:
-        """Keep the exact grant pinned across inspection or import acceptance."""
+        """Bind each read and import acceptance to this signed issue and expiry."""
         payload = self._signer.verify(token)
         stack = ExitStack()
         try:

@@ -326,7 +326,7 @@ class SinkEffectReservation:
             self._payload_store,
             coordination_token,
             request,
-            existing=frozenset(row.payload_hash for row in prior.values()),
+            existing=_member_payloads(prior.values()),
         )
         with fenced_leader_transaction(
             self._db.engine,

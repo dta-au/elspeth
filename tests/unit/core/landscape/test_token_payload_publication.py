@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import Connection, Insert, event, insert, select
+from sqlalchemy import Connection, Insert, event, select
 from sqlalchemy.engine import ExecutionContext
 
 from elspeth.contracts import Determinism, NodeType, RoutingMode, Row, Token
@@ -21,26 +19,22 @@ from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.payload_dependencies import PayloadDependencyError
 from elspeth.contracts.payload_identity import PayloadUnregisteredError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.scheduler import SourceIngestSpec, TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.contracts.types import NodeID
+from elspeth.core.canonical import stable_hash
+from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.payload_fencing import leader_payload_preparation
-from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM
 from elspeth.core.landscape.run_coordination_repository import SeatReleaseOutcome
 from elspeth.core.landscape.schema import (
-    PayloadAuditEventKind,
-    nodes_table,
-    payload_associations_table,
-    payload_attempts_table,
-    payload_audit_events_table,
-    payload_claims_table,
-    payload_declarations_table,
-    payload_publications_table,
+    payload_refusals_table,
+    payload_uses_table,
     rows_table,
-    run_attributions_table,
     run_coordination_events_table,
     token_work_items_table,
     tokens_table,
@@ -49,22 +43,23 @@ from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from tests.fixtures.landscape import make_factory
+from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
+from tests.fixtures.run_payload_admission import active_run_payload, promoted, staged
+from tests.helpers.payload_writes import owner_uses
 from tests.unit.core.landscape.test_quarantine_ingest import _Harness, _ingest
-from tests.unit.core.payload_ledger.test_inspection import _admit
-from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 
 _SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _BLOB = b"child"
 _REF = sha256(_BLOB).hexdigest()
 _SOURCE = b'{"blob_ref":"' + _REF.encode() + b'"}'
 _KEY = sha256(_SOURCE).hexdigest()
-_REFUSALS = select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("refuse:"))
+_REFUSALS = select(payload_refusals_table)
+_READER = '["scalar","read","blob_ref",null]'
 
 
-@pytest.fixture
-def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
-    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as ledger:
-        yield ledger
+def _envelope(ref: str) -> str:
+    contract = SchemaContract(mode="OBSERVED", fields=(), locked=True)
+    return sha256(checkpoint_dumps({"data": {"blob_ref": ref}, "contract": contract.to_checkpoint_format()}).encode()).hexdigest()
 
 
 def _factory(
@@ -90,6 +85,7 @@ def _factory(
     graph.add_edge("collect", "read", label="continue")
     graph.add_edge("coalesce", "read", label="continue")
     graph.add_edge("source", "sink_bad", label="__quarantine__", mode=RoutingMode.DIVERT)
+    graph.set_node_step_map({NodeID("source"): 0, NodeID("gate"): 1, NodeID("expand"): 2})
     context = (
         staged(db, tmp_path) if policy is None else RunPayloadContext.stage(db, root=tmp_path / "payload", run_id="a-run", policy=policy)
     )
@@ -116,18 +112,6 @@ def _factory(
             coordination_token=leader,
         )
     return factory, active, leader
-
-
-def _attribute(db: LandscapeDB, run_id: str, user_id: str) -> None:
-    with db.write_connection() as conn:
-        conn.execute(
-            insert(run_attributions_table).values(
-                run_id=run_id,
-                recorded_at=datetime.now(UTC),
-                initiated_by_user_id=user_id,
-                auth_provider_type="local",
-            )
-        )
 
 
 def _web_policy(user_id: str) -> RunPayloadPolicy:
@@ -161,25 +145,26 @@ def _source(factory: RecorderFactory, leader: CoordinationToken, ref: str, *, sc
     return row.source_data_ref
 
 
-def _roles(db: LandscapeDB, *, owner_table: str = "rows") -> set[tuple[str, str, str, bool, int]]:
-    p, f, d = payload_publications_table, payload_associations_table, payload_declarations_table
-    with db.read_only_connection() as conn:
-        records = conn.execute(
-            select(p.c.owner_key, f.c.field_name, f.c.sha256, f.c.critical, d.c.edge_count)
-            .join_from(p, f, p.c.publication_id == f.c.publication_id)
-            .join_from(p, d, p.c.publication_id == d.c.publication_id)
-            .where(p.c.owner_table == owner_table)
-        )
-        return {tuple(row) for row in records}
+def _sites(store: RunPayloadStore, table: str, keys: list[str]) -> set[tuple[str, str]]:
+    prefixes = {stable_hash((store.run_id, table, key)) for key in keys}
+    return {
+        (site, digest)
+        for ns, _, _, purpose, site, digest in owner_uses(store.db, "RUN", store.run_id)
+        if ns == store.binding.namespace and purpose == "CONTENT" and site[:64] in prefixes
+    }
+
+
+def _site(store: RunPayloadStore, table: str, key: str, field: str) -> str:
+    return stable_hash((store.run_id, table, key)) + stable_hash(field)
 
 
 class SourcePublicationCases:
     """The same fenced publication and rejection checks on each database."""
 
     @pytest.mark.parametrize("scheduled", [False, True])
-    @pytest.mark.parametrize("determinism,critical", [(Determinism.IO_READ, True), (Determinism.DETERMINISTIC, False)])
+    @pytest.mark.parametrize("determinism", [Determinism.IO_READ, Determinism.DETERMINISTIC])
     def test_cold_reference_and_source_bytes_are_published_together(
-        self, ledger_db: LandscapeDB, tmp_path: Path, scheduled: bool, determinism: Determinism, critical: bool
+        self, ledger_db: LandscapeDB, tmp_path: Path, scheduled: bool, determinism: Determinism
     ) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path, determinism=determinism)
         writer = RunPayloadStore.resume(ledger_db, binding=active.binding, token=leader)
@@ -187,9 +172,9 @@ class SourcePublicationCases:
         assert _source(factory, leader, _REF, scheduled=scheduled) == _KEY
         assert active.retrieve(_KEY) == _SOURCE
         assert active.retrieve(_REF) == _BLOB
-        assert _roles(ledger_db) == {
-            ("row", "source_data_ref", _KEY, critical, 0),
-            ("row", '["scalar","read","blob_ref",null]', _REF, True, 0),
+        assert _sites(active, "rows", ["row"]) == {
+            (_site(active, "rows", "row", "source_data_ref"), _KEY),
+            (_site(active, "rows", "row", _READER), _REF),
         }
 
     @pytest.mark.parametrize(
@@ -209,26 +194,8 @@ class SourcePublicationCases:
             refusal = conn.execute(select(run_coordination_events_table).where(events.event_type == "fence_refusal")).one()
             assert (refusal.run_id, refusal.worker_id, refusal.leader_epoch) == (leader.run_id, leader.worker_id, leader.leader_epoch)
             assert json.loads(refusal.context_json) == {"verb": verb}
-            for table in (rows_table, tokens_table, token_work_items_table, payload_attempts_table, payload_audit_events_table):
+            for table in (rows_table, tokens_table, token_work_items_table, payload_uses_table, payload_refusals_table):
                 assert conn.execute(select(table)).all() == []
-
-    def test_each_source_node_is_asked_for_its_determinism_once(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        """The answer decides whether the row's payload is critical, so it must stay the node's own."""
-        factory, _store, leader = _factory(ledger_db, tmp_path)
-        tokens = factory.data_flow.tokens
-        with ledger_db.read_only_connection() as conn:
-            kinds = dict(conn.execute(select(nodes_table.c.node_id, nodes_table.c.determinism)).tuples().all())
-        expected = {node: kind in _REPLAY_ONLY_DETERMINISM for node, kind in kinds.items()}
-        assert set(expected.values()) == {True, False}
-        with patch.object(tokens._ops, "execute_fetchone", wraps=tokens._ops.execute_fetchone) as reads:
-            for _ in range(3):
-                assert {node: tokens._critical_for_source(leader.run_id, row_id="row", source_node_id=node) for node in kinds} == expected
-            assert reads.call_count == len(kinds)
-            # Another run has nodes of its own, and a node that is not there is never remembered.
-            for _ in range(2):
-                with pytest.raises(AuditIntegrityError, match="Missing source node"):
-                    tokens._critical_for_source("another", row_id="row", source_node_id=next(iter(kinds)))
-            assert reads.call_count == len(kinds) + 2
 
     def test_ingest_failure_rolls_back_publication_and_owner(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
@@ -239,8 +206,11 @@ class SourcePublicationCases:
         ) -> None:
             compiled = context.compiled
             if compiled is not None and isinstance(compiled.statement, Insert) and compiled.statement.table is token_work_items_table:
-                published = payload_publications_table.c
-                assert conn.scalar(select(published.owner_key).where(published.owner_table == "rows")) == "row"
+                u = payload_uses_table.c
+                assert set(conn.execute(select(u.site, u.digest).where(u.site != ""))) == {
+                    (_site(active, "rows", "row", "source_data_ref"), _KEY),
+                    (_site(active, "rows", "row", _READER), _REF),
+                }
                 raise RuntimeError("interrupted after publication")
 
         event.listen(ledger_db.engine, "before_cursor_execute", interrupt_claim)
@@ -250,26 +220,19 @@ class SourcePublicationCases:
         finally:
             event.remove(ledger_db.engine, "before_cursor_execute", interrupt_claim)
         with ledger_db.read_only_connection() as conn:
-            for table in (rows_table, tokens_table, token_work_items_table, payload_associations_table):
+            for table in (rows_table, tokens_table, token_work_items_table):
                 assert conn.execute(select(table)).all() == []
-            assert conn.execute(select(payload_publications_table).where(payload_publications_table.c.owner_table != "runs")).all() == []
+            assert conn.execute(select(payload_uses_table).where(payload_uses_table.c.site != "")).all() == []
 
     def test_source_rejects_prepared_receipt_missing_a_declared_consumer(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
         active.store(_BLOB)
         source = SourceIngestSpec("source", 0, 0, 0, "row", "first", {"blob_ref": _REF})
         prepared = factory.data_flow.prepare_source_row(coordination_token=leader, source=source)
-        assert prepared.publication is not None
-        receipt = prepared.publication.receipt
-        partial = active.prepare(
-            tuple(a for a in receipt.associations if a.field_name == "source_data_ref"),
-            publication_id=receipt.publication_id,
-            operation_id=receipt.operation_id,
-            owner_table=receipt.owner_table,
-            owner_key=receipt.owner_key,
-        )
-        with pytest.raises(AuditIntegrityError, match="does not match the row"), ledger_db.write_connection() as conn:
-            factory.data_flow.insert_row_with_token_on(conn, coordination_token=leader, prepared=replace(prepared, publication=partial))
+        partial = tuple(use for use in prepared.uses if use.digest == _KEY)
+        assert len(partial) == 1 and len(prepared.uses) == 2
+        with pytest.raises(AuditIntegrityError, match="lacks an accepted site"), ledger_db.write_connection() as conn:
+            factory.data_flow.insert_row_with_token_on(conn, coordination_token=leader, prepared=replace(prepared, uses=partial))
         with ledger_db.read_only_connection() as conn:
             assert conn.execute(select(rows_table)).all() == []
 
@@ -286,28 +249,27 @@ class SourcePublicationCases:
         assert _source(factory, leader, ref, scheduled=scheduled) == digest
         # The row keeps its original value. Only the association is absent.
         assert active.retrieve(digest) == source
-        assert _roles(ledger_db) == {("row", "source_data_ref", digest, True, 0)}
+        assert _sites(active, "rows", ["row"]) == {(_site(active, "rows", "row", "source_data_ref"), digest)}
         with ledger_db.read_only_connection() as conn:
             event = conn.execute(_REFUSALS).one()
-        assert event.event_kind == PayloadAuditEventKind.DECISION
-        assert event.sha256 == (_REF if ref == _REF else digest)
-        assert event.actor_id == leader.worker_id
+        assert event.digest == (_REF if ref == _REF else None)
+        assert event.worker_id == leader.worker_id
         assert "noncanonical-ref-test" not in event.evidence_json
         evidence = json.loads(event.evidence_json)
         assert evidence["action"] == "payload_reference_refused"
-        assert (evidence["run_id"], evidence["row_id"], evidence["owner_table"]) == (leader.run_id, "row", "rows")
+        assert (event.run_id, event.row_id, evidence["owner_table"]) == (leader.run_id, "row", "rows")
         assert evidence["failure"] == failure
         assert evidence["references"] == [{"kind": "scalar", "node_id": "read", "field": "blob_ref", "index": None, "limit": None}]
 
     def test_web_user_row_reference_scope_matches_an_unknown_reference(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        foreign = _admit(ledger_db, tmp_path / "payload", "owner-run", _BLOB)
-        _attribute(ledger_db, "owner-run", "owner")
+        foreign = active_run_payload(ledger_db, tmp_path / "payload", "owner-run", policy=_web_policy("owner")).store(_BLOB)
         factory, active, leader = _factory(ledger_db, tmp_path, policy=_web_policy("reader"))
-        _attribute(ledger_db, leader.run_id, "reader")
+
         own = active.store(b"current run content")
         journal_content = b"current run journal content"
         journal = sha256(journal_content).hexdigest()
-        active.journal_hold(refs=(), supplied=(journal_content,))
+        active.verify((journal,), content={journal: journal_content})
+        active.settle_staged()
         unknown = sha256(b"not registered").hexdigest()
 
         def publish(row_id: str, index: int, ref: str) -> None:
@@ -322,43 +284,39 @@ class SourcePublicationCases:
                 coordination_token=leader,
             )
 
-        with patch.object(files, "verify_member", wraps=files.verify_member) as verifications:
+        with patch.object(files, "read", wraps=files.read) as verifications:
             publish("foreign-row", 0, foreign)
             publish("unknown-row", 1, unknown)
             publish("own-row", 2, own)
             publish("journal-row", 3, journal)
-        assert foreign not in [call.args[2].sha256 for call in verifications.call_args_list]
-
+        assert {call.args[1] for call in verifications.call_args_list} == {own, journal}
+        assert foreign not in {u[-1] for u in owner_uses(ledger_db, "RUN", leader.run_id)}
         with ledger_db.read_only_connection() as conn:
-            reader_claim = conn.scalar(
-                select(payload_claims_table.c.attempt_id).where(
-                    payload_claims_table.c.namespace == active.binding.namespace,
-                    payload_claims_table.c.sha256 == foreign,
-                    payload_claims_table.c.holder_id == active.run_id,
-                )
-            )
-            refusals = {row.sha256: row for row in conn.execute(_REFUSALS)}
-        assert reader_claim is None
+            refusals = {row.digest: row for row in conn.execute(_REFUSALS)}
         assert set(refusals) == {foreign, unknown}
         evidence = []
         for digest in (foreign, unknown):
             item = json.loads(refusals[digest].evidence_json)
-            for field in ("row_id", "owner_key", "envelope_sha256"):
+            for field in ("owner_key", "envelope_sha256"):
                 item[field] = "<row>"
             evidence.append(item)
         assert evidence[0] == evidence[1]
         assert evidence[0]["failure"] == "unregistered_payload"
-        assert ("own-row", '["scalar","read","blob_ref",null]', own, True, 0) in _roles(ledger_db)
-        assert ("journal-row", '["scalar","read","blob_ref",null]', journal, True, 0) in _roles(ledger_db)
+        for key, ref in (("own-row", own), ("journal-row", journal)):
+            assert (_site(active, "rows", key, _READER), ref) in _sites(active, "rows", [key])
+        assert active.store(_BLOB) == foreign
+        fresh = RunPayloadStore.resume(ledger_db, binding=active.binding, token=leader, policy=_web_policy("reader"))
+        assert fresh.retrieve(foreign) == _BLOB
+        assert fresh.verify((foreign,)) == ()
+        assert (active.binding.namespace, "RUN", leader.run_id, "SUPPLIED", "", foreign) in owner_uses(ledger_db, "RUN", leader.run_id)
 
     def test_web_user_row_reference_scope_queries_a_digest_once(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
-        permitted = _admit(ledger_db, tmp_path / "payload", "owner-run", _BLOB)
-        _attribute(ledger_db, "owner-run", "reader")
-        factory, _active, leader = _factory(ledger_db, tmp_path, policy=_web_policy("reader"))
+        permitted = active_run_payload(ledger_db, tmp_path / "payload", "owner-run", policy=_web_policy("reader")).store(_BLOB)
+        factory, active, leader = _factory(ledger_db, tmp_path, policy=_web_policy("reader"))
         statements: list[str] = []
 
         def record_statement(_conn, _cursor, statement, _parameters, _context, _many) -> None:
-            if "payload_claims" in statement and "run_attributions" in statement:
+            if "JOIN run_attributions" in statement and "payload_uses" in statement:
                 statements.append(statement)
 
         event.listen(ledger_db.engine, "before_cursor_execute", record_statement)
@@ -379,7 +337,42 @@ class SourcePublicationCases:
 
         assert len(statements) == 1
         assert " IN (" in statements[0]
-        assert len([role for role in _roles(ledger_db) if role[1] == '["scalar","read","blob_ref",null]']) == 5
+        for i in range(5):
+            key = f"row-{i}"
+            assert (_site(active, "rows", key, _READER), permitted) in _sites(active, "rows", [key])
+        assert (active.binding.namespace, "RUN", leader.run_id, "SUPPLIED", "", permitted) not in owner_uses(
+            ledger_db, "RUN", leader.run_id
+        )
+
+    @pytest.mark.parametrize("retry_id", [None])
+    def test_interrupted_source_preparation_preserves_the_original_refusal(
+        self, ledger_db: LandscapeDB, tmp_path: Path, retry_id: str | None
+    ) -> None:
+        factory, active, leader = _factory(ledger_db, tmp_path)
+        row_id = stable_hash((leader.run_id, "source", 0))[:32]
+        source = SourceIngestSpec("source", 0, 0, 0, row_id, "uncommitted", {"blob_ref": _REF})
+        factory.data_flow.prepare_source_row(coordination_token=leader, source=source)
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(select(rows_table)).all() == []
+            saved = conn.execute(_REFUSALS).one()
+            assert (saved.row_id, saved.digest) == (row_id, _REF)
+        assert active.store(_BLOB) == _REF
+        fresh = RunPayloadStore.resume(ledger_db, binding=active.binding, token=leader, dependencies=active.dependencies)
+        flow = make_factory(ledger_db, payload_store=fresh).data_flow
+        with pytest.raises(AuditIntegrityError, match="different envelope"):
+            flow.create_row_with_token(
+                "source", 0, {"blob_ref": _REF, "extra": 1}, source_row_index=0, ingest_sequence=0, coordination_token=leader
+            )
+        row, _ = flow.create_row_with_token(
+            "source", 0, source.data, source_row_index=0, ingest_sequence=0, row_id=retry_id, coordination_token=leader
+        )
+        if retry_id is None:
+            assert row.row_id == row_id
+        assert _sites(fresh, "rows", [row.row_id]) == {(_site(fresh, "rows", row.row_id, "source_data_ref"), _KEY)}
+        with pytest.raises(PayloadNotFoundError):
+            fresh.read_registered(_REF, declared=True, row_ids=(row.row_id,), step="read")
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(_REFUSALS.where(payload_refusals_table.c.row_id == row_id)).one() == saved
 
     def test_refusal_is_fixed_for_the_row_but_not_for_another(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
@@ -395,8 +388,8 @@ class SourcePublicationCases:
             output_contract=contract,
             step_in_pipeline=2,
         )
-        assert [role[1] for role in _roles(ledger_db, owner_table="tokens")] == ["token_data_ref"]
-        assert len(children) == 1
+        (child,) = children
+        assert _sites(active, "tokens", [child.token_id]) == {(_site(active, "tokens", child.token_id, "token_data_ref"), _envelope(_REF))}
         factory.data_flow.create_row_with_token(
             "source",
             1,
@@ -407,7 +400,7 @@ class SourcePublicationCases:
             ingest_sequence=1,
             coordination_token=leader,
         )
-        assert ("next", '["scalar","read","blob_ref",null]', _REF, True, 0) in _roles(ledger_db)
+        assert (_site(active, "rows", "next", _READER), _REF) in _sites(active, "rows", ["next"])
         with ledger_db.read_only_connection() as conn:
             assert len(conn.execute(_REFUSALS).all()) == 1
 
@@ -425,9 +418,11 @@ class SourcePublicationCases:
             output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
             step_in_pipeline=2,
         )
-        roles = _roles(ledger_db, owner_table="tokens")
-        assert {role[0] for role in roles if role[1] == "token_data_ref"} == {child.token_id for child in children}
-        assert [role[0] for role in roles if role[1] != "token_data_ref"] == [children[0].token_id]
+        assert len(children) == 3
+        assert _sites(active, "tokens", [c.token_id for c in children]) == {
+            (_site(active, "tokens", child.token_id, "token_data_ref"), _envelope(ref))
+            for child, ref in zip(children, (_REF, "wrong-format", absent), strict=True)
+        } | {(_site(active, "tokens", children[0].token_id, _READER), _REF)}
         with ledger_db.read_only_connection() as conn:
             evidence = [json.loads(item.evidence_json) for item in conn.execute(_REFUSALS)]
         assert sorted(item["failure"] for item in evidence) == ["invalid_blob_ref", "unregistered_payload"]
@@ -459,10 +454,6 @@ class SourcePublicationCases:
         with ledger_db.read_only_connection() as conn:
             assert conn.execute(_REFUSALS).all() == before
             assert conn.execute(select(tokens_table.c.token_id)).scalar_one() == "first"
-            rejected = conn.execute(
-                select(payload_audit_events_table).where(payload_audit_events_table.c.operation_id.startswith("reject:"))
-            ).all()
-        assert len(rejected) == (error is PayloadDependencyError)
 
     def test_runnable_source_cannot_be_recorded_using_a_payload_free_repository(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, _, leader = _factory(ledger_db, tmp_path)
@@ -479,7 +470,7 @@ class SourcePublicationCases:
             row = conn.execute(select(rows_table)).one()
             assert conn.scalar(select(token_work_items_table.c.row_id)) == row.row_id == result.token.row_id
         assert active.retrieve(row.source_data_ref) == b'{"blob_ref":"invalid"}'
-        assert _roles(ledger_db) == {(row.row_id, "source_data_ref", row.source_data_ref, True, 0)}
+        assert _sites(active, "rows", [row.row_id]) == {(_site(active, "rows", row.row_id, "source_data_ref"), row.source_data_ref)}
 
     def test_fork_publishes_only_the_chosen_branch_inputs_including_an_empty_branch(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
@@ -497,15 +488,8 @@ class SourcePublicationCases:
             row_data=payload,
             step_in_pipeline=1,
         )
-        assert _roles(ledger_db, owner_table="tokens") == {(children[0].token_id, '["scalar","read","blob_ref",null]', _REF, True, 0)}
-        pubs, decl = payload_publications_table, payload_declarations_table
-        with ledger_db.read_only_connection() as conn:
-            declared = conn.execute(
-                select(pubs.c.owner_key, decl.c.edge_count)
-                .join_from(pubs, decl, pubs.c.publication_id == decl.c.publication_id)
-                .where(pubs.c.owner_table == "tokens")
-            ).all()
-        assert sorted(declared) == sorted((child.token_id, 0) for child in children)
+        assert len(children) == 2
+        assert _sites(active, "tokens", [c.token_id for c in children]) == {(_site(active, "tokens", children[0].token_id, _READER), _REF)}
 
     def test_fork_refusal_requires_the_current_item_and_keeps_both_children(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         factory, active, leader = _factory(ledger_db, tmp_path)
@@ -533,7 +517,7 @@ class SourcePublicationCases:
         first = fork(item)
         assert len(first) == 2
         assert [child.token_id for child in fork(item)] == [child.token_id for child in first]
-        assert _roles(ledger_db, owner_table="tokens") == set()
+        assert _sites(active, "tokens", [c.token_id for c in first]) == set()
         with ledger_db.read_only_connection() as conn:
             decision = conn.execute(_REFUSALS).one()
         assert "not-a-reference" not in decision.evidence_json
@@ -567,18 +551,43 @@ class SourcePublicationCases:
         (merged,) = result.children
         with ledger_db.read_only_connection() as conn:
             ref = conn.scalar(select(tokens_table.c.token_data_ref).where(tokens_table.c.token_id == merged.token_id))
-        assert child.token_data_ref is not None
-        assert ref is not None
-        assert _roles(ledger_db, owner_table="tokens") == {
-            (child.token_id, "token_data_ref", child.token_data_ref, False, 0),
-            (child.token_id, '["scalar","read","blob_ref",null]', other, True, 0),
-            (merged.token_id, "token_data_ref", ref, False, 0),
-            (merged.token_id, '["scalar","read","blob_ref",null]', _REF, True, 0),
+        assert child.token_data_ref == _envelope(other)
+        assert ref == _envelope(_REF)
+        assert _sites(active, "tokens", [child.token_id, merged.token_id]) == {
+            (_site(active, "tokens", key, role), digest)
+            for key, blob in ((child.token_id, other), (merged.token_id, _REF))
+            for role, digest in (("token_data_ref", _envelope(blob)), (_READER, blob))
         }
 
-
-class TestSQLiteSourcePublications(SourcePublicationCases):
-    """Use a disposable local database backed by a real payload directory."""
+    def test_exchanged_children_stop_cold_recovery(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
+        factory, store, leader = _factory(ledger_db, tmp_path)
+        left, right = store.store(_BLOB), store.store(b"other")
+        row, parent, item = _claim(factory, leader, left)
+        ref = TokenRef(token_id=parent.token_id, run_id=leader.run_id)
+        children, _ = factory.data_flow.expand_token(
+            ref,
+            row.row_id,
+            [{"blob_ref": left}, {"blob_ref": right}],
+            member_token=leader.membership,
+            work_item=item,
+            node_id="expand",
+            output_contract=SchemaContract(mode="OBSERVED", fields=(), locked=True),
+            step_in_pipeline=2,
+        )
+        with ledger_db.write_connection() as conn:
+            for child, blob in zip(children, (right, left), strict=True):
+                assert (
+                    conn.execute(
+                        tokens_table.update().where(tokens_table.c.token_id == child.token_id).values(token_data_ref=_envelope(blob))
+                    ).rowcount
+                    == 1
+                )
+        fresh = RunPayloadStore.resume(ledger_db, binding=store.binding, token=leader, dependencies=store.dependencies)
+        with patch.object(files, "read", wraps=files.read) as reads, pytest.raises(AuditIntegrityError, match="site"):
+            make_factory(ledger_db, payload_store=fresh).data_flow.read_committed_expansion(
+                ref, member_token=leader.membership, work_item=item
+            )
+        reads.assert_not_called()
 
     def test_repeated_expansion_never_replaces_a_lost_decision(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         """The first commit decided this reference. Its missing record is damage, even if the same decision fits."""
@@ -598,15 +607,20 @@ class TestSQLiteSourcePublications(SourcePublicationCases):
             return [child.token_id for child in children]
 
         assert expand() == expand()
-        events = payload_audit_events_table
+        events = payload_refusals_table
         with ledger_db.write_connection() as conn:
-            conn.exec_driver_sql("DROP TRIGGER trg_payload_audit_events_delete")
-            assert conn.execute(events.delete().where(events.c.operation_id.startswith("refuse:"), events.c.sha256 == _REF)).rowcount == 1
-        with pytest.raises(PayloadUnregisteredError):
+            conn.exec_driver_sql(
+                "DROP TRIGGER trg_payload_refusals_delete" + (" ON payload_refusals" if conn.dialect.name == "postgresql" else "")
+            )
+            assert conn.execute(events.delete().where(events.c.digest == _REF)).rowcount == 1
+        active_run_payload(ledger_db, tmp_path / "payload", "other").store(_BLOB)
+        with pytest.raises(AuditIntegrityError, match="site"):
             expand()
         with ledger_db.read_only_connection() as conn:
-            assert conn.execute(_REFUSALS.where(events.c.sha256 == _REF)).all() == []
+            assert conn.execute(_REFUSALS.where(events.c.digest == _REF)).all() == []
 
+
+class TestSQLiteSourcePublications(SourcePublicationCases):
     def test_unrelated_leadership_loss_is_never_reattributed(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, _, leader = _factory(ledger_db, tmp_path)
         for other, verb in (

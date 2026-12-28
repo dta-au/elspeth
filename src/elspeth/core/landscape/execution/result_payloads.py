@@ -2,30 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import batched
+from itertools import batched, groupby
 from typing import TYPE_CHECKING, NamedTuple
 
 from sqlalchemy import func, select
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
-from elspeth.contracts.payload_identity import HolderKey, PayloadAssociation, PayloadHolderKind, PayloadRunMode
+from elspeth.contracts.payload_dependencies import DependencyManifest
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.execution.node_payloads import node_writer
-from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _validate_node_determinism_values
+from elspeth.core.landscape.reproducibility import _validate_node_determinism_values
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_result_outputs_table,
     aggregation_results_table,
     batches_table,
+    coalesce_effect_members_table,
     coalesce_effects_table,
     nodes_table,
-    payload_associations_table,
-    payload_obligations_table,
     rows_table,
     runs_table,
     sink_effect_members_table,
@@ -33,16 +33,9 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger.provisioning import PARENT_NAMESPACE
-from elspeth.core.payload_ledger.publication import (
-    PUBLICATION_RECEIPT_PAGE_SIZE,
-    PayloadObligation,
-    PayloadPublicationDiscrepancy,
-    PublicationReceipt,
-    matches_publication_page_on,
-)
-from elspeth.core.payload_ledger.row_references import RowReferences, require_dependency_roles_on
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore, publish_page_on, require_prior_page_on
+from elspeth.core.payload_ledger.row_references import RowReferences, Uses, require_direct_on, require_sites_on, settle_on, settled_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import PayloadUse, require_coalesce_hashes, site_prefix, site_uses
 
 if TYPE_CHECKING:
     from sqlalchemy import Connection
@@ -53,7 +46,6 @@ if TYPE_CHECKING:
     from elspeth.contracts.schema_contract import PipelineRow
     from elspeth.contracts.sink_effects import SinkEffectReservationRequest
     from elspeth.core.landscape.database import LandscapeDB
-    from elspeth.core.landscape.journal_payloads import JournalHold
 
 
 def _writer(db: LandscapeDB, store: PayloadStore | None, token: CoordinationToken) -> RunPayloadStore | None:
@@ -91,7 +83,7 @@ def prepare_aggregation(
     rows: tuple[PipelineRow, ...],
     payloads: tuple[bytes, ...],
     refs: tuple[str, ...],
-) -> tuple[RunPayloadPublication, ...]:
+) -> dict[str, Uses]:
     """Acquire before the owner fence. A retry may adopt but never replace its original bytes.
 
     ``token_ids`` names the member that each output continues or expands. The
@@ -99,14 +91,14 @@ def prepare_aggregation(
     every member when the outputs are made from the whole batch.
     """
     if not rows:
-        return ()
+        return {}
     if store is None:
         raise AuditIntegrityError("aggregation result rows require a payload store")
     writer = _writer(db, store, token)
     if writer is None:
         if tuple(store.store(content) for content in payloads) != refs:
             raise AuditIntegrityError("aggregation result payload store violated its SHA-256 content-address contract")
-        return ()
+        return {}
     if writer.dependencies is None:
         raise AuditIntegrityError("A runnable aggregation result requires the payload dependency plan")
     with db.read_only_connection() as conn:
@@ -126,33 +118,32 @@ def prepare_aggregation(
         batch_rows = _token_rows_on(conn, token.run_id, batch_token_ids)
 
     references = {row_id: RowReferences(writer, row_id=row_id, settled=replay, batch_rows=batch_rows) for row_id in row_ids}
-    prepared = []
-    for ordinal, (row_id, row, content, ref) in enumerate(zip(row_ids, rows, payloads, refs, strict=True)):
+    supplied: dict[str, bytes] = {}
+    for ref, body in zip(refs, payloads, strict=True):
+        if not replay and supplied.setdefault(ref, body) != body:
+            raise AuditIntegrityError("Aggregation outputs differ under one content address")
+    prepared = {}
+    for ordinal, (row_id, row, ref) in enumerate(zip(row_ids, rows, refs, strict=True)):
         key = canonical_json((batch_id, ordinal))
-        identity = stable_hash((token.run_id, "aggregation_result_outputs", key))
+        identity = site_prefix(run_id=token.run_id, table="aggregation_result_outputs", durable_key=key)
         manifest = writer.dependencies.classify(row, node_id=node_id, after_node=True)
         refused = partial(_refused_output, key, ref)
-        writer.require_row_reads(manifest, owner_table="aggregation_result_outputs", refused=refused)
-        if not replay and writer.store(content) != ref:
-            raise AuditIntegrityError("aggregation result payload store violated its SHA-256 content-address contract")
-        prepared.append(
-            references[row_id].prepare(
-                manifest,
-                fields=(PayloadAssociation("token_data_ref", ref, False),),
-                refused=refused,
-                owner_table="aggregation_result_outputs",
-                owner_key=key,
-                publication_id=identity,
-                operation_id=f"aggregation_result_outputs:{identity}",
-            )
+        manifest.require_row_reads()
+        prepared[identity] = references[row_id].prepare(
+            manifest,
+            direct=(("token_data_ref", ref),),
+            content=supplied,
+            refused=refused,
+            owner_table="aggregation_result_outputs",
+            prefix=identity,
         )
-    return tuple(prepared)
+    return prepared
 
 
 def _sink_key(effect_id: str, ordinal: int, member_id: str | None) -> str:
     expected = stable_hash({"schema": "sink-effect-member-v1", "payload": {"effect_id": effect_id, "ordinal": ordinal}})
     if member_id != expected:
-        raise PayloadPublicationDiscrepancy("Sink payload lacks its exact member identity")
+        raise AuditIntegrityError("Sink payload lacks its exact member identity")
     return canonical_json((effect_id, ordinal))
 
 
@@ -170,10 +161,8 @@ class SinkPayloads:
     """Prepare by digest, then bind to the final dense ordinal assigned under the stream lock."""
 
     store: RunPayloadStore
-    holds: Mapping[str, JournalHold]
-
-    def __post_init__(self) -> None:
-        freeze_fields(self, "holds")
+    digests: frozenset[str]
+    supplied: Uses
 
     @classmethod
     def acquire(
@@ -183,133 +172,88 @@ class SinkPayloads:
         token: CoordinationToken,
         request: SinkEffectReservationRequest,
         *,
-        existing: frozenset[str],
+        existing: Collection[SinkMemberPayload],
     ) -> SinkPayloads | None:
         writer = _writer(db, store, token)
         if writer is None:
             return None
         rows = {member.payload_hash: member.row for member in request.members}
-        holds = {digest: writer.journal_hold(refs=(digest,)) for digest in rows if digest in existing}
-        holds.update(
-            writer.journal_holds(
-                (digest for digest in rows if digest not in existing),
-                lambda digest: canonical_json(deep_thaw(rows[digest])).encode("utf-8"),
-            )
-        )
-        return cls(writer, holds)
+        if existing:
+            # A retry must first prove its own sites, even if another RUN
+            # registered the same bytes. The reservation rechecks under lock.
+            with db.read_only_connection() as conn:
+                cls(writer, frozenset(rows), ()).publish_on(conn, tuple(existing), prior=True)
+        published = {member.digest for member in existing}
+        supplied: list[PayloadUse] = []
+        for page in batched(rows, 100, strict=False):
+            content = {digest: canonical_json(deep_thaw(rows[digest])).encode("utf-8") for digest in page if digest not in published}
+            supplied.extend(writer.verify(page, content=content))
+        return cls(writer, frozenset(rows), tuple(supplied))
 
     def publish_on(self, conn: Connection, members: Sequence[SinkMemberPayload], *, prior: bool) -> None:
-        """Publish every member of one reservation, or confirm the earlier publication of each when ``prior``."""
-        for page in batched(members, PUBLICATION_RECEIPT_PAGE_SIZE, strict=False):
-            evidence = tuple(self._prepare(member) for member in page)
+        for chunk in batched(members, 100, strict=False):
             if prior:
-                require_prior_page_on(conn, evidence)
-            else:
-                publish_page_on(conn, evidence)
-
-    def _prepare(self, member: SinkMemberPayload) -> RunPayloadPublication:
-        key = _sink_key(member.effect_id, member.ordinal, member.member_id)
-        identity = stable_hash((self.store.run_id, "sink_effect_members", key))
-        return self.store.prepare(
-            (PayloadAssociation("payload_hash", member.digest, False),),
-            hold=self.holds[member.digest],
-            owner_table="sink_effect_members",
-            owner_key=key,
-            publication_id=identity,
-            operation_id=f"sink_effect_members:{identity}",
-        )
-
-
-def _confirmed_members(
-    conn: Connection, holder: HolderKey, table: str, key: str, fields: tuple[PayloadAssociation, ...]
-) -> tuple[PayloadObligation, ...]:
-    return _confirm_result_page(conn, holder, table, ((key, fields),))[0].obligations
-
-
-def _confirm_result_page(
-    conn: Connection, holder: HolderKey, table: str, page: tuple[tuple[str, tuple[PayloadAssociation, ...]], ...]
-) -> tuple[PublicationReceipt, ...]:
-    """Recover the original seals by publication, then verify every field against the durable owner."""
-    identities = tuple(stable_hash((holder.holder_id, table, key)) for key, _ in page)
-    critical = {
-        identity: {field.sha256 for field in fields if field.critical} for identity, (_, fields) in zip(identities, page, strict=True)
-    }
-    originals: dict[str, list[PayloadObligation]] = {identity: [] for identity in identities}
-    o = payload_obligations_table.c
-    rows = conn.execute(
-        select(o.publication_id, o.sha256, o.incarnation, o.attempt_id)
-        .where(o.publication_id.in_(identities))
-        .order_by(o.publication_id, o.sha256)
-        .limit(sum(len(fields) for _, fields in page) + 1)
-    )
-    for row in rows:
-        originals[row.publication_id].append(
-            PayloadObligation(row.sha256, row.incarnation, row.attempt_id, row.sha256 in critical[row.publication_id])
-        )
-    receipts = []
-    for identity, (key, fields) in zip(identities, page, strict=True):
-        members = tuple(originals[identity])
-        if {member.sha256 for member in members} != {field.sha256 for field in fields}:
-            raise PayloadPublicationDiscrepancy("Missing or unexpected result payload obligation")
-        receipts.append(
-            PublicationReceipt(
-                identity,
-                PARENT_NAMESPACE,
-                holder,
-                f"{table}:{identity}",
-                table,
-                key,
-                members,
-                tuple(sorted(fields, key=lambda field: (field.field_name, field.sha256))),
-                None,
-            )
-        )
-    confirmed = tuple(receipts)
-    if not matches_publication_page_on(conn, confirmed):
-        raise PayloadPublicationDiscrepancy("Result does not match its prior payload publication")
-    return confirmed
-
-
-def _require_sink_role(conn: Connection, holder: HolderKey, *, effect_id: str, ordinal: int, member_id: str | None, digest: str) -> int:
-    key = _sink_key(effect_id, ordinal, member_id)
-    roles = (PayloadAssociation("payload_hash", digest, False),)
-    return _confirmed_members(conn, holder, "sink_effect_members", key, roles)[0].incarnation
+                self.store.require_read_authority_on(conn)
+            page = {}
+            for member in chunk:
+                if member.digest not in self.digests:
+                    raise AuditIntegrityError("Unverified sink payload")
+                key = _sink_key(member.effect_id, member.ordinal, member.member_id)
+                prefix = site_prefix(run_id=self.store.run_id, table="sink_effect_members", durable_key=key)
+                page[prefix] = site_uses(
+                    namespace=self.store.binding.namespace,
+                    run_id=self.store.run_id,
+                    prefix=prefix,
+                    direct=(("payload_hash", member.digest),),
+                    manifest=DependencyManifest(),
+                ) + tuple(use for use in self.supplied if use.digest == member.digest)
+            settle_on(conn, self.store, page, prior=prior)
 
 
 def require_sink_members_on(conn: Connection, *, run_id: str, effect_id: str, ordinal: int | None = None) -> None:
     """Member state updates and idempotent retries must retain their confirmed payloads."""
     r, m = runs_table.c, sink_effect_members_table.c
-    run = conn.execute(select(r.payload_mode, r.payload_generation).where(r.run_id == run_id)).one()
+    run = conn.execute(select(r.payload_mode, r.payload_namespace).where(r.run_id == run_id)).one()
     if run.payload_mode == PayloadRunMode.AUDIT_ONLY:
         return
     if run.payload_mode != PayloadRunMode.RUNNABLE:
-        raise AuditIntegrityError("Sink effect requires a runnable payload generation")
-    holder = HolderKey(PayloadHolderKind.RUN, run_id, run.payload_generation)
+        raise AuditIntegrityError("Sink effect requires a runnable payload namespace")
     query = select(m.ordinal, m.member_effect_id, m.payload_hash).where(m.effect_id == effect_id, m.run_id == run_id)
     if ordinal is not None:
         query = query.where(m.ordinal == ordinal)
     digests: list[str] = []
-    with conn.execute(query.order_by(m.ordinal).execution_options(yield_per=PUBLICATION_RECEIPT_PAGE_SIZE)) as rows:
-        for members in rows.partitions(PUBLICATION_RECEIPT_PAGE_SIZE):
-            page = []
+    with conn.execute(query.order_by(m.ordinal).execution_options(yield_per=100)) as rows:
+        for members in rows.partitions(100):
+            prefixes = []
+            facts: list[PayloadUse] = []
             for member in members:
                 if ordinal is None and member.ordinal != len(digests):
-                    raise PayloadPublicationDiscrepancy("Non-contiguous sink payload membership")
+                    raise AuditIntegrityError("Non-contiguous sink payload membership")
                 key = _sink_key(effect_id, member.ordinal, member.member_effect_id)
-                page.append((key, (PayloadAssociation("payload_hash", member.payload_hash, False),)))
+                prefix = site_prefix(run_id=run_id, table="sink_effect_members", durable_key=key)
+                prefixes.append(prefix)
+                facts.extend(
+                    site_uses(
+                        namespace=run.payload_namespace,
+                        run_id=run_id,
+                        prefix=prefix,
+                        direct=(("payload_hash", member.payload_hash),),
+                        manifest=DependencyManifest(),
+                    )
+                )
                 digests.append(member.payload_hash)
-            _confirm_result_page(conn, holder, "sink_effect_members", tuple(page))
+            require_sites_on(conn, namespace=run.payload_namespace, run_id=run_id, prefixes=prefixes, facts=facts)
     if not digests:
-        raise PayloadPublicationDiscrepancy("Missing sink payload membership")
+        raise AuditIntegrityError("Missing sink payload membership")
     if ordinal is None:
         effect = sink_effects_table.c
         group_hash = conn.scalar(select(effect.group_payload_hash).where(effect.run_id == run_id, effect.effect_id == effect_id))
         if stable_hash({"schema": "sink-effect-group-payload-v1", "payload": digests}) != group_hash:
-            raise PayloadPublicationDiscrepancy("Sink payload membership differs from the committed group")
+            raise AuditIntegrityError("Sink payload membership differs from the committed group")
 
 
 def hold_sink_member(store: RunPayloadStore, member: SinkEffectMemberRecord) -> None:
-    """A replacement worker must acquire its own hold on the exact prior member."""
+    """Check the exact member, its group and the file under the current worker."""
     require_no_active_transaction(store.db.engine)
     if store.run_id != member.run_id:
         raise AuditIntegrityError("Sink member belongs to another payload store")
@@ -329,16 +273,9 @@ def hold_sink_member(store: RunPayloadStore, member: SinkEffectMemberRecord) -> 
             )
         )
         if found is None:
-            raise PayloadPublicationDiscrepancy("Sink payload no longer matches the original member")
-        incarnation = _require_sink_role(
-            conn,
-            store.authority.holder,
-            effect_id=member.effect_id,
-            ordinal=member.ordinal,
-            member_id=member.member_effect_id,
-            digest=member.payload_hash,
-        )
-    store.require_current(member.payload_hash, incarnation=incarnation)
+            raise AuditIntegrityError("Sink payload no longer matches the original member")
+        require_sink_members_on(conn, run_id=store.run_id, effect_id=member.effect_id)
+    store.verify((member.payload_hash,))
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,8 +285,8 @@ class BarrierRead:
     store: RunPayloadStore
     row_id: str
     node_id: str
-    fields: tuple[PayloadAssociation, ...]
-    dependencies: tuple[PayloadObligation, ...]
+    prefix: str
+    digest: str
 
     def require_dependencies(self, row: PipelineRow) -> None:
         plan = self.store.dependencies
@@ -357,49 +294,63 @@ class BarrierRead:
             raise AuditIntegrityError("Barrier recovery requires a compiled payload dependency plan")
         manifest = plan.classify(row, node_id=self.node_id, after_node=True)
         with self.store.db.read_only_connection() as conn:
-            matches = require_dependency_roles_on(conn, self.store, row_id=self.row_id, manifest=manifest, published=self.fields)
-        if not matches:
-            raise PayloadPublicationDiscrepancy("Recovered barrier dependencies differ from their original publication")
-        for member in self.dependencies:
-            self.store.require_current(member.sha256, incarnation=member.incarnation)
-
-
-def _barrier_token_on(
-    conn: Connection, store: RunPayloadStore, *, node_id: str, token_id: str, digest: str, coalesce_effect_id: str | None
-) -> bool:
-    """Check the actual token, its source determinism and any independent coalesce receipt."""
-    t, r, n = tokens_table.c, rows_table.c, nodes_table.c
-    token = conn.execute(
-        select(t.row_id, t.join_group_id, n.determinism)
-        .join_from(tokens_table, rows_table, (t.row_id == r.row_id) & (t.run_id == r.run_id))
-        .join(nodes_table, (r.source_node_id == n.node_id) & (r.run_id == n.run_id))
-        .where(t.run_id == store.run_id, t.token_id == token_id, t.token_data_ref == digest)
-    ).one_or_none()
-    if token is None or (token.join_group_id is None) != (coalesce_effect_id is None):
-        raise PayloadPublicationDiscrepancy("Barrier token differs from the recorded result")
-    if coalesce_effect_id is not None:
-        e = coalesce_effects_table.c
-        effect = conn.scalar(
-            select(e.effect_id).where(
-                e.run_id == store.run_id,
-                e.effect_id == coalesce_effect_id,
-                e.coalesce_node_id == node_id,
-                e.result_token_id == token_id,
-                e.row_id == token.row_id,
-                e.result_join_group_id == token.join_group_id,
-                e.expected_token_data_ref == digest,
+            accepted = settled_on(
+                conn, self.store, row_id=self.row_id, manifest=manifest, prefix=self.prefix, direct=(("token_data_ref", self.digest),)
             )
+        self.store.verify(accepted.digests)
+
+
+def require_barrier_tokens_on(
+    conn: Connection, run_id: str, expected: Mapping[str, tuple[str, str]], *, effect_id: str | None = None, merged: bool
+) -> None:
+    """Check one barrier result or one page of merged replay tokens and their ordered parent receipts."""
+    t, r, n = tokens_table.c, rows_table.c, nodes_table.c
+    tokens = {
+        row.token_id: row
+        for row in conn.execute(
+            select(t.token_id, t.row_id, t.join_group_id, t.step_in_pipeline, t.token_data_ref, n.determinism)
+            .join_from(tokens_table, rows_table, (t.row_id == r.row_id) & (t.run_id == r.run_id))
+            .join(nodes_table, (r.source_node_id == n.node_id) & (r.run_id == n.run_id))
+            .where(t.run_id == run_id, t.token_id.in_(tuple(expected)))
         )
-        if effect is None:
-            raise PayloadPublicationDiscrepancy("Coalesce receipt differs from its result token")
-        _confirmed_members(
-            conn,
-            store.authority.holder,
-            "coalesce_effects",
-            coalesce_effect_id,
-            (PayloadAssociation("expected_token_data_ref", digest, False),),
-        )
-    return _validate_node_determinism_values((token.determinism,), run_id=store.run_id)[0] in _REPLAY_ONLY_DETERMINISM
+    }
+    if tokens.keys() != expected.keys() or any(
+        (row.join_group_id is not None) != merged or row.token_data_ref != expected[key][1] for key, row in tokens.items()
+    ):
+        raise AuditIntegrityError("Barrier token differs from the recorded result")
+    _validate_node_determinism_values(tuple(row.determinism for row in tokens.values()), run_id=run_id)
+    if not merged:
+        return
+
+    e, m = coalesce_effects_table.c, coalesce_effect_members_table.c
+    query = (
+        select(coalesce_effects_table, m.ordinal, m.parent_token_id)
+        .join_from(coalesce_effects_table, coalesce_effect_members_table, (m.run_id == e.run_id) & (m.effect_id == e.effect_id))
+        .where(e.run_id == run_id, e.status == "completed", e.result_token_id.in_(tuple(expected)))
+        .order_by(e.result_token_id, m.ordinal)
+    )
+    if effect_id is not None:
+        query = query.where(e.effect_id == effect_id)
+    for token_id, group in groupby(conn.execute(query), key=lambda row: row.result_token_id):
+        token = tokens.pop(token_id)
+        node_id, digest = expected[token_id]
+        parents: list[str] = []
+        for effect in group:
+            if effect.ordinal != len(parents):
+                raise AuditIntegrityError("Incomplete coalesce parent sequence")
+            parents.append(effect.parent_token_id)
+            if (
+                not token.join_group_id
+                or effect.coalesce_node_id != node_id
+                or effect.row_id != token.row_id
+                or effect.result_join_group_id != token.join_group_id
+                or effect.expected_token_data_ref != digest
+                or effect.step_in_pipeline != token.step_in_pipeline
+            ):
+                raise AuditIntegrityError("Coalesce receipt differs from its result token")
+        require_coalesce_hashes(tuple(parents), token.step_in_pipeline, digest, effect.parent_set_hash, effect.effect_hash)
+    if tokens:
+        raise AuditIntegrityError("Missing completed coalesce receipt or members")
 
 
 def hold_barrier_output(
@@ -411,14 +362,14 @@ def hold_barrier_output(
     token_id: str | None = None,
     coalesce_effect_id: str | None = None,
 ) -> BarrierRead:
-    """Reopen one aggregation output or child under the replacement leader's own verified hold."""
+    """Reopen one aggregation output or child under the replacement leader's authority."""
     require_no_active_transaction(store.db.engine)
     with store.db.read_only_connection() as conn:
         if token_id is not None and aggregation_slot is None:
             table, key = "tokens", token_id
             member_token_id = token_id
-            critical = _barrier_token_on(
-                conn, store, node_id=node_id, token_id=token_id, digest=digest, coalesce_effect_id=coalesce_effect_id
+            require_barrier_tokens_on(
+                conn, store.run_id, {token_id: (node_id, digest)}, effect_id=coalesce_effect_id, merged=coalesce_effect_id is not None
             )
         elif aggregation_slot is not None and token_id is None and coalesce_effect_id is None:
             batch_id, ordinal = aggregation_slot
@@ -439,21 +390,12 @@ def hold_barrier_output(
                 )
             ).one_or_none()
             if actual is None or actual.token_data_ref != digest:
-                raise PayloadPublicationDiscrepancy("Aggregation output differs from its committed slot")
+                raise AuditIntegrityError("Aggregation output differs from its committed slot")
             member_token_id = actual.token_id
             table, key = "aggregation_result_outputs", canonical_json(aggregation_slot)
-            critical = False
         else:
-            raise PayloadPublicationDiscrepancy("Expected one exact barrier result owner")
+            raise AuditIntegrityError("Expected one exact barrier result owner")
         (row_id,) = _token_rows_on(conn, store.run_id, (member_token_id,))
-        identity = stable_hash((store.run_id, table, key))
-        a = payload_associations_table.c
-        routed = select(a.field_name, a.sha256).where(a.publication_id == identity, a.field_name != "token_data_ref")
-        with conn.execute(routed.execution_options(yield_per=100)) as rows:
-            fields = tuple(PayloadAssociation(name, ref, True) for name, ref in rows)
-        members = _confirmed_members(
-            conn, store.authority.holder, table, key, (PayloadAssociation("token_data_ref", digest, critical), *fields)
-        )
-    envelope = next(member for member in members if member.sha256 == digest)
-    store.require_current(digest, incarnation=envelope.incarnation)
-    return BarrierRead(store, row_id, node_id, fields, tuple(member for member in members if member.sha256 != digest))
+        prefix = site_prefix(run_id=store.run_id, table=table, durable_key=key)
+        require_direct_on(conn, store, prefix, "token_data_ref", digest)
+    return BarrierRead(store, row_id, node_id, prefix, digest)

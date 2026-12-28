@@ -10,6 +10,7 @@ from tests.helpers.postgres_target import postgres_test_target
 from tests.unit.core.payload_ledger.test_inspection import InspectionCases
 
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, require_ready_payload_root
 
 pytestmark = pytest.mark.testcontainer
@@ -46,7 +47,14 @@ class TestPostgresInspection(InspectionCases):
 def test_cold_landscape_admission_before_and_after_provisioning(tmp_path: Path, target: str) -> None:
     with LandscapeDB.checked_existing_or_empty(target) as fresh:
         assert fresh is None
-    with LandscapeDB.from_url(target) as writer:
+    with LandscapeDB.from_url(target):
+        pass
+    with LandscapeDB.checked_existing_or_empty(target) as unpaired:
+        assert unpaired is not None and unpaired.is_read_only
+        with pytest.raises(PayloadBindingError, match="READY parent"):
+            require_ready_payload_root(unpaired, tmp_path / "payloads")
+        assert not (tmp_path / "payloads").exists()
+    with LandscapeDB.from_url(target, create_tables=False) as writer:
         binding = provision_payload_root(writer, tmp_path / "payloads")
     with LandscapeDB.checked_existing_or_empty(target) as existing:
         assert existing is not None and existing.is_read_only

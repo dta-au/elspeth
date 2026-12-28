@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final, get_args
 
-from sqlalchemy import ColumnElement, Select, func, or_, select, true
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
@@ -42,7 +42,8 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence, decode_admission_decision
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
@@ -92,11 +93,11 @@ from elspeth.core.landscape.schema import (
     validation_errors_table,
 )
 from elspeth.core.landscape.source_lifecycle import incomplete_sources as _incomplete_sources
-from elspeth.core.payload_ledger.admission import CheckedManifest, admit_run_on, matches_admission_on, run_header_publication_keys
-from elspeth.core.payload_ledger.admission_check import check_admission
+from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.admission import admit_run_on, matches_admission_on
 from elspeth.core.payload_ledger.arbitration import is_repeated, start_transaction
 from elspeth.core.payload_ledger.durability import durable_transaction
-from elspeth.core.payload_ledger.publication import matches_publication_on, prepare_staging, publish_staging_on, store_staged_rows_on
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -229,24 +230,6 @@ def _already_terminal_error(run_id: str, existing_status: str) -> AuditIntegrity
     )
 
 
-def _clamp_marked_grade(current: ReproducibilityGrade | None, requested: ReproducibilityGrade) -> ReproducibilityGrade | None:
-    """A marked run cannot acquire evidence it no longer has."""
-    if current is None:
-        return None
-    grades = (ReproducibilityGrade.ATTRIBUTABLE_ONLY, ReproducibilityGrade.REPLAY_REPRODUCIBLE, ReproducibilityGrade.FULL_REPRODUCIBLE)
-    return min(current, requested, key=grades.index)
-
-
-def _grade_write_allowed(grade: ReproducibilityGrade) -> ColumnElement[bool]:
-    """Check the actual assignment independently of the computed clamp."""
-    ceilings = {
-        ReproducibilityGrade.FULL_REPRODUCIBLE: (ReproducibilityGrade.FULL_REPRODUCIBLE,),
-        ReproducibilityGrade.REPLAY_REPRODUCIBLE: (ReproducibilityGrade.FULL_REPRODUCIBLE, ReproducibilityGrade.REPLAY_REPRODUCIBLE),
-        ReproducibilityGrade.ATTRIBUTABLE_ONLY: tuple(ReproducibilityGrade),
-    }
-    return or_(runs_table.c.payloads_purged_at.is_(None), runs_table.c.reproducibility_grade.in_(ceilings[grade]))
-
-
 def _stored_run_prompt_inputs_on(conn: Connection, run_id: str) -> frozenset[RunPromptInputEvidence]:
     rows = conn.execute(select(run_prompt_inputs_table).where(run_prompt_inputs_table.c.run_id == run_id)).all()
     try:
@@ -335,11 +318,10 @@ class RunLifecycleRepository:
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
         payload_admission: RunPayloadAdmission | AuditOnlyAdmission = _AUDIT_ONLY,
-        payload_associations: tuple[PayloadAssociation, ...] = (),
         rate_limit_policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
         run_mode: RunMode = RunMode.LIVE,
         replay_from_run_id: str | None = None,
-        checked: CheckedManifest | None = None,
+        payload_policy: RunPayloadPolicy | None = None,
     ) -> Run:
         """Begin a new pipeline run.
 
@@ -373,12 +355,8 @@ class RunLifecycleRepository:
                 without a read-back.
             web_plugin_policy_evidence: Optional sanitized web-policy decision.
                 Web execution supplies one row; CLI execution passes None.
-            payload_admission: A reserved generation and its exact staging
-                receipts, or an audit-only header with no payload authority.
-            payload_associations: The header's embedded fields covered by those
-                seals. Source-load declarations belong to operation records.
-            checked: What ``check_admission`` returned for this admission. A
-                caller that repeats this call reads the payload records once.
+            payload_admission: Exact preflight inputs or an audit-only header.
+            payload_policy: Storage visibility policy for preflight verification.
 
         Returns:
             Run model with generated run_id
@@ -405,14 +383,12 @@ class RunLifecycleRepository:
             or run_mode is not RunMode.LIVE
         ):
             raise AuditIntegrityError("Cancelled permit requires a terminal header without a runnable envelope")
-        if type(payload_associations) is not tuple or any(not isinstance(field, PayloadAssociation) for field in payload_associations):
-            raise AuditIntegrityError("Expected exact run payload associations")
         if isinstance(payload_admission, AuditOnlyAdmission):
-            if run_start_permit is not None or payload_associations:
+            if run_start_permit is not None:
                 raise AuditIntegrityError("An audit-only header cannot consume a permit or publish payloads")
-        elif not isinstance(payload_admission, RunPayloadAdmission) or payload_admission.staging.holder.holder_id != run_id:
+        elif not isinstance(payload_admission, RunPayloadAdmission) or payload_admission.staging.run_id != run_id:
             raise AuditIntegrityError("Expected a staged payload admission for this exact run ID")
-        elif cancelled and payload_associations:
+        elif cancelled and payload_admission.inputs:
             raise AuditIntegrityError("Cancelled permit cannot publish payloads")
         if type(run_mode) is not RunMode:
             raise AuditIntegrityError("run_mode must be a RunMode")
@@ -468,20 +444,15 @@ class RunLifecycleRepository:
         if not cancelled and run.status is not RunStatus.RUNNING:
             raise AuditIntegrityError("begin_run() requires RUNNING. Use complete_run() to record a terminal outcome.")
 
-        publication = None
-        if isinstance(payload_admission, RunPayloadAdmission) and not cancelled:
-            stage = payload_admission.staging
-            publication_id, operation_id = run_header_publication_keys(stage.reservation_id)
-            publication = prepare_staging(
-                payload_admission.binding,
-                stage,
-                publication_id=publication_id,
-                operation_id=operation_id,
-                owner_table="runs",
-                owner_key=run.run_id,
-                seals=payload_admission.sealed,
-                associations=payload_associations,
-            )
+        if isinstance(payload_admission, RunPayloadAdmission):
+            if payload_admission.source_run_id != replay_from_run_id:
+                raise PayloadAdmissionError("RUN replay source differs from preflight")
+            require_no_active_transaction(self._db.engine)
+            policy = payload_policy if payload_policy is not None else RunPayloadPolicy()
+            if not cancelled and (policy.read_user_id, policy.read_auth_provider_type) != (initiated_by_user_id, auth_provider_type):
+                raise PayloadAdmissionError("Preflight policy and RUN attribution differ")
+            for digest in sorted({role.sha256 for role in payload_admission.inputs}):
+                files.read(payload_admission.binding, digest, policy=policy.reopen_policy, collect=False)
 
         def observe(conn: Connection) -> Run | None:
             current = self._observe_header_on(
@@ -510,7 +481,6 @@ class RunLifecycleRepository:
             return (
                 matches_admission_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit)
                 and observe(conn) is not None
-                and (publication is None or matches_publication_on(conn, publication.receipt))
             )
 
         # Epoch 21 (ADR-030 §B.4 closing line): "begin_run creates the
@@ -526,26 +496,13 @@ class RunLifecycleRepository:
         # transaction would attempt BEGIN-within-BEGIN.
         coordination = self._coordination_repo
         try:
-            # Everything that grows with the payloads and cannot change any more is checked before the writer opens.
-            if checked is None:
-                checked = check_admission(self._db, payload_admission, permit=run_start_permit)
             with durable_transaction(self._db, transaction=partial(start_transaction, self._db), confirm=confirm) as conn:
-                if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
-                    store_staged_rows_on(
-                        conn,
-                        payload_admission.binding,
-                        payload_admission.staging,
-                        publication,
-                        source_pin=payload_admission.source_pin,
-                    )
-                with admit_run_on(
-                    conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit, checked=checked
-                ) as admitted:
+                with admit_run_on(conn, run_id=run.run_id, admission=payload_admission, permit=run_start_permit) as admitted:
                     if admitted.existing:
                         if isinstance(payload_admission, AuditOnlyAdmission):
                             raise LandscapeRecordError("begin_run — audit record already exists")
                         existing = observe(conn)
-                        if existing is None or (publication is not None and not matches_publication_on(conn, publication.receipt)):
+                        if existing is None:
                             raise AuditIntegrityError("RUN retry changed staged payload evidence")
                         return existing
                     conn.execute(
@@ -558,7 +515,8 @@ class RunLifecycleRepository:
                             canonical_version=run.canonical_version,
                             status=run.status.value,
                             payload_mode=admitted.mode,
-                            payload_generation=admitted.generation,
+                            payload_namespace=admitted.namespace,
+                            payload_inputs_json=admitted.inputs_json,
                             payload_admission_hash=admitted.admission_hash,
                             completed_at=run.completed_at,
                             run_mode=run.run_mode.value,
@@ -623,16 +581,7 @@ class RunLifecycleRepository:
                             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
                             entry_point="run",
                         )
-                    if isinstance(payload_admission, RunPayloadAdmission) and publication is not None:
-                        publish_staging_on(
-                            conn,
-                            payload_admission.binding,
-                            payload_admission.staging,
-                            admission=admitted,
-                            publication=publication,
-                        )
-                # Promotion can wait on locks. Set the final deadline after it
-                # returns, while the same writer still owns the new seat.
+                # Finalize the deadline after all inputs have committed to this transaction.
                 if not cancelled:
                     coordination._finalize_leader_registration_on(
                         conn, token=leader_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
@@ -688,8 +637,6 @@ class RunLifecycleRepository:
         row = conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).one_or_none()
         if row is None:
             return None
-        if row.payloads_purged_at is not None:
-            raise AuditIntegrityError("A purged run cannot be admitted again")
         if binding is not None and RunStartAdmissionRepository.observe_on(conn, binding) is None:
             raise AuditIntegrityError("Existing legacy run has no permit-bound baseline")
         if (row.canonical_version, row.openrouter_catalog_sha256, row.openrouter_catalog_source) != (
@@ -791,7 +738,7 @@ class RunLifecycleRepository:
         if (
             type(binding) is not RunStartPermitBinding
             or not isinstance(payload_admission, RunPayloadAdmission)
-            or payload_admission.staging.holder.holder_id != binding.run_id
+            or payload_admission.staging.run_id != binding.run_id
         ):
             raise AuditIntegrityError("Cancellation requires the exact staged RUN and permit")
         if pre_effect_guard is not None:
@@ -823,7 +770,7 @@ class RunLifecycleRepository:
                 )
             )
             if run is not None and not matches_admission_on(conn, run_id=binding.run_id, admission=payload_admission, permit=binding):
-                raise AuditIntegrityError("Cancellation does not match the admitted payload generation")
+                raise AuditIntegrityError("Cancellation does not match the admitted payload inputs")
         if run is None:
             if payload_admission.mode is not PayloadRunMode.CANCELLED:
                 raise AuditIntegrityError("A new cancellation requires an exact staging disposition")
@@ -1096,25 +1043,12 @@ class RunLifecycleRepository:
             .scalars()
             .all()
         )
-        header = conn.execute(
-            select(runs_table.c.payloads_purged_at, runs_table.c.reproducibility_grade, runs_table.c.completed_at)
-            .where(runs_table.c.run_id == run_id)
-            .with_for_update()
-        ).one_or_none()
+        header = conn.execute(select(runs_table.c.run_id).where(runs_table.c.run_id == run_id).with_for_update()).one_or_none()
         if header is None:
             raise AuditIntegrityError(f"Cannot complete run {run_id}: run not found")
-        if header.payloads_purged_at is not None:
-            if header.completed_at is not None:
-                timestamp = header.completed_at
-            if reproducibility_grade is not None:
-                stored = None if header.reproducibility_grade is None else ReproducibilityGrade(header.reproducibility_grade)
-                reproducibility_grade = _clamp_marked_grade(stored, reproducibility_grade)
-        # Omitting a grade preserves the stored value, including a marked NULL.
         stamp = runs_table.update().values(status=status.value, completed_at=timestamp)
-        grade_allowed: ColumnElement[bool] = true()
         if reproducibility_grade is not None:
             stamp = stamp.values(reproducibility_grade=reproducibility_grade)
-            grade_allowed = _grade_write_allowed(reproducibility_grade)
         # Every token of a successful run has exactly one completed outcome
         # (the partial unique index caps it at one, so NOT EXISTS of a decided
         # outcome is the whole check). An undecided token is a row that never
@@ -1140,20 +1074,15 @@ class RunLifecycleRepository:
         result = conn.execute(
             stamp.where(runs_table.c.run_id == run_id)
             .where(runs_table.c.status.notin_(terminal_values))
-            .where(grade_allowed)
             .where(*quiescence_clauses)
             .values(llm_call_count=state_llm_calls + operation_llm_calls)
         )
         if result.rowcount == 0:
-            existing = conn.execute(
-                select(runs_table.c.status, grade_allowed.label("grade_allowed")).where(runs_table.c.run_id == run_id)
-            ).fetchone()
+            existing = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).fetchone()
             if existing is not None and existing.status in terminal_values:
                 raise _already_terminal_error(run_id, str(existing.status))
             if existing is None:
                 raise AuditIntegrityError(f"Cannot complete run {run_id}: run not found")
-            if not existing.grade_allowed:
-                raise AuditIntegrityError(f"Cannot raise the reproducibility grade of purged run {run_id}")
             # Run exists, not terminal ⇒ a quiescence arm refused
             # (only reachable for SUCCESS statuses).
             if conn.execute(select(residual_work_exists)).scalar_one():
@@ -1995,7 +1924,7 @@ class RunLifecycleRepository:
                 predicates stay beneath as the durable backstop.
 
         Raises:
-            AuditIntegrityError: If the run is missing, immutable or marked as purged.
+            AuditIntegrityError: If the run is missing or immutable.
             RunLeadershipLostError: If ``coordination_token`` is stale
 
         Note:
@@ -2022,15 +1951,10 @@ class RunLifecycleRepository:
                 runs_table.update()
                 .where(runs_table.c.run_id == coordination_token.run_id)
                 .where(runs_table.c.status.notin_(_IMMUTABLE_SUCCESS_RUN_STATUS_VALUES))
-                .where(runs_table.c.payloads_purged_at.is_(None))
                 .values(status=status.value)
             )
             if result.rowcount == 0:
-                existing = conn.execute(
-                    select(runs_table.c.status, runs_table.c.payloads_purged_at).where(runs_table.c.run_id == coordination_token.run_id)
-                ).fetchone()
-                if existing is not None and existing.payloads_purged_at is not None:
-                    raise AuditIntegrityError(f"Cannot change the status of purged run {run_id}")
+                existing = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == coordination_token.run_id)).fetchone()
                 if existing is not None and existing.status in _IMMUTABLE_SUCCESS_RUN_STATUS_VALUES:
                     existing_status = RunStatus(existing.status)
                     raise AuditIntegrityError(

@@ -1,13 +1,6 @@
 """The payload port that plugins receive for a live run.
 
-A plugin reads digests that arrive in row data. This worker may have no
-receipt for such a digest, because a queued row was published by its claimed
-item's writer, by a follower, or by the process that ran before a resume. The
-engine's own evidence reads must name the publication that they rely on, so
-the RUN store refuses an unheld digest. A plugin cannot name one. This port
-acquires a verified hold first, and reports an unregistered digest as the
-documented miss. A registered file that shared storage has not shown yet is
-the failure of the one row that needs it.
+Successful reads register the digest under the consuming run before returning bytes.
 
 A reference that the RUN refused for a row stays refused, for the same reason,
 while a step works on that row, even after the bytes appear. A retry or a
@@ -18,21 +11,22 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from threading import Lock
 
 from elspeth.contracts.errors import PayloadNotYetVisibleError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
-from elspeth.contracts.payload_dependencies import DependencyFailure
+from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyManifest, PayloadDependency
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
-from elspeth.core.payload_ledger.rejections import RefusedReference, record_refused_references, refusal_for_step_on
+from elspeth.core.payload_ledger.rejections import record_refused_references
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 
 class PluginPayloadStore:
-    """Read any registered payload under this RUN's own hold, and store new ones."""
+    """Read eligible registered payloads and store new ones."""
 
-    __slots__ = ("_node_id", "_row_ids", "_run", "_state")
+    __slots__ = ("_declaration_lock", "_declared", "_node_id", "_row_ids", "_run", "_state")
 
     def __init__(self, run: RunPayloadStore) -> None:
         if not isinstance(run, RunPayloadStore):
@@ -41,6 +35,8 @@ class PluginPayloadStore:
         self._node_id: str | None = None
         self._row_ids: tuple[str, ...] = ()
         self._state: tuple[str, PipelineRow] | None = None
+        self._declared: dict[str, list[PayloadDependency]] | None = None
+        self._declaration_lock = Lock()
 
     @property
     def run(self) -> RunPayloadStore:
@@ -54,27 +50,14 @@ class PluginPayloadStore:
 
         ``state`` gives the node state ID and the input of a call that works on one row.
         """
-        previous = self._row_ids, self._node_id, self._state
-        self._row_ids, self._node_id, self._state = row_ids, node_id, state
+        with self._declaration_lock:
+            previous = self._row_ids, self._node_id, self._state, self._declared
+            self._row_ids, self._node_id, self._state, self._declared = row_ids, node_id, state, None
         try:
             yield
         finally:
-            self._row_ids, self._node_id, self._state = previous
-
-    def _refused(self, content_hash: str) -> RefusedReference | None:
-        if not self._row_ids:
-            return None
-        run = self._run
-        step = None if run.dependencies is None else run.dependencies.reading_step(self._node_id)
-        with run.db.read_only_connection() as conn:
-            return refusal_for_step_on(
-                conn,
-                namespace=run.binding.namespace,
-                holder=run.authority.holder,
-                row_ids=self._row_ids,
-                sha256=content_hash,
-                step=step,
-            )
+            with self._declaration_lock:
+                self._row_ids, self._node_id, self._state, self._declared = previous
 
     @contextmanager
     def _row_error(self, content_hash: str) -> Iterator[None]:
@@ -86,63 +69,78 @@ class PluginPayloadStore:
         try:
             yield
         except PayloadUnavailableError as exc:
-            if exc.observation is None:
+            if exc.unseen_digest != content_hash:
                 raise
             raise self._late(content_hash) from exc
 
     def _late(self, content_hash: str) -> Exception:
         """Record the late read as this step's refusal, so a resume and a replay give the step the same answer."""
-        plan = self._run.dependencies
-        if plan is None or self._state is None or self._node_id is None:
+        if self._state is None or self._declared is None or content_hash not in self._declared:
             return PayloadNotYetVisibleError(content_hash)
         (row_id,), (state_id, row) = self._row_ids, self._state
-        declared = plan.classify(row, node_id=self._node_id).refuse({content_hash: DependencyFailure.NOT_YET_VISIBLE})
-        own = tuple(r for r in declared.rejections if r.node_id == self._node_id)
-        if own:
-            record_refused_references(
-                self._run._ledger,
-                row_id=row_id,
-                unreadable={},
-                further_steps={content_hash: own},
-                owner_table="node_states",
-                owner_key=state_id,
-                envelope_sha256=stable_hash(row.to_dict()),
-            )
+        declared = DependencyManifest(tuple(self._declared[content_hash]))
+        own = declared.refuse({content_hash: DependencyFailure.NOT_YET_VISIBLE}).rejections
+        record_refused_references(
+            self._run._ledger,
+            row_id=row_id,
+            unreadable={},
+            further_steps={content_hash: own},
+            owner_table="node_states",
+            owner_key=state_id,
+            envelope_sha256=stable_hash(row.to_dict()),
+        )
         return PayloadNotYetVisibleError(content_hash, fields=tuple(sorted({r.field for r in own})))
 
-    def _hold(self, content_hash: str) -> None:
+    def _check(self, content_hash: str) -> bool:
+        """Only an exact declared reader may reuse its run membership."""
         if type(content_hash) is not str:
             raise TypeError("Expected a payload reference as text")
         if not is_lower_sha256_hex(content_hash):
             # No payload can be stored under this name. Row data supplied it.
             raise PayloadNotFoundError(content_hash or "(empty reference)")
-        refused = self._refused(content_hash)
-        if refused is not None:
-            raise refused.error()
-        self._run.hold_registered(content_hash)
+        plan = self._run.dependencies
+        with self._declaration_lock:
+            if plan is None or self._state is None or self._node_id is None:
+                return False
+            if self._declared is None:
+                # The PipelineRow is frozen. Share its declarations across this
+                # call's readers, retaining every location for late refusals.
+                declared: dict[str, list[PayloadDependency]] = {}
+                for entry in plan.classify(self._state[1], node_id=self._node_id).entries:
+                    if entry.node_id == self._node_id:
+                        declared.setdefault(entry.sha256, []).append(entry)
+                self._declared = declared
+            return content_hash in self._declared
+
+    def _read(self, key: str, *, max_bytes: int | None = None, collect: bool = True) -> bytes | None:
+        declared = self._check(key)
+        plan = self._run.dependencies
+        step = None if not self._row_ids or plan is None else plan.reading_step(self._node_id)
+        return self._run.read_registered(key, declared=declared, row_ids=self._row_ids, step=step, max_bytes=max_bytes, collect=collect)
 
     def store(self, content: bytes) -> str:
         return self._run.store(content)
 
     def retrieve(self, content_hash: str) -> bytes:
         with self._row_error(content_hash):
-            self._hold(content_hash)
-            return self._run.retrieve(content_hash)
+            data = self._read(content_hash)
+            if data is None:
+                raise RuntimeError("An unbounded read returned no bytes")
+            return data
 
     def retrieve_bounded(self, content_hash: str, *, max_bytes: int) -> bytes | None:
         with self._row_error(content_hash):
-            self._hold(content_hash)
-            return self._run.retrieve_bounded(content_hash, max_bytes=max_bytes)
+            return self._read(content_hash, max_bytes=max_bytes)
 
     def exists(self, content_hash: str) -> bool:
-        with self._row_error(content_hash):
-            try:
-                self._hold(content_hash)
-            except PayloadNotFoundError:
-                return False
-            return self._run.exists(content_hash)
+        try:
+            with self._row_error(content_hash):
+                self._read(content_hash, collect=False)
+        except PayloadNotFoundError:
+            return False
+        return True
 
 
 def plugin_payload_port(store: PayloadStore) -> PayloadStore:
-    """Give plugins the port over a RUN store. An audit-only store has no holds to acquire."""
+    """Give plugins the port over a RUN store. An audit-only store uses its own port."""
     return PluginPayloadStore(store) if isinstance(store, RunPayloadStore) else store

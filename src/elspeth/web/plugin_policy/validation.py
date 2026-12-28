@@ -14,7 +14,7 @@ from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities, S3ProfiledAuditI
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities, TextractProfiledAuditIdentity
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.plugin_capabilities import ControlMode, WebConfigAuthority
+from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, WebConfigAuthority
 from elspeth.contracts.secrets import OptionSecretReference
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.secrets import collect_option_secret_references
@@ -464,6 +464,17 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             message += (
                 f" It reads row fields {_field_set(coverage.protected_fields)}, while the nearest "
                 f"upstream control scans {_field_set(coverage.scanned_fields)}."
+            )
+        elif coverage.role is ControlRole.OUTPUT and coverage.protected_fields:
+            plain = tuple(field for field in coverage.protected_fields if field not in coverage.copied_fields)
+            copies = coverage.copied_fields
+            plain_text = f" The control does not scan {_field_set(plain)}." if plain else ""
+            copy_text = f" Copies of a protected field count too; scan {_field_set(copies)} as well." if copies else ""
+            alternative = "" if plain else ", or write a changed value into a new field"
+            message += (
+                plain_text
+                + copy_text
+                + f" Use fields: 'all' there, or add the named fields if they still exist at the control{alternative}."
             )
     message += direct_queue_sources_text(coverage.direct_queue_sources)
     # A way past the control is a matter of wiring, whatever the fields say.

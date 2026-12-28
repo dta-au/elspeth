@@ -8,6 +8,7 @@ from sqlalchemy import update
 
 from elspeth.contracts.chargeable_admission import AdmissionPolicyEvidence, ChargeableAdmissionDecision, QuotaDisposition
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.plugin_policy_audit import decode_admission_decision
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.secrets import AdmittedSecretSites
@@ -120,14 +121,16 @@ def test_extended_evidence_survives_envelope_projection() -> None:
 def test_permit_retry_cannot_replace_frozen_wiring_decision(tmp_path: Path) -> None:
     db, repo = _make_repo()
     binding = RunStartPermitBinding("policy", "permit", 1, "a" * 64)
-    payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+    policy = RunPayloadPolicy(read_user_id="user", read_auth_provider_type="oidc")
+    payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=policy).admission
+    user = {"initiated_by_user_id": "user", "auth_provider_type": "oidc", "payload_policy": policy}
     decision = _decision()
     evidence = replace(_web_policy_evidence(), admission_decision=decision)
     first = repo.begin_run(
-        {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, web_plugin_policy_evidence=evidence
+        {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, web_plugin_policy_evidence=evidence, **user
     )
     retry = repo.begin_run(
-        {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, web_plugin_policy_evidence=evidence
+        {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, web_plugin_policy_evidence=evidence, **user
     )
     assert retry.run_id == first.run_id
     changed = ChargeableAdmissionDecision(
@@ -142,5 +145,6 @@ def test_permit_retry_cannot_replace_frozen_wiring_decision(tmp_path: Path) -> N
             run_start_permit=binding,
             payload_admission=payload,
             web_plugin_policy_evidence=replace(evidence, admission_decision=changed),
+            **user,
         )
     assert repo.get_web_plugin_policy_evidence(binding.run_id) == evidence

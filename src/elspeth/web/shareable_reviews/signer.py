@@ -7,7 +7,7 @@ NOT a reuse of the exporter's API. The exporter signs Tier-1 audit records
 this signer produces a URL-safe self-contained capability token.
 
 The signed envelope authenticates one exact dedicated SHARE grant and its
-snapshot. Resolution also requires a live grant and a bounded read pin.
+snapshot. Resolution also requires a live grant before and after reading.
 
 Threat-model discipline:
 
@@ -43,10 +43,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Final
 from uuid import UUID
 
-from elspeth.contracts.payload_identity import HolderKey, PayloadHolderKind, PayloadLedgerError, ShareGrant
+from elspeth.contracts.payload_identity import PayloadLedgerError, ShareGrant
 from elspeth.core.payload_ledger.provisioning import SHARE_NAMESPACE
 
-SHARE_TOKEN_VERSION: Final[int] = 2
+SHARE_TOKEN_VERSION: Final[int] = 3
 
 # HMAC-SHA256 emits a 32-byte digest. The envelope appends the raw bytes.
 _SIGNATURE_BYTES: Final[int] = 32
@@ -91,7 +91,7 @@ class ShareTokenPayload:
     Field semantics:
 
     * ``version`` — only the current grant-bearing shape is accepted.
-    * ``grant`` — exact holder, scope, namespace and immutable expiry ceiling.
+    * ``grant`` — exact issue, scope, namespace and immutable expiry ceiling.
     * ``session_id`` / ``state_id`` — composition session and state the
       reviewer can inspect via the shared route.
     * ``created_at`` — when the token was minted (wall-clock at issuance).
@@ -133,8 +133,7 @@ class ShareTokenPayload:
         """
         d = {
             "version": self.version,
-            "grant_id": self.grant.holder.holder_id,
-            "grant_generation": self.grant.holder.generation,
+            "grant_id": self.grant.grant_id,
             "grant_namespace": self.grant.namespace,
             "grant_scope": self.grant.scope,
             "grant_hash": self.grant.grant_hash,
@@ -230,7 +229,7 @@ class ShareTokenSigner:
                 raise InvalidToken("payload shape mismatch")
             grant = ShareGrant(
                 namespace=payload_dict["grant_namespace"],
-                holder=HolderKey(PayloadHolderKind.SHARE, payload_dict["grant_id"], payload_dict["grant_generation"]),
+                grant_id=payload_dict["grant_id"],
                 scope=payload_dict["grant_scope"],
                 grant_hash=payload_dict["grant_hash"],
                 expires_at=datetime.fromisoformat(payload_dict["grant_expires_at"]),

@@ -1,98 +1,63 @@
-"""PostgreSQL discrepancy, repair and manual clearance under namespace locks."""
+"""PostgreSQL refusal evidence must survive exact readback on the writing connection."""
 
-from collections.abc import Iterator
-from uuid import uuid4
+from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, make_url, select
-from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_discrepancy import DiscrepancyCases, _miss, _observe, _repair
-from tests.unit.core.payload_ledger.test_files import KEY, _Root
+from sqlalchemy import select
+from tests.fixtures import payload_postgres
+from tests.fixtures.payload_files import DATA, KEY
+from tests.fixtures.run_payload_admission import WEB_POLICY, promoted, staged
+from tests.helpers.payload_writes import _another_process, owner_uses
+from tests.unit.core.payload_ledger.test_active_quarantine import refuse
+from tests.unit.core.payload_ledger.test_discrepancy import DiscrepancyCases
 
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_admission import PayloadAdmissionError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import payload_audit_events_table as events
-from elspeth.core.landscape.schema import payload_quarantine_table as quarantine
+from elspeth.core.landscape.schema import payload_refusals_table, run_attributions_table, run_coordination_table, runs_table
 
 pytestmark = pytest.mark.testcontainer
-
-
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
-
-
-@pytest.fixture
-def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
-    schema = f"ledger_{uuid4().hex}"
-    admin = create_engine(postgres_url)
-    try:
-        with admin.begin() as conn:
-            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
-    finally:
-        admin.dispose()
-    url = make_url(postgres_url).update_query_dict({"options": f"-csearch_path={schema}"})
-    with LandscapeDB.from_url(url.render_as_string(hide_password=False)) as db:
-        yield db
-
-
-@pytest.fixture
-def ignore_original(ledger_db: LandscapeDB) -> None:
-    with ledger_db.write_connection() as conn:
-        conn.exec_driver_sql("CREATE FUNCTION ignore_original() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql")
-        conn.exec_driver_sql(
-            "CREATE TRIGGER ignore_original BEFORE INSERT ON payload_quarantine FOR EACH ROW "
-            "WHEN (left(NEW.sha256, 1) = 'b') EXECUTE FUNCTION ignore_original()"
-        )
-
-
-@pytest.fixture
-def ignore_repair(ledger_db: LandscapeDB) -> None:
-    with ledger_db.write_connection() as conn:
-        conn.exec_driver_sql("CREATE FUNCTION ignore_repair() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql")
-        conn.exec_driver_sql(
-            "CREATE TRIGGER ignore_repair BEFORE UPDATE ON payload_quarantine FOR EACH ROW "
-            "WHEN (NEW.repair_event_id IS NOT NULL) EXECUTE FUNCTION ignore_repair()"
-        )
+ledger_db = payload_postgres.ledger_db
+postgres_url = payload_postgres.postgres_url
 
 
 class TestPostgresDiscrepancy(DiscrepancyCases):
-    """Exercise the shared cases in isolated PostgreSQL schemas."""
-
-    def test_rewritten_actor_with_correct_primary_key_refuses(self, root: _Root) -> None:
-        from elspeth.core.payload_ledger.discrepancy import PayloadDiscrepancyError, record_discrepancy_on
-
-        with root.db.write_connection() as conn:
+    @pytest.mark.parametrize(
+        "table,change",
+        [
+            ("payload_uses", "NEW.digest := repeat('a',64)"),
+            ("payload_uses", "RETURN NULL"),
+        ],
+    )
+    def test_admission_actor_and_file_evidence_are_exact(self, ledger_db: LandscapeDB, tmp_path: Path, table: str, change: str) -> None:
+        context = staged(ledger_db, tmp_path, policy=WEB_POLICY)
+        assert context.store.store_as(DATA, field_name="input", critical=True) == KEY
+        with ledger_db.write_connection() as conn:
             conn.exec_driver_sql(
-                "CREATE FUNCTION change_actor() RETURNS trigger AS $$ BEGIN NEW.actor_id := 'other'; RETURN NEW; END; $$ LANGUAGE plpgsql"
+                f"CREATE FUNCTION substitute() RETURNS trigger AS $body$ BEGIN {change}; RETURN NEW; END; $body$ LANGUAGE plpgsql"
             )
-            conn.exec_driver_sql(
-                "CREATE TRIGGER change_actor BEFORE INSERT ON payload_audit_events FOR EACH ROW EXECUTE FUNCTION change_actor()"
-            )
-            with pytest.raises(PayloadDiscrepancyError):
-                record_discrepancy_on(
-                    conn, root.binding, sha256=KEY, incarnation=1, operation_id="work", reason="missing", actor_id="planner"
-                )
-            assert conn.execute(select(events)).all() == []
-            assert conn.execute(select(quarantine)).all() == []
+            conn.exec_driver_sql(f"CREATE TRIGGER substitute BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION substitute()")
+        with pytest.raises((AuditIntegrityError, PayloadAdmissionError)):
+            promoted(context)
+        with _another_process(ledger_db) as other:
+            assert owner_uses(other, "RUN", context.run_id) == set()
+            with other.read_only_connection() as conn:
+                for record in (runs_table, run_attributions_table, run_coordination_table):
+                    assert conn.scalar(select(record.c.run_id).where(record.c.run_id == context.run_id)) is None
+        with ledger_db.write_connection() as conn:
+            conn.exec_driver_sql(f"DROP TRIGGER substitute ON {table}")
+        store = context.activate(token=promoted(context))
+        assert owner_uses(ledger_db, "RUN", store.run_id) == {
+            (store.binding.namespace, "RUN", store.run_id, p, "", KEY) for p in ("CONTENT", "SUPPLIED")
+        }
+        assert store.retrieve(KEY) == DATA
 
-    def test_repair_cannot_close_the_quarantine_with_a_rewritten_link(self, root: _Root) -> None:
-        from elspeth.core.payload_ledger.discrepancy import PayloadDiscrepancyError
-
-        _, pending, observed = _miss(root)
-        _observe(root, pending, observed)
-        with root.db.write_connection() as conn:
-            conn.exec_driver_sql(
-                "CREATE FUNCTION premature_clearance() RETURNS trigger AS $$ BEGIN "
-                "INSERT INTO payload_audit_events VALUES ('unexpected', NEW.namespace, NEW.sha256, "
-                "'CLEARANCE', 'other', 'other', now(), '{}'); NEW.clearance_event_id := 'unexpected'; "
-                "RETURN NEW; END; $$ LANGUAGE plpgsql"
-            )
-            conn.exec_driver_sql(
-                "CREATE TRIGGER premature_clearance BEFORE UPDATE ON payload_quarantine FOR EACH ROW "
-                "WHEN (NEW.repair_event_id IS NOT NULL) EXECUTE FUNCTION premature_clearance()"
-            )
-        with pytest.raises(PayloadDiscrepancyError):
-            _repair(root, observed)
-        with root.db.connection() as conn:
-            assert conn.execute(select(quarantine.c.repair_event_id, quarantine.c.clearance_event_id)).one() == (None, None)
+    @pytest.mark.parametrize("change", ["NEW.worker_id := 'other'", "NEW.digest := repeat('a',64)", "NEW.row_id := 'other'", "RETURN NULL"])
+    def test_same_key_substitution_rolls_back(self, ledger_db: LandscapeDB, tmp_path: Path, change: str) -> None:
+        with ledger_db.write_connection() as conn:
+            conn.exec_driver_sql(f"CREATE FUNCTION substitute() RETURNS trigger AS $$ BEGIN {change}; RETURN NEW; END; $$ LANGUAGE plpgsql")
+            conn.exec_driver_sql("CREATE TRIGGER substitute BEFORE INSERT ON payload_refusals FOR EACH ROW EXECUTE FUNCTION substitute()")
+        with pytest.raises(AuditIntegrityError, match="refusal was not retained"):
+            refuse(ledger_db, tmp_path)
+        with ledger_db.read_only_connection() as conn:
+            assert conn.execute(select(payload_refusals_table)).all() == []

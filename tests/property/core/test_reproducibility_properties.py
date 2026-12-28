@@ -4,7 +4,7 @@
 These tests verify the invariants of ELSPETH's reproducibility classification:
 
 Grade Hierarchy Properties:
-- FULL_REPRODUCIBLE > REPLAY_REPRODUCIBLE > ATTRIBUTABLE_ONLY
+- FULL_REPRODUCIBLE > REPLAY_REPRODUCIBLE
 - Grade ordering is meaningful (higher = more reproducible)
 
 Determinism Classification Properties:
@@ -12,7 +12,7 @@ Determinism Classification Properties:
 - IO_READ, IO_WRITE, EXTERNAL_CALL, NON_DETERMINISTIC -> REPLAY_REPRODUCIBLE
 
 Enum Integrity Properties:
-- Exactly 3 grades exist
+- Only full and replay grades exist
 - Values are lowercase strings
 """
 
@@ -123,15 +123,6 @@ def _insert_nodes(db: LandscapeDB, run_id: str, determinisms: list[Determinism])
 class TestReproducibilityGradeEnumProperties:
     """Property tests for ReproducibilityGrade enum integrity."""
 
-    def test_exactly_three_grades_exist(self) -> None:
-        """Property: Exactly 3 reproducibility grades are defined.
-
-        Canary test - adding a new grade requires updating this test
-        and the degradation logic.
-        """
-        grades = list(ReproducibilityGrade)
-        assert len(grades) == 3, f"Expected 3 grades, got {len(grades)}: {[g.name for g in grades]}"
-
     @given(grade=all_grades)
     @settings(max_examples=20)
     def test_grade_values_are_lowercase(self, grade: ReproducibilityGrade) -> None:
@@ -217,33 +208,10 @@ class TestGradeHierarchyProperties:
     """Property tests for grade ordering and hierarchy."""
 
     def test_grade_ordering_is_meaningful(self) -> None:
-        """Property: Grades have a meaningful ordering (more -> less reproducible).
-
-        FULL_REPRODUCIBLE > REPLAY_REPRODUCIBLE > ATTRIBUTABLE_ONLY
-        """
-        # Define the hierarchy (index = reproducibility level, higher = better)
-        hierarchy = [
-            ReproducibilityGrade.ATTRIBUTABLE_ONLY,  # 0 - lowest
-            ReproducibilityGrade.REPLAY_REPRODUCIBLE,  # 1 - middle
-            ReproducibilityGrade.FULL_REPRODUCIBLE,  # 2 - highest
+        """A fully deterministic run outranks one that requires recorded responses."""
+        assert list(ReproducibilityGrade) == [
+            ReproducibilityGrade.FULL_REPRODUCIBLE,
+            ReproducibilityGrade.REPLAY_REPRODUCIBLE,
         ]
-
-        # Verify all grades are in hierarchy
-        assert set(hierarchy) == set(ReproducibilityGrade)
-
-        # The ordering represents reproducibility level
-        full_idx = hierarchy.index(ReproducibilityGrade.FULL_REPRODUCIBLE)
-        replay_idx = hierarchy.index(ReproducibilityGrade.REPLAY_REPRODUCIBLE)
-        attr_idx = hierarchy.index(ReproducibilityGrade.ATTRIBUTABLE_ONLY)
-
-        assert full_idx > replay_idx > attr_idx
-
-    def test_full_reproducible_is_highest(self) -> None:
-        """Property: FULL_REPRODUCIBLE is the highest (best) grade."""
-        # FULL means we can re-run with identical results
         assert ReproducibilityGrade.FULL_REPRODUCIBLE.value == "full_reproducible"
-
-    def test_attributable_only_is_lowest(self) -> None:
-        """Property: ATTRIBUTABLE_ONLY is the lowest grade."""
-        # ATTRIBUTABLE means we can only verify via hashes, not replay
-        assert ReproducibilityGrade.ATTRIBUTABLE_ONLY.value == "attributable_only"
+        assert ReproducibilityGrade.REPLAY_REPRODUCIBLE.value == "replay_reproducible"

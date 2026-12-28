@@ -23,6 +23,7 @@ import pytest
 from sqlalchemy import select
 
 import elspeth.contracts.coordination as coordination
+from elspeth.cli_payload import payload_policy
 from elspeth.contracts import PipelineRow
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.plugin_context import PluginContext
@@ -39,6 +40,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.e2e.recovery.test_follower_eof_convergence import join_as_follower
 from tests.e2e.recovery.test_peer_wait_progress import _chain, _written
+from tests.fixtures.run_payload_admission import WEB_POLICY
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import _SHAPES, _build
 from tests.integration.pipeline.test_stop_probe_sweep import _run, _status
 
@@ -71,13 +73,16 @@ def _pipeline(root: Path, database_url: str, purpose: SinkEffectExecutionPurpose
 
 def _start_as_the_web_does(env: dict[str, Any], root: Path, stop: threading.Event) -> None:
     permit = RunStartPermitBinding(uuid4().hex, "first", 1, "f" * 64)
-    context = stage_for_permit(env["db"], root=root / "payloads", permit=permit)
+    context = stage_for_permit(env["db"], root=root / "payloads", permit=permit, policy=WEB_POLICY)
     env["orchestrator"].run(
         env["config"],
         graph=env["graph"],
         settings=env["settings"],
         payload_store=context.store,
         payload_context=context,
+        payload_policy=WEB_POLICY,
+        initiated_by_user_id=WEB_POLICY.read_user_id,
+        auth_provider_type=WEB_POLICY.read_auth_provider_type,
         run_id=permit.run_id,
         run_start_permit=permit,
         shutdown_event=stop,
@@ -95,6 +100,7 @@ def _resume(env: dict[str, Any], stop: threading.Event) -> None:
         graph=env["graph"],
         settings=env["settings"],
         payload_store=env["payload_store"],
+        payload_policy=payload_policy(env["settings"].payload_store, continuation=(env["db"], run_id)),
         shutdown_event=stop,
     )
 

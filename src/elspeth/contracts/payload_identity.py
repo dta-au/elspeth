@@ -13,14 +13,8 @@ from enum import StrEnum
 from pathlib import Path
 
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
-
-
-class PayloadHolderKind(StrEnum):
-    RUN = "RUN"
-    SHARE = "SHARE"
 
 
 class PayloadRunMode(StrEnum):
@@ -44,7 +38,7 @@ class PayloadBinding:
 
 
 class PayloadAuthorityError(PayloadLedgerError):
-    """The supplied identity cannot act for this holder generation."""
+    """The supplied identity cannot act for this run."""
 
 
 class RunTakenOverError(PayloadAuthorityError):
@@ -58,34 +52,20 @@ class RunTakenOverError(PayloadAuthorityError):
 
 def _validate_id(value: str, limit: int) -> None:
     if type(value) is not str or not 1 <= len(value) <= limit or "\x00" in value:
-        raise PayloadAuthorityError("Invalid payload holder identifier")
+        raise PayloadAuthorityError("Invalid payload identifier")
     try:
         value.encode("utf-8")
     except UnicodeEncodeError as exc:
-        raise PayloadAuthorityError("Invalid payload holder identifier") from exc
-
-
-@dataclass(frozen=True, slots=True)
-class HolderKey:
-    kind: PayloadHolderKind
-    holder_id: str
-    generation: int
-
-    def __post_init__(self) -> None:
-        _validate_id(self.holder_id, 64)
-        if not isinstance(self.kind, PayloadHolderKind) or type(self.generation) is not int or not 1 <= self.generation < 2**63:
-            raise PayloadAuthorityError("Invalid payload holder key")
+        raise PayloadAuthorityError("Invalid payload identifier") from exc
 
 
 @dataclass(frozen=True, slots=True)
 class PayloadAuthority:
-    """A claim on a holder. Every deciding transaction must recheck it."""
+    """A run worker or preflight request. Every deciding transaction must recheck it."""
 
-    holder: HolderKey
+    run_id: str
     worker_id: str
     seat_epoch: int | None
-    # A rollback can free the same generation even for the same request.
-    reservation_id: str = field(kw_only=True)
     staging_permit: RunStartPermitBinding | None = field(default=None, kw_only=True, repr=False)
     token: CoordinationToken | None = field(default=None, kw_only=True)
     member_token: WorkerMembershipToken | None = field(default=None, kw_only=True)
@@ -93,37 +73,25 @@ class PayloadAuthority:
 
     @property
     def active_run(self) -> bool:
-        """Distinguish the two worker scopes from a staging or share reservation."""
+        """Distinguish the two worker scopes from a preflight request."""
         return self.token is not None or self.member_token is not None
 
-    @property
-    def expire_unadmitted(self) -> bool:
-        """A direct preflight can expire without a permit cancellation."""
-        return self.holder.kind is PayloadHolderKind.RUN and not self.active_run and self.staging_permit is None
-
     def __post_init__(self) -> None:
-        if not isinstance(self.holder, HolderKey):
-            raise PayloadAuthorityError("Expected a payload holder key")
+        _validate_id(self.run_id, 64)
         _validate_id(self.worker_id, 128)
         if self.staging_permit is not None and (
-            type(self.staging_permit) is not RunStartPermitBinding
-            or self.holder.kind is not PayloadHolderKind.RUN
-            or self.active_run
-            or self.staging_permit.run_id != self.holder.holder_id
+            type(self.staging_permit) is not RunStartPermitBinding or self.active_run or self.staging_permit.run_id != self.run_id
         ):
             raise PayloadAuthorityError("Expected the exact permit of a staged RUN")
-        if type(self.reservation_id) is not str or re.fullmatch(r"[0-9a-f]{32}", self.reservation_id) is None:
-            raise PayloadAuthorityError("Invalid payload reservation identifier")
         if self.member_token is not None:
             member = self.member_token
             if (
                 self.token is not None
                 or type(member) is not WorkerMembershipToken
-                or self.holder.kind is not PayloadHolderKind.RUN
                 or type(self.seat_epoch) is not int
                 or self.seat_epoch < 1
                 or type(member.run_id) is not str
-                or member.run_id != self.holder.holder_id
+                or member.run_id != self.run_id
                 or type(member.worker_id) is not str
                 or member.worker_id != self.worker_id
             ):
@@ -149,47 +117,23 @@ class PayloadAuthority:
         if self.seat_epoch is None and self.token is None:
             return
         if (
-            self.holder.kind is not PayloadHolderKind.RUN
-            or type(self.seat_epoch) is not int
+            type(self.seat_epoch) is not int
             or self.seat_epoch < 1
             or not isinstance(self.token, CoordinationToken)
             or type(self.token.run_id) is not str
             or type(self.token.worker_id) is not str
             or type(self.token.leader_epoch) is not int
-            or self.token.run_id != self.holder.holder_id
+            or self.token.run_id != self.run_id
             or self.token.worker_id != self.worker_id
             or self.token.leader_epoch != self.seat_epoch
         ):
             raise PayloadAuthorityError("Expected the exact run leader token")
 
 
-class PayloadAttemptError(PayloadLedgerError):
-    """An attempted transition does not cover the exact current acquisition."""
-
-
-class PayloadUnderRemovalError(PayloadAttemptError):
-    """Retention is removing the content. The acquisition claimed nothing and waits for the removal."""
-
-
-# What the operator can do when a run waited for a removal that nobody is working on. They name no payload and no path.
-PAYLOAD_REMOVAL_STOPPED = (
-    "The run stores content whose removal was begun and has stopped before its end. "
-    "Run {command} again: it finishes the removal. "
-    "Then `elspeth resume` continues the run; start it again if resume is refused."
-)
-PAYLOAD_REMOVAL_UNRESOLVED = (
-    "The run stores content whose removal was requested, and the command ended before it recorded the result. "
-    "Run {command} again: it names the file. Then follow the guidance for an unresolved issuance in "
-    "docs/runbooks/database-maintenance.md. When that is settled, `elspeth resume` continues the run; "
-    "start it again if resume is refused."
-)
-
-
-class PayloadUnregisteredError(PayloadAttemptError):
+class PayloadUnregisteredError(PayloadLedgerError):
     """The store has no usable registration for a digest whose bytes were not supplied.
 
-    The ledger is consistent. A contradiction, a hold for investigation or a
-    storage fault never raises this type.
+    The ledger is consistent. A contradiction or a storage fault never raises this type.
     """
 
     def __init__(self, digests: tuple[str, ...]) -> None:
@@ -198,62 +142,15 @@ class PayloadUnregisteredError(PayloadAttemptError):
         if not digests:
             raise ValueError("Expected at least one unregistered payload digest")
         super().__init__(
-            "This managed store has no registered payload with a current receipt for a referenced digest. "
+            "This managed store has no accessible registration for a referenced digest. "
             "Check the reference and stage the original bytes in this store before retrying."
         )
         self.digests = frozenset(digests)
 
 
-def _check_id(value: str) -> None:
-    if type(value) is not str or re.fullmatch(r"[0-9a-f]{32}", value) is None:
-        raise PayloadAttemptError("Invalid payload attempt or temp UUID")
-
-
-def _check_text(value: str) -> None:
-    if type(value) is not str or not 1 <= len(value) <= 64 or "\x00" in value:
-        raise PayloadAttemptError("Invalid payload receipt or disposition")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise PayloadAttemptError("Invalid payload receipt or disposition") from exc
-
-
 def _check_digest(sha256: str) -> None:
     if type(sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
-        raise PayloadAttemptError("Invalid payload digest")
-
-
-def _check_version(sha256: str, incarnation: int) -> None:
-    _check_digest(sha256)
-    if type(incarnation) is not int or not 1 <= incarnation < 2**63:
-        raise PayloadAttemptError("Invalid payload incarnation")
-
-
-def _check_quarantine_ids(ids: tuple[str, ...]) -> None:
-    if type(ids) is not tuple:
-        raise PayloadAttemptError("Expected immutable payload quarantine evidence")
-    for event_id in ids:
-        _check_text(event_id)
-    if ids and tuple(sorted(set(ids))) != ids:
-        raise PayloadAttemptError("Expected distinct ordered payload quarantine IDs")
-
-
-class PayloadPublicationError(PayloadLedgerError):
-    """The publication does not match its authority, dependencies or prior identity."""
-
-
-def _text(value: str, limit: int | None = None) -> None:
-    if type(value) is not str or not value or "\x00" in value or (limit is not None and len(value) > limit):
-        raise PayloadPublicationError("Invalid payload publication identifier")
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise PayloadPublicationError("Invalid payload publication identifier") from exc
-
-
-def _digest(value: str) -> None:
-    if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
-        raise PayloadPublicationError("Invalid publication digest")
+        raise PayloadLedgerError("Invalid payload digest")
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,22 +160,19 @@ class PayloadAssociation:
     critical: bool
 
     def __post_init__(self) -> None:
-        _text(self.field_name, 512)
-        _digest(self.sha256)
+        _validate_id(self.field_name, 512)
+        _check_digest(self.sha256)
         if type(self.critical) is not bool:
-            raise PayloadPublicationError("Expected explicit payload criticality")
+            raise PayloadLedgerError("Expected explicit payload criticality")
 
 
-_MAX_DURATION = timedelta(minutes=5)
-
-
-class PayloadPinError(PayloadLedgerError):
+class PayloadGrantError(PayloadLedgerError):
     """The requested protection or handoff lacks exact, current evidence."""
 
 
 def _check_time(value: datetime) -> None:
     if type(value) is not datetime or value.utcoffset() != timedelta(0):
-        raise PayloadPinError("Expected an aware UTC time")
+        raise PayloadGrantError("Expected an aware UTC time")
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,14 +180,15 @@ class ShareGrant:
     """Identity authenticated by the caller, including the immutable expiry ceiling."""
 
     namespace: str
-    holder: HolderKey
+    grant_id: str
     scope: str
     grant_hash: str
     expires_at: datetime
 
     def __post_init__(self) -> None:
-        if not isinstance(self.holder, HolderKey) or self.holder.kind is not PayloadHolderKind.SHARE:
-            raise PayloadPinError("A grant requires a SHARE holder")
+        _validate_id(self.grant_id, 64)
+        if self.scope not in ("inspect", "import"):
+            raise PayloadGrantError("Invalid review grant issue")
         _validate_id(self.namespace, 64)
         _validate_id(self.scope, 128)
         _check_digest(self.grant_hash)
@@ -301,61 +196,16 @@ class ShareGrant:
 
 
 @dataclass(frozen=True, slots=True)
-class PinMember:
-    sha256: str
-    incarnation: int
-    attempt_id: str
-
-    def __post_init__(self) -> None:
-        _check_version(self.sha256, self.incarnation)
-        _check_id(self.attempt_id)
-
-
-def _check_members(members: tuple[PinMember, ...]) -> None:
-    if type(members) is not tuple or not members or any(not isinstance(m, PinMember) for m in members):
-        raise PayloadPinError("Expected a nonempty pin manifest")
-    if tuple(m.sha256 for m in members) != tuple(sorted({m.sha256 for m in members})):
-        raise PayloadPinError("Expected distinct pin members in digest order")
-
-
-@dataclass(frozen=True, slots=True)
-class UsePin:
-    pin_id: str
-    namespace: str
-    holder: HolderKey
-    owner_id: str
-    issued_at: datetime
-    expires_at: datetime
-    members: tuple[PinMember, ...]
-    manifest_hash: str = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
-        _validate_id(self.pin_id, 64)
-        _validate_id(self.namespace, 64)
-        _validate_id(self.owner_id, 128)
-        _check_time(self.issued_at)
-        _check_time(self.expires_at)
-        # The interval of an issuance is bounded where it is issued. A recorded
-        # end can lie later, because its owner's progress moves it.
-        if not isinstance(self.holder, HolderKey) or self.expires_at <= self.issued_at:
-            raise PayloadPinError("Invalid pin holder or duration")
-        _check_members(self.members)
-        # Immutable members let each page check the full header without
-        # hashing the complete manifest again. Replacement recomputes it.
-        object.__setattr__(self, "manifest_hash", stable_hash([(m.sha256, str(m.incarnation), m.attempt_id) for m in self.members]))
-
-
-@dataclass(frozen=True, slots=True)
 class ImportAcceptance:
     import_id: str
-    pin_id: str
+    grant_id: str
     destination_id: str
     manifest_hash: str
     accepted_at: datetime
 
     def __post_init__(self) -> None:
         _validate_id(self.import_id, 64)
-        _validate_id(self.pin_id, 64)
+        _validate_id(self.grant_id, 64)
         _validate_id(self.destination_id, 128)
         _check_digest(self.manifest_hash)
         _check_time(self.accepted_at)

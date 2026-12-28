@@ -874,7 +874,7 @@ def _stage_web_payloads(
     expected_blobs: tuple[PayloadAssociation, ...],
     policy: RunPayloadPolicy,
 ) -> RunPayloadContext:
-    """Use the same reservation on retries, including a previously prepared header."""
+    """Reopen an exact prepared start or stage its inputs from Sessions."""
     if permit is None:
         return RunPayloadContext.stage(db, root=root, run_id=run_id, policy=policy)
     if permit.run_id != run_id:
@@ -895,7 +895,6 @@ def _dispose_failed_web_stage(
     """Consume an unstarted permit after a durable session failure. Never take over a prepared RUN."""
     pre_effect_guard()
     if permit is None:
-        stage.retire_staging()
         return True
     if envelope is None or envelope.openrouter_catalog_sha256 is None or envelope.openrouter_catalog_source is None:
         raise AuditIntegrityError("A failed start permit requires its admitted catalog evidence")
@@ -5443,8 +5442,8 @@ class ExecutionServiceImpl:
                     )
                 payload_store = payload_context.store
 
-            # Recovery verified each existing seal or the exact committed
-            # header. Only missing roles need a new read under blob custody.
+            # Only a committed header can supply existing roles. An interrupted
+            # preflight must reconstruct its inputs from the verified originals.
             if payload_context is not None and blob_roles:
                 staged_roles = frozenset(payload_context.associations)
                 staging_blob_service = self._blob_service

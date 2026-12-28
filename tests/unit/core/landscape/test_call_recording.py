@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
@@ -13,7 +14,6 @@ from elspeth.contracts.call_data import HTTPCallError, LLMCallError, RawCallPayl
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, SchedulerLeaseLostError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
-from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -22,7 +22,7 @@ from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import calls_table, operations_table, run_workers_table, token_work_items_table
+from elspeth.core.landscape.schema import calls_table, operations_table, payload_uses_table, run_workers_table, token_work_items_table
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from tests.fixtures.landscape import (
     claim_test_work_item,
@@ -47,26 +47,6 @@ def _claim_state(factory: RecorderFactory, state_id: str, *, member_token: Worke
         node_id=state.node_id,
         step_index=state.step_index,
     )
-
-
-class _IntegrityFailingPayloadStore(EphemeralPayloadStore):
-    def __init__(self, content_ref: str, retrieve_error: Exception) -> None:
-        self.content_ref = content_ref
-        self.retrieve_error = retrieve_error
-        self.stored_payloads: list[bytes] = []
-
-    def store(self, content: bytes) -> str:
-        self.stored_payloads.append(content)
-        return self.content_ref
-
-    def retrieve(self, content_hash: str) -> bytes:
-        raise self.retrieve_error
-
-    def exists(self, content_hash: str) -> bool:
-        return content_hash == self.content_ref
-
-    def delete(self, content_hash: str) -> bool:
-        return False
 
 
 def _setup(*, run_id: str = "run-1") -> tuple[LandscapeDB, RecorderFactory, str]:
@@ -1531,7 +1511,7 @@ class TestFindCallByRequestHash:
 
 @pytest.fixture
 def stored_call_parent(tmp_path: Path) -> Iterator[tuple[RecorderFactory, RunPayloadStore, NodeStateOpen]]:
-    """Use the real RUN holder for payloads written and read by the call repository."""
+    """Use the active run store for payloads written and read by the call repository."""
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
@@ -1725,21 +1705,20 @@ class TestGetCallResponseData:
         assert result.state == CallDataState.NEVER_STORED
         assert result.data is None
 
-    def test_raises_on_non_dict_response_payload(self, stored_call_parent):
-        """Bug gxan: non-dict JSON must raise AuditIntegrityError."""
-        import json
-
+    @pytest.mark.parametrize(
+        "content,defect,reason",
+        [
+            (b"[1,2,3]", "array", "expected JSON object"),
+            (b'{"text":NaN}', "nonfinite", "Corrupt call response payload"),
+            (b'{"text":"forged"}', "mismatch", "response ref differs from its hash"),
+            (b'{"text":"orphaned"}', "absent", "response ref differs from its hash"),
+        ],
+    )
+    def test_reader_rejects_corrupt_recorded_response(self, stored_call_parent, content, defect, reason):
         factory, store, state = stored_call_parent
-
-        # Store a JSON array (not a dict) as the response payload
-        list_payload = json.dumps([1, 2, 3]).encode("utf-8")
-        response_ref = store.store(list_payload)
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
+        member = leader_coordination_token(factory, "run-1").membership
+        work = _claim_state(factory, state.state_id, member_token=member)
+        idx = factory.execution.allocate_call_index(state.state_id, member_token=member, work_item=work)
         call = factory.execution.record_call(
             state.state_id,
             idx,
@@ -1747,88 +1726,26 @@ class TestGetCallResponseData:
             CallStatus.SUCCESS,
             request_data=RawCallPayload({"prompt": "hello"}),
             response_data=RawCallPayload({"text": "world"}),
-            response_ref=response_ref,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
+            member_token=member,
+            work_item=work,
         )
-
-        with pytest.raises(AuditIntegrityError, match="expected JSON object"):
-            factory.execution.get_call_response_data(call.call_id)
-
-    def test_raises_when_response_payload_ref_hash_mismatches_audit_row(self, stored_call_parent):
-        factory, store, state = stored_call_parent
-
-        forged_response_ref = store.store(b'{"text":"forged"}')
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-        call = factory.execution.record_call(
-            state.state_id,
-            idx,
-            CallType.LLM,
-            CallStatus.SUCCESS,
-            request_data=RawCallPayload({"prompt": "hello"}),
-            response_data=RawCallPayload({"text": "world"}),
-            response_ref=forged_response_ref,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-
-        assert call.response_hash == stable_hash({"text": "world"})
-        with pytest.raises(AuditIntegrityError, match="response payload hash mismatch"):
-            factory.execution.get_call_response_data(call.call_id)
-
-    def test_raises_audit_integrity_for_non_finite_response_payload(self, stored_call_parent):
-        factory, store, state = stored_call_parent
-
-        non_finite_response_ref = store.store(b'{"text": NaN}')
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-        call = factory.execution.record_call(
-            state.state_id,
-            idx,
-            CallType.LLM,
-            CallStatus.SUCCESS,
-            request_data=RawCallPayload({"prompt": "hello"}),
-            response_data=RawCallPayload({"text": "world"}),
-            response_ref=non_finite_response_ref,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-
-        with pytest.raises(AuditIntegrityError, match="Corrupt call response payload"):
-            factory.execution.get_call_response_data(call.call_id)
-
-    def test_raises_when_available_response_payload_has_no_audit_hash(self, stored_call_parent):
-        factory, store, state = stored_call_parent
-
-        ref_without_audit_hash = store.store(b'{"text":"orphaned"}')
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-        call = factory.execution.record_call(
-            state.state_id,
-            idx,
-            CallType.LLM,
-            CallStatus.SUCCESS,
-            request_data=RawCallPayload({"prompt": "hello"}),
-            response_ref=ref_without_audit_hash,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-
-        assert call.response_hash is None
-        with pytest.raises(AuditIntegrityError, match="without response hash"):
+        assert call.response_ref == call.response_hash == stable_hash({"text": "world"})
+        assert factory.execution.get_call_response_data(call.call_id).data == {"text": "world"}
+        # Damage persisted evidence after a valid publication. For malformed JSON,
+        # keep every digest consistent so the reader must inspect the bytes.
+        ref = store.store(content)
+        audit_hash = {"absent": None, "mismatch": call.response_hash}.get(defect, ref)
+        site = stable_hash(("run-1", "calls", call.call_id)) + stable_hash("response_ref")
+        with store.db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_uses_update")
+            assert conn.execute(payload_uses_table.update().where(payload_uses_table.c.site == site).values(digest=ref)).rowcount == 1
+            assert (
+                conn.execute(
+                    calls_table.update().where(calls_table.c.call_id == call.call_id).values(response_ref=ref, response_hash=audit_hash)
+                ).rowcount
+                == 1
+            )
+        with pytest.raises(AuditIntegrityError, match=reason):
             factory.execution.get_call_response_data(call.call_id)
 
     def test_returns_response_payload_with_bytes_canonical_hash_domain(self, stored_call_parent):
@@ -1883,35 +1800,9 @@ class TestGetCallResponseData:
         assert result.data is not None
         assert result.data["text"] == "world"
 
-    def test_payload_integrity_error_raises_audit_integrity(self):
+    def test_payload_integrity_error_raises_audit_integrity(self, stored_call_parent):
         """PayloadIntegrityError (hash mismatch) must translate to AuditIntegrityError with context."""
-        db = make_landscape_db()
-        payload_store = _IntegrityFailingPayloadStore(
-            "sha256-abc123",
-            PayloadIntegrityError("hash mismatch: expected abc, got def"),
-        )
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+        factory, store, state = stored_call_parent
 
         idx = factory.execution.allocate_call_index(
             state.state_id,
@@ -1929,37 +1820,17 @@ class TestGetCallResponseData:
             work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
         )
 
-        with pytest.raises(AuditIntegrityError, match="Payload integrity check failed for call_id="):
+        failure = PayloadIntegrityError("hash mismatch: expected abc, got def")
+        with (
+            patch.object(RunPayloadStore, "retrieve", autospec=True, side_effect=failure) as read,
+            pytest.raises(AuditIntegrityError, match="Payload integrity check failed for call_id=") as exc_info,
+        ):
             factory.execution.get_call_response_data(call.call_id)
+        read.assert_called_once_with(store, call.response_ref)
+        assert exc_info.value.__cause__ is failure
 
-    def test_payload_os_error_message_does_not_expose_backend_details(self):
-        db = make_landscape_db()
-        payload_store = _IntegrityFailingPayloadStore(
-            "sha256-abc123",
-            OSError(13, "Permission denied", "/srv/private/payloads/sha256-abc123"),
-        )
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+    def test_payload_os_error_message_does_not_expose_backend_details(self, stored_call_parent):
+        factory, store, state = stored_call_parent
 
         idx = factory.execution.allocate_call_index(
             state.state_id,
@@ -1977,11 +1848,18 @@ class TestGetCallResponseData:
             work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
         )
 
-        with pytest.raises(AuditIntegrityError) as exc_info:
+        failure = OSError(13, "Permission denied", "/srv/private/payloads/sha256-abc123")
+        with (
+            patch.object(RunPayloadStore, "retrieve", autospec=True, side_effect=failure) as read,
+            pytest.raises(AuditIntegrityError) as exc_info,
+        ):
             factory.execution.get_call_response_data(call.call_id)
+        read.assert_called_once_with(store, call.response_ref)
+        assert exc_info.value.__cause__ is failure
 
         message = str(exc_info.value)
         assert message == f"Payload retrieval failed for call_id={call.call_id}: reason=payload_store_os_error"
+        assert call.response_ref is not None and call.response_ref not in message
         assert "ref=sha256-abc123" not in message
         assert "reason=payload_store_os_error" in message
         assert "Permission denied" not in message
@@ -1998,8 +1876,8 @@ class TestGetCallResponseData:
         assert result.state == CallDataState.CALL_NOT_FOUND
         assert result.data is None
 
-    def test_purged_when_payload_removed(self, stored_call_parent, tmp_path):
-        """When the payload store no longer has the file, state is PURGED."""
+    def test_missing_when_archive_copy_is_absent(self, stored_call_parent, tmp_path):
+        """When the payload store no longer has the file, state is MISSING."""
         from elspeth.core.payload_store import FilesystemPayloadStore
 
         factory, store, state = stored_call_parent
@@ -2024,7 +1902,6 @@ class TestGetCallResponseData:
         # its copy, leaving the active RUN's protected canonical bytes intact.
         assert call.response_ref is not None
         archive = FilesystemPayloadStore(tmp_path / "archive")
-        # The item writer and this reader hold independent proof of the same bytes.
         assert factory.execution.get_call_response_data(call.call_id).data == {"text": "world"}
         assert archive.store(store.retrieve(call.response_ref)) == call.response_ref
         reader = RecorderFactory.read_only(store.db, payload_store=archive)
@@ -2034,7 +1911,7 @@ class TestGetCallResponseData:
         (archive.base_path / call.response_ref[:2] / call.response_ref).unlink()
 
         result = reader.execution.get_call_response_data(call.call_id)
-        assert result.state == CallDataState.PURGED
+        assert result.state == CallDataState.MISSING
         assert result.data is None
         assert factory.execution.get_call_response_data(call.call_id).state == CallDataState.AVAILABLE
 

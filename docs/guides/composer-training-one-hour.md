@@ -350,7 +350,7 @@ becomes visible on screen.
 **Slide 22 — Run it.**
 - Clear the cards → `Validation: Passed` → `Run pipeline`
 - Run tab: LLM calls appear in the accounting; outputs now carry `llm_category`
-- Every LLM call's request and response is recorded (hashed, payload stored) — that is what makes the run replayable
+- Replaying a successful LLM call needs its recorded request and response. A hash alone cannot reproduce the response.
 
 ---
 
@@ -439,8 +439,8 @@ data-contract card.
 **Slide 31 — After the run: what survives, and for how long.**
 - Run accounting closes the books: every row reached exactly one terminal outcome, or the run says so (`Audit closure`)
 - Deeper questions live outside the browser: `elspeth explain --run latest --row 2` — the lineage tree for Bob's $1500
-- Reproducibility grade: **FULL** (deterministic) · **REPLAY** (any LLM step — replay from recorded responses) · **ATTRIBUTABLE ONLY** (payloads purged; hashes survive)
-- "Hashes survive payload deletion." — guarantees §1.4
+- Reproducibility grade: **FULL** (deterministic) · **REPLAY** (any LLM step — replay from recorded responses)
+- "A missing file leaves its recorded hash available." — guarantees §1.4
 
 *Notes.* Be honest about the boundary: the web UI shows accounting, artefacts
 and fork/expand lineage frames; the full per-row lineage explorer is the CLI /

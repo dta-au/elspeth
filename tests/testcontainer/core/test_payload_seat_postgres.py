@@ -1,14 +1,12 @@
 """Seat transitions and contention on disposable PostgreSQL."""
 
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, make_url, select
-from tests.helpers.postgres_target import postgres_test_target
+from sqlalchemy import select
+from tests.fixtures import payload_postgres
 from tests.testcontainer.core.test_coordination_deadline_finalization_postgres import _wait_for_blocker
 from tests.unit.core.payload_ledger.test_seat import _WINDOW, SeatCases, _admit, _export, _terminal
 
@@ -19,26 +17,8 @@ from elspeth.core.landscape.run_coordination_repository import RunCoordinationRe
 from elspeth.core.landscape.schema import run_coordination_table
 
 pytestmark = pytest.mark.testcontainer
-
-
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
-
-
-@pytest.fixture
-def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
-    schema = f"ledger_{uuid4().hex}"
-    admin = create_engine(postgres_url)
-    try:
-        with admin.begin() as conn:
-            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
-    finally:
-        admin.dispose()
-    url = make_url(postgres_url).update_query_dict({"options": f"-csearch_path={schema}"})
-    with LandscapeDB.from_url(url.render_as_string(hide_password=False)) as db:
-        yield db
+postgres_url = payload_postgres.postgres_url
+ledger_db = payload_postgres.ledger_db
 
 
 class TestPostgresSeat(SeatCases):
@@ -46,7 +26,7 @@ class TestPostgresSeat(SeatCases):
 
     def test_export_renewal_rechecks_after_waiting_for_the_seat(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         _, leader = _admit(ledger_db, tmp_path)
-        _terminal(ledger_db, leader, marked=False)
+        _terminal(ledger_db, leader)
         repo = RunCoordinationRepository(ledger_db.engine)
         token = _export(repo)
         pids: Queue[int] = Queue()

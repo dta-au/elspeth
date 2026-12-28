@@ -290,8 +290,9 @@ def test_fork_parent_only_payload_returns_clear_unavailable_conflict(
     authority = client.app.state.library_authority
     digest = published["payload_digest"]
     parent = FilesystemPayloadStore(tmp_path / "payloads")
-    parent.store(authority._payload_store.retrieve(digest))
-    authority._payload_store.delete(digest)
+    assert parent.store(authority._payload_store.retrieve(digest)) == digest
+    assert isinstance(authority._payload_store, FilesystemPayloadStore)
+    authority._payload_store._path_for_hash(digest).unlink()
     actor.identity_id = "bob"
     response = SyncASGITestClient(client.app, raise_server_exceptions=False).post(f"/api/library/{published['entry_id']}/fork")
     assert response.status_code == 409, response.text

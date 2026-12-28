@@ -243,8 +243,7 @@ Investigate and resolve production pipeline issues.
 - Adjust logging level in config
 
 **Disk usage growing:**
-- Review payload retention
-- See [Database Maintenance](database-maintenance.md)
+- Check [payload storage and capacity](database-maintenance.md#payload-retention).
 
 **Cosmetic TUI issues:**
 - Check terminal compatibility

@@ -33,7 +33,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
-from elspeth.core.landscape.schema import payload_publications_table, routing_events_table, token_work_items_table
+from elspeth.core.landscape.schema import payload_uses_table, routing_events_table, token_work_items_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
@@ -81,6 +81,14 @@ def _plan() -> PayloadDependencyPlan:
     graph.add_edge(GATE_ID, SINK_ID, label="accepted")
     graph.add_edge(GATE_ID, SINK_ID, label="rejected")
     return PayloadDependencyPlan.from_graph(graph)
+
+
+def _reason_sites(store: RunPayloadStore) -> set[tuple[str, str]]:
+    from tests.helpers.payload_writes import owner_uses
+
+    return {
+        (site, digest) for _, _, _, _, site, digest in owner_uses(store.db, "RUN", store.run_id) if site.endswith(stable_hash("reason_ref"))
+    }
 
 
 def _resume(db: LandscapeDB, root: Path, *, policy: RunPayloadPolicy | None = None) -> RunPayloadStore:
@@ -367,15 +375,10 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
         # The bytes reached the disk, but the decision that would have recorded them never committed.
         assert (store.binding.root / expected_ref[:2] / expected_ref).is_file()
         with pytest.raises(PayloadUnregisteredError):
-            store.adopt(expected_ref)
+            store.verify((expected_ref,))
         with db.read_only_connection() as conn:
             assert conn.execute(select(routing_events_table.c.event_id)).all() == []
-            assert (
-                conn.scalar(
-                    select(payload_publications_table.c.publication_id).where(payload_publications_table.c.owner_table == "routing_events")
-                )
-                is None
-            )
+            assert conn.scalar(select(payload_uses_table.c.digest).where(payload_uses_table.c.digest == stable_hash(REASON))) is None
 
         restarted = RecorderFactory(db, payload_store=store)
         event = restarted.execution.record_routing_event(
@@ -383,7 +386,7 @@ def test_crash_after_reason_store_restarts_to_exact_event(tmp_path: Path) -> Non
         )
         assert event.reason_hash == expected_ref
         assert event.reason_ref == expected_ref
-        store.adopt(expected_ref)
+        assert _reason_sites(store) == {(stable_hash((RUN_ID, "routing_events", event.event_id)) + stable_hash("reason_ref"), expected_ref)}
         assert store.retrieve(expected_ref) == b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}'
 
         with db.read_only_connection() as conn:
@@ -408,12 +411,7 @@ def test_busy_payload_writer_refuses_before_publishing_then_retries(tmp_path: Pa
             recorder.record_routing_event(STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=member)
         with db.read_only_connection() as conn:
             assert conn.scalar(select(routing_events_table.c.event_id)) is None
-            assert (
-                conn.scalar(
-                    select(payload_publications_table.c.publication_id).where(payload_publications_table.c.owner_table == "routing_events")
-                )
-                is None
-            )
+            assert conn.scalar(select(payload_uses_table.c.digest).where(payload_uses_table.c.digest == stable_hash(REASON))) is None
         event = recorder.record_routing_event(STATE_ID, EDGE_ID, RoutingMode.MOVE, reason=REASON, member_token=member)
         assert event.reason_ref == stable_hash(REASON)
 
@@ -447,12 +445,11 @@ def test_spawned_identical_writers_converge_and_export_exact_reason(tmp_path: Pa
     expected_ref = stable_hash(REASON)
     with LandscapeDB.from_url(db_url, create_tables=False) as db:
         store = _resume(db, payload_dir)
-        store.adopt(expected_ref)
         with db.read_only_connection() as conn:
             rows = conn.execute(select(routing_events_table)).all()
-            assert conn.execute(
-                select(payload_publications_table.c.owner_key).where(payload_publications_table.c.owner_table == "routing_events")
-            ).scalars().all() == [rows[0].event_id]
+        assert _reason_sites(store) == {
+            (stable_hash((RUN_ID, "routing_events", rows[0].event_id)) + stable_hash("reason_ref"), expected_ref)
+        }
         assert len(rows) == 1
         assert rows[0].reason_hash == expected_ref
         assert rows[0].reason_ref == expected_ref
@@ -996,7 +993,9 @@ def test_sqlite_backup_restore_preserves_exported_reason_and_retry_identity(tmp_
         restored_store = _resume(restored_db, restored_payload_dir)
         restored = RecorderFactory(restored_db, payload_store=restored_store)
         assert event.reason_ref is not None
-        restored_store.adopt(event.reason_ref)
+        assert _reason_sites(restored_store) == {
+            (stable_hash((RUN_ID, "routing_events", event.event_id)) + stable_hash("reason_ref"), event.reason_ref)
+        }
         assert restored_store.retrieve(event.reason_ref) == b'{"condition":"row[\'route\'] == \'accepted\'","result":"true"}'
 
         retried = restored.execution.record_routing_event(

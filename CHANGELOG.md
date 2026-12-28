@@ -8,12 +8,12 @@ The full history is in the repository's releases and commit history.
 
 ---
 
-## 0.8.21 - 2026-12-17
+## 0.8.21 - 2026-12-28
 
 Upgrading from 0.8.20 requires new databases and a new payload directory.
 Every gate needs an error route. Runs report when a source stopped short,
 even if it discards invalid rows. Web servers can continue interrupted runs.
-Payload removal is available on local installations enrolled before first use.
+Review [payload storage and capacity](docs/runbooks/database-maintenance.md#payload-retention) before upgrading.
 
 ### Upgrade notes
 
@@ -34,8 +34,8 @@ Payload removal is available on local installations enrolled before first use.
 
 If coming from 0.8.19 or earlier, follow the intervening upgrade notes first.
 Skip their steps for opening existing stores. This upgrade starts with new ones.
-Stop schedules and old purge jobs. Drain Web runs. With the original release
-and settings, preview any interrupted work.
+Stop schedules and drain Web runs. With the original release and settings,
+preview any interrupted work.
 
 - For a run use `elspeth resume <run_id> --settings settings.yaml --format json`.
   Add `--execute` only if `can_resume` is true.
@@ -58,8 +58,9 @@ Do not restamp a store or open the new stores with an earlier release.
 
 #### Earlier 0.8.21 builds
 
-Drain work with the build that started it. Export the pipelines and keep
-their input, prompt and lookup files. Before stopping Web, check the library.
+Finish pending imports and other work with the build that started them.
+Export the pipelines and keep their input, prompt and lookup files.
+Before stopping Web, check the library.
 
 **Sessions epoch 85.** If a step, source or output option of a published
 pipeline took its text from an uploaded file, the library entry does not
@@ -69,9 +70,11 @@ pipeline itself and publish again on the new build. Use profile-bound
 sources for uploaded inputs.
 
 Stop clients and preserve the installation with its databases and files.
-Replace Sessions epochs 80–84 and Landscape epochs 52–55. Replace
-incompatible development stores even if the epoch matches. If the new
-build refuses a current Landscape store solely for missing additive
+Replace Landscape epochs 52–56, the payload folder and Sessions epochs
+80–85 together. Even an earlier epoch-85 Sessions store needs replacement
+because `shared_imports` changed. Use a fresh activation record for a new
+managed deployment.
+If the new build refuses a current Landscape store solely for missing additive
 indexes, back it up, apply the statements it prints and reopen the store.
 This cannot change the epoch.
 
@@ -101,13 +104,17 @@ fresh message responses with tool rows for new evaluations.
 
 #### Databases and storage
 
-From 0.8.20 replace **Sessions epoch 79 with 85** and **Landscape epoch 51 with 56**.
+From 0.8.20 replace **Sessions epoch 79 with 85** and **Landscape epoch 51 with 57**.
+0.8.21 refuses every run database that an earlier release or an earlier
+0.8.21 build wrote. It opens only Landscape epoch 57.
 Choose empty stores and a separate empty or absent payload directory for
 each Landscape database. The CLI defaults to `sqlite:///./data/audit.db`
 and `.elspeth/payloads`. Set `landscape.url` and `payload_store.base_path`
 to new locations. Web defaults to `sessions.db`, `runs/audit.db` and
 `payloads` under `data_dir`. Choose a new `ELSPETH_WEB__DATA_DIR` and
-check any `ELSPETH_WEB__PAYLOAD_STORE_PATH` override.
+check any `ELSPETH_WEB__PAYLOAD_STORE_PATH` override. Leave the folder
+empty so Web can create its `shares/` directory. Only version 3 review
+links work. Discard old links and share the rebuilt pipelines again.
 
 **For managed SQLite leave the paths unused.** Even an empty database
 file prevents enrolment. Leave the database files and their `-wal`, `-shm`
@@ -151,9 +158,8 @@ to `disable`.
 
 To keep a change journal set `landscape.dump_to_jsonl` to `true` (default
 `false`). Give each database its own `landscape.dump_to_jsonl_path` and
-check it before using `--database`. Confirmed purge
-and `resume`, `export-resume` and `abandon` with `--execute` recover and
-write the journal. Keep [journals with their backups](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
+check it before using `--database`. The `--execute` forms of `resume`,
+`export-resume` and `abandon` recover and write the journal. Keep [journals with their backups](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
 
 #### Settings and launch
 
@@ -227,7 +233,10 @@ result or unknown route now affects that row. For example, a gate with
   be a whole number from 0 to 9,007,199,254,740,991 bytes.
 - The CLI has no file staging command. For HTTP input use `blob_fetch`
   and pass its `blob_ref` to the reader. For `blob_rows` supply an existing
-  registered digest as `payload_ref` in each file entry.
+  registered digest as `payload_ref` in each file entry. Scripts that supply
+  their own files for a later CLI run must register them in a short
+  [preparation run](examples/prepare_payloads.py). It processes no rows
+  and appears as `empty` in the run list.
   A step reading an invalid or unregistered reference gets a row error.
   The decision stays with that row across resume. Correct the reference
   and start a new run. For Web runs supply the file under the account and
@@ -235,6 +244,8 @@ result or unknown route now affects that row. For example, a gate with
   shared storage retries can fail one row. A missing file for `blob_rows`
   stops the run before the first row. Restore access and start again.
   Missing local files or damaged registered content can stop the run.
+  Each run now records `payload_missing` or `payload_damaged` in the audit
+  trail once per registered file and failure kind, even across retries and resumes.
 
 #### Services and retries
 
@@ -344,6 +355,11 @@ use text output for Markdown limits. Correct invalid `url_field` values in
 Rebuild custom plugins against the [current interfaces](#plugin-and-audit-contracts).
 Update audit consumers for export v4 and source snapshot v3. Remove
 `landscape.export.serialization_version` or set it to `audit-export-v4`.
+Update row and call readers to handle `missing` instead of `purged` when
+a referenced file is absent. The hash remains. Reproducibility grades
+are now `full_reproducible` and `replay_reproducible`. Remove any dependency
+on `attributable_only` or the `payloads_purged` resume reason.
+
 For Composer MCP use `elspeth-composer --scratch-dir <new-directory>`.
 Check [Composer integrations](#composer-integrations) against fresh data.
 Read `order_changed` when present in `diff_pipeline`. Accept `sources_order`
@@ -352,14 +368,23 @@ and a merge's `branches_order` in `get_pipeline_state` changes.
 #### Payload retention and restore
 
 For CLI reads on shared storage set `payload_store.shared: true` to retry
-files that take time to appear. It defaults to `false`. Plan space for
-expired and unrecorded files on shared storage such as EFS and Azure Files.
-Managed removal requires local storage.
+files that take time to appear. It defaults to `false`.
+
+Remove `payload_store.retention_days` from pipeline YAML,
+`payload_store_retention_days` from Web settings and
+`ELSPETH_WEB__PAYLOAD_STORE_RETENTION_DAYS` from the environment.
+Even the old default of 90 is refused. Disable scheduled cleanup jobs.
+**0.8.21 removes no stored files.** The payload directory only grows, so plan
+disk space for it. Do not delete files from it by hand.
+`elspeth purge` and `elspeth reconcile-payloads` now refuse with exit 2,
+including with `--managed`. The old flags no longer produce a preview or
+report. Remove calls to `PurgeManager` and payload store deletion methods
+from scripts. See [payload storage and capacity](docs/runbooks/database-maintenance.md#payload-retention).
 
 For ordinary CLI pipelines run `elspeth validate --settings settings.yaml`.
 Expect `Pipeline configuration valid!` and exit 0.
 
-**If you need purge, enrol before first use.** Existing stores cannot be
+**For managed deployments, enrol before first use.** Existing stores cannot be
 adopted. Use one Linux host with local ext4, XFS or Btrfs storage. Mount a
 local volume in containers. Follow the [Web systemd procedure](deploy/linux-systemd/README.md)
 for Web. Set `deployment_target: linux-systemd` and
@@ -396,16 +421,11 @@ Keep those three variables and the same working directory afterwards. Put
 `abandon` and `export-resume`. Managed commands skip dotenv files and
 refuse `--env-file`.
 
-**Replace directory-based jobs.** Remove `--payload-dir` and `--database`
-from purge commands. Set `payload_store.retention_days` to a positive YAML
-integer, default `90`. The Web setting `payload_store_retention_days` also
-defaults to 90 and must be positive. It does not set the cutoff. Neither
-setting schedules cleanup. For a one-off cutoff use the same positive
-`--retention-days` on preview and execution.
-
-Replace old jobs with the [managed maintenance commands](#managed-maintenance).
-For Web use a complete maintenance settings file that matches the service's
-Landscape and payload paths. Follow the [service account procedure](deploy/linux-systemd/README.md#payload-maintenance).
+Back up the databases and payloads together. Restore them from the same
+backup. Keep the activation record in place. Follow the
+[enrolled SQLite restore procedure](docs/runbooks/backup-and-recovery.md#restore-an-enrolled-sqlite-deployment)
+and set the returned generation before restarting. Never re-enrol restored
+stores. Keep an enrolled PostgreSQL deployment offline if it needs restore.
 
 #### Web and Composer
 
@@ -459,6 +479,14 @@ before rerunning affected pipelines.
 
 Ask the planner to include every required prompt shield and content safety
 step. Check each queue input and every output that receives model answers.
+- Drafts are refused when a step changes a protected model-answer field but a
+  required output control omits an earlier copy that still carries the answer.
+  Cover the named copy too (or use `fields: all`), or write the changed value
+  into a new field so the protected answer reaches the control unchanged.
+  When branches are joined into one row, cover every copy made before the join,
+  changed or not. After a join with `merge: nested`, use `fields: all`; for a
+  control without it, lift the texts into fields and drop the branch objects
+  with a `field_mapper` that has `select_only: true`.
 Complete open reviews before execution or library publication. Check the
 fields, queries, lookup data, images and answer format on prompt cards.
 Changes to these, term definitions or upstream paths can reopen decisions.
@@ -533,7 +561,8 @@ leader epoch in one process also end recovery. Check the server log.
 
 **CLI takeover.** Stop Web recovery first. Use matching settings and stores.
 On enrolled installations put `--managed` immediately after `elspeth`. Undecided
-rows can repeat steps and provider calls.
+rows can repeat steps and provider calls. When resuming a Web run, the CLI
+can read only the recorded user's own files and those the run already accepted.
 
 1. Check Landscape. For `interrupted` or `failed` go straight to step 3.
    For a Web run still `running`, CLI resume reports
@@ -573,7 +602,9 @@ Use a capture with a completion time and status `completed`,
 the original. Do not join or resume a replay or verification run.
 
 Capture again if the source needed substitutions in quarantined rows or
-the required call evidence is missing. Textract needs the recorded attempt
+the required call evidence is missing. Replay uses the source run's call
+records as its inventory. It checks where each required call belongs and
+that it is used exactly once. Textract needs the recorded attempt
 and the bucket check each call joined. Replay can repeat a recorded
 `BatchDeliveryTimeout` after confirmed worker success. An unconfirmed
 completion cannot supply that replay. Verify uses live responses.
@@ -589,47 +620,6 @@ For a clean one-to-one pipeline expect exit 0 and `completed` in
 and `succeeded` match the input count, `discarded_by_source` and
 `sent_to_fallback` are zero and `sources_cut_short` is empty. Check outputs,
 error routes and [run results](#run-results) before restarting schedules.
-
-### Managed maintenance
-
-Finish exports first. Once a run is marked for purge it cannot be resumed,
-copied for replay or verification, or exported again. On ordinary PostgreSQL
-leave `synchronous_standby_names` empty during purge and
-`reconcile-payloads --delete`. Finish pending removals before configuring
-synchronous standbys. On SQLite stop all managed clients cleanly before
-a preview or report.
-
-If a replay or verification copy stalls, purge can release the source hold
-after five minutes and the new reservation after ten. Check `expired source pins`
-in the preview. If removal stops partway, repeat the command named in the error.
-Never use `reconcile-payloads --delete` on a restored or copied database
-while a newer copy may still be used.
-
-- `elspeth --managed purge --settings settings.yaml --dry-run` previews one
-  page. Execution can remove further pages. Omit `--dry-run` and answer
-  yes at the prompt. The default is no. Use `--yes` for an approved
-  unattended job. Check partial progress on exit 1.
-  Pending work keeps its original cutoff. Other runs can still hold the bytes.
-  For an unconfirmed removal keep the work blocked and follow the
-  [recovery instructions](docs/runbooks/database-maintenance.md#interpret-progress-and-retry).
-- `elspeth --managed reconcile-payloads --settings settings.yaml` reports
-  files the ledger cannot account for. Review the [removal rules](docs/runbooks/database-maintenance.md#remove-files-that-no-record-accounts-for)
-  before adding `--delete`. The minimum age is 24 hours by default
-  (`--min-age-hours`, 1–87,600). Files outside recorded run periods are
-  left alone.
-  If files are newer than every recorded run, check the database generation
-  before considering `--database-is-current`. Without that assurance the
-  deletion stops with exit 1. `--yes` only confirms removal.
-
-For a programmatic purge use the deployment-bound `PurgeManager` in
-`elspeth.core.retention.purge`. Drain clients and check that all purge
-operations have closed before restore. Back up the database and payloads
-at the same instant. Restore both from the same backup. Keep the activation
-record in place.
-Follow the [enrolled SQLite restore procedure](docs/runbooks/backup-and-recovery.md#restore-an-enrolled-sqlite-deployment)
-and set the returned generation before restarting. Never re-enrol restored
-stores. Keep an enrolled PostgreSQL deployment offline if it needs restore.
-The SQLite procedure does not cover it.
 
 ### Web API changes
 
@@ -683,6 +673,10 @@ For the request and response formats see the
 
 ### Plugin and audit contracts
 
+- For scripts that start runs, pass the staged inputs in `payload_admission`
+  to `begin_run`. Remove the separate `payload_associations` argument.
+  Use `store_as` to record the input field and whether it is critical.
+  `RunPayloadContext.activate` requires the current leader's coordination token.
 - For [custom sources](docs/contracts/plugin-protocol.md) that cannot finish,
   record the refusal with `ctx.record_validation_error`. Use the returned
   token to raise `SourceNotReadToEndError(reason, error_id=token.error_id, last_row=row)`
@@ -880,9 +874,8 @@ requested output to stdout. Read stderr by line. JSON log records have
 - SQLite uses indexes to number source and output operations and to find
   a row's tokens in MCP `list_tokens`, regardless of index creation order.
 - Output writes checkpoint at most once, at the first row due. Sequence
-  numbers still count rows and can have gaps. Writes reserve rows and
-  register payloads in pages. Regular payload registration shares the
-  transaction that records the referring work.
+  numbers still count rows and can have gaps. Landscape records the files
+  a run uses and the references refused for each row and step.
 - Resume finishes open writes before new work on the same output. It
   restores pending source rejections, nested group losses, consecutive
   aggregations and rows released by a row union. A split already recorded
@@ -899,8 +892,9 @@ requested output to stdout. Read stderr by line. JSON log records have
 - The `abandon` result reports `abandoned_tokens` for the whole run.
 - For payload store delays check `payload_ledger_phase_waits_total`,
   `payload_ledger_phase_retries_total` and
-  `payload_ledger_phase_budget_exhausted_total`. The ordinary retry budget
-  is 30 seconds. It excludes work and time spent waiting for a held lock.
+  `payload_ledger_phase_budget_exhausted_total`. The phases are `start`, `settle`,
+  `check` and `confirmation`. The ordinary retry budget is 30 seconds.
+  During a run, work and waits for a held lock do not use that budget.
 - `run_recovery_list_refused` means Sessions could not list waiting runs.
   Web reports unknown statuses even on closed or `recovery_required` runs.
   One damaged run or Composer operation no longer holds up other sessions.
@@ -1040,6 +1034,12 @@ requested output to stdout. Read stderr by line. JSON log records have
   would lose every row, it blocks the pipeline only when it can show that
   no source can deliver a row. Correct the header or schema, or send
   rejected rows to a named output for inspection.
+- An outage of a model service can cost rows or end a resume. A row is not
+  tried again when an Azure endpoint cannot be reached, or when the gateway
+  returns 502 or 503 without its own error format. A resume first tests each
+  model step and fails if the service stays away for all configured
+  attempts. Send failed rows to a named output, and resume again once the
+  service answers.
 
 ### Dependencies and tools
 
@@ -1063,8 +1063,7 @@ requested output to stdout. Read stderr by line. JSON log records have
 
 ### Publication and acceptance
 
-Automatic image publication from main remains on hold. The date above does
-not establish qualification, a tag or an image. Tagging and publication
+Automatic image publication from main remains on hold. Tagging and publication
 follow required checks and the protected merge. Operator signing, live
 provider acceptance and deployment remain separate.
 

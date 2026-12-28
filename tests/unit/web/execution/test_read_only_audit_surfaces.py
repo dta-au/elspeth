@@ -26,6 +26,7 @@ import pytest
 from sqlalchemy import insert
 from sqlalchemy.exc import OperationalError
 
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import runs_table
@@ -154,7 +155,7 @@ class TestReadOnlyHandleRejectsWrites:
             # to ``read_only_connection`` (PRAGMA query_only=ON) on top of the
             # ``mode=ro`` file handle.
             with pytest.raises(OperationalError, match=r"readonly|query_only"), ro.connection() as conn:
-                conn.execute(insert(runs_table).values(run_id="forbidden"))
+                conn.execute(insert(runs_table).values(run_id="forbidden", payload_mode=PayloadRunMode.AUDIT_ONLY))
 
             # Layer 2 alone: even bypassing read_only_connection and going to
             # the raw engine, the SQLite file handle itself is ``mode=ro``.

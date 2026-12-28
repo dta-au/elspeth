@@ -1,29 +1,28 @@
-"""Source inheritance on PostgreSQL, including a waiting reader and a concurrent mark."""
+"""Source inheritance on PostgreSQL, including a waiting reader and a concurrent source change."""
 
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from queue import Queue
 from time import monotonic
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, create_engine, event, func, make_url, select
+from sqlalchemy import create_engine, func, make_url, select, text
+from tests.fixtures.run_payload_admission import completed_source, promoted, staged
+from tests.helpers.payload_writes import owner_uses
 from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_admission import _reserve
-from tests.unit.core.payload_ledger.test_inheritance import InheritanceCases, _mark, _source
-from tests.unit.core.payload_ledger.test_retirement import _finish
+from tests.unit.core.payload_ledger.test_inheritance import InheritanceCases
 from tests.unit.engine.orchestrator.test_replay_payload_authority import (
     exercise_promoted_child,
     exercise_replayed_calls,
     exercise_replayed_descriptors,
 )
 
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import payload_pins_table
-from elspeth.core.payload_ledger.inheritance import prepare_source_pin
+from elspeth.core.landscape.schema import runs_table
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 pytestmark = pytest.mark.testcontainer
 
@@ -58,12 +57,12 @@ class TestSourceInheritancePostgres(InheritanceCases):
 
 
 @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
-def test_promoted_child_after_source_mark(schema_url: str, tmp_path: Path, mode: RunMode) -> None:
+def test_promoted_child_with_source_roles(schema_url: str, tmp_path: Path, mode: RunMode) -> None:
     exercise_promoted_child(schema_url, tmp_path, mode)
 
 
 @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
-def test_replayed_calls_after_source_mark(schema_url: str, tmp_path: Path, mode: RunMode) -> None:
+def test_replayed_calls_with_source_roles(schema_url: str, tmp_path: Path, mode: RunMode) -> None:
     exercise_replayed_calls(schema_url, tmp_path, mode)
 
 
@@ -71,26 +70,22 @@ def test_blob_descriptor_roles(schema_url: str, tmp_path: Path) -> None:
     exercise_replayed_descriptors(schema_url, tmp_path)
 
 
-def test_prepare_rechecks_source_after_waiting_for_a_concurrent_mark(ledger_db: LandscapeDB, tmp_path: Path) -> None:
-    _finish(_source(ledger_db, tmp_path))
-    target = _reserve(ledger_db, tmp_path)
-    waiting: Queue[int] = Queue(maxsize=1)
-
-    def record_pid(conn: Connection) -> None:
-        waiting.put_nowait(conn.connection.driver_connection.info.backend_pid)
-
+def test_prepare_rechecks_source_after_waiting_for_a_concurrent_change(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    completed_source(ledger_db, tmp_path, payloads=2)
+    target = staged(ledger_db, tmp_path, source_run_id="origin")
+    blocked = text("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND :writer = ANY(pg_blocking_pids(pid)))")
     with ThreadPoolExecutor(max_workers=1) as pool:
         with ledger_db.write_connection() as writer:
-            _mark(writer)
+            recheck_payload_binding(writer, target.store.binding)
+            assert writer.execute(runs_table.update().where(runs_table.c.run_id == "origin").values(status=RunStatus.FAILED)).rowcount == 1
             blocker = writer.execute(select(func.pg_backend_pid())).scalar_one()
-            event.listen(ledger_db.engine, "engine_connect", record_pid, once=True)
-            reader = pool.submit(prepare_source_pin, ledger_db, admission=target, source_run_id="origin", mode=RunMode.REPLAY)
-            waiter = waiting.get(timeout=20)
+            reader = pool.submit(promoted, target, mode=RunMode.REPLAY)
             deadline = monotonic() + 20
-            while blocker not in writer.execute(select(func.pg_blocking_pids(waiter))).scalar_one():
+            while not writer.scalar(blocked, {"writer": blocker}):
                 if reader.done() or monotonic() >= deadline:
-                    pytest.fail("Source preparation did not wait for the marking transaction")
+                    pytest.fail("Source preparation did not wait for the source transaction")
         with pytest.raises(PayloadLedgerError):
             reader.result()
+    assert not owner_uses(ledger_db, "RUN", target.run_id)
     with ledger_db.read_only_connection() as conn:
-        assert conn.scalar(select(payload_pins_table.c.pin_id)) is None
+        assert conn.execute(select(runs_table.c.run_id)).scalars().all() == ["origin"]

@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.core.config import RateLimitSettings
 from elspeth.core.rate_limit import RateLimitRegistry
 from tests.fixtures.audit_hashing import fake_sha256
@@ -843,6 +844,7 @@ def _seed_running_run(
                     started_at=_JOIN_NOW,
                     config_hash=config_hash,
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=RateLimitRegistry(RuntimeRateLimitConfig.from_settings(RateLimitSettings())).policy().to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status=status,

@@ -52,7 +52,7 @@ def build_narrative(
             "Run metadata: when, who (you), and which plugin versions were in use at run time.",
             "",
             "This evidence identifies which plugin produced each output row "
-            "and links it to its inputs. Purged payload contents may no longer be available.",
+            "and links it to its inputs. A missing payload file leaves its recorded hash available.",
         ]
     )
     return "\n".join(lines)

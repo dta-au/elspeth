@@ -2,19 +2,20 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection, create_engine, event, make_url
+from tests.helpers.payload_arbitration import limits, one_clock
 from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock
 from tests.unit.core.payload_ledger.test_durability import _INSERT, DurabilityCases, create_cases, exact_readback
 
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.payload_ledger import arbitration, durability
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown, PayloadDurabilityError, _CommitRoute, durable_transaction
-from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
 pytestmark = pytest.mark.testcontainer
@@ -65,10 +66,10 @@ def test_fresh_read_only_confirmation_has_a_budget_of_its_own(ledger_db: Landsca
 
     with (
         one_clock(10.0) as clock,
-        arbitration.arbitrate(ledger_db, binding, LockMode.EXCLUSIVE, limits=limits(), deadline=20.0, owner_id="cleanup") as scope,
-        durable_transaction(ledger_db, transaction=scope.transaction, confirm=confirm) as writer,
+        durable_transaction(ledger_db, transaction=partial(arbitration._transaction, ledger_db, limits(), 20.0), confirm=confirm) as writer,
     ):
         assert writer.exec_driver_sql("SHOW statement_timeout").scalar_one() == "2s"
+        recheck_payload_binding(writer, binding)
         writer.exec_driver_sql(_INSERT)
         # Nothing is left of the writer's budget when its commit is confirmed.
         clock.return_value = 20.5

@@ -8,27 +8,16 @@ Grades:
   fully re-executed with identical results (given the same seed).
 - REPLAY_REPRODUCIBLE: At least one node is nondeterministic (e.g., LLM calls).
   Results can only be replayed using recorded external call responses.
-- ATTRIBUTABLE_ONLY: Payloads have been purged. We can verify what happened
-  via hashes, but cannot replay the run.
 """
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
-from sqlalchemy import ColumnElement, CompoundSelect, literal, select, union
+from sqlalchemy import select
 
 from elspeth.contracts import Determinism, ReproducibilityGrade
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.core.index_use import checked_only
-from elspeth.core.landscape.schema import (
-    calls_table,
-    node_states_table,
-    nodes_table,
-    operations_table,
-    rows_table,
-    runs_table,
-    tokens_table,
-)
+from elspeth.core.landscape.schema import nodes_table, runs_table
 
 __all__ = [
     "ReproducibilityGrade",
@@ -115,156 +104,3 @@ def compute_grade(db: "LandscapeDB", run_id: str) -> ReproducibilityGrade:
         return ReproducibilityGrade.REPLAY_REPRODUCIBLE
     else:
         return ReproducibilityGrade.FULL_REPRODUCIBLE
-
-
-def _replay_critical_response_selects(
-    *,
-    run_id: str,
-    non_reproducible_values: Sequence[Determinism],
-    response_ref_condition: ColumnElement[bool],
-) -> tuple[Any, Any]:
-    """Find replay-critical responses, retaining each field's publication identity."""
-    determinism_values = [d.value for d in non_reproducible_values]
-    state_call_query = (
-        select(
-            calls_table.c.call_id.label("owner_key"),
-            literal(calls_table.name).label("owner_table"),
-            literal(calls_table.c.response_ref.name).label("field_name"),
-            calls_table.c.response_ref.label("sha256"),
-        )
-        .select_from(
-            calls_table.join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id).join(
-                nodes_table,
-                (node_states_table.c.node_id == nodes_table.c.node_id) & (node_states_table.c.run_id == nodes_table.c.run_id),
-            )
-        )
-        .where(checked_only(node_states_table.c.run_id == run_id))
-        .where(nodes_table.c.determinism.in_(determinism_values))
-        .where(calls_table.c.response_hash.isnot(None))
-        .where(response_ref_condition)
-    )
-    operation_call_query = (
-        select(
-            calls_table.c.call_id.label("owner_key"),
-            literal(calls_table.name).label("owner_table"),
-            literal(calls_table.c.response_ref.name).label("field_name"),
-            calls_table.c.response_ref.label("sha256"),
-        )
-        .select_from(
-            calls_table.join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id).join(
-                nodes_table,
-                (operations_table.c.node_id == nodes_table.c.node_id) & (operations_table.c.run_id == nodes_table.c.run_id),
-            )
-        )
-        .where(checked_only(operations_table.c.run_id == run_id))
-        .where(nodes_table.c.determinism.in_(determinism_values))
-        .where(calls_table.c.response_hash.isnot(None))
-        .where(response_ref_condition)
-    )
-    return state_call_query, operation_call_query
-
-
-def _replay_critical_response_query(
-    *,
-    run_id: str,
-    non_reproducible_values: Sequence[Determinism],
-    response_ref_condition: ColumnElement[bool],
-) -> CompoundSelect[Any]:
-    return union(
-        *_replay_critical_response_selects(
-            run_id=run_id,
-            non_reproducible_values=non_reproducible_values,
-            response_ref_condition=response_ref_condition,
-        )
-    )
-
-
-def _replay_critical_deleted_ref_query(
-    *,
-    run_id: str,
-    non_reproducible_values: Sequence[Determinism],
-    deleted_refs: Sequence[str],
-) -> CompoundSelect[Any]:
-    """Find replay-critical fields for selected refs.
-
-    Owner IDs alone collapse the two directions of an operation in the
-    UNION. Keep the original ID first for scalar existence checks and
-    project the complete field identity for exact retirement evidence.
-    """
-    determinism_values = [d.value for d in non_reproducible_values]
-    source_rows_query = (
-        select(rows_table.c.row_id, literal(rows_table.name), literal(rows_table.c.source_data_ref.name), rows_table.c.source_data_ref)
-        .select_from(
-            rows_table.join(
-                nodes_table,
-                (rows_table.c.source_node_id == nodes_table.c.node_id) & (rows_table.c.run_id == nodes_table.c.run_id),
-            )
-        )
-        .where(rows_table.c.run_id == run_id)
-        .where(nodes_table.c.determinism.in_(determinism_values))
-        .where(rows_table.c.source_data_hash.isnot(None))
-        .where(rows_table.c.source_data_ref.in_(deleted_refs))
-    )
-    token_payload_query = (
-        select(
-            tokens_table.c.token_id, literal(tokens_table.name), literal(tokens_table.c.token_data_ref.name), tokens_table.c.token_data_ref
-        )
-        .select_from(
-            tokens_table.join(
-                rows_table, (tokens_table.c.row_id == rows_table.c.row_id) & (tokens_table.c.run_id == rows_table.c.run_id)
-            ).join(
-                nodes_table,
-                (rows_table.c.source_node_id == nodes_table.c.node_id) & (rows_table.c.run_id == nodes_table.c.run_id),
-            )
-        )
-        .where(tokens_table.c.run_id == run_id)
-        .where(nodes_table.c.determinism.in_(determinism_values))
-        .where(tokens_table.c.token_data_ref.in_(deleted_refs))
-    )
-    operation_input_query = (
-        select(
-            operations_table.c.operation_id,
-            literal(operations_table.name),
-            literal(operations_table.c.input_data_ref.name),
-            operations_table.c.input_data_ref,
-        )
-        .select_from(
-            operations_table.join(
-                nodes_table,
-                (operations_table.c.node_id == nodes_table.c.node_id) & (operations_table.c.run_id == nodes_table.c.run_id),
-            )
-        )
-        .where(operations_table.c.run_id == run_id)
-        .where(nodes_table.c.determinism.in_(determinism_values))
-        .where(operations_table.c.input_data_hash.isnot(None))
-        .where(operations_table.c.input_data_ref.in_(deleted_refs))
-    )
-    operation_output_query = (
-        select(
-            operations_table.c.operation_id,
-            literal(operations_table.name),
-            literal(operations_table.c.output_data_ref.name),
-            operations_table.c.output_data_ref,
-        )
-        .select_from(
-            operations_table.join(
-                nodes_table,
-                (operations_table.c.node_id == nodes_table.c.node_id) & (operations_table.c.run_id == nodes_table.c.run_id),
-            )
-        )
-        .where(operations_table.c.run_id == run_id)
-        .where(nodes_table.c.determinism.in_(determinism_values))
-        .where(operations_table.c.output_data_hash.isnot(None))
-        .where(operations_table.c.output_data_ref.in_(deleted_refs))
-    )
-    return union(
-        *_replay_critical_response_selects(
-            run_id=run_id,
-            non_reproducible_values=non_reproducible_values,
-            response_ref_condition=calls_table.c.response_ref.in_(deleted_refs),
-        ),
-        source_rows_query,
-        token_payload_query,
-        operation_input_query,
-        operation_output_query,
-    )

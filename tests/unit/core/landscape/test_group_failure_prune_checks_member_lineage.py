@@ -10,6 +10,7 @@ from elspeth.contracts.enums import FrameKind, NodeType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.group_binding_view import GroupBindingView
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import NodeID
@@ -88,6 +89,7 @@ def _seed(db: LandscapeDB, *, delivered: bool) -> None:
                 started_at=NOW,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,

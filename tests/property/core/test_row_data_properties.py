@@ -44,7 +44,7 @@ data_carrying_states = st.sampled_from(
 # States that require None data
 non_data_states = st.sampled_from(
     [
-        RowDataState.PURGED,
+        RowDataState.MISSING,
         RowDataState.NEVER_STORED,
         RowDataState.STORE_NOT_CONFIGURED,
         RowDataState.ROW_NOT_FOUND,
@@ -162,11 +162,9 @@ class TestRowDataImmutabilityProperties:
         """Property: Cannot modify state or data after construction."""
         result = RowDataResult(state=RowDataState.AVAILABLE, data=data)
 
-        with pytest.raises(AttributeError):
-            result.state = RowDataState.PURGED  # type: ignore[misc]
-
-        with pytest.raises(AttributeError):
-            result.data = None  # type: ignore[misc]
+        for field, replacement in (("state", RowDataState.MISSING), ("data", None)):
+            with pytest.raises(AttributeError):
+                setattr(result, field, replacement)
 
     @given(state=non_data_states)
     @settings(max_examples=50)

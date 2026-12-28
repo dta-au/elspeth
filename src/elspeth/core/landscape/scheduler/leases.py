@@ -49,7 +49,7 @@ from elspeth.core.landscape.scheduler.fencing import (
     require_coordination_token,
 )
 from elspeth.core.landscape.scheduler.payload_codec import scrubbed_row_payload_json
-from elspeth.core.landscape.scheduler.payloads import PreparedRotation, SchedulerPayloads
+from elspeth.core.landscape.scheduler.payloads import PreparedImage, PreparedRotation, SchedulerPayloads
 from elspeth.core.landscape.scheduler.pending_decisions import validate_pending_decisions
 from elspeth.core.landscape.scheduler.work_items import (
     EARLIER_CLAIM_LOST_COLUMN,
@@ -62,6 +62,7 @@ from elspeth.core.landscape.schema import (
     claim_verb_fence_clause,
     group_losses_table,
     pending_sink_bundle_clause,
+    rows_table,
     run_workers_table,
     token_outcomes_table,
     token_parents_table,
@@ -70,7 +71,7 @@ from elspeth.core.landscape.schema import (
     undecided_failed_work_clause,
     waiting_work_clause,
 )
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 
 def lock_worker_membership_row(conn: Connection, *, worker_id: str, run_id: str) -> None:
@@ -130,21 +131,23 @@ class SchedulerLeaseRepository:
     def _candidate_on(conn: Connection, *, run_id: str, status: TokenWorkStatus) -> RowMapping | None:
         """Discovery only. Both claims lock and re-read the actual candidate before their CAS."""
         items = token_work_items_table.c
-        query = select(token_work_items_table).where(items.run_id == run_id, waiting_work_clause(status))
+        rows = rows_table.c
+        source = select(rows.ingest_sequence).where(rows.run_id == items.run_id, rows.row_id == items.row_id).scalar_subquery()
+        query = select(token_work_items_table, source.label("source_sequence")).where(items.run_id == run_id, waiting_work_clause(status))
         if status is TokenWorkStatus.READY:
             query = query.where(items.available_at <= read_landscape_decision_time(conn))
         else:
             query = query.add_columns(pending_sink_bundle_clause().label("_pending_sink_bundle_complete"))
-        # Stable last-resort tiebreaker for cross-source same-tick collisions (G3, M1).
-        return (
-            conn.execute(query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1))
-            .mappings()
-            .first()
-        )
+        # Follow the waiting index. Validate only the selected item's copied sequence.
+        query = query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1)
+        row = conn.execute(query).mappings().first()
+        if row is not None and row["ingest_sequence"] != row["source_sequence"]:
+            raise AuditIntegrityError("Scheduler claim order differs from the source row")
+        return row
 
     def _prepare_candidate(
         self, payloads: SchedulerPayloads, *, run_id: str, status: TokenWorkStatus
-    ) -> tuple[RowMapping | None, RunPayloadPublication | None]:
+    ) -> tuple[RowMapping | None, PreparedImage | None]:
         if not isinstance(payloads.store, RunPayloadStore):
             return None, None
         with payloads.store.db.read_only_connection() as conn:
@@ -261,7 +264,11 @@ class SchedulerLeaseRepository:
         )
         if locked_row is None:
             return None
+        if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+            raise AuditIntegrityError("Scheduler claim order changed during preparation")
         row = locked_row
+        if membership_fenced and row["status"] == TokenWorkStatus.READY.value:
+            self._payloads.existing_on(conn, (row,))
         database_now = read_landscape_decision_time(conn)
         lease_expires_at = database_now + timedelta(seconds=lease_seconds)
         where_clauses = and_(
@@ -426,11 +433,14 @@ class SchedulerLeaseRepository:
                 raise AuditIntegrityError(
                     f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
                 )
+            if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+                raise AuditIntegrityError("Scheduler claim order changed during preparation")
             row = locked_row
             parked = None
             if row["status"] == TokenWorkStatus.PENDING_SINK.value:
                 if not row["_pending_sink_bundle_complete"]:
                     raise _incomplete_pending_sink_bundle_error(run_id=run_id, work_item_id=candidate_id)
+                self._payloads.existing_on(conn, (row,))
                 parked = item_from_mapping(row)
                 validate_pending_decisions(conn, (parked,), sink_ids=sink_ids, edge_ids=edge_ids)
             database_now = read_landscape_decision_time(conn)
@@ -777,6 +787,7 @@ class SchedulerLeaseRepository:
             expired = [row for row in expired if row["_sink_redrive_shaped"] or row["work_item_id"] in prepared]
         if not expired:
             return 0
+        self._payloads.existing_on(conn, expired)
         next_ids: dict[str, str] = {}
         next_attempts: dict[str, int] = {}
         next_statuses: dict[str, str] = {}
@@ -1053,6 +1064,7 @@ class SchedulerLeaseRepository:
                     "owe work but a group-loss record already names them."
                 )
             database_now = read_landscape_decision_time(conn)
+            self._payloads.existing_on(conn, undecided)
             next_ids = {row["work_item_id"]: work_item_id(run_id, row["token_id"], row["node_id"], row["attempt"] + 1) for row in undecided}
             # One rotation per item, executed as one executemany of a fixed-size
             # statement (core/landscape/bind_budget.py): its bind count does not

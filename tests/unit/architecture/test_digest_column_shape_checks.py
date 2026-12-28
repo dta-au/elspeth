@@ -141,34 +141,10 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
     ("landscape", "node_states"): {"input_hash": "hex64", "output_hash": "hex64"},
     ("landscape", "nodes"): {"source_file_hash": "ref16", "config_hash": "hex64", "output_contract_hash": "hex32"},
     ("landscape", "operations"): {"input_data_hash": "hex64", "output_data_hash": "hex64"},
-    ("landscape", "payload_acquisition_quarantines"): {"sha256": "hex64"},
-    ("landscape", "payload_acquisitions"): {"sha256": "hex64"},
-    ("landscape", "payload_attempts"): {"manifest_hash": "hex64"},
-    ("landscape", "payload_audit_events"): {"sha256": "hex64"},
-    ("landscape", "payload_claims"): {"sha256": "hex64"},
-    ("landscape", "payload_digests"): {"sha256": "hex64"},
-    ("landscape", "payload_manifest_members"): {"sha256": "hex64"},
-    ("landscape", "payload_adjacency"): {"left_sha256": "hex64", "right_sha256": "hex64"},
-    ("landscape", "payload_associations"): {"sha256": "hex64"},
-    ("landscape", "payload_declarations"): {
-        "metadata_sha256": "hex64",
-        "snapshot_child_sha256": "hex64",
-        "classification_input_sha256": "hex64",
-    },
-    ("landscape", "payload_edges"): {"left_sha256": "hex64", "right_sha256": "hex64"},
-    ("landscape", "payload_obligations"): {"sha256": "hex64"},
-    ("landscape", "payload_publications"): {"manifest_hash": "hex64"},
-    ("landscape", "payload_retirements"): {"sha256": "hex64", "decision_hash": "hex64"},
-    ("landscape", "payload_work"): {"seed_sha256": "hex64"},
-    ("landscape", "payload_members"): {"sha256": "hex64", "cursor_sha256": "hex64", "parent_sha256": "hex64"},
-    ("landscape", "payload_reservations"): {"sha256": "hex64"},
-    ("landscape", "payload_permits"): {"sha256": "hex64"},
+    ("landscape", "payload_uses"): {"digest": "hex64"},
+    ("landscape", "payload_refusals"): {"digest": "hex64", "decision_key": "hex64"},
     ("landscape", "payload_grants"): {"grant_hash": "hex64"},
-    ("landscape", "payload_pins"): {"manifest_hash": "hex64"},
-    ("landscape", "payload_pin_members"): {"sha256": "hex64"},
     ("landscape", "payload_imports"): {"manifest_hash": "hex64"},
-    ("landscape", "payload_reconciliation"): {"sha256": "hex64"},
-    ("landscape", "payload_quarantine"): {"sha256": "hex64"},
     ("landscape", "sidecar_journal_receipts"): {"payload_sha256": "hex64"},
     ("landscape", "routing_events"): {"reason_hash": "hex64"},
     ("landscape", "rows"): {"source_data_hash": "hex64"},
@@ -265,7 +241,7 @@ def test_every_digest_named_column_is_inventoried_or_excluded() -> None:
         for store, metadata in _STORES.items()
         for table in metadata.tables.values()
         for column in table.columns
-        if _DIGEST_NAME.search(column.name)
+        if _DIGEST_NAME.search(column.name) or (store, table.name, column.name) == ("landscape", "payload_refusals", "decision_key")
     }
     declared = {(store, table, column) for store, table, column, _shape in _entries()} | set(_EXCLUDED)
     assert live - declared == set(), "new digest-named columns need a shape in _INVENTORY or a reason in _EXCLUDED"

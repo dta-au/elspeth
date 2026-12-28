@@ -51,7 +51,9 @@ Expectation forms (exactly one operator key each):
   ``description``, which is allowed and reported (``new_component_notes``)
 * ``{"new_output": NAME, "fields": {...}, "one_of": {...}, "options": {...}, "option_keys": [...]}``
   -- the same for an output; ``options`` maps a key to ``{"equals": V}``,
-  ``{"ends_with": S}`` or ``{"one_of": [...]}``
+  ``{"ends_with": S}`` or ``{"one_of": [...]}`` (``new_node`` and ``new_source`` take it too)
+* ``{"new_source": NAME, "fields": {...}, ...}`` -- the same for a source; ``fields`` must
+  name its ``plugin`` and its ``on_success``
 * ``{"renamed_node": {"from": A, "to": B}}`` -- A is gone and B carries every one of A's
   fields (plugin, options, description, error routing...) except its id and its place
   in the chain
@@ -60,6 +62,12 @@ Expectation forms (exactly one operator key each):
   battery attached under that name, or, for a name the plan does not attach, a file the
   Composer created (created by the assistant); an optional ``"content"`` is the exact
   text that file must hold (trailing whitespace ignored)
+* ``{"bound_files": PTR, "names": [NAME, ...]}`` -- the list at PTR (a source's
+  ``options/blobs``) points at exactly these attached files, in any order
+* ``{"session_file": NAME, "content": S}`` -- the session holds exactly one file of that name,
+  written by the assistant, and its text is S (trailing whitespace ignored)
+* ``{"no_session_file": NAME}`` -- the session holds no file of that name. An edit with
+  ``session_file`` or ``no_session_file`` may add, change or delete files of the names it gives, and no other file
 * ``{"files": [NAME, ...]}`` -- the session files the whole graph points at, by file
   name and counted once per binding, are exactly these
 * ``{"unchanged": PTR, "contains": S}`` -- a no-op request: the value at PTR is the same
@@ -69,8 +77,8 @@ Expectation forms (exactly one operator key each):
   expectation is ``unchanged`` names no tools, and the battery also requires the session's
   files to be the same, by id and content hash, after the turn
 
-File-binding plans (``composer_file_bindings.json``) add, all optional and unused by the
-other plans: a plan ``start`` of ``"empty"`` (the attempt must start on an empty
+File-binding plans (``composer_file_bindings.json``) add, all optional (the 50-edit plan
+uses ``attach`` and ``card`` as well): a plan ``start`` of ``"empty"`` (the attempt must start on an empty
 pipeline), a plan ``pass_rule`` of ``"all_passed_as_found"`` (the process passes when
 every edit passed and the graph is left as found, however few edits the plan has), and
 per edit ``attach`` (files under ``edit_plans/files/`` the battery uploads, as the user
@@ -86,6 +94,11 @@ file), ``unchanged`` expectations (above), an ``approve`` that lists several car
 per step, for a message that changes two steps), and an approve ``blocks_run`` flag (the
 step's ``interpretation_review_pending`` error must be on the graph before the battery
 approves the card: the run stays blocked until the card is approved).
+
+A plan may list ``decisions``: user terms of questions the Composer may put to the user on
+any LLM step beside a change, such as a step without a prompt shield. The model decides
+whether to ask, and the server asks again when a decided step is gone, so a card is
+approved where it opens and none is expected.
 """
 
 from __future__ import annotations
@@ -123,6 +136,9 @@ TARGET_KINDS = frozenset(
     }
 )
 REVIEW_KINDS = frozenset({"llm_prompt_template"})
+# Decisions the Composer may put to the user on any LLM step beside a change (a plan's ``decisions``), by user term.
+DECISION_KIND = "pipeline_decision"
+DECISION_TERMS = frozenset({"prompt_injection_shield_recommendation"})
 # The two prompt review card kinds the Composer shows: every prompt slot bound to a file the
 # user uploaded (``promptReviewIsUserSuppliedFiles`` in the frontend's promptTemplateDisplay.ts),
 # or anything else (inline text, a file the Composer wrote).
@@ -137,12 +153,20 @@ OPERATORS = (
     "text",
     "new_node",
     "new_output",
+    "new_source",
     "renamed_node",
     "bound",
+    "bound_files",
+    "session_file",
+    "no_session_file",
     "files",
     "unchanged",
 )
-FILE_OPERATORS = ("bound", "files")
+# The operators that add a component, each with the graph collection it adds to.
+NEW_COMPONENTS: Mapping[str, str] = {"new_node": "nodes", "new_output": "outputs", "new_source": "sources"}
+# The operators that judge a session file by its name, whether or not the graph uses it.
+NAMED_FILE_OPERATORS = ("session_file", "no_session_file")
+FILE_OPERATORS = ("bound", "bound_files", *NAMED_FILE_OPERATORS, "files")
 _APPROVE_KEYS = frozenset({"kind", "node", "card", "blocks_run"})
 PLAN_STARTS = ("empty",)
 PASS_RULES = ("gold", "all_passed_as_found")
@@ -194,7 +218,7 @@ _ROUTING_FIELDS = ("id", "input", "on_success")
 _NAME = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 _MESSAGE_FIELD = re.compile(r"\{was:((?:[^{}]|\{[a-z][a-z0-9_]*\})+)\}|\{([a-z][a-z0-9_]*)\}")
 _PLAN_KEYS = frozenset({"format", "name", "description", "forbidden_tools", "targets", "edits"})
-_OPTIONAL_PLAN_KEYS = frozenset({"start", "pass_rule"})
+_OPTIONAL_PLAN_KEYS = frozenset({"start", "pass_rule", "decisions"})
 _EDIT_KEYS = frozenset(
     {"id", "message", "expect", "may_change", "edges_touching", "tools_any", "tools_all", "approve", "attach", "new_errors"}
 )
@@ -339,6 +363,8 @@ def load_plan(path: Path) -> Plan:
         raise UsageError(f"plan start must be one of {list(PLAN_STARTS)}")
     if "pass_rule" in raw and raw["pass_rule"] not in PASS_RULES:
         raise UsageError(f"plan pass_rule must be one of {list(PASS_RULES)}")
+    if "decisions" in raw and (type(raw["decisions"]) is not list or not set(raw["decisions"]) <= DECISION_TERMS):
+        raise UsageError(f"plan decisions must be a list with entries from {sorted(DECISION_TERMS)}")
     if type(raw["name"]) is not str or not raw["name"]:
         raise UsageError("plan name must be a non-empty string")
     forbidden = raw["forbidden_tools"]
@@ -361,7 +387,7 @@ def load_plan(path: Path) -> Plan:
         sha256=_plan_sha256(data, attachments),
         forbidden_tools=tuple(forbidden),
         targets=targets,
-        edits=tuple(edits),
+        edits=tuple({**edit, "decisions": raw["decisions"]} for edit in edits) if "decisions" in raw else tuple(edits),
         start=raw["start"] if "start" in raw else None,
         pass_rule=raw["pass_rule"] if "pass_rule" in raw else "gold",
         attachments=attachments,
@@ -525,6 +551,23 @@ def _check_expectation(label: str, expectation: object) -> None:
             and bool(_ATTACHMENT_NAME.fullmatch(expectation["file"]))
             and ("content" not in expectation or type(expectation["content"]) is str)
         )
+    elif operator == "bound_files":
+        names = expectation["names"] if "names" in expectation else None
+        valid = (
+            keys == {"bound_files", "names"}
+            and type(expectation["bound_files"]) is str
+            and type(names) is list
+            and bool(names)
+            and all(type(name) is str and _ATTACHMENT_NAME.fullmatch(name) for name in names)
+        )
+    elif operator in NAMED_FILE_OPERATORS:
+        name = expectation[operator]
+        valid = (
+            keys == ({"session_file", "content"} if operator == "session_file" else {"no_session_file"})
+            and type(name) is str
+            and bool(_ATTACHMENT_NAME.fullmatch(name))
+            and ("content" not in expectation or type(expectation["content"]) is str)
+        )
     elif operator == "files":
         valid = keys == {"files"} and type(expectation["files"]) is list and all(type(name) is str for name in expectation["files"])
     elif operator == "chain":
@@ -544,12 +587,12 @@ def _check_expectation(label: str, expectation: object) -> None:
             and set(rename) == {"from", "to"}
             and all(type(v) is str for v in rename.values())
         )
-    elif operator in ("new_node", "new_output"):
-        extra = {"options"} if operator == "new_output" else set()
+    elif operator in NEW_COMPONENTS:
         valid = (
             type(expectation[operator]) is str
-            and {operator, "fields", "option_keys"} <= keys <= {operator, "fields", "one_of", "option_keys", *extra}
+            and {operator, "fields", "option_keys"} <= keys <= {operator, "fields", "one_of", "option_keys", "options"}
             and _str_map(expectation["fields"])
+            and (operator != "new_source" or {"plugin", "on_success"} <= set(expectation["fields"]))
             and (
                 "one_of" not in expectation
                 or (_str_map(expectation["one_of"]) and all(type(v) is list for v in expectation["one_of"].values()))
@@ -778,7 +821,7 @@ def render_was(baseline: Mapping[str, Any], pointer: str) -> str:
     return json.dumps(value)
 
 
-_POINTER_KEYS = frozenset({"equals", "ends_with", "present", "absent", "restored", "text", "bound", "unchanged"})
+_POINTER_KEYS = frozenset({"equals", "ends_with", "present", "absent", "restored", "text", "bound", "bound_files", "unchanged"})
 
 
 def profile_owned_pointers(expect: Sequence[Mapping[str, Any]], baseline: Mapping[str, Any]) -> list[str]:
@@ -843,7 +886,7 @@ def resolve_edits(plan: Plan, targets: Mapping[str, str], baseline_state: Mappin
                 "approve": _fill(edit["approve"], targets, pointer=False) if "approve" in edit else None,
             }
         )
-        for key in ("attach", "new_errors"):
+        for key in ("attach", "new_errors", "decisions"):
             if key in edit:
                 resolved[-1][key] = list(edit[key])
         if "order" in edit:
@@ -878,10 +921,12 @@ def named_components(edit: Mapping[str, Any]) -> set[str]:
             named.update(_members(expectation["chain"]))
         elif "renamed_node" in expectation:
             named.update(expectation["renamed_node"].values())
-        elif "new_node" in expectation or "new_output" in expectation:
-            named.add(expectation["new_node"] if "new_node" in expectation else expectation["new_output"])
-        elif "files" in expectation or "unchanged" in expectation:
-            # A no-op names no component: a server-written field changed on its step is an unrelated change.
+        elif any(operator in expectation for operator in NEW_COMPONENTS):
+            named.add(next(expectation[operator] for operator in NEW_COMPONENTS if operator in expectation))
+        elif "bound_files" in expectation:
+            pointers.append(expectation["bound_files"])
+        elif any(operator in expectation for operator in (*NAMED_FILE_OPERATORS, "files", "unchanged")):
+            # A session file is no component, and a no-op names none: a server-written field changed on its step is unrelated.
             continue
         else:
             pointers.append(expectation[next(key for key in OPERATORS if key in expectation)])
@@ -1118,7 +1163,7 @@ def _empty(value: object) -> bool:
 
 
 def _new_component_ok(expectation: Mapping[str, Any], operator: str, before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
-    collection = "nodes" if operator == "new_node" else "outputs"
+    collection = NEW_COMPONENTS[operator]
     name = expectation[operator]
     if name in before[collection] or name not in after[collection]:
         return False
@@ -1136,7 +1181,9 @@ def _new_component_ok(expectation: Mapping[str, Any], operator: str, before: Map
     exempt = {*fields, *one_of, "options", "name", "description", *_ROUTING_FIELDS}
     if any(not _empty(value) for key, value in item.items() if key not in exempt):
         return False
-    server_keys = SERVER_NODE_OPTION_KEYS if collection == "nodes" else ("interpretation_requirements",)
+    server_keys = {"nodes": SERVER_NODE_OPTION_KEYS, "outputs": ("interpretation_requirements",), "sources": SERVER_SOURCE_OPTION_KEYS}[
+        collection
+    ]
     if not set(item["options"]) <= {*expectation["option_keys"], *server_keys}:
         return False
     rules: Mapping[str, Mapping[str, Any]] = expectation["options"] if "options" in expectation else {}
@@ -1163,9 +1210,9 @@ def new_component_notes(edit: Mapping[str, Any], before: Mapping[str, Any], afte
     notes: list[str] = []
     for expectation in edit["expect"]:
         operator = next(key for key in OPERATORS if key in expectation)
-        if operator not in ("new_node", "new_output"):
+        if operator not in NEW_COMPONENTS:
             continue
-        collection = "nodes" if operator == "new_node" else "outputs"
+        collection = NEW_COMPONENTS[operator]
         name = expectation[operator]
         if name in before[collection] or name not in after[collection]:
             continue
@@ -1180,7 +1227,7 @@ def new_component_notes(edit: Mapping[str, Any], before: Mapping[str, Any], afte
     return notes
 
 
-_POINTER_OPERATORS = ("equals", "ends_with", "present", "absent", "restored", "text", "bound")
+_POINTER_OPERATORS = ("equals", "ends_with", "present", "absent", "restored", "text", "bound", "bound_files")
 
 
 def targeted_components(edit: Mapping[str, Any]) -> set[tuple[str, str]]:
@@ -1310,6 +1357,50 @@ def _bound_ok(expectation: Mapping[str, Any], view: Mapping[str, Any], files: Fi
     return ok
 
 
+def _bound_files_ok(expectation: Mapping[str, Any], view: Mapping[str, Any], files: FileContext) -> bool:
+    """The list at the pointer holds one entry for each named attachment and nothing else."""
+    found, value = value_at(view, expectation["bound_files"])
+    if not found or type(value) is not list or not all(type(entry) is dict and "blob_id" in entry for entry in value):
+        return False
+    if not set(expectation["names"]) <= set(files.uploads):
+        return False
+    held: list[str] = sorted(entry["blob_id"] for entry in value)
+    return held == sorted(files.uploads[name] for name in expectation["names"])
+
+
+def _named_file_ok(expectation: Mapping[str, Any], files: FileContext, read_text: ReadText) -> bool:
+    """``session_file``: one file of the name, the assistant's, holding the text; ``no_session_file``: none of the name."""
+    name = expectation["session_file"] if "session_file" in expectation else expectation["no_session_file"]
+    held = [(blob, row) for blob, row in files.listing.items() if row["filename"] == name]
+    if "no_session_file" in expectation:
+        return not held
+    if len(held) != 1 or held[0][1]["created_by"] != "assistant":
+        return False
+    text: str = read_text({"blob_ref": held[0][0]})
+    wanted: str = expectation["content"]
+    return text.rstrip() == wanted.rstrip()
+
+
+def named_files(edit: Mapping[str, Any]) -> set[str]:
+    """The names an edit's ``session_file`` and ``no_session_file`` expectations give: the only session files it may touch."""
+    return {expectation[key] for expectation in edit["expect"] for key in NAMED_FILE_OPERATORS if key in expectation}
+
+
+def plugins_needed(edits: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The plugin ids (``source:blob_rows``) of every component the applicable edits add, as the server's plugin policy names them."""
+    kinds = {"new_node": "transform", "new_output": "sink", "new_source": "source"}
+    return sorted(
+        {
+            f"{kinds[operator]}:{expectation['fields']['plugin']}"
+            for edit in edits
+            if edit["applicable"]
+            for expectation in edit["expect"]
+            for operator in NEW_COMPONENTS
+            if operator in expectation and "plugin" in expectation["fields"]
+        }
+    )
+
+
 def _text_holds_once(value: object, text: str | None, wanted: str) -> bool:
     """The text holds ``wanted`` exactly once; for a file, its bytes are also the bytes the marker pins."""
     if text is None or text.count(wanted) != 1:
@@ -1373,6 +1464,13 @@ def check_expectations(
                 # The bind tool writes the file's storage path beside its id (the state view shows it redacted).
                 covered.append(f"/sources/{escape(parts[1])}/options/path")
             ok = files is not None and _bound_ok(expectation, after, files, read_text)
+        elif operator == "bound_files":
+            pointer = expectation["bound_files"]
+            covered.append(pointer)
+            ok = files is not None and _bound_files_ok(expectation, after, files)
+        elif operator in NAMED_FILE_OPERATORS:
+            pointer = expectation[operator]
+            ok = files is not None and _named_file_ok(expectation, files, read_text)
         elif operator == "chain":
             chain = expectation["chain"]
             covered.extend(chain_paths(chain, before) + chain_paths(chain, after))
@@ -1385,8 +1483,8 @@ def check_expectations(
             touching.extend([rename["from"], rename["to"]])
             ok = _renamed_ok(rename, before, after)
             pointer = rename["from"] + ">" + rename["to"]
-        elif operator in ("new_node", "new_output"):
-            pointer = f"/{'nodes' if operator == 'new_node' else 'outputs'}/{escape(expectation[operator])}"
+        elif operator in NEW_COMPONENTS:
+            pointer = f"/{NEW_COMPONENTS[operator]}/{escape(expectation[operator])}"
             covered.append(pointer)
             touching.append(expectation[operator])
             ok = _new_component_ok(expectation, operator, before, after)
@@ -1403,7 +1501,7 @@ def check_expectations(
             elif operator == "absent":
                 ok = not found
                 parts = _segments(pointer)
-                if len(parts) == 2 and parts[0] in ("nodes", "outputs"):
+                if len(parts) == 2 and parts[0] in ("sources", "nodes", "outputs"):
                     touching.append(parts[1])
             elif operator == "restored":
                 was_found, was = value_at(baseline, pointer)
@@ -1523,6 +1621,28 @@ def new_validation_errors(before_state: Mapping[str, Any], after_state: Mapping[
     return added
 
 
+def decision_error(edit: Mapping[str, Any], key: str) -> bool:
+    """Whether a ``new_validation_errors`` key is the open card of a decision the plan lists."""
+    code, _, message = json.loads(key)
+    return (
+        "decisions" in edit
+        and code == _REVIEW_PENDING_CODE
+        and type(message) is str
+        and message.startswith(DECISION_KIND + " review pending")
+        and message.rsplit(": ", 1)[-1] in edit["decisions"]
+    )
+
+
+def decision_row(edit: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any], path: str) -> bool:
+    """Whether a difference path lies in the review row of a decision the plan lists."""
+    parts = _segments(path)
+    if "decisions" not in edit or len(parts) < 5 or parts[0] != "nodes" or parts[2:4] != ["options", "interpretation_requirements"]:
+        return False
+    pointer = "/" + "/".join(path.split("/")[1:6])
+    rows = [value for found, value in (value_at(after, pointer), value_at(before, pointer)) if found]
+    return bool(rows) and all(row["kind"] == DECISION_KIND and row["user_term"] in edit["decisions"] for row in rows)
+
+
 def expected_new_error(edit: Mapping[str, Any], key: str) -> bool:
     """Whether a ``new_validation_errors`` key carries a code the edit lists in ``new_errors``."""
     return "new_errors" in edit and json.loads(key)[0] in edit["new_errors"]
@@ -1619,9 +1739,10 @@ def prompt_slots(view: Mapping[str, Any], node_id: str) -> list[tuple[str, str]]
 
 
 def leftover_findings(state: Mapping[str, Any], read_text: ReadText) -> list[str]:
-    """Traces of an earlier battery attempt: temporary steps or outputs, marker text in prompts, the battery's pipeline name."""
+    """Traces of an earlier battery attempt: temporary sources, steps or outputs, marker text in prompts, the battery's pipeline name."""
     view = graph_view(state)
-    found = [f"/nodes/{node_id}" for node_id in view["nodes"] if node_id.startswith(TEMPORARY_PREFIX)]
+    found = [f"/sources/{name}" for name in view["sources"] if name.startswith(TEMPORARY_PREFIX)]
+    found += [f"/nodes/{node_id}" for node_id in view["nodes"] if node_id.startswith(TEMPORARY_PREFIX)]
     found += [f"/outputs/{name}" for name in view["outputs"] if name.startswith(TEMPORARY_PREFIX)]
     if "name" in view["metadata"] and type(view["metadata"]["name"]) is str and view["metadata"]["name"].startswith("Battery check"):
         found.append("/metadata/name")

@@ -61,8 +61,7 @@ from elspeth.core.landscape.scheduler.work_items import item_from_mapping, work_
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     node_states_table,
-    payload_associations_table,
-    payload_publications_table,
+    payload_uses_table,
     scheduler_events_table,
     token_outcomes_table,
     token_work_items_table,
@@ -525,17 +524,48 @@ def _expansion_run(tmp_path: Path, *, expire_first: bool = False, db_url: str | 
     return _begin_run(tmp_path, build, blob=_LINES, db_url=db_url)
 
 
-def _publications(run: _Run) -> list[tuple[str, str, str | None, bool | None]]:
-    publications, associations = payload_publications_table, payload_associations_table
-    p, a = publications.c, associations.c
-    with run.db.read_only_connection() as conn:
-        rows = conn.execute(
-            select(p.owner_key, p.operation_id, a.sha256, a.critical)
-            .outerjoin_from(publications, associations, p.publication_id == a.publication_id)
-            .where(p.holder_id == run.run_id, p.owner_table == token_work_items_table.name)
-            .order_by(p.operation_id)
+def _ready_prefix(item: TokenWorkItem) -> str:
+    from elspeth.contracts.identity import lineage_path_to_json
+
+    cursor = (
+        item.ingest_sequence,
+        item.join_group_id,
+        lineage_path_to_json(item.lineage_path),
+        item.coalesce_node_id,
+        item.coalesce_name,
+        item.row_union_name,
+        item.collector_name,
+    )
+    prefix = stable_hash(
+        (
+            f"token_work_items:{item.work_item_id}:ready",
+            item.run_id,
+            item.token_id,
+            item.row_id,
+            item.node_id,
+            item.step_index,
+            cursor,
+            item.attempt,
+            item.on_success_sink,
+            None,
+            None,
+            None,
+            sha256(item.row_payload_json.encode()).hexdigest(),
         )
-        return [(row.owner_key, row.operation_id, row.sha256, row.critical) for row in rows]
+    )
+    return prefix
+
+
+def _ready_site(item: TokenWorkItem, reader: str) -> str:
+    from elspeth.core.canonical import canonical_json
+
+    return _ready_prefix(item) + stable_hash(canonical_json(["scalar", reader, "blob_ref", None]))
+
+
+def _blob_sites(run: _Run) -> set[str]:
+    u = payload_uses_table.c
+    with run.db.read_only_connection() as conn:
+        return set(conn.scalars(select(u.site).where(u.owner_id == run.run_id, u.digest == sha256(_LINES).hexdigest(), u.site != "")))
 
 
 def _remove_without_handoff(run: _Run, item: TokenWorkItem) -> None:
@@ -568,8 +598,9 @@ def scenario_ready_claim_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *
         if row is None or row["token_id"] == run.token_id or repo is peer_scheduler.leases:
             return row, proof
         assert status is TokenWorkStatus.READY and proof is not None
-        assert proof.receipt.owner_key == row["work_item_id"]
-        prepared_children.append(proof.receipt.owner_key)
+        item = item_from_mapping(row)
+        assert proof == (_ready_prefix(item), ())
+        prepared_children.append(item.work_item_id)
         if not siblings:
             ready = [item for item in run.reload().values() if item.status is TokenWorkStatus.READY]
             assert len(ready) == 2
@@ -694,19 +725,18 @@ def scenario_pending_sink_rotation(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert retry.status is TokenWorkStatus.READY and retry.attempt == abandoned.attempt + 1
     assert retry.work_item_id == work_item_id(run.run_id, retry.token_id, retry.node_id, retry.attempt)
     assert retry.row_payload_json == abandoned.row_payload_json
-    assert [op for owner, op, _, _ in _publications(run) if owner == abandoned.work_item_id] == [
-        f"token_work_items:{abandoned.work_item_id}:ready"
-    ]
+    before = _blob_sites(run)
+    assert not any(
+        e["event_type"] == SchedulerEventType.MARK_PENDING_SINK and e["token_id"] == retry.token_id
+        for e in _scheduler_events(run.db, run.run_id)
+    )
     replacement, fresh_ctx = run.follower("worker:replacement")
     (result,) = replacement._processor.drain_follower_ready_work(fresh_ctx)
     assert result.token.token_id == retry.token_id and result.scheduler_pending_sink
     assert run.claim_owners(retry.token_id) == [ctx.require_member_token().worker_id, fresh_ctx.require_member_token().worker_id]
     parked = run.reload()[retry.token_id]
     assert parked.status is TokenWorkStatus.PENDING_SINK and parked.work_item_id == retry.work_item_id
-    assert [op for owner, op, _, _ in _publications(run) if owner == retry.work_item_id] == [
-        f"token_work_items:{retry.work_item_id}:pending_sink",
-        f"token_work_items:{retry.work_item_id}:ready",
-    ]
+    assert _blob_sites(run) == before
     events = _scheduler_events(run.db, run.run_id)
     assert [
         event["from_attempt"]
@@ -814,10 +844,10 @@ def test_reclaimed_expansion_preserves_blob_obligation_and_one_follower_fact(tmp
     assert retry.status is TokenWorkStatus.READY and retry.attempt == 2
     assert retry.work_item_id == work_item_id(run.run_id, run.token_id, run.initial_work.node_id, 2)
     assert retry.row_payload_json == run.initial_work.row_payload_json
-    assert _publications(run) == sorted(
-        (item.work_item_id, f"token_work_items:{item.work_item_id}:ready", sha256(_LINES).hexdigest(), True)
-        for item in (run.initial_work, retry)
-    )
+    reader = run.transforms[1].node_id
+    assert reader is not None
+    original = _ready_site(run.initial_work, reader)
+    assert _blob_sites(run) == {original, _ready_site(retry, reader), stable_hash((run.run_id, "rows", retry.row_id)) + original[64:]}
     other, other_ctx = run.follower("worker:replacement")
     parent, *children = other._processor.drain_follower_ready_work(other_ctx)
     assert parent.token.token_id == run.token_id and parent.path is TerminalPath.EXPAND_PARENT
@@ -831,17 +861,18 @@ def test_reclaimed_expansion_preserves_blob_obligation_and_one_follower_fact(tmp
 def test_failed_last_child_publication_rolls_back_scheduler_disposition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run = _expansion_run(tmp_path)
     follower, ctx = run.follower()
-    original = _publications(run)
+    original = _blob_sites(run)
     publish = SchedulerPayloads.publish_on
     published: list[str] = []
 
-    def fail_last(payloads: SchedulerPayloads, *args: Any, **kwargs: Any) -> None:
-        publish(payloads, *args, **kwargs)
+    def fail_last(payloads: SchedulerPayloads, *args: Any, **kwargs: Any) -> str:
+        evidence = publish(payloads, *args, **kwargs)
         child = kwargs["work_item"]
         if child["token_id"] != run.token_id and child["status"] == TokenWorkStatus.READY:
             published.append(child["token_id"])
             if len(published) == 2:
                 raise FrameworkBugError("last child publication")
+        return evidence
 
     monkeypatch.setattr(SchedulerPayloads, "publish_on", fail_last)
     with pytest.raises(FrameworkBugError, match="last child publication"):
@@ -852,7 +883,7 @@ def test_failed_last_child_publication_rolls_back_scheduler_disposition(tmp_path
     assert run.outcomes() == [("transient", "expand_parent", True)]
     (item,) = run.reload().values()
     assert item.token_id == run.token_id and item.status is TokenWorkStatus.LEASED
-    assert _publications(run) == original
+    assert _blob_sites(run) == original
     assert [event["event_type"] for event in _scheduler_events(run.db, run.run_id)] == [
         SchedulerEventType.ENQUEUE,
         SchedulerEventType.CLAIM_READY,

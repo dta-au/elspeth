@@ -18,14 +18,12 @@ from sqlalchemy import Connection, Engine, inspect, select
 from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.payload_identity import HolderKey, ImportAcceptance, PayloadHolderKind, PayloadPinError, ShareGrant
+from elspeth.contracts.payload_identity import ImportAcceptance, ShareGrant
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import payload_pins_table
 from elspeth.core.payload_ledger import grants as grant_module
-from elspeth.core.payload_ledger import pins
-from elspeth.core.payload_ledger.grants import ShareGrants
+from elspeth.core.payload_ledger.grants import ImportPending, ShareGrants
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.sessions import shared_imports
@@ -87,7 +85,7 @@ def _copy(sessions: Engine) -> PreparedImport:
         sort_keys=True,
         separators=(",", ":"),
     ).encode()
-    grant = ShareGrant("shares", HolderKey(PayloadHolderKind.SHARE, "share", 2), "import", sha256(snapshot).hexdigest(), _NOW)
+    grant = ShareGrant("shares", "share", "import", sha256(snapshot).hexdigest(), _NOW)
     request = ImportRequest("recipient", "local", uuid4(), sha256(b"link").hexdigest(), keyed=True)
     manifest = CopyManifest(request, uuid4().hex, uuid4(), grant, uuid4(), uuid4(), 1, len(snapshot) + len(_BYTES))
     return PreparedImport(manifest, snapshot, (_BYTES,))
@@ -95,7 +93,7 @@ def _copy(sessions: Engine) -> PreparedImport:
 
 def _receipt(manifest: CopyManifest) -> ImportAcceptance:
     return ImportAcceptance(
-        manifest.import_id, manifest.import_id, str(manifest.destination_id), manifest.manifest_hash, _NOW - timedelta(seconds=1)
+        manifest.import_id, manifest.grant.grant_id, str(manifest.destination_id), manifest.manifest_hash, _NOW - timedelta(seconds=1)
     )
 
 
@@ -482,7 +480,7 @@ class ImportCustodyCases:
             shared_imports.attach_import_on(conn, accepted, session_id=_session(conn))
 
     @pytest.mark.parametrize("operation", ["resolve", "reconcile"])
-    @pytest.mark.parametrize("damage", ["missing_pin", "partial_release", "acceptance"])
+    @pytest.mark.parametrize("damage", ["missing_issue", "different_issue", "acceptance"])
     def test_inconsistent_import_evidence_fails_and_preserves_the_copy(
         self, sessions: Engine, tmp_path: Path, operation: str, damage: str
     ) -> None:
@@ -495,19 +493,14 @@ class ImportCustodyCases:
                 deadline = read_landscape_decision_time(conn) + timedelta(minutes=5)
             grant = grants.create(grant_id=uuid4().hex, scope="import", expires_at=deadline, snapshot=copy.snapshot, files=copy.files)
             manifest = replace(copy.manifest, grant=grant)
-            if damage == "partial_release":
-                # Only the header was settled. Members still report an unreleased pin.
-                with db.write_connection() as conn:
-                    pin = pins.issue_share_pin_on(
-                        conn, grants.binding, grant, pin_id=manifest.import_id, owner_id="recipient", duration=timedelta(minutes=1)
-                    )
-                    conn.execute(
-                        payload_pins_table.update().where(payload_pins_table.c.pin_id == pin.pin_id).values(released_at=pin.issued_at)
-                    )
+            if damage == "missing_issue":
+                manifest = replace(manifest, grant=replace(grant, grant_id="unknown"))
+            elif damage == "different_issue":
+                manifest = replace(manifest, grant=replace(grant, expires_at=deadline + timedelta(seconds=1)))
             elif damage == "acceptance":
-                with grants.hold(grant, owner_id="recipient") as held:
-                    manifest = replace(manifest, import_id=held.pin_id)
-                    held.accept_import(import_id=held.pin_id, destination_id=str(manifest.destination_id), manifest_hash="0" * 64)
+                with grants.hold(grant, expires_at=grant.expires_at) as held:
+                    manifest = replace(manifest, import_id=held.import_id)
+                    held.accept_import(import_id=held.import_id, destination_id=str(manifest.destination_id), manifest_hash="0" * 64)
             prepared = replace(copy, manifest=manifest)
             repository.prepare(prepared)
             if operation == "resolve":
@@ -515,10 +508,11 @@ class ImportCustodyCases:
                     repository.resolve(manifest, grants)
             else:
                 # A later sound transfer settles; the damaged one is reported and kept.
-                with grants.hold(grant, owner_id="recipient") as held:
+                with grants.hold(grant, expires_at=grant.expires_at) as held:
                     following = _copy(sessions)
-                    sound = replace(following.manifest, grant=grant, import_id=held.pin_id)
+                    sound = replace(following.manifest, grant=grant, import_id=held.import_id)
                     repository.prepare(replace(following, manifest=sound))
+                grants.close(grant)
                 with capture_logs() as logs:
                     assert repository.reconcile(grants, limit=2) == 1
                 assert [(entry["event"], entry["import_id"], entry["log_level"]) for entry in logs] == [
@@ -530,9 +524,7 @@ class ImportCustodyCases:
             assert record is not None and record.status is shared_imports.ImportStatus.PREPARED
             assert repository.read_copy(manifest) == prepared
 
-    def test_expired_pin_preserves_copy_until_committed_release(
-        self, sessions: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_expiry_permits_definitive_release(self, sessions: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         repository = SessionImportRepository(sessions, private_file_limit=2048)
         copy = _copy(sessions)
         with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'grants.db'}") as db:
@@ -541,20 +533,19 @@ class ImportCustodyCases:
             with db.connection() as conn:
                 deadline = read_landscape_decision_time(conn) + timedelta(minutes=5)
             grant = grants.create(grant_id=uuid4().hex, scope="import", expires_at=deadline, snapshot=copy.snapshot, files=copy.files)
-            with grants.hold(grant, owner_id="recipient") as held:
-                manifest = replace(copy.manifest, grant=grant, import_id=held.pin_id)
+            with grants.hold(grant, expires_at=grant.expires_at) as held:
+                manifest = replace(copy.manifest, grant=grant, import_id=held.import_id)
                 prepared = replace(copy, manifest=manifest)
                 repository.prepare(prepared)
-                monkeypatch.setattr(grant_module, "read_landscape_decision_time", lambda _: deadline)
-                monkeypatch.setattr(pins, "read_landscape_decision_time", lambda _: deadline)
                 assert repository.reconcile(grants, limit=1) == 0
                 assert repository.read_copy(manifest) == prepared
+                monkeypatch.setattr(grant_module, "read_landscape_decision_time", lambda _: deadline)
                 assert grants.cleanup(limit=1) == 1
                 assert repository.reconcile(grants, limit=1) == 1
                 with pytest.raises(shared_imports.ImportGone):
                     repository.lookup(manifest.request)
 
-    def test_cleanup_proves_pin_release_or_recovers_the_actual_acceptance(self, sessions: Engine, tmp_path: Path) -> None:
+    def test_cleanup_proves_release_or_recovers_the_actual_acceptance(self, sessions: Engine, tmp_path: Path) -> None:
         repository = SessionImportRepository(sessions, private_file_limit=2048)
         first = _copy(sessions)
         with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'grants.db'}") as db:
@@ -563,18 +554,18 @@ class ImportCustodyCases:
             with db.connection() as conn:
                 deadline = read_landscape_decision_time(conn) + timedelta(minutes=5)
             grant = grants.create(grant_id=uuid4().hex, scope="import", expires_at=deadline, snapshot=first.snapshot, files=first.files)
-            with grants.hold(grant, owner_id="recipient") as held:
-                manifest = replace(first.manifest, grant=grant, import_id=held.pin_id)
+            with grants.hold(grant, expires_at=grant.expires_at) as held:
+                manifest = replace(first.manifest, grant=grant, import_id=held.import_id)
                 repository.prepare(replace(first, manifest=manifest))
-                with pytest.raises(PayloadPinError):
+                with pytest.raises(ImportPending):
                     repository.resolve(manifest, grants)
                 assert repository.reconcile(grants, limit=1) == 0
                 receipt = held.accept_import(
-                    import_id=held.pin_id, destination_id=str(manifest.destination_id), manifest_hash=manifest.manifest_hash
+                    import_id=held.import_id, destination_id=str(manifest.destination_id), manifest_hash=manifest.manifest_hash
                 )
-            with grants.hold(grant, owner_id="recipient") as held:
+            with grants.hold(grant, expires_at=grant.expires_at) as held:
                 second = _copy(sessions)
-                orphan = replace(second.manifest, grant=grant, import_id=held.pin_id)
+                orphan = replace(second.manifest, grant=grant, import_id=held.import_id)
                 repository.prepare(replace(second, manifest=orphan))
             grants.close(grant)
             assert repository.reconcile(grants, limit=1) == 1
@@ -629,7 +620,7 @@ class ImportCustodyCases:
         with pytest.raises(AuditIntegrityError):
             repo.read_copy(copy.manifest)
 
-    def test_acceptance_requires_exact_original_pin_destination_and_copy(self, sessions: Engine) -> None:
+    def test_acceptance_requires_exact_original_grant_destination_and_copy(self, sessions: Engine) -> None:
         copy = _copy(sessions)
         repo = SessionImportRepository(sessions, private_file_limit=2048)
         repo.prepare(copy)
@@ -637,7 +628,7 @@ class ImportCustodyCases:
         receipt = _receipt(manifest)
         for candidate in (
             replace(receipt, import_id="other"),
-            replace(receipt, pin_id="other"),
+            replace(receipt, grant_id="other"),
             replace(receipt, destination_id=str(uuid4())),
             replace(receipt, manifest_hash="b" * 64),
         ):

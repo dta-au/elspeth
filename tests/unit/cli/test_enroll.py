@@ -1,4 +1,4 @@
-"""Offline CLI enrollment opens the same deployment that managed purge verifies."""
+"""Offline CLI enrollment and managed command admission."""
 
 from __future__ import annotations
 
@@ -53,14 +53,23 @@ def assert_enrollment(tmp_path: Path, url: str) -> None:
     with target.launch() as active:
         assert not active.has_web_stores
         active.verify_existing(landscape_url=url)
+        from elspeth.core.landscape.database import LandscapeDB
+        from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+
+        with LandscapeDB.from_url(url, create_tables=False, read_only=True) as db:
+            active.require_binding(require_ready_payload_root(db, tmp_path / "payloads"))
+            with db.read_only_connection() as conn:
+                assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [57]
+                assert conn.exec_driver_sql("SELECT count(*) FROM payload_uses").scalar_one() == 0
     preview = CliRunner().invoke(app, ["--managed", "purge", "--settings", str(settings), "--dry-run"], env=env)
-    assert preview.exit_code == 0, preview.output
+    assert preview.exit_code == 2, preview.output
+    assert preview.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
     record = target.record_path.read_bytes()
     assert _run(settings, env).returncode == 1
     assert target.record_path.read_bytes() == record
 
 
-def test_fresh_enrollment_supports_managed_purge(tmp_path: Path) -> None:
+def test_fresh_enrollment_still_refuses_managed_purge(tmp_path: Path) -> None:
     assert_enrollment(tmp_path, f"sqlite:///{tmp_path}/nested/audit.db")
 
 

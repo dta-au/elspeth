@@ -17,7 +17,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, RunWorkerEvictedError
 from elspeth.contracts.hashing import is_lower_sha256_hex
-from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.identity import LineageFrame, lineage_path_to_json
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import Tier1Engine
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
     from elspeth.core.landscape.execution.node_payloads import PreparedRoutingEvent
     from elspeth.core.landscape.execution_repository import ExecutionRepository
-    from elspeth.core.payload_ledger.runtime import RunPayloadPublication
+    from elspeth.core.landscape.scheduler.payloads import PreparedImage
 
 
 class SchedulerQueueRepository:
@@ -97,6 +97,15 @@ class SchedulerQueueRepository:
         run_id = member_token.run_id
         work_item_id = make_work_item_id(run_id, token_id, node_id, attempt)
         prepared = self._payloads.for_member(member_token).prepare(
+            cursor=(
+                ingest_sequence,
+                join_group_id,
+                lineage_path_to_json(lineage_path),
+                coalesce_node_id,
+                coalesce_name,
+                row_union_name,
+                collector_name,
+            ),
             run_id=run_id,
             token_id=token_id,
             row_id=row_id,
@@ -142,10 +151,13 @@ class SchedulerQueueRepository:
                 coalesce_node_id=coalesce_node_id,
             )
             inserted = insert_work_item_idempotent(conn, values=values, operation="enqueue READY scheduler work")
+            row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
+            image_hash = self._payloads.publish_on(conn, prepared, work_item=row, replay=not inserted)
             if inserted:
                 self._events.record(
                     conn,
                     event_type=SchedulerEventType.ENQUEUE,
+                    image_hash=image_hash,
                     run_id=run_id,
                     token_id=token_id,
                     work_item_id=work_item_id,
@@ -158,8 +170,6 @@ class SchedulerQueueRepository:
                     to_attempt=attempt,
                     recorded_at=available_at,
                 )
-            row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
-            self._payloads.publish_on(conn, prepared, work_item=row, replay=not inserted)
         return item_from_mapping(row)
 
     def enqueue_ready_claimed(
@@ -242,6 +252,15 @@ class SchedulerQueueRepository:
         if lease_owner != member_token.worker_id:
             raise ValueError("enqueue lease owner must match membership token")
         prepared = self._payloads.for_member(member_token).prepare(
+            cursor=(
+                ingest_sequence,
+                join_group_id,
+                lineage_path_to_json(lineage_path),
+                coalesce_node_id,
+                coalesce_name,
+                row_union_name,
+                collector_name,
+            ),
             run_id=run_id,
             token_id=token_id,
             row_id=row_id,
@@ -282,7 +301,7 @@ class SchedulerQueueRepository:
         self,
         conn: Connection,
         *,
-        prepared_scheduler: RunPayloadPublication | None,
+        prepared_scheduler: PreparedImage | None,
         run_id: str,
         token_id: str,
         row_id: str,
@@ -357,10 +376,13 @@ class SchedulerQueueRepository:
             coalesce_node_id=coalesce_node_id,
         )
         inserted = insert_work_item_idempotent(conn, values=values, operation="enqueue and claim READY scheduler work")
+        row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
+        image_hash = self._payloads.publish_on(conn, prepared_scheduler, work_item=row, replay=not inserted)
         if inserted:
             self._events.record(
                 conn,
                 event_type=SchedulerEventType.ENQUEUE,
+                image_hash=image_hash,
                 run_id=run_id,
                 token_id=token_id,
                 work_item_id=work_item_id,
@@ -373,7 +395,6 @@ class SchedulerQueueRepository:
                 to_attempt=attempt,
                 recorded_at=available_at,
             )
-        row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
         if row["status"] == TokenWorkStatus.READY.value:
             claimed = self._leases.claim_ready_row(
                 conn,
@@ -385,7 +406,6 @@ class SchedulerQueueRepository:
             )
             if claimed is not None:
                 row = claimed
-        self._payloads.publish_on(conn, prepared_scheduler, work_item=row, replay=not inserted)
         return row
 
     def ingest_row_with_initial_claim(
@@ -450,6 +470,16 @@ class SchedulerQueueRepository:
         with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="ingest_row_with_initial_claim"):
             prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source)
             prepared_scheduler = self._payloads.prepare(
+                cursor=(
+                    source.ingest_sequence,
+                    join_group_id,
+                    lineage_path_to_json(lineage_path),
+                    coalesce_node_id,
+                    coalesce_name,
+                    row_union_name,
+                    collector_name,
+                ),
+                initial=prepared if data_flow.tokens._payload_store is self._payloads.store else None,
                 run_id=run_id,
                 token_id=source.token_id,
                 row_id=source.row_id,

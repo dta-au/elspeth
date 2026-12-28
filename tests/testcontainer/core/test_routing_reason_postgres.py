@@ -36,6 +36,14 @@ pytestmark = pytest.mark.testcontainer
 _SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 
 
+def _reason_sites(store: RunPayloadStore) -> set[tuple[str, str]]:
+    from tests.helpers.payload_writes import owner_uses
+
+    return {
+        (site, digest) for _, _, _, _, site, digest in owner_uses(store.db, "RUN", store.run_id) if site.endswith(stable_hash("reason_ref"))
+    }
+
+
 def _admit_peer(store: RunPayloadStore) -> WorkerMembershipToken:
     return RunCoordinationRepository(store.db.engine).admit_follower(
         run_id=store.run_id,
@@ -316,7 +324,9 @@ def test_postgres_identical_writers_return_one_exact_event(postgres_url: str, pa
         assert durable == [first_event]
         assert first_event.reason_hash == stable_hash(reason)
         assert first_event.reason_ref == first_event.reason_hash
-        store_a.adopt(first_event.reason_ref)
+        assert _reason_sites(store_a) == {
+            (stable_hash((store_a.run_id, "routing_events", first_event.event_id)) + stable_hash("reason_ref"), stable_hash(reason))
+        }
         assert store_a.retrieve(first_event.reason_ref) == canonical_json(reason).encode("utf-8")
     finally:
         release_winner.set()
@@ -397,11 +407,11 @@ def test_postgres_divergent_contender_fails_closed_without_mixed_group(postgres_
         expected_reason = accepted_reason if winner.edge_id == accepted_edge else rejected_reason
         assert winner.reason_hash == stable_hash(expected_reason)
         assert winner.reason_ref == winner.reason_hash
-        store_a.adopt(stable_hash(accepted_reason))
-        store_a.adopt(stable_hash(rejected_reason))
-        assert store_a.retrieve(winner.reason_ref) == canonical_json(expected_reason).encode("utf-8")
-        assert store_a.exists(stable_hash(accepted_reason))
-        assert store_a.exists(stable_hash(rejected_reason))
+        assert _reason_sites(store_a) == {
+            (stable_hash((store_a.run_id, "routing_events", winner.event_id)) + stable_hash("reason_ref"), stable_hash(expected_reason))
+        }
+        assert store_a.retrieve(winner.reason_ref) == canonical_json(expected_reason).encode()
+        assert not store_a.exists(stable_hash(rejected_reason if winner.edge_id == accepted_edge else accepted_reason))
     finally:
         release_winner.set()
         for thread in threads:
@@ -502,6 +512,9 @@ def test_postgres_single_group_race_has_one_complete_winner(
         assert connection_a[0] != connection_b[0]
         assert connection_a[1] != connection_b[1]
         durable = first.query.get_routing_events(state_id)
+        assert _reason_sites(store) == {
+            (stable_hash((store.run_id, "routing_events", e.event_id)) + stable_hash("reason_ref"), e.reason_hash) for e in durable
+        }
         assert len(durable) == (1 if winner_kind == "single" else 2)
         assert len({event.routing_group_id for event in durable}) == 1
     finally:
@@ -597,6 +610,9 @@ def test_postgres_cross_state_shared_group_has_one_durable_owner(
         assert len(durable) == 1
         assert len({str(row.state_id) for row in durable}) == 1
         assert durable[0].event_id == outcomes["first"].event_id
+        assert _reason_sites(store) == {
+            (stable_hash((store.run_id, "routing_events", durable[0].event_id)) + stable_hash("reason_ref"), outcomes["first"].reason_hash)
+        }
     finally:
         release_winner.set()
         for thread in threads:

@@ -39,9 +39,10 @@ Run all five:
 ```
 
 Each audit database has its own registered directory under `runs/payloads/`.
-For each blob configuration the launcher stages the input bytes, writes the
-manifest and keeps the staging hold until the pipeline succeeds. The running
-pipeline verifies and adopts the references for its own audit trail.
+For each blob configuration the preparer writes the manifest and registers
+the files in a separate run. Its status is `empty` because preparation
+processes no rows. The expansion run verifies the references and records
+them in its own audit trail.
 Reruns replace the generated manifests and output files and retain audit
 databases and payloads. If you have an old unregistered store, preserve it
 and use a fresh checkout for this version.
@@ -55,9 +56,9 @@ python examples/blob_transforms/scripts/prepare_expander_blobs.py --kind text --
 ```
 
 Omit `--execute-with elspeth` to prepare a manifest for a separate CLI run.
-The normal staging lease applies in that case. Run the pipeline promptly
-or repeat preparation before use. The two inline configs read their committed
-CSV inputs directly and need **no staging step**.
+Keep the audit database and payload directory together for that run.
+The two inline configs read their committed CSV inputs directly and need
+**no staging step**.
 
 ## Why `blob_text_expand` exists
 

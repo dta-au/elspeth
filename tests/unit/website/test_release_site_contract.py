@@ -64,7 +64,10 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
         f"From 0.8.20 replace **Sessions epoch 79 with {SESSION_SCHEMA_EPOCH}** and **Landscape epoch 51 with {SQLITE_SCHEMA_EPOCH}**"
         in upgrade
     )
-    assert f"Replace Sessions epochs 80\u2013{SESSION_SCHEMA_EPOCH - 1} and Landscape epochs 52\u2013{SQLITE_SCHEMA_EPOCH - 1}" in upgrade
+    assert (
+        f"Replace Landscape epochs 52\u2013{SQLITE_SCHEMA_EPOCH - 1}, the payload folder and Sessions epochs 80\u2013{SESSION_SCHEMA_EPOCH} together"
+        in upgrade
+    )
     assert "Choose empty stores and a separate empty or absent payload directory for each Landscape database" in upgrade
     assert "Remove `landscape.export.serialization_version` or set it to `audit-export-v4`" in upgrade
     assert "`default_requests_per_minute`" in upgrade

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from hashlib import sha256
 from pathlib import Path
 from threading import Event, Thread, current_thread
 from typing import BinaryIO, cast
@@ -26,17 +27,18 @@ from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAt
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.export_read_model import ConnectionBoundExportReadModel
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import audit_export_snapshots_table, runs_table
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam
 from elspeth.engine.orchestrator import export
 from elspeth.plugins.sinks import _local_file_effects
 from tests.fixtures.landscape import expire_leader_seat, expire_sink_effect_lease
-from tests.fixtures.stores import MockPayloadStore
+from tests.fixtures.run_payload_admission import finish_run, promoted, staged
+from tests.helpers.payload_writes import owner_uses
 from tests.integration.pipeline.test_audit_export_effect_recovery import (
     _config,
     _insert_terminal_run,
@@ -66,14 +68,14 @@ def _resume(db: LandscapeDB, store: _MemoryContentStore, *, worker: str = "expor
         _RUN,
         cast(ElspethSettings, _resume_settings_bundle(options, _config())),
         _json_sink_factory(options),
-        payload_store=MockPayloadStore(),
+        payload_store=FilesystemPayloadStore(Path.cwd() / "payload"),
         audit_export_content_store=store,
         audit_export_content_store_resolver=AuditExportContentStoreResolver(),
         worker_id=worker,
     )
 
 
-def _retirement_seat(db: LandscapeDB) -> CoordinationToken:
+def _reconciliation_seat(db: LandscapeDB) -> CoordinationToken:
     return RunCoordinationRepository(db.engine).acquire_reconciliation_leadership(
         run_id=_RUN, worker_id="retire", window_seconds=80, expected_status=RunStatus.COMPLETED
     )
@@ -88,33 +90,20 @@ def _assert_pending(db: LandscapeDB) -> None:
 
 class ExportRenewalCases:
     @pytest.fixture(autouse=True)
-    def _isolated(self, export_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _isolated(self, export_db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         monkeypatch.chdir(tmp_path)
-        _insert_terminal_run(export_db)
-
-    def test_mark_after_advisory_admission_refuses_before_hydration(self, export_db: LandscapeDB) -> None:
-        store = _MemoryContentStore()
-
-        def mark_after_preflight(*args: object) -> None:
-            with export_db.write_connection() as conn:
-                conn.execute(
-                    runs_table.update().where(runs_table.c.run_id == _RUN).values(payloads_purged_at=read_landscape_decision_time(conn))
-                )
-
-        with (
-            patch.object(export, "_audit_export_resume_target_refusal", side_effect=mark_after_preflight),
-            patch.object(export, "prepare_audit_export_binding", wraps=export.prepare_audit_export_binding) as hydrate,
-            pytest.raises(NonResumableRunError) as refusal,
-        ):
-            _resume(export_db, store)
-        assert refusal.value.cause is ResumeRefusalCause.PAYLOADS_PURGED
-        hydrate.assert_not_called()
-        assert store.put_count == 0
-        run = RecorderFactory(export_db).run_lifecycle.get_run(_RUN)
-        assert run is not None and run.export_status is None
-        # Both slots must be returned even if the grant itself was refused.
-        with export_db.engine.connect() as first, export_db.engine.connect() as second:
-            assert first.connection.driver_connection is not second.connection.driver_connection
+        stage = staged(export_db, tmp_path, run_id=_RUN)
+        body = b"export input"
+        ref = stage.store.store(body)
+        assert ref == sha256(body).hexdigest()
+        finish_run(stage.activate(token=promoted(stage)))
+        with export_db.read_only_connection() as conn:
+            assert conn.execute(select(runs_table.c.export_status)).scalar_one() is None
+        expected = {(stage.store.binding.namespace, "RUN", _RUN, "CONTENT", "", ref)}
+        assert owner_uses(export_db, "RUN", _RUN) == expected
+        yield
+        assert owner_uses(export_db, "RUN", _RUN) == expected
+        assert FilesystemPayloadStore(tmp_path / "payload").retrieve(ref) == body
 
     @pytest.mark.parametrize("takeover", [False, True])
     def test_export_expiry_refuses_without_takeover(self, export_db: LandscapeDB, takeover: bool) -> None:
@@ -127,7 +116,7 @@ class ExportRenewalCases:
             if store.put_count == 1:
                 expire_leader_seat(export_db, _RUN)
                 if takeover:
-                    successors.append(_retirement_seat(export_db))
+                    successors.append(_reconciliation_seat(export_db))
             return ref
 
         with patch.object(store, "put_immutable", side_effect=lapse), pytest.raises(RuntimeError, match="may be partial"):
@@ -311,7 +300,7 @@ class ExportRenewalCases:
             assert renewed is not None and renewed.leader_epoch == initial.leader_epoch
             assert renewed.leader_heartbeat_expires_at > initial.leader_heartbeat_expires_at
             with pytest.raises(NonResumableRunError) as held:
-                _retirement_seat(export_db)
+                _reconciliation_seat(export_db)
             assert held.value.cause is ResumeRefusalCause.LEADER_LIVE
             return put(content, candidate_id=candidate_id, object_kind=object_kind)
 
@@ -330,7 +319,12 @@ class ExportRenewalCases:
         assert released.is_set()
         assert len(set(worker)) == 1
         assert all(driver is drivers[0] for driver in drivers)
-        assert Path("audit.jsonl").is_file()
+        assert Path("audit.jsonl").stat().st_size > 0
+        with export_db.read_only_connection() as conn:
+            assert conn.execute(select(runs_table.c.status, runs_table.c.export_status)).one() == (
+                RunStatus.COMPLETED,
+                ExportStatus.COMPLETED,
+            )
         assert RunCoordinationRepository(export_db.engine).seat_holder(run_id=_RUN) is None
 
 

@@ -1,75 +1,38 @@
-"""PostgreSQL coverage for independent payload attempts."""
+"""PostgreSQL Attempts checks on isolated schemas."""
 
-from collections.abc import Iterator
-from uuid import uuid4
+from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, make_url, select
-from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_attempts import AttemptCases, X, _Ledger
+from sqlalchemy import select
+from tests.fixtures import payload_postgres
+from tests.fixtures.run_payload_admission import promoted, staged
+from tests.unit.core.payload_ledger.test_attempts import AttemptCases
 
-from elspeth.contracts.payload_identity import PayloadAttemptError
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_admission import PayloadAdmissionError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import payload_attempts_table, payload_digests_table
+from elspeth.core.landscape.schema import payload_uses_table, run_workers_table, runs_table
 
 pytestmark = pytest.mark.testcontainer
-
-
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
-
-
-@pytest.fixture
-def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
-    schema = f"ledger_{uuid4().hex}"
-    admin = create_engine(postgres_url)
-    try:
-        with admin.begin() as conn:
-            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
-    finally:
-        admin.dispose()
-    url = make_url(postgres_url).update_query_dict({"options": f"-csearch_path={schema}"})
-    with LandscapeDB.from_url(url.render_as_string(hide_password=False)) as db:
-        yield db
-
-
-@pytest.fixture
-def ignore_second_claim(ledger_db: LandscapeDB) -> None:
-    with ledger_db.write_connection() as conn:
-        conn.exec_driver_sql("CREATE FUNCTION skip_claim() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql")
-        conn.exec_driver_sql(
-            "CREATE TRIGGER ignore_second BEFORE INSERT ON payload_claims FOR EACH ROW "
-            "WHEN (left(NEW.sha256, 1) = '2') EXECUTE FUNCTION skip_claim()"
-        )
-
-
-@pytest.fixture
-def ignore_seal(ledger_db: LandscapeDB) -> None:
-    with ledger_db.write_connection() as conn:
-        conn.exec_driver_sql("CREATE FUNCTION skip_seal() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql")
-        conn.exec_driver_sql(
-            "CREATE TRIGGER ignore_seal BEFORE UPDATE ON payload_attempts FOR EACH ROW "
-            "WHEN (NEW.state = 'SEALED') EXECUTE FUNCTION skip_seal()"
-        )
+ledger_db = payload_postgres.ledger_db
+postgres_url = payload_postgres.postgres_url
 
 
 class TestPostgresAttempts(AttemptCases):
-    """Run the shared cases in isolated PostgreSQL schemas."""
+    """Use the same evidence checks as SQLite."""
 
-    def test_same_row_count_with_rewritten_temp_fails_admission(self, ledger: _Ledger) -> None:
-        """A PostgreSQL trigger can silently change an INSERT's identity before RETURNING."""
-        with ledger.db.write_connection() as conn:
+    @pytest.mark.parametrize("rewrite", ["NEW.digest := repeat('1',64); RETURN NEW", "RETURN NULL"])
+    def test_altered_or_omitted_use_aborts_all_inputs(self, ledger_db: LandscapeDB, tmp_path: Path, rewrite: str) -> None:
+        context = staged(ledger_db, tmp_path)
+        context.store.store(b"first")
+        key = context.store.store(b"second")
+        with ledger_db.write_connection() as conn:
+            conn.exec_driver_sql(f"CREATE FUNCTION alter_use() RETURNS trigger AS $$ BEGIN {rewrite}; END; $$ LANGUAGE plpgsql")
             conn.exec_driver_sql(
-                "CREATE FUNCTION change_temp() RETURNS trigger AS $$ BEGIN "
-                "NEW.temp_id := '11111111111111111111111111111111'; RETURN NEW; END; $$ LANGUAGE plpgsql"
+                f"CREATE TRIGGER alter_use BEFORE INSERT ON payload_uses FOR EACH ROW WHEN (NEW.digest='{key}') EXECUTE FUNCTION alter_use()"
             )
-            conn.exec_driver_sql(
-                "CREATE TRIGGER rewrite_temp BEFORE INSERT ON payload_acquisitions FOR EACH ROW EXECUTE FUNCTION change_temp()"
-            )
-        with pytest.raises(PayloadAttemptError, match="exact coverage"):
-            ledger.claim(X)
-        with ledger.db.connection() as conn:
-            assert conn.execute(select(payload_attempts_table)).first() is None
-            assert conn.execute(select(payload_digests_table)).first() is None
+        with pytest.raises((AuditIntegrityError, PayloadAdmissionError)):
+            promoted(context)
+        with ledger_db.read_only_connection() as conn:
+            for table in (runs_table, payload_uses_table, run_workers_table):
+                assert conn.execute(select(table)).first() is None

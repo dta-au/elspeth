@@ -4,32 +4,29 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import event, func, select
 from sqlalchemy.engine import Connection
-from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.landscape.test_token_payload_publication import _factory
+from tests.fixtures import payload_postgres
+from tests.unit.core.landscape.test_token_payload_publication import _READER, _factory, _site, _sites
 
 from elspeth.contracts.audit import Token, TokenRef
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import coalesce_effects_table, payload_publications_table, token_parents_table, tokens_table
+from elspeth.core.landscape.schema import coalesce_effects_table, token_parents_table, tokens_table
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
+postgres_url = payload_postgres.postgres_url
 pytestmark = pytest.mark.testcontainer
 
 _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
-
-
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as postgres_url:
-        yield postgres_url
 
 
 def _wait_for_blocker(db: LandscapeDB, *, waiter: int, blocker: int) -> None:
@@ -198,13 +195,17 @@ def test_identical_coalesce_writers_serialize_on_parents_and_reuse_one_effect(
 
         with first_db.connection() as conn:
             assert conn.execute(select(func.count()).select_from(coalesce_effects_table)).scalar_one() == 1
-            publications = payload_publications_table.c
-            assert conn.execute(
-                select(publications.owner_key).where(publications.owner_table == "coalesce_effects")
-            ).scalar_one() == conn.scalar(select(coalesce_effects_table.c.effect_id))
-            assert set(conn.scalars(select(publications.owner_key).where(publications.owner_table == "tokens"))) == {
-                *(ref.token_id for ref in refs),
-                winner.token_id,
+            digest = sha256(
+                checkpoint_dumps(
+                    {"data": {"merged": True, "blob_ref": source["blob_ref"]}, "contract": _CONTRACT.to_checkpoint_format()}
+                ).encode()
+            ).hexdigest()
+            effect = conn.execute(select(coalesce_effects_table)).one()
+            assert (effect.result_token_id, effect.expected_token_data_ref) == (winner.token_id, digest)
+            assert _sites(active, "tokens", [*(r.token_id for r in refs), winner.token_id]) == {
+                (_site(active, "tokens", refs[0].token_id, _READER), source["blob_ref"]),
+                (_site(active, "tokens", winner.token_id, _READER), source["blob_ref"]),
+                (_site(active, "tokens", winner.token_id, "token_data_ref"), digest),
             }
             # root + two fork children + ONE merged token: the loser reused
             # the winner's effect instead of minting a second merged token.

@@ -21,6 +21,7 @@ from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import EmptyResumeStateError, GracefulShutdownError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
@@ -36,13 +37,16 @@ def db() -> LandscapeDB:
     return make_landscape_db()
 
 
-def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: str | None) -> None:
+def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: str | None, mode: RunMode = RunMode.LIVE) -> None:
     conn.execute(
         runs_table.insert().values(
             run_id=run_id,
+            run_mode=mode.value,
+            replay_from_run_id=None if mode is RunMode.LIVE else "original",
             started_at=datetime.now(UTC),
             config_hash=fake_sha256("cfg"),
             settings_json="{}",
+            payload_mode=PayloadRunMode.AUDIT_ONLY,
             rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version=CANONICAL_VERSION,
             runtime_val_manifest_json=current_run_manifest_json(),
@@ -211,8 +215,7 @@ def test_nonlive_run_with_complete_source_never_suggests_execute(
 ) -> None:
     with db.write_connection() as conn:
         _insert_interrupted_run(conn, "original", lifecycle_state="exhausted")
-        _insert_interrupted_run(conn, "attempt", lifecycle_state="exhausted")
-        conn.execute(runs_table.update().where(runs_table.c.run_id == "attempt").values(run_mode=mode.value, replay_from_run_id="original"))
+        _insert_interrupted_run(conn, "attempt", lifecycle_state="exhausted", mode=mode)
     _create_checkpoint(db, "attempt")
 
     _emit_interrupted_resume_guidance(db, "attempt")
@@ -224,10 +227,7 @@ def test_nonlive_run_with_complete_source_never_suggests_execute(
 def test_nonlive_run_refusal_precedes_incomplete_source(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:
     with db.write_connection() as conn:
         _insert_interrupted_run(conn, "original", lifecycle_state="exhausted")
-        _insert_interrupted_run(conn, "attempt", lifecycle_state="interrupted")
-        conn.execute(
-            runs_table.update().where(runs_table.c.run_id == "attempt").values(run_mode=RunMode.REPLAY.value, replay_from_run_id="original")
-        )
+        _insert_interrupted_run(conn, "attempt", lifecycle_state="interrupted", mode=RunMode.REPLAY)
     _create_checkpoint(db, "attempt")
 
     _emit_interrupted_resume_guidance(db, "attempt")

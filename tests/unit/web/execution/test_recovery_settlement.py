@@ -140,7 +140,6 @@ _WAITS = {
     ResumeRefusalCause.TERMINAL_STATUS_CHANGED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
     ResumeRefusalCause.CHECKPOINT_NOT_LATEST: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
     ResumeRefusalCause.FIRST_EFFECT_BOUNDARY_CROSSED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
-    ResumeRefusalCause.PAYLOADS_PURGED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
     ResumeRefusalCause.SOURCE_NOT_EXHAUSTED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
 }
 
@@ -301,14 +300,11 @@ def test_only_a_busy_an_unanswering_and_an_unusable_payload_store_wait_for_their
         "PayloadCommitUnknown",
         "PayloadContentionError",
         "PayloadDeadlineError",
-        "PayloadFrozenError",
         "PayloadIdentityCorruptError",
         "PayloadProvisioningError",
-        "PayloadRegistrationRace",
         "PayloadRootPopulatedError",
         "PayloadRootUnreadableError",
         "PayloadUnavailableError",
-        "PayloadUnderRemovalError",
     }
     assert not _waits(MissingPayloadError)
     others = (AuditIntegrityError, WriteLockHeldError, RetainedInputStoreAway)

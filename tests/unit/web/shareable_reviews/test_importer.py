@@ -439,8 +439,9 @@ def test_keyed_receipt_replays_only_for_exact_recipient_and_preserves_fresh_post
     assert _stored_session_ids(client, _CHRIS) == before
 
 
-def test_lost_acceptance_reply_recovers_after_grant_closure_without_source_bytes(
-    client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("expired", [False, True])
+def test_lost_acceptance_reply_recovers_without_source_bytes(
+    expired: bool, client: SyncASGITestClient, actor: _Actor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     shared = _tom_shares(client, actor)
     key = str(uuid4())
@@ -459,16 +460,35 @@ def test_lost_acceptance_reply_recovers_after_grant_closure_without_source_bytes
     with client.app.state.session_engine.connect() as conn:
         assert conn.scalar(select(shared_imports_table.c.status)) == "PREPARED"
     grant = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY).verify(shared.token).grant
-    client.app.state.share_grants.close(grant)
+    if expired:
+        from unittest.mock import Mock
+
+        from elspeth.core.payload_ledger import grants
+        from elspeth.web.shareable_reviews import signer
+
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = grant.expires_at
+        monkeypatch.setattr(grants, "read_landscape_decision_time", lambda conn: grant.expires_at)
+        monkeypatch.setattr(signer, "datetime", clock)
+        with pytest.raises(signer.InvalidToken, match="expired"):
+            client.app.state.share_token_signer.verify(shared.token)
+    else:
+        client.app.state.share_grants.close(grant)
     _share_path(client, grant.grant_hash).unlink()
     for blob in shared.blobs.values():
         _share_path(client, blob["content_hash"]).unlink()
+    from unittest.mock import AsyncMock
+
+    seed = AsyncMock(wraps=client.app.state.library_state_seeder)
+    monkeypatch.setattr(client.app.state, "library_state_seeder", seed)
     recovered = _import(client, actor, shared.token, key=key)
     assert recovered.status_code == 201, recovered.text
     assert {row["content_hash"] for row in _session_blobs(client, recovered.json()["session_id"])} == {
         blob["content_hash"] for blob in shared.blobs.values()
     }
     assert _import(client, actor, shared.token, key=key).json() == recovered.json()
+    seed.assert_awaited_once()
+    assert _stored_session_ids(client, _CHRIS) == before | {recovered.json()["session_id"]}
     assert _import(client, actor, shared.token).status_code == 401
 
 
@@ -516,12 +536,20 @@ def test_uncertain_acceptance_is_preserved_and_never_exposed_or_replaced(
         changed.setattr(HeldShare, "accept_import", fail_before_acceptance)
         with pytest.raises(RuntimeError, match="acceptance not reached"):
             _import(client, actor, shared.token, key=key)
+    assert _import(client, actor, shared.token, key=key).status_code == 409
+    assert _stored_session_ids(client, _CHRIS) == set()
+    with client.app.state.session_engine.connect() as conn:
+        row = conn.execute(select(shared_imports_table)).one()
+        assert row.status == "PREPARED" and row.snapshot is not None
+    grant = client.app.state.share_token_signer.verify(shared.token).grant
+    client.app.state.share_grants.close(grant)
     assert _import(client, actor, shared.token, key=key).status_code == 410
     assert _stored_session_ids(client, _CHRIS) == set()
     with client.app.state.session_engine.connect() as conn:
         row = conn.execute(select(shared_imports_table)).one()
         assert row.status == "DISCARDED" and row.snapshot is None and row.accepted_at is None
-    assert _import(client, actor, shared.token).status_code == 201
+    assert _import(client, actor, shared.token).status_code == 401
+    assert _import(client, actor, _tom_shares(client, actor).token).status_code == 201
 
 
 def test_import_copies_files_and_rebinds_every_binding(client: SyncASGITestClient, actor: _Actor) -> None:
@@ -699,7 +727,7 @@ def test_import_after_sharer_deletes_file_still_succeeds(client: SyncASGITestCli
     assert copies == {shared.blobs["a"]["content_hash"], shared.blobs["ref"]["content_hash"]}
 
 
-def test_import_survives_main_store_purge(client: SyncASGITestClient, actor: _Actor) -> None:
+def test_import_survives_parent_file_absence(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor)
     parent = client.app.state.settings.get_payload_store_path()
     for digest in (shared.payload_digest.removeprefix("sha256:"), *(blob["content_hash"] for blob in shared.blobs.values())):

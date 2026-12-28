@@ -340,14 +340,7 @@ class BarrierJournalRepository:
                     )
             blocked_rows = (
                 conn.execute(
-                    select(
-                        token_work_items_table.c.work_item_id,
-                        token_work_items_table.c.token_id,
-                        token_work_items_table.c.node_id,
-                        token_work_items_table.c.attempt,
-                        token_work_items_table.c.lease_owner,
-                        token_work_items_table.c.lease_expires_at,
-                    )
+                    select(token_work_items_table)
                     .where(*blocked_predicates)
                     .order_by(
                         token_work_items_table.c.ingest_sequence,
@@ -358,6 +351,7 @@ class BarrierJournalRepository:
                 .mappings()
                 .all()
             )
+            self._payloads.existing_on(conn, blocked_rows)
             blocked_by_token: dict[str, list[RowMapping]] = {}
             for row in blocked_rows:
                 blocked_by_token.setdefault(row["token_id"], []).append(row)

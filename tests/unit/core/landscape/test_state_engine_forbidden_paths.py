@@ -64,21 +64,15 @@ from elspeth.core.landscape.schema import (
     run_workers_table,
     token_work_items_table,
 )
-from elspeth.core.payload_ledger import executor
 from elspeth.core.payload_ledger.member import member_payload_store
-from elspeth.core.payload_ledger.retirement import retirement_page_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.landscape import expire_lease, leader_coordination_token, make_factory, make_landscape_db, register_test_node
+from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
+from tests.fixtures.payload_members import _writers
+from tests.fixtures.run_payload_admission import promoted, staged
 from tests.helpers.state_engine import StateEngineImage, capture_state_engine_image
 from tests.helpers.tree_gate import iter_gate_sources
-from tests.unit.core.payload_ledger import test_runtime as runtime_cases
-from tests.unit.core.payload_ledger.test_arbitration import purge
-from tests.unit.core.payload_ledger.test_executor import _approval, _policy
-from tests.unit.core.payload_ledger.test_member import _writers
-from tests.unit.core.payload_ledger.test_publication import _Writer
-from tests.unit.core.payload_ledger.test_retirement import _finish
-from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 from tests.unit.web.execution.test_service import _execute_lease
 from tests.unit.web.execution.test_service import _live_execute_lease as _live_execute_lease
 from tests.unit.web.execution.test_service import broadcaster as broadcaster
@@ -88,8 +82,6 @@ from tests.unit.web.execution.test_service import mock_session_service as mock_s
 from tests.unit.web.execution.test_service import mock_settings as mock_settings
 from tests.unit.web.execution.test_service import real_loop as real_loop
 from tests.unit.web.execution.test_service import service as service
-
-ledger_db = runtime_cases.ledger_db
 
 NOW = datetime(2026, 8, 12, 12, 0, tzinfo=UTC)
 RUN_ID = "forbidden-path-run"
@@ -722,28 +714,6 @@ def test_f10_released_leader_cannot_resume_payload_store(ledger_db: LandscapeDB,
     _assert_refusal_delta(before, capture_state_engine_image(ledger_db, run_id=token.run_id), verb="payload_resume")
 
 
-def test_f10_released_leader_cannot_retire_payload(ledger_db: LandscapeDB, tmp_path: Path) -> None:
-    stage = staged(ledger_db, tmp_path)
-    digest = stage.store.store(b"retirement candidate")
-    token = promoted(stage)
-    store = stage.activate(token=token)
-    binding = store.binding
-    cutoff = _finish(_Writer(ledger_db, binding, store.authority))  # Releases the original seat.
-    batch = executor._batch(ledger_db, binding, cutoff, "operator", _policy(), _approval(ledger_db, binding), None, None, None)
-    batch.seat = token
-    before = capture_state_engine_image(ledger_db, run_id=token.run_id)
-    with purge(ledger_db, binding) as scope:
-        batch.scope = scope
-        with scope.transaction() as conn:
-            (candidate,) = retirement_page_on(conn, binding, cutoff=cutoff)
-        assert candidate.sha256 == digest and candidate.holder.holder_id == token.run_id
-        # The outer purge loop defers on leadership loss. Exercise its fenced write directly.
-        with pytest.raises(RunLeadershipLostError) as raised:
-            batch._retire_member(candidate)
-        assert raised.value.verb == "retire_payload"
-    _assert_refusal_delta(before, capture_state_engine_image(ledger_db, run_id=token.run_id), verb="retire_payload")
-
-
 def test_f10_reclaimed_item_cannot_expand_token(harness: _Harness) -> None:
     row_id, token_id, work_item_id = _enqueue(harness, "expand", 0)
     member = harness.coordination_token.membership
@@ -864,7 +834,6 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "mark_response_lost",
         "payload_member",
         "payload_resume",
-        "retire_payload",
         "reconcile_source_completions_from_scheduler",
         "record_attempt_result",
         "record_preflight_results",
@@ -960,10 +929,6 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "payload_resume": (
             "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
             "test_f10_released_leader_cannot_resume_payload_store",
-        ),
-        "retire_payload": (
-            "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
-            "test_f10_released_leader_cannot_retire_payload",
         ),
         "web_admission_refusal_reconciliation": (
             "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
@@ -1341,7 +1306,6 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         source_entry_points = {
             "payload_member": ("src/elspeth/core/payload_ledger/member.py", "member_payload_store"),
             "payload_resume": ("src/elspeth/core/payload_ledger/runtime.py", "resume"),
-            "retire_payload": ("src/elspeth/core/payload_ledger/executor.py", "_retire_member"),
             "web_admission_refusal_reconciliation": (
                 "src/elspeth/web/execution/service.py",
                 "_settle_admission_refusal",

@@ -119,7 +119,12 @@ def _orchestrator(db: LandscapeDB) -> Orchestrator:
 
 
 def _begin_run_with_leader(
-    db: LandscapeDB, *, run_id: str = RUN_ID, config_hash: str = _SENTINEL_HASH, policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY
+    db: LandscapeDB,
+    *,
+    run_id: str = RUN_ID,
+    config_hash: str = _SENTINEL_HASH,
+    policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY,
+    mode: RunMode = RunMode.LIVE,
 ) -> str:
     """Seed a RUNNING run via raw INSERT whose seat is live for WINDOW seconds of database time.
 
@@ -133,6 +138,8 @@ def _begin_run_with_leader(
         conn.execute(
             insert(runs_table).values(
                 run_id=run_id,
+                run_mode=mode.value,
+                replay_from_run_id=None if mode is RunMode.LIVE else "source",
                 started_at=NOW,
                 config_hash=config_hash,
                 settings_json="{}",
@@ -397,9 +404,7 @@ class TestJoinAdmissionRefusals:
     def test_nonlive_run_is_single_worker(self, mode: RunMode) -> None:
         db = make_landscape_db()
         _begin_run_with_leader(db, run_id="source")
-        _begin_run_with_leader(db)
-        with db.write_connection() as conn:
-            conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(run_mode=mode.value, replay_from_run_id="source"))
+        _begin_run_with_leader(db, mode=mode)
 
         with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(JoinRefusedError, match="single worker"):
             _orchestrator(db).join_run(RUN_ID, make_worker_settings(), **_JOIN_INPUTS)
@@ -417,6 +422,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="completed",
@@ -453,6 +459,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="failed",
@@ -534,6 +541,7 @@ class TestJoinAdmissionRefusals:
                     started_at=NOW,
                     config_hash=_SENTINEL_HASH,
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     status="running",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from time import monotonic
 
 import pytest
 from sqlalchemy import Column, MetaData, String, Table, event, select
@@ -12,25 +11,18 @@ from sqlalchemy import Column, MetaData, String, Table, event, select
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.payload_identity import PayloadAttemptError
 from elspeth.contracts.payload_store import PayloadNotFoundError
-from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape import journal as journal_module
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.journal_payloads import JournalHold
-from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import calls_table, sidecar_journal_outbox_table
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger.admission import admit_run_on
-from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
-from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.arbitration import NestedAcquisitionError
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_coordination_token, register_test_node
 from tests.fixtures.run_payload_admission import active_run_payload
-from tests.unit.core.payload_ledger.test_admission import _PERMIT, _RUN, _header, _reserve, _seat
-from tests.unit.core.payload_ledger.test_store import _store
+from tests.helpers.payload_writes import owner_uses
 
 
 def _open_journal(tmp_path: Path, *, strict: bool, root: str = "journal-root") -> LandscapeDB:
@@ -160,9 +152,9 @@ def test_alternate_identity_precedes_available_main_bytes(tmp_path: Path, strict
 
 
 def test_same_root_supplied_bytes_must_match_the_exact_ref(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    reader = FilesystemPayloadStore(tmp_path / "journal-root")
-    ref = reader.store(b"body")
     with _open_journal(tmp_path, strict=False) as db:
+        reader = active_run_payload(db, tmp_path / "journal-root", "run")
+        ref = reader.store(b"body")
         journal = db.journal
         assert journal is not None
 
@@ -215,71 +207,31 @@ def test_nested_preparation_refuses_before_reader_or_checkout(tmp_path: Path, mo
         db.close()
 
 
-def test_journal_uses_the_exact_held_member_without_opening_the_unheld_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    with _open_journal(tmp_path, strict=True, root="payload") as db:
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_same_root_rechecks_registered_fields(tmp_path: Path, corrupt: bool) -> None:
+    with _open_journal(tmp_path, strict=True) as db:
+        source = active_run_payload(db, tmp_path / "journal-root", "run")
+        ref = source.store(b"body")
+        before = owner_uses(db, "RUN", "run")
         journal = db.journal
         assert journal is not None
-        store = _store(db, tmp_path)
-        sealed = store.acquire(b"held", deadline=monotonic() + 10)
-        hold = JournalHold(store, sealed)
-        second = store.acquire(b"another", deadline=monotonic() + 10)
-
-        def unexpected(*args: object, **kwargs: object) -> None:
-            raise AssertionError("unheld read attempted")
-
-        monkeypatch.setattr(FilesystemPayloadStore, "retrieve_bounded", unexpected)
-        with pytest.raises(PayloadAttemptError, match="not a member"):
-            journal.prepare_call(request_ref=second.members[0].sha256, response_ref=None, hold=hold)
-        prepared = journal.prepare_call(request_ref=sealed.members[0].sha256, response_ref=None, hold=hold)
-        assert prepared is not None and prepared.request is not None
-        assert prepared.request.resolve(strict=True) == ("held", None)
-
-
-def test_call_writer_requires_a_hold_from_the_call_run(tmp_path: Path) -> None:
-    with _open_journal(tmp_path, strict=True, root="payload") as db:
-        reservation = _reserve(db, tmp_path, permit=_PERMIT)
-        coordinator = RunCoordinationRepository(db.engine)
-        with db.write_connection() as conn, admit_run_on(conn, run_id=_RUN, admission=reservation, permit=_PERMIT) as result:
-            _header(conn, result)
-            token = _seat(conn, coordinator)
-        store = RunPayloadStore.resume(db, binding=reservation.binding, token=token, prepared_permit=_PERMIT)
-        hold = store.journal_hold(refs=(), supplied=(b'{"answer":2}',))
-        factory = RecorderFactory(db, payload_store=store)
-        node = factory.data_flow.register_node(
-            plugin_name="csv",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=SchemaConfig.from_dict({"mode": "observed"}),
-            coordination_token=token,
-        )
-        op = factory.execution.begin_operation(node.node_id, "source_load", coordination_token=token)
-        ref = hold.sealed.members[0].sha256
-        factory.execution.calls.record_operation_call(
-            op.operation_id,
-            CallType.HTTP,
-            CallStatus.SUCCESS,
-            request_data=RawCallPayload({"answer": 2}),
-            request_ref=ref,
-            coordination_token=token,
-            journal_hold=hold,
-        )
-        rows = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_bytes().splitlines()]
-        assert [row["request_payload"] for row in rows if "request_ref" in row] == ['{"answer":2}']
-        other_factory = RecorderFactory(db, payload_store=active_run_payload(db, tmp_path / "payload", "run"))
-        other = _operation(other_factory)
-        with pytest.raises(AuditIntegrityError, match="call run"):
-            other_factory.execution.calls.record_operation_call(
-                other,
-                CallType.HTTP,
-                CallStatus.SUCCESS,
-                request_data=RawCallPayload({"answer": 2}),
-                request_ref=ref,
-                coordination_token=leader_coordination_token(other_factory, "run"),
-                journal_hold=hold,
-            )
-        with db.engine.connect() as conn:
-            assert conn.scalars(select(calls_table.c.operation_id)).all() == [op.operation_id]
+        prepared = journal.prepare_call(request_ref=ref, response_ref=None, source=source)
+        assert prepared and prepared.request and prepared.request.resolve(strict=True) == ("body", None)
+        path = source.binding.root / ref[:2] / ref
+        if corrupt:
+            path.write_bytes(b"changed")
+        else:
+            path.unlink()
+        with pytest.raises(AuditIntegrityError, match="integrity" if corrupt else "missing|absent|unavailable"):
+            checked = journal.prepare_call(request_ref=ref, response_ref=None, source=source)
+            assert checked and checked.request
+            checked.request.resolve(strict=True)
+        assert owner_uses(db, "RUN", "run") == before
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'other.db'}") as other:
+            foreign = active_run_payload(other, tmp_path / "other", "run")
+            assert foreign.store(b"body") == ref
+            with pytest.raises(AuditIntegrityError, match="different Landscape"):
+                journal.prepare_call(request_ref=ref, response_ref=None, source=foreign)
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
@@ -302,7 +254,9 @@ def test_failed_alternate_second_write_keeps_first_committed_call(tmp_path: Path
             )
         assert isinstance(caught.value.__cause__, AuditIntegrityError if corrupt else PayloadNotFoundError)
         with db.engine.connect() as conn:
-            assert conn.execute(select(calls_table.c.call_id, calls_table.c.request_ref)).all() == [(f"call_{operation_id}_0", None)]
+            assert conn.execute(select(calls_table.c.call_id, calls_table.c.request_ref)).tuples().all() == [
+                (f"call_{operation_id}_0", None)
+            ]
         rows = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_bytes().splitlines()]
         assert [row["request_ref"] for row in rows if "request_ref" in row] == [None]
 

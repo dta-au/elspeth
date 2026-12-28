@@ -25,9 +25,8 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
     node_states_table,
-    payload_associations_table,
-    payload_audit_events_table,
-    payload_publications_table,
+    payload_refusals_table,
+    payload_uses_table,
     run_coordination_table,
     runs_table,
     sink_effects_table,
@@ -35,11 +34,11 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     transform_errors_table,
 )
-from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
 from elspeth.plugins.infrastructure.manager import PluginManager
 from tests.fixtures.landscape import expire_leader_seat, expire_lease, expire_sink_effect_lease
+from tests.fixtures.run_payload_admission import active_run_payload, finish_run
 
 OBSERVED = {"schema": {"mode": "observed"}}
 
@@ -121,20 +120,27 @@ class PayloadPipeline:
         return LandscapeDB.from_url(self.config["landscape"]["url"])
 
     def register(self, content: bytes) -> str:
-        """Store bytes under another owner, which keeps them alive but gives a run no hold."""
+        """Seed committed membership without making the seed the pipeline under observation."""
         with closing(self.database()) as db:
-            return RunPayloadContext.stage(db, root=self.root / "payloads", run_id=f"seed-{uuid4().hex}").store.store(content)
+            store = active_run_payload(db, self.root / "payloads", f"seed-{uuid4().hex}")
+            digest = store.store(content)
+            finish_run(store)
+            return digest
 
-    def lose_refusals(self) -> int:
-        """Damage the audit record: remove the recorded decisions, and leave the schema as it was."""
-        name = "trg_payload_audit_events_delete"
+    def lose_refusal(self, decision_key: str) -> None:
+        """Delete exactly one saved decision in an isolated SQLite or PostgreSQL database."""
+        run_id = self.run_id()
+        table = payload_refusals_table
+        name = "trg_payload_refusals_delete"
         with closing(self.database()) as db, db.write_connection() as conn:
-            trigger = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).scalar_one()
-            conn.exec_driver_sql(f"DROP TRIGGER {name}")
-            events = payload_audit_events_table
-            lost = conn.execute(events.delete().where(events.c.operation_id.startswith("refuse:"))).rowcount
-            conn.exec_driver_sql(trigger)
-        return lost
+            if conn.dialect.name == "sqlite":
+                restore = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", (name,)).scalar_one()
+                conn.exec_driver_sql(f"DROP TRIGGER {name}")
+            else:
+                conn.exec_driver_sql(f"ALTER TABLE payload_refusals DISABLE TRIGGER {name}")
+                restore = f"ALTER TABLE payload_refusals ENABLE TRIGGER {name}"
+            assert conn.execute(table.delete().where(table.c.run_id == run_id, table.c.decision_key == decision_key)).rowcount == 1
+            conn.exec_driver_sql(restore)
 
     def run(self) -> Result:
         return CliRunner().invoke(app, ["--no-dotenv", "run", "-s", str(self.settings), "--execute"])
@@ -186,11 +192,17 @@ class PayloadPipeline:
     def run_id(self) -> str:
         """The latest pipeline run."""
         with closing(self.database()) as db, db.read_only_connection() as conn:
-            return str(conn.scalar(select(runs_table.c.run_id).order_by(runs_table.c.started_at.desc()).limit(1)))
+            run = runs_table.c
+            return str(
+                conn.execute(
+                    select(run.run_id).where(~run.run_id.startswith("seed-")).order_by(run.started_at.desc()).limit(1)
+                ).scalar_one()
+            )
 
     def status(self) -> str:
+        run_id = self.run_id()
         with closing(self.database()) as db, db.read_only_connection() as conn:
-            return str(conn.scalar(select(runs_table.c.status).where(runs_table.c.run_id == self.run_id())))
+            return str(conn.scalar(select(runs_table.c.status).where(runs_table.c.run_id == run_id)))
 
     def rows(self, sink: str = "out") -> list[dict[str, Any]]:
         path = self.root / f"{sink}.jsonl"
@@ -199,34 +211,34 @@ class PayloadPipeline:
     def outcomes(self) -> list[tuple[str, str, str | None]]:
         """Every completed token outcome, without the identities that differ between runs."""
         t = token_outcomes_table.c
+        run_id = self.run_id()
         with closing(self.database()) as db, db.read_only_connection() as conn:
-            rows = conn.execute(select(t.outcome, t.path, t.sink_name).where(t.run_id == self.run_id(), t.completed == 1))
+            rows = conn.execute(select(t.outcome, t.path, t.sink_name).where(t.run_id == run_id, t.completed == 1))
             return sorted((row.outcome, row.path, row.sink_name or "") for row in rows)
 
     def errors(self) -> list[dict[str, Any]]:
         t = transform_errors_table.c
+        run_id = self.run_id()
         with closing(self.database()) as db, db.read_only_connection() as conn:
-            found = conn.scalars(select(t.error_details_json).where(t.run_id == self.run_id()).order_by(t.created_at)).all()
+            found = conn.scalars(select(t.error_details_json).where(t.run_id == run_id).order_by(t.created_at)).all()
         return [json.loads(details) for details in found]
 
     def refusals(self) -> list[dict[str, Any]]:
-        """The recorded decisions that kept a reference out of a published row."""
+        """Return each row or step decision with its original coordinates."""
+        table = payload_refusals_table
+        run_id = self.run_id()
         with closing(self.database()) as db, db.read_only_connection() as conn:
-            found = conn.scalars(select(payload_audit_events_table.c.evidence_json).order_by(payload_audit_events_table.c.event_id)).all()
-        evidence = [json.loads(item) for item in found if item is not None]
-        return [item for item in evidence if "references" in item and item["run_id"] == self.run_id()]
+            rows = conn.execute(select(table).where(table.c.run_id == run_id).order_by(table.c.decision_key))
+            return [dict(row._mapping) | {"evidence": json.loads(row.evidence_json)} for row in rows]
 
-    def associated(self, digest: str) -> int:
-        """How many of the run's row, token and work item publications protect a digest."""
-        a, p = payload_associations_table.c, payload_publications_table.c
+    def uses(self) -> set[tuple[str, str, str, str, str, str]]:
+        table = payload_uses_table
+        run_id = self.run_id()
         with closing(self.database()) as db, db.read_only_connection() as conn:
-            found = conn.execute(
-                select(p.owner_table)
-                .join_from(payload_associations_table, payload_publications_table, a.publication_id == p.publication_id)
-                .where(p.holder_id == self.run_id(), a.sha256 == digest, p.owner_table.in_(("rows", "tokens", "token_work_items")))
-            ).all()
-        return len(found)
+            rows = conn.execute(select(table).where(table.c.owner_kind == "RUN", table.c.owner_id == run_id))
+            return {(r.namespace, r.owner_kind, r.owner_id, r.purpose, r.site, r.digest) for r in rows}
 
     def states(self) -> int:
+        run_id = self.run_id()
         with closing(self.database()) as db, db.read_only_connection() as conn:
-            return len(conn.execute(select(node_states_table.c.state_id).where(node_states_table.c.run_id == self.run_id())).all())
+            return len(conn.execute(select(node_states_table.c.state_id).where(node_states_table.c.run_id == run_id)).all())

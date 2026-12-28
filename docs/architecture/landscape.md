@@ -16,14 +16,17 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 56 and Sessions epoch 85. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 56 adds the state
-`cut_short` to `run_sources.lifecycle_state`: the source stopped before the end
-of its input, and `cut_short_error_id` names the validation error that says why. It replaces `loaded`, which no run recorded. Epoch 55 lets the
-end of a payload pin and of a run's reservation move later while its owner makes
-progress. It also adds `node_states.claim_first_attempt`: the attempt at which
-the claim that made this one began. Replay and verify repeat the attempts of the
-last claim at a node. Epoch 54 links each failed row
+requires Landscape epoch 57 and Sessions epoch 85. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 57 records each run's
+payload mode. Runs with a payload store also record the namespace and
+input roles. Provision both databases and the payload folder together.
+Earlier epoch-85 Sessions stores have a different `shared_imports` layout.
+
+Epoch 56 added `cut_short` to `run_sources.lifecycle_state` for a source
+that stopped before the end of its input. `cut_short_error_id` names the
+validation error that says why. Epoch 55 added `node_states.claim_first_attempt`
+to identify the first attempt of a claim. Replay and verify repeat the
+attempts of the last claim at a node. Epoch 54 links each failed row
 awaiting sink delivery to the decision that routed it there. Recovery checks
 that decision against the original scheduler event before claiming the row.
 Epoch 53 introduced the payload ledger and bound a payload store to its
@@ -60,8 +63,7 @@ Important consequences:
   `path`.
 - External calls have exactly one parent: either a node state or a source/sink
   operation.
-- Hashes and payload references must survive retention and payload deletion
-  boundaries.
+- Landscape retains the recorded hash and reference when a file is missing.
 - Per-source schema contracts and per-source lifecycle state (ADR-025) live
   in `run_sources`. The singular run-level `contract_json` writer has been
   removed; resume of a run with no `run_sources` rows raises
@@ -103,7 +105,7 @@ Important consequences:
 | `exporter.py` | Audit export assembly. |
 | `formatters.py` | Human-facing lineage formatting. |
 | `reproducibility.py` | Reproducibility grade calculation. |
-| `row_data.py` | Source-row payload retrieval helpers. |
+| `query_repository.py` and `execution/calls.py` | Row and call readers report `missing` when a referenced file is absent. |
 | `auth_audit_repository.py` | Web/auth audit records. |
 
 There is no longer a monolithic `core/landscape/recorder.py` file. Older docs
@@ -245,13 +247,13 @@ has no live-file fallback. Snapshot eligibility does not override checkpoint,
 graph, coordination, or external-effect admission. See the
 [resume runbook](../runbooks/resume-failed-run.md) for supported sources and limits.
 
-[Managed purge](../runbooks/database-maintenance.md#payload-retention)
-retires eligible associations in the registered Landscape parent store.
-The ledger records the run mark before physical removal. Active and interrupted
-runs retain protection, so identical bytes can outlive a retired association.
-Once marked, a run cannot resume, supply payloads for replay or verification,
-or restart its audit export. Landscape retains hashes and lineage. Unfinished
-cleanup keeps its original cutoff across invocations.
+The payload ledger binds the store and its namespaces in
+`payload_store_identity` and `payload_namespaces`. Review grants and
+import decisions use `payload_grants` and `payload_imports`.
+`payload_uses` distinguishes registered content, files supplied by a Web
+user and review snapshots. A file on disk or a supply record alone does
+not establish registration. `payload_refusals` records which row and step
+could not use a reference. See [payload storage](../runbooks/database-maintenance.md#payload-retention).
 
 ### Replay, verification, and portable export
 

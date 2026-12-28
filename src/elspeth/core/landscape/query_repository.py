@@ -61,6 +61,11 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.files import MissingPayloadError
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+from elspeth.core.payload_ledger.row_references import require_direct_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import site_prefix
 
 logger = structlog.get_logger(__name__)
 
@@ -194,24 +199,13 @@ class QueryRepository:
             rows.extend(self._row_loader.load(row) for row in self._ops.execute_fetchall(query))
         return rows
 
-    def _retrieve_and_parse_payload(self, row_id: str, source_data_ref: str) -> dict[str, object]:
-        """Retrieve and parse a payload, returning the validated dict.
-
-        Shared by get_row_data() and explain_row() to eliminate duplication
-        of retrieval + JSON parse + dict validation + error wrapping.
-
-        Args:
-            row_id: Row ID (for error context)
-            source_data_ref: Payload store reference key
-
-        Returns:
-            Parsed dict from the payload store
-
-        Raises:
-            PayloadNotFoundError: Payload was purged by retention policy (caller decides handling)
-            AuditIntegrityError: Payload is corrupt, fails integrity check,
-                or cannot be retrieved due to infrastructure failure
-        """
+    def _retrieve_and_parse_payload(self, row: Row, source_data_ref: str) -> dict[str, object]:
+        """Authenticate the row's own reference before loading a source payload."""
+        row_id = row.row_id
+        if isinstance(self._payload_store, RunPayloadStore | DiagnosticPayloadStore):
+            prefix = site_prefix(run_id=row.run_id, table="rows", durable_key=row_id)
+            with self._payload_store.db.read_only_connection() as conn:
+                require_direct_on(conn, self._payload_store, prefix, "source_data_ref", source_data_ref, owner_id=row.run_id)
         if self._payload_store is None:
             raise ValueError("Cannot retrieve payload: payload store not configured")
 
@@ -221,6 +215,8 @@ class QueryRepository:
         # execution_repository.get_call_response_data().
         try:
             payload_bytes = self._payload_store.retrieve(source_data_ref)
+        except MissingPayloadError as exc:
+            raise PayloadNotFoundError(source_data_ref) from exc
         except PayloadIntegrityError as e:
             raise AuditIntegrityError(f"Payload integrity check failed for row {row_id} (ref={source_data_ref}): {e}") from e
         except OSError as e:
@@ -240,6 +236,12 @@ class QueryRepository:
 
         match decoded_data:
             case dict() as data:
+                if (
+                    isinstance(self._payload_store, RunPayloadStore | DiagnosticPayloadStore)
+                    and set(data) != {"_repr"}
+                    and row.source_data_hash != source_data_ref
+                ):
+                    raise AuditIntegrityError("Source row hash differs from its registered payload")
                 return data
             case _:
                 actual_type = type(decoded_data).__name__
@@ -247,32 +249,12 @@ class QueryRepository:
                     f"Corrupt payload for row {row_id} (ref={source_data_ref}): expected JSON object, got {actual_type}"
                 )
 
-    def _load_payload_if_present(self, row_id: str, source_data_ref: str) -> tuple[dict[str, Any] | None, bool]:
-        """Load a payload, recording absence when it was purged by retention.
-
-        Returns ``(data, True)`` when the payload is present, or ``(None, False)``
-        when the payload store reports it was purged (``PayloadNotFoundError`` —
-        a documented retention outcome, not an error). The absence is recorded
-        explicitly in the returned tuple rather than swallowed; corruption and
-        infrastructure failures continue to propagate as ``AuditIntegrityError``
-        from ``_retrieve_and_parse_payload``.
-
-        Args:
-            row_id: Row ID (for error context)
-            source_data_ref: Payload store reference key
-
-        Returns:
-            ``(parsed_payload, payload_available)`` — ``payload_available`` is
-            ``False`` exactly when the payload was purged.
-
-        Raises:
-            AuditIntegrityError: Payload is corrupt, fails integrity check,
-                or cannot be retrieved due to infrastructure failure
-        """
+    def _load_payload_if_present(self, row: Row, source_data_ref: str) -> tuple[dict[str, Any] | None, bool]:
+        """Return the source payload and its availability for explanation."""
         try:
-            return self._retrieve_and_parse_payload(row_id, source_data_ref), True
+            return self._retrieve_and_parse_payload(row, source_data_ref), True
         except PayloadNotFoundError as exc:
-            logger.debug("Payload purged, continuing without source data", content_hash=exc.content_hash)
+            logger.debug("Payload missing, continuing without source data", content_hash=exc.content_hash)
             return None, False
 
     def get_row_data(self, row_id: str) -> RowDataResult:
@@ -298,7 +280,7 @@ class QueryRepository:
             return RowDataResult(state=RowDataState.STORE_NOT_CONFIGURED, data=None)
 
         try:
-            data = self._retrieve_and_parse_payload(row_id, row.source_data_ref)
+            data = self._retrieve_and_parse_payload(row, row.source_data_ref)
             # Detect repr-fallback sentinel: quarantined data that couldn't be
             # canonically serialized is stored as {"_repr": repr(data)}.
             # Callers must know this is a lossy snapshot, not the real payload.
@@ -306,8 +288,8 @@ class QueryRepository:
                 return RowDataResult(state=RowDataState.REPR_FALLBACK, data=data)
             return RowDataResult(state=RowDataState.AVAILABLE, data=data)
         except PayloadNotFoundError as exc:
-            logger.debug("Payload purged, returning PURGED state", content_hash=exc.content_hash)
-            return RowDataResult(state=RowDataState.PURGED, data=None)
+            logger.debug("Payload missing, returning MISSING state", content_hash=exc.content_hash)
+            return RowDataResult(state=RowDataState.MISSING, data=None)
 
     def _load_lineage_paths(self, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
         """Batch-load lineage paths from token_lineage_frames, keyed by token_id.
@@ -936,11 +918,7 @@ class QueryRepository:
     # === Explain Methods (Graceful Degradation) ===
 
     def explain_row(self, run_id: str, row_id: str) -> RowLineage | None:
-        """Get lineage for a row, gracefully handling purged payloads.
-
-        This method returns row lineage information even when the actual
-        payload data has been purged by retention policies. The hash is
-        always preserved, ensuring audit integrity can be verified.
+        """Get lineage with the recorded hash even when the payload file is missing.
 
         Args:
             run_id: Run this row belongs to
@@ -963,13 +941,11 @@ class QueryRepository:
         if row.run_id != run_id:
             raise AuditIntegrityError(f"Row {row_id} belongs to run {row.run_id}, not {run_id}")
 
-        # Try to load payload — purged payloads (retention) are recorded as
-        # absence (source_data=None, payload_available=False), not an error.
         source_data: dict[str, Any] | None = None
         payload_available = False
 
         if row.source_data_ref is not None and self._payload_store is not None:
-            source_data, payload_available = self._load_payload_if_present(row_id, row.source_data_ref)
+            source_data, payload_available = self._load_payload_if_present(row, row.source_data_ref)
 
         return RowLineage(
             row_id=row.row_id,

@@ -51,8 +51,7 @@ from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import payload_grants_table, payload_pins_table
+from elspeth.core.landscape.schema import payload_grants_table, payload_uses_table
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root
 from elspeth.web.audit_readiness.models import AuditReadinessSnapshot, ReadinessRow
 from elspeth.web.coordination import repository as coordination_repository
@@ -670,7 +669,7 @@ async def test_mark_ready_for_review_happy_path(
     payload = signer.verify(response.token)
     assert payload.session_id == session_record.id
     assert payload.payload_digest == response.payload_digest
-    assert payload.grant.holder.holder_id == rows[0].id
+    assert payload.grant.grant_id == rows[0].id
     assert payload.grant.namespace == "shares"
     assert payload.grant.scope == "inspect"
     assert payload.grant.expires_at == response.expires_at
@@ -1725,7 +1724,7 @@ def _signed_snapshot(store: ReviewStore, signer: ShareTokenSigner, blob: dict[st
     )
     return signer.sign(
         ShareTokenPayload(
-            version=2,
+            version=3,
             grant=grant,
             session_id=session_id,
             state_id=state_id,
@@ -3437,7 +3436,7 @@ async def test_interrupted_grant_keeps_audit_attempt_and_refuses_issuance_and_re
     assert len(attempts) == 2
     assert {attempt.payload_digest for attempt in attempts} == {earlier.payload_digest}
     with payload_store.db.read_only_connection() as conn:
-        assert conn.execute(select(payload_grants_table.c.holder_id)).scalar_one() == signer.verify(earlier.token).grant.holder.holder_id
+        assert conn.execute(select(payload_grants_table.c.grant_id)).scalar_one() == signer.verify(earlier.token).grant.grant_id
     with pytest.raises(CompositionNotRunnableError) as refused:
         await service.get_shareable_link(session_id=session_record.id, user_id=session_record.user_id)
     assert refused.value.reason == "not_marked_ready"
@@ -3617,7 +3616,6 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
     session_operation_context: SessionOperationContext,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.core.landscape.schema import payload_holders_table, payload_obligations_table
 
     service, *_ = _build_service(
         engine=session_engine_with_row,
@@ -3635,18 +3633,16 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
         grant = payload.grant
         with payload_store.db.read_only_connection() as conn:
             row = conn.execute(select(payload_grants_table)).one()
-            assert (row.namespace, row.holder_id, row.generation, row.scope, row.grant_hash) == (
+            assert (row.namespace, row.grant_id, row.scope, row.grant_hash) == (
                 grant.namespace,
-                grant.holder.holder_id,
-                grant.holder.generation,
+                grant.grant_id,
                 grant.scope,
                 grant.grant_hash,
             )
             assert row.closed_at is None
             assert row.expires_at.replace(tzinfo=UTC) == grant.expires_at
-            assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == "ACTIVE"
-            assert conn.execute(select(payload_obligations_table.c.sha256)).scalar_one() == grant.grant_hash
-            assert payload_store.path(grant.grant_hash).is_file()
+            assert conn.execute(select(payload_uses_table)).one() == ("shares", "GRANT", grant.grant_id, "SNAPSHOT", "", grant.grant_hash)
+            assert hashlib.sha256(payload_store.read(grant.grant_hash)).hexdigest() == grant.grant_hash
         signed.append(grant)
         return original(payload)
 
@@ -3660,11 +3656,9 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
     payload = signer.verify(marked.token)
     assert signed == [payload.grant]
     grant = payload.grant
-    with payload_store.db.read_only_connection() as conn:
-        assert conn.scalar(select(payload_pins_table.c.pin_id)) is None
+    assert payload.version == 3
     for wrong in (
-        replace(grant, holder=replace(grant.holder, generation=grant.holder.generation + 1)),
-        replace(grant, holder=replace(grant.holder, holder_id=str(uuid4()))),
+        replace(grant, grant_id=str(uuid4())),
         replace(grant, scope="import"),
         replace(grant, expires_at=grant.expires_at + timedelta(days=1)),
     ):
@@ -3674,14 +3668,9 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
     async with service.hold_snapshot(token=marked.token) as (_, parsed, held):
         assert held.grant == grant
         assert parsed.snapshot_bytes == payload_store.read(grant.grant_hash)
-        with payload_store.db.read_only_connection() as conn:
-            pin = conn.execute(select(payload_pins_table)).one()
-            assert pin.pin_id == held.pin_id and pin.released_at is None
-            # Each use starts the five minutes again, so they count from the present time and not from the issue.
-            assert pin.issued_at < pin.expires_at
-            assert pin.expires_at.replace(tzinfo=UTC) <= read_landscape_decision_time(conn) + timedelta(minutes=5)
-    with payload_store.db.read_only_connection() as conn:
-        assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is not None
+        assert held.expires_at == payload.expires_at == grant.expires_at
+        assert held.file_sha256s == ()
+        held.require_live()
     service.grants.close(grant)
     with pytest.raises(InvalidToken):
         await service.resolve_token(token=marked.token)
@@ -3692,9 +3681,15 @@ async def test_exact_grant_is_active_before_signing_and_readers_require_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("defect", ["missing", "surplus", "scope", "user"])
+@pytest.mark.parametrize("defect", ["missing", "surplus", "scope", "author", "user"])
 async def test_snapshot_and_exact_grant_dependencies_must_agree(
-    payload_store: ReviewStore, session_engine_with_row, session_record, state_record, signer, defect: str
+    payload_store: ReviewStore,
+    session_engine_with_row,
+    session_record,
+    state_record,
+    signer,
+    defect: str,
+    session_operation_context: SessionOperationContext,
 ) -> None:
     service, *_ = _build_service(
         engine=session_engine_with_row,
@@ -3705,18 +3700,34 @@ async def test_snapshot_and_exact_grant_dependencies_must_agree(
         validation=_ok_validation(),
         readiness=_readiness_snapshot(session_record.id),
     )
-    blob = _v2_blob(files=[_file_entry()] if defect == "missing" else [], created_by_user_id=5 if defect == "user" else "alice")
+    author = "different" if defect == "author" else session_record.user_id
+    blob = _v2_blob(
+        files=[_file_entry()] if defect == "missing" else [],
+        created_by_user_id=5 if defect == "user" else author,
+    )
+    raw = canonical_json(blob).encode()
     now = datetime.now(UTC)
+    end = now + timedelta(days=1)
+    event_id = SQLiteLocalSessionOperationAuthority(session_engine_with_row).mutate(
+        session_operation_context,
+        lambda transaction: transaction.composer_completion.mark_ready_for_review(
+            composition_state_id=state_record.id,
+            actor=session_record.user_id,
+            created_at=now,
+            payload_digest=f"sha256:{hashlib.sha256(raw).hexdigest()}",
+            expires_at=end,
+        ),
+    )
     grant = payload_store.grants.create(
-        grant_id=str(uuid4()),
+        grant_id=str(event_id),
         scope="inspect" if defect == "scope" else "import",
-        expires_at=now + timedelta(days=1),
-        snapshot=canonical_json(blob).encode(),
+        expires_at=end,
+        snapshot=raw,
         files=(b"extra",) if defect == "surplus" else (),
     )
     token = signer.sign(
         ShareTokenPayload(
-            version=2,
+            version=3,
             grant=grant,
             session_id=session_record.id,
             state_id=state_record.id,
@@ -3724,11 +3735,14 @@ async def test_snapshot_and_exact_grant_dependencies_must_agree(
             expires_at=grant.expires_at,
             nonce_hex="ab" * 16,
             payload_digest=f"sha256:{grant.grant_hash}",
-            created_by_user_id="alice",
+            created_by_user_id=session_record.user_id,
         )
     )
     with pytest.raises(InvalidToken, match="snapshot does not match grant"):
         async with service.hold_snapshot(token=token):
             pytest.fail("unexpected snapshot for inconsistent grant roles")
+    with pytest.raises(CompositionNotRunnableError) as refused:
+        await service.get_shareable_link(session_id=session_record.id, user_id=session_record.user_id)
+    assert refused.value.reason == "not_marked_ready"
     with payload_store.db.read_only_connection() as conn:
-        assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is not None
+        assert conn.execute(select(payload_grants_table.c.closed_at)).scalar_one() is None

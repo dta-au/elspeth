@@ -92,16 +92,18 @@ def test_operation_call_refuses_untyped_token_usage_before_persisting(setup: Rec
     assert valid.call_index == 0
 
 
-def test_request_archive_reports_retention_purge_without_inventing_data() -> None:
+def test_request_archive_reports_missing_file_without_inventing_data() -> None:
     store = MockPayloadStore()
     setup = make_recorder_with_run(payload_store=store)
     try:
         call = _operation_call(setup)
-        assert call.request_ref is not None
-        assert store.delete(call.request_ref)
-        result = setup.execution.get_call_request_data(call.call_id)
-        assert result.state is CallDataState.PURGED
-        assert result.data is None
+        for ref, read in (
+            (call.request_ref, setup.execution.get_call_request_data),
+            (call.response_ref, setup.execution.get_call_response_data),
+        ):
+            assert ref is not None and store.delete(ref)
+            result = read(call.call_id)
+            assert result.state is CallDataState.MISSING and result.data is None
     finally:
         setup.db.close()
 
@@ -125,22 +127,32 @@ def test_request_archive_retrieval_failure_is_audit_corruption(failure: Exceptio
 
 
 @pytest.mark.parametrize(
-    ("replacement", "message"),
+    ("replacement", "consistent", "message"),
     [
-        pytest.param(b"\xff", "Corrupt call request", id="invalid-utf8"),
-        pytest.param(b"{broken", "Corrupt call request", id="invalid-json"),
-        pytest.param(b"[1, 2]", "not a JSON object", id="array"),
-        pytest.param(b'{"url":"https://example.test/tampered"}', "hash mismatch", id="different-object"),
+        pytest.param(b"\xff", True, "Corrupt call request", id="invalid-utf8"),
+        pytest.param(b"{broken", True, "Corrupt call request", id="invalid-json"),
+        pytest.param(b"[1, 2]", True, "not a JSON object", id="array"),
+        pytest.param(b'{"url":"https://example.test/tampered"}', False, "request ref differs from its hash", id="different-object"),
     ],
 )
-def test_request_archive_rejects_valid_store_objects_that_do_not_match_call_evidence(replacement: bytes, message: str) -> None:
+def test_request_archive_rejects_valid_store_objects_that_do_not_match_call_evidence(
+    replacement: bytes, consistent: bool, message: str
+) -> None:
     store = MockPayloadStore()
     setup = make_recorder_with_run(payload_store=store)
     try:
         call = _operation_call(setup)
         replacement_ref = store.store(replacement)
         with setup.db.engine.begin() as connection:
-            connection.execute(calls_table.update().where(calls_table.c.call_id == call.call_id).values(request_ref=replacement_ref))
+            expected_hash = replacement_ref if consistent else call.request_hash
+            assert (
+                connection.execute(
+                    calls_table.update()
+                    .where(calls_table.c.call_id == call.call_id)
+                    .values(request_ref=replacement_ref, request_hash=expected_hash)
+                ).rowcount
+                == 1
+            )
         with pytest.raises(AuditIntegrityError, match=message):
             setup.execution.get_call_request_data(call.call_id)
     finally:

@@ -11,6 +11,7 @@ from sqlalchemy import event, select
 from elspeth.contracts import NodeType
 from elspeth.contracts.audit_export import AUDIT_EXPORT_SERIALIZATION_VERSION, AuditExportDerivationConfig
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_read_model import ConnectionBoundExportReadModel, open_export_read_transaction
@@ -39,6 +40,7 @@ def _insert_run(db: LandscapeDB, *, run_id: str, status: str, completed_at: date
                 completed_at=completed_at,
                 config_hash="0" * 64,
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=status,

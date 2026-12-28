@@ -1548,17 +1548,14 @@ class NodeStateRepository:
         payload: RoutingPayload | None,
         owner: str,
         conn: Connection,
-    ) -> tuple[str, bool]:
-        """Verify the state and edge owner, and classify its reason for replay."""
+    ) -> str:
+        """Verify the state and edge owner and the recorded reason."""
         state_id, edge_id = event.state_id, event.edge_id
         query = (
             select(
                 node_states_table.c.run_id.label("state_run_id"),
                 edges_table.c.run_id.label("edge_run_id"),
                 node_states_table.c.node_id,
-                nodes_table.c.node_type,
-                edges_table.c.from_node_id,
-                edges_table.c.label,
                 runs_table.c.payload_mode,
             )
             .select_from(node_states_table.join(edges_table, edges_table.c.edge_id == edge_id))
@@ -1573,17 +1570,14 @@ class NodeStateRepository:
             raise LandscapeRecordError(f"{owner} requires existing state_id={state_id!r} and edge_id={edge_id!r} in the same run")
         if row.state_run_id != row.edge_run_id:
             raise LandscapeRecordError(f"{owner} requires state_id={state_id!r} and edge_id={edge_id!r} to belong to the same run")
-        critical = check_route(
+        check_route(
             event,
             payload,
             run_id=row.state_run_id,
             mode=row.payload_mode,
             node_id=row.node_id,
-            node_type=row.node_type,
-            edge_source=row.from_node_id,
-            edge_label=row.label,
         )
-        return str(row.state_run_id), critical
+        return str(row.state_run_id)
 
     def _routing_writer(
         self,
@@ -1864,11 +1858,10 @@ class NodeStateRepository:
             if locked_run_id != run_id:
                 raise AuditIntegrityError(f"{owner}: routing state belongs to a foreign run")
             run_ids: list[str] = []
-            criticality: list[bool] = []
             for event in events:
                 if event.state_id != state_id or event.routing_group_id != routing_group_id:
                     raise AuditIntegrityError(f"{owner} attempted to write a mixed routing decision")
-                durable_run_id, critical = self._routing_ownership(
+                durable_run_id = self._routing_ownership(
                     event=event,
                     payload=payload,
                     owner=owner,
@@ -1879,7 +1872,6 @@ class NodeStateRepository:
                         f"{owner} requires state_id={state_id!r} and edge_id={event.edge_id!r} to remain in the same run"
                     )
                 run_ids.append(durable_run_id)
-                criticality.append(critical)
 
             existing = list(conn.execute(self._routing_state_decision_query(state_id)).fetchall())
             if existing:
@@ -1898,8 +1890,8 @@ class NodeStateRepository:
                     expected_count=len(existing),
                 )
                 if payload is not None:
-                    for route, critical in zip(loaded, criticality, strict=True):
-                        payload.publish_on(conn, route, critical=critical, prior=True)
+                    for route in loaded:
+                        payload.publish_on(conn, route, prior=True)
                 return loaded
 
             # A legacy/corrupt row may already own this group under a
@@ -1934,8 +1926,8 @@ class NodeStateRepository:
                 enforce_group_id=True,
             )
             if payload is not None:
-                for route, critical in zip(loaded, criticality, strict=True):
-                    payload.publish_on(conn, route, critical=critical, prior=False)
+                for route in loaded:
+                    payload.publish_on(conn, route, prior=False)
             return loaded
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(

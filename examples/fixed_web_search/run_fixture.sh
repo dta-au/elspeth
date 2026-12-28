@@ -39,22 +39,22 @@ run_live() {
         run_elspeth run --settings "$SETTINGS" --execute
         return
     fi
-    "$PYTHON_BIN" - "$RUNS" "$SETTINGS" <<'PY'
+    "$PYTHON_BIN" - "$RUNS" <<'PY'
 import json
 import pathlib
-import subprocess
 import sys
 from uuid import uuid4
 
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.payload_ledger.provisioning import preflight_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from examples.prepare_payloads import register_inputs
 
 def write_input(output, store):
-    ref = store.store(b"public-search-fixture")
+    ref = store.store_as(b"public-search-fixture", field_name="attachment", critical=True)
     # The source must be able to resolve every file dependency. The fourth
     # request exceeds the transform's 8192-byte limit before any HTTP call.
-    oversized = store.store(b"x" * 8193)
+    oversized = store.store_as(b"x" * 8193, field_name="oversized_attachment", critical=True)
     rows = ["Australian Taxation Office", "Commonwealth Bank", "Café Not Found", "Malformed Row"]
     for index, query in enumerate(rows, start=1):
         output.write(json.dumps({
@@ -77,12 +77,13 @@ with LandscapeDB.from_url(url) as db:
     stage = RunPayloadContext.stage(db, root=root, run_id=uuid4().hex)
     with (runs / "input.jsonl").open("w", encoding="utf-8") as output:
         write_input(output, stage.store)
-    result = subprocess.run(
-        [sys.executable, "-c", "from elspeth.cli import app; app()", "run", "--settings", sys.argv[2], "--execute"], check=False
-    )
-    stage.retire_staging()
-    raise SystemExit(result.returncode)
+    register_inputs(stage, example="fixed_web_search")
 PY
+    local prepared=$?
+    if [ "$prepared" -ne 0 ]; then
+        return "$prepared"
+    fi
+    run_elspeth run --settings "$SETTINGS" --execute
 }
 
 server_pid=""
@@ -243,7 +244,8 @@ if variant == "form":
         encoded = urllib.parse.urlencode([tuple(pair) for pair in form]).encode("ascii")
         assert request["body_sha256"] == hashlib.sha256(encoded).hexdigest()
 if variant == "multipart":
-    statuses = [row[0] for row in conn.execute("SELECT status FROM runs")]
+    preparation, *statuses = [row[0] for row in conn.execute("SELECT status FROM runs ORDER BY started_at")]
+    assert preparation == "empty", preparation
     assert statuses == ["completed_with_failures"] * 3, statuses
     failed_states = conn.execute("SELECT COUNT(*) FROM node_states WHERE status = 'failed'").fetchone()[0]
     assert failed_states == 3, failed_states

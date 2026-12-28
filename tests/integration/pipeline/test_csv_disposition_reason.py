@@ -8,17 +8,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
 from elspeth.contracts import RoutingMode, RunStatus, SinkName, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import NodeStateCompleted
 from elspeth.contracts.errors import SinkEffectCapabilityError
-from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.config import GateSettings
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.query_repository import QueryRepository
+from elspeth.core.landscape.schema import node_states_table, routing_events_table, sink_effect_members_table
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.executors.sink_disposition_reason import resolve_sink_disposition_reason
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
@@ -29,6 +32,7 @@ from tests.fixtures.base_classes import as_sink, as_source, as_transform, inject
 from tests.fixtures.landscape import make_factory, make_landscape_db
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink
+from tests.helpers.payload_writes import owner_uses
 from tests.integration.pipeline.orchestrator.test_quarantine_routing import QuarantineSource
 
 
@@ -81,6 +85,28 @@ def _configuration(
     )
 
 
+def _assert_retained_evidence(db: LandscapeDB, run_id: str, record: dict[str, str], condition: str) -> None:
+    r, n, m = routing_events_table.c, node_states_table.c, sink_effect_members_table.c
+    expected = stable_hash({"condition": condition, "result": "false"})
+    with db.read_only_connection() as conn:
+        route = conn.execute(
+            select(r.event_id, r.reason_hash, r.reason_ref)
+            .join_from(routing_events_table, node_states_table, r.state_id == n.state_id)
+            .where(r.run_id == run_id, n.token_id == record["token_id"], r.reason_hash == expected)
+        ).one()
+        member = conn.execute(select(sink_effect_members_table).where(m.run_id == run_id, m.token_id == record["token_id"])).one()
+    assert route.reason_ref == route.reason_hash == expected
+    assert member.row_id == record["row_id"]
+    assert member.payload_hash == stable_hash(json.loads(record["row_json"]))
+    uses = owner_uses(db, "RUN", run_id)
+    for table, key, role, ref in (
+        ("routing_events", route.event_id, "reason_ref", expected),
+        ("sink_effect_members", canonical_json((member.effect_id, member.ordinal)), "payload_hash", member.payload_hash),
+    ):
+        prefix = stable_hash((run_id, table, key))
+        assert {(u[3], u[4], u[5]) for u in uses if u[4].startswith(prefix)} == {("CONTENT", prefix + stable_hash(role), ref)}
+
+
 @pytest.mark.parametrize("default_effect_first", [False, True])
 def test_boolean_gate_retention_has_verified_disposition_without_an_error(tmp_path: Path, payload_store, default_effect_first) -> None:
     target = tmp_path / "retained.csv"
@@ -111,7 +137,11 @@ def test_boolean_gate_retention_has_verified_disposition_without_an_error(tmp_pa
         retained_effects = [effect for effect in effects if effect.sink_node_id == sink_ids[SinkName("retained")]]
         assert retained_effects
         retained_sink_node_id = retained_effects[0].sink_node_id
+        members = factory.execution.sink_effects.get_members_for_run(result.run_id)
         for record in records:
+            _assert_retained_evidence(db, result.run_id, record, "row['accepted']")
+            (member,) = [m for m in members if m.token_id == record["token_id"] and m.sink_node_id == retained_sink_node_id]
+            assert member.row_id == record["row_id"]
             assert record["outcome"] == TerminalOutcome.SUCCESS.value
             assert record["path"] == TerminalPath.GATE_ROUTED.value
             assert record["error_hash"] == ""

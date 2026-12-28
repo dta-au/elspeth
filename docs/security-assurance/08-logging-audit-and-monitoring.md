@@ -652,14 +652,14 @@ when `operator_telemetry: aws-otlp`; Prometheus-only mode does not create them.
 
 ### 4.1 Retention by store
 
-Product retention behaviour at the reviewed commit is evidenced by [EV-325].
+The pipeline and Web settings reject a payload retention period [EV-325].
 
 #### Deployment record — retention periods and schedules
 
 | Store | Product behaviour at the reviewed commit | Deployment retention |
 |---|---|---|
 | Landscape rows (metadata, hashes, lineage, security events) | Kept indefinitely. No product command deletes audit rows; the runbook forbids hand deletion and sets out a controlled retention procedure ([Database maintenance § Audit Database Retention](../runbooks/database-maintenance.md#audit-database-retention)) | DEPLOYMENT-TODO: |
-| Payload store (row and call payloads) | An operator can retire eligible local payloads on enrolled deployments (§ 4.2). The default age is 90 days (`payload_store.retention_days`). Web schedules no cleanup and `payload_store_retention_days` does not set the cutoff | DEPLOYMENT-TODO: payload storage capacity |
+| Payload store (row and call payloads) | Stored payload files cannot currently be removed (§ 4.2) | DEPLOYMENT-TODO: payload storage capacity |
 | Sessions database (transcripts, proposals, decisions) | Kept. A user's session delete is a soft archive when the session has durable history, otherwise a deletion (§ 1.4) | DEPLOYMENT-TODO: |
 | Sealed export snapshots | Immutable in the Landscape; content-store `retention_days` never authorises deletion of a referenced snapshot | DEPLOYMENT-TODO: |
 | Operational logs and telemetry | Held by the platform, not ELSPETH (§ 1.7) | DEPLOYMENT-TODO: |
@@ -667,13 +667,10 @@ Product retention behaviour at the reviewed commit is evidenced by [EV-325].
 Record deployment-specific residual-risk acceptance in
 [15 — Risk register](15-risk-register.md).
 
-### 4.2 Payload purge
+### 4.2 Payload storage
 
-Follow the [operator procedure](../runbooks/database-maintenance.md#payload-retention)
-for `elspeth --managed purge` [EV-326]. Only the enrolled Landscape parent
-store is in scope. Keep the audit and review partial progress before retrying.
-Retirement can prevent replay while another run still protects the bytes.
-Finish exports first. A marked run cannot restart its audit export.
+Both `purge` and `reconcile-payloads` refuse with exit 2 [EV-326].
+See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ### 4.3 Audit export and export resume
 
@@ -813,5 +810,5 @@ counts these rows as the authoritative Document 08 source population.
 | Session and Composer audit durability, audit-access logging and literal client-address retention | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
 | Production access to audit records, `explain` and Landscape analysis MCP | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
 | Privileged database alteration, direct write authority and database encryption | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
-| Retention, payload purge, soft-archived managed blobs, backups and legal holds | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
+| Retention, payload storage, soft-archived managed blobs, backups and legal holds | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
 | Export signing, resume, verifier independence and evidence custody | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |

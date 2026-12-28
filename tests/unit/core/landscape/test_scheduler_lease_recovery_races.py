@@ -87,6 +87,7 @@ from elspeth.contracts.errors import (
     RunMembershipLostError,
     SchedulerLeaseLostError,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
@@ -163,6 +164,7 @@ def _seed_run_rows_tokens(engine: Tier1Engine, token_ids: tuple[str, ...], *, le
                 started_at=BASE,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",

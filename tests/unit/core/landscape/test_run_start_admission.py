@@ -17,27 +17,45 @@ from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, TakeoverEntryPoint
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.landscape.schema import (
-    PayloadHolderState,
     calls_table,
     nodes_table,
-    payload_holders_table,
+    payload_uses_table,
     run_coordination_events_table,
     run_prompt_inputs_table,
     runs_table,
 )
 from elspeth.core.payload_ledger.permit import cancellation_for_permit, stage_for_permit
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
+from tests.fixtures.run_payload_admission import WEB_POLICY
 
 
 def test_exact_permit_retry_does_not_mint_another_leader(tmp_path: Path) -> None:
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("permit-run", "permit-1", 1, "a" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
-        first = factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
+        first = factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+        )
         with db.engine.connect() as conn:
             before = conn.execute(select(run_coordination_events_table)).all()
-        second = factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+        second = factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+        )
         assert second.run_id == first.run_id
         assert second == factory.run_lifecycle.get_run(first.run_id)
         assert RunStartAdmissionRepository(db).observe(binding).state is RunStartAdmissionState.PREPARED
@@ -45,20 +63,22 @@ def test_exact_permit_retry_does_not_mint_another_leader(tmp_path: Path) -> None
             assert conn.execute(select(run_coordination_events_table)).all() == before
             assert len(conn.execute(select(runs_table)).all()) == 1
             assert conn.execute(select(runs_table.c.payload_mode)).scalar_one() == PayloadRunMode.RUNNABLE
-            assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.ACTIVE
+            assert conn.execute(select(payload_uses_table)).all() == []
 
 
 def test_cancel_issued_permit_materializes_once_without_plugins(tmp_path: Path) -> None:
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("cancel-run", "cancel-permit", 1, "c" * 64)
-        staged = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+        staged = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
         with pytest.raises(AuditIntegrityError, match="requires an exact staging disposition"):
             factory.run_lifecycle.materialize_cancelled_permit(
                 binding,
                 {},
                 "v1",
                 payload_admission=staged,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
                 openrouter_catalog_sha256="a" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -66,7 +86,7 @@ def test_cancel_issued_permit_materializes_once_without_plugins(tmp_path: Path) 
         with db.engine.connect() as conn:
             assert conn.execute(select(runs_table)).all() == []
             assert conn.execute(select(run_coordination_events_table)).all() == []
-            assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.STAGING
+            assert conn.execute(select(payload_uses_table)).all() == []
 
         payload = cancellation_for_permit(db, root=tmp_path / "payload", permit=binding)
         assert payload.staging == staged.staging
@@ -75,6 +95,8 @@ def test_cancel_issued_permit_materializes_once_without_plugins(tmp_path: Path) 
             {},
             "v1",
             payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -86,6 +108,8 @@ def test_cancel_issued_permit_materializes_once_without_plugins(tmp_path: Path) 
             {},
             "v1",
             payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -95,20 +119,23 @@ def test_cancel_issued_permit_materializes_once_without_plugins(tmp_path: Path) 
             assert conn.execute(select(nodes_table)).all() == []
             assert conn.execute(select(calls_table)).all() == []
             assert conn.execute(select(runs_table.c.payload_mode)).scalar_one() == PayloadRunMode.CANCELLED
-            assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.RETIRED
+            assert conn.execute(select(payload_uses_table)).all() == []
 
 
 def test_successor_cancels_prepared_baseline_under_new_epoch(tmp_path: Path) -> None:
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("takeover-run", "takeover-permit", 1, "d" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -119,6 +146,8 @@ def test_successor_cancels_prepared_baseline_under_new_epoch(tmp_path: Path) -> 
             {},
             "v1",
             payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -141,13 +170,16 @@ def test_cancel_prepared_file_backed_run_keeps_its_prompt_evidence(tmp_path: Pat
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("file-run", "file-permit", 1, "e" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
             run_prompt_inputs=(evidence,),
@@ -161,6 +193,8 @@ def test_cancel_prepared_file_backed_run_keeps_its_prompt_evidence(tmp_path: Pat
             {},
             "v1",
             payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -175,19 +209,51 @@ def test_mismatched_permit_and_configuration_refuse_without_mutation(tmp_path: P
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("permit-run", "permit-1", 1, "a" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
-        factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
+        factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+        )
         with db.engine.connect() as conn:
             before = conn.execute(select(run_coordination_events_table)).all()
         with pytest.raises(AuditIntegrityError, match="different start permit"):
             factory.run_lifecycle.begin_run(
-                {}, "v1", run_id=binding.run_id, run_start_permit=replace(binding, subject_hash="b" * 64), payload_admission=payload
+                {},
+                "v1",
+                run_id=binding.run_id,
+                run_start_permit=replace(binding, subject_hash="b" * 64),
+                payload_admission=payload,
+                payload_policy=WEB_POLICY,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
             )
         with pytest.raises(AuditIntegrityError, match="changed canonical version"):
-            factory.run_lifecycle.begin_run({}, "v2", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+            factory.run_lifecycle.begin_run(
+                {},
+                "v2",
+                run_id=binding.run_id,
+                run_start_permit=binding,
+                payload_admission=payload,
+                payload_policy=WEB_POLICY,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
+            )
         with pytest.raises(NonResumableRunError) as refused:
             factory.run_lifecycle.begin_run(
-                {"changed": True}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload
+                {"changed": True},
+                "v1",
+                run_id=binding.run_id,
+                run_start_permit=binding,
+                payload_admission=payload,
+                payload_policy=WEB_POLICY,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
             )
         assert refused.value.cause is ResumeRefusalCause.RUN_SETTINGS_CHANGED
         with db.engine.connect() as conn:
@@ -203,8 +269,17 @@ def test_prepared_reset_removes_only_pure_setup_and_refuses_advanced_checkpoint(
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("reset-run", "reset-permit", 1, "e" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
-        factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
+        factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+        )
         token = leader_token_for(db, binding.run_id)
         register_test_node(factory.data_flow, binding.run_id, "pure-node")
         admission = RunStartAdmissionRepository(db)
@@ -239,7 +314,7 @@ def test_changed_policy_and_source_schema_refuse_exact_permit_retry(tmp_path: Pa
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("policy-run", "policy-permit", 1, "f" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
         policy = _web_policy_evidence()
         factory.run_lifecycle.begin_run(
             {},
@@ -247,6 +322,9 @@ def test_changed_policy_and_source_schema_refuse_exact_permit_retry(tmp_path: Pa
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             source_schema_json="original",
             web_plugin_policy_evidence=policy,
         )
@@ -259,6 +337,9 @@ def test_changed_policy_and_source_schema_refuse_exact_permit_retry(tmp_path: Pa
                 run_id=binding.run_id,
                 run_start_permit=binding,
                 payload_admission=payload,
+                payload_policy=WEB_POLICY,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
                 source_schema_json="original",
                 web_plugin_policy_evidence=replace(policy, decision_codes=("changed",)),
             )
@@ -269,6 +350,9 @@ def test_changed_policy_and_source_schema_refuse_exact_permit_retry(tmp_path: Pa
                 run_id=binding.run_id,
                 run_start_permit=binding,
                 payload_admission=payload,
+                payload_policy=WEB_POLICY,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
                 source_schema_json="changed",
                 web_plugin_policy_evidence=policy,
             )
@@ -289,8 +373,17 @@ def test_stale_leader_cannot_change_start_admission_or_setup(verb: str, tmp_path
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("stale-admission", "stale-permit", 1, "a" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
-        factory.run_lifecycle.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
+        factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+        )
         stale = leader_token_for(db, binding.run_id)
         register_test_node(factory.data_flow, binding.run_id, "preserved-setup")
         # Deterministic takeover seam, matching the shared stale-token suite.
@@ -338,13 +431,16 @@ def test_cancel_of_a_prepared_run_that_ends_on_its_own_keeps_the_runs_outcome(
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("owner-ends-run", "owner-ends-permit", 1, "9" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -391,6 +487,8 @@ def test_cancel_of_a_prepared_run_that_ends_on_its_own_keeps_the_runs_outcome(
             {},
             "v1",
             payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -417,13 +515,16 @@ def test_cancel_of_a_prepared_run_revived_before_its_reread_defers_without_writi
     with make_landscape_db() as db:
         factory = make_factory(db)
         binding = RunStartPermitBinding("revived-run", "revived-permit", 1, "8" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
         factory.run_lifecycle.begin_run(
             {},
             "v1",
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -474,6 +575,8 @@ def test_cancel_of_a_prepared_run_revived_before_its_reread_defers_without_writi
                 {},
                 "v1",
                 payload_admission=payload,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
                 openrouter_catalog_sha256="a" * 64,
                 openrouter_catalog_source="bundled",
             )

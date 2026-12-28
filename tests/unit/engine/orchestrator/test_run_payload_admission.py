@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from threading import Event, Thread
 from threading import enumerate as living_threads
@@ -21,13 +23,12 @@ from sqlalchemy.exc import DBAPIError
 from elspeth.contracts.audit import Checkpoint
 from elspeth.contracts.checkpoint import ResumePoint
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipLost
-from elspeth.contracts.enums import RunMode, RunStatus
-from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunWorkerEvictedError
+from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.events import RunStarted
-from elspeth.contracts.hashing import CANONICAL_VERSION
-from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError, RunPayloadAdmission, SealedAttempt
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
-from elspeth.contracts.payload_policy import ReopenPolicy, RunPayloadPolicy
+from elspeth.contracts.payload_admission import AuditOnlyAdmission, PayloadAdmissionError
+from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
@@ -38,19 +39,14 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.core.landscape.schema import (
-    PayloadHolderState,
-    payload_associations_table,
-    payload_holders_table,
+    payload_uses_table,
     run_coordination_table,
     runs_table,
 )
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
-from elspeth.core.payload_ledger.inheritance import prepare_source_pin, release_source_pin
 from elspeth.core.payload_ledger.permit import stage_for_permit
-from elspeth.core.payload_ledger.pins import matches_pin_on, matches_release_on
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
-from elspeth.core.payload_ledger.store import LedgerStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, run_lifecycle
@@ -59,11 +55,11 @@ from elspeth.engine.orchestrator.run_state import GraphArtifacts
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.plugins.sources.csv_source import CSVSource
 from tests.fixtures.base_classes import as_sink, as_source
-from tests.fixtures.landscape import leader_token_for, make_factory
+from tests.fixtures.landscape import make_factory
 from tests.fixtures.pipeline import build_linear_pipeline
+from tests.fixtures.run_payload_admission import WEB_POLICY, finish_run, promoted, staged
 from tests.fixtures.stores import MockPayloadStore
-from tests.unit.core.payload_ledger.test_admission import _reserve
-from tests.unit.core.payload_ledger.test_arbitration import limits
+from tests.helpers.payload_writes import owner_uses
 
 _RUN = "engine-admission"
 _PERMIT = RunStartPermitBinding(_RUN, "first", 2, "f" * 64)
@@ -82,20 +78,20 @@ def _pipeline() -> tuple[PipelineConfig, ExecutionGraph]:
 
 def _initialize(
     db: LandscapeDB,
-    admission: RunPayloadAdmission,
+    context: RunPayloadContext,
     *,
     permit: RunStartPermitBinding | None = _PERMIT,
-    associations: tuple[PayloadAssociation, ...] = (),
     event_bus: EventBus | None = None,
 ) -> tuple[RecorderFactory, CoordinationToken]:
     config, _ = _pipeline()
     factory, run, token = Orchestrator(db, event_bus=event_bus)._initialize_database_phase(
         config,
-        FilesystemPayloadStore(admission.binding.root),
+        context.store,
         None,
         run_start_permit=permit,
-        payload_admission=admission,
-        payload_associations=associations,
+        payload_context=context,
+        initiated_by_user_id=context.store.policy.read_user_id,
+        auth_provider_type=context.store.policy.read_auth_provider_type,
         openrouter_catalog_sha256="a" * 64,
         openrouter_catalog_source="bundled",
         answered_beats=AnsweredBeats(),
@@ -105,48 +101,49 @@ def _initialize(
 
 
 def test_first_admission_publishes_exact_staged_receipts_and_rebinds_prepared_restart(db: LandscapeDB, tmp_path: Path) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
-    stage = LedgerStore(
-        db,
-        admission.binding,
-        admission.staging,
-        limits=limits(),
-        reopen_policy=ReopenPolicy(shared=False, max_reopens=1, retry_seconds=0, budget_seconds=1),
-        max_members=4,
-    )
-    seal = stage.acquire(b"header attachment", deadline=monotonic() + 15)
-    admission = replace(admission, sealed=(seal,))
-    association = PayloadAssociation("attachment", seal.members[0].sha256, True)
-    initial, first = _initialize(db, admission, associations=(association,))
+    context = staged(db, tmp_path, run_id=_RUN, permit=_PERMIT)
+    content = b"header attachment"
+    association = PayloadAssociation("attachment", sha256(content).hexdigest(), True)
+    context.store.store_as(content, field_name="attachment", critical=True)
+    admission = context.admission
+    assert admission.inputs == (association,)
+    with pytest.raises(RunLeadershipLostError):
+        context.activate(token=CoordinationToken(_RUN, "unseated", 1))
+    assert not owner_uses(db, "RUN", _RUN)
+    initial, first = _initialize(db, context)
     assert first.leader_epoch == 1
     assert isinstance(initial.payload_store, RunPayloadStore)
     assert initial.payload_store.authority.token == first
-    assert initial.payload_store.authority.holder == admission.staging.holder
+    assert initial.payload_store.binding == admission.binding
     assert initial.payload_store.retrieve(association.sha256) == b"header attachment"
     with db.read_only_connection() as conn:
         header = conn.execute(select(runs_table)).one()
         assert header.payload_mode == PayloadRunMode.RUNNABLE
-        assert header.payload_generation == admission.staging.holder.generation
-        assert header.payload_admission_hash == admission.fingerprint(_PERMIT)
-        assert conn.execute(select(payload_associations_table.c.sha256)).scalars().all() == [association.sha256]
+        assert json.loads(header.payload_inputs_json)[2] == [["attachment", association.sha256, True]]
+        assert header.payload_admission_hash == admission.fingerprint()
+    expected = {(admission.binding.namespace, "RUN", _RUN, p, "", association.sha256) for p in ("CONTENT", "SUPPLIED")}
+    assert owner_uses(db, "RUN", _RUN) == expected
     with pytest.raises(NonResumableRunError, match="leadership is held"):
-        _initialize(db, admission, associations=(association,))
+        _initialize(db, context)
     current = initial.run_coordination.seat_holder(run_id=_RUN)
     assert current is not None and current.leader_worker_id == first.worker_id
     initial.run_coordination.release_seat(token=first)
     with pytest.raises(PayloadAdmissionError, match="original admission permit"):
-        _initialize(db, admission, permit=replace(_PERMIT, permit_epoch=3), associations=(association,))
+        RunPayloadContext.from_admission(db, admission=admission, permit=replace(_PERMIT, permit_epoch=3))
+    with pytest.raises(PayloadAdmissionError):
+        RunPayloadContext.from_admission(db, admission=replace(admission, inputs=()), permit=_PERMIT)
+    context = stage_for_permit(db, root=admission.binding.root, permit=_PERMIT, policy=WEB_POLICY)
+    assert context.admission == admission
     assert initial.run_coordination.seat_holder(run_id=_RUN) is None
-    restart, second = _initialize(db, admission, associations=(association,))
+    restart, second = _initialize(db, context)
     assert second.leader_epoch == 2
     assert second.worker_id != first.worker_id
     assert restart.payload_store is not initial.payload_store
     assert isinstance(restart.payload_store, RunPayloadStore)
     assert restart.payload_store.authority.token == second
-    assert restart.payload_store.authority.holder == admission.staging.holder
+    assert restart.payload_store.binding == admission.binding
     assert restart.payload_store.retrieve(association.sha256) == b"header attachment"
-    with db.read_only_connection() as conn:
-        assert conn.scalar(select(runs_table.c.payload_generation)) == admission.staging.holder.generation
+    assert owner_uses(db, "RUN", _RUN) == expected
     restart.run_coordination.release_seat(token=second)
 
 
@@ -157,7 +154,7 @@ def test_prepared_restart_reports_the_stored_start_as_the_same_instant(
     monkeypatch.setenv("TZ", "Pacific/Kiritimati")
     tzset()
     try:
-        admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
+        admission = staged(db, tmp_path, run_id=_RUN, permit=_PERMIT)
         first_bus, second_bus = EventBus(), EventBus()
         started: list[RunStarted] = []
         for bus in (first_bus, second_bus):
@@ -176,8 +173,14 @@ def test_prepared_restart_reports_the_stored_start_as_the_same_instant(
 
 
 def test_exact_no_permit_retry_cannot_borrow_a_committed_seat(db: LandscapeDB, tmp_path: Path) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN)
+    admission = staged(db, tmp_path, run_id=_RUN)
+    fingerprint = admission.admission.fingerprint()
     factory, first = _initialize(db, admission, permit=None)
+    with db.read_only_connection() as conn:
+        header = conn.execute(select(runs_table)).one()
+        assert json.loads(header.payload_inputs_json)[2] == []
+        assert header.payload_admission_hash == fingerprint
+    assert owner_uses(db, "RUN", _RUN) == set()
     with pytest.raises(PayloadAdmissionError, match="already committed"):
         _initialize(db, admission, permit=None)
     current = factory.run_coordination.seat_holder(run_id=_RUN)
@@ -191,7 +194,8 @@ def test_exact_no_permit_retry_cannot_borrow_a_committed_seat(db: LandscapeDB, t
 def test_exact_header_after_commit_reply_loss_still_requires_own_seat(
     db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN)
+    admission = staged(db, tmp_path, run_id=_RUN)
+    fingerprint = admission.admission.fingerprint()
     commit = db.engine.dialect.do_commit
     lost = False
     inserted = False
@@ -217,12 +221,12 @@ def test_exact_header_after_commit_reply_loss_still_requires_own_seat(
     assert inserted and lost
     with db.read_only_connection() as conn:
         assert conn.execute(select(run_coordination_table.c.leader_worker_id)).scalar_one() == leader.worker_id
-        assert conn.execute(select(runs_table.c.payload_admission_hash)).scalar_one() == admission.fingerprint(None)
+        assert conn.execute(select(runs_table.c.payload_admission_hash)).scalar_one() == fingerprint
     factory.run_coordination.release_seat(token=leader)
 
 
 def test_wrong_run_id_refuses_before_preflight_and_no_header_is_published(db: LandscapeDB, tmp_path: Path) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
+    admission = staged(db, tmp_path, run_id=_RUN, permit=_PERMIT)
     orchestrator = Orchestrator(db)
     config, graph = _pipeline()
     with (
@@ -232,17 +236,17 @@ def test_wrong_run_id_refuses_before_preflight_and_no_header_is_published(db: La
         orchestrator.run(
             config,
             graph,
-            payload_store=FilesystemPayloadStore(admission.binding.root),
+            payload_store=admission.store,
             run_id="another",
             run_start_permit=_PERMIT,
-            payload_admission=admission,
+            payload_context=admission,
         )
     with db.read_only_connection() as conn:
         assert conn.execute(select(runs_table)).first() is None
 
 
 def test_executing_permit_requires_checkpoint_resume_without_new_seat(db: LandscapeDB, tmp_path: Path) -> None:
-    admission = _reserve(db, tmp_path, run_id=_RUN, permit=_PERMIT)
+    admission = staged(db, tmp_path, run_id=_RUN, permit=_PERMIT)
     factory, first = _initialize(db, admission)
     permits = RunStartAdmissionRepository(db)
     permits.mark_executing(_PERMIT, coordination_token=first)
@@ -289,11 +293,11 @@ def test_audit_only_is_explicit_and_never_usable_with_permit_or_filesystem(db: L
     with db.read_only_connection() as conn:
         row = conn.execute(select(runs_table)).one()
         assert row.payload_mode == PayloadRunMode.AUDIT_ONLY
-        assert row.payload_generation is None and row.payload_admission_hash is None
+        assert row.payload_inputs_json is None and row.payload_namespace is None and row.payload_admission_hash is None
 
 
 def test_staged_activation_switches_handles_at_the_registered_graph_boundary(db: LandscapeDB, tmp_path: Path) -> None:
-    context = stage_for_permit(db, root=tmp_path / "payload", permit=_PERMIT)
+    context = stage_for_permit(db, root=tmp_path / "payload", permit=_PERMIT, policy=WEB_POLICY)
     config, graph = _pipeline()
     orchestrator = Orchestrator(db)
     staged = context.store
@@ -305,7 +309,7 @@ def test_staged_activation_switches_handles_at_the_registered_graph_boundary(db:
         assert state is not None
         assert isinstance(store, RunPayloadStore)
         assert store is factory.payload_store
-        assert store.authority.holder == staged.authority.holder
+        assert store.binding == staged.binding and store.run_id == staged.run_id
         seen.append((state.state, store))
 
     def before_graph(
@@ -340,6 +344,8 @@ def test_staged_activation_switches_handles_at_the_registered_graph_boundary(db:
             graph,
             payload_store=staged,
             payload_context=context,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             run_start_permit=_PERMIT,
             openrouter_catalog_sha256="b" * 64,
             openrouter_catalog_source="bundled",
@@ -358,81 +364,12 @@ def test_staged_activation_switches_handles_at_the_registered_graph_boundary(db:
 def _completed_source(db: LandscapeDB, root: Path) -> str:
     source = RunPayloadContext.stage(db, root=root, run_id="origin")
     key = source.store.store_as(b"source input", field_name="source_only", critical=True)
-    repo = make_factory(db).run_lifecycle
-    repo.begin_run(
-        {}, CANONICAL_VERSION, run_id=source.run_id, payload_admission=source.admission, payload_associations=source.associations
-    )
-    token = leader_token_for(db, source.run_id)
-    source.activate(token=token)
-    repo.finalize_run(RunStatus.COMPLETED, coordination_token=token)
+    finish_run(source.activate(token=promoted(source)))
     return key
 
 
-@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
-def test_source_pin_covers_preflight_and_activation(db: LandscapeDB, tmp_path: Path, mode: RunMode) -> None:
-    key = _completed_source(db, tmp_path / "payload")
-    target = RunPayloadContext.stage(db, root=tmp_path / "payload", run_id=_RUN)
-    orchestrator = Orchestrator(db)
-    config, _ = _pipeline()
-    config = replace(config, config={"run_mode": mode.value, "replay_from": "origin"})
-    with orchestrator._run_lifecycle._source_payloads(target, mode=mode, source_run_id="origin") as (borrowed, committed):
-        assert not committed
-        assert borrowed is not None
-        pin = borrowed.admission.source_pin
-        assert pin is not None
-        assert borrowed.store.retrieve(key) == b"source input"
-        factory, _, token = orchestrator._initialize_database_phase(
-            config,
-            borrowed.store,
-            None,
-            payload_context=borrowed,
-            openrouter_catalog_sha256="b" * 64,
-            openrouter_catalog_source="bundled",
-            answered_beats=AnsweredBeats(),
-        )
-        with db.read_only_connection() as conn:
-            assert matches_pin_on(conn, pin)
-    with db.read_only_connection() as conn:
-        assert matches_release_on(conn, pin)
-    assert isinstance(factory.payload_store, RunPayloadStore)
-    assert factory.payload_store.retrieve(key) == b"source input"
-    factory.run_coordination.release_seat(token=token)
-
-
-@pytest.mark.parametrize("error", [PayloadAdmissionError, PayloadCommitUnknown])
-def test_source_pin_waits_for_a_definite_outcome(db: LandscapeDB, tmp_path: Path, error: type[Exception]) -> None:
-    _completed_source(db, tmp_path / "payload")
-    target = RunPayloadContext.stage(db, root=tmp_path / "payload", run_id=_RUN)
-    coordinator = Orchestrator(db)._run_lifecycle
-    with (
-        pytest.raises(error, match="controlled"),
-        coordinator._source_payloads(target, mode=RunMode.REPLAY, source_run_id="origin") as (borrowed, committed),
-    ):
-        assert not committed
-        assert borrowed is not None
-        pin = borrowed.admission.source_pin
-        assert pin is not None
-        raise error("controlled")
-    with db.read_only_connection() as conn:
-        if error is PayloadCommitUnknown:
-            assert matches_pin_on(conn, pin)
-        else:
-            assert matches_release_on(conn, pin)
-    if error is PayloadCommitUnknown:
-        release_source_pin(db, admission=target.admission, pin=pin)
-
-
-@pytest.mark.parametrize(
-    ("provided", "error", "expected"),
-    [
-        (False, PayloadAdmissionError, PayloadHolderState.RETIRED),
-        (False, PayloadCommitUnknown, PayloadHolderState.STAGING),
-        (True, PayloadAdmissionError, PayloadHolderState.STAGING),
-    ],
-)
-def test_only_locally_staged_definite_failures_retire_the_reservation(
-    db: LandscapeDB, tmp_path: Path, provided: bool, error: type[Exception], expected: PayloadHolderState
-) -> None:
+@pytest.mark.parametrize("provided,error", [(False, PayloadAdmissionError), (False, PayloadCommitUnknown), (True, PayloadAdmissionError)])
+def test_start_failure_before_header_has_no_membership(db: LandscapeDB, tmp_path: Path, provided: bool, error: type[Exception]) -> None:
     root = tmp_path / "payload"
     context = RunPayloadContext.stage(db, root=root, run_id=_RUN) if provided else None
     orchestrator = Orchestrator(db)
@@ -454,11 +391,11 @@ def test_only_locally_staged_definite_failures_retire_the_reservation(
     assert begin.call_args.kwargs["run_id"] == _RUN
     with db.read_only_connection() as conn:
         assert conn.execute(select(runs_table)).first() is None
-        assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == expected
+        assert not conn.execute(select(payload_uses_table)).all()
 
 
 @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
-def test_prepared_nonlive_restart_hydrates_without_repinning(db: LandscapeDB, tmp_path: Path, mode: RunMode) -> None:
+def test_prepared_nonlive_restart_hydrates_under_new_seat(db: LandscapeDB, tmp_path: Path, mode: RunMode) -> None:
     root = tmp_path / "payload"
     key = _completed_source(db, root)
     settings = ElspethSettings(
@@ -480,10 +417,8 @@ def test_prepared_nonlive_restart_hydrates_without_repinning(db: LandscapeDB, tm
     )
     graph = ExecutionGraph.from_plugin_instances(sources=config.sources, source_settings_map=settings.sources, sinks=config.sinks)
     orchestrator = Orchestrator(db)
-    context = stage_for_permit(db, root=root, permit=_PERMIT)
-    pin = prepare_source_pin(db, admission=context.admission, source_run_id="origin", mode=mode)
-    assert pin is not None
-    context = context.inherit(pin)
+    policy = replace(WEB_POLICY, read_content_hashes=frozenset({key}))
+    context = RunPayloadContext.stage(db, root=root, run_id=_RUN, permit=_PERMIT, source_run_id="origin", policy=policy)
     hydration_epochs: list[int | None] = []
 
     class BeforeEffect(Exception):
@@ -492,7 +427,7 @@ def test_prepared_nonlive_restart_hydrates_without_repinning(db: LandscapeDB, tm
     def read_source(factory: LandscapeReadRepositories, source_run_id: str, _sources: object, *, source_store: PayloadStore) -> None:
         assert source_run_id == "origin"
         assert isinstance(source_store, RunPayloadStore)
-        source_store.require_inherited(key, source_run_id=source_run_id, field_name="source_only")
+        assert source_store.source_run_id == source_run_id
         assert factory.payload_store is not None
         assert factory.payload_store.retrieve(key) == b"source input"
         leader = make_factory(db).run_coordination.seat_holder(run_id=_RUN)
@@ -502,6 +437,8 @@ def test_prepared_nonlive_restart_hydrates_without_repinning(db: LandscapeDB, tm
             assert source_store.authority.token is not None
             assert source_store.authority.token.leader_epoch == leader.leader_epoch
         hydration_epochs.append(None if leader is None else leader.leader_epoch)
+
+    guards = 0
 
     def stop_after_activation() -> None:
         nonlocal guards
@@ -521,18 +458,20 @@ def test_prepared_nonlive_restart_hydrates_without_repinning(db: LandscapeDB, tm
                 settings,
                 payload_store=context.store,
                 payload_context=context,
+                initiated_by_user_id=policy.read_user_id,
+                auth_provider_type=policy.read_auth_provider_type,
                 run_start_permit=_PERMIT,
                 pre_effect_guard=stop_after_activation,
                 openrouter_catalog_sha256="b" * 64,
                 openrouter_catalog_source="bundled",
             )
-        with db.read_only_connection() as conn:
-            assert matches_release_on(conn, pin)
+        assert owner_uses(db, "RUN", _RUN) == {(context.store.binding.namespace, "RUN", _RUN, "CONTENT", "", key)}
+        context = stage_for_permit(db, root=root, permit=_PERMIT, policy=policy)
         assert make_factory(db).run_coordination.seat_holder(run_id=_RUN) is None
     assert hydration_epochs == [None, 2]
 
 
-def test_direct_database_refusal_withdraws_local_stage_before_header(db: LandscapeDB, tmp_path: Path) -> None:
+def test_direct_database_refusal_leaves_no_header(db: LandscapeDB, tmp_path: Path) -> None:
     config, _ = _pipeline()
     with pytest.raises(AuditIntegrityError, match="openrouter_catalog_sha256"):
         Orchestrator(db)._initialize_database_phase(
@@ -546,10 +485,10 @@ def test_direct_database_refusal_withdraws_local_stage_before_header(db: Landsca
         )
     with db.read_only_connection() as conn:
         assert conn.execute(select(runs_table)).first() is None
-        assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.RETIRED
+        assert conn.scalar(select(payload_uses_table.c.digest)) is None
 
 
-def test_definite_post_header_error_keeps_generation_and_releases_seat(db: LandscapeDB, tmp_path: Path) -> None:
+def test_definite_post_header_error_keeps_header_and_releases_seat(db: LandscapeDB, tmp_path: Path) -> None:
     config, graph = _pipeline()
     orchestrator = Orchestrator(db)
 
@@ -557,7 +496,6 @@ def test_definite_post_header_error_keeps_generation_and_releases_seat(db: Lands
         raise PayloadAdmissionError("after promotion")
 
     with (
-        patch.object(RunPayloadContext, "retire_staging", side_effect=AssertionError("cannot retire committed stage")) as retire,
         pytest.raises(PayloadAdmissionError, match="after promotion"),
     ):
         orchestrator.run(
@@ -569,17 +507,16 @@ def test_definite_post_header_error_keeps_generation_and_releases_seat(db: Lands
             openrouter_catalog_sha256="b" * 64,
             openrouter_catalog_source="bundled",
         )
-    retire.assert_not_called()
     with db.read_only_connection() as conn:
         assert conn.execute(select(runs_table.c.payload_mode)).scalar_one() == PayloadRunMode.RUNNABLE
-        assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.ACTIVE
+        assert json.loads(conn.execute(select(runs_table.c.payload_inputs_json)).scalar_one())[2] == []
     assert make_factory(db).run_coordination.seat_holder(run_id=_RUN) is None
 
 
 @pytest.mark.parametrize("reserved", [False, True])
 def test_public_policy_reaches_local_or_recovered_staging_and_the_active_writer(db: LandscapeDB, tmp_path: Path, reserved: bool) -> None:
     policy = RunPayloadPolicy.for_storage(shared=True)
-    admission = _reserve(db, tmp_path, run_id=_RUN) if reserved else None
+    context = staged(db, tmp_path, run_id=_RUN, policy=policy) if reserved else None
     orchestrator = Orchestrator(db)
     config, graph = _pipeline()
 
@@ -593,9 +530,9 @@ def test_public_policy_reaches_local_or_recovered_staging_and_the_active_writer(
         orchestrator.run(
             config,
             graph,
-            payload_store=FilesystemPayloadStore(tmp_path / "payload"),
+            payload_store=FilesystemPayloadStore(tmp_path / "payload") if context is None else context.store,
             payload_policy=policy,
-            payload_admission=admission,
+            payload_context=context,
             openrouter_catalog_sha256="b" * 64,
             openrouter_catalog_source="bundled",
             shutdown_event=Event(),
@@ -621,7 +558,7 @@ def test_public_policy_conflict_refuses_before_using_a_supplied_context(db: Land
         )
     with db.read_only_connection() as conn:
         assert conn.execute(select(runs_table)).first() is None
-        assert conn.execute(select(payload_holders_table.c.state)).scalar_one() == PayloadHolderState.STAGING
+        assert not conn.execute(select(payload_uses_table)).all()
 
 
 def _beating() -> list[Thread]:
@@ -644,7 +581,7 @@ def _start_with(db: LandscapeDB, root: Path, before_activation: Callable[[], Non
         return activate(context, **request)
 
     with patch.object(RunPayloadContext, "activate", activation):
-        return _initialize(db, _reserve(db, root, run_id=_RUN), permit=None)
+        return _initialize(db, staged(db, root, run_id=_RUN), permit=None)
 
 
 def test_a_start_keeps_its_seat_while_it_takes_over_its_payloads(db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -699,44 +636,23 @@ def test_a_last_beat_that_waits_for_the_database_ends_neither_the_start_nor_the_
     assert factory.run_coordination.seat_holder(run_id=_RUN) is None
 
 
-@pytest.mark.parametrize(
-    ("lost_after", "ending"),
-    # A next page is refused by the fence. After the last page only the heartbeat has seen the loss.
-    [(1, RunLeadershipLostError), (2, RunWorkerEvictedError)],
-    ids=["first-page", "last-page"],
-)
-def test_a_start_that_lost_its_seat_takes_over_no_further_payload(
-    db: LandscapeDB, tmp_path: Path, lost_after: int, ending: type[Exception]
-) -> None:
-    context = RunPayloadContext.stage(db, root=tmp_path / "payload", run_id=_RUN)
-    # A page of four and one of eight.
-    for number in range(12):
-        context.store.store_as(f"input {number}".encode(), field_name=f"input_{number}", critical=True)
-    acquire, acquired = LedgerStore.acquire_many, []
+def test_activation_rechecks_authority_after_verifying_inputs(db: LandscapeDB, tmp_path: Path) -> None:
+    context = staged(db, tmp_path, run_id=_RUN)
+    key = context.store.store(b"initial")
+    verify = RunPayloadStore.verify
 
-    def lose_the_seat(store: LedgerStore, **request: Any) -> SealedAttempt:
-        sealed = acquire(store, **request)
-        acquired.append(sealed)
-        if len(acquired) == lost_after:
-            with db.write_connection() as conn:
-                conn.execute(run_coordination_table.update().values(leader_heartbeat_expires_at=datetime(2020, 1, 1, tzinfo=UTC)))
-            make_factory(db).run_coordination.acquire_run_leadership(
-                run_id=_RUN, worker_id="successor", window_seconds=80, entry_point="resume", payload_binding=context.admission.binding
-            )
-        return sealed
-
-    config, _ = _pipeline()
-    with patch.object(LedgerStore, "acquire_many", lose_the_seat), pytest.raises(ending):
-        Orchestrator(db)._initialize_database_phase(
-            config,
-            context.store,
-            None,
-            payload_context=context,
-            openrouter_catalog_sha256="b" * 64,
-            openrouter_catalog_source="bundled",
-            answered_beats=AnsweredBeats(),
+    def displace(store: RunPayloadStore, keys: Any, **kwargs: Any) -> Any:
+        result = verify(store, keys, **kwargs)
+        assert keys == {key}
+        with db.write_connection() as conn:
+            conn.execute(run_coordination_table.update().values(leader_heartbeat_expires_at=datetime(2020, 1, 1, tzinfo=UTC)))
+        make_factory(db).run_coordination.acquire_run_leadership(
+            run_id=_RUN, worker_id="successor", window_seconds=80, entry_point="resume", payload_binding=context.store.binding
         )
-    assert len(acquired) == lost_after
+        return result
+
+    with patch.object(RunPayloadStore, "verify", displace), pytest.raises(PayloadAuthorityError):
+        _initialize(db, context, permit=None)
     assert _beating() == []
     leader = make_factory(db).run_coordination.seat_holder(run_id=_RUN)
     assert leader is not None and leader.leader_worker_id == "successor"

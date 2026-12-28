@@ -10,6 +10,7 @@ from enum import Enum
 from hashlib import sha256
 from typing import Final, Protocol, cast
 
+from elspeth.contracts.audit import Row, Token, TokenParent
 from elspeth.contracts.audit_export import (
     C,
     ClosedAuditExportJSON,
@@ -20,7 +21,6 @@ from elspeth.contracts.audit_export import (
 from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
-from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportSigningMode,
@@ -53,34 +53,15 @@ _LINEAGE_LIMITS: Final = {
 type LineageStructure = tuple[tuple[int, LineageStructure], ...]
 
 
-class _Token(Protocol):
-    token_id: str
-    row_id: str
-    run_id: str
-    join_group_id: str | None
-    lineage_path: tuple[LineageFrame, ...]
-
-
-class _Row(Protocol):
-    row_id: str
-    run_id: str
-    ingest_sequence: int
-
-
-class _Parent(Protocol):
-    token_id: str
-    parent_token_id: str
-    ordinal: int
-
-
 class _LineageQuery(Protocol):
-    def get_tokens_by_ids(self, token_ids: Sequence[str]) -> list[_Token]: ...
-    def get_token_parents_for_tokens(self, token_ids: Sequence[str]) -> list[_Parent]: ...
-    def get_rows_by_ids(self, row_ids: Sequence[str]) -> list[_Row]: ...
+    def get_tokens_by_ids(self, token_ids: Sequence[str]) -> Sequence[Token]: ...
+    def get_token_parents_for_tokens(self, token_ids: Sequence[str]) -> Sequence[TokenParent]: ...
+    def get_rows_by_ids(self, row_ids: Sequence[str]) -> Sequence[Row]: ...
 
 
 class _LineageSource(Protocol):
-    query: _LineageQuery
+    @property
+    def query(self) -> _LineageQuery: ...
 
 
 def _audit_error(message: str) -> AuditIntegrityError:
@@ -146,9 +127,9 @@ class _LineageQueryCache:
 
     def __init__(self, query: _LineageQuery) -> None:
         self._query = query
-        self._tokens: dict[str, _Token | None] = {}
-        self._parents: dict[str, tuple[_Parent, ...]] = {}
-        self._rows: dict[str, _Row | None] = {}
+        self._tokens: dict[str, Token | None] = {}
+        self._parents: dict[str, tuple[TokenParent, ...]] = {}
+        self._rows: dict[str, Row | None] = {}
 
     def load(self, token_ids: Sequence[str]) -> None:
         """Read these tokens with their rows and ancestors, a whole level at a time.
@@ -178,18 +159,18 @@ class _LineageQueryCache:
     def _load_parents(self, token_ids: Iterable[str]) -> None:
         missing = tuple(token_id for token_id in token_ids if token_id not in self._parents)
         if missing:
-            found: dict[str, list[_Parent]] = {token_id: [] for token_id in missing}
+            found: dict[str, list[TokenParent]] = {token_id: [] for token_id in missing}
             for parent in self._query.get_token_parents_for_tokens(missing):
                 if parent.token_id not in found:
                     raise _audit_error(f"a relation child mismatch: token {parent.token_id!r} was not asked for")
                 found[parent.token_id].append(parent)
             self._parents.update({token_id: tuple(parents) for token_id, parents in found.items()})
 
-    def get_token(self, token_id: str) -> _Token | None:
+    def get_token(self, token_id: str) -> Token | None:
         self.get_tokens_by_ids((token_id,))
         return self._tokens[token_id]
 
-    def get_tokens_by_ids(self, token_ids: Sequence[str]) -> list[_Token]:
+    def get_tokens_by_ids(self, token_ids: Sequence[str]) -> list[Token]:
         missing = tuple(token_id for token_id in token_ids if token_id not in self._tokens)
         if missing:
             fetched = {token.token_id: token for token in self._query.get_tokens_by_ids(missing)}
@@ -200,11 +181,11 @@ class _LineageQueryCache:
         found = (self._tokens[token_id] for token_id in token_ids)
         return [token for token in found if token is not None]
 
-    def get_token_parents(self, token_id: str) -> list[_Parent]:
+    def get_token_parents(self, token_id: str) -> list[TokenParent]:
         self._load_parents((token_id,))
         return list(self._parents[token_id])
 
-    def get_row(self, row_id: str) -> _Row | None:
+    def get_row(self, row_id: str) -> Row | None:
         self._load_rows((row_id,))
         return self._rows[row_id]
 
@@ -220,10 +201,10 @@ class _BoundedLineageResolver:
         self._visiting: set[str] = set()
         self._visited: set[str] = set()
 
-    def resolve(self, root: _Token) -> LineageStructure:
+    def resolve(self, root: Token) -> LineageStructure:
         return self._walk(root, 0)
 
-    def _walk(self, token: _Token, depth: int) -> LineageStructure:
+    def _walk(self, token: Token, depth: int) -> LineageStructure:
         if depth > MAX_LINEAGE_DEPTH:
             raise _audit_error(f"depth exceeds {MAX_LINEAGE_DEPTH}")
         if token.token_id in self._visiting:

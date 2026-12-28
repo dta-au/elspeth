@@ -8,48 +8,23 @@ from sqlalchemy import Column, String
 
 from elspeth.contracts import audit, auth, enums, sink_effects
 from elspeth.contracts.contract_records import ValidationErrorWithContract
-from elspeth.contracts.payload_identity import PayloadHolderKind, PayloadRunMode
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape import schema
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
-from elspeth.core.payload_ledger.effects import StorageProfile
+from elspeth.core.payload_ledger.uses import OwnerKind, PayloadUse
 from elspeth.core.schema_identity import SchemaStoreKind
 
 _COLUMNS = (
     (schema.schema_identity_table.c.store_kind, SchemaStoreKind),
     (schema.payload_namespaces_table.c.state, schema.PayloadProvisioningState),
-    (schema.payload_epochs_table.c.storage, StorageProfile),
-    (schema.payload_epochs_table.c.state, schema.PayloadEpochState),
-    (schema.payload_digests_table.c.state, schema.PayloadDigestState),
-    (schema.payload_audit_events_table.c.event_kind, schema.PayloadAuditEventKind),
-    (schema.payload_quarantine_table.c.original_kind, schema.PayloadAuditEventKind),
-    (schema.payload_quarantine_table.c.repair_kind, schema.PayloadAuditEventKind),
-    (schema.payload_quarantine_table.c.clearance_kind, schema.PayloadAuditEventKind),
-    (schema.payload_holders_table.c.kind, PayloadHolderKind),
-    (schema.payload_holders_table.c.state, schema.PayloadHolderState),
-    (schema.payload_attempts_table.c.kind, PayloadHolderKind),
-    (schema.payload_attempts_table.c.state, schema.PayloadAttemptState),
-    (schema.payload_claims_table.c.kind, PayloadHolderKind),
-    (schema.payload_claims_table.c.state, schema.PayloadClaimState),
-    (schema.payload_retirements_table.c.kind, PayloadHolderKind),
-    (schema.payload_retirements_table.c.state, schema.PayloadDueState),
-    (schema.payload_publications_table.c.kind, PayloadHolderKind),
-    (schema.payload_obligations_table.c.kind, PayloadHolderKind),
-    (schema.payload_declarations_table.c.kind, schema.PayloadDeclarationKind),
-    (schema.payload_edges_table.c.role, schema.PayloadEdgeRole),
-    (schema.payload_work_table.c.kind, schema.PayloadWorkKind),
-    (schema.payload_work_table.c.state, schema.PayloadWorkState),
-    (schema.payload_members_table.c.state, schema.PayloadMemberState),
-    (schema.payload_reservations_table.c.origin, schema.PayloadReservationOrigin),
-    (schema.payload_reservations_table.c.state, schema.PayloadReservationState),
-    (schema.payload_permits_table.c.state, schema.PayloadPermitState),
-    (schema.payload_grants_table.c.kind, PayloadHolderKind),
-    (schema.payload_pins_table.c.kind, PayloadHolderKind),
+    (schema.payload_uses_table.c.owner_kind, OwnerKind.__value__),
+    (schema.payload_uses_table.c.purpose, get_type_hints(PayloadUse)["purpose"]),
+    (schema.payload_grants_table.c.scope, Literal["inspect", "import"]),
     (schema.runs_table.c.run_mode, enums.RunMode),
     (schema.runs_table.c.reproducibility_grade, enums.ReproducibilityGrade),
-    (schema.runs_table.c.payload_holder_kind, PayloadHolderKind),
     (schema.runs_table.c.payload_mode, PayloadRunMode),
     (schema.runs_table.c.status, enums.RunStatus),
     (schema.runs_table.c.export_status, enums.ExportStatus),
@@ -128,3 +103,21 @@ def test_audit_column_fits_all_values(column: Column[str], domain: object) -> No
     for value in values:
         assert isinstance(value, str)
         assert len(value) <= width, f"{column} cannot hold {value!r} ({len(value)} > {width})"
+
+
+@pytest.mark.parametrize(
+    ("column", "width"),
+    [
+        (schema.payload_uses_table.c.site, 128),
+        (schema.payload_uses_table.c.owner_id, 64),
+        (schema.payload_uses_table.c.digest, 64),
+        (schema.payload_refusals_table.c.decision_key, 64),
+        (schema.payload_refusals_table.c.digest, 64),
+        (schema.payload_refusals_table.c.worker_id, 128),
+        (schema.payload_imports_table.c.import_id, 64),
+        (schema.payload_imports_table.c.destination_id, 128),
+        (schema.payload_imports_table.c.manifest_hash, 64),
+    ],
+)
+def test_payload_field_width(column: Column[str], width: int) -> None:
+    assert isinstance(column.type, String) and column.type.length == width

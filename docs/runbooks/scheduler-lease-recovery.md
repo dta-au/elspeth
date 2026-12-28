@@ -995,6 +995,9 @@ requires it, and no eviction, lease or barrier decision depends on it.
 | **Follower dies** | `run_workers` follower row heartbeat-expired | none — leader auto-evicts + reaps; optionally re-`join` |
 | **Two racing resumes** | one `leader_acquire`; loser `NonResumableRunError` | none — one CAS winner, loser is side-effect-free |
 
+When you resume a Web run on the command line, ELSPETH reads only the
+recorded user's own files and those the run already accepted.
+
 ---
 
 ## See Also

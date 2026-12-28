@@ -1603,3 +1603,45 @@ def test_provider_mint_contract_requires_postponed_annotations(module: str) -> N
         for unit in _provider_mint_units()
     )
     assert provider.provider_mint_local_contracts(changed)[0] == ["provider mint postponed definition contract changed " + module]
+
+
+def test_web_permit_start_and_failed_stage_keep_the_original_authority() -> None:
+    [unit] = _source_units(("src/elspeth/web/execution/service.py",))
+    stage = fencing._reserve_node_at(unit, "_stage_web_payloads")
+    guard = stage.body[-2]
+    assert isinstance(guard, ast.If)
+    assert ast.unparse(guard.test) == "permit.run_id != run_id"
+    assert isinstance(guard.body[0], ast.Raise)
+    assert (
+        ast.unparse(stage.body[-1]) == "return stage_for_permit(db, root=root, permit=permit, expected_blobs=expected_blobs, policy=policy)"
+    )
+    dispose = fencing._reserve_node_at(unit, "_dispose_failed_web_stage")
+    assert ast.unparse(dispose.body[1]) == "pre_effect_guard()"
+    [decision] = [stmt for stmt in dispose.body if isinstance(stmt, ast.Assign) and ast.unparse(stmt.targets[0]) == "decision"]
+    assert (
+        ast.unparse(decision.value)
+        == "cancellation_for_permit(stage.db, root=stage.store.binding.root, permit=permit, policy=stage.store.policy)"
+    )
+    start = dispose.body.index(decision)
+    identity, mode, _, materialize, success = dispose.body[start + 1 :]
+    assert (
+        isinstance(identity, ast.If)
+        and ast.unparse(identity.test) == "decision.staging != stage.store.authority or decision.binding != stage.store.binding"
+    )
+    assert len(identity.body) == 1 and isinstance(identity.body[0], ast.Raise)
+    assert isinstance(mode, ast.If) and ast.unparse(mode.test) == "decision.mode is not PayloadRunMode.CANCELLED"
+    assert [ast.unparse(stmt) for stmt in mode.body] == ["return False"]
+    assert isinstance(materialize, ast.Expr) and isinstance(materialize.value, ast.Call)
+    call = materialize.value
+    assert ast.unparse(call.func) == "RecorderFactory(stage.db).run_lifecycle.materialize_cancelled_permit"
+    assert ast.unparse(call.args[0]) == "permit"
+    assert {kw.arg: ast.unparse(kw.value) for kw in call.keywords} == {
+        "payload_admission": "decision",
+        "openrouter_catalog_sha256": "envelope.openrouter_catalog_sha256",
+        "openrouter_catalog_source": "envelope.openrouter_catalog_source",
+        "initiated_by_user_id": "user_id",
+        "auth_provider_type": "auth_provider_type",
+        "web_plugin_policy_evidence": "replace(evidence, admission_decision=admission_decision) if evidence is not None else None",
+        "pre_effect_guard": "pre_effect_guard",
+    }
+    assert ast.unparse(success) == "return True"

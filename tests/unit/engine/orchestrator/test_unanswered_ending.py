@@ -11,7 +11,6 @@ from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariant
 from elspeth.core.landscape.database import SQLiteBeginBusy
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState
-from elspeth.core.landscape.source_lifecycle import incomplete_sources
 from elspeth.core.payload_ledger.arbitration import PayloadDeadlineError
 from elspeth.engine.admission import CallerLatch, WorkAdmissionRefused, confirm_user_stop
 from elspeth.engine.answered_beats import AnsweredBeats
@@ -30,7 +29,7 @@ def test_a_run_is_left_only_when_every_source_was_read_to_its_end(first: str, se
 
     left = leaves_run_for_successor(StoreUnansweredPolicy.LEAVE, _BLIP, states, run_id="run", heartbeat_failure=None)
 
-    assert left is (incomplete_sources(states) == {})
+    assert left is ({first, second} <= {"exhausted", "cut_short"})
 
 
 def test_a_run_without_sources_is_not_left() -> None:

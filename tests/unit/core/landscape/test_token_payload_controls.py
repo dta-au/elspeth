@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from sqlalchemy import Connection, Insert, event, select
 
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.engine import CoalesceParentCompletion
+from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.scheduler import SourceIngestSpec
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -21,20 +23,17 @@ from elspeth.core.landscape.schema import (
     coalesce_effect_members_table,
     coalesce_effects_table,
     group_records_table,
-    payload_acquisitions_table,
-    payload_associations_table,
-    payload_declarations_table,
-    payload_obligations_table,
-    payload_publications_table,
+    payload_uses_table,
     token_lineage_frames_table,
     token_outcomes_table,
     token_parents_table,
+    token_work_items_table,
     tokens_table,
 )
-from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from tests.fixtures.landscape import make_factory
-from tests.unit.core.landscape.test_token_payload_publication import _factory
+from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
+from tests.unit.core.landscape.test_token_payload_publication import _READER, _envelope, _factory
 
 _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
 _TABLES = (
@@ -45,10 +44,7 @@ _TABLES = (
     token_outcomes_table,
     coalesce_effects_table,
     coalesce_effect_members_table,
-    payload_publications_table,
-    payload_declarations_table,
-    payload_associations_table,
-    payload_obligations_table,
+    payload_uses_table,
 )
 
 
@@ -74,13 +70,7 @@ class _Drive:
     other: str
 
 
-@pytest.fixture
-def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
-    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
-        yield db
-
-
-def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
+def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path, *, finalize_coalesce: bool = False) -> _Drive:
     factory, store, leader = _factory(db, tmp_path)
 
     def resume() -> RecorderFactory:
@@ -137,6 +127,14 @@ def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
 
     opened = fork(factory, original) if path == _Path.COALESCE else expand(factory, original)
     parents = [TokenRef(token_id=key, run_id=leader.run_id) for key in opened.token_ids]
+    completions: list[CoalesceParentCompletion] = []
+    if finalize_coalesce:
+        assert path is _Path.COALESCE
+        for parent_ref in parents:
+            state = factory.execution.begin_node_state(parent_ref.token_id, "coalesce", 3, data, member_token=leader.membership)
+            completions.append(
+                CoalesceParentCompletion(parent_ref=parent_ref, state_id=state.state_id, duration_ms=1.0, context_after=None)
+            )
 
     def join(recorder: RecorderFactory, ref: str) -> _Result:
         if path == _Path.COALESCE:
@@ -146,9 +144,12 @@ def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
                 {"blob_ref": ref},
                 coordination_token=leader,
                 coalesce_node_id="coalesce",
+                parent_state_ids=[completion.state_id for completion in completions] if completions else None,
                 merged_contract=_CONTRACT,
                 step_in_pipeline=3,
             )
+            if finalize_coalesce:
+                recorder.data_flow.finalize_coalesce_effect(coordination_token=leader, merged=merged, parent_completions=completions)
             assert merged.join_group_id is not None
             return _Result(merged.join_group_id, (merged.token_id,))
         assert path == _Path.COLLECT
@@ -167,56 +168,92 @@ def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
 
 
 def _evidence(db: LandscapeDB) -> dict[str, tuple[tuple[object, ...], ...]]:
-    """Include the immutable attempt links, excluding separately committed acquisition work."""
+    """Capture all child and payload records, including the original parent."""
     with db.read_only_connection() as conn:
         return {table.name: tuple(tuple(row) for row in conn.execute(select(table).order_by(*table.primary_key))) for table in _TABLES}
 
 
-def _supplied(db: LandscapeDB) -> set[tuple[str, str]]:
-    """Read actual durable submissions, allowing cold retries to adopt the prior bytes."""
-    cols = payload_acquisitions_table.c
+def _check_group(db: LandscapeDB, path: _Path, result: _Result, digest: str) -> str:
     with db.read_only_connection() as conn:
-        return {(attempt, digest) for attempt, digest in conn.execute(select(cols.attempt_id, cols.sha256).where(cols.supplied.is_(True)))}
-
-
-def _publication_ids(db: LandscapeDB, path: _Path, result: _Result) -> tuple[str, ...]:
-    """Derive each publication identity from independently observed owner rows."""
-    owners = [("tokens", key) for key in result.token_ids]
-    with db.read_only_connection() as conn:
-        tokens = tokens_table.c
-        run_id = conn.execute(select(tokens.run_id).where(tokens.token_id.in_(result.token_ids)).distinct()).scalar_one()
+        t = tokens_table.c
+        run_id = conn.execute(select(t.run_id).where(t.token_id.in_(result.token_ids)).distinct()).scalar_one()
+        assert len(result.token_ids) == (1 if path == _Path.COALESCE else 2)
         if path == _Path.COALESCE:
-            effects = coalesce_effects_table.c
-            effect = conn.execute(
-                select(effects.effect_id).where(
-                    effects.result_token_id == result.token_ids[0], effects.result_join_group_id == result.group
-                )
-            ).scalar_one()
-            owners.append(("coalesce_effects", effect))
-        assert len(owners) == 2
-        identities = tuple(stable_hash((run_id, table, key)) for table, key in owners)
-        p, d = payload_publications_table.c, payload_declarations_table.c
-        actual = conn.execute(
-            select(p.owner_table, p.owner_key, p.publication_id, p.operation_id, d.operation_id, d.edge_count)
-            .join_from(payload_publications_table, payload_declarations_table, d.publication_id == p.publication_id)
-            .where(p.publication_id.in_(identities))
-        )
-        assert set(actual) == {
-            (table, key, identity, f"{table}:{identity}", f"{table}:{identity}", 0)
-            for (table, key), identity in zip(owners, identities, strict=True)
+            effect = conn.execute(select(coalesce_effects_table)).one()
+            assert (effect.result_token_id, effect.result_join_group_id, effect.expected_token_data_ref) == (
+                result.token_ids[0],
+                result.group,
+                _envelope(digest),
+            )
+        prefixes = [stable_hash((run_id, "tokens", key)) for key in result.token_ids]
+        reader = stable_hash(_READER)
+        if path == _Path.FORK:
+            expected = {(prefixes[0] + reader, digest)}
+        else:
+            blobs = [digest] if path == _Path.COALESCE else [sha256(b"source").hexdigest(), digest]
+            expected = {
+                (prefix + role, ref)
+                for prefix, blob in zip(prefixes, blobs, strict=True)
+                for role, ref in ((reader, blob), (stable_hash("token_data_ref"), _envelope(blob)))
+            }
+        u = payload_uses_table.c
+        actual = {
+            (site, ref)
+            for site, ref in conn.execute(select(u.site, u.digest).where(u.owner_id == run_id, u.purpose == "CONTENT"))
+            if site[:64] in prefixes
         }
-        return identities
+        assert actual == expected
+        return prefixes[0 if path == _Path.FORK else -1] + reader
 
 
 class _StopPublication(Exception):
-    """Fail after both declarations and the operation's final owner writes have executed."""
+    """Fail after the exact uses and the operation's final owner writes have executed."""
 
 
 class ChildPublicationCases:
+    @pytest.mark.parametrize("path", [_Path.FORK, _Path.EXPAND])
+    def test_stale_claim_cannot_publish_any_child(self, ledger_db: LandscapeDB, tmp_path: Path, path: _Path) -> None:
+        drive = _prepare(ledger_db, tmp_path, path)
+        with ledger_db.write_connection() as conn:
+            assert conn.execute(token_work_items_table.update().values(attempt=2)).rowcount == 1
+        before = _evidence(ledger_db)
+        with pytest.raises(SchedulerLeaseLostError):
+            drive.perform(drive.factory, drive.digest)
+        assert _evidence(ledger_db) == before
+
+    @pytest.mark.parametrize("fault", ["missing", "changed"])
+    def test_publication_rechecks_both_inserted_children(self, ledger_db: LandscapeDB, tmp_path: Path, fault: str) -> None:
+        drive = _prepare(ledger_db, tmp_path, _Path.EXPAND)
+        before = _evidence(ledger_db)
+
+        def damage(conn: Connection, statement: object, *args: object) -> None:
+            if not isinstance(statement, Insert) or statement.table is not token_lineage_frames_table:
+                return
+            links = token_parents_table.c
+            key = conn.execute(select(links.token_id).where(links.ordinal == 1)).scalar_one()
+            if fault == "missing":
+                for table in (token_lineage_frames_table, token_parents_table, tokens_table):
+                    assert conn.execute(table.delete().where(table.c.token_id == key)).rowcount == 1
+            else:
+                assert (
+                    conn.execute(
+                        tokens_table.update()
+                        .where(tokens_table.c.token_id == key)
+                        .values(token_data_ref=_envelope(sha256(b"source").hexdigest()))
+                    ).rowcount
+                    == 1
+                )
+
+        event.listen(ledger_db.engine, "after_execute", damage)
+        try:
+            with pytest.raises(AuditIntegrityError, match="Missing child token" if fault == "missing" else "Stored child reference"):
+                drive.perform(drive.factory, drive.digest)
+        finally:
+            event.remove(ledger_db.engine, "after_execute", damage)
+        assert _evidence(ledger_db) == before
+
     @pytest.mark.parametrize("path", list(_Path))
-    def test_late_failure_rolls_back_owner_group_lineage_and_both_publications(
-        self, ledger_db: LandscapeDB, tmp_path: Path, path: _Path
-    ) -> None:
+    def test_late_failure_rolls_back_owner_group_lineage_and_sites(self, ledger_db: LandscapeDB, tmp_path: Path, path: _Path) -> None:
         drive = _prepare(ledger_db, tmp_path, path)
         before = _evidence(ledger_db)
         inserts: list[str] = []
@@ -235,7 +272,7 @@ class ChildPublicationCases:
                 return
             transactions.add(conn.get_transaction())
             inserts.append(statement.table.name)
-            if terminal.name in inserts and inserts.count(payload_declarations_table.name) == 2:
+            if terminal.name in inserts and payload_uses_table.name in inserts:
                 raise _StopPublication
 
         event.listen(ledger_db.engine, "after_execute", fail_after_insert)
@@ -246,62 +283,39 @@ class ChildPublicationCases:
             event.remove(ledger_db.engine, "after_execute", fail_after_insert)
         assert len(transactions) == 1 and None not in transactions
         assert tokens_table.name in inserts and token_parents_table.name in inserts
-        assert inserts.count(payload_publications_table.name) == 2
+        assert payload_uses_table.name in inserts
         assert _evidence(ledger_db) == before
         committed = drive.perform(drive.resume(), drive.digest)
         after = _evidence(ledger_db)
         assert len(after[tokens_table.name]) == len(before[tokens_table.name]) + len(committed.token_ids)
-        for table in (payload_publications_table, payload_declarations_table):
-            assert len(after[table.name]) == len(before[table.name]) + 2
-        _publication_ids(ledger_db, path, committed)
+        _check_group(ledger_db, path, committed, drive.digest)
 
     @pytest.mark.parametrize("path", list(_Path))
-    def test_exact_warm_and_cold_retry_preserves_prior_receipts_and_rejects_changed_dependency(
+    def test_exact_warm_and_cold_retry_preserves_sites_and_rejects_changed_dependency(
         self, ledger_db: LandscapeDB, tmp_path: Path, path: _Path
     ) -> None:
         drive = _prepare(ledger_db, tmp_path, path)
-        staged = _supplied(ledger_db)
         committed = drive.perform(drive.factory, drive.digest)
-        _publication_ids(ledger_db, path, committed)
-        supplied = _supplied(ledger_db)
-        # The publication that records a payload is what registers it, so the dependency appears with the first commit.
-        assert drive.digest not in {digest for _, digest in staged}
-        assert drive.digest in {digest for _, digest in supplied}
-        assert staged < supplied
+        _check_group(ledger_db, path, committed, drive.digest)
         before = _evidence(ledger_db)
         assert drive.perform(drive.factory, drive.digest) == committed
         assert _evidence(ledger_db) == before
         assert drive.perform(drive.resume(), drive.digest) == committed
         assert _evidence(ledger_db) == before
-        assert _supplied(ledger_db) == supplied
-        if path == _Path.FORK:
-            # The roster is identical. Only the typed reference on the left route changed.
-            with pytest.raises(PayloadPublicationDiscrepancy, match="prior publication"):
-                drive.perform(drive.resume(), drive.other)
-        else:
-            with pytest.raises(AuditIntegrityError, match="divergent"):
-                drive.perform(drive.resume(), drive.other)
+        with pytest.raises(AuditIntegrityError, match="site" if path == _Path.FORK else "divergent"):
+            drive.perform(drive.resume(), drive.other)
         assert _evidence(ledger_db) == before
-        # The fork retry adopted the other payload before it was refused, which registers the bytes staged for it.
-        assert {digest for _, digest in _supplied(ledger_db) - supplied} == ({drive.other} if path == _Path.FORK else set())
 
     @pytest.mark.parametrize("path", list(_Path))
-    def test_retry_refuses_to_rebuild_missing_second_declaration(self, ledger_db: LandscapeDB, tmp_path: Path, path: _Path) -> None:
+    def test_retry_refuses_to_rebuild_missing_child_site(self, ledger_db: LandscapeDB, tmp_path: Path, path: _Path) -> None:
         drive = _prepare(ledger_db, tmp_path, path)
         committed = drive.perform(drive.factory, drive.digest)
-        first, second = _publication_ids(ledger_db, path, committed)
-        # Test-only damage to the private schema. The other publication, all
-        # owner rows and the exact original seal and association rows survive.
+        site = _check_group(ledger_db, path, committed, drive.digest)
         with ledger_db.write_connection() as conn:
-            if conn.dialect.name == "postgresql":
-                conn.exec_driver_sql("DROP TRIGGER trg_payload_declarations_delete ON payload_declarations")
-            else:
-                conn.exec_driver_sql("DROP TRIGGER trg_payload_declarations_delete")
-            key = payload_declarations_table.c.publication_id
-            assert conn.execute(payload_declarations_table.delete().where(key == second)).rowcount == 1
-            assert conn.scalars(select(key).where(key.in_((first, second)))).all() == [first]
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_uses_delete" + (" ON payload_uses" if conn.dialect.name == "postgresql" else ""))
+            assert conn.execute(payload_uses_table.delete().where(payload_uses_table.c.site == site)).rowcount == 1
         damaged = _evidence(ledger_db)
-        with pytest.raises(PayloadPublicationDiscrepancy, match="prior publication"):
+        with pytest.raises(AuditIntegrityError, match="site"):
             drive.perform(drive.resume(), drive.digest)
         assert _evidence(ledger_db) == damaged
 

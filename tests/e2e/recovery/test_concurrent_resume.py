@@ -711,7 +711,7 @@ class TestTwoResumesSameRunId:
         )
         assert claimed is not None and claimed.token_id == crashed_token and claimed.attempt == 2
         _decide_claimed_token(crashed, claimed, winner_id)
-        crashed.repo.mark_terminal(
+        scheduler.mark_terminal(
             work_item_id=claimed.work_item_id,
             expected_lease_owner=winner_id,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=winner_id),
@@ -1231,7 +1231,8 @@ class TestTwoResumesSameRunId:
         # ── A2: follower claims the READY row under its own worker_id ─────
         # Simulate the follower claiming via claim_ready (the production verb).
         # The follower is ACTIVE in run_workers, so the membership fence admits it.
-        follower_claimed = crashed.scheduler_for(follower_id).claim_ready(
+        follower_scheduler = crashed.scheduler_for(follower_id)
+        follower_claimed = follower_scheduler.claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1249,7 +1250,7 @@ class TestTwoResumesSameRunId:
 
         # Mark the fresh token terminal (follower completed it).
         _decide_claimed_token(crashed, follower_claimed, follower_id)
-        crashed.repo.mark_terminal(
+        follower_scheduler.mark_terminal(
             work_item_id=follower_claimed.work_item_id,
             expected_lease_owner=follower_id,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -1281,14 +1282,15 @@ class TestTwoResumesSameRunId:
         assert recovered == 1, "exactly one expired lease recovered (crashed-worker-1)"
 
         # Claim + drive the recovered item to TERMINAL.
-        recovered_claim = crashed.scheduler_for(leader_id).claim_ready(
+        leader_scheduler = crashed.scheduler_for(leader_id)
+        recovered_claim = leader_scheduler.claim_ready(
             lease_owner=leader_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=leader_id),
         )
         assert recovered_claim is not None and recovered_claim.token_id == crashed_token
         _decide_claimed_token(crashed, recovered_claim, leader_id)
-        crashed.repo.mark_terminal(
+        leader_scheduler.mark_terminal(
             work_item_id=recovered_claim.work_item_id,
             expected_lease_owner=leader_id,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=leader_id),

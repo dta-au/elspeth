@@ -372,8 +372,7 @@ record.
 - A `blob_rows` source checks its files before its first row. If one is not
   visible, the run stops before any row. Start it again.
 - If a row names a late file that no step reads, the output contains the row
-  with its reference unchanged. This run then does not protect that file from
-  retention.
+  with its reference unchanged.
 - A late file that holds the run's own records, or that is late when another
   worker or a resume takes over a recorded row, still stops the run. Resume the
   run after a few minutes.
@@ -401,11 +400,12 @@ can be replayed and verified.
 ### The database was slow or stuck
 
 A payload ledger step that meets a lock wait, a time limit or a lost
-connection before its commit is repeated in a new transaction, for up to 30
-seconds per operation. While a run is at work, the first eight attempts in a
+connection before its commit is repeated in a new transaction. The usual
+wait budget is 30 seconds. A manifest check gets 30 seconds per group
+of up to 100 members. While a run is at work, the first eight attempts in a
 row that it loses to a deadlock or with its connection do not count towards
-the 30 seconds, however long they took; a server that accepts no connection
-always does. The first wait of a step is logged once as a warning:
+the budget. Time spent waiting for a server that accepts no connection
+always counts. The first wait of a step is logged once as a warning:
 
 ```text
 The payload ledger is waiting for the Landscape database (<dialect> <host> <database>) in its <step> step: <reason>. It repeats the step within its limits.
@@ -416,10 +416,8 @@ note on that error says how long and how often the ledger waited, on which
 database, and in which step. The note also says what is known about the
 step:
 
-- `This step saved nothing.` The step never sent its commit.
-- `This step saved nothing. The claim before it is saved; ...` The step was
-  a seal or an abort. The claim that it follows is saved, and its attempt
-  stays pending until a takeover or a resume settles it.
+- `This step saved nothing.` The `start` or `settle` step did not commit.
+- `This step only reads.` The ledger was checking a record.
 - `It is not known whether the step that this read confirms was saved.` The
   commit was sent and the read that confirms it ran out of time. The run
   ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
@@ -435,9 +433,8 @@ In each case a resume is safe: it writes nothing twice.
 Where a metrics exporter is installed, the counters
 `payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
 `payload_ledger_phase_budget_exhausted_total` show such waits by step and
-reason before a run fails. The reason `removal` is a run that waits for
-content which `purge` or `reconcile-payloads` is removing; see
-[Interpret progress and retry](database-maintenance.md#interpret-progress-and-retry).
+reason before a run fails. Steps are `start`, `settle`, `check` and
+`confirmation`.
 
 The time that a step itself needs does not use the budget up: to write, read
 and check its payload files, and to run and commit its transaction. On
@@ -505,8 +502,7 @@ start came and exits with code 3:
   again.
 
 The web service records a run that was cancelled during its start at its next
-recovery pass. A stopped start can leave a reservation of stored payloads. It
-does not affect the next start. The first purge after 10 minutes removes it.
+recovery pass.
 
 A row whose lock wait you stopped goes back to the queue, and a resume begins
 it again at once. If the lock is still held at that moment, or if the row's

@@ -97,11 +97,9 @@ a control the deployment requires is refused and changes nothing. In an
 admitted Sessions store, Composer conversations with tool calls recorded by an
 earlier release cannot show their transcript or continue; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
-current snapshot format. Payload purge requires an enrolled single-host Linux deployment.
-There is no automatic cleanup. Before first use, review the
-[enrollment and purge procedure](docs/runbooks/database-maintenance.md#payload-retention).
-Once purge marks a run, you cannot resume it, copy its payloads for replay
-or restart its audit export, even if another run keeps the same bytes.
+current snapshot format. ELSPETH removes no stored payload files in this release.
+Review [payload storage and capacity](docs/runbooks/database-maintenance.md#payload-retention)
+before deployment.
 See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
 
@@ -116,20 +114,17 @@ Epoch 82 records shared pipeline imports,
 their files and publication attempts. The current schema retains the Composer
 tool effect receipt table introduced in epoch 80 and the two indexed keys
 for replaying private Composer evidence introduced in epoch 81.
+
 ELSPETH refuses Sessions stores from earlier releases on open. It also
 refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds.
-Preserve the old store and provision a new epoch-85 Sessions store.
-There is no migration.
-
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
-It also refuses epoch-52, epoch-53, epoch-54 and epoch-55 stores from earlier 0.8.21 builds.
-Preserve the old Landscape store and provision a new epoch-56 Landscape store.
-A source that was not read to its end is recorded as `cut_short` from epoch 56.
-Epoch 55 lets a run that is being prepared hold stored payloads while it makes progress.
-Epoch 54 records which decision routed a failed row to a sink.
-Epoch 53 introduced the payload ledger. Keep the old payload store with its
-original database and use a fresh, empty payload directory for the new one.
-Old share links stop working and library entries do not carry over.
+It also refuses Landscape epochs 52 through 56 from earlier 0.8.21 builds.
+Preserve the old installation with its databases and payload folder.
+Provision a fresh Landscape database (epoch 57), an empty payload folder
+and a fresh Sessions store (epoch 85) together. This includes upgrades
+from Landscape epoch 56 and earlier builds of Sessions epoch 85, where
+`shared_imports` had a different layout. There is no migration.
+Reissue review links in version 3 and republish library entries you need.
 Finish pending audit exports with the earlier application and retain it to
 verify existing bundles. New exports use `audit-export-v4` and record the run's
 rate limit policy and each call's wait separately from provider latency.
@@ -262,10 +257,8 @@ upgrade actions apply.
   to resume, because the plugin policy hash changes.
 - A Web Composer graph that feeds `report_assemble` straight into a `text`
   sink is refused; insert `line_explode`.
-- New shares are stored under `shares/` in the payload store. Links created
-  earlier keep working but remain purge-exposed, and `purge --payload-dir`
-  must never point at `shares/`. Library entries published earlier must be
-  republished before they can be forked.
+- New shares are stored under `shares/` in the payload store. Library entries
+  published earlier must be republished before they can be forked.
 - CI runs one Python 3.14 lane, so required status-check names change and the
   repository ruleset must be updated to match.
 - Many plugin configurations and inputs that used to load are now refused, and

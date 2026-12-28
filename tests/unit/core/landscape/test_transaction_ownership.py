@@ -18,7 +18,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.journal import JournalRecord, LandscapeJournal
 from elspeth.core.landscape.schema import calls_table
 from elspeth.core.landscape.transaction_ownership import _transactions, require_no_active_transaction
-from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
+from elspeth.core.payload_ledger.arbitration import NestedAcquisitionError
 
 
 def _refused(engine: Engine) -> None:
@@ -259,7 +259,6 @@ def test_failed_journal_precommit_releases_owner_after_physical_rollback(tmp_pat
 
 
 def test_sqlcipher_reports_idle_after_commit(tmp_path: Path) -> None:
-    pytest.importorskip("sqlcipher3")
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'cipher.db'}", passphrase="synthetic test phrase") as db, db.engine.connect() as conn:
         with conn.begin():
             _refused(db.engine)

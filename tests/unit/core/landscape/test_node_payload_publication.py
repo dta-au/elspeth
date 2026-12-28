@@ -14,11 +14,13 @@ from sqlalchemy import event as sql_event
 from sqlalchemy import select
 
 from elspeth.contracts import Determinism, NodeStateStatus, NodeType, RoutingMode, RoutingSpec
-from elspeth.contracts.audit import NodeAttempt
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, TransformSuccessReason
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.canonical import stable_hash
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
@@ -27,21 +29,18 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_member_transaction
 from elspeth.core.landscape.schema import (
     node_states_table,
-    payload_acquisitions_table,
-    payload_associations_table,
-    payload_obligations_table,
-    payload_publications_table,
     routing_events_table,
 )
+from elspeth.core.payload_ledger.arbitration import NestedAcquisitionError
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
 from elspeth.core.payload_ledger.member import for_member
-from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.replay_payload_store import collect_source_payload_refs
 from tests.fixtures.landscape import make_factory, make_recorder_with_run, register_test_node
+from tests.fixtures.run_payload_admission import finish_run, promoted, staged
+from tests.helpers.payload_writes import owner_uses
 from tests.unit.core.landscape.test_quarantine_ingest import _Harness, _ingest
-from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 
 _REASON: ConfigGateReason = {"condition": "x", "result": "true"}
 _BYTES = b'{"condition":"x","result":"true"}'
@@ -58,6 +57,7 @@ class _Run:
     store: RunPayloadStore
     factory: RecorderFactory
     leader: CoordinationToken
+    graph: ExecutionGraph
 
     def fresh(self) -> RunPayloadStore:
         return RunPayloadStore.resume(self.store.db, binding=self.store.binding, token=self.leader, dependencies=self.store.dependencies)
@@ -68,20 +68,20 @@ class _Run:
         )
         return self.factory.execution.begin_node_state("token", node, 1, {"x": 1}, member_token=self.leader.membership).state_id
 
-    def roles(self) -> list[tuple[str, str, str, str, bool, bool, str]]:
-        p, a, o, m = payload_publications_table.c, payload_associations_table.c, payload_obligations_table.c, payload_acquisitions_table.c
+    def roles(self) -> set[tuple[str, str]]:
+        source = stable_hash((self.store.run_id, "rows", "row"))
         with self.store.db.read_only_connection() as conn:
-            return list(
-                conn.execute(
-                    select(p.owner_table, p.owner_key, a.field_name, a.sha256, a.critical, m.supplied, o.attempt_id)
-                    .select_from(payload_publications_table)
-                    .join(payload_associations_table, a.publication_id == p.publication_id)
-                    .join(payload_obligations_table, (o.publication_id == p.publication_id) & (o.sha256 == a.sha256))
-                    .join(payload_acquisitions_table, (m.attempt_id == o.attempt_id) & (m.sha256 == o.sha256))
-                    .where(p.owner_table.in_(("node_states", "routing_events")), p.holder_id == self.store.run_id)
-                    .order_by(p.owner_key)
-                ).tuples()
-            )
+            from elspeth.core.landscape.schema import rows_table
+
+            sources = {source, *(stable_hash((self.store.run_id, "rows", row)) for row in conn.scalars(select(rows_table.c.row_id)))}
+        return {
+            (site, ref)
+            for _, _, _, purpose, site, ref in owner_uses(self.store.db, "RUN", self.store.run_id)
+            if purpose == "CONTENT" and site and site[:64] not in sources
+        }
+
+    def site(self, table: str, key: str, role: str) -> str:
+        return stable_hash((self.store.run_id, table, key)) + stable_hash(role)
 
 
 class NodePublicationCases:
@@ -121,10 +121,10 @@ class NodePublicationCases:
                 )
             for edge, dest in (("left", "plain"), ("right", "sink_bad")):
                 factory.data_flow.register_edge("gate", dest, edge, RoutingMode.COPY, edge_id=edge, coordination_token=leader)
-            yield _Run(store, factory, leader)
+            yield _Run(store, factory, leader, graph)
 
     @pytest.mark.parametrize("chosen_keys", [False, True])
-    def test_route_publishes_one_owner_and_cold_retry_keeps_original_attempt(self, run: _Run, chosen_keys: bool) -> None:
+    def test_route_publishes_one_owner_and_cold_retry_keeps_original_site(self, run: _Run, chosen_keys: bool) -> None:
         state = run.begin("gate")
         event = run.factory.execution.record_routing_event(
             state,
@@ -137,7 +137,7 @@ class NodePublicationCases:
         )
         assert event.reason_ref == _REF
         original = run.roles()
-        assert [r[:-1] for r in original] == [("routing_events", event.event_id, "reason_ref", _REF, False, True)]
+        assert original == {(run.site("routing_events", event.event_id, "reason_ref"), _REF)}
         replay = make_factory(run.store.db, payload_store=run.fresh()).execution
         retry = replay.record_routing_event(state, "left", RoutingMode.COPY, _REASON, member_token=run.leader.membership)
         assert retry == event
@@ -150,7 +150,7 @@ class NodePublicationCases:
         event = make_factory(run.store.db, payload_store=writer).execution.record_routing_event(
             state, "left", RoutingMode.COPY, _REASON, member_token=run.leader.membership, reason_ref=_REF
         )
-        assert [r[:-1] for r in run.roles()] == [("routing_events", event.event_id, "reason_ref", _REF, False, False)]
+        assert run.roles() == {(run.site("routing_events", event.event_id, "reason_ref"), _REF)}
         assert writer.retrieve(_REF) == _BYTES
 
     def test_existing_event_missing_publication_is_not_repaired_by_a_retry(self, run: _Run) -> None:
@@ -159,9 +159,9 @@ class NodePublicationCases:
         prepared = repo.prepare_routing_event(state, "left", RoutingMode.COPY, _REASON, owner="test", member_token=run.leader.membership)
         with run.store.db.write_connection() as conn:
             conn.execute(routing_events_table.insert().values(**repo._routing_event_values(prepared.event, run_id=run.store.run_id)))
-        with pytest.raises(PayloadPublicationDiscrepancy):
+        with pytest.raises(AuditIntegrityError, match="site"):
             repo.record_routing_event(state, "left", RoutingMode.COPY, _REASON, member_token=run.leader.membership)
-        assert run.roles() == []
+        assert not run.roles()
 
     @pytest.mark.parametrize("node", ["gate", "blob"])
     def test_publication_failure_rolls_back_owner(self, run: _Run, node: str) -> None:
@@ -169,7 +169,7 @@ class NodePublicationCases:
         value = run.fresh().store(_BYTES)
 
         def fail_after_publication(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-            if statement.lstrip().lower().startswith("insert into payload_associations"):
+            if statement.lstrip().lower().startswith("insert into payload_uses"):
                 raise RuntimeError("injected association failure")
 
         sql_event.listen(run.store.db.engine, "after_cursor_execute", fail_after_publication)
@@ -191,23 +191,15 @@ class NodePublicationCases:
         with run.store.db.read_only_connection() as conn:
             assert conn.scalar(select(node_states_table.c.status)) == NodeStateStatus.OPEN
             assert conn.scalar(select(routing_events_table.c.event_id)) is None
-            assert (
-                conn.scalar(
-                    select(payload_publications_table.c.publication_id).where(
-                        payload_publications_table.c.owner_table.in_(("node_states", "routing_events"))
-                    )
-                )
-                is None
-            )
-        assert run.roles() == []
+        assert not run.roles()
 
     def test_preparation_refuses_nested_before_another_checkout(self, run: _Run) -> None:
         state = run.begin("gate")
         with run.store.db.write_connection(), pytest.raises(NestedAcquisitionError):
             run.factory.execution.record_routing_event(state, "left", RoutingMode.COPY, _REASON, member_token=run.leader.membership)
-        assert run.roles() == []
+        assert not run.roles()
 
-    def test_fork_uses_one_seal_and_an_association_per_event(self, run: _Run) -> None:
+    def test_fork_keeps_one_site_per_event(self, run: _Run) -> None:
         state = run.begin("gate")
         member = run.leader.membership
         scheduler = run.factory.scheduler
@@ -231,9 +223,8 @@ class NodePublicationCases:
             member_token=member,
             work_item=item,
         )
-        roles = run.roles()
-        assert [r[:-1] for r in roles] == sorted(("routing_events", e.event_id, "reason_ref", _REF, False, True) for e in events)
-        assert len({r[-1] for r in roles}) == 1
+        assert len(events) == 2
+        assert run.roles() == {(run.site("routing_events", e.event_id, "reason_ref"), _REF) for e in events}
 
     def test_new_quarantine_state_publishes_its_divert_reason(self, run: _Run) -> None:
         edge = run.factory.data_flow.register_edge(
@@ -242,7 +233,7 @@ class NodePublicationCases:
         _ingest(_Harness(run.store.db, run.factory, run.leader, edge.edge_id), {"x": 1})
         with run.store.db.read_only_connection() as conn:
             route = conn.execute(select(routing_events_table)).one()
-        assert [r[:-1] for r in run.roles()] == [("routing_events", route.event_id, "reason_ref", route.reason_ref, True, True)]
+        assert run.roles() == {(run.site("routing_events", route.event_id, "reason_ref"), route.reason_ref)}
 
     @pytest.mark.parametrize(
         ("node", "field", "location"),
@@ -268,8 +259,57 @@ class NodePublicationCases:
             serialized_metadata=metadata if serialized else None,
         )
         assert finished.success_reason_json == metadata.success_reason_json
-        assert [r[:-1] for r in run.roles()] == [("node_states", state, location, ref, True, False)]
+        assert run.roles() == {(run.site("node_states", state, location), ref)}
         assert writer.retrieve(ref) == b"fetch result"
+
+    def test_replay_rejects_exchanged_fetch_metadata_before_reading_either_blob(self, run: _Run, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        member = run.leader.membership
+        refs = [run.store.store(payload) for payload in (b"first", b"second")]
+        states = []
+        for index, ref in enumerate(refs):
+            _, token = run.factory.data_flow.create_row_with_token(
+                "source", index, {"x": index}, source_row_index=index, ingest_sequence=index, coordination_token=run.leader
+            )
+            state = run.factory.execution.begin_node_state(token.token_id, "blob", 1, {"x": index}, member_token=member)
+            states.append(
+                run.factory.execution.complete_node_state(
+                    state.state_id,
+                    NodeStateStatus.COMPLETED,
+                    member_token=member,
+                    output_data={"ok": True},
+                    duration_ms=1.0,
+                    success_reason={"action": "enriched", "metadata": {"fetch_payload_hash": ref, "fetch_request_hash": "0" * 64}},
+                )
+            )
+            run.factory.data_flow.record_token_outcome_leader(
+                TokenRef(token_id=token.token_id, run_id=run.leader.run_id),
+                TerminalOutcome.SUCCESS,
+                TerminalPath.DEFAULT_FLOW,
+                sink_name="sink_bad",
+                coordination_token=run.leader,
+            )
+        origin = run.store.run_id
+        finish_run(run.store)
+        replay = staged(run.store.db, tmp_path, run_id="replay", source_run_id=origin).store
+        reader = make_factory(run.store.db, payload_store=replay)
+        accepted = collect_source_payload_refs(reader, origin, source_store=replay, graph=run.graph)
+        assert accepted.input_refs == accepted.output_refs == frozenset(refs)
+        with run.store.db.write_connection() as conn:
+            for target, other in zip(states, reversed(states), strict=True):
+                assert (
+                    conn.execute(
+                        node_states_table.update()
+                        .where(node_states_table.c.state_id == target.state_id)
+                        .values(success_reason_json=other.success_reason_json)
+                    ).rowcount
+                    == 1
+                )
+        with patch.object(RunPayloadStore, "retrieve", autospec=True, side_effect=RunPayloadStore.retrieve) as reads:
+            with pytest.raises(AuditIntegrityError, match="site"):
+                collect_source_payload_refs(reader, origin, source_store=replay, graph=run.graph)
+            assert not {call.args[1] for call in reads.call_args_list}.intersection(refs)
 
     def test_lookalike_metadata_on_unrelated_node_has_no_payload_meaning(self, run: _Run) -> None:
         state = run.begin("plain")
@@ -281,20 +321,15 @@ class NodePublicationCases:
             output_data={},
             success_reason={"action": "enriched", "metadata": {"fetch_payload_hash": "ordinary"}},
         )
-        assert run.roles() == []
+        assert not run.roles()
 
     @pytest.mark.parametrize("immediate", [False, True])
     def test_invalid_output_is_refused_before_a_payload_acquisition(self, run: _Run, immediate: bool) -> None:
         state = run.begin("blob")
         ref = run.fresh().store(_BYTES)
         reason: TransformSuccessReason = {"action": "enriched", "metadata": {"fetch_payload_hash": ref}}
-        query = select(payload_acquisitions_table.c.attempt_id).where(payload_acquisitions_table.c.sha256 == ref)
-        # The reference is staged once. Its attempt is registered only by a publication, so no row names it yet.
-        staging = run.store._ledger.staging
-        staged = staging.naming([ref])
-        with run.store.db.read_only_connection() as conn:
-            attempts = conn.execute(query).all()
-        assert (len(staged), attempts) == (1, [])
+        before = owner_uses(run.store.db, "RUN", run.store.run_id)
+        assert (run.store.binding.namespace, "RUN", run.store.run_id, "CONTENT", "", ref) in before
         with pytest.raises(ValueError):
             if immediate:
                 run.factory.execution.record_completed_node_state(
@@ -317,10 +352,8 @@ class NodePublicationCases:
                     duration_ms=1.0,
                     success_reason=reason,
                 )
-        with run.store.db.read_only_connection() as conn:
-            assert conn.execute(query).all() == attempts
-        assert staging.naming([ref]) == staged
-        assert run.roles() == []
+        assert owner_uses(run.store.db, "RUN", run.store.run_id) == before
+        assert not run.roles()
 
     def test_immediate_completion_publishes_the_actual_fetch_state(self, run: _Run) -> None:
         run.begin("gate")
@@ -335,9 +368,7 @@ class NodePublicationCases:
             coordination_token=run.leader,
             success_reason={"action": "enriched", "metadata": {"fetch_payload_hash": ref}},
         )
-        assert [r[:-1] for r in run.roles()] == [
-            ("node_states", state.state_id, '["fetch","blob","fetch_payload_hash",null]', ref, True, False)
-        ]
+        assert run.roles() == {(run.site("node_states", state.state_id, '["fetch","blob","fetch_payload_hash",null]'), ref)}
 
     def test_composed_source_renews_its_leader_fence_outside_the_savepoint(self, run: _Run) -> None:
         run.begin("gate")
@@ -370,7 +401,7 @@ class NodePublicationCases:
             assert conn.execute(
                 select(node_states_table.c.state_id).where(node_states_table.c.status == NodeStateStatus.COMPLETED)
             ).scalars().all() == [source.state_id]
-        assert run.roles() == []
+        assert not run.roles()
 
     def test_wrong_compiled_fetch_producer_cannot_change_the_recorded_role(self, run: _Run) -> None:
         state = run.begin("blob")
@@ -387,7 +418,7 @@ class NodePublicationCases:
                 duration_ms=1.0,
                 success_reason={"action": "enriched", "metadata": {"fetch_payload_hash": ref, "fetch_response_processed_hash": ref}},
             )
-        assert run.roles() == []
+        assert not run.roles()
 
     def test_composed_fetch_without_prepared_evidence_cannot_leave_a_completed_owner(self, run: _Run) -> None:
         state = run.begin("blob")
@@ -406,7 +437,7 @@ class NodePublicationCases:
             assert conn.scalar(select(node_states_table.c.status)) == NodeStateStatus.OPEN
         with run.store.db.read_only_connection() as conn:
             assert conn.scalar(select(node_states_table.c.status)) == NodeStateStatus.OPEN
-        assert run.roles() == []
+        assert not run.roles()
 
     @pytest.mark.parametrize("reason", [None, {"action": "enriched", "metadata": {"fetch_payload_hash": "ordinary"}}])
     def test_missing_or_invalid_fetch_ref_never_completes(self, run: _Run, reason: TransformSuccessReason | None) -> None:
@@ -422,7 +453,7 @@ class NodePublicationCases:
             )
         with run.store.db.read_only_connection() as conn:
             assert conn.scalar(select(node_states_table.c.status)) == NodeStateStatus.OPEN
-        assert run.roles() == []
+        assert not run.roles()
 
     @pytest.mark.parametrize("node", ["blob", "plain"])
     @pytest.mark.parametrize("remembered", [False, True])
@@ -467,7 +498,7 @@ class NodePublicationCases:
             )
         with run.store.db.read_only_connection() as conn:
             assert conn.scalar(select(node_states_table.c.status)) == NodeStateStatus.OPEN
-        assert run.roles() == []
+        assert not run.roles()
 
     def test_wrong_writer_is_refused_before_it_can_materialize_reason(self, run: _Run, tmp_path: Path) -> None:
         state = run.begin("gate")

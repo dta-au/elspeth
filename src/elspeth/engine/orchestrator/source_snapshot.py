@@ -23,7 +23,9 @@ from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.source_end import SourceNotReadToEndError, SourceReading, SourceStop
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.landscape.execution.operation_payloads import SOURCE_SNAPSHOT_VERSION, source_snapshot_ref
+from elspeth.core.payload_ledger.row_references import require_direct_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import site_prefix
 from elspeth.core.quarantine_storable import QUARANTINE_SUBSTITUTION_REPR_MAX_CHARS, storable_quarantine_row
 from elspeth.engine.admission import WorkAdmissionRefused, admit_work, advance_source
 
@@ -54,13 +56,18 @@ def load_committed_source_snapshot(
     if isinstance(payload_store, RunPayloadStore):
         if payload_store.run_id != run_id:
             raise AuditIntegrityError("Source snapshot payload authority belongs to a different run")
-        payload_store.adopt(operations[0].output_data_ref)
+        if operations[0].output_data_hash != operations[0].output_data_ref:
+            raise AuditIntegrityError("Source metadata differs from its committed hash")
+        prefix = site_prefix(run_id=run_id, table="operations", durable_key=operations[0].operation_id)
+        with payload_store.db.read_only_connection() as conn:
+            require_direct_on(conn, payload_store, prefix, "output_data_ref", operations[0].output_data_ref)
     metadata_bytes = payload_store.retrieve_bounded(operations[0].output_data_ref, max_bytes=1024)
     if metadata_bytes is None:
         raise AuditIntegrityError(f"Source {source_name!r} snapshot metadata exceeds its bound")
     snapshot_ref = source_snapshot_ref(metadata_bytes, expected_hash=operations[0].output_data_hash)
     if isinstance(payload_store, RunPayloadStore):
-        payload_store.adopt(snapshot_ref)
+        with payload_store.db.read_only_connection() as conn:
+            require_direct_on(conn, payload_store, prefix, "source_snapshot_ref", snapshot_ref)
     content = payload_store.retrieve_bounded(snapshot_ref, max_bytes=SOURCE_SNAPSHOT_MAX_BYTES)
     if content is None:
         raise AuditIntegrityError(f"Source {source_name!r} snapshot exceeds its byte bound")

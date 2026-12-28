@@ -10,13 +10,10 @@ from typing import Literal
 
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.errors import AuditIntegrityError, WriteLockHeldError
-from elspeth.contracts.payload_identity import PayloadUnderRemovalError
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
 from elspeth.core.payload_ledger.binding import PayloadBindingError, PayloadIdentityCorruptError
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
-from elspeth.core.payload_ledger.inline import PayloadRegistrationRace
-from elspeth.core.payload_ledger.protection import PayloadFrozenError
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootPopulatedError, PayloadRootUnreadableError
 from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
@@ -45,12 +42,9 @@ def waits_for_its_repair(error: BaseException) -> bool:
             PayloadProvisioningError,
             PayloadRootPopulatedError,
             PayloadRootUnreadableError,
-            # The payload store is busy: a lock, or a removal that is under way.
+            # The payload store is busy: a lock or a deadline.
             PayloadContentionError,
             PayloadDeadlineError,
-            PayloadFrozenError,
-            PayloadRegistrationRace,
-            PayloadUnderRemovalError,
             # The payload store gave no answer.
             PayloadCommitUnknown,
             PayloadUnavailableError,
@@ -310,8 +304,6 @@ _RECOVERY_DECISIONS: Mapping[DriftCause, RecoverySettlement | RecoveryWait] = Ma
         ResumeRefusalCause.TERMINAL_STATUS_CHANGED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
         ResumeRefusalCause.CHECKPOINT_NOT_LATEST: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
         ResumeRefusalCause.FIRST_EFFECT_BOUNDARY_CROSSED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
-        # Only a finished run's payloads are purged.
-        ResumeRefusalCause.PAYLOADS_PURGED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
         # Recovery settles a run whose sources are not read to the end as an
         # interrupted read, before any cause is asked.
         ResumeRefusalCause.SOURCE_NOT_EXHAUSTED: RecoveryWait.FOR_THE_RUNS_OWN_STATE,

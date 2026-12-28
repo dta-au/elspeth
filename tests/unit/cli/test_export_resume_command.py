@@ -19,6 +19,7 @@ import yaml
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
@@ -112,6 +113,7 @@ def _make_landscape_db_with_run(
                     completed_at=_COMPLETED_AT if run_status != "running" else None,
                     config_hash="0" * 64,
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status=run_status,

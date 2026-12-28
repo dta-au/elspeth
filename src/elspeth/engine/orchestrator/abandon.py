@@ -279,8 +279,8 @@ def abandon_leaderless_run(
 ) -> AbandonOutcome:
     """Take the dead leader's seat and finalize the run as INTERRUPTED.
 
-    Pass the verified payload binding for a runnable generation so takeover
-    can invalidate the displaced leader's pending attempts atomically.
+    Pass the verified payload binding to check the saved admission and
+    inherited content in the takeover transaction.
 
     Three durable acts, each an existing leader-fenced verb:
 

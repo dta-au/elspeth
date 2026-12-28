@@ -10,13 +10,13 @@ class TestPayloadStoreProtocol:
     """Test PayloadStore protocol definition."""
 
     def test_protocol_has_required_methods(self) -> None:
-        from elspeth.contracts.payload_store import DestructivePayloadStore, PayloadStore
+        from elspeth.contracts import payload_store
+        from elspeth.core.payload_store import FilesystemPayloadStore
 
-        ordinary = {name for name in vars(PayloadStore) if not name.startswith("_")}
-        destructive = {name for name in vars(DestructivePayloadStore) if not name.startswith("_")}
+        assert "delete" not in dir(FilesystemPayloadStore)
+        ordinary = {name for name in vars(payload_store.PayloadStore) if not name.startswith("_")}
         assert ordinary == {"store", "retrieve", "retrieve_bounded", "exists"}
-        assert PayloadStore in DestructivePayloadStore.__bases__
-        assert destructive == {"delete"}
+        assert "DestructivePayloadStore" not in vars(payload_store)
 
     def test_payload_not_found_error_is_not_a_keyerror(self) -> None:
         """PayloadNotFoundError must NOT be catchable by except KeyError.
@@ -77,6 +77,7 @@ class TestFilesystemPayloadStore:
         assert all(c in "0123456789abcdef" for c in content_hash)
 
     def test_retrieve_by_hash(self, tmp_path: Path) -> None:
+        from elspeth.contracts.payload_store import PayloadNotFoundError
         from elspeth.core.payload_store import FilesystemPayloadStore
 
         store = FilesystemPayloadStore(base_path=tmp_path)
@@ -85,6 +86,11 @@ class TestFilesystemPayloadStore:
 
         retrieved = store.retrieve(content_hash)
         assert retrieved == content
+        (tmp_path / content_hash[:2] / content_hash).unlink()
+        with pytest.raises(PayloadNotFoundError):
+            store.retrieve_bounded(content_hash, max_bytes=len(content))
+        assert store.store(content) == content_hash
+        assert store.retrieve_bounded(content_hash, max_bytes=len(content)) == content
 
     def test_relative_base_path_is_pinned_at_construction(
         self,
@@ -243,26 +249,6 @@ class TestFilesystemPayloadStore:
 
         assert expected_dir.exists()
         assert expected_file.exists()
-
-    def test_delete_removes_content(self, tmp_path: Path) -> None:
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        store = FilesystemPayloadStore(base_path=tmp_path)
-        content = b"content to delete"
-        content_hash = store.store(content)
-
-        assert store.exists(content_hash)
-        result = store.delete(content_hash)
-        assert result is True
-        assert store.exists(content_hash) is False
-
-    def test_delete_nonexistent_returns_false(self, tmp_path: Path) -> None:
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        store = FilesystemPayloadStore(base_path=tmp_path)
-        # Use valid hex format that doesn't exist in store
-        result = store.delete("c" * 64)
-        assert result is False
 
     def test_retrieve_corrupted_file_raises_integrity_error(self, tmp_path: Path) -> None:
         """Corrupted content must raise IntegrityError, never return silently."""
@@ -549,23 +535,6 @@ class TestPayloadStoreSecurityValidation:
         # Should raise, not return True/False for external file
         with pytest.raises(ValueError, match="Invalid content_hash"):
             store.exists("../outside.txt")
-
-    def test_delete_rejects_path_traversal(self, tmp_path: Path) -> None:
-        """delete() must not delete files outside base_path."""
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        store = FilesystemPayloadStore(base_path=tmp_path / "payloads")
-
-        # Create a file that should NOT be deletable
-        protected_file = tmp_path / "protected.txt"
-        protected_file.write_text("important")
-
-        # Should raise, not delete the file
-        with pytest.raises(ValueError, match="Invalid content_hash"):
-            store.delete("../protected.txt")
-
-        # File must still exist
-        assert protected_file.exists(), "Path traversal deleted file outside base_path!"
 
     def test_rejects_non_hex_characters(self, tmp_path: Path) -> None:
         """content_hash with non-hex characters must be rejected."""
@@ -871,67 +840,3 @@ class TestPayloadStoreSecurityValidation:
 
         with pytest.raises(ValueError, match="payload store directory"):
             store.exists(content_hash)
-
-    def test_delete_rejects_shard_symlink_swap_after_validation(self, tmp_path: Path) -> None:
-        """A shard directory swapped after hash validation must not receive deletes."""
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        store = FilesystemPayloadStore(base_path=tmp_path / "payloads")
-        content = b"payload protected from post-validation symlink delete"
-        content_hash = store.store(content)
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        protected = outside / content_hash
-        protected.write_bytes(b"must not be deleted")
-
-        class SwappingStore(FilesystemPayloadStore):
-            swapped = False
-
-            def _path_for_hash(self, content_hash: str) -> Path:
-                path = super()._path_for_hash(content_hash)
-                if not self.swapped:
-                    self.swapped = True
-                    backup = tmp_path / "original-shard"
-                    path.parent.rename(backup)
-                    path.parent.symlink_to(outside, target_is_directory=True)
-                return path
-
-        swapping_store = SwappingStore(base_path=tmp_path / "payloads")
-
-        with pytest.raises(ValueError, match="payload store directory"):
-            swapping_store.delete(content_hash)
-
-        assert protected.read_bytes() == b"must not be deleted"
-
-    def test_delete_binds_unlink_to_validated_shard_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A shard swap after delete validation must not unlink an outside file."""
-        import os
-
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        store = FilesystemPayloadStore(base_path=tmp_path / "payloads")
-        content = b"payload whose delete must stay in the validated shard"
-        content_hash = store.store(content)
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        protected = outside / content_hash
-        protected.write_bytes(b"must not be deleted")
-        target_parent = store.base_path / content_hash[:2]
-        backup = tmp_path / "original-delete-shard"
-        real_unlink = os.unlink
-        swapped = False
-
-        def swapping_unlink(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *args: object, **kwargs: object) -> None:
-            nonlocal swapped
-            if not swapped and Path(path).name == content_hash:
-                swapped = True
-                target_parent.rename(backup)
-                target_parent.symlink_to(outside, target_is_directory=True)
-            real_unlink(path, *args, **kwargs)
-
-        monkeypatch.setattr(os, "unlink", swapping_unlink)
-
-        assert store.delete(content_hash) is True
-
-        assert protected.read_bytes() == b"must not be deleted"
-        assert not (backup / content_hash).exists()
