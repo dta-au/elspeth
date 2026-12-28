@@ -128,6 +128,7 @@ a single summary line. From
 
 ```
 [DATABASE] Connecting...
+Rate limits: 60/min default, no wait cap; 0 services configured
 [DATABASE] ✓ Completed in 0.17s
 [GRAPH] Building...
 [GRAPH] ✓ Completed in 0.00s
@@ -157,7 +158,7 @@ fallback output` name every row that ended once, and `quarantined` is a part of
   discarded is a failed one. So is a row that a source had rejected or a step
   had failed, also if the output for such rows refused it and a fallback took it.
 - Where a pipeline forks, expands or batches rows, the counts are results and
-  not rows: 12 rows in batches of 3 give 4 results. The line then ends with
+  not rows: 12 rows in batches of 3 give 4 results. When the number of results differs from the row count, the line includes
   `rows were split or combined: the counts are results`.
 - In an interrupted or failed run the rows that had not ended are missing from
   the sum. The report of an interrupted run names how many were in work.
@@ -249,14 +250,17 @@ invalid setting, is still reported as text with a nonzero exit code and no
 error event. So is `run --format json` without `--execute` or with
 `--dry-run`: it checks the configuration, runs nothing and exits with code 1.
 
-Once a run has started, a write that finds the audit database locked waits for
-up to 80 seconds. The command logs that it is waiting: as a text line in
-console mode, and as a log record with `"level": "warning"` in JSON mode. See
-[Resume a failed run](../runbooks/resume-failed-run.md). The start of `run`
-waits a shorter time and logs nothing. If the database stays locked, the
-command exits with code 1 and a payload database error (the event
-`payload_error` in JSON mode). No row has been processed then; start the run
-again when the database is free.
+Both `run` and `resume` wait for a locked audit database, from the start on.
+Without a stop the wait has no time limit. The command reports it about once a
+minute, as a warning in console mode or a record with `"level": "warning"`
+in JSON mode.
+
+Ctrl-C ends a wait at startup. Once the run is reading rows, the wait then gets
+80 seconds more, so that finished work can be saved. Allow up to about 90 seconds
+for one wait, because a request already sent to the database has to end first.
+Each closing write after that is tried once. A second Ctrl-C can end the wait
+sooner. See
+[Resume a failed run](../runbooks/resume-failed-run.md).
 
 ### Exit Codes
 
@@ -301,6 +305,7 @@ SOURCES:
   dataverse            - Load rows from Microsoft Dataverse via OData v4 REST API.
   json                 - Load rows from a JSON file.
   null                 - A source that yields no rows.
+  power_automate       - Read a finite sequence of audited JSON pages, then admit each candidate row.
   text                 - Load one output row per text line into a configured column.
   llm                  - Issue one authored prompt and emit at most one validated source row.
 
@@ -309,6 +314,7 @@ TRANSFORMS:
   batch_data_quality_report - Report field-level batch quality counts and rates.
   batch_distribution_profile - Compute distribution summaries over aggregation batches.
   batch_drift_compare  - Compare baseline and current cohort distributions over a batch.
+  batch_duplicate_annotator - Annotate every exact duplicate participant after complete source exhaustion.
   batch_effect_size    - Compute Cohen's d and Hedges' g for batch variant comparisons.
   batch_experiment_compare - Compare experiment variants over a batch using mean deltas.
   batch_outlier_annotator - Annotate batch rows with z-score and robust-z outlier signals.
@@ -350,10 +356,11 @@ SINKS:
   aws_s3               - Write bounded cumulative CSV, JSON, or JSONL objects to AWS S3.
   azure_blob           - Write rows to Azure Blob Storage.
   csv                  - Write rows to a CSV file.
-  database             - Write rows to a database table.
+  database             - Append rows to an existing table.
   dataverse            - Write rows to Microsoft Dataverse via OData v4 REST API.
   document             - Write one configured field's whole value to a file, byte-for-byte.
   json                 - Write rows to a JSON file.
+  power_automate       - Publish each engine delivery once under the flow's atomic dedup contract.
   text                 - Write one configured string field per canonical LF-delimited record.
 ```
 
@@ -383,6 +390,8 @@ and composer knob schema for one plugin.
 
 ### Query by Run ID
 
+Use Landscape row and token IDs for `ROW_ID` and `TOKEN_ID` below.
+
 ```bash
 # Explain the latest run
 elspeth explain --run latest --database <path/to/audit.db>
@@ -395,10 +404,10 @@ elspeth explain --run e58480edd52a4292809928bd6425f4ed --database <path/to/audit
 
 ```bash
 # Explain a specific row
-elspeth explain --run latest --row 42 --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --database <path/to/audit.db>
 
 # Explain by token ID (for forked rows)
-elspeth explain --run latest --token abc123 --database <path/to/audit.db>
+elspeth explain --run latest --token "$TOKEN_ID" --database <path/to/audit.db>
 ```
 
 ### Output Formats
@@ -408,13 +417,13 @@ elspeth explain --run latest --token abc123 --database <path/to/audit.db>
 elspeth explain --run latest --database <path/to/audit.db>
 
 # Plain text (for non-interactive terminals or CI/CD)
-elspeth explain --run latest --no-tui --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --no-tui --database <path/to/audit.db>
 
 # JSON output
-elspeth explain --run latest --json --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --json --database <path/to/audit.db>
 
 # Disambiguate when a row has multiple terminal tokens (e.g., forked rows)
-elspeth explain --run latest --row 42 --sink high_values --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --sink high_values --database <path/to/audit.db>
 ```
 
 The interactive TUI shows a selectable lineage tree and detail panel. Use arrow
@@ -625,23 +634,23 @@ elspeth health --json
 - **config_dir**: Configuration directory
 - **output_dir**: Output directory
 - **plugins**: Plugin availability
-- **web**: Web interface reachability (skipped unless `--check-web` is passed)
+- **web**: Web interface reachability (passing `--check-web`, `--host` or `--port` enables the check unless you specify `--skip-web`)
 
 ### Example JSON Output
 
 ```json
 {
   "status": "healthy",
-  "version": "0.8.0",
+  "version": "0.8.21",
   "commit": "abc123f",
   "checks": {
-    "version": {"status": "ok", "value": "0.8.0"},
+    "version": {"status": "ok", "value": "0.8.21"},
     "commit": {"status": "ok", "value": "abc123f"},
     "python": {"status": "ok", "value": "3.14.10"},
     "database": {"status": "ok", "value": "connected"},
     "config_dir": {"status": "ok", "value": "./config"},
     "output_dir": {"status": "ok", "value": "./output"},
-    "plugins": {"status": "ok", "value": "9 sources, 37 transforms, 9 sinks"},
+    "plugins": {"status": "ok", "value": "10 sources, 41 transforms, 9 sinks"},
     "web": {"status": "skip", "value": "skipped via --skip-web"}
   }
 }
@@ -688,10 +697,10 @@ example rows have numeric amounts.
 
 **Verify:**
 ```bash
-cat examples/threshold_gate/output/high_values.csv | head -3
-# id,amount,description
-# 2,1500,Large purchase
-# 4,2000,Premium service
+cut -d, -f1,3,4 examples/threshold_gate/output/high_values.csv | head -3
+# id,amount,category
+# 2,1500,wholesale
+# 4,3000,wholesale
 ```
 
 ### 3. Batch Aggregation
@@ -708,10 +717,10 @@ elspeth run -s examples/batch_aggregation/settings.yaml --execute
 **Verify:**
 ```bash
 cat examples/batch_aggregation/output/batch_summaries.csv
-# category,count,sum,mean
-# electronics,5,2750,550.0
-# clothing,5,1250,250.0
-# groceries,5,375,75.0
+# count,sum,batch_size,mean,category
+# 5,1279,5,255.8,electronics
+# 5,307,5,61.4,clothing
+# 5,608,5,121.6,groceries
 ```
 
 ### 4. Deaggregation
@@ -769,8 +778,8 @@ elspeth run -s examples/audit_export/settings.yaml --execute
 ```bash
 # Check routed outputs
 wc -l examples/audit_export/output/*.csv
-#   5 corporate.csv      (4 data rows + header)
-#   5 non_corporate.csv  (4 data rows + header)
+#   3 corporate.csv      (2 data rows + header)
+#   7 non_corporate.csv  (6 data rows + header)
 
 # Check audit trail exists and has content
 ls -la examples/audit_export/output/audit_trail.json
@@ -792,7 +801,7 @@ See [Configuration Reference](../reference/configuration.md) for the complete se
 ## Web Composer
 
 The Web Composer is a browser-based authoring surface for building ELSPETH
-pipelines without hand-editing YAML. Start it with:
+pipelines without hand-editing YAML. Follow the [local web setup guide](web-local-development.md) to build the frontend, configure the server and create a user. Start it with:
 
 ```bash
 elspeth web
@@ -810,21 +819,21 @@ the conversation.
 - Drag the divider to resize the authoring pane. You can also focus the divider
   and use Left/Right Arrow, Shift+Left/Right Arrow for larger steps, or Home/End
   for its minimum or maximum width.
-- Select **Collapse authoring pane** when you want more room for the pipeline.
-  **Restore authoring pane** reopens it; the collapsed control continues to
+- Select **Hide conversation** when you want more room for the pipeline.
+  **Show conversation** reopens it; the collapsed control continues to
   report busy, error, or unread authoring status.
-- Use **Graph**, **Spec**, **YAML**, **Checks**, and **Run** to switch the
-  persistent pipeline view. Graph and Run are always available; Spec, YAML, and
+- Use **Workflow**, **Approvals**, **Spec**, **YAML**, **Checks**, and **Run** to switch the
+  persistent pipeline view. Workflow and Run are always available; Approvals, Spec, YAML, and
   Checks become available once the pipeline has content, and YAML also appears
   while a YAML proposal is pending review. Spec summarizes its
   components and configuration, YAML provides the current export controls,
   Checks carries a status badge and renders validation and audit content
   inline, and Run shows current or recent execution results.
-- Use **Focus Graph** for an optional full-screen graph. The persistent Graph
+- Use **Fullscreen** for an optional full-screen graph. The persistent Workflow
   tab remains the normal working view.
 
-The workspace action bar keeps state-dependent actions such as **Save for
-review** and **Run pipeline** reachable without scrolling the conversation.
+The workspace action bar keeps state-dependent actions such as **Share inspect
+link** and **Run pipeline** reachable without scrolling the conversation.
 **Import YAML** sits between them when the **Detail level** preference is set
 to **Show technical detail**, which is not the default. Export is not on the
 bar: the YAML tab's **Copy** and **Download** controls carry it. The plugin
@@ -847,10 +856,10 @@ Two global shortcuts select and focus persistent artifact tabs:
 
 | Shortcut | Result |
 | --- | --- |
-| `Ctrl/Cmd+Shift+G` | Select Graph. |
+| `Ctrl/Cmd+Shift+G` | Select Workflow. |
 | `Ctrl/Cmd+Shift+Y` | Select YAML when the pipeline has content. |
 
-These shortcuts select the workspace tab; they do not open Focus Graph. Press
+These shortcuts select the workspace tab; they do not open the full-screen graph. Press
 `?` outside a text field to see the complete keyboard-shortcut reference.
 
 The saved pane width and collapsed state are local interface preferences. They

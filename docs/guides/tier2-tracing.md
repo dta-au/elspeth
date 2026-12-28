@@ -1,13 +1,13 @@
 # Tier 2 Plugin Tracing Guide
 
-Tier 2 tracing provides deep LLM observability beyond the framework's Tier 1 telemetry. While Tier 1 captures latency, status, and content hashes for ALL external calls, Tier 2 captures full prompts, responses, and token-level metrics for LLM calls specifically.
+Tier 2 tracing provides deep LLM observability beyond the framework's Tier 1 telemetry. At `full` granularity Tier 1 reports external call events. Tier 2 can capture prompts, responses and token usage for LLM calls.
 
 > **Langfuse SDK v5.2+ Required**
 >
 > ELSPETH uses Langfuse SDK v5, built on OpenTelemetry standards. In a source
 > checkout, install the locked tracing extra:
 > ```bash
-> uv sync --frozen --extra tracing-langfuse
+> uv sync --frozen --extra llm --extra tracing-langfuse
 > ```
 > Do not install a second, unpinned SDK into the checkout environment.
 
@@ -24,8 +24,8 @@ ELSPETH has two independent telemetry tiers:
 
 | Aspect | Tier 1 (Framework) | Tier 2 (Plugin) |
 |--------|-------------------|-----------------|
-| **Scope** | All external calls (LLM, HTTP, SQL) | LLM calls only |
-| **Data captured** | Hashes, latency, status, call counts | Full prompts, responses, token usage |
+| **Scope** | Instrumented external calls at `full` granularity | LLM calls only |
+| **Data captured** | Call metadata, latency, status, hashes when available | Full prompts, responses, token usage |
 | **Destination** | Generic observability platforms | LLM-specific platforms |
 | **Configuration** | `telemetry:` section in settings | Plugin `options.tracing:` block |
 | **Dependency** | Optional exporters | Optional SDK per provider |
@@ -42,11 +42,11 @@ ELSPETH has two independent telemetry tiers:
 | Langfuse | Yes | Yes | Yes | Yes |
 
 **Why Azure AI doesn't work with OpenRouter:**
-Azure AI tracing auto-instruments the OpenAI SDK. OpenRouter plugins use HTTP directly via `httpx`, so there's no SDK to instrument. Use Langfuse for OpenRouter tracing.
+ELSPETH accepts `azure_ai` only with the Azure provider. OpenRouter plugins use HTTP directly via `httpx`. Use Langfuse for OpenRouter tracing.
 
 ## Azure AI (Application Insights)
 
-Azure AI tracing uses Azure Monitor OpenTelemetry to auto-instrument the OpenAI SDK. This captures full prompts and responses in Application Insights.
+Azure AI tracing configures Azure Monitor OpenTelemetry and the Azure AI Inference instrumentor.
 
 ### Configuration
 
@@ -58,7 +58,9 @@ transforms:
       deployment_name: gpt-4o
       endpoint: ${AZURE_OPENAI_ENDPOINT}
       api_key: ${AZURE_OPENAI_KEY}
-      template: |
+      schema: {mode: observed}
+      required_input_fields: [text]
+      prompt_template: |
         Analyze: {{ row.text }}
 
       # Tier 2: Azure AI tracing
@@ -72,9 +74,12 @@ transforms:
 ### Required Dependency
 
 ```bash
-uv sync --frozen --extra azure
-# azure-monitor-opentelemetry is bundled with the azure extras
+uv sync --frozen --extra llm --extra azure
 ```
+
+The locked extras supply Azure Monitor. Your environment must also provide
+`azure-ai-inference` for the instrumentor. Without it, `azure_ai` tracing
+fails at startup.
 
 ### Finding Your Connection String
 
@@ -87,17 +92,11 @@ uv sync --frozen --extra azure
 
 ### What Gets Captured
 
-With `enable_content_recording: true`:
-- Full prompt messages (system + user)
-- Full response content
-- Token usage (prompt_tokens, completion_tokens, total_tokens)
-- Latency metrics
-- Model/deployment information
-- Error details on failure
+`enable_content_recording: true` asks the instrumentor to record content. Check Application Insights for the spans your client emits. ELSPETH calls `AzureOpenAI` from the OpenAI SDK.
 
 ### Process-Level Warning
 
-Azure Monitor OpenTelemetry configures at the process level. If multiple plugins configure `azure_ai` tracing, the first one to initialize wins. All subsequent configurations are ignored.
+Azure Monitor OpenTelemetry configures at the process level. If multiple plugins configure `azure_ai` tracing, their connection string, content recording and live metrics settings must match. ELSPETH skips identical configurations and refuses conflicting ones.
 
 ## Langfuse
 
@@ -113,7 +112,9 @@ transforms:
       deployment_name: gpt-4o
       endpoint: ${AZURE_OPENAI_ENDPOINT}
       api_key: ${AZURE_OPENAI_KEY}
-      template: |
+      schema: {mode: observed}
+      required_input_fields: [text]
+      prompt_template: |
         Analyze: {{ row.text }}
 
       # Tier 2: Langfuse tracing
@@ -121,8 +122,8 @@ transforms:
         provider: langfuse
         public_key: ${LANGFUSE_PUBLIC_KEY}
         secret_key: ${LANGFUSE_SECRET_KEY}
-        host: https://cloud.langfuse.com  # Default, or self-hosted URL
-        tracing_enabled: true  # v3: Can be disabled per-plugin (default: true)
+        host: https://cloud.langfuse.com  # Required, or use a self-hosted URL
+        tracing_enabled: true  # Can be disabled per-plugin (default: true)
 ```
 
 ### Host Constraints
@@ -152,7 +153,7 @@ because plaintext transport exposes both API keys to anything on the path.
 ### Required Dependency
 
 ```bash
-uv sync --frozen --extra tracing-langfuse
+uv sync --frozen --extra llm --extra tracing-langfuse
 ```
 
 > **Note:** Langfuse SDK v5.2+ is required and pinned by `uv.lock`. This
@@ -160,7 +161,7 @@ uv sync --frozen --extra tracing-langfuse
 > management and is thread-safe for concurrent pipeline execution.
 
 The Web Composer's operator telemetry custody depends on reviewed
-OpenTelemetry SDK internals. ELSPETH 0.8.12 locks the SDK and OTLP exporters
+OpenTelemetry SDK internals. ELSPETH 0.8.21 locks the SDK and OTLP exporters
 to 1.45.2 and the Prometheus exporter to 0.66b1. Keep those exact versions
 together when installing the web interface; its startup check refuses an
 unreviewed SDK or exporter version. Existing Langfuse `host`, credential and
@@ -181,27 +182,21 @@ tracing configuration fields remain supported.
 ### What Gets Captured
 
 For real-time plugins (llm with provider: azure, llm with provider: openrouter, etc.):
-- Full prompt content
-- Full response content
-- Token usage (input, output, total)
+- Prompt messages with image metadata in place of image bytes
+- Response content on success
+- Input and output token counts when available
 - Provider latency (`latency_ms`) and wait for rate limit capacity (`limiter_wait_ms`) in Langfuse metadata when measured
 - Model information
 - Token ID for correlation with Landscape
 
 For multi-query plugins (llm with provider: azure and queries, llm with provider: openrouter and queries):
-- Trace per row (not per query)
-- Aggregate query count and success count
-- Total latency for all queries in the row
-
-For batch plugins:
-- Azure Batch: Job-level trace (submit/complete events, not per-row)
-- OpenRouter Batch: Per-call traces (full observability)
+- A span and generation per recorded call, with the query name and row identity on the span
 
 ### Langfuse Advantages
 
 Unlike Azure AI auto-instrumentation:
 - **Per-instance configuration:** Each plugin can have different Langfuse settings
-- **Works with any plugin:** HTTP-based manual instrumentation, not SDK-dependent
+- **Works with OpenRouter:** The LLM transform records observations through the Langfuse SDK
 - **Self-hosted option:** Keep data on-premises if required
 - **LLM-specific features:** Prompt versioning, A/B testing, evaluation scores
 - **Thread-safe:** Uses OpenTelemetry thread-local context (safe for concurrent pipelines)
@@ -222,12 +217,14 @@ Tier 1 and Tier 2 serve different purposes and can (and should) be used together
 # Tier 1: Framework telemetry to Datadog for operational monitoring
 telemetry:
   enabled: true
-  granularity: rows
+  granularity: full
   exporters:
     - name: datadog
       options:
         service_name: my-pipeline
         env: production
+        agent_host: localhost
+        agent_port: 8126
 
 # Tier 2: LLM-specific tracing to Langfuse for prompt engineering
 transforms:
@@ -237,12 +234,15 @@ transforms:
       deployment_name: gpt-4o
       endpoint: ${AZURE_OPENAI_ENDPOINT}
       api_key: ${AZURE_OPENAI_KEY}
-      template: |
+      schema: {mode: observed}
+      required_input_fields: [text]
+      prompt_template: |
         Analyze: {{ row.text }}
       tracing:
         provider: langfuse
         public_key: ${LANGFUSE_PUBLIC_KEY}
         secret_key: ${LANGFUSE_SECRET_KEY}
+        host: https://cloud.langfuse.com
 ```
 
 **Workflow with both tiers:**
@@ -255,7 +255,7 @@ transforms:
 
 ## Tier 1 + Tier 2 Azure AI Conflict
 
-**Warning:** Using Azure AI for BOTH Tier 1 telemetry AND Tier 2 plugin tracing can cause conflicts.
+The Tier 1 Azure Monitor exporter creates its own tracer provider. Tier 2 Azure AI tracing uses process-wide settings.
 
 ### The Problem
 
@@ -263,13 +263,13 @@ Both systems use OpenTelemetry:
 - Tier 1 `azure_monitor` exporter configures OTEL for general telemetry
 - Tier 2 `azure_ai` tracing configures OTEL for LLM auto-instrumentation
 
-OpenTelemetry's global tracer provider can only be set once. The second configuration may fail silently or overwrite the first.
+All Tier 2 Azure AI configurations in a process must agree.
 
 ### Detection
 
-If you see this log warning:
+A conflicting Tier 2 configuration raises `ValueError`:
 ```
-Existing OpenTelemetry tracer detected - Azure AI tracing may conflict with Tier 1 telemetry
+Azure Monitor is process-global and is already configured with a different ...
 ```
 
 ### Solutions
@@ -278,10 +278,12 @@ Existing OpenTelemetry tracer detected - Azure AI tracing may conflict with Tier
 ```yaml
 # Tier 1: Azure Monitor for framework telemetry
 telemetry:
+  enabled: true
   exporters:
     - name: azure_monitor
       options:
         connection_string: ${APPLICATIONINSIGHTS_CONNECTION_STRING}
+        service_name: my-pipeline
 
 # Tier 2: Langfuse for LLM tracing (no OTEL conflict)
 transforms:
@@ -292,16 +294,21 @@ transforms:
         provider: langfuse
         public_key: ${LANGFUSE_PUBLIC_KEY}
         secret_key: ${LANGFUSE_SECRET_KEY}
+        host: https://cloud.langfuse.com
 ```
 
 **Option 2: Use only Tier 2 Azure AI**
 ```yaml
 # Skip Tier 1 azure_monitor exporter
 telemetry:
+  enabled: true
   exporters:
     - name: datadog  # Use non-OTEL exporter
       options:
         service_name: my-pipeline
+        env: production
+        agent_host: localhost
+        agent_port: 8126
 
 # Tier 2: Azure AI (now owns OTEL)
 transforms:
@@ -317,11 +324,13 @@ transforms:
 ```yaml
 # Tier 1 at 'full' granularity captures external call details
 telemetry:
+  enabled: true
   granularity: full  # Includes ExternalCallCompleted events
   exporters:
     - name: azure_monitor
       options:
         connection_string: ${APPLICATIONINSIGHTS_CONNECTION_STRING}
+        service_name: my-pipeline
 
 # No Tier 2 tracing - rely on Tier 1 for LLM visibility
 transforms:
@@ -337,11 +346,11 @@ When multiple LLM plugins have different tracing configurations:
 
 | Plugin A Config | Plugin B Config | Behavior |
 |-----------------|-----------------|----------|
-| `langfuse` | `langfuse` (same host) | Both trace to same project |
-| `langfuse` (host A) | `langfuse` (host B) | Each traces to its own instance |
-| `azure_ai` | `azure_ai` | First wins (process-level) |
+| `langfuse` | `langfuse` (same host and project credentials) | Both trace to same project |
+| `langfuse` (host A) | `langfuse` (host B) | Use distinct public keys for distinct hosts |
+| `azure_ai` | `azure_ai` | Identical settings are reused, conflicting settings are refused |
 | `azure_ai` | `langfuse` | Both work independently |
-| `azure_ai` | `none` | Only Plugin A traces |
+| `azure_ai` | `none` | Plugin A configures process-wide instrumentation |
 | `langfuse` | `none` | Only Plugin A traces |
 
 **Best practice for multi-plugin pipelines:**
@@ -355,6 +364,7 @@ transforms:
         provider: langfuse
         public_key: ${LANGFUSE_PUBLIC_KEY}
         secret_key: ${LANGFUSE_SECRET_KEY}
+        host: https://cloud.langfuse.com
 
   - plugin: llm
     options:
@@ -363,6 +373,7 @@ transforms:
         provider: langfuse
         public_key: ${LANGFUSE_PUBLIC_KEY}
         secret_key: ${LANGFUSE_SECRET_KEY}
+        host: https://cloud.langfuse.com
 ```
 
 ## Missing-dependency behavior
@@ -372,7 +383,7 @@ fails with `RuntimeError`; ELSPETH does not silently run without requested
 tracing. In a source checkout, repair the locked environment and restart:
 
 ```bash
-uv sync --frozen --extra tracing-langfuse
+uv sync --frozen --extra llm --extra tracing-langfuse
 ```
 
 Runtime transport failures are logged and do not become Landscape evidence,
@@ -389,14 +400,11 @@ transforms:
         provider: none
 ```
 
-**To make missing SDK a hard error:**
-There is no configuration for this. If you require tracing, ensure the dependency is installed in your environment. Consider adding a pre-flight check in your deployment pipeline.
-
 ## Privacy Considerations
 
 ### PII in Prompts and Responses
 
-Tier 2 tracing captures full prompts and responses. This may include:
+Tier 2 tracing can capture full prompts and responses. This may include:
 - Personal identifiable information (PII) from input data
 - Sensitive business data
 - Medical, financial, or legal information
@@ -418,7 +426,7 @@ Tier 2 tracing captures full prompts and responses. This may include:
    Deploy Langfuse in your own infrastructure to keep data within your security boundary.
 
 4. **No Tier 2 tracing:**
-   Rely on Tier 1 telemetry (hashes only) and Landscape audit trail for investigations.
+   Rely on Tier 1 telemetry at `lifecycle` granularity and Landscape audit trail for investigations.
 
 ### Data Residency
 
@@ -460,7 +468,7 @@ Do not print either key while troubleshooting.
 
 **Check for validation errors in logs:**
 ```
-Tracing configuration error, error="langfuse tracing requires public_key..."
+LangfuseTracingConfig requires public_key. Use ${LANGFUSE_PUBLIC_KEY} in YAML.
 ```
 
 **Verify SDK is installed:**
@@ -470,9 +478,9 @@ Tracing configuration error, error="langfuse tracing requires public_key..."
 
 ### Azure AI Tracing Not Working
 
-**Check for OTEL conflict warning:**
+**Check for duplicate initialisation:**
 ```
-Existing OpenTelemetry tracer detected - Azure AI tracing may conflict...
+Azure Monitor already configured — skipping duplicate initialization
 ```
 
 **Verify Azure Monitor package:**
@@ -488,16 +496,16 @@ echo $APPLICATIONINSIGHTS_CONNECTION_STRING
 
 ### Traces Not Correlating with Landscape
 
-Tier 2 traces include `token_id` in metadata for correlation. To link a Langfuse trace to Landscape:
+Langfuse row spans include `token_id` in metadata for correlation. To link a Langfuse trace to Landscape:
 
 1. Find the trace in Langfuse
-2. Look in the span metadata for `token_id` (Langfuse v3 uses W3C Trace Context IDs, not custom observation IDs)
+2. Look in the span metadata for `token_id`
 3. Query Landscape:
    ```bash
    elspeth explain --run <run_id> --token <token_id>
    ```
 
-**Note on Langfuse v3:** The SDK now uses W3C Trace Context compliant IDs. Custom observation IDs are no longer supported. Use `metadata.token_id` for correlation with the ELSPETH Landscape audit trail.
+**Note on Langfuse v5:** Use `metadata.token_id` for correlation with the ELSPETH Landscape audit trail.
 
 ### High Latency from Tracing
 
@@ -525,7 +533,7 @@ Tier 2 traces include `token_id` in metadata for correlation. To link a Langfuse
 
 **Symptoms:**
 ```
-Failed to flush Langfuse tracing, error="..."
+langfuse_flush_failed
 ```
 
 **Causes:**

@@ -16,9 +16,9 @@ to as release evidence.
 For a same-repository `release/**` pull request to `main`, add the
 `ci:run-release` label or mark the draft ready for review. The event starts
 full CI, including `Integration Tests`. While the PR remains a `release/**`
-PR to `main`, a workflow-triggering event that does not qualify it, such as
-adding another label or editing the title or body, posts a red `CI Success`
-for that run. Pushing to a qualified release PR cancels its in-flight
+PR to `main`, an event that does not qualify it, such as adding another label
+or editing the title or body, skips all jobs on a draft and posts a red
+`CI Success` on a non-draft. Pushing to a qualified release PR cancels its in-flight
 deliberate run. Re-qualify the new head. To re-qualify, remove and re-add
 `ci:run-release`. Check that the required statuses pass before merging.
 
@@ -75,7 +75,7 @@ previous command:
 
 ```bash
 gh api repos/dta-au/elspeth/rulesets/12348893 \
-  --jq '{name: .name, enforcement: .enforcement, rules: [.rules[] | {type, parameters}]}'
+  --jq '{name: .name, enforcement: .enforcement, conditions: .conditions, rules: [.rules[] | {type, parameters}]}'
 ```
 
 Acceptance check:

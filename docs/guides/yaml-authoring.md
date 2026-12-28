@@ -5,7 +5,7 @@ text. YAML and the Web Composer feed the same plugin contracts, graph validator,
 runtime, and Landscape audit trail. You do not need Composer or an LLM provider
 to run a pipeline made entirely from local data plugins.
 
-This guide describes the 0.8.9 YAML interface. It assumes ELSPETH is already
+This guide describes the 0.8.21 YAML interface. It assumes ELSPETH is already
 installed in an activated environment; check with `elspeth --version`. For
 source installation, see [Your First Pipeline](your-first-pipeline.md#step-1-install-elspeth).
 Use an approved checkout or installed version that supports the features you
@@ -340,7 +340,7 @@ What to know before you run it:
   written. Quote them, so YAML does not read `1` or `true` as a number or a
   boolean.
 - **Misses.** A row whose key names no entry follows `on_miss`. The default,
-  `fail`, sends the original row through `on_error`. `null` writes null.
+  `fail`, sends the original row through `on_error`. `on_miss: "null"` writes null.
   `default` writes `default_content`. A missing key field or a key that is not
   a string is a row error under every policy.
 - **New fields only.** An output field must not already be on the arriving
@@ -794,7 +794,7 @@ is installed, inspect the run and locate an engine row ID:
 ```bash
 cd "$DEMO_DIR"
 sqlite3 runs/audit.db 'SELECT run_id, status FROM runs ORDER BY started_at DESC;'
-sqlite3 runs/audit.db 'SELECT row_id, row_index FROM rows ORDER BY row_index;'
+sqlite3 runs/audit.db 'SELECT row_id, row_index FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) ORDER BY row_index;'
 ```
 
 Use an actual `row_id` from the second query, not the input CSV's `id` value:

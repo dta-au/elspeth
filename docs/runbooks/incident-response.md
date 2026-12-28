@@ -56,7 +56,7 @@ Investigate and resolve production pipeline issues.
 
 4. **Check database connectivity:**
    ```bash
-   sqlite3 runs/audit.db "SELECT 1;"
+   sqlite3 -readonly runs/audit.db "SELECT run_id FROM runs LIMIT 1;"
    # or
    psql -d elspeth -c "SELECT 1;"
    ```
@@ -77,15 +77,12 @@ Investigate and resolve production pipeline issues.
    end it with `elspeth abandon <RUN_ID> --execute`.
 
 2. **If disk full:**
-   ```bash
-   # Emergency cleanup
-   find /tmp -type f -mtime +1 -delete
-   # Then see database-maintenance.md for proper cleanup
-   ```
+   Stop writers and follow [Disk Full](database-maintenance.md#disk-full).
+   Extend storage or move backups. Keep the payload files intact.
 
 3. **If database locked:**
    ```bash
-   # Find locking process
+   # List processes using the file, then verify the lock holder
    fuser runs/audit.db
    # Restart or wait
    ```
@@ -110,12 +107,12 @@ Investigate and resolve production pipeline issues.
 1. **Identify affected rows:**
    ```bash
    sqlite3 runs/audit.db "
-     SELECT r.row_id, r.row_index, to.sink_name
-     FROM token_outcomes to
-     JOIN tokens t ON to.token_id = t.token_id
+     SELECT r.row_id, r.row_index, o.sink_name
+     FROM token_outcomes o
+     JOIN tokens t ON o.token_id = t.token_id
      JOIN rows r ON t.row_id = r.row_id
-     WHERE to.run_id = '<RUN_ID>'
-       AND to.sink_name = '<WRONG_SINK>'
+     WHERE o.run_id = '<RUN_ID>'
+       AND o.sink_name = '<WRONG_SINK>'
      LIMIT 20;
    "
    ```
@@ -163,11 +160,11 @@ Investigate and resolve production pipeline issues.
 
 ### Investigation Steps
 
-1. **Check processing rate:**
+1. **Check source row creation rate:**
    ```bash
    sqlite3 runs/audit.db "
      SELECT
-       strftime('%H:%M', created_at) as minute,
+       strftime('%Y-%m-%d %H:%M', created_at) as minute,
        COUNT(*) as rows_per_minute
      FROM rows
      WHERE run_id = '<RUN_ID>'
@@ -192,7 +189,7 @@ Investigate and resolve production pipeline issues.
      ORDER BY avg_latency_ms DESC;
    "
 
-   # Database query times
+   # Database query plan
    sqlite3 runs/audit.db "EXPLAIN QUERY PLAN SELECT * FROM node_states ns JOIN tokens t ON ns.token_id = t.token_id WHERE t.row_id = 'xxx';"
    ```
 
@@ -214,7 +211,7 @@ Investigate and resolve production pipeline issues.
 
 ### Quick Fixes
 
-1. **Increase workers** (if CPU-bound):
+1. **Raise the transform concurrency cap** (for live runs limited by the cap):
    ```yaml
    concurrency:
      max_workers: 16
@@ -240,7 +237,7 @@ Investigate and resolve production pipeline issues.
 ### Common Issues
 
 **Logs too verbose:**
-- Adjust logging level in config
+- Remove the global `--verbose` flag to return from DEBUG to INFO
 
 **Disk usage growing:**
 - Check [payload storage and capacity](database-maintenance.md#payload-retention).

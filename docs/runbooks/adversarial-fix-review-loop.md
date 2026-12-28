@@ -39,9 +39,10 @@ Replace `<TICKET>` and delete the tiers you do not need.
 > alongside a list of what was tried. Iterate until the reviewer has nothing
 > left. Reverting the fix is a valid outcome.
 >
-> **Phase 4 — reconcile.** Record `HEAD`, run the full suite, re-check `HEAD`
-> (if it moved the run is void), then commit file-scoped per unit. Read the
-> suite's tail, not its exit code.
+> **Phase 4 — reconcile.** Record `HEAD`, run the required checks and re-check
+> `HEAD` (if it moved the run is void), then commit file-scoped per unit.
+> Read the exit code and log. In a lane, leave the full suite to the
+> integrator, who checks `summary.txt` and rejects a run with `frozen=NO`.
 >
 > Report what you corrected along the way, not just what shipped.
 
@@ -69,7 +70,7 @@ prevents.
 ### On premises
 
 **Absence of one mechanism is not absence of the capability.** `grep -c
-track_operation sink.py` returning 0 is true and useless — sinks open
+'track_operation(' src/elspeth/engine/executors/sink.py` returning 0 is true and useless — sinks open
 `sink_write` operations through a different path entirely. Search by mechanism,
 never by a list you were handed.
 
@@ -124,7 +125,7 @@ against stale content is indistinguishable from success.
 after a content hash is computed leaves the hash describing content that no
 longer exists — and a scoped suite will not catch it.
 
-**Read the tail, not the exit code.** A background run reported `exit code 0`
+**Check both the exit code and the test summary.** A background run reported `exit code 0`
 with `2 failed` in its output.
 
 **Assign files, not directories.** Two agents in one directory is luck, not

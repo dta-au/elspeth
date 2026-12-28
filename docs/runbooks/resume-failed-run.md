@@ -8,15 +8,14 @@ Resume a pipeline that crashed or was interrupted.
 
 - Pipeline process terminated unexpectedly
 - Run status shows `running` but process is not active
-- Error message: "Run already in progress"
+- Error message: "Run is in progress under live leader"
 
 ---
 
 ## Prerequisites
 
-- Access to the audit database
+- Access to the original Landscape database with its `checkpoints` table
 - Access to the configuration file used for the original run
-- The `state/` directory from the original run (contains checkpoints)
 - The original payload store, including any sealed source snapshot and row
   payloads. Retain it together with the audit database and checkpoints.
 
@@ -86,20 +85,26 @@ source does not resolve that uncertainty.
 
 ### Step 1: Identify the Failed Run
 
+Use the Landscape run ID (`landscape_run_id` for a Web run). The commands
+below assume `settings.yaml`. Otherwise pass `--settings` to `resume` and
+`abandon`. For enrolled deployments use `elspeth --managed` in the managed
+launch environment.
+
 Find the run ID of the failed run:
 
 ```bash
 # List recent runs and their status
 sqlite3 runs/audit.db "
   SELECT run_id, status, started_at, completed_at,
-         (SELECT COUNT(*) FROM rows WHERE rows.run_id = runs.run_id) as rows_processed
+         (SELECT COUNT(*) FROM rows WHERE rows.run_id = runs.run_id) as source_rows
   FROM runs
   ORDER BY started_at DESC
   LIMIT 10;
 "
 ```
 
-Look for runs with status `running` that have no `completed_at` timestamp.
+Look for `failed` or `interrupted` runs, or `running` runs with no live leader.
+Only live-mode runs can resume.
 
 ### Step 2: Check Checkpoint State
 
@@ -107,10 +112,10 @@ Verify checkpoints exist for the run:
 
 ```bash
 sqlite3 runs/audit.db "
-  SELECT checkpoint_id, row_id, token_id, created_at
+  SELECT checkpoint_id, sequence_number, created_at
   FROM checkpoints
   WHERE run_id = '<RUN_ID>'
-  ORDER BY created_at DESC
+  ORDER BY sequence_number DESC
   LIMIT 5;
 "
 ```
@@ -133,7 +138,7 @@ elspeth resume <RUN_ID> --execute
 
 The resume command:
 1. Loads the settings needed to validate checkpoint compatibility
-2. Finds the last valid checkpoint
+2. Validates the latest checkpoint
 3. Continues processing from that point when `--execute` is present
 4. Records all events with the same run ID
 
@@ -163,7 +168,7 @@ row and confirm every live token reached an expected terminal path.
 
 When running in Docker, select an exact tag that you have confirmed exists in
 the registry. Use the same immutable image identity that created the
-checkpoint unless a reviewed compatibility decision approves a newer image:
+checkpoint. Resume checks the recorded engine release:
 
 ```bash
 : "${IMAGE_TAG:?export an exact published sha-* or v* image tag}"
@@ -176,29 +181,23 @@ docker run --rm \
   -v $(pwd)/output:/app/output \
   -v $(pwd)/state:/app/state \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} \
-  resume <RUN_ID> --execute
+  resume <RUN_ID> --settings /app/config/pipeline.yaml --execute
 ```
 
-**Important:** Mount the same `state/` directory that contains the original run's checkpoints.
+**Important:** Mount the original Landscape database and registered payload folder
+at the paths in `pipeline.yaml` (here both under `/app/state`).
 
 ---
 
 ## Troubleshooting
 
-### Pre-2026-01-24 Checkpoints Are Invalid
+### Incompatible Checkpoints
 
-All checkpoints created before 2026-01-24 are invalid due to node ID format changes introduced in the routing refactor. Attempting to resume from a pre-2026-01-24 checkpoint will fail. Delete old checkpoint files and re-run affected pipelines.
+Resume requires the current checkpoint format and matching engine release.
+Preserve incompatible stores with their original application and start a fresh
+run on new stores.
 
-The useful migration rule from the old RC-2 checkpoint note is:
-
-1. Checkpoints from the old `token_ids`-only format cannot be restored.
-2. Delete old checkpoint files for the affected run.
-3. Re-run the pipeline so new checkpoints store full token metadata.
-
-Full historical context is preserved in the RC-2 checkpoint fix post-mortem in
-git history or maintainer-local archives.
-
-### "Run not found"
+### "Run <RUN_ID> not found"
 
 The run ID doesn't exist in the audit database:
 
@@ -207,15 +206,15 @@ The run ID doesn't exist in the audit database:
 sqlite3 runs/audit.db "SELECT run_id FROM runs;"
 ```
 
-### "No checkpoint available"
+### "Run has no resume baseline"
 
-The run crashed before creating any checkpoints. Start a new run instead:
+No checkpoint exists for the run. Start a new run instead:
 
 ```bash
 elspeth run --settings pipeline.yaml --execute
 ```
 
-### "Configuration mismatch"
+### "Pipeline configuration changed since checkpoint was created"
 
 The resume command validates the checkpoint against the settings it loads for
 the resume attempt. If you need different settings, start a new run instead of
@@ -226,13 +225,6 @@ The message names the steps and options that differ. It names
 password is another one, because the audit trail cannot tell the two apart. The
 refused resume writes nothing: put the old key or password back and resume
 again. Before you change the key, let interrupted runs finish.
-
-### "Duplicate row_id"
-
-The checkpoint was corrupted or source data changed. Options:
-1. Start a fresh run.
-2. Preserve the failed run's audit database and checkpoint files if they are
-   needed for incident evidence.
 
 ### A source was not read to its end
 
@@ -422,13 +414,15 @@ step:
   commit was sent and the read that confirms it ran out of time. The run
   ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
 
-In each case a resume is safe: it writes nothing twice.
+Before retrying, check [sink effects](sink-effect-recovery.md). A transform's
+external call may be repeated.
 
 1. Check the database for a long-held lock, a long transaction or heavy load
    (PostgreSQL: `pg_stat_activity` and `pg_locks`; SQLite: another process
    that holds the file's write lock, or storage that is slow to complete a
    commit).
-2. When the database answers again, resume the run with `elspeth resume`.
+2. When the database answers again, check `elspeth resume <RUN_ID>` and
+   add `--execute` to resume an eligible run.
 
 Where a metrics exporter is installed, the counters
 `payload_ledger_phase_waits_total`, `payload_ledger_phase_retries_total` and
@@ -560,7 +554,8 @@ To reduce resume scenarios:
 
 2. **Monitor pipeline processes** with health checks
 
-3. **Use Docker with restart policies**:
+3. **Use restart policies for long-running services**. Restarting a batch
+   `run` command starts a new run:
    ```yaml
    services:
      elspeth:

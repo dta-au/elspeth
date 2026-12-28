@@ -58,6 +58,10 @@ export ELSPETH_ALLOW_RAW_SECRETS=true
 **Docker:**
 ```bash
 docker run --rm \
+  -v "$(pwd)/config:/app/config:ro" \
+  -v "$(pwd)/input:/app/input:ro" \
+  -v "$(pwd)/output:/app/output" \
+  -v "$(pwd)/data:/app/data" \
   -e ELSPETH_FINGERPRINT_KEY="${ELSPETH_FINGERPRINT_KEY:?generate and export the fingerprint key}" \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG:?set IMAGE_TAG to an exact published tag} \
   run --settings /app/config/pipeline.yaml --execute
@@ -151,7 +155,7 @@ docker run --rm \
 **Solution:**
 
 1. Check your prompt template — ensure it instructs the LLM to include the required fields
-2. Inspect the recorded LLM call's response (the row's `calls` record, e.g. the Landscape MCP `get_calls` tool) to see what the LLM actually returned — the error reason deliberately carries no response content, because the response can echo row data
+2. Use Landscape MCP `get_calls` with the node state ID to find `response_ref`. Inspect the recorded response in the payload store if available — the error reason deliberately carries no response content, because the response can echo row data
 3. Consider adding few-shot examples to your prompt to guide the output format
 4. If the field is genuinely optional, remove it from `output_fields` in your query spec
 
@@ -164,7 +168,7 @@ docker run --rm \
 1. Review the prompt being sent — check for content that might trigger safety filters
 2. Check the provider's content policy documentation
 3. For Azure OpenAI, review the content filtering configuration on your deployment
-4. The row will be marked as errored (not quarantined) — investigate via:
+4. The row follows the transform’s `on_error` route. Investigate via:
    ```bash
    elspeth explain --run <run_id> --database ./runs/audit.db
    ```
@@ -182,7 +186,7 @@ replayed; run those pipelines live again to create compatible call evidence.
 
 **Solution:**
 ```bash
-uv sync --frozen --extra tracing-langfuse
+uv sync --frozen --extra llm --extra tracing-langfuse
 ```
 
 ---
@@ -225,9 +229,9 @@ uv sync --frozen --extra tracing-langfuse
 
 **Solution:**
 
-1. Check the audit database for error details:
+1. Check the audit database for error details. Set `ROW_ID` to the affected Landscape row ID:
    ```bash
-   elspeth explain --run latest --no-tui --database ./runs/audit.db
+   elspeth explain --run latest --row "$ROW_ID" --no-tui --database ./runs/audit.db
    ```
 
 2. Look for quarantined rows:
@@ -282,7 +286,7 @@ uv sync --frozen --extra tracing-langfuse
 
 **Solution:**
 
-1. Ensure only one pipeline is running at a time against the same SQLite database
+1. Check which process holds the write lock. An active run waits for the lock and logs a warning.
 
 2. For concurrent workloads, switch to PostgreSQL:
    ```yaml
@@ -290,12 +294,7 @@ uv sync --frozen --extra tracing-langfuse
      url: postgresql://<user>:<password>@localhost:5432/elspeth  # secret-scan: allow-this-line
    ```
 
-3. If a process crashed, check for stale locks:
-   ```bash
-   # Remove journal files (only if no other process is running)
-   rm -f ./runs/audit.db-journal
-   rm -f ./runs/audit.db-wal
-   ```
+3. After a crash, keep the database and its journal and WAL files together for recovery. See [Resume a failed run](../runbooks/resume-failed-run.md).
 
 ---
 
@@ -311,10 +310,10 @@ uv sync --frozen --extra tracing-langfuse
 
 1. Verify the volume is mounted correctly:
    ```bash
-   docker run --rm \
+   docker run --rm --entrypoint ls \
      -v $(pwd)/input:/app/input:ro \
      ghcr.io/dta-au/elspeth:${IMAGE_TAG:?set IMAGE_TAG to an exact published tag} \
-     ls /app/input
+     /app/input
    ```
 
 2. Ensure pipeline config uses container paths, not host paths:
@@ -333,7 +332,7 @@ uv sync --frozen --extra tracing-langfuse
        plugin: csv
        on_success: output
        options:
-         path: ./input/data.csv
+         path: /host/input/data.csv
    ```
 
 ---
@@ -353,7 +352,8 @@ uv sync --frozen --extra tracing-langfuse
 
 2. Set appropriate permissions:
    ```bash
-   chmod 777 ./output  # Or use appropriate UID/GID matching container user
+   sudo chown 1654:1654 ./output
+   sudo chmod 0700 ./output
    ```
 
 3. Verify the volume mount mode allows writing:
@@ -372,17 +372,19 @@ uv sync --frozen --extra tracing-langfuse
 
 **Solution:**
 
-Use separate readiness and liveness probes with appropriate delays:
+For the web server, use separate readiness and liveness probes with appropriate delays:
 
 ```yaml
 readinessProbe:
-  exec:
-    command: ["elspeth", "health", "--json"]
+  httpGet:
+    path: /api/ready
+    port: 8451
   initialDelaySeconds: 10
   periodSeconds: 5
 livenessProbe:
-  exec:
-    command: ["elspeth", "health", "--json"]
+  httpGet:
+    path: /api/health
+    port: 8451
   initialDelaySeconds: 30
   periodSeconds: 30
 ```

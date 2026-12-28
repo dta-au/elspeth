@@ -1,7 +1,7 @@
 # ELSPETH Composer Guide
 
 **Document date:** 29 November 2026
-**Release covered:** 0.8.21 unreleased candidate
+**Release covered:** 0.8.21
 **Audience:** Evaluators, program teams, operators, and technical reviewers
 **Register:** Public-facing / lightly technical
 **Status:** Current capability guide
@@ -61,7 +61,7 @@ plain-language impact in either case. A rejected proposal can be revised in the
 next turn without silently replacing the operator's intent.
 
 The desktop workspace keeps authoring beside the pipeline artifact. Its
-resizable authoring pane can collapse and reopen while the Graph, Spec, YAML,
+resizable authoring pane can collapse and reopen while the Workflow, Approvals, Spec, YAML,
 Checks, and Run views remain available in the artifact pane. Checks collects
 readiness details; the inspector opens additional context without replacing
 the artifact. Tutorial and ordinary sessions use this same workspace. On narrower
@@ -81,8 +81,8 @@ Composer treats authoring as part of the evidence chain.
   to run or share.
 - If an LLM-assisted step depends on a subjective interpretation, Composer can
   surface that interpretation for review instead of silently deciding it.
-- Pending interpretation cards ask for operator review before a subjective
-  decision becomes part of the pipeline.
+- Pending interpretation cards ask for operator review before execution, even
+  when a change has already been applied.
 - Authoring operations retain durable request and failure evidence. Concurrent
   mutations are fenced so a stale response cannot overwrite newer work.
 
@@ -112,9 +112,9 @@ Composer gives three ways to finish a composition.
 
 | Action | What happens |
 |---|---|
-| Share inspect link | Composer marks the current composition as ready for another person to inspect, creates a signed share link, and shows the reviewer the same readiness and YAML evidence. |
+| Share inspect link | Composer marks the current composition as ready for another person to inspect, creates a signed share link, and shows the reviewer a redacted snapshot of readiness and YAML. |
 | Run pipeline | ELSPETH starts a background run, streams progress, and records the run in the audit trail. |
-| Export YAML | Composer renders the pipeline as YAML so an operator or engineer can run, review, or store it outside the web UI. |
+| Export YAML | Composer renders the pipeline as YAML for review or storage. Rebind local files and supply deployment settings before running it outside the web UI. |
 
 These actions are deliberately separate. A compliance reviewer may want to save
 for review without running anything. A researcher may want to run immediately.

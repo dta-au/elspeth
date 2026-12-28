@@ -111,7 +111,8 @@ configuration stores HMAC fingerprints in place of signed URLs/client
 secrets, even when the global development raw-secret switch is enabled.
 Keep secret values and fingerprint keys out of committed YAML, logs and
 support reports. Retained bounded response evidence can contain business
-data; apply the payload store's access and retention controls.
+data. Restrict access to the payload store. ELSPETH 0.8.21 does not delete
+stored payload files.
 
 Changing the configured URL, secret, identity or other durable options
 changes the admitted configuration. Old-run resume/verify refuses that
@@ -120,7 +121,8 @@ delivery IDs and can create new business effects. Bearer renewal for the
 same admitted principal is supported. Preserve old safe audit evidence;
 do not edit it to force admission.
 
-Web Composer separately requires operator
+For Web Composer, add `source:power_automate` or `sink:power_automate` to
+`ELSPETH_WEB__PLUGIN_ALLOWLIST` for each role in use. Web Composer also requires operator
 `power_automate_allowed_origins` (environment
 `ELSPETH_WEB__POWER_AUTOMATE_ALLOWED_ORIGINS`). Its default is empty, denying
 Power Automate destinations. Add exact approved HTTPS443 origins; no

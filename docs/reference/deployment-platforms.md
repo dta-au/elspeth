@@ -13,7 +13,8 @@ Native Linux may instead use SQLite on one persistent host or external
 PostgreSQL.
 
 Use an immutable, release-specific image tag or digest. ELSPETH web currently
-supports one web process or replica. Payload persistence is separate from
+supports one web process per replica. Only ACA supports multiple replicas
+under the conditions below. Payload persistence is separate from
 database persistence: preserve both stores across every replacement.
 
 ## Support matrix
