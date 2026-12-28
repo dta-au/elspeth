@@ -873,7 +873,8 @@ requested output to stdout. Read stderr by line. JSON log records have
 - Web uses recorded sizes to check stored files during copying, replacement
   and deletion, reading up to one extra byte to detect a longer file.
 - Each Web server process allows four simultaneous run output downloads
-  per user and queues the rest.
+  per user. Further requests wait up to 60 seconds for a place, then
+  return HTTP 429 if all four downloads are still running.
 - Web authentication records and several HTTP error logs use the route
   template or, before routing, at most the first two path segments.
 - SQLite uses indexes to number source and output operations and to find
@@ -979,9 +980,8 @@ requested output to stdout. Read stderr by line. JSON log records have
   no longer implies binary data. JSON can reuse a rejected record's mapped name.
 - CSV preview reads IDNA, recognises a quoted first header after a byte
   order mark and skips duplicate checks on partial headers. It reports
-  when the sample is too short to decode the header. If the delimiter
-  comes from a file, Composer warns that preview cannot check the header
-  or sample rows.
+  when the sample is too short to decode the header. Composer blocks a
+  CSV delimiter supplied by a file. Write the character in the source options.
 - With an observed CSV schema, preview checks the selected arm of a
   constant conditional and reports gate results without a matching route.
   Gate errors and type mismatches at batch steps, transforms or outputs
@@ -1033,6 +1033,13 @@ requested output to stdout. Read stderr by line. JSON log records have
 - The model cannot restore a parked draft when its step or source
   settings or open questions differ. Open **Composition history** and
   choose **Revert** yourself.
+- A CSV upload can fail readiness if the default separator hides required
+  columns and the source discards invalid rows. Set `delimiter` on the
+  source and validate again.
+- If readiness finds that a source with `on_validation_failure: discard`
+  would lose every row, it blocks the pipeline only when it can show that
+  no source can deliver a row. Correct the header or schema, or send
+  rejected rows to a named output for inspection.
 
 ### Dependencies and tools
 

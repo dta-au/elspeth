@@ -16,11 +16,13 @@ import pytest
 from pydantic import ValidationError
 
 from elspeth.plugins.infrastructure.azure_auth import AzureAuthConfig
+from elspeth.plugins.infrastructure.power_automate import normalize_allowed_origin
 from elspeth.web.secrets.wiring_policy import (
     EMPTY_SECRET_WIRING_POLICY,
     SecretWiringPolicy,
     SecretWiringRule,
     SecretWiringRuleSettings,
+    _normalize_secret_wiring_origin,
     runtime_secret_wiring_policy,
     secret_wiring_authorization_error,
 )
@@ -157,6 +159,10 @@ class TestSecretWiringPolicyAuthority:
         assert first.origin == "https://teamstore.blob.core.windows.net"
         assert runtime_secret_wiring_policy((first,)).canonical_hash != runtime_secret_wiring_policy((second,)).canonical_hash
 
+    def test_blob_origin_uses_the_shared_normalization_once(self) -> None:
+        address = "https://storage.example.."
+        assert _normalize_secret_wiring_origin(address) == normalize_allowed_origin(address, permit_nondefault_port=True)
+
     def test_blob_rule_preserves_an_explicit_nondefault_https_port(self) -> None:
         rule = SecretWiringRuleSettings(
             secret="BLOB_KEY",
@@ -214,22 +220,26 @@ class TestSecretWiringPolicyAuthority:
         assert both == SecretWiringPolicy(rules=(named, identity)).canonical_hash
         assert both not in {SecretWiringPolicy(rules=(rule,)).canonical_hash for rule in (identity, named)}
 
-    def test_blob_address_is_judged_without_surrounding_space_as_the_client_uses_it(self) -> None:
-        policy = SecretWiringPolicy(rules=(SecretWiringRule(None, "sink", "azure_blob", "use_managed_identity", "https://a.example"),))
+    @pytest.mark.parametrize(("option", "secret"), [("use_managed_identity", None), ("sas_token", "SAS"), ("client_secret", "CLIENT")])
+    def test_blob_address_is_judged_without_surrounding_space_as_the_client_uses_it(self, option: str, secret: str | None) -> None:
+        policy = _policy(SecretWiringRule(secret, "sink", "azure_blob", option, "https://a.example"))
 
-        def denial(address: str) -> str | None:
+        def denial(address: str, rules: SecretWiringPolicy = policy) -> str | None:
             return secret_wiring_authorization_error(
-                policy,
-                secret_name=None,
+                rules,
+                secret_name=secret,
                 component_type="sink",
                 plugin="azure_blob",
-                option_key="use_managed_identity",
+                option_key=option,
                 component_options={"account_url": address},
             )
 
         assert AzureAuthConfig(use_managed_identity=True, account_url=" https://a.example\n").account_url == "https://a.example"
         assert denial(" https://a.example\n") is None
         assert denial(" https://b.example\n") is not None
+        for rules in (policy, EMPTY_SECRET_WIRING_POLICY):
+            error = denial("https://a.example/container", rules)
+            assert error and "'account_url' must be a bare HTTPS address such as https://name.blob.core.windows.net" in error
 
     def test_blob_managed_identity_rule_refuses_a_secret_name(self) -> None:
         with pytest.raises(ValidationError, match="must omit secret"):
@@ -328,11 +338,12 @@ class TestSecretWiringRuleOnEmittedOption:
 
     def test_blob_rule_without_origin_stops_settings_load_and_names_the_rule(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from elspeth.web.config import settings_from_env
+        from elspeth.web.doctor import sanitize_error
 
         for name, value in _REQUIRED_WEB_ENV.items():
             monkeypatch.setenv(name, value)
         rule = {"secret": "BLOB_KEY", "component_type": "source", "plugin": "azure_blob", "option_key": "sas_token"}
-        monkeypatch.setenv("ELSPETH_WEB__SECRET_WIRING_ALLOWLIST", json.dumps([rule]))
+        monkeypatch.setenv("ELSPETH_WEB__SECRET_WIRING_ALLOWLIST", json.dumps([rule, rule]))
 
         with pytest.raises(ValidationError) as exc_info:
             settings_from_env()
@@ -341,6 +352,9 @@ class TestSecretWiringRuleOnEmittedOption:
         assert "secret_wiring_allowlist" in message
         assert "secret 'BLOB_KEY', source plugin 'azure_blob', option_key 'sas_token'" in message
         assert "add origin" in message
+        assert (
+            sanitize_error("settings", exc_info.value) == "settings (ValidationError: secret_wiring_allowlist.0, secret_wiring_allowlist.1)"
+        )
 
     def test_existing_rule_on_an_emitted_option_stops_settings_load_naming_the_rule(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Invalid wiring stops settings load and identifies the rule; no rule is silently dropped."""

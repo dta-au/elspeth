@@ -14,9 +14,9 @@ import stat
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, cast, get_args, get_origin
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import Connection, Engine, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -54,15 +54,29 @@ _PROBE_SENTINEL = b"elspeth-doctor-probe"
 
 
 def sanitize_error(context: str, exc: BaseException) -> str:
-    """Return static context, exception class and any database URL category."""
+    """Include only declared settings fields, sequence indices and database URL categories."""
     if isinstance(exc, InvalidDatabaseURL):
         return f"{context} (InvalidDatabaseURL: {exc.reason.value})"
     if isinstance(exc, ValidationError):
+        locations = []
         for issue in exc.errors(include_input=False, include_url=False):
+            # Mapping keys and unknown fields in loc can be supplied by the operator.
+            annotation: object = WebSettings
+            path = []
+            for part in issue["loc"]:
+                if isinstance(part, int) and get_origin(annotation) in (tuple, list):
+                    annotation = get_args(annotation)[0]
+                elif isinstance(annotation, type) and issubclass(annotation, BaseModel) and part in annotation.model_fields:
+                    annotation = annotation.model_fields[part].annotation
+                else:
+                    break
+                path.append(str(part))
+            locations.append(".".join(path) or "settings")
             if "ctx" in issue and "error" in issue["ctx"]:
                 error = issue["ctx"]["error"]
                 if isinstance(error, InvalidDatabaseURL):
-                    return f"{context} (ValidationError: {error.reason.value})"
+                    locations.append(error.reason.value)
+        return f"{context} (ValidationError: {', '.join(locations)})"
     return f"{context} ({type(exc).__name__})"
 
 

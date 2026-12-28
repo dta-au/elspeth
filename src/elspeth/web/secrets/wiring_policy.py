@@ -57,14 +57,13 @@ def secret_wiring_address_option(component_type: str, plugin: str, option_key: s
 def _normalize_secret_wiring_origin(value: str) -> str:
     """Canonical bare HTTPS origin; a DNS root dot is equivalent here."""
     try:
-        normalized = normalize_allowed_origin(
+        return normalize_allowed_origin(
             value[:-1] if value.endswith("/") and not value.endswith("//") else value, permit_nondefault_port=True
         )
     except PowerAutomateProtocolError:
         raise ValueError(
             "secret_wiring_allowlist origin must be HTTPS with a valid host, optional port and optional single trailing slash, and no user info, wildcard, path, query or fragment"
         ) from None
-    return normalized.removesuffix(".")
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,9 +237,17 @@ def secret_wiring_authorization_error(
         if policy is None
         else policy.matching_rules(secret_name=secret_name, component_type=component_type, plugin=plugin, option_key=option_key)
     )
+    step = component_id if component_id is not None else component_type
+    address_option = secret_wiring_address_option(component_type, plugin, option_key)
+    address = component_options[address_option] if address_option and component_options and address_option in component_options else None
+    try:
+        normalized = _normalize_secret_wiring_origin(address.strip()) if type(address) is str else None
+    except ValueError:
+        normalized = None
+    if address_option and normalized is None and (address is not None or (matching and not allow_missing_address)):
+        return f"Secret wiring denied: step '{step}' option '{address_option}' must be a bare HTTPS address such as https://name.blob.core.windows.net."
     if not matching:
         if secret_name is None:
-            step = component_id if component_id is not None else component_type
             return (
                 f"Secret wiring denied: step '{step}' option '{option_key}' requires a matching secret_wiring_allowlist rule, "
                 f'for example {{"component_type":"{component_type}","plugin":"{plugin}",'
@@ -253,21 +260,12 @@ def secret_wiring_authorization_error(
             "secret_wiring_allowlist must contain a rule matching this exact "
             "secret/component/plugin/option destination before it can be wired."
         )
-    address_option = secret_wiring_address_option(component_type, plugin, option_key)
     if address_option is None:
         return None
-    address = component_options[address_option] if component_options is not None and address_option in component_options else None
     if address is None and allow_missing_address:
         return None
-    normalized: str | None = None
-    if type(address) is str:
-        try:
-            normalized = _normalize_secret_wiring_origin(address.strip())
-        except ValueError:
-            normalized = None
     if normalized is not None and any(rule.origin == normalized for rule in matching):
         return None
-    step = component_id if component_id is not None else component_type
     if secret_name is None:
         return (
             f"Secret wiring denied: step '{step}' option '{option_key}' has no permitted '{address_option}' in secret_wiring_allowlist; "

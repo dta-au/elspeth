@@ -85,7 +85,7 @@ def _proof_and_runtime(
     return list(proof.diagnostics), rows
 
 
-def test_csv_file_delimiter_defers_header_verdict(tmp_path: Path) -> None:
+def test_csv_file_delimiter_requires_a_character_in_source_options(tmp_path: Path) -> None:
     marker = {"blob_ref": "22222222-2222-4222-8222-222222222222", "mode": "inline_content", "sha256": hashlib.sha256(b";").hexdigest()}
     diagnostics, _ = _proof_and_runtime(
         tmp_path,
@@ -95,8 +95,9 @@ def test_csv_file_delimiter_defers_header_verdict(tmp_path: Path) -> None:
         options={"delimiter": marker},
         load_runtime=False,
     )
-    assert [d["severity"] for d in diagnostics] == ["warning"]
-    assert "delimiter" in diagnostics[0]["message"]
+    assert [d["severity"] for d in diagnostics] == ["blocking"]
+    assert diagnostics[0]["message"] == "A CSV delimiter cannot come from a file."
+    assert diagnostics[0]["suggested_repair"] == "Write the character into the source options."
 
 
 @pytest.mark.parametrize(

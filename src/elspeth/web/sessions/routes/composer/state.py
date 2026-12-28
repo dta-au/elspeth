@@ -1029,26 +1029,12 @@ def _import_blob_service(request: Request) -> BlobServiceProtocol:
 
 def _import_blob_batch(
     service: BlobServiceProtocol, ids: tuple[UUID, ...], context: SessionOperationContext
-) -> dict[UUID, BlobRecord | None]:
-    """Read one batch or identify the prefix before the first missing id."""
+) -> dict[UUID, BlobRecord] | None:
+    """Fall back to individual reads in request order if a file is missing."""
     try:
         return {blob.id: blob for blob in service.get_blobs_sync(ids, context)}
     except BlobNotFoundError:
-        # The reader fails the entire batch in UUID order. Bisect only on
-        # failure so earlier entries still receive their ordinary checks.
-        records: dict[UUID, BlobRecord | None] = {}
-        start, missing = 0, len(ids) - 1
-        while start < missing:
-            middle = (start + missing) // 2
-            try:
-                batch = service.get_blobs_sync(ids[start : middle + 1], context)
-            except BlobNotFoundError:
-                missing = middle
-            else:
-                records.update((blob.id, blob) for blob in batch)
-                start = middle + 1
-        records[ids[missing]] = None
-        return records
+        return None
 
 
 async def _ready_import_blob(
@@ -1056,7 +1042,7 @@ async def _ready_import_blob(
     *,
     request: Request,
     session_id: UUID,
-    batch: Mapping[UUID, BlobRecord | None] | None = None,
+    batch: Mapping[UUID, BlobRecord] | None = None,
     session_operation_context: SessionOperationContext,
 ) -> BlobRecord:
     """Return this session's ready blob; the one fetch-and-check every import re-bind uses.
@@ -1073,10 +1059,7 @@ async def _ready_import_blob(
         except BlobNotFoundError:
             raise HTTPException(status_code=404, detail="Blob not found") from None
     else:
-        record = batch[blob_id]
-        if record is None:
-            raise HTTPException(status_code=404, detail="Blob not found")
-        blob = record
+        blob = batch[blob_id]
     if blob.session_id != session_id:
         raise HTTPException(status_code=404, detail="Blob not found")
     if blob.status != "ready":
