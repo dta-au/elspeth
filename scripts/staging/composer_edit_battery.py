@@ -44,10 +44,16 @@ Safety properties (named by tests in
   each edit becomes a proposal awaiting the user's acceptance, which the
   battery does not give on their behalf, so it refuses to start.
 * A new attempt refuses to start on a graph holding leftovers of an earlier
-  attempt (``battery_*`` steps or outputs, battery marker text in a prompt, the
+  attempt (``battery_*`` sources, steps or outputs, battery marker text in a prompt, the
   battery's pipeline name). ``cleanup --execute`` asks the Composer to remove
   them in ordinary chat turns, each judged like a battery edit; without
   ``--execute`` it makes no network call.
+* A new attempt refuses to start when the server does not offer a plugin one of its
+  applicable edits adds (read from the plugin policy route), so nothing is spent on a
+  run that could not pass.
+* An edit that judges a session file by name (``session_file``,
+  ``no_session_file``) fails when any other session file was added, changed or deleted
+  in its turn.
 * Each edit's operation id is saved BEFORE it is submitted; a resumed run polls
   that operation instead of submitting again.
 * A run resumes only from a checkpoint that is valid for the same session,
@@ -115,9 +121,11 @@ from scripts.staging.edit_plan import (
     leftover_findings,
     load_plan,
     named_components,
+    named_files,
     new_component_notes,
     new_validation_errors,
     own_description_corrections,
+    plugins_needed,
     preconditions,
     prompt_slots,
     render_was,
@@ -461,10 +469,21 @@ def end_review_summary(sent: Sequence[Mapping[str, Any]]) -> JsonObject:
 def plan_coverage(plan: Plan) -> JsonObject:
     """The editing tools a plan's edits accept, against the editing tools the Composer offers."""
     expected = set(plan.expected_tools())
+    # A tool some edit cannot pass without: one of its tools_all, or its only tools_any.
+    needed = {
+        tool
+        for edit in plan.edits
+        for tool in [
+            *(edit["tools_all"] if "tools_all" in edit else []),
+            *(edit["tools_any"] if "tools_any" in edit and len(edit["tools_any"]) == 1 else []),
+        ]
+    }
     return {
         "line": f"editing tools the plan exercises: {len(expected & set(EDITING_TOOLS))} of {len(EDITING_TOOLS)}",
         "exercised": sorted(expected & set(EDITING_TOOLS)),
         "not_exercised": sorted(set(EDITING_TOOLS) - expected),
+        "an_edit_needs_it": sorted(needed & set(EDITING_TOOLS)),
+        "another_tool_also_passes": sorted((expected - needed) & set(EDITING_TOOLS)),
         "forbidden": list(plan.forbidden_tools),
         "edits_per_tool": {
             tool: sum(1 for edit in plan.edits for key in ("tools_any", "tools_all") if key in edit and tool in edit[key])
@@ -662,6 +681,19 @@ class EditBattery:
             raise OperationFailed("the server admitted a different operation id")
         return accepted
 
+    def require_plugins(self, edits: Sequence[Mapping[str, Any]]) -> None:
+        """Refuse a server that does not offer a plugin the applicable edits add."""
+        needed = plugins_needed(edits)
+        if not needed:
+            return
+        policy = require_dict(self.client.get_json("/api/catalog/policy"), "plugin policy")
+        missing = sorted(set(needed) - set(require_list(policy["available_plugin_ids"], "available plugins")))
+        if missing:
+            raise OperationFailed(
+                f"plan {self.plan.name} adds components of plugins this server does not offer: {', '.join(missing)}. "
+                "Add them to the server's plugin allowlist (ELSPETH_WEB__PLUGIN_ALLOWLIST), or use a plan that fits the server."
+            )
+
     def start(self) -> JsonObject:
         checkpoint = load_checkpoint(self.store, self.name, session_id=self.session_id, attempt=self.attempt, plan=self.plan)
         self.require_auto_commit()
@@ -698,6 +730,7 @@ class EditBattery:
         rows = self.rows_from(0)
         baseline_files = sorted(item["id"] for item in (files_before if files_before is not None else self.session_files()))
         edits = resolve_edits(self.plan, targets, baseline)
+        self.require_plugins(edits)
         checkpoint = {
             "version": CHECKPOINT_VERSION,
             "session_id": self.session_id,
@@ -789,6 +822,10 @@ class EditBattery:
     def file_digests(self) -> dict[str, str]:
         """Each session file's content hash, by file id."""
         return {str(item["id"]): str(item["content_hash"]) for item in self.session_files()}
+
+    def named_file_digests(self) -> dict[str, list[str]]:
+        """Each session file's name and content hash, by file id."""
+        return {str(item["id"]): [str(item["filename"]), str(item["content_hash"])] for item in self.session_files()}
 
     def judge(
         self, edit: Mapping[str, Any], baseline_state: Mapping[str, Any], before_state: Mapping[str, Any], after_state: Mapping[str, Any]
@@ -993,6 +1030,8 @@ class EditBattery:
             if is_no_op(edit):
                 # A no-op must leave every session file as it is: saved before the message is sent.
                 results[-1]["files_before"] = self.file_digests()
+            if named_files(edit):
+                results[-1]["named_files_before"] = self.named_file_digests()
             self.store.write(self.name, checkpoint)
         result = results[index]
         if "submitted_at" not in result:
@@ -1019,6 +1058,9 @@ class EditBattery:
         )
         if "files_before" in result:
             fields["findings"].extend(no_op_file_findings(result["files_before"], self.file_digests()))
+            fields["passed"] = not fields["findings"]
+        if "named_files_before" in result:
+            fields["findings"].extend(other_file_findings(result["named_files_before"], self.named_file_digests(), named_files(edit)))
             fields["passed"] = not fields["findings"]
         evidence = fields["evidence"]
         wall = round((observed_at - result["submitted_at"]) * 1000)
@@ -1124,6 +1166,16 @@ def no_op_file_findings(before: Mapping[str, str], after: Mapping[str, str]) -> 
     return findings
 
 
+def other_file_findings(before: Mapping[str, list[str]], after: Mapping[str, list[str]], names: set[str]) -> list[str]:
+    """Session files added, changed or deleted in a turn that asked about the files ``names`` only."""
+    return [
+        f"other_file_changed:{blob_id}"
+        for blob_id in sorted(set(before) | set(after))
+        if (before[blob_id] if blob_id in before else None) != (after[blob_id] if blob_id in after else None)
+        and not {files[blob_id][0] for files in (before, after) if blob_id in files} <= names
+    ]
+
+
 def referenced_files(state: Mapping[str, Any]) -> set[str]:
     """Ids of every file a graph's sources, nodes or outputs point at: prompt file markers and source file bindings."""
     found: set[str] = set()
@@ -1180,6 +1232,26 @@ def _routes_into(view: Mapping[str, Any], name: str) -> list[tuple[str, str]]:
     return found
 
 
+def _battery_branch(view: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """The leftover sources, and the leftover steps and outputs that nothing else feeds, as ``(collection, id)``.
+
+    They leave in one turn: a step without its source, or an output nothing feeds, is a graph error.
+    """
+    members = [("sources", name) for name in view["sources"] if name.startswith(TEMPORARY_PREFIX)]
+    candidates = [("nodes", name, node["input"]) for name, node in view["nodes"].items() if name.startswith(TEMPORARY_PREFIX)]
+    candidates += [("outputs", name, name) for name in view["outputs"] if name.startswith(TEMPORARY_PREFIX)]
+    growing = bool(members)
+    while growing:
+        growing = False
+        for collection, name, route in candidates:
+            feeders = _routes_into(view, route)
+            # A queue is fed under its own id, and the steps it feeds read that same id.
+            if (collection, name) not in members and feeders and all(feeder in members for feeder in feeders):
+                members.append((collection, name))
+                growing = True
+    return members
+
+
 def next_cleanup_edit(
     state: Mapping[str, Any],
     read_text: Callable[[Mapping[str, Any]], str],
@@ -1190,11 +1262,21 @@ def next_cleanup_edit(
 ) -> JsonObject | None:
     """The next cleanup turn for the graph as it is now, as a judgeable edit; ``None`` when nothing is left to ask for.
 
-    Order: leftover outputs, leftover steps, battery marker sentences, the
+    Order: leftover sources with all that only they feed, leftover outputs, leftover steps, battery marker sentences, the
     pipeline name (only when the attempt's starting graph is known), then
     leftover files the graph no longer uses.
     """
     view = graph_view(state)
+    branch = _battery_branch(view)
+    if branch:
+        kinds = {"sources": "source", "nodes": "step", "outputs": "output"}
+        return _cleanup_edit(
+            number,
+            "remove-battery-sources",
+            "Remove " + ", ".join(f"the {kinds[collection]} {name}" for collection, name in branch) + ".",
+            [{"absent": f"/{collection}/{escape(name)}"} for collection, name in branch],
+            ["clear_source"],
+        )
     for name in view["outputs"]:
         if name.startswith(TEMPORARY_PREFIX):
             routers = _routes_into(view, name)
@@ -1290,8 +1372,8 @@ def cleanup_dry_run(saved: Mapping[str, Any] | None, *, base_url: str, session_i
         "saved_attempt": saved["attempt"] if saved is not None else None,
         "would": [
             "sign in and read the graph, its pending review cards and the session's files",
-            f"ask the Composer, one judged chat turn at a time (at most {CLEANUP_TURN_LIMIT}), to remove each {TEMPORARY_PREFIX}* "
-            f"output, then each {TEMPORARY_PREFIX}* step (reconnecting what fed it to what it fed), then each battery marker "
+            f"ask the Composer, one judged chat turn at a time (at most {CLEANUP_TURN_LIMIT}), to remove the {TEMPORARY_PREFIX}* "
+            f"sources with the {TEMPORARY_PREFIX}* steps and outputs only they feed, then each other {TEMPORARY_PREFIX}* output, then each {TEMPORARY_PREFIX}* step (reconnecting what fed it to what it fed), then each battery marker "
             "sentence in a prompt (approving that prompt's review card only on a clean verdict)",
             (
                 f"ask for the pipeline name to be put back to {name} (the saved attempt's starting graph)"

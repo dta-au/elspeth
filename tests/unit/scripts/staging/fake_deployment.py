@@ -134,6 +134,8 @@ class FakeDeployment:
     # sets X-Elspeth-End-Review-Rows-Omitted; an older server returns neither.
     end_review_view: bool = True
     end_review_rows_omitted: int = 0
+    # The plugin ids the server's policy offers, as GET /api/catalog/policy lists them.
+    available_plugin_ids: tuple[str, ...] = ("transform:passthrough", "transform:truncate", "source:csv", "sink:csv", "sink:json")
 
     # -- transport -------------------------------------------------------
 
@@ -183,6 +185,8 @@ class FakeDeployment:
             return HttpResponse(status=204, body=b"")
         if path == "/api/auth/token":
             return self._json(200, {"access_token": self._issue(user)})
+        if path == "/api/catalog/policy":
+            return self._json(200, {"available_plugin_ids": list(self.available_plugin_ids)})
         match = re.fullmatch(r"/api/sessions/([0-9a-f-]{36})(/.*)", path)
         if match is None:
             return self._json(404, {"detail": "no route"})

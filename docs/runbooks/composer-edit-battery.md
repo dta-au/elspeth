@@ -17,10 +17,15 @@ Written 2026-11-20 for the 0.8.16 release. The tool is
 
 | Plan | For | Edits |
 | --- | --- | --- |
-| `composer_gold_50.json` (default) | A graph whose prompts are all held in files | 58 required (the 8 `max_tokens`/`temperature` edits are skipped on a profile-bound step), plus 4 optional |
+| `composer_gold_50.json` (default) | A graph whose prompts are all held in files | 61 required, plus 5 optional (2 need a csv source without `skip_rows`, 3 need two server secrets) |
 | `composer_mixed_50.json` | A graph with an inline prompt and a prompt in a file | 58 required (the 8 `max_tokens`/`temperature` edits are skipped on a profile-bound step), plus 4 optional |
 
 Both plans leave the graph as found.
+
+The default plan is the very-large-graph test: run it on the
+[acceptance fixture](#large-graph-fixture). It uses 21 of the 22 editing tools;
+the next section says what they do. The mixed plan is the older, narrower
+one.
 
 A third plan, `composer_file_bindings.json`, measures connecting and
 reconnecting files rather than a long run of edits; it is described under
@@ -28,14 +33,62 @@ reconnecting files rather than a long run of edits; it is described under
 measures changing prompt wording by chat in prompts held in files on the 30-step
 acceptance fixture; see [Prompt-wording plan](#prompt-wording-plan).
 
+## What the default plan covers
+
+The edits change the existing line of the graph, change a prompt held in a
+file, build a side branch beside the line and take it down again, and then
+put everything back. The side branch is where most tools and component kinds
+are used:
+
+- sources: one file, several files (`blob_rows`), a source written by a
+  model, two sources joined in a queue, a source pointed at another file;
+- steps: a transform, an LLM step with its prompt in the step, an aggregation
+  with a trigger, a gate with two routes;
+- connections: labelled, and an error connection removed;
+- session files: written, changed and deleted by the Composer;
+- outputs: JSON Lines, and a database whose address is a server secret that is
+  then switched to another.
+
+15 of the 21 tools are needed: an edit cannot pass without them. For the other
+six (`change_substring`, `patch_node_options`, `patch_output_options`,
+`patch_source_options`, `splice_transform`, `wire_secret_ref`) another tool can
+make the same right change, so an edit accepts either, and a gold run may
+leave some of them unused. The summary's `tool_coverage` says which were used.
+`wire_secret_ref` comes into use only with the secret edits. `set_pipeline`
+rebuilds the whole pipeline, which is never a small edit, so the plan forbids
+it. The dry run prints the same lists.
+
+`tests/unit/scripts/staging/test_gold_plan_real_server.py` runs the whole
+plan against the real app and its tools, with a scripted planner in place of
+the model, on a small graph. Run it after any change to a Composer tool, a
+plugin the plan uses or the plan itself. It shows that every edit can be made
+and is judged correctly, at no cost. It does not measure a model.
+
 ## Before you start
+
+- The server must offer the plugins the plan adds. The battery reads
+  `GET /api/catalog/policy` and refuses to start, before any paid call, when
+  one is missing. Beyond the plugins every server offers, the default plan needs
+  `transform:truncate`, `transform:passthrough` and `source:blob_rows` in
+  `ELSPETH_WEB__PLUGIN_ALLOWLIST`.
+- For the three database edits, also allow `sink:database`, and set up two
+  server secrets that each hold a database address: name both in
+  `ELSPETH_WEB__SERVER_SECRET_ALLOWLIST`, and give each a rule in
+  `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST` with `component_type` `sink`, `plugin`
+  `database` and `option_key` `url`. Then pass
+  `--target first_secret=NAME --target second_secret=NAME`. The battery never
+  runs the pipeline, so nothing connects to the database. Without the two
+  flags the three edits are skipped, and gold is still in reach.
 
 - The session must be in `auto_commit` trust mode. In `explicit_approve`
   each edit becomes a proposal waiting for the user to accept it. The battery
   does not accept proposals on the user's behalf, so it refuses to start and
   says so. Switch the session to auto-commit in the Composer first.
+- The session must hold no file with the name of one the default plan uploads
+  (`orders_a.csv`, `notes_a.txt` and so on). `cleanup` deletes the ones an
+  earlier attempt left.
 - The graph must hold no leftovers of an earlier attempt: no `battery_*`
-  step or output, no battery marker sentence in a prompt, and no pipeline
+  source, step or output, no battery marker sentence in a prompt, and no pipeline
   name starting "Battery check". A new attempt refuses to start on such a
   graph and names what it found. Use `cleanup` (below).
 
@@ -62,6 +115,7 @@ After every turn it records one JSON verdict (`edit_result`):
 | completed | The operation finished `completed` and at least one provider call succeeded |
 | expected change | Each of the edit's expectations holds on the new graph |
 | nothing else changed | Every difference from the previous graph is covered by an expectation, the edit's `may_change` prefixes, or edges touching its `edges_touching` components. Fields the server writes itself are allowed by name and listed in `server_written` (below). The existing description of a component an expectation's pointer targets may be rewritten, so it can stay true when the edit changes a fact it names; that is reported as `own_description_corrected:` in `warnings`. A description added or removed there, any other component's description, the pipeline metadata, and every option and route stay strict |
+| session files | An edit that asks for a session file by name may add, change or delete files of that name only; any other change is `other_file_changed:` with the file's id |
 | validation | No validation error appeared that was not there before |
 | tools | At least one of the edit's `tools_any` and every one of its `tools_all` was used. A forbidden tool (`set_pipeline`) called and not rejected fails the edit, whatever its stamp |
 | warnings | Tool calls the server rejected inside the turn. On a passing edit they were corrected; they do not fail it. Also `new_component_described:` (the model gave a step or output it created a description) and `new_output_path_placed:` (a new output's path ends with the asked file name but is not that bare name, as when the server writes it into the session's output folder) |
@@ -447,8 +501,10 @@ exits 0. Pass the `--attempt` and `--plan` the attempt ran with so it finds
 that attempt.
 
 With `--execute` it asks the Composer, one ordinary chat turn at a time, to
-remove what a battery attempt left, in this order: `battery_*` outputs,
-`battery_*` steps (reconnecting what fed each one to what it fed), battery
+remove what a battery attempt left, in this order: `battery_*` sources
+together with the `battery_*` steps and outputs that only they feed (one turn,
+because a step without its source is a graph error), the other `battery_*`
+outputs, the other `battery_*` steps (reconnecting what fed each one to what it fed), battery
 marker sentences in prompts, the pipeline name, then files the graph no
 longer uses. Every cleanup turn is judged like a battery edit: it must
 complete with a successful provider call, make exactly the removal asked for,
@@ -483,8 +539,9 @@ The plans name these roles, resolved when an attempt starts:
 | `llm_inline` | The first transform whose `prompt_template` is inline text | mixed plan only |
 | `output` | The first output | yes |
 | `csv_source` | A `csv` source with no explicit `skip_rows` option | optional |
-| `secret_node`, `secret_option`, `secret_name` | The first node with an option holding a secret reference, that option, and the secret it names | optional |
-| `spare_secret` | A second secret the operator names with `--target spare_secret=NAME` | optional |
+| `secret_node`, `secret_option`, `secret_name` | The first node with an option holding a secret reference, that option, and the secret it names | optional, mixed plan only |
+| `spare_secret` | A second secret the operator names with `--target spare_secret=NAME` | optional, mixed plan only |
+| `first_secret`, `second_secret` | Two server secrets the operator names with `--target`, for the database output's address | optional, default plan only |
 
 When a graph has no component for a required role, the battery stops before
 sending anything and names the role. Name a component with
@@ -498,13 +555,13 @@ An edit whose every expectation sets `max_tokens` or `temperature` on a step
 that binds an operator `profile` (or restores one there) is also not
 applicable: the profile owns those options and the server refuses them on
 such a step (`plugin_options_invalid`). It is skipped the same way, with
-`profile_owned` naming the pointers.
+`profile_owned` naming the pointers. Only the mixed plan has such edits.
 
 Count rule: gold needs at least 50 applicable edits, and each shipped plan keeps
 at least 52 applicable on the acceptance shape (every LLM step profile-bound, a
 csv source, no secret reference); `test_shipped_edit_plans.py` enforces it.
 
-The edits cover, with each edit's acceptable tools:
+The edits of both plans cover, with each edit's acceptable tools:
 - pipeline name and description (`set_metadata`);
 - inserting, describing, reordering, renaming and removing temporary
   passthrough steps between the source and its head (`splice_transform`,
@@ -516,8 +573,8 @@ The edits cover, with each edit's acceptable tools:
   and away again (`set_output`, `patch_output_options`, `upsert_edge`,
   `remove_edge`, `remove_output`). Edge changes are allowed only on edges
   touching the named components;
-- LLM option patches, a step description, and their restoration
-  (`patch_node_options`, `upsert_node`);
+- an LLM step's description and its restoration (`upsert_node`), and in the
+  mixed plan LLM option patches (`patch_node_options`);
 - a new prompt file holding the step's prompt with a sentence added, which
   must use both `create_blob` and `wire_blob_inline_ref`, then small changes
   to that file-held prompt (`wire_blob_inline_ref`; the Composer cannot change
@@ -526,8 +583,10 @@ The edits cover, with each edit's acceptable tools:
 - in the mixed plan, inline prompt sentence edits (`change_substring`,
   `patch_node_options`);
 - optional: a source option set and removed (`patch_source_options`,
-  `set_source`), and a secret reference switched to the spare secret and back
-  (`wire_secret_ref`);
+  `set_source`), and in the mixed plan a secret reference switched to the spare
+  secret and back (`wire_secret_ref`);
+- in the default plan, the side branch described under
+  [What the default plan covers](#what-the-default-plan-covers);
 - restoring each changed name and description.
 
 No edit message names a tool. Run `plan` to see each plan's tool-coverage
@@ -556,7 +615,10 @@ start of the attempt. The expectation forms are listed in the docstring of
 - `restored`;
 - `chain`;
 - `text` with `append`, `replace` or `remove`;
-- `new_node`, `new_output` and `renamed_node`.
+- `new_node`, `new_output`, `new_source` and `renamed_node`;
+- `bound`, `bound_files` and `files` for the files the graph points at;
+- `session_file` and `no_session_file` for a file by its name, whether or not
+  the graph uses it.
 
 ## File-binding plan
 
@@ -577,7 +639,8 @@ join with a named table, bound and re-bound twice; every step removed; the
 source replaced by a one-row-per-file source over two files, then re-pointed
 at two others; and finally the source and output removed.
 
-What it adds to the battery, used only by this plan:
+What it adds to the battery (the default plan also uses `attach`, `bound` and
+`card`):
 
 - It needs a new, empty session (`"start": "empty"`). A session with no graph
   reads as the empty pipeline. It refuses a session that already holds a file

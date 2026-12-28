@@ -25,7 +25,6 @@ import pytest
 from scripts.staging import composer_edit_battery as battery
 from scripts.staging import edit_plan
 from scripts.staging.edit_plan import (
-    DEFAULT_PLAN,
     MIXED_PLAN,
     PLAN_DIR,
     check_expectations,
@@ -241,6 +240,7 @@ def make_run(
     empty = edit_plan.empty_state()
     edits = resolve_edits(plan, resolve_targets(plan, empty, {}), empty)
     fake = FakeDeployment(passwords={"tester": "pw"}, sessions={SESSION: session})
+    fake.available_plugin_ids += ("transform:file_inject", "transform:llm", "transform:reference_join")
     composer = FileComposer(edits, session, mutate)
     fake.provider = composer
     run = battery.EditBattery(
@@ -352,14 +352,13 @@ def test_the_empty_state_stand_in_is_the_composers_initial_state() -> None:
     }
 
 
-# ── the two existing plans are unaffected ──────────────────────────────────
+# ── the mixed plan is unaffected ──────────────────────────────────
 
 
-@pytest.mark.parametrize("plan_path", [DEFAULT_PLAN, MIXED_PLAN])
-def test_the_fifty_edit_plans_use_none_of_the_file_binding_extensions(plan_path: Path) -> None:
-    plan = load_plan(plan_path)
+def test_the_mixed_plan_uses_none_of_the_file_binding_extensions() -> None:
+    plan = load_plan(MIXED_PLAN)
     assert (plan.start, plan.pass_rule, dict(plan.attachments)) == (None, "gold", {})
-    assert plan.sha256 == hashlib.sha256(plan_path.read_bytes()).hexdigest()
+    assert plan.sha256 == hashlib.sha256(MIXED_PLAN.read_bytes()).hexdigest()
     for edit in plan.edits:
         assert not {"attach", "new_errors"} & set(edit)
         assert not any("bound" in expectation or "files" in expectation for expectation in edit["expect"])
