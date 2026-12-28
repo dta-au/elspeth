@@ -56,8 +56,12 @@ def write_uses_on(conn: Connection, facts: Iterable[PayloadUse], *, new_run: boo
     if new_run:
         # A fresh header has no prior uses. Check the actual inserted rows
         # before inheritance can supply any of the same digests.
-        written = conn.execute(uses.insert().returning(uses), [fact._asdict() for fact in sorted(wanted)])
-        if {PayloadUse(*row) for row in written} != wanted:
+        written = {
+            PayloadUse(*row)
+            for page in bind_budget_chunks(sorted(wanted), binds_per_item=len(PayloadUse._fields))
+            for row in conn.execute(uses.insert().returning(uses), [fact._asdict() for fact in page])
+        }
+        if written != wanted:
             raise AuditIntegrityError("RUN admission did not record its exact input evidence")
     elif conn.dialect.name == "postgresql":
         stmt = pg_insert(uses).on_conflict_do_nothing(index_elements=list(uses.primary_key.columns))

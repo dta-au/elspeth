@@ -1,5 +1,6 @@
 """Payload cut regressions across real owner transactions and filesystem reads."""
 
+import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.pool import Pool
 
 from elspeth.cli_payload import payload_policy
 from elspeth.contracts import Determinism, NodeType
@@ -29,7 +31,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.execution.result_payloads import prepare_aggregation
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import payload_refusals_table, token_work_items_table
+from elspeth.core.landscape.schema import payload_refusals_table, payload_uses_table, token_work_items_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.member import for_member
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
@@ -795,3 +797,20 @@ def test_claim_checks_sequence_after_an_earlier_row_has_finished(db: LandscapeDB
     assert item and item.work_item_id == later
     with pytest.raises(AuditIntegrityError, match="claim order"):
         scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60)
+
+
+def test_a_run_start_records_many_inputs_within_the_bind_budget(tmp_path: Path) -> None:
+    def lower(connection: sqlite3.Connection, _record: object) -> None:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+
+    event.listen(Pool, "connect", lower)
+    try:
+        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
+            stage = staged(db, tmp_path)
+            digests = {stage.store.store(b"%d" % i) for i in range(200)}
+            promoted(stage)
+            with db.read_only_connection() as conn:
+                recorded = set(conn.scalars(select(payload_uses_table.c.digest).where(payload_uses_table.c.owner_id == stage.run_id)))
+        assert recorded == digests
+    finally:
+        event.remove(Pool, "connect", lower)
