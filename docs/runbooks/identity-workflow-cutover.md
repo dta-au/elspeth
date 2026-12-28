@@ -137,7 +137,10 @@ them. Keep that release available for as long as you need those records.
 
 Give the new release its own databases, Web data directory and empty payload
 folder. For managed SQLite follow the [managed installation](../../deploy/linux-systemd/README.md)
-instead of the ordinary VM steps. Enrol and set up accounts before starting Web.
+instead of the ordinary VM steps. Enrol, then create local accounts and bootstrap
+the first administrator as described below **before** starting Web. Use
+`elspeth --managed composer users` in the service environment for both
+commands and omit `--data-dir` and database URL overrides.
 
 | Deployment | Old stores | New targets |
 | --- | --- | --- |
@@ -148,7 +151,7 @@ instead of the ordinary VM steps. Enrol and set up accounts before starting Web.
 
 Kubernetes has no cutover procedure yet. Do not infer one from this table.
 
-Before you admit anyone, verify that both new databases have the expected
+Before using the administration API, verify that both new databases have the expected
 version and that `/api/ready` returns HTTP 200. Keep public traffic away until
 the end of the next section. The previous release must not open the new stores.
 
@@ -178,7 +181,7 @@ Verify subjects with the new provider. For ordinary local sign-in, create missin
    ```
 
    Give `username` exactly as exported, and omit `--organisation-id` when that
-   cell is empty. The command uses `ELSPETH_WEB__SESSION_DB_URL` and
+   cell is empty. Outside managed mode, the command uses `ELSPETH_WEB__SESSION_DB_URL` and
    `ELSPETH_WEB__LANDSCAPE_URL` if its environment has them. Otherwise name the
    **new** data folder with `--data-dir`. If the deployment has quota defaults,
    give both `--quota-tokens-per-day` and `--quota-storage-bytes`. The command

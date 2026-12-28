@@ -13,7 +13,7 @@ between competing dated reports.
 | How is the bar assessed? | [Assessment framework](assessment-framework.md) |
 | What scenarios, evidence, gaps, and verdict are current? | [Scenario manifest](scenario-corpus/v1/manifest.yaml) |
 | What enforces that inventory and evidence contract? | [Scenario corpus contract test](../../../tests/unit/architecture/test_dag_scenario_corpus_contract.py) |
-| What delivery work is open and who owns it? | [Live scenario corpus and archived issue references](scenario-corpus/README.md#archived-issue-references) |
+| What delivery work is open and who owns it? | GitHub Issues. The [archived issue references](scenario-corpus/README.md#archived-issue-references) record the August snapshot. |
 
 The manifest and its contract test are the **authoritative live** assessment
 record. Read the manifest for its current schema version, scenario and

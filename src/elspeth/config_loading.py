@@ -506,7 +506,7 @@ def load_settings(
     2. Config file (settings.yaml)
     3. Defaults from Pydantic schema - lowest priority
 
-    Environment variable format: ELSPETH_DATABASE__URL for nested keys.
+    Environment variable format: ELSPETH_LANDSCAPE__URL for nested keys.
 
     Args:
         config_path: Path to YAML configuration file

@@ -219,7 +219,7 @@ Check connection count:
 SELECT count(*) FROM pg_stat_activity WHERE datname = 'elspeth';
 ```
 
-Check bloat/table size:
+Check table and total relation sizes:
 
 ```sql
 SELECT

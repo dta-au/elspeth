@@ -27,8 +27,7 @@ Two arms run against **one live run, concurrently**:
 
 That is the teaching point. Admission compares
 `stable_hash(resolve_config(settings))` against `runs.config_hash`, so *any*
-difference in resolved configuration is a different pipeline — a different
-graph, different barrier keys, different downstream contracts. There is no
+difference in resolved configuration is a different pipeline for admission, even if the graph shape is unchanged. There is no
 "close enough". The refusal says so:
 
 ```
@@ -44,7 +43,7 @@ input.jsonl (1 row, items array of 80 texts)
                                                                                  ─> output/quarantined.json
 ```
 
-The same shape as `multi_worker`, sized down to 80 items. The pipeline itself is
+Unlike `multi_worker`, this 80-item run uses no start barrier. The pipeline itself is
 incidental — it exists to keep a run alive and claimable while both joins are
 attempted.
 
@@ -59,15 +58,15 @@ own ChaosLLM on port 8199 with zero fault injection and tears it down.
 
 ## Why the assertion is on the REASON, not the exit code
 
-Exit 1 from `elspeth join` is `JoinRefusedError` *generically*. The admission
-path (`engine/orchestrator/join_admission.py::join_run`, design §B.1) has **four**
-refusal arms, and all four exit 1:
+Several checks can produce exit 1. Examples from
+`engine/orchestrator/join_admission.py` and atomic admission include:
 
 1. filesystem preflight — the joining process cannot write the DB file, its
-   directory, or an existing `-wal`/`-shm` sidecar;
-2. the run is not `RUNNING`;
-3. the joiner's config hash does not match `runs.config_hash`;
-4. no live leader seat (`leader_heartbeat_expires_at < database_now`).
+   directory, or an existing `-wal`/`-shm` sidecar,
+2. the run is not `RUNNING`,
+3. the joiner's config hash does not match `runs.config_hash`,
+4. no live leader seat (`leader_heartbeat_expires_at < database_now`),
+5. graph registration still in progress or a graph or implementation mismatch.
 
 A launcher that checked only `exit == 1` would pass while demonstrating the
 wrong thing — most easily arm 2, because a run that finished before the join was
@@ -77,9 +76,9 @@ positive-control follower completed real rows.
 
 ## Why `run_workers` is the zero-mutation probe
 
-Admission is one `BEGIN IMMEDIATE` transaction: it verifies status, config hash
+The registration step is one `BEGIN IMMEDIATE` transaction: it verifies status, config hash
 and seat liveness, then `INSERT`s the `run_workers` row and the
-`worker_register` event, and commits. A refusal must leave nothing behind.
+`worker_register` event, and commits. A config-hash mismatch leaves no registration behind.
 
 Worker identities are single-use — `departed`/`evicted` rows are never deleted
 and never return to `active` — so `COUNT(*) FROM run_workers` only ever grows,
@@ -114,18 +113,17 @@ so the fixture stays small and the reason for the window stays explicit.
 
 If the launcher ever fails with "only 1 worker completed rows", the leader
 drained before the positive control attached. Do not add sleeps — raise
-`base_ms` or the item count in `input.jsonl`, exactly as `multi_worker`'s README
-directs for the same class of race.
+`base_ms` or the item count in `input.jsonl`, to extend the join window.
 
 ## Key concepts
 
 - **Config-hash admission** — the joiner computes
   `stable_hash(resolve_config(settings))` itself and is refused unless it equals
   the leader's stored `runs.config_hash`. This is why the leader and every
-  follower must pass the **same** settings file.
+  follower must resolve to the **same** settings.
 - **Atomic admission** — status check, hash check, seat-liveness check, insert
-  and event all happen in one `BEGIN IMMEDIATE` transaction, so a refusal is
-  durably invisible.
+  and event all happen in one `BEGIN IMMEDIATE` transaction, so a config-hash mismatch
+  leaves no worker row.
 - **`ELSPETH_FINGERPRINT_KEY`** — sourced from `examples/chaosllm_env.sh`, which
   establishes ONE process-scoped key so the leader and both joiners fingerprint
   the fake `api_key` identically. Without a shared key the hashes would differ

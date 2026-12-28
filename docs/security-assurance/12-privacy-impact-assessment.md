@@ -1,8 +1,8 @@
 # 12 — Privacy impact assessment
 
 **Status:** reusable product assessment complete; deployment record open ·
-**Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) ·
+**Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
 This document supplies a reusable privacy impact assessment (PIA) method and

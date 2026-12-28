@@ -11,8 +11,8 @@ run that is stopped in the middle of the file can be resumed. Without that optio
 [below](#a-source-without-a-snapshot).
 
 ```
-source (20 rows) ─(validated)─> passthrough ─(processed)─> [status_gate] ─┬─ active.csv
-                                                                           └─ other.csv
+source (20 rows) ─(validated)─> passthrough ─(processed)─> [status_gate] ─┬─ active_customers.csv
+                                                                           └─ other_customers.csv
 ```
 
 ## Running
@@ -32,7 +32,7 @@ elspeth run --settings examples/checkpoint_resume/settings.yaml --execute
 
 # Press Ctrl-C while it's running to pause the run
 # The pipeline will: write the finished rows, write a checkpoint, mark the run INTERRUPTED
-# Second Ctrl-C force-kills immediately (no checkpoint)
+# A second Ctrl-C can end a lock wait or interrupt shutdown
 ```
 
 ### Step 2: Check what happened
@@ -69,7 +69,7 @@ Rows in work when the run stopped: 1
 This run cannot be resumed: source lifecycle is incomplete (primary=interrupted) — resume replays only persisted row payloads, so unread source rows may exist; start a fresh run
 ```
 
-and `elspeth resume` refuses the run:
+and `elspeth resume <run_id> --settings examples/checkpoint_resume/settings.yaml --format json` refuses the run:
 
 ```json
 {
@@ -123,7 +123,7 @@ Rows that an aggregation holds stay held: nothing is flushed early. The
 resume runs the kept row through its steps again, so a step that had already
 finished for that row is called once more.
 
-A second Ctrl-C force-kills immediately (no checkpoint, run marked `FAILED`).
+A second Ctrl-C ends a supported lock wait if one is in progress. Otherwise it interrupts the process. A third Ctrl-C interrupts the process in either case.
 
 ## Key Concepts
 

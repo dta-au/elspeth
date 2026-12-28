@@ -1,8 +1,7 @@
 # blob_json_expand, INLINE arm (`source: field`).
 #
 # No blob_ref or staging script. The JSON document arrives
-# as an ordinary column of the input file. Two things this shows that the blob
-# arm cannot:
+# as an ordinary column of the input file. Three things to check:
 #   * `format` is REQUIRED here — an inline row field carries no stored content
 #     type to infer it from, and nothing guesses.
 #   * `tags` reaches the sink as a REAL JSON LIST, not a JSON-looking string,

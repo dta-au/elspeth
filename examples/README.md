@@ -48,8 +48,6 @@ These examples run locally with no credentials or external services.
 | [`deep_routing`](deep_routing/) | 5 chained gates, 3 transforms, 8 sinks — complex decision tree |
 | [`fork_coalesce`](fork_coalesce/) | Fork/join DAG pattern — parallel paths merged with configurable policy (includes ARCH-15 per-branch transforms variant) |
 | [`row_union_ab_experiment`](row_union_ab_experiment/) | Fork-based A/B experiment — `row_union` releases both variant branches as one correlated group in long format; variants cover pooled and paired statistics, screening with reject routing, and list-form branches |
-| [`ab_llm_experiment`](ab_llm_experiment/) | The same A/B barrier with real LLM calls in the arms — one case study forked to two assessments, `row_union` releasing the pair. `settings.yaml` varies the prompt, `settings_models.yaml` varies the model, and `settings_arm_loss.yaml` shows what a lost arm costs: the whole row, including a completed sibling assessment |
-| [`document_review_panel`](document_review_panel/) | The combined example — a two-reviewer LLM fork nested inside an EXPAND group of pages, closed by a collector, summarised by a run-level aggregation. Shows one lost token unrolling into a lost page, a refused document verdict, and a short corpus number — and how encapsulating the run as one row makes the whole thing fail closed |
 | [`batch_aggregation`](batch_aggregation/) | Count-triggered aggregation with group-by statistics |
 | [`batch_error_routing`](batch_error_routing/) | One wrongly typed value fails its whole aggregation batch: every row of it goes to the `on_error` sink with its original values and a value-free reason; three configs — a quarantine sink, `on_error: discard`, and a declared `value_transform` output type that routes the bad row before the batch (all exit 1 by design) |
 | [`batch_rank_passthrough`](batch_rank_passthrough/) | Aggregation `output_mode: passthrough`: `batch_rank` ranks each prompt's candidates by judge score within the batch and the SAME tokens continue to a shortlist gate; a null score passes through unranked. `settings_transform.yaml` runs the same pipeline in `transform` mode to contrast the lineage (both exit 0) |
@@ -59,7 +57,7 @@ These examples run locally with no credentials or external services.
 | [`json_explode`](json_explode/) | Expand nested JSON arrays into individual rows |
 | [`scope_collector`](scope_collector/) | `scopes:` + `collectors:` — the barrier that closes an EXPAND group. `require_all` vs `best_effort` on a document with one lost page: no statistic at all, or a mean over the survivors |
 | [`transform_pipeline`](transform_pipeline/) | Normalize CSV field types, then compute derived values with `type_coerce` and `value_transform` |
-| [`reference_join`](reference_join/) | Enrich a row from a keyed reference table bound as configuration; three configs — flat CSV, nested JSON with a sparse entry, and the default `on_miss: fail` quarantining an unknown key (exit 1 by design) |
+| [`reference_join`](reference_join/) | Enrich a row from a keyed reference table bound as configuration; five configs — flat CSV, nested JSON with a sparse entry, multiple tables, chained lookups, and the default `on_miss: fail` quarantining an unknown key (exit 1 by design) |
 | [`reference_join_chain`](reference_join_chain/) | One `reference_join` node: customer lookup produces a region, then the next internal lookup consumes it to select a support policy; original-row quarantine on either miss |
 | [`file_inject`](file_inject/) | Write the whole content of files bound as configuration into row fields; three configs — `select` one file per row by its `type` (a text, a JSON and a CSV file, so all three value shapes appear), `all` files on every row, and the default `on_miss: fail` routing a row whose type has no entry (exit 1 by design) |
 | [`database_sink`](database_sink/) | Write pipeline output to SQLite via `./examples/database_sink/run.sh`, which provisions the operator-owned target and effect ledger |
@@ -103,7 +101,7 @@ New in 0.6.0: examples that demonstrate concurrent in-process token scheduling
 
 ### OpenRouter LLM (real API — requires `OPENROUTER_API_KEY`)
 
-These examples call the real OpenRouter API. Set your API key first:
+These examples call the real OpenRouter API. Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints and export your API key:
 
 ```bash
 export OPENROUTER_API_KEY="your-key-from-openrouter.ai"
@@ -115,7 +113,7 @@ export OPENROUTER_API_KEY="your-key-from-openrouter.ai"
 | [`openrouter_sentiment`](openrouter_sentiment/) | Single-query sentiment analysis (sequential and pooled modes) |
 | [`openrouter_multi_query_assessment`](openrouter_multi_query_assessment/) | Multi-query matrix (case studies x criteria) with stress/overflow variants |
 | [`schema_contracts_llm_assessment`](schema_contracts_llm_assessment/) | LLM pipeline with DAG-time schema contract validation |
-| [`template_lookups`](template_lookups/) | Jinja2 template-driven prompts with field extraction |
+| [`template_lookups`](template_lookups/) | Jinja2 template-driven prompts with lookup data |
 
 ### Azure (requires Azure credentials)
 
@@ -158,7 +156,7 @@ shown in the individual READMEs.
 
 | Example | What It Demonstrates |
 |---------|---------------------|
-| [`replay_verify`](replay_verify/) | `run_mode: live` → `replay` → `verify` against one recorded run. `web_scrape` fetches pages from a deterministic local server, then replay answers from the audit trail with the server stopped, and verify re-fetches and records a verdict per call in `call_verifications`. `run.sh` also asserts three negative cases: a missing `replay_from` run, drifted settings, and a changed page. The README lists the 0.8.1 limitations, including OpenRouter replay and verify against real servers |
+| [`replay_verify`](replay_verify/) | `run_mode: live` → `replay` → `verify` against one recorded run. `web_scrape` fetches pages from a deterministic local server, then replay answers from the audit trail with the server stopped, and verify re-fetches and records a verdict per call in `call_verifications`. `run.sh` also asserts three negative cases: a missing `replay_from` run, drifted settings, and a changed page. The README lists the current replay and verification limits |
 | [`fixed_web_search`](fixed_web_search/) | A fixed node URL plus a row-mapped query value; the local fixture and ABN Lookup configuration use different addresses and query names. The fixture runner asserts three live requests, offline replay, and three matching verification calls. |
 
 ### Expected Non-Complete Demonstrations
@@ -209,10 +207,10 @@ A fresh checkout has no such artifacts and needs no reset.
 | **Named source roots** | [`multi_source_queue`](multi_source_queue/) — two sources feeding one queue |
 | **Independent flows in one run** | [`multi_flow`](multi_flow/) — two source→transform→sink branches with shared audit |
 | **Simple routing** | [`threshold_gate`](threshold_gate/) or [`boolean_routing`](boolean_routing/) |
-| **Complex decision trees** | [`deep_routing`](deep_routing/) — 5 gates, 8 sinks, 8-node-deep DAG |
+| **Complex decision trees** | [`deep_routing`](deep_routing/) — 5 gates, 8 sinks, 9-node longest path |
 | **Fork/join patterns** | [`fork_coalesce`](fork_coalesce/) — parallel paths with merge policies |
 | **Fork/union patterns (A/B)** | [`row_union_ab_experiment`](row_union_ab_experiment/) — both branches kept as separate correlated rows for cross-variant statistics |
-| **A/B testing two prompts or two models** | [`ab_llm_experiment`](ab_llm_experiment/) — each arm is a real LLM call; one config varies the prompt, the other the model |
+| **A/B testing two prompts or two models** | [`ab_llm_experiment`](ab_llm_experiment/) — each arm calls ChaosLLM; one config varies the prompt, the other the model |
 | **What a lost fork branch costs** | [`ab_llm_experiment`](ab_llm_experiment/) `settings_arm_loss.yaml` — a lost arm invalidates its sibling, so the row contributes nothing |
 | **Fork nested inside a batch group** | [`document_review_panel`](document_review_panel/) — two LLM reviewers per page, pages closed by a collector, documents summarised at run level |
 | **Making an entire run fail closed** | [`document_review_panel`](document_review_panel/) `settings_run_as_row.yaml` — encapsulate the run as one row so a scope's `require_all` spans the whole corpus |
@@ -232,7 +230,7 @@ A fresh checkout has no such artifacts and needs no reset.
 | **Pooled/concurrent execution** | [`openrouter_sentiment`](openrouter_sentiment/) — has `settings_pooled.yaml` variant |
 | **Rate limiting** | [`rate_limited_llm`](rate_limited_llm/) — throttled API calls with ChaosLLM |
 | **Schema contracts** | [`schema_contracts_demo`](schema_contracts_demo/) (pure data) or [`schema_contracts_llm_assessment`](schema_contracts_llm_assessment/) (with LLM) |
-| **Jinja2 templates** | [`template_lookups`](template_lookups/) — field extraction and template-driven prompts |
+| **Jinja2 templates** | [`template_lookups`](template_lookups/) — lookup data and template-driven prompts |
 | **Web scraping** | [`chaosweb`](chaosweb/) — fault-injected scraping with content gates |
 | **Fixed-site web search** | [`fixed_web_search`](fixed_web_search/) — row-sourced search terms against a fixed URL |
 | **Database output** | [`database_sink`](database_sink/) — write to SQLite or PostgreSQL |
@@ -244,6 +242,6 @@ A fresh checkout has no such artifacts and needs no reset.
 | **Event journaling** | [`landscape_journal`](landscape_journal/) — real-time audit event stream |
 | **Azure integration** | [`azure_openai_sentiment`](azure_openai_sentiment/), [`azure_blob_sentiment`](azure_blob_sentiment/), [`azure_keyvault_secrets`](azure_keyvault_secrets/) |
 | **Docker deployment** | [`threshold_gate_container`](threshold_gate_container/) — containerised pipeline |
-| **Retry under faults** | [`chaosllm_endurance`](chaosllm_endurance/) — 5 retries with exponential backoff against ChaosLLM |
+| **Retry under faults** | [`chaosllm_endurance`](chaosllm_endurance/) — 5 attempts with exponential backoff against ChaosLLM |
 | **Stress testing** | [`large_scale_test`](large_scale_test/) or [`chaosllm_endurance`](chaosllm_endurance/) |
 | **RAG against Azure AI Search** | [`azure_search_rag`](azure_search_rag/) — hybrid retrieval from an existing index |

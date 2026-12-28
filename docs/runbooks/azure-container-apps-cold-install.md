@@ -96,14 +96,14 @@ A successful install has:
   Job with `data`, `data/blobs` and `payloads` owned `1654:1654`. SMB Azure
   Files is not supported for this target; **Azure Files carries no database**
   and there is no SQLite mode at replicas > 1 (`sqlite-single` is refused);
-- Key Vault references for every secret, no `value:` anywhere in the bundle;
+- versioned Key Vault references for secrets and literal values for ordinary settings;
 - Log Analytics as the log destination; and
-- no static credential in any container: image pull and Key Vault use the
-  user-assigned identity, PostgreSQL uses a role password held in Key Vault.
+- managed identities for image pulls and Key Vault access. PostgreSQL uses
+  role passwords supplied to the containers through Key Vault references.
 
 The bundle is a **disposable-by-default** package for a dedicated resource
 group. It is not a multi-region design and it does not manage the registry
-(the existing registry that CI publishes to is referenced by resource id).
+(the existing registry is referenced by resource id).
 
 ## Offline rehearsal before working in the restricted environment
 
@@ -290,8 +290,8 @@ test "$ACR_DIGEST" = "$GHCR_DIGEST"
 export CANDIDATE_IMAGE="${ACR_LOGIN_SERVER}/elspeth@${ACR_DIGEST}"
 ```
 
-A registry-to-registry copy preserves the index digest; a second build never
-does (facts §6.2). Deploy the `@sha256:` reference, never a tag.
+Require the copy to preserve the index digest (facts §6.2).
+Deploy the `@sha256:` reference, never a tag.
 The source label is an identity check, not a signature. For a signed release,
 verify the GHCR signature using the release workflow's identity before the
 copy. Separate Cosign artifacts are not automatically copied with the image
@@ -565,7 +565,7 @@ bash deploy/azure-container-apps/scripts/run-job.sh "$RESOURCE_GROUP" provision-
 ```
 
 The Job has no managed identity and runs a digest-pinned public root image
-(the runtime image is `USER 1654` and
+(the runtime image uses `USER elspeth`, UID 1654, and
 the platform offers no `runAsUser`) and creates `/mnt/elspeth/data`,
 `/mnt/elspeth/data/blobs` and `/mnt/elspeth/payloads` as `1654:1654`, mode
 `0700`. The helper waits for `Succeeded` on the exact started execution and
@@ -659,8 +659,7 @@ when offering the tutorial. Public health probes alone do not prove this flow.
 
 The `azure_ai_search` transform queries an existing Azure AI Search index; the default image already carries it
 (`INSTALL_EXTRAS=all` includes `azure-identity`). The bundle does not create a
-search service or an index. Keeping to "no static credential in any
-container", the recommended credential on this target is the web app's
+search service or an index. The recommended credential on this target is the web app's
 user-assigned identity, not a Search API key.
 
 Enable role-based access on the search service and grant the identity read

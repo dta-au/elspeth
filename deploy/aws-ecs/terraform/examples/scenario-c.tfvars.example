@@ -82,8 +82,8 @@ gateway_upstream_origin = "https://REPLACE_WITH_AGENCY_UPSTREAM_ORIGIN"
 gateway_oauth_token_url = "https://REPLACE_WITH_TOKEN_ENDPOINT/oauth2/token"
 gateway_oauth_auth_method = "client_secret_basic"
 
-# Bounds exercised by the Composer gateway integration tests: boot submits
-# the complete tool schemas, and sessions include the rendered system prompt.
+# Bounds exercised by the Composer gateway integration tests. Session requests
+# include tool schemas and the rendered system prompt. Boot sends no model requests.
 # String allowance: measured system 137547 + supported overlay 65536 + separator 7,
 # plus a rounded-up 5% reserve (10155). The independent 1 MiB body cap still applies.
 # Review these against the agency upstream's limits and workload before deploying.

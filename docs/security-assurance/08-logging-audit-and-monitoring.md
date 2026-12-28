@@ -2,8 +2,8 @@
 
 **Status:** generic product records, controls and response guidance complete;
 deployment records remain open ·
-**Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) · **Owner:** DTA Cloud
+**Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
 Engineering
 
 Describes what ELSPETH records, how the record is protected from tampering,
@@ -25,7 +25,7 @@ Existing material:
 - [Landscape System](../architecture/landscape.md) and
   [Landscape Entry Points](../architecture/landscape-entry-points.md).
   The inventory figures in `landscape.md` are dated; § 1.2 below is the
-  measured inventory at the reviewed commit.
+  measured inventory at the baseline commit.
 - [ADR-047 Landscape database clock authority](../architecture/adr/047-landscape-database-clock-authority.md)
   and [ADR-048 Required coordination token for Landscape mutations](../architecture/adr/048-required-coordination-token-for-landscape-mutations.md)
 - [Audit Tier-1 violation runbook](../runbooks/audit-tier1-violation.md) and
@@ -64,14 +64,14 @@ and the audit-write flow in
 
 ### 1.2 Landscape inventory
 
-Measured at `352430f4f659704d50efffc5dfca967ae9b73ebb` from the live SQLAlchemy metadata
-(`elspeth.core.landscape.schema.metadata`): **49 tables**, schema epoch
-**49**, 150 CHECK constraints and 107 foreign keys (65 of them composite,
+Measured at `bf594c407f7bdb56cd67239b82f4af16639062e8` from the live SQLAlchemy metadata
+(`elspeth.core.landscape.schema.metadata`): **57 tables**, schema epoch
+**57**, 227 CHECK constraints and 115 foreign keys (66 of them composite,
 so a record cannot bind to evidence from another run) [EV-301].
 
 | Purpose | Tables |
 |---|---|
-| Run metadata and admission | `runs`, `run_attributions`, `run_sources`, `preflight_results`, `run_web_plugin_policy`, `run_start_admissions`, `elspeth_schema_identity` |
+| Run metadata and admission | `runs`, `run_attributions`, `run_sources`, `run_prompt_inputs`, `preflight_results`, `run_web_plugin_policy`, `run_start_admissions`, `elspeth_schema_identity` |
 | Security events | `auth_events`, `secret_resolutions` |
 | Static graph | `nodes`, `edges` |
 | Data flow and lineage | `rows`, `tokens`, `token_parents`, `token_outcomes`, `token_lineage_frames`, `group_records`, `group_losses` |
@@ -80,8 +80,9 @@ so a record cannot bind to evidence from another run) [EV-301].
 | Errors | `validation_errors`, `transform_errors` |
 | Scheduling, coordination and recovery | `token_work_items`, `scheduler_events`, `run_coordination`, `run_coordination_events`, `run_workers`, `checkpoints` |
 | Durable output effects | `sink_effect_streams`, `sink_effects`, `sink_effect_members`, `sink_effect_attempts`, `sink_effect_export_snapshots`, `coalesce_effects`, `coalesce_effect_members` |
+| Payload custody and use | `payload_store_identity`, `payload_namespaces`, `payload_grants`, `payload_imports`, `payload_uses`, `payload_refusals` |
 | Audit export | `audit_export_snapshots`, `audit_export_snapshot_chunks` |
-| Sidecar journal | `sidecar_journal_outbox` |
+| Sidecar journal | `sidecar_journal_outbox`, `sidecar_journal_receipts` |
 
 Reproduce every published count from the repository root. The final two lines
 control the classifier used for the 64-hex subset: one known matching CHECK
@@ -139,15 +140,15 @@ print(
 PY
 ```
 
-Expected output at the reviewed commit:
+Expected output at the baseline commit:
 
 ```text
-schema_epoch 49
-tables 49
-check_constraints 150
-foreign_keys 107
-composite_foreign_keys 65
-hex64_checks 57
+schema_epoch 57
+tables 57
+check_constraints 227
+foreign_keys 115
+composite_foreign_keys 66
+hex64_checks 68
 positive_control_ck_runs_config_hash_hex True
 negative_control_ck_runs_mode False
 ```
@@ -155,7 +156,9 @@ negative_control_ck_runs_mode False
 The output of every sink write is itself recorded: the effect's identity and
 plan are persisted before any I/O, and each attempt and its result are
 recorded (`sink_effect_*`). Leadership refusals by the coordination fence are
-recorded in `run_coordination_events` (§ 2.5).
+recorded in `run_coordination_events` (§ 2.5). That ledger also records
+`payload_missing` and `payload_damaged` once per run, registered file digest
+and failure kind [EV-301].
 
 ### 1.3 Authentication and administrative events
 
@@ -181,7 +184,7 @@ five sign-in providers), the principal (`user_id`, `username` and the durable
 is stamped with the deployment's `compartment_id` (when one is configured),
 and callers cannot override it (`src/elspeth/web/auth/audit.py`).
 
-How the product records them at the reviewed commit [EV-303] [EV-304]
+How the product records them at the baseline commit [EV-303] [EV-304]
 [EV-305]:
 
 - **Sign-in.** A successful local sign-in writes `login` and `token_issued`
@@ -234,7 +237,7 @@ Detail on roles and account lifecycle is in
 
 ### 1.4 Session, composer and workflow audit
 
-The sessions database (session schema epoch 72 in the 0.8.3 candidate)
+The sessions database (57 tables at schema epoch 85)
 holds the authoring record ([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),
 [§ 14.2](../release/guarantees.md#142-composer-transcript-is-preserved))
 [EV-306].
@@ -250,9 +253,9 @@ holds the authoring record ([guarantees § 13.3](../release/guarantees.md#133-se
 | Usage | `token_usage_ledger`, `quota_provider_attempts` | — |
 | Web run records | `runs`, `run_events`, `run_execution_inputs`, `run_start_permits` | Linked to the Landscape run by `landscape_run_id` |
 
-The eleven triggers are created on both SQLite and PostgreSQL (measured by
-creating a scratch SQLite sessions database and listing its triggers; the
-PostgreSQL forms are defined beside them in `src/elspeth/web/sessions/models.py`).
+The 15 required audit triggers are created on both SQLite and PostgreSQL
+(`_REQUIRED_AUDIT_TRIGGERS` in `src/elspeth/web/sessions/schema.py`; the
+PostgreSQL forms are defined in `src/elspeth/web/sessions/models.py`).
 When a user deletes a session that carries durable history — a run, a
 completion event, a fork, an approval, review or library record, usage
 records, or its own fork or revert operation left in progress past its
@@ -376,8 +379,8 @@ Audit data is Tier 1 ([02 § 2](02-data-flows-and-trust-boundaries.md#2-trust-ti
 The product refuses to write, or to present, an inconsistent record rather
 than repair it:
 
-- **Schema constraints.** 150 CHECK constraints close enumerations (run mode,
-  event types, outcomes, providers), including 57 whose compiled SQLite
+- **Schema constraints.** 227 CHECK constraints close enumerations (run mode,
+  event types, outcomes, providers), including 68 whose compiled SQLite
   expression contains the 64-character lower-case hexadecimal predicate
   (including nullable forms), and bind related fields (for example a call's
   single parent, or a replay run naming a different source run). Composite
@@ -508,7 +511,7 @@ Record deployment-specific residual-risk acceptance in
 
 ### 2.7 Database access control and encryption
 
-Product controls at the reviewed commit:
+Product controls at the baseline commit:
 
 - The Landscape and sessions databases are separate stores; for PostgreSQL,
   startup checks that the two URLs are distinct
@@ -656,7 +659,7 @@ The pipeline and Web settings reject a payload retention period [EV-325].
 
 #### Deployment record — retention periods and schedules
 
-| Store | Product behaviour at the reviewed commit | Deployment retention |
+| Store | Product behaviour at the baseline commit | Deployment retention |
 |---|---|---|
 | Landscape rows (metadata, hashes, lineage, security events) | Kept indefinitely. No product command deletes audit rows; the runbook forbids hand deletion and sets out a controlled retention procedure ([Database maintenance § Audit Database Retention](../runbooks/database-maintenance.md#audit-database-retention)) | DEPLOYMENT-TODO: |
 | Payload store (row and call payloads) | Stored payload files cannot currently be removed (§ 4.2) | DEPLOYMENT-TODO: payload storage capacity |
@@ -676,7 +679,7 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 A pipeline can export its run's audit record to a sink at the end of the run
 (`landscape.export`; [configuration reference § Export Settings](../reference/configuration.md#export-settings)).
-At the reviewed commit the export carries 30 record types — run, node, edge, row,
+At the baseline commit the export carries 30 record types — run, node, edge, row,
 token, token parent, token outcome, node state, routing event, operation,
 call, call verification, artifact, batch and batch member, sink effect and
 its streams, members and attempts, validation and transform errors, scheduler

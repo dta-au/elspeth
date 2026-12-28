@@ -21,8 +21,9 @@ Every value that names the deployment is a placeholder below:
 
 The tools print JSON event lines on stdout. Tools that change anything are dry
 run by default: run each once without `--execute`, read the plan, then run it
-again with `--execute`. Every deployment value is a flag or an environment
-variable; a missing one is a usage error (exit 2), never a default.
+again with `--execute`. Missing required settings give a usage error
+(exit 2). Check optional defaults, especially `--sessions-database`
+(`elspeth_sessions`).
 
 Keep everything these tools write -- the recovery set, `<state-dir>`
 receipts, probe results -- in approved storage. They contain graphs, file
@@ -45,25 +46,26 @@ Add `--execute` once the plan is right. What it does, in order:
 1. Takes `<lock-file>` without waiting; if another backup holds it, it stops.
 2. Refuses to continue if any running container carries the judge-metadata
    HMAC key in its environment.
-3. Records container, image, network and volume inventories, saves the images
+3. Records the running containers and their images, networks and volumes, saves the images
    and, with `--source-root`, archives the checkout and its `.git` directory.
    Each source archive is fingerprinted before and after; a change aborts.
-4. Waits until no Composer operation and no run is queued or running on any
-   `--postgres` cluster (`--drain-timeout-seconds` turns the wait into a
-   failure after that long). It does not cancel work.
+4. Waits until no Composer operation is queued or running and no run is
+   pending or running in the Sessions database on any `--postgres` cluster
+   (`--drain-timeout-seconds` turns the wait into a failure after that long). It does not cancel work.
 5. Pauses the `--writer` containers, re-reads the activity counts and aborts if
-   anything changed since the drain check, then captures every database
-   (logical dump, cluster globals, physical base backup) and every
-   non-database volume. It re-reads the counts again and aborts if the capture
-   raced a write. Each writer is recorded before its pause is issued, so a
-   pause that fails or hangs part-way still counts. Every recorded writer is
-   then unpaused whatever happens, including SIGINT, SIGTERM or SIGHUP during
-   capture: each unpause is retried and checked against the container's paused
-   state, a failure on one writer does not stop the others, and the run ends
-   with a `writers_still_paused` event and a stderr warning naming every
-   container still paused, with the exact `docker unpause` command to run.
-6. Decodes every logical dump with `pg_restore --list`. For each physical
-   backup it measures the archive's rounded file size; when the verification
+   the counts changed since the drain check, then takes a logical dump of
+   each non-template database, cluster globals and a physical base backup.
+   It archives the other volumes mounted by running containers. It checks
+   the counts again and aborts on a change in active work or in the totals
+   for states, messages or blobs. Each writer is recorded before its pause
+   is issued, so a pause that fails or hangs part-way still counts. The tool
+   tries to unpause each recorded writer, including after SIGINT, SIGTERM
+   or SIGHUP during capture. If an unpause fails, it checks the paused state
+   before retrying. A failure on one writer does not stop the others. If any
+   may still be paused, a `writers_still_paused` event and a stderr warning
+   name them and give the exact `docker unpause` command to run.
+6. Lists the contents of each logical dump with `pg_restore --list`. For each physical
+   backup it adds the unpacked file sizes, each rounded up to 4 KiB. When the verification
    volume (the `--verification-mount` volume of `--verification-container`,
    default `/app/state`) has that much free space plus a 128 MiB reserve, it
    extracts a copy, runs `pg_verifybackup`, corrupts `PG_VERSION` and requires
@@ -72,13 +74,14 @@ Add `--execute` once the plan is right. What it does, in order:
    `not_run_insufficient_local_space`: its archive's SHA-256 was read back,
    but it was **not** natively verified.
 7. Exports each writer's filesystem (its writable layer), archives bind mounts
-   and the selected `/etc` paths, writes `RESTORE.txt` and `manifest.json`, and
+   and the selected `/etc` paths that exist, writes `RESTORE.txt` and `manifest.json`, and
    only then publishes `<prefix>/CURRENT.json`.
 
 Every artifact is read back from the destination and its SHA-256 compared
-before it is recorded. A failed command leaves no partial artifact; its exit
-code and stderr are kept beside the set as `failed-command-*.json`. A failed
-run writes `failure.json` and never publishes `CURRENT.json`.
+before it is recorded. A failed archive command leaves its exit code and
+stderr in `failed-command-*.json`. A failed logical dump check writes
+`verification-error-*.json`. After taking the lock, the tool attempts to
+record capture failures in `failure.json`.
 
 ## Find the recovery set
 
@@ -113,19 +116,19 @@ commit before resuming.
 Restore the saved images, networks, volume data, bind files and container
 configuration into the approved environment. Each physical archive holds a
 whole cluster and its recovery WAL; match it to its saved PostgreSQL image and
-ownership. Logical dumps and cluster globals are an alternative path, and the
-only verified path for a cluster listed in `physical_verification_not_run`
-until its archive has been verified.
+ownership. Logical dumps and cluster globals are an alternative path. Test the
+restore before relying on them. `pg_restore --list` checks the table of
+contents only.
 
 The `filesystems/` archives preserve writable-layer hotfixes. Assess them
 together with the saved image and container configuration when rebuilding a
 container. Configuration and environment artifacts contain secrets and stay
 in approved storage.
 
-When the set includes them, extract `source/working-directories.tar.gz` and
-`source/repository-git.tar.gz` at the project parent. They hold the git object
-database, branches, worktrees and untracked and ignored work, without
-rebuildable dependency and cache directories. If the project path changes,
+When present, extract `source/working-directories.tar.gz` at the project
+parent and `source/repository-git.tar.gz` inside the restored checkout.
+The archives hold the checkout and its `.git` directory, excluding configured
+names. Worktrees outside the checkout need separate copies. If the project path changes,
 run `git worktree repair` and confirm which tree `elspeth` imports from before
 running anything.
 
@@ -167,8 +170,7 @@ unresolved.
 
 Use it only for prompts copied unchanged from the source. Never use it for
 text authored or edited in the copy: those reviews belong to their reviewer.
-The tool goes through `POST .../interpretations/{id}/resolve` and writes
-nothing to a database. Afterwards it requires the graph content and chat
+The server records the decision through `POST .../interpretations/{id}/resolve`. Afterwards it requires the graph content and chat
 history to be unchanged and no review left pending, then runs the normal
 `POST .../validate`. The only graph change it accepts is what the server's
 resolve writes on a reviewed node (`options.approved_prompt_artifact_hash`

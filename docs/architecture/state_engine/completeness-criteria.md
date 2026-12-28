@@ -5,7 +5,7 @@
 The durable state engine is **complete** only when every mandatory state,
 subtype, boundary, read decision, refusal, and recovery path has current,
 production-representative evidence for every applicable dimension and
-state-store/deployment profile case in the v2
+state-store/deployment profile case in the v3
 proof catalog.
 
 Completeness is binary. A maturity score cannot override a failed or unknown
@@ -87,7 +87,7 @@ because it is inconvenient to execute.
 
 ## Required execution-profile cases
 
-Every mandatory v2 cell is proved independently for these catalog-owned
+Every required v3 case is proved independently for each applicable
 state-store/deployment pairs:
 
 1. `sqlite-wal-single-process-leader`;

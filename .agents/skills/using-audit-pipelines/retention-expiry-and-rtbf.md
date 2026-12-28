@@ -7,6 +7,9 @@ description: "Use when reconciling append-only storage with retention obligation
 
 ## Overview
 
+These are design options. ELSPETH 0.8.21 removes no stored payload files.
+`elspeth purge` and `elspeth reconcile-payloads` both refuse with exit code 2.
+
 **Append-only storage and right-to-be-forgotten look like a contradiction — and they are, if you treat them as such. The reconciliation is not "exception handling"; it is a primary design property of the trail, made explicit in the schema and the threat model.**
 
 This sheet specifies how a chain that must "never lose data" interacts with retention obligations that say "destroy this after N years," "delete this on data-subject request," "redact this for legal hold," and "preserve this for an incident investigation despite ordinary retention." The mechanisms are cryptographic erasure, redaction-with-witness, segregated-PII architectures, and explicit waivers anchored in legal authority. None of them are silent; all of them are recorded.
@@ -177,7 +180,7 @@ A waiver is the explicit acknowledgement that retention discipline was overridde
 
 The retention portion of `06-storage-and-retention.md` answers, per `decision_type`:
 
-1. **Minimum retention.** The shorter of (a) regulatory minimum, (b) contractual minimum, (c) operational minimum (incident investigation, complaint window). Pick the longest.
+1. **Minimum retention.** The longest applicable minimum across regulatory, contractual and operational requirements (incident investigation, complaint window).
 2. **Maximum retention.** Where regulators or data-protection law impose a maximum (GDPR's storage-limitation principle), the date beyond which content must be destroyed.
 3. **Trigger conditions for destruction.** Time-based (after N years from `decided_at`), event-based (after closure of related case), or request-based (RTBF, data-subject request).
 4. **Mechanism per decision_type.** Cryptographic erasure (and key granularity), redaction-with-witness, segregated-PII, legal-authority waiver.
@@ -207,7 +210,7 @@ Are there special destruction orders foreseen (court, regulator)?
 
 ## Retention as Audit Events
 
-Every destruction, redaction, key-rotation-for-erasure, or legal-hold action is itself a decision that goes into the audit pipeline:
+In a system that implements these actions, example decision types include:
 
 - `audit.key-destruction` — entry naming the key id, the affected scope, the authority
 - `audit.redaction` — as above

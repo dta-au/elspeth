@@ -40,8 +40,8 @@ CPython's `json.dumps`, Node's `JSON.stringify`, Go's `encoding/json` all produc
 
 - **Map ordering**: insertion order, alphabetical, language-default — varies by serialiser, by library version, by runtime.
 - **Whitespace**: spaces between key/value, indentation, trailing newline.
-- **Number form**: `1`, `1.0`, `1e0`, `1.000`, `+1` — JSON allows several; serialisers pick differently.
-- **Unicode escapes**: `"é"` vs `"é"` vs `"é"` — same string, different bytes.
+- **Number form**: `1`, `1.0`, `1e0`, `1.000` — JSON allows several; serialisers pick differently.
+- **Unicode escapes**: `"é"` vs `"\u00e9"` — same string, different bytes.
 - **Locale-dependent floats**: `,` vs `.` decimal separators leak in non-`C` locale code paths.
 - **Trailing zeros on floats**: `1.0` vs `1`, `1.10` vs `1.1`.
 
@@ -79,7 +79,7 @@ The output is deterministic across every conformant implementation in any langua
 
 JCS represents numbers as IEEE 754 doubles, serialised via the ECMAScript shortest-round-trip rule. Three traps:
 
-1. **NaN, ±Inf, -0** — JSON cannot represent these. JCS forbids them in the output. *Decide upstream*: either reject decisions that produce them at the schema layer, or normalise (e.g., `-0 → 0`, `NaN → null`) and document the rule. Do not let the serialiser choose.
+1. **NaN, ±Inf, -0** — JSON cannot represent NaN or infinity. ELSPETH rejects both. JSON accepts negative zero and JCS serialises it as `0`.
 2. **Precision beyond double** — values from `Decimal128`, `BigInt`, or financial fixed-point types lose precision when forced through double. *Encode such fields as strings* (e.g., `"amount": "12345.6789"`) so the canonical form preserves bytes. The decision: anything where rounding changes meaning belongs in a string.
 3. **Floats from non-deterministic sources** — GPU reductions, parallel sums, JIT-recompiled code can produce slightly different doubles for the same logical computation. If the field is a fingerprint input, the producer must commit to a deterministic computation path or store the result with explicit rounding. See `partial-replay-from-trail.md` for replay implications.
 
@@ -168,7 +168,7 @@ The sheet's deliverable answers, in order:
 8. **Test-vector strategy** — RFC vectors + system vectors, where they live, when they run.
 9. **Versioning rule** — how `02-` is versioned, what counts as a chain-breaking change, the migration approach for legacy entries (re-canonicalisation forbidden; legacy entries verify against the form they were written with — see `fingerprint-chains-and-integrity.md`).
 
-Without these nine items the spec is incomplete and Check 3 of the consistency gate will fail.
+Without these nine items the spec is incomplete.
 
 ## The Bottom Line
 

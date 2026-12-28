@@ -22,9 +22,8 @@ processes never run concurrently.
 Azure production requires external Azure Database for PostgreSQL. Azure VM
 SQLite is supported only for explicitly non-production use on one persistent
 host, and operators must back up its local databases with the payload store.
-Azure Container Apps remains unsupported until the cross-instance fencing work
-in `elspeth-b5d7aa5655` lands; the runtime target value is reserved, not an
-alternative procedure in this runbook.
+For Azure Container Apps, use the separate
+[Container Apps deployment procedure](azure-container-apps-cold-install.md).
 
 The ELSPETH release image contains PostgreSQL clients, not a PostgreSQL server.
 Native installs include the same two drivers: `postgresql+psycopg://` selects
@@ -37,7 +36,8 @@ recovery point.
 
 ## Prerequisites
 
-- Root or sudo access to the VM.
+- Root or sudo access to the VM. The shell running `cd /opt/elspeth` needs
+  access to the checkout, which is mode 0750 and owned by `elspeth:elspeth`.
 - A dedicated `elspeth` system user and group.
 - `git`, `curl`, and `uv` installed from reviewed sources.
 - Node.js 24 with npm 11 installed from a reviewed source. If your organization
@@ -91,7 +91,7 @@ if [ ! -d /opt/elspeth/.git ]; then
 fi
 sudo -u elspeth git -C /opt/elspeth fetch --tags --force
 sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"
-test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
+test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
 cd /opt/elspeth
 sudo --preserve-env=ELSPETH_JUDGE_METADATA_HMAC_KEY -u elspeth \
   uv run --frozen --extra dev elspeth-lints check --rules trust_tier.tier_model \
@@ -108,7 +108,7 @@ The supported gate payload is
 invoke it through the `uv run --frozen --extra dev` command above so its
 declared dependency is present.
 
-Record `git -C /opt/elspeth rev-parse HEAD` in the deployment log. Do not
+Record `sudo -u elspeth git -C /opt/elspeth rev-parse HEAD` in the deployment log. Do not
 deploy a moving branch. Supply `ELSPETH_JUDGE_METADATA_HMAC_KEY` from the
 operator's protected secret store before the gate; never print or retain it in
 the deployment log. The final exact `uv sync` removes the development-only
@@ -170,7 +170,8 @@ set `ELSPETH_WEB__COMPOSER_MODEL`, `ELSPETH_WEB__COMPOSER_ADVISOR_MODEL`,
 `ELSPETH_WEB__LLM_PROFILES`, and `ELSPETH_WEB__DEFAULT_LLM_PROFILE`, and
 supply the provider API key each choice requires, plus
 `ELSPETH_FINGERPRINT_KEY`, which server-scoped profile credentials need to
-resolve. Left unset, the service
+resolve. Configure both [Composer prompt guards](../reference/composer-prompt-guard.md)
+for authoring. With the example unchanged, the service
 boots with development-default Composer models whose OpenAI and Anthropic
 keys this file does not provide — the Composer stays unavailable — and with
 zero LLM profiles, so the web surface offers no `llm` nodes and no user gets
@@ -180,10 +181,14 @@ for the full contract.
 
 ## Initialize external schemas once
 
-Web startup never creates schemas. Before the first start, temporarily supply
-the database-operator-approved schema-owner URLs and run:
+Web startup never creates external schemas. Before the first start, temporarily
+supply the database-operator-approved schema-owner URLs. Create the configured
+directories before running doctor. For a fresh install with the default paths:
 
 ```bash
+sudo install -d -o elspeth -g elspeth -m 0700 \
+  /var/lib/elspeth /var/lib/elspeth/data \
+  /var/lib/elspeth/data/blobs /var/lib/elspeth/payloads
 sudo -u elspeth env -i PATH=/opt/elspeth/.venv/bin:/usr/bin:/bin \
   /bin/bash -c 'set -a; . /etc/elspeth/elspeth-web.env; exec elspeth doctor deployment --init-schema'
 ```
@@ -262,7 +267,7 @@ replacement until the old process is gone.
    sudo -u elspeth git -C /opt/elspeth fetch --tags --force
    sudo -u elspeth mv -T /opt/elspeth/.venv /opt/elspeth/.venv.previous
    sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"
-   test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
+   test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
    cd /opt/elspeth
    sudo -u elspeth uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres
    sudo -u elspeth node --version  # must report v24.x
@@ -391,7 +396,7 @@ Rollback is also stop-before-start:
    [[ "$ELSPETH_ROLLBACK_REF" =~ ^[0-9a-f]{40}$ ]]
    sudo -u elspeth git -C /opt/elspeth fetch --tags --force
    sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_ROLLBACK_REF"
-   test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_ROLLBACK_REF"
+   test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_ROLLBACK_REF"
    cd /opt/elspeth
    if [ -d .venv ]; then sudo -u elspeth mv -T .venv .venv.failed; fi
    sudo -u elspeth mv -T .venv.previous .venv

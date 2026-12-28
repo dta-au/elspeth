@@ -431,18 +431,22 @@ An administrator activates them.
 The operator command requires zero active human administrators. The seed
 requires no previous deployment-wide human administrator grant in this store.
 
-**The operator command, and the one to prefer.** With access to the deployment's
-sessions store, run:
+**The operator command, and the one to prefer.** Set `SUBJECT` to the person's
+`sub` claim at your provider — the same value the identity is keyed on, not
+their email address. With access to the deployment's Sessions and Landscape
+stores, run:
 
 ```bash
-elspeth composer users bootstrap-admin <provider> <subject> \
+elspeth composer users bootstrap-admin "$ELSPETH_WEB__AUTH_PROVIDER" "$SUBJECT" \
+  --quota-tokens-per-day "$ELSPETH_WEB__QUOTA_DEFAULT_TOKENS_PER_DAY" \
+  --quota-storage-bytes "$ELSPETH_WEB__QUOTA_DEFAULT_STORAGE_BYTES" \
   --note "why this bootstrap is happening"
 ```
 
-`<subject>` is the person's `sub` claim at your provider — the same value the
-identity is keyed on, not their email address. The command creates or binds the
-identity row, activates it, grants a deployment-wide `admin`, writes its quota
-row, and records an audit row, all in one transaction. Prefer this: it leaves
+The command creates or binds the identity row, activates it, grants a
+deployment-wide `admin` and records the
+activation in Landscape. Supply both quota flags to set the initial allowance.
+The command does not read the web quota defaults itself. Prefer this: it leaves
 nothing behind in your configuration.
 
 **The seed list.** Set `sso_admin_subjects` to a JSON array containing that same
@@ -472,7 +476,7 @@ worth stating plainly.
 ### Quotas
 
 `quota_default_tokens_per_day` and `quota_default_storage_bytes` are the
-allowances written into a quota row whenever an identity is activated. They are
+initial allowances used for activation through the web service. They are
 required rather than defaulted because a deployment authenticates people
 against a **shared LLM credential that the deployment pays for**. Without a
 quota row an activated identity would hold unbounded spend on it. There is no
@@ -483,8 +487,8 @@ Both must be greater than zero.
 
 The optional `quota_container_tokens_per_day` setting is enforced as a
 container-wide ceiling for every chargeable LLM operation. The optional
-`quota_container_storage_bytes` setting is accepted and validated but is not
-yet enforced. The per-identity defaults above remain the normal identity-level
+`quota_container_storage_bytes` setting limits storage growth across the
+container, counting blobs and outstanding output reservations. The per-identity defaults above remain the normal identity-level
 control.
 
 ### The compartment marking
@@ -546,7 +550,8 @@ sso endpoint overrides are all-or-none; missing: sso_jwks_uri, sso_token_endpoin
 
 `sso_userinfo_endpoint` is not an override on its own — with no endpoints to
 pair it with there is nothing for discovery to be bypassed *for* — so setting
-it alone is refused too.
+it alone is refused too. For VANguard, supply it alongside the other three
+because the profile requires userinfo.
 
 **Still origin-checked.** An override lets you name a *different URL* on an
 origin the provider is expected to serve from. It is not a way to leave those
@@ -605,9 +610,9 @@ operations require a live deployment-wide `user` grant on an active human
 identity from the configured browser provider. The check is repeated at each
 route and again at durable execution and WebSocket-consumption boundaries.
 `auditor` and `oversight` remain reserved role values and authorize no Web API
-route in 0.8.1.
+route in 0.8.21.
 
-Machine-to-Web-API authentication is reserved and unavailable in 0.8.1.
+Machine-to-Web-API authentication is reserved and unavailable in 0.8.21.
 `service` remains a storage discriminator for the future organisation-console
 contract; there is no service credential issuer or service-authenticated Web
 router in this release. A human browser bearer token must never be stored,

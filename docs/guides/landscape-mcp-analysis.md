@@ -34,15 +34,15 @@ elspeth-mcp --database sqlite:///./examples/threshold_gate/runs/audit.db
 Or use an environment variable:
 
 ```bash
-export ELSPETH_DATABASE_URL=sqlite:///./state/audit.db
+export ELSPETH_DATABASE_URL=sqlite:///./data/audit.db
 elspeth-mcp
 ```
 
 ## Database Discovery
 
-When `--database` is not provided, the server searches downward from the current
-directory, prefers `runs/audit.db`, accepts `landscape.db`, sorts candidates by
-modification time, and selects the best non-interactively for MCP clients. In an
+When neither `--database` nor `ELSPETH_DATABASE_URL` is set, the server searches
+downward from `--search-dir` (default: current directory), prefers `runs/audit.db`,
+accepts `landscape.db`, sorts by priority then modification time, and selects the best non-interactively for MCP clients. In an
 interactive terminal it can prompt for the target database.
 
 ## Claude Code Configuration
@@ -66,7 +66,7 @@ With an explicit database:
   "mcpServers": {
     "elspeth-landscape": {
       "command": "elspeth-mcp",
-      "args": ["--database", "sqlite:///./examples/my_pipeline/runs/audit.db"]
+      "args": ["--database", "sqlite:///./examples/threshold_gate/runs/audit.db"]
     }
   }
 }

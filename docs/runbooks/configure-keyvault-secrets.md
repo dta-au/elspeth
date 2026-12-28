@@ -19,7 +19,8 @@ You need to:
 - Azure subscription with permissions to create resources
 - `az` CLI installed and logged in (`az login`)
 - A resource group where you can create a Key Vault
-- User or service principal with contributor access to the resource group
+- Contributor access to the resource group and permission to assign roles on the vault
+- ELSPETH with the `azure` and `llm` extras for the pipeline below
 - For production: Managed Identity configured (if running on Azure VMs, App Service, AKS)
 
 **Check CLI access:**
@@ -95,19 +96,15 @@ az role assignment create \
 If your pipeline runs on an Azure-managed service (VM, App Service, AKS), grant the Managed Identity access:
 
 ```bash
-# For App Service
+# Choose one identity. For App Service:
 SERVICE_PRINCIPAL_ID=$(az webapp identity show \
   --name my-app-service \
   --resource-group "$RESOURCE_GROUP" \
   --query principalId \
   -o tsv)
 
-# For AKS pod with managed identity
-SERVICE_PRINCIPAL_ID=$(az aks show \
-  --name my-cluster \
-  --resource-group "$RESOURCE_GROUP" \
-  --query identityProfile.kubeletidentity.objectId \
-  -o tsv)
+# For AKS instead, set SERVICE_PRINCIPAL_ID to the object ID of the
+# managed identity bound to the pod's service account.
 
 # Assign the "Key Vault Secrets User" role (read-only)
 az role assignment create \
@@ -186,17 +183,8 @@ az keyvault secret show \
 
 ### 3.3 Rotate Secrets (Later)
 
-When you need to update a secret:
-
-```bash
-az keyvault secret set \
-  --vault-name "$VAULT_NAME" \
-  --name "azure-openai-key" \
-  --value "new-api-key-value"
-
-# The new value is immediately available to pipelines
-# Old runs with cached credentials will continue working until they expire
-```
+Repeat the API key upload in Step 3.1 with the new value.
+New CLI runs fetch the new version. Running pipelines keep the old value.
 
 ---
 
@@ -206,20 +194,35 @@ Update your ELSPETH pipeline settings to load secrets from Key Vault.
 
 ### 4.1 Create settings.yaml with Secrets Section
 
+Use your vault URL and Azure deployment name. Provide `input/data.csv`
+with a `category` column and create the `output` and `runs` directories.
+
 ```yaml
 # settings.yaml
 
 # Top-level pipeline config
-source:
-  plugin: csv
-  options:
-    path: input/data.csv
+sources:
+  primary:
+    plugin: csv
+    on_success: classify_input
+    options:
+      path: input/data.csv
+      schema:
+        mode: fixed
+        fields: ["category: str"]
+      on_validation_failure: discard
 
 sinks:
   output:
     plugin: csv
+    on_write_failure: discard
     options:
       path: output/results.csv
+      schema:
+        mode: observed
+
+landscape:
+  url: sqlite:///runs/audit.db
 
 # Load secrets from Azure Key Vault
 secrets:
@@ -232,14 +235,21 @@ secrets:
 
 # Now you can use ${AZURE_OPENAI_KEY} in other config sections
 transforms:
-  - plugin: llm
+  - name: classify
+    plugin: llm
+    input: classify_input
+    on_success: output
+    on_error: discard
     options:
       provider: azure
       api_key: ${AZURE_OPENAI_KEY}
       endpoint: ${AZURE_OPENAI_ENDPOINT}
-      model: gpt-4
-      queries:
-        - "Classify this record: ${category}"
+      deployment_name: my-deployment
+      prompt_template: "Classify this record: {{ row.category }}"
+      required_input_fields: [category]
+      response_field: classification
+      schema:
+        mode: observed
 ```
 
 ### 4.2 Important: Vault URL Must Be Literal
@@ -267,7 +277,7 @@ config load — before ELSPETH ever authenticates to it. This prevents a setting
 file from aiming ELSPETH's Azure credentials at an arbitrary host. The URL must:
 
 - use HTTPS;
-- carry no userinfo (`user:pass@`), no path, no query string, and no fragment;
+- carry no userinfo (`user:pass@`), no path beyond an optional trailing slash, no query string, and no fragment;
 - use no port other than 443;
 - have a host ending in an approved Azure Key Vault suffix — `.vault.azure.net`
   (public cloud), `.vault.azure.cn` (China), `.vault.usgovcloudapi.net`
@@ -288,8 +298,8 @@ deployment/operator, **never** in pipeline YAML:
 export ELSPETH_KEYVAULT_ALLOWED_VAULT_URLS="https://elspeth-prod-vault.vault.azure.net"
 ```
 
-When set, a `vault_url` that is not an exact match is refused before any Key
-Vault call. When unset, the suffix check above is the floor.
+With a non-empty list, ELSPETH requires an exact match after removing trailing
+slashes. With an empty or unset list, the suffix check above is the floor.
 
 Why? Secrets must be loaded before Dynaconf resolves `${VAR}` syntax. The vault URL is needed to fetch the secrets in the first place.
 
@@ -319,10 +329,10 @@ Test that everything works before running the full pipeline.
 ### 5.1 Run Validation
 
 ```bash
-# Validate the config file format
+# Load the mapped secrets and validate the pipeline
 elspeth validate --settings settings.yaml
 
-# Should output: "Configuration is valid"
+# Look for "Pipeline configuration valid!"
 ```
 
 ### 5.2 Test Secret Loading (Dry-Run)
@@ -334,41 +344,12 @@ elspeth run \
   --settings settings.yaml \
   --dry-run
 
-# Should complete without errors
-# If successful, you'll see:
-# - "Loading secrets from Key Vault"
-# - "Loaded N secrets"
-# - "DAG validation passed"
-# - "Dry-run completed successfully"
+# Look for "Dry run mode - would execute:" and the sources, transforms and sinks.
 ```
 
-### 5.3 Check Secret Resolution Audit Trail
+### 5.3 Full Pipeline Test
 
-After a successful run, secrets are recorded in the audit trail:
-
-```bash
-# Query the audit database for secret resolutions
-sqlite3 runs/audit.db "
-  SELECT
-    secret_name,
-    fingerprint,
-    resolution_latency_ms,
-    resolved_at
-  FROM secret_resolutions
-  ORDER BY resolved_at DESC
-  LIMIT 10;
-"
-
-# Output shows:
-# - secret_name: The vault secret name (e.g., 'azure-openai-key')
-# - fingerprint: HMAC fingerprint of the secret value (not the value itself)
-# - resolution_latency_ms: Time to fetch from Key Vault (useful for performance debugging)
-# - resolved_at: When the secret was loaded
-```
-
-The fingerprint allows auditors to verify which secret was used without storing the actual secret value.
-
-### 5.4 Full Pipeline Test
+Validation and dry runs do not write secret resolutions.
 
 ```bash
 # Run the actual pipeline
@@ -378,6 +359,30 @@ elspeth run --settings settings.yaml --execute
 # If successful: all rows processed, no auth errors
 # If failed: see Troubleshooting section below
 ```
+
+### 5.4 Check Secret Resolution Audit Trail
+
+```bash
+# Query the audit database for secret resolutions
+sqlite3 runs/audit.db "
+  SELECT
+    secret_name,
+    fingerprint,
+    resolution_latency_ms,
+    timestamp
+  FROM secret_resolutions
+  ORDER BY timestamp DESC
+  LIMIT 10;
+"
+
+# Output shows:
+# - secret_name: The vault secret name (e.g., 'azure-openai-key')
+# - fingerprint: HMAC fingerprint of the secret value (not the value itself)
+# - resolution_latency_ms: Time to fetch from Key Vault (useful for performance debugging)
+# - timestamp: When the fetch started (Unix seconds)
+```
+
+The fingerprint allows auditors to verify which secret was used without storing the actual secret value.
 
 ---
 
@@ -508,7 +513,7 @@ secrets:
   mapping: ...
 ```
 
-**Why?** The `vault_url` is used to load secrets before Dynaconf resolves variables. At that point, the environment variable doesn't exist yet (it depends on loading the secret first).
+**Why?** ELSPETH checks the literal `vault_url` before expanding variables, even when the variable is already set.
 
 **If you need dynamic vault URLs:**
 
@@ -546,11 +551,13 @@ elspeth run --settings settings.yaml --execute
 # Create a random fingerprint key
 # Repeat Step 3.1's file-backed fingerprint-key creation procedure.
 
-# Or skip the fingerprint key (if not using audit fingerprints):
-# Set it in the process environment before ELSPETH starts
+# Or set the fingerprint key in the process environment before ELSPETH starts
 export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
+```
 
-# If you use the environment approach, remove it from the Key Vault mapping:
+If you use the environment approach, remove it from the Key Vault mapping:
+
+```yaml
 mapping:
   AZURE_OPENAI_KEY: azure-openai-key
   AZURE_OPENAI_ENDPOINT: openai-endpoint
@@ -574,13 +581,7 @@ export AZURE_OPENAI_ENDPOINT="https://example-resource.openai.azure.com/"
 AZURE_OPENAI_KEY=fake_azure_openai_key_for_docs_only
 AZURE_OPENAI_ENDPOINT=https://example-resource.openai.azure.com/
 
-# Pipeline config didn't have secrets section
-# settings.yaml (old)
-transforms:
-  - plugin: llm
-    options:
-      provider: azure
-      api_key: ${AZURE_OPENAI_KEY}  # Loaded from environment
+# The Step 4.1 pipeline used ${AZURE_OPENAI_KEY} without a secrets section.
 ```
 
 **Problems with old approach:**
@@ -599,21 +600,17 @@ secrets:
   mapping:
     AZURE_OPENAI_KEY: azure-openai-key
     AZURE_OPENAI_ENDPOINT: openai-endpoint
+    ELSPETH_FINGERPRINT_KEY: elspeth-fingerprint-key
 
-transforms:
-  - plugin: llm
-    options:
-      provider: azure
-      api_key: ${AZURE_OPENAI_KEY}  # Same syntax, loaded from vault
-      endpoint: ${AZURE_OPENAI_ENDPOINT}
+# Keep the pipeline and its ${AZURE_OPENAI_KEY} reference as in Step 4.1.
 ```
 
 **Benefits of new approach:**
 - Secret values are fetched at startup and injected into the process environment; plaintext is not stored in ELSPETH's audit records
 - RBAC controls who can access each secret
 - Audit trail shows when/which secrets were accessed
-- Same settings.yaml across all environments (vault URLs differ)
-- Rotate secrets in vault = instantly updated for all pipelines
+- Same settings template across environments, with a literal vault URL for each
+- New CLI runs fetch rotated values at startup
 
 ### Migration Steps
 
@@ -632,7 +629,7 @@ transforms:
    az keyvault secret set \
      --vault-name "elspeth-prod-vault" \
      --name "azure-openai-key" \
-     --value "$CURRENT_VALUE"
+     --value "$CURRENT_VALUE" --output none
 
    # Verify it was stored without printing the value
    az keyvault secret show \
@@ -661,7 +658,7 @@ transforms:
 
 ## Audit Trail: Secret Resolutions
 
-Every time a pipeline loads secrets from Key Vault, it's recorded in the audit trail.
+New pipeline runs record Key Vault resolutions during run initialisation.
 
 ### Viewing Secret Resolutions
 
@@ -675,10 +672,10 @@ SELECT
   secret_name,
   fingerprint,
   resolution_latency_ms,
-  resolved_at
+  timestamp
 FROM secret_resolutions
 WHERE run_id = '<RUN_ID>'
-ORDER BY resolved_at;
+ORDER BY timestamp;
 ```
 
 ### What Gets Recorded
@@ -687,9 +684,9 @@ ORDER BY resolved_at;
 |-------|------------------|-----|
 | `run_id` | The pipeline run ID | Links secret to the specific run |
 | `secret_name` | Name in Key Vault (e.g., 'azure-openai-key') | Logs which secret was needed |
-| `fingerprint` | HMAC-SHA256 of secret value | Proves which secret version was used, without storing the value |
+| `fingerprint` | HMAC-SHA256 of secret value | Compares values across runs using the same fingerprint key |
 | `resolution_latency_ms` | Time to fetch from vault | Detects network/vault performance issues |
-| `resolved_at` | Timestamp | Audit trail of access events |
+| `timestamp` | Fetch start in Unix seconds | Audit trail of access events |
 
 ### Why Fingerprints Instead of Values?
 
@@ -709,9 +706,9 @@ fingerprint = hmac.new(
 ```
 
 **Benefits:**
-- Auditors can verify which version of the secret was used
+- Auditors can compare secret values across runs. Identical values in different vault versions have the same fingerprint with the same key.
 - If a secret is compromised, audit shows when the old value was used
-- Secret value is never written to disk/logs
+- The resolution record stores the fingerprint only, without the secret value
 
 ---
 
@@ -719,7 +716,7 @@ fingerprint = hmac.new(
 
 ### Secret Loading Latency
 
-First secret load can take 100-500ms (Azure SDK initialization). Subsequent loads are much faster (10-50ms) due to caching.
+The first lookup initialises the Azure client. The loader caches successful lookups by secret name for its lifetime.
 
 ```bash
 # Check resolution_latency_ms in audit trail
@@ -752,7 +749,9 @@ For pipelines with many runs, consider:
      # DATABASE_PASSWORD: db-password           # Commented out (not used)
    ```
 
-2. **Cache in environment:** Pre-load secrets before running multiple pipelines
+2. **Cache in environment:** For settings files using `secrets.source: env`,
+   pre-load the required values, including the fingerprint key, before running
+   multiple pipelines. This omits Key Vault resolution records.
 
    ```bash
    # Load once

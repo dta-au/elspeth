@@ -17,11 +17,11 @@ directly; never sync into the shared `.venv` from a worktree.
 | Frontend | `npm ci`, typecheck, lint, frontend tests | authenticated browser flow |
 | Azure Blob source/sink | targeted blob tests | the `verify-blob-managed-identity` Job |
 | Auth/SSO | auth unit/frontend tests | fresh login, `/api/auth/me`, refresh, logout |
-| Composer/tutorial | targeted composer/guided/tutorial tests | authenticated create/save/run flow |
+| Composer/tutorial | targeted composer/tutorial tests | authenticated create/save/run flow |
 | Config or secret reference only | validation/profile tests | new Key Vault secret version, new revision, doctor, affected live check |
 
 The repository's default pytest options exclude `slow`, `stress`,
-`performance` and `testcontainer`; `-m testcontainer` selects the container
+`performance`, `live_provider`, `timing_sensitive` and `testcontainer`; `-m testcontainer -n 0` selects the container
 lane explicitly.
 
 ## Failure ladder
@@ -52,8 +52,9 @@ too small for the SKU; raise CPU/memory before the period.
 
 ### 4. Doctor or startup
 
-If `settings_load` fails, check all four mandatory Composer budgets in the
-shared Bicep contract environment. Web-only extras do not flow to doctors.
+If `settings_load` fails, check the four mandatory Composer budgets, prompt-token
+limit and transport ceiling in the shared Bicep contract environment.
+Web-only extras do not flow to doctors.
 Check endpoint URL/key pairing independently for primary and advisor roles.
 Classify from the `--json` report: `session_schema`/`landscape_schema`
 (`MISSING` needs the schema-owner init Job; `STALE` is a compatibility
@@ -79,7 +80,7 @@ the failure threshold. `503` is a dependency failure, not liveness.
 
 `401 /api/auth/me` before login is expected. A `504` after roughly four
 minutes is the fixed ingress request timeout; the composer transport ceiling
-must sit below it.
+must not exceed it.
 
 ### 7. Replica behaviour
 

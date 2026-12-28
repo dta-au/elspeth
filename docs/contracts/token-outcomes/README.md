@@ -9,7 +9,7 @@ The current model is ADR-019's two-axis terminal model:
 
 - `completed` answers whether this `token_outcomes` row is terminal.
 - `outcome` answers the lifecycle result: `success`, `failure`, `transient`, or
-  `NULL` for a buffered non-terminal row.
+  `NULL` for a buffered or abandoned non-terminal row.
 - `path` answers how the producer says the token reached that result.
 
 Authoritative source references:

@@ -1,8 +1,8 @@
 # 00 — Assurance-pack lifecycle and completion plan
 
-**Status:** maintained lifecycle guide · **Product source reviewed against:**
-`release/0.8.1` @ `487ac85a377f135e012bb206e3769cd65f6fadb8`
-(2026-10-01) · **Owner:** DTA Cloud Engineering
+**Status:** maintained lifecycle guide · **Product source compared with:**
+ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
+(2026-12-28) · **Owner:** DTA Cloud Engineering
 
 This document defines how to maintain the reusable ELSPETH security-assurance
 baseline and how an individual installation turns that baseline into a
@@ -235,7 +235,7 @@ authorised, time-bounded acceptance:
    complete backup design and pass a restore exercise against the assessed
    architecture [EV-007] [EV-804].
 4. **Non-browser Web API identity.** Unattended machine-to-Web-API access is
-   outside the 0.8.1 assessed use case. The `service` identity discriminator
+   outside the 0.8.21 assessed use case. The `service` identity discriminator
    is reserved, and the reviewed Web API has no service credential or
    service-authenticated route. A future assessed use case that requires this
    access must implement and assess a separate credential and authorisation
@@ -265,11 +265,11 @@ capability is outside the submitted scope. Where the capability remains in
 scope, an assessor or accepting authority may make the item release-blocking.
 
 The two High IAM findings from the preceding baseline are resolved at the
-reviewed commit: the configured pending-identity retention now has an explicit
+baseline commit: the configured pending-identity retention now has an explicit
 admin-only purge operation [EV-812], and Web workload admission now requires a
 live unscoped `user` grant at request and durable chargeable boundaries
 [EV-104]. Unattended machine-to-Web-API access is resolved for this assessment
-by its explicit 0.8.1 scope exclusion; this disposition does not claim a
+by its explicit 0.8.21 scope exclusion; this disposition does not claim a
 service-identity feature.
 
 The source-level gateway finding is also resolved: the reference gateway has a

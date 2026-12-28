@@ -68,13 +68,13 @@ Note the `run_id` from the final `execution_result` event.
 ### Step 2: replay, with the server stopped
 
 Stop the fixture server. Then write a replay settings file: the same pipeline
-with two extra top-level keys. `run.sh` generates it as
+with `run_mode` changed and `replay_from` added. `run.sh` generates it as
 `runs/settings_replay.yaml`:
 
 ```yaml
 run_mode: replay
 replay_from: "a9a15111d5cb4c2bbe9c3936e7e5a7fb"   # the live run_id, quoted
-# ... every other line exactly as in settings.yaml ...
+# ... copy settings.yaml except for run_mode: live ...
 ```
 
 `run_mode` and `replay_from` must be literal YAML. The CLI refuses
@@ -161,7 +161,7 @@ FROM calls c JOIN node_states n ON n.state_id = c.state_id
 WHERE n.run_id = '<replay run_id>';
 ```
 
-`is_match` is `1` when the live response is identical to the recording. It is
+`is_match` is `1` when the live response matches under the comparison rules below. It is
 `0` when the two differ, and `differences_json` then carries the source and
 current hashes.
 
@@ -182,40 +182,35 @@ The code also refuses the following. `run.sh` does not exercise these:
   telemetry exporters and Key Vault secrets.
 - A source run that did not complete, or a changed graph, plugin version or
   plugin source file.
-- Plugins outside the reviewed built-in inventory. At 0.8.1, every plugin
-  that `elspeth plugins list` reports is in that inventory. A third-party
-  plugin is refused even if it reuses a built-in name.
+- Plugins outside the reviewed built-in inventory in `src/elspeth/plugins/infrastructure/run_mode_capabilities.py`. A third-party plugin is refused even if it reuses a built-in name.
+- LLM tracing and multi-query LLM transforms with a pool size above 1.
 - Payloads or call evidence from the recorded run that are missing or have
   been tampered with.
 - `elspeth resume` of a replay or verify run.
 
-`elspeth validate` checks only the shape of the settings. It accepts a
-`replay_from` that names a missing run. Source-run admission happens at
-`elspeth run`.
+Both `elspeth validate` and `elspeth run` refuse a missing source run before resolving secrets or constructing plugins.
 
 ## Why the fixture server is byte-deterministic
 
 Verify compares each response with the recording, but ignores fields that change on every response by design:
 
 - for any HTTP call, the `Date` header;
-- for OpenAI-shaped chat-completion calls, the response `id` and `created`, `Content-Length` and the raw body size and encoding.
+- for LLM calls, `raw_response.id` and `raw_response.created`;
+- for HTTP POST paths ending in `/chat/completions` with a parsed `choices` array, the response `id` and `created`, `Content-Length` and the raw body size and encoding.
 
-Everything else must match exactly. That list is a fixed set of named fields, so a server that varies any *other* field on every response, such as a request-id header, `Set-Cookie`, a CDN trace header or a rate-limit counter, is still recorded as a mismatch. `serve_pages.py` sends only `Content-Type` and `Content-Length`, so an unchanged page verifies cleanly and a changed page is the only way to get `is_match = 0`.
+For this HTTP fixture, everything else must match exactly. That list is a fixed set of named fields, so a server that varies any *other* field on every response, such as a request-id header, `Set-Cookie`, a CDN trace header or a rate-limit counter, is still recorded as a mismatch. `serve_pages.py` sends only `Content-Type` and `Content-Length`, so an unchanged page verifies cleanly and a changed page is the only way to get `is_match = 0`.
 
-## Known limitations (0.8.1)
+## Known limitations (0.8.21)
 
 These describe how the code behaves today.
 
 1. **Verify's list of ignored fields is fixed** (see [Run Modes](../../docs/reference/configuration.md#run-modes)). Other varying response fields still report mismatches, even when the content is the same. Call-comparison mismatch diagnostics state the exact policy.
 2. An all-digit run ID must be quoted in YAML (`replay_from: "12345"`); unquoted it is read as a number and refused with `Replay/verify requires a literal replay_from run ID`.
-Both `validate` and `run` now refuse a missing source run, including an absent
-Landscape database, before resolving secrets or constructing plugins.
+
 Replay and verify retain `sink_write` operations as durable records of the
 virtual sink comparison. Their effect evidence says `virtual` with
 `publication_performed=false`; these records do not claim that a file was
 written. `run.sh` checks that evidence and that the live output hash is unchanged.
-
-Earlier drafts of this example listed four more limitations. They were fixed in `release/0.8.1`, and this example asserts the fixed behaviour: OpenRouter/gateway LLM replay now matches its recording; verify ignores `Date`, `id` and `created`; a live run made with the default worker count can be replayed; and a verify mismatch exits 2 with `VerificationMismatchError` instead of a FATAL exit 4.
 
 ## Files
 

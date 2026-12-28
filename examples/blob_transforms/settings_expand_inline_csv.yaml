@@ -2,9 +2,9 @@
 #
 # No blob_ref or staging script. The CSV text arrives as an
 # ordinary column of the input file and is expanded in place. Compare with
-# settings_expand_csv_blobs.yaml, which parses the identical CSV bytes out of
+# settings_expand_csv_blobs.yaml, which parses two larger CSV files out of
 # the payload store — the parser, the options and the error taxonomy are shared;
-# only where the bytes come from differs.
+# the inline arm consumes the text column.
 sources:
   primary:
     plugin: csv

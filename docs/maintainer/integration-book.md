@@ -408,16 +408,18 @@ The role files are in `docs/maintainer/integration-team/`.
     the run's check-in register what it is working on and when it will next
     check in, updates its own row at each step, and keeps the time it gave.
     [I 2026-12-19] The interval is 60 minutes for every role: its check-in
-    cron and `checkins.py set --every 60`. The 30-minute answer rule below is
+    cron and `.agents/integration/checkins.py set --file PATH --agent NAME
+    --doing TEXT --every 60`. The 30-minute answer rule below is
     unchanged. A lane with no assigned work hibernates: it stops its check-in
     cron, writes STOOD DOWN (hibernating) on its row with the time and on
     whose word, keeps its context, and is not messaged until it is woken to
     be handed work.
     A role that will be away for longer than its interval, such as a paused
     lane, declares itself offline on its row with a reason and an end time
-    at most 24 hours ahead (`checkins.py set --offline UNTIL --reason
-    TEXT`); the overdue check skips the row until then and reports it
-    overdue after. Its next check-in clears the declaration. The row is
+    at most 24 hours ahead (`.agents/integration/checkins.py set --file PATH
+    --agent NAME --offline UNTIL --reason TEXT`). The overdue check skips
+    the row until then and reports it overdue after. Its next check-in
+    clears the declaration. The row is
     the liveness signal: nobody sends a status request to a row that is
     offline, stood down or not overdue. The reviewer's sweep and the lead's
     refresh sense overdue rows. For a lane, the reviewer first measures
@@ -1311,8 +1313,8 @@ Six items. The lead's landing gates cover the whole tree on the merge
   landing gates run them again on the merged tree.
 - **When the tip goes red, nothing else lands** until it is green. [I] If the
   landing gates on a merged tree fail, the lane is not landed: undo the
-  local, unpushed merge (`git reset --keep`) and send the lane back for a fix
-  round. [I 2026-12-14] Send the lane the gate's log path and a tally of
+  local, unpushed merge (`git reset --keep <pre-merge-sha>`) and send the
+  lane back for a fix round. [I 2026-12-14] Send the lane the gate's log path and a tally of
   the failures by error class; the lane diagnoses them.
 - Evidence from a throwaway merge counts only after you have checked its HEAD
   and tree are what you think they are. Record which evidence ran on which
@@ -1413,15 +1415,16 @@ Six items. The lead's landing gates cover the whole tree on the merge
     For each behaviour that is not in main, find out why: either it landed
     in another form, it was removed by design (cite the ruling), or it is
     unlanded and is kept. Record each superseded branch in a verdict file,
-    one `branch<TAB>verified-by<TAB>evidence` line per branch, and remove
-    them with `scripts/worktree-cleanup.sh --superseded <file>` (when adding
-    `--delete-branches`, name each branch with `--branch` or narrow with
-    `--path`). The script still keeps a
-    listed tree that is dirty, in use, locked or holds ignored content. An
-    unmerged published remote branch still goes to the maintainer.
+    one `branch<TAB>verified-by<TAB>evidence` line per branch. Preview with
+    `scripts/worktree-cleanup.sh --superseded <file> --branch <name> --delete-branches`
+    and add `--execute` for removal. You can also filter worktrees with
+    `--path`. The script still keeps a listed tree that is dirty, in use,
+    locked or holds ignored content beyond caches. An unmerged published
+    remote branch still goes to the maintainer.
   - A tree whose only uncommitted content is byte-identical to files
     committed in main loses nothing on restore. Restore it, then remove it
-    through `scripts/worktree-cleanup.sh`; never with a raw `--force`.
+    through `scripts/worktree-cleanup.sh --path <absolute-path> --execute`,
+    never with a raw `--force`.
 
 ## 6. Testing
 
@@ -1493,9 +1496,9 @@ missed)
 
 - The full gate's lints stage is a non-blocking diagnostic. It does not gate
   the CI lint steps.
-- A plugin edit also moves the web plugin policy hash, so runs admitted under
-  the old hash refuse to resume. That is acceptable when stated, never as a
-  surprise.
+- A change to an authorised plugin's source hash also moves the web plugin
+  policy hash, so web runs admitted under the old hash refuse to resume.
+  That is acceptable when stated, never as a surprise.
 - Before a release gate, the testcontainer and timing-sensitive selections may
   be run early, serially, on an export of the candidate, when the remaining
   items touch no schema, SQL or persistence.
@@ -1995,10 +1998,10 @@ this. For any other process:
 
 - Cancelling runs on superseded SHAs and Dependabot runs is routine
   justify-and-concur work.
-- Keep both CI runs on the current PR head, and main's post-merge push CI.
-  Cancelling the first blocks the merge; cancelling the second blocks the
+- Keep CI on the current PR head and main's post-merge push CI.
+  Cancelling the first blocks the merge. Cancelling the second blocks the
   image publish. Both are undoable (`gh run rerun <id> --failed`), but a
-  re-run costs up to about 2.5 hours. Cancel them only when the box must shed
+  re-run can take several hours. Cancel them only when the box must shed
   load, with the checker's concurrence, and re-run before merging or tagging.
   [I; on 2026-11-23 the maintainer replied to this alignment with the
   order-rules ruling in section 2]
@@ -2429,7 +2432,7 @@ include the harness attribution trailer.
 **Secrets**
 
 - An agent never holds `ELSPETH_JUDGE_METADATA_HMAC_KEY` (AGENTS.md [O1]).
-  Signing never runs in CI.
+  Judge metadata signing never runs in CI.
 - The operator signs when the package or release is complete (AGENTS.md).
   Record tier-model signature churn in each HANDOFF as an operator
   obligation.
@@ -2522,7 +2525,7 @@ and there are no tutorial-special paths. Read them there.
       on the overlap, then rebuild the scoped selection and run it there;
       READY waits for that run. [I 2026-12-19]
 - [ ] Static checks as CI runs them, with the contracts check against a
-      base: `scripts/check_contracts.py --census-base "$(git merge-base
+      base: `python -m scripts.check_contracts --census-base "$(git merge-base
       HEAD origin/main)"`.
 - [ ] Bug fix or behaviour change: red on base in a detached base worktree;
       green on the lane.

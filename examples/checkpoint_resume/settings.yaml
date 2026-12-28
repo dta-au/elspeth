@@ -2,8 +2,8 @@
 #
 # Demonstrates checkpointing and graceful shutdown:
 #
-#   source ─(validated)─> passthrough ─(processed)─> [status_gate] ─┬─ active.csv
-#                                                                    └─ other.csv
+#   source ─(validated)─> passthrough ─(processed)─> [status_gate] ─┬─ active_customers.csv
+#                                                                    └─ other_customers.csv
 #
 # With checkpoint enabled, the pipeline can be interrupted (Ctrl-C) and
 # resumed later without reprocessing completed rows.

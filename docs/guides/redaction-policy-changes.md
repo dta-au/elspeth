@@ -54,7 +54,7 @@ Regenerate the snapshot after reviewing the dry-run output:
 .venv/bin/python scripts/cicd/bootstrap_redaction_snapshot.py --write
 ```
 
-### 2. Adequacy guard (CI-time, five assertions)
+### 2. Adequacy guard (CI-time, six assertions)
 
 `tests/unit/web/composer/test_adequacy_guard.py` runs in the standard
 pytest gate and asserts:
@@ -69,6 +69,8 @@ pytest gate and asserts:
    snapshot file).
 5. `extra="forbid"` on all type-driven argument models (prevents
    `arguments_canonical` / walker discrepancy).
+6. Declarative policies handling sensitive data list every sensitive response
+   key in `known_response_keys`.
 
 ---
 

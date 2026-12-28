@@ -11,7 +11,7 @@
 # WHAT THIS DEMONSTRATES: the barrier's cardinality contract in isolation.
 # There is no merging, no field synthesis and no per-branch processing — 8
 # source rows become 8 correlated pairs, and all 16 tokens are released and
-# written. Compare with fork_coalesce, where the same fork shape yields 8 rows
+# written. Compare with fork_coalesce, where the same fork shape yields 5 rows from 5 inputs
 # because coalesce collapses each pair into one.
 #
 # Use the list form when both branches should carry identical payloads (fan-out

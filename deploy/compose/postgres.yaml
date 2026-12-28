@@ -1,6 +1,6 @@
-# Add this file together with docker-compose.yaml. It deliberately rewires the
-# CLI service whenever PostgreSQL is provisioned; there is no independently
-# enableable database profile that leaves ELSPETH pointing at SQLite.
+# Add this file together with docker-compose.yaml. It sets DATABASE_URL for
+# the CLI service. For a live run reference ${DATABASE_URL} in the pipeline's
+# landscape.url to use PostgreSQL for the audit database.
 
 services:
   elspeth:

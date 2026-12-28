@@ -32,7 +32,7 @@ ELSPETH's telemetry system provides operational visibility into pipeline executi
 | "What was the average LLM latency today?" | No | Yes |
 | "Show complete lineage for this output" | Yes | No |
 | "Alert me when error rate exceeds 5%" | No | Yes |
-| "Reproduce the exact input to this LLM call" | Yes | No |
+| "Reproduce the exact input to this LLM call" | If the request body was stored and is available | No |
 
 ## Configuration
 
@@ -56,9 +56,9 @@ Granularity controls which events are emitted:
 
 | Level | Events Emitted | Typical Volume | Use Case |
 |-------|----------------|----------------|----------|
-| `lifecycle` | `RunStarted`, `RunFinished`, `PhaseChanged`, `ResourceCleanupFailed`, `EngineSpanCompleted` (`run` and `source` spans) | ~10-20 per run | Production (minimal overhead) |
+| `lifecycle` | `RunStarted`, `RunFinished`, `PhaseChanged`, `ResourceCleanupFailed`, `DataverseLoadStatistics`, `RAGRetrievalStatistics`, `EngineSpanCompleted` (`run` and `source` spans) | ~10-20 per run | Production (minimal overhead) |
 | `rows` | Above + `RowCreated`, `TransformCompleted`, `GateEvaluated`, `TokenCompleted`, `FieldResolutionApplied`, `EngineSpanCompleted` (`row`, `transform`, `gate`, `aggregation`, `sink` spans) | N x M (rows x transforms) | Production (standard) |
-| `full` | Above + `ExternalCallCompleted` with all details | High | Debugging, development |
+| `full` | Above + `ExternalCallCompleted` with available call details | High | Debugging, development |
 
 **Performance guidance:**
 - `lifecycle`: < 1% overhead
@@ -71,7 +71,7 @@ When exporters can't keep up with event volume:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Pause pipeline until exporters catch up | Complete telemetry, may slow pipeline |
+| `block` | Wait up to 30 seconds for queue space | May slow the pipeline and drop an event on timeout |
 | `drop` | Drop oldest events when buffer full | Fast pipeline, may lose events |
 
 ```yaml
@@ -85,7 +85,7 @@ telemetry:
 
 ```yaml
 telemetry:
-  # If true, crash the run when all exporters fail repeatedly
+  # If true, report repeated total failure as an error on flush
   # If false, log CRITICAL and continue without telemetry
   fail_on_total_exporter_failure: true  # Default
   max_consecutive_failures: 10           # Default
@@ -105,6 +105,7 @@ with `output: stdout`. This applies to both pretty and JSON telemetry.
 
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: console
       options:
@@ -138,7 +139,7 @@ telemetry:
           authorization: "Bearer ${OTEL_TOKEN}"
         batch_size: 100  # Events per batch (default: 100)
         service_name: elspeth
-        service_version: "0.8.0"  # optional
+        service_version: "0.8.21"  # optional
         deployment_environment: production  # optional
         cloud_provider: aws  # optional, explicit; the generic exporter is vendor-neutral
 ```
@@ -227,6 +228,7 @@ Exports to Azure Application Insights for native Azure observability.
 
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: azure_monitor
       options:
@@ -260,6 +262,7 @@ Exports to Datadog via the native ddtrace library for full APM integration.
 
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: datadog
       options:
@@ -340,7 +343,7 @@ When an alert fires in your observability platform, follow this workflow to inve
    Datadog example:
    ```
    Alert: ELSPETH pipeline failed
-   Tags: elspeth.run_id:run-abc123, elspeth.event_type:RunFinished, status:failed
+   Tags: elspeth.run_id:run-abc123, elspeth.event_type:RunFinished, elspeth.status:failed
    ```
 
 2. **Get failure context with Landscape MCP**
@@ -366,7 +369,7 @@ When an alert fires in your observability platform, follow this workflow to inve
 
 4. **Review external call details**
 
-   For LLM failures, check the `calls` table for request/response payloads.
+   For LLM failures, check `request_ref` and `response_ref` in `calls` for references to stored payloads.
 
 ### Example: Datadog Alert to Root Cause
 
@@ -465,7 +468,7 @@ its meaning.
 
 **Symptoms:**
 - Log message: "ALL telemetry exporters failing - events dropped"
-- With `fail_on_total_exporter_failure: true` (default), the run fails after `max_consecutive_failures`
+- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures
 - With `fail_on_total_exporter_failure: false`, telemetry disables itself after repeated total failures
 
 **Solutions:**
@@ -479,6 +482,7 @@ its meaning.
 For detailed telemetry debugging, set log level to DEBUG:
 
 ```python
+import logging
 import structlog
 structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG))
 ```

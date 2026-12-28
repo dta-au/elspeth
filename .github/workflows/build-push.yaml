@@ -173,9 +173,8 @@ jobs:
 
           # The reviewed AWS RDS trust root must be baked into this exact lean
           # profile, root-owned and read-only, and readable under a read-only
-          # container filesystem. The expected digest is read from the
-          # committed sidecar so rotation touches only the sidecar, not this
-          # workflow.
+          # container filesystem. The committed sidecar supplies the expected
+          # digest here. The Dockerfile and runtime also pin the digest.
           image="$LEAN_IMAGE"
           expected_rds_sha=$(cut -d' ' -f1 deploy/aws-ecs/trust/global-bundle.pem.sha256)
           test "$(
@@ -407,8 +406,7 @@ jobs:
       # builds of identical inputs never share an index digest (their
       # attestation manifests differ), while a registry-to-registry copy
       # keeps the digest byte-for-byte — measured 2026-09-05 with two local
-      # registries (docs/plans/2026-09-05-phase6b-azure-container-apps-
-      # platform-facts.md §6.2). The copy is what makes "ACR digest == GHCR
+      # registries. The copy is what makes "ACR digest == GHCR
       # digest" a fact the Azure deployment bundle can assert. An ACR-only
       # dispatch still builds, because there is no GHCR image to copy.
       # -----------------------------------------------------------------------
@@ -687,10 +685,10 @@ jobs:
           PY
 
             # The reviewed AWS RDS trust root must be baked into every
-            # published image, root-owned and read-only, and readable under a
-            # read-only container filesystem. The expected digest is read
-            # from the committed sidecar so rotation touches only the
-            # sidecar, not this workflow.
+            # published ELSPETH pipeline image, root-owned and read-only,
+            # and readable under a read-only container filesystem. The
+            # committed sidecar supplies the expected digest here. The
+            # Dockerfile and runtime also pin the digest.
             test "$(
               docker inspect --format \
                 '{{ index .Config.Labels "io.elspeth.rds-ca-bundle-sha256" }}' \

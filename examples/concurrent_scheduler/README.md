@@ -1,19 +1,15 @@
 # concurrent_scheduler
 
-This example proves that the ELSPETH 0.6.0 scheduler keeps multiple token
-lifecycles open *simultaneously*. Two CSV sources each contribute 3 rows to a
-shared queue; a `batch_stats` aggregation with a count-6 trigger can only fire
-if all six tokens are alive at once.  Successful completion is the proof.
+Two CSV sources each contribute 3 rows to a shared queue. A single
+`batch_stats` result with `batch_size=6` shows that both sources contributed
+to the same batch.
 
 ## What This Shows
 
-The 0.6.0 concurrent token scheduler (ADR-026) maintains an in-process work
-queue that holds tokens from multiple sources open concurrently rather than
-draining one source at a time. A `batch_stats` count-6 barrier requires exactly
-six items to be present before it will flush: under one-at-a-time draining the
-barrier would never accumulate six members and the run would deadlock. The fact
-that the run completes with a single aggregate row over all six tokens is the
-direct proof of concurrent scheduling.
+The scheduler (ADR-026) keeps multiple token lifecycles open concurrently.
+The leader reads the sources in order and flushes remaining batches only
+after the last source. The first three members wait for the second source
+to supply the other three.
 
 ```
 stream_a.csv (3 rows) ─┐
@@ -51,11 +47,11 @@ from both named sources. Source attribution lives on `run_sources`, not on
 ```bash
 # Get the run_id from the most recent run:
 RUN_ID=$(sqlite3 "file:examples/concurrent_scheduler/runs/audit.db?mode=ro" \
-  "PRAGMA query_only=ON; SELECT run_id FROM runs LIMIT 1;")
+  "PRAGMA query_only=ON; SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1;")
 
 # Confirm both sources are registered for this run:
 sqlite3 "file:examples/concurrent_scheduler/runs/audit.db?mode=ro" \
-  "PRAGMA query_only=ON; SELECT DISTINCT source_name FROM run_sources WHERE run_id='$RUN_ID';"
+  "PRAGMA query_only=ON; SELECT DISTINCT source_name FROM run_sources WHERE run_id='$RUN_ID' ORDER BY source_name;"
 ```
 
 Expected output:
@@ -69,12 +65,14 @@ barrier, joined back to their source):
 
 ```bash
 sqlite3 "file:examples/concurrent_scheduler/runs/audit.db?mode=ro" \
-  "PRAGMA query_only=ON; SELECT DISTINCT rs.source_name FROM rows r \
+  "PRAGMA query_only=ON; SELECT rs.source_name, count(*) FROM batch_members bm \
+   JOIN tokens t ON t.run_id = bm.run_id AND t.token_id = bm.token_id \
+   JOIN rows r ON r.run_id = t.run_id AND r.row_id = t.row_id \
    JOIN run_sources rs ON rs.source_node_id = r.source_node_id \
-   AND rs.run_id = r.run_id;"
+   AND rs.run_id = r.run_id WHERE r.run_id = '$RUN_ID' GROUP BY rs.source_name;"
 ```
 
-Expected: both `stream_a` and `stream_b` (6 source rows total).
+Expected: 3 members each from `stream_a` and `stream_b` (6 source rows total).
 
 ## Key Concepts
 
@@ -82,8 +80,8 @@ Expected: both `stream_a` and `stream_b` (6 source rows total).
   lifecycles open simultaneously; all six tokens from both sources are active in
   the work queue before any barrier flush can occur.
 - **`batch_stats` count trigger:** The `trigger: {count: 6}` setting means the
-  aggregation only fires when exactly 6 items have accumulated — a rendezvous
-  barrier. `value_field: amount` names the numeric field to aggregate;
+  aggregation fires when 6 items have accumulated. A smaller final batch
+  would flush at end of input. `value_field: amount` names the numeric field to aggregate;
   `compute_mean: true` adds `mean` to the output.
 - **Multi-source fan-in via a named queue:** Both `stream_a` and `stream_b`
   declare `on_success: merged`; the explicit `queues: {merged: {}}` node in the

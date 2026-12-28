@@ -62,6 +62,8 @@ selectable. `transform:llm` is a required core web plugin, so do not add it to
   `webui`, `llm`, `aws`, and `postgres` extras. No rebuild is needed for a
   configuration-only change to an image that already has them.
 - An ECS/Fargate service with separate task execution and runtime task roles.
+- Both [Composer prompt guards](../reference/composer-prompt-guard.md)
+  configured on the existing service for the Composer checks in step 7.
 - Account authorization to accept the Anthropic terms and submit Anthropic's
   first-time-use details.
 - A valid AWS Marketplace payment method. Model access and invocation are
@@ -220,10 +222,10 @@ test "$TASK_ROLE_ARN" != "$EXECUTION_ROLE_ARN"
 TASK_ROLE_NAME=${TASK_ROLE_ARN##*/}
 ```
 
-Create a resource-scoped policy. The model ARNs below are the resources
-returned by the two global inference profiles in `ap-southeast-1`; the policy
-includes both the account inference-profile ARN and every routed foundation
-model ARN.
+Create a resource-scoped policy. Include each account inference-profile ARN
+and the wildcard-Region foundation-model ARN for each global profile, as in
+the Terraform module. Check that the task role's permissions boundary also
+allows these resources.
 
 ```bash
 jq -n \
@@ -242,8 +244,8 @@ jq -n \
       Resource: [
         "arn:aws:bedrock:\($region):\($account):inference-profile/\($opus_profile)",
         "arn:aws:bedrock:\($region):\($account):inference-profile/\($sonnet_profile)",
-        "arn:aws:bedrock:::foundation-model/\($opus)",
-        "arn:aws:bedrock:::foundation-model/\($sonnet)",
+        "arn:aws:bedrock:*::foundation-model/\($opus)",
+        "arn:aws:bedrock:*::foundation-model/\($sonnet)",
         "arn:aws:bedrock:\($region)::foundation-model/\($opus)",
         "arn:aws:bedrock:\($region)::foundation-model/\($sonnet)"
       ]
@@ -273,9 +275,9 @@ credential chain.
 ## 4. Add the two operator profiles to the task definition
 
 The complete value is a JSON object keyed by opaque alias. A Bedrock entry may
-set `provider`, `model`, `region_name`, and `max_tokens`. Do not set
-`credential_scope`, `credential_ref`, provider endpoints, or
-`timeout_seconds`; those fields are invalid for a Bedrock web profile.
+set `provider`, `model`, `region_name`, and `max_tokens`. Omit
+`credential_scope` and `credential_ref` to use the task role.
+Bedrock web profiles reject provider endpoints and `timeout_seconds`.
 
 The commands below merge the two aliases into the current profile map. They do
 not delete existing profiles or touch the existing plugin allowlist,
@@ -574,40 +576,18 @@ failure.
 
 ### Bedrock call through the deployed task role
 
-ECS Exec must already be enabled for the service and authorized for the
-operator. Run ELSPETH's bounded Bedrock smoke for the configured tutorial
-model:
-
-```bash
-ACTIVE_TASK_ARN=$(aws ecs list-tasks \
-  --profile "$AWS_PROFILE" \
-  --region "$AWS_REGION" \
-  --cluster "$ECS_CLUSTER" \
-  --service-name "$ECS_SERVICE" \
-  --desired-status RUNNING \
-  --query 'taskArns[0]' \
-  --output text)
-test -n "$ACTIVE_TASK_ARN" && test "$ACTIVE_TASK_ARN" != None
-
-aws ecs execute-command \
-  --profile "$AWS_PROFILE" \
-  --region "$AWS_REGION" \
-  --cluster "$ECS_CLUSTER" \
-  --task "$ACTIVE_TASK_ARN" \
-  --container "$WEB_CONTAINER_NAME" \
-  --interactive \
-  --command 'python -m elspeth.web.aws_ecs_acceptance verify-bedrock'
-```
-
-This raw transport probe proves Sonnet invocation, response metadata handling,
-Region selection, and task-role credentials. It does not by itself prove the
-Composer service path, Opus, pipeline lowering, or the end-user workflow.
+Use the application runs below to verify invocation. In 0.8.21 the standalone
+`verify-bedrock` command exits 1 before calling the model because it has no
+Composer session in which to record the prompt guard check.
 
 ### Meaningful application proof
 
 Complete these three short runs through the deployed web application:
 
-1. Run the tutorial to completion. Inspect the committed pipeline and confirm
+1. Run the tutorial if policy permits it. With the package's required controls,
+   expect HTTP 409 `tutorial_required_control_coverage` for the core-only
+   tutorial even when boot status says `tutorial_ready: true`. In that case,
+   run a Sonnet pipeline with the required controls. Inspect the committed pipeline and confirm
    its LLM node stores `profile: bedrock-sonnet`; confirm the run reaches a
    terminal successful status and contains a real LLM call record.
 2. Create or copy a minimal text-source → LLM → text-sink pipeline. Select
@@ -619,7 +599,7 @@ Complete these three short runs through the deployed web application:
    and that no API key, endpoint, gateway, or provider error text appears in
    the audit projection.
 
-The first run proves the configured tutorial selection. The second proves that
+The first run proves Sonnet execution. The second proves that
 the non-default Opus alias is exposed, lowered to its private operator binding,
 invoked through the ECS task role, and recorded by ELSPETH. The third proves
 the real Composer service path rather than only raw Bedrock transport. Merely
@@ -684,7 +664,7 @@ not required to restore the previous application task definition.
 - [ ] Candidate doctor passed before service update.
 - [ ] Service is stable on the exact candidate task-definition ARN.
 - [ ] Health, readiness, sanitized status, Composer service-path, Sonnet
-      tutorial, and Opus pipeline checks passed.
+      and Opus pipeline checks passed.
 - [ ] Previous task-definition ARN is recorded and rollback was not needed.
 
 ## References

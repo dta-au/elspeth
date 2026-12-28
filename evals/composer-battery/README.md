@@ -18,7 +18,7 @@ python evals/composer-battery/drive_battery.py --tripwire --round ROUND \
   --base unix:///run/elspeth/uvicorn.sock --env-file deploy/elspeth-web.env
 ```
 
-Read each fixture's result in `runs/ROUND/_tripwire/tripwire.json`. To continue an interrupted round, repeat the command with `--resume`. Resume compares the saved Composer model and timeout with the live service, and checks the advisor model and both turn budgets against the supplied environment file. Choose a new round if a setting changed or an unfinished request lacks its saved configuration.
+Read each fixture's result in `evals/composer-battery/runs/ROUND/_tripwire/tripwire.json`. To continue an interrupted round, repeat the command with `--resume`. Resume compares the saved Composer model and timeout with the live service, and checks the advisor model and both turn budgets against the supplied environment file. Choose a new round if a setting changed or an unfinished request lacks its saved configuration.
 
 To delete this round's sessions that have complete local captures, use `--cleanup-only` in place of `--tripwire`. Use `--runs-dir` to select another capture root.
 
@@ -33,8 +33,8 @@ python evals/composer-battery/report.py --round ROUND
 python evals/composer-battery/report.py --round ROUND --compare PREVIOUS_ROUND
 ```
 
-`report.py` reads the captures under `runs/` and writes per-run `score.json` plus the round's `report.json` and `report.md`. The headline rates pool eligible corpus runs. Read the exclusions, criteria and deviation ledgers alongside the rates. The canary and tripwires have separate results. Prompt hashes, corpus versions and comparison identities guard rescoring. A forced comparison across differing bindings is labelled in the report.
+`report.py` reads the captures under `evals/composer-battery/runs/` and writes per-run `score.json` plus the round's `report.json` and `report.md`. The headline rates pool eligible corpus runs. Read the exclusions, criteria and deviation ledgers alongside the rates. The canary and tripwires have separate results. Prompt hashes, corpus versions and comparison identities guard rescoring. A forced comparison across differing bindings is labelled in the report.
 
-For an archived pair of planner and loop captures under `ROUND/_probe/`, call `evals.lib.battery_planner.score_probe_dir(Path("runs/ROUND"))` with the path to the captured round. It writes `_probe/probe.json` and `_probe/probe.md`.
+For an archived pair of planner and loop captures under `ROUND/_probe/`, call `evals.lib.battery_planner.score_probe_dir(Path("evals/composer-battery/runs/ROUND"))` with the path to the captured round. It writes `_probe/probe.json` and `_probe/probe.md`.
 
 The historical report's degraded flag uses the number of non-optimal canary runs. The later calibration decision used exclusions, observed surface, stray text calls and whether at least one run reached its floor. Consult the dated [calibration record](calibration/README.md) when interpreting those results. The [corpus](corpus.md) and [scenarios](scenarios/) contain the original wording, expected graphs, option checks and floor derivations.

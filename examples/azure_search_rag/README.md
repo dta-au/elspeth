@@ -8,10 +8,12 @@ is required.
 
 ## Run
 
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints and replace the placeholders below.
+
 ```bash
-export AZURE_SEARCH_ENDPOINT=https://<service>.search.windows.net
-export AZURE_SEARCH_INDEX=<index>
-export AZURE_SEARCH_API_KEY=<query key>
+export AZURE_SEARCH_ENDPOINT="https://<service>.search.windows.net"
+export AZURE_SEARCH_INDEX="<index>"
+export AZURE_SEARCH_API_KEY="<query key>"
 elspeth validate --settings examples/azure_search_rag/settings.yaml
 elspeth run --settings examples/azure_search_rag/settings.yaml --execute
 ```
@@ -29,7 +31,7 @@ audit trail, and refuses to start against a missing or empty one.
 | `field_title`, `field_url` | unset | optional retrievable strings, emitted as `source_name` and `source_link` in each source's metadata |
 | `field_vector` | `contentVector` | for `vector` and `hybrid`: a vector field **with an integrated vectorizer** |
 | `semantic_config` | unset | for `semantic`: the name of a semantic configuration |
-| `select` | unset | optional list of fields to return; must include every field a `field_*` option names |
+| `select` | unset | optional list of fields to return; must include the content, ID and any configured title and URL fields |
 | `filter` | unset | optional OData `$filter`, sent verbatim |
 
 The settings here use the field names the portal's "Import and vectorize data"
@@ -38,7 +40,7 @@ spelled `field_*` because ELSPETH reads any option ending in `_field` as a row
 column the transform consumes, and these name index fields. A hit whose
 `field_content` or `field_id` field is absent is recorded as a skip with its reason;
 if every hit is skipped the row reports `no_results`, so wrong field names show
-up as `skipped_reasons: missing_content` rather than as an empty index.
+up as `missing_content` or `missing_id` rather than as an empty index.
 
 `vector` and `hybrid` send the question as text (`vectorQueries[].kind: text`)
 and Azure embeds it, so ELSPETH makes no embedding call and an index without a

@@ -3,14 +3,14 @@
 # Multi-stage build for minimal runtime image.
 # Default builds bundle all plugins; INSTALL_EXTRAS selects a lean plugin set.
 #
-# No default command - explicit command required (web, run, etc.).
+# The default command shows help. Specify an operation (web, run, etc.).
 # Container orchestrators should configure appropriate health checks per deployment.
 #
 # Usage:
 #   docker build -t elspeth .
 #   docker run elspeth --help                                                # Show available commands
 #   docker run elspeth --version                                             # Show version
-#   docker run elspeth run --settings /app/config/pipeline.yaml              # Run batch pipeline
+#   docker run -v "$PWD/config:/app/config:ro" elspeth run --settings /app/config/pipeline.yaml --execute
 #   docker run -p 8451:8451 <required-web-env> elspeth web --host 0.0.0.0   # Start web server
 
 # One canonical build selection is threaded through every stage. The runtime
@@ -69,7 +69,7 @@ RUN set -e; \
     done
 
 # Install uv for fast, deterministic dependency resolution
-# Using official installer (https://docs.astral.sh/uv/getting-started/installation/)
+# Copy the executable from the pinned uv image.
 COPY --from=ghcr.io/astral-sh/uv@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f /uv /usr/local/bin/uv
 
 # The interpreter ships with the image. Distroless publishes no Python 3.14

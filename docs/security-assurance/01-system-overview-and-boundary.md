@@ -1,8 +1,8 @@
 # 01 — System overview and boundary
 
 **Status:** product baseline complete; Deployment record required ·
-**Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) ·
+**Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
 This document fixes the public product boundary inherited by the rest of the
@@ -18,7 +18,7 @@ other deployment facts to this public baseline.
 
 The target of this public baseline is the ELSPETH product/release surface:
 
-- the source tree at the reviewed commit;
+- the source tree at the baseline commit;
 - official container and release artefacts built from that source; and
 - deployment bundles shipped in `deploy/`.
 
@@ -33,7 +33,7 @@ system [EV-003], [EV-626], [EV-627].
 
 | Item | Value |
 |---|---|
-| Product baseline release | `0.8.1` |
+| Product baseline release | `0.8.21` |
 | Assessed or deployed product release | DEPLOYMENT-TODO: record the assessed release and reconcile it with the product baseline above |
 | Deployed source commit | DEPLOYMENT-TODO: pin the deployed commit |
 | Container or release artefact | DEPLOYMENT-TODO: record the immutable digest or release identifier and verification result |
@@ -85,17 +85,17 @@ and Landscape audit model
 
 ### 3.1 Registered plugins
 
-The live product registry at the reviewed commit contains 9 sources, 39
+The live product registry at the baseline commit contains 10 sources, 41
 transforms and 9 sinks. The web plugin policy further limits what web authors
 may select, so a deployment exposes a subset [EV-009], [EV-013].
 
 | Kind | Count | Registered plugins that can reach outside the process |
 |---|---:|---|
-| Sources | 9 | `aws_s3`, `azure_blob`, `dataverse`, `llm` |
-| Transforms | 39 | `llm`, `blob_fetch`, `web_scrape`, `azure_ai_search`, `azure_content_safety`, `azure_prompt_shield`, `azure_document_intelligence`, `azure_content_understanding`, `aws_bedrock_content_safety`, `aws_bedrock_prompt_shield`, `aws_textract_document_analysis`, `aws_textract_inline_analysis` |
-| Sinks | 9 | `aws_s3`, `azure_blob`, `database`, `dataverse` |
+| Sources | 10 | `aws_s3`, `azure_blob`, `dataverse`, `llm`, `power_automate` |
+| Transforms | 41 | `llm`, `blob_fetch`, `web_scrape`, `azure_ai_search`, `azure_content_safety`, `azure_prompt_shield`, `azure_document_intelligence`, `azure_content_understanding`, `aws_bedrock_content_safety`, `aws_bedrock_prompt_shield`, `aws_textract_document_analysis`, `aws_textract_inline_analysis` |
+| Sinks | 9 | `aws_s3`, `azure_blob`, `database`, `dataverse`, `power_automate` |
 
-The counts are those of the reviewed commit. Two plugins registered there,
+The counts are those of the baseline commit. Two plugins registered there,
 the `rag_retrieval` transform and the `chroma_sink` sink, were removed in
 0.8.18 with the chromadb dependency and are omitted from the lists above.
 
@@ -105,7 +105,7 @@ corresponding boundary crossings.
 
 ### 3.2 Technology baseline
 
-| Layer | Product baseline at the reviewed commit | Evidence |
+| Layer | Product baseline at the baseline commit | Evidence |
 |---|---|---|
 | Language and runtime | Python 3.14 from source; CPython 3.14, shipped with the application, on the distroless `cc-debian13` container runtime | [EV-627] |
 | Web | FastAPI served by uvicorn; React and TypeScript frontend built with Vite | [EV-003] |
@@ -239,7 +239,7 @@ unknown fields and hides input values in validation errors [EV-010].
 | HTTP `allowed_origins`, `allowed_hosts`, headers and fetch limits | No exact-origin list; `public_only`; response 10 MiB; POST request 1 MiB; 30 s | Origin/address/DNS/redirect policy constrains public fetches; web-authored values cannot exceed 10 MiB request/response and 30 s [EV-011], [EV-020] | DEPLOYMENT-TODO: |
 | Planner/advisor models, endpoints and same-model override | `gpt-5.5`; `anthropic/claude-sonnet-4-6`; endpoints unset; same model refused | Operator controls both destinations; endpoint and credential fields are paired; independent models are required unless explicitly overridden [EV-504] | DEPLOYMENT-TODO: |
 | Composer turn/time/rate settings | Composition turns, discovery turns, timeout and per-user rate are required; no implicit values | Bounds must fit the declared transport idle ceiling; provider errors are hidden by default [EV-504] | DEPLOYMENT-TODO: |
-| Planner/advisor resource budgets | Planner: 75 provider calls, 960 KiB request, 16,384 completion tokens, USD 5 cumulative cost, 2 repairs; advisor: 4 calls, 2 checkpoint passes, 4,000-unit input proxy / 16,384 completion tokens, 180 s | Limits resource consumption and review loops; checkpoint and ordinary advisor budgets are separate; see the 0.8.9 input-scope change below [EV-504] | DEPLOYMENT-TODO: |
+| Planner/advisor resource budgets | Planner: 75 provider calls, request bytes set explicitly or derived as eight times the required context-token cap, 16,384 completion tokens, USD 5 cumulative cost, 2 repairs; advisor: 4 calls, 2 checkpoint passes, 4,000-unit input proxy / 16,384 completion tokens, 180 s | Limits resource consumption and review loops; checkpoint and ordinary advisor budgets are separate; see the 0.8.9 input-scope change below [EV-504] | DEPLOYMENT-TODO: |
 | `execution_rate_limit` | 60 calls/minute per unconfigured service | Operator-owned limit for external calls made by web-executed runs | DEPLOYMENT-TODO: |
 | Pipeline and operator telemetry | Pipeline telemetry disabled, `lifecycle`, blocking backpressure; web operator mode `prometheus`, pipeline granularity `lifecycle` | `full` pipeline telemetry can export prompts, completions and HTTP bodies; AWS web mode permits only `lifecycle` or `rows` [EV-322], [EV-324] | DEPLOYMENT-TODO: |
 | `classification_banner` | None | No banner is shown until the operator declares a supported ceiling; the banner does not classify content [EV-016] | DEPLOYMENT-TODO: |

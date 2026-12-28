@@ -25,13 +25,13 @@
 #   expect_exit  accepted exit codes of `command`
 #   configs      every pipeline config the case executes (offline guard input)
 #   requires     python_modules / files that must already exist (never downloaded)
-#   log_markers  strings a self-verifying launcher prints only after its own assertions pass
+#   log_markers  required log text, optionally with an expected count
 #   audit        read-only checks against the case's audit DB(s) after the run:
 #                db, mode (run_mode, default live), runs (expected count of such runs;
 #                omitted = not asserted), run_index (which run to check, default -1),
 #                status, source_rows, sinks {name: completed outcomes}, outcomes
 #                {"outcome/path": n}, conservation (every row has exactly one terminal
-#                outcome, and failures carry a transform_errors reason), sql
+#                outcome, and any failures require at least one transform_errors record), sql
 #   skip         reason string; the case is reported SKIP and never run
 
 version: 1
@@ -407,8 +407,9 @@ examples:
       settings.yaml: {class: NON-NETWORK, case: transform_pipeline}
 
 # ---------------------------------------------------------------------------
-# Cases. Statuses: exit 0 = completed, exit 1 = completed_with_failures
-# (PARTIAL), exit 2 = failed.
+# Pipeline statuses: exit 0 = completed, exit 1 = completed_with_failures
+# (PARTIAL), exit 2 = failed. expect_exit applies to the whole command.
+# In retention_purge the run completes and the separate purge refusal exits 2.
 
 cases:
   # ---- Standalone (AGENTS.md "Standalone", run pattern L58-L61) -------------

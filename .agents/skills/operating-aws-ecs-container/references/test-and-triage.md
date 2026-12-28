@@ -12,16 +12,16 @@ change crosses surfaces.
 | Session or Landscape schema | affected unit/integration tests; all five focused PostgreSQL testcontainers | doctor read-only; explicit initialization only for fresh `MISSING`; durable workflow |
 | Frontend | `npm ci`, typecheck, lint, frontend tests | authenticated browser flow; console/network review |
 | S3 source/sink | targeted S3 unit/integration tests | `verify-s3` or opt-in live S3 tests with disposable prefix |
-| Bedrock LLM/profile/model | targeted profile/composer tests | `verify-bedrock`; confirm selected profile/model in system status and a real run |
+| Bedrock LLM/profile/model | targeted profile/composer tests | `verify-bedrock` exits 1 before invoking the model in 0.8.21. Full acceptance is blocked. |
 | Bedrock Guardrails | targeted guardrail tests | `verify-bedrock-guardrails` with configured immutable versions |
 | Telemetry | targeted telemetry tests | `verify-operator-telemetry`; CloudWatch signal and application behavior |
 | Auth/OIDC | auth unit/frontend tests | fresh login, `/api/auth/me`, refresh, logout, re-login |
-| Composer/tutorial | targeted composer/guided/tutorial tests | authenticated create/save/run flow; inspect run/session telemetry |
+| Composer/tutorial | targeted composer/tutorial tests | authenticated create/save/run flow; inspect run/session telemetry |
 | Config or secret reference only | validation/profile tests; no image rebuild unless image changed | new task-definition revision, doctor, restart, affected live check |
 | Documentation/skill only | syntax/link/skill validation | no container rebuild or full suite |
 
 The repository's default pytest options exclude `slow`, `stress`,
-`performance`, and `testcontainer`. Supplying `-m testcontainer` selects the
+`performance`, `live_provider`, `timing_sensitive` and `testcontainer`. Supplying `-m testcontainer -n 0` selects the
 container lane. The live AWS tests are opt-in and can create temporary objects
 or make billed service calls; run them only against the intended account.
 
@@ -161,10 +161,8 @@ Classify before acting:
 - application exception.
 
 `MISSING` on a new disposable database may permit explicit `--init-schema`.
-`STALE` never permits automatic `--init-schema`. An explicit owner request to
-destroy and rebuild this disposable pre-1.0 acceptance database follows the
-destructive reset procedure in the main skill; it is not a migration response
-inferred from doctor output.
+`STALE` stops deployment. Preserve both stores and use new databases for
+an upgrade to 0.8.21.
 
 ### 5. ECS rollout
 
@@ -229,15 +227,6 @@ For a `504` followed by `409`:
 The elapsed browser wait is not proof of the server timeout value. The `409`
 may be correct if the first operation is still active.
 
-A `400` from `guided/respond` with “does not satisfy the current turn contract”
-is a different failure. Inspect the submitted choice/options against the
-plugin's typed configuration before touching ECS. During the 2026-07-23 live
-acceptance, the generated JSON sink used `schema.mode: flexible` without the
-required `fields`; the UI presented it, then the server correctly rejected it.
-Reverting the session version and replaying the turn recovered with
-`schema.mode: observed`, but that is only an operator recovery path—the missing
-pre-submit validation remains a product defect.
-
 ### 9. AWS integration check
 
 If health/readiness pass but S3 or Bedrock fails, run the check inside the task
@@ -268,8 +257,6 @@ target health, public probes, and affected AWS integration checks.
 ## Full environment acceptance caveat
 
 `docs/runbooks/aws-ecs-deployment.md` describes a much larger disposable
-two-scenario acceptance program. It is not the everyday redeploy workflow. Its
-Terraform package is external to the tracked repository, and the current text
-contains hard-coded schema epochs that do not all match the live schema
-constants. Do not execute that runbook mechanically until those values and the
-owning Terraform state have been reconciled.
+acceptance programme for fresh Scenario A. Scenario B is historical.
+The Terraform package is tracked in `deploy/aws-ecs/terraform/`.
+Stop before provisioning for full acceptance while `verify-bedrock` is blocked.

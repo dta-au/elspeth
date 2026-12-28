@@ -1,8 +1,8 @@
 // Acceptance probe shape: Multiple revision mode, one replica per revision, no
 // session affinity (unsupported outside single revision mode), and a runtime
-// role label. Deploy once with runtimeRoleLabel=a and once with b, each with
-// its own revisionSuffix and runtime secret URLs (plan §7), then split traffic
-// 50/50 by label with the CLI (an application-scope change).
+// role label. This is a compilation fixture. The driver uses resolved nonlocal
+// auth parameters with both roles' URLs, selects a then b by runtimeRoleLabel
+// with distinct revision suffixes and splits traffic 50/50 by label.
 using 'workload.bicep'
 
 param environmentResourceId = '/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/elspeth-acc-RUN-ID/providers/Microsoft.App/managedEnvironments/elspeth-env'

@@ -85,10 +85,7 @@ def build_plugin_snapshot(
 ) -> PluginAvailabilitySnapshot:
     """Combine frozen policy with local, principal-specific availability facts.
 
-    Also declines the authorizations that the web authoring surface prohibits
-    categorically (``PluginUnavailableReason.WEB_SURFACE_PROHIBITED``), so a
-    deployment can authorize a plugin for its runtime without that authorization
-    reading as "selectable in the composer".
+    An authorized S3 source needs a usable operator profile to be selectable.
     """
     catalog_items = _catalog_items(catalog)
     available: set[PluginId] = set()

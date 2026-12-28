@@ -285,7 +285,7 @@ The recorded call remains intact.
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐           │
 │  │   Sources    │  │  Transforms  │  │    Sinks     │           │
 │  │  (CSVSource, │  │ (FieldMapper,│  │  (CSVSink,   │           │
-│  │   APISource) │  │  LLMTransform)│  │   DBSink)    │           │
+│  │  JSONSource) │  │  LLMTransform)│  │ DatabaseSink)│           │
 │  └──────────────┘  └──────────────┘  └──────────────┘           │
 │                                                                  │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐           │

@@ -1,7 +1,7 @@
 # Deep Routing Example — Deeply Nested Gates and Transforms
 #
 # Demonstrates a complex decision tree with 3 transforms, 5 gates, and
-# 8 terminal sinks. The DAG is 8 nodes deep at its longest path.
+# 8 terminal sinks. The DAG is 9 nodes deep at its longest path.
 #
 # Scenario: Loan application triage pipeline. Applications are screened
 # for restricted content, normalized, then routed through a cascade of
@@ -13,11 +13,11 @@
 #                                   └─(on_error)─> quarantine
 #
 #     ─> [amount_tier] ─┬─ micro_loans (< 5000)
-#                       └─ regular ─> [credit_check] ─┬─ good (≥ 700) ─> [loan_type] ─┬─ mortgage ─> [term_check] ─┬─ long_term_mortgages (≥ 240)
-#                                                     │                                │                            └─ short_term_mortgages
-#                                                     │                                └─ approved_other
-#                                                     └─ poor ─> [risk_level] ─┬─ high_risk (≥ 50000)
-#                                                                              └─ manual_review
+#                       └─ regular ─> [credit_check] ─┬─ good_credit (≥ 700) ─> [loan_type] ─┬─ mortgage_path ─> [term_check] ─┬─ long_term_mortgages (≥ 240)
+#                                                     │                                      │                                 └─ short_term_mortgages
+#                                                     │                                      └─ approved_other
+#                                                     └─ poor_credit ─> [risk_level] ─┬─ high_risk (≥ 50000)
+#                                                                                     └─ manual_review
 #
 # Key concepts demonstrated:
 #   - 5 chained gates creating a 4-level deep decision tree

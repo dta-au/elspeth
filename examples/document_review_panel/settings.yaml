@@ -1,7 +1,8 @@
 # Document Review Panel — THE STACK UNROLLS: token -> page -> document -> run
 #
-#   docs.jsonl ─(rows)─> [explode_pages]  ◄── SCOPE OPENER, one token per page
-#                             │
+#   documents.jsonl
+#            └─(rows)─> [explode_pages]  ◄── SCOPE OPENER, one token per page
+#                             ├─> [flatten_page]
 #                             ├─> [panel_fork] ─┬─ arm_a ─> review_a  (reviewer-strict)
 #                             │                  └─ arm_b ─> need_evidence ─> review_b  (reviewer-lenient)
 #                             │                        ↓
@@ -57,8 +58,8 @@ sources:
     options:
       path: examples/document_review_panel/documents.jsonl
       format: jsonl
-      # `observed`, deliberately: a fixed schema would reject an incomplete page
-      # AT THE SOURCE, and this example is about a member lost INSIDE a group.
+      # The source reads whole documents. The evidence check runs per page
+      # after expansion, inside the group.
       schema:
         mode: observed
       on_validation_failure: discard
@@ -227,8 +228,7 @@ coalesce:
 #
 # Note this is coalesce and NOT row_union. row_union preserves cardinality — it
 # would release TWO tokens per page — and a collector requires one token per
-# member. (Placing a row_union here currently reaches a Tier-1 audit-integrity
-# error rather than a build-time rejection: elspeth-9db785ace7.)
+# member. The graph builder rejects a row_union here before execution.
 - name: panel_merge
   branches:
     arm_a: a_out

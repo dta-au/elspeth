@@ -220,7 +220,8 @@ def _validate_composer_endpoint_base_url(value: str, *, field_name: str) -> str:
 class WebSettings(BaseModel):
     """Configuration for the ELSPETH web application.
 
-    All fields have sensible defaults for local development.
+    Most fields have defaults for local development. The signing key and the
+    Composer turn, prompt, time and rate limits have none and must be set.
     auth_provider uses a Literal type so Pydantic rejects invalid
     values automatically -- no manual @field_validator needed.
 
@@ -344,12 +345,12 @@ class WebSettings(BaseModel):
     # Operator-set LLM sampling. Default None means omitted from the
     # provider request, which is the coherent default for reasoning-model
     # defaults like gpt-5.5 that reject non-default temperature values.
-    # Sent verbatim when set; provider rejection is the operator's config
-    # error and is validated at boot. See
+    # The boot probe builds requests locally. Provider acceptance of these
+    # settings is checked only when a request is sent. See
     # docs/specs/2026-06-03-composer-operator-set-sampling-config-design.md.
     composer_temperature: float | None = Field(default=None, ge=0, le=2)
     composer_seed: int | None = None
-    # Tests/offline development can disable the real provider boot probe.
+    # Enable local request construction at boot. The probe sends no request.
     composer_boot_probe_enabled: bool = True
     # Within one compose call, hand back a validation verdict already computed
     # for the same state object instead of recomputing it: the runtime
@@ -365,8 +366,9 @@ class WebSettings(BaseModel):
         default="preferred",
         description=(
             "Which composer routes send OpenAI strict tool contracts. 'preferred' sends them only on OpenRouter "
-            "hosts; 'forward_to_endpoint' also sends them to custom endpoints, hosted OpenAI and Azure; 'off' "
-            "restores the pre-strict tool bytes on every route."
+            "hosts. 'forward_to_endpoint' also covers custom OpenAI and OpenRouter endpoints, hosted OpenAI "
+            "and supported Azure API versions. Routes using Anthropic prompt cache markers and all routes "
+            "with 'off' omit strict tool contracts."
         ),
     )
     # JSON log rendering (elspeth-cd98ea9d82 Tier 3): CloudWatch Logs
@@ -484,15 +486,8 @@ class WebSettings(BaseModel):
         default=4,
         ge=0,
         description=(
-            "Maximum advisor calls per compose request (NOT per session-across-time). "
-            "Each new user prompt starts with a fresh budget. The default of 4 is "
-            "sized to accommodate one proactive intro call (security/red-list trigger) "
-            "plus three reactive recovery calls — the proactive call should not crowd "
-            "out reactive recovery. A user prompting 10 times in one session may make "
-            "up to 40 advisor calls total over the session lifetime; session-lifetime "
-            "cost is bounded by composer_rate_limit_per_minute, not this setting. "
-            "Raise this for heavyweight workloads (e.g. business-analysis pipelines "
-            "with many plugins where the LLM benefits from multiple intro consultations)."
+            "Maximum advisor hint calls per compose request. Each request starts with a fresh budget. "
+            "Checkpoint reviews have a separate budget. The per-minute rate limit does not cap lifetime session cost."
         ),
     )
     composer_advisor_checkpoint_max_passes: int = Field(
@@ -504,9 +499,7 @@ class WebSettings(BaseModel):
             "_MAX_REPAIR_TURNS. The EARLY advisory pass is separate and does NOT "
             "consume this counter (spec §13). On the last budgeted pass a "
             "still-flagged end gate fails closed (no repair — it cannot "
-            "re-review). Checkpoint calls are bounded SOLELY by this knob and are "
-            "NOT counted against composer_advisor_max_calls_per_compose (which "
-            "bounds LLM-initiated hints + proactive-security). "
+            "re-review). END passes do not count against composer_advisor_max_calls_per_compose. "
             "(Spec §7 envisioned composer_advisor_max_calls_per_compose as a "
             "unified backstop across all advisor calls including checkpoints; "
             "that unification is not implemented — checkpoints are bounded "
@@ -777,7 +770,7 @@ class WebSettings(BaseModel):
             "HMAC-SHA256 key for shareable-review tokens. Required — the "
             "service refuses to start without it. Rotating invalidates "
             "ALL outstanding shareable links. Generate with "
-            "``openssl rand -base64 32`` and store as utf-8 bytes. "
+            "``openssl rand -base64 32`` and supply the base64 text in the environment. "
             "Wrapped in ``SecretBytes``: ``repr()`` shows a mask; call "
             "``.get_secret_value()`` to obtain the raw bytes."
         ),

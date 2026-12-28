@@ -1,9 +1,7 @@
 """Serve the example's static pages with byte-identical responses.
 
-Verify mode compares each live response with the recorded one exactly,
-headers included. An ordinary web server adds a ``Date`` header (and often
-``Server`` and ``Last-Modified``), so its responses differ on every request
-and verify reports every call as a mismatch. This fixture sends only
+Verify ignores the HTTP ``Date`` header. Other changing headers, such as a
+per-request ID, still cause a mismatch. This fixture sends only
 ``Content-Type`` and ``Content-Length``, so an unchanged page produces an
 identical response each time.
 

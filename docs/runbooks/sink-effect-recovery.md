@@ -50,9 +50,10 @@ RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED
 ```
 
 - `RESERVED` fixes the logical effect, its ordered members, target identity,
-  role, and predecessor stream position.
+  role, and predecessor stream position. Inspection runs under a preparation
+  claim and each attempt is recorded before the call.
 - `PREPARED` stores the exact immutable plan before external publication.
-- `IN_FLIGHT` gives one worker a bounded lease and records inspect, commit, and
+- `IN_FLIGHT` gives one worker a bounded lease and records commit and
   reconcile attempts before each call.
 - `FINALIZED` binds the exact result descriptor and member outcomes. The
   resulting artifact records `publication_performed` and the evidence kind.
@@ -83,7 +84,7 @@ An answer that contradicts the plan is recorded as `UNKNOWN` and kept; a resume
 does not ask again. A target that could not be asked gives no verdict: restore
 access and resume. This covers a refused connection, a timeout, refused access,
 a busy service, a locked database and a missing folder. The attempt is recorded
-as `response-lost`, nothing is written, and the command ends with exit code 1
+as `response_lost`, no commit follows that refusal, and the command ends with exit code 1
 and, for the local file, database, Dataverse and audit bundle outputs, with a
 message that names the output plugin.
 
@@ -104,12 +105,11 @@ is not written again.
 2. Record the `run_id`, `effect_id`, sink name, deployment revision, current
    worker identities, and the external target's own immutable version or
    transaction identity when available.
-3. Load the bounded recovery history through the audit-readiness web surface or
-   MCP `get_sink_effect_history`. It reports safe effect, member, and attempt
+3. Load the history for this `effect_id` through MCP `get_sink_effect_history`. It reports safe effect, member, and attempt
    records without exposing raw target, plan, or evidence JSON.
 4. Check the durable state, lease owner/generation/expiry, predecessor ID, and
-   ordered attempts. A commit attempt left at `INTENT` after process loss is
-   converted to `response-lost` only under recovery authority — since 0.8.0
+   ordered attempts. A commit attempt left at `intent` after process loss is
+   converted to `response_lost` only under recovery authority — since 0.8.0
    that means **leader-token authority**: `mark_response_lost` is leader-fenced
    like every other sink-effect verb (ADR-048). Read the attempts by
    `generation` first and `started_at` within it: `started_at` is a process
@@ -126,12 +126,12 @@ is not written again.
 | `RESERVED` | Resume normally. The adapter reuses a durable returned inspection or performs inspection, then persists the plan. |
 | `PREPARED`, no live lease | Resume normally. The coordinator acquires the lease and reconciles before any commit. |
 | `IN_FLIGHT`, lease live | Leave it alone. A second worker must not steal a live generation. |
-| `IN_FLIGHT`, lease expired | Resume through the coordinator. Lease takeover increments the generation and gives the new worker recovery authority. Since 0.8.0 the takeover is leader-fenced *before* it reads lease state (`sink_effect_lifecycle.py:511-525`), so "the new worker" is necessarily the run's new **leader**; a follower is refused with `RunLeadershipLostError` whatever the lease says. Sink effects are leader-only work by design — ADR-030 D2 puts the sink-write phase among the roles belonging to a single elected leader — so the fence makes an existing rule enforceable rather than narrowing who may recover. "Expired" is judged on the Landscape database's clock, not the operator's host. |
+| `IN_FLIGHT`, lease expired | Resume through the coordinator. Lease takeover increments the generation and gives the new worker recovery authority. Since 0.8.0 the takeover is leader-fenced *before* it reads lease state (`sink_effect_lifecycle.py:708-722`), so "the new worker" is necessarily the run's new **leader**; a follower is refused with `RunLeadershipLostError` whatever the lease says. Sink effects are leader-only work by design — ADR-030 D2 puts the sink-write phase among the roles belonging to a single elected leader — so the fence makes an existing rule enforceable rather than narrowing who may recover. "Expired" is judged on the Landscape database's clock, not the operator's host. |
 | A commit returned and its result is durable | Resume normally. The coordinator reuses the returned result and finalizes without another commit. |
-| Commit outcome is `response-lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
+| Commit outcome is `response_lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
 | Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
-| Reconcile gave no verdict (`response-lost`) | Restore access to the target and resume. The coordinator asks again. |
+| Reconcile gave no verdict (`response_lost`) | Restore access to the target and resume. The coordinator asks again. |
 | Reconcile says `UNKNOWN` | Keep the effect and its successor blocked; do not commit or manually finalize. A resume does not ask again. [Finish the work with a new run](#finish-the-work-after-unknown). |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
@@ -142,14 +142,14 @@ lease or generation is lost.
 
 ### Resume right after a message that an output gave no verdict
 
-The ended command still holds its lease on the write. A resume started at once
-waits for the lease to run out, up to about five minutes, and shows no message
-during that time. Let it wait.
+If the write lease is still live, a resume started at once logs a warning
+with the maximum wait in seconds and waits up to about five minutes for the
+lease to expire. Let it wait.
 
 ### Finish the work after `UNKNOWN`
 
-The blocked run cannot be finished. Its audit trail shows which rows it
-delivered.
+The blocked run cannot be finished. Its audit trail shows confirmed
+deliveries. The outcome of the blocked write is unknown.
 
 1. Compare the output with the run's rows and keep the result with the
    incident.
@@ -175,10 +175,8 @@ share is mounted: a run that was cut after its write and is resumed while the
 folder exists but the share is not mounted finds neither the output nor its
 staged file, records `UNKNOWN` and stays blocked.
 
-Perform **staging cleanup** only after the owning effect is `FINALIZED`, or
-after code has proved that the candidate is unreferenced and outside the
-configured grace period. Cleanup must remain inside the code-owned private
-staging root and obey the configured age, byte, and count budgets.
+Leave **staging cleanup** to the adapter. In the target directory it removes
+up to 16 matching temporary `.building` files at least an hour old per sweep.
 
 ### Object stores
 
@@ -280,9 +278,9 @@ recorded, and the last row's values remain.
 ### Audit exports
 
 Audit exports derive a sealed snapshot into a private bounded spool, then
-publish immutable content through the same coordinator. Preserve the spool and
-content-store candidate references during diagnosis. Cleanup may remove only
-unreferenced candidates under the configured retention policy. The signer key ID
+publish immutable content through the same coordinator. The spool closes after
+candidate registration. Preserve the content store and candidate references
+during diagnosis. The signer key ID
 and signer version are public identities; signing keys are resolved from
 the configured secret reference and are never stored in Landscape.
 

@@ -1,9 +1,7 @@
 # State Engine Architecture
 
-This document describes the current durable state engine at the code baseline
-named by the hub. It describes implementation and invariants, not evidence
-status. Use the [proof matrix](proof-matrix.md) for current proof and gap
-classification.
+This document describes the durable state engine. The [proof matrix](proof-matrix.md)
+records evidence for the dated assessment baseline.
 
 ## Scope
 
@@ -48,8 +46,11 @@ stateDiagram-v2
     PENDING_SINK --> TERMINAL: TS-11 / TS-13 / TS-14
 
     TERMINAL --> [*]
-    FAILED --> [*]
+    FAILED --> READY: Recovery of unfinished work
+    FAILED --> [*]: No remaining work
 ```
+
+Resume requeues failed items that still owe work. At end of input the leader requeues such items left by departed workers.
 
 The status column alone is not the state vocabulary. Durable discriminator
 fields define these subtypes:
@@ -99,6 +100,7 @@ Direct `token_work_items` mutations remain confined to the scheduler repository
 implementation under:
 
 - `src/elspeth/core/landscape/scheduler/work_items.py`;
+- `src/elspeth/core/landscape/scheduler/queue.py`;
 - `src/elspeth/core/landscape/scheduler/leases.py`;
 - `src/elspeth/core/landscape/scheduler/dispositions.py`;
 - `src/elspeth/core/landscape/scheduler/barrier.py`.
@@ -112,8 +114,6 @@ Production leader-fenced operations require a `CoordinationToken`. The strict
 path rejects `None` before opening the scheduler mutation:
 
 - `src/elspeth/core/landscape/scheduler/fencing.py` owns strict selection;
-- legacy unfenced recovery is separately named and restricted to direct
-  recovery/testing contexts;
 - barrier completion, adoption, branch-loss adoption, sink terminalization,
   and repair require explicit authority;
 - registered worker claim/disposition paths bind worker membership.
@@ -289,7 +289,7 @@ flowchart LR
 
 | ID | Boundary | Durable consequence |
 | --- | --- | --- |
-| PB-01 | Source ingress | Accepted rows use TS-02, including the exact source `COMPLETED` witness. Before plugin execution, resume repairs only an exact pre-fix TS-02 image and rejects malformed or conflicting evidence; pre-row and quarantine failures deliberately create no scheduler row. |
+| PB-01 | Source ingress | Accepted rows use TS-02, including the exact source `COMPLETED` witness. Before plugin execution, resume repairs only an exact pre-fix TS-02 image and rejects malformed or conflicting evidence; a quarantine routed to a named sink creates durable `PENDING_SINK` work with the failed source state. |
 | PB-02 | Transform | Results route to TS-00, TS-07, TS-08, TS-09, or TS-10. |
 | PB-03 | Declarative gate | Engine evaluation routes through the same dispositions. |
 | PB-04 | Aggregation | Barrier adoption, batch plugin execution, consume, and later continuation. |
@@ -297,9 +297,9 @@ flowchart LR
 | PB-06 | Sink effect | Reserve, claim preparation, inspect, plan, lease, reconcile/commit, and finalize. |
 | PB-07 | Post-sink repair | TS-14 closes durable scheduler debt without external I/O. |
 | PB-08 | Follower | Claims and row-level traversal; leader retains barrier and sink authority. |
-| PB-09 | Plugin lifecycle | Every current first-party source, transform, and sink is covered across its applicable lifecycle/profile cases. |
+| PB-09 | Plugin lifecycle | The catalog requires coverage of each first-party plugin across its applicable lifecycle/profile cases. |
 | PB-10 | Row union | Durable branch membership converges exactly once across arrival, loss, timeout, release, late arrival, and recovery. |
-| PB-11 | PostgreSQL 16 | DB-server time, row-lock ordering, transaction isolation, schema admission/migration, and ambiguous connection loss are proved on a real PostgreSQL 16 service for the AWS single-leader profile. |
+| PB-11 | PostgreSQL 16 | DB-server time, row-lock ordering, transaction isolation, schema admission/migration, and ambiguous connection loss require proof on a real PostgreSQL 16 service for the AWS single-leader profile. |
 
 ## Read-model authority
 
@@ -316,8 +316,8 @@ flush, resume, relinquish, evict, or complete:
 | RM-06 | Active peer lease at resume guard |
 | RM-07 | Occupied leader-seat snapshot and `seat_live` at follower/takeover admission |
 | RM-08 | Grace-adjusted dead non-leader worker selection for eviction |
-| RM-09 | Active source-row scheduler identities for mixed-state resume refusal |
-| RM-10 | Barrier-blocked token identities excluded from redrive |
+| RM-09 | Retired in v3. Resume uses durable scheduler work. |
+| RM-10 | Retired in v3. The journal restores blocked members. |
 | RM-11 | Barrier-backed BLOCKED count for completion and resume preflight |
 | RM-12 | Barrier-backed BLOCKED listing for journal restoration |
 | RM-13 | Pending barrier-adoption listing for leader intake |
@@ -384,8 +384,8 @@ Start future code archaeology from these directories:
 - `src/elspeth/engine/scheduler_drain.py` — worker drain and heartbeat policy;
 - `src/elspeth/engine/processor.py` — source, barrier, and continuation
   choreography;
-- `src/elspeth/engine/executors/` — transform, sink, coalesce, and aggregation
-  execution boundaries;
+- `src/elspeth/engine/executors/` — transform, sink and aggregation execution;
+- `src/elspeth/engine/coalesce_executor.py` — coalesce execution;
 - `src/elspeth/engine/orchestrator/` — fresh/resume/follower lifecycle;
 - `src/elspeth/contracts/sink_effects.py` — external-effect protocol;
 - `src/elspeth/core/landscape/schema.py` — persisted state vocabularies.

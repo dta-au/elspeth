@@ -1,9 +1,10 @@
 # State Engine Proof Matrix
 
 This is the human-readable result for the first full v3 assessment at
-`2b4b04a8a852a839b7b395b0bcdfceb95676606b`. The machine authorities are the
-[v3 catalog](proof-catalog/v3/catalog.json) and the current dated
-[assessment manifest](assessments/2026-08-15-0537/assessment.json).
+`2b4b04a8a852a839b7b395b0bcdfceb95676606b`. The dated
+[assessment manifest](assessments/2026-08-15-0537/assessment.json) identifies the
+catalog used for these results. The [v3 catalog](proof-catalog/v3/catalog.json)
+has since changed.
 
 ## Result
 
@@ -31,18 +32,18 @@ remain unknown.
 
 `Unknown` means mandatory evidence is absent or not attributable at the exact
 case, dimension, and profile cell. It does not mean the implementation is
-known broken. Every unresolved leg carries a live tracker owner and an
+known broken. Every unresolved leg carries a recorded tracker owner and an
 observable exit gate in the assessment manifest.
 
 ## Fresh evidence
 
-| Vector | Current result | Establishes narrowly | Does not establish |
+| Vector | Recorded result | Establishes narrowly | Does not establish |
 | --- | --- | --- | --- |
 | EV-LOCAL-SINGLE-PROCESS (712 nodes) | all passed | 440 exact cells across 63 legs at the SQLite single-process profile, including all 34 local PB-09 plugin lifecycles across five phases | Live provider effects, PostgreSQL/AWS deployment, follower/web profiles, uncited dimensions, WAL-file semantics for in-memory-only cells |
 | EV-LOCAL-SAME-HOST-FOLLOWERS (30 nodes) | all passed | 39 exact cells at the same-host claim-only-follower profile (RC-05 admission refusals, PB-08 follower worker, follower dispositions) | Everything beyond its coverage list |
 | EV-LOCAL-WEB-CLI-FOLLOWERS (3 nodes) | all passed | 10 exact cells at the web-hosted-leader profile (PB-07 seam matrix probe, PB-08 shared runtime lifecycle, PB-09 transform:passthrough) | Everything beyond its coverage list |
 
-See the current [evidence record](assessments/2026-08-15-0537/evidence.md) for
+See the August [evidence record](assessments/2026-08-15-0537/evidence.md) for
 exact selectors, node-to-cell attribution, environment identity,
 adjudications, and limits.
 

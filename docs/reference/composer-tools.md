@@ -189,9 +189,9 @@ List available LLM model identifiers for use in LLM transform nodes.
 | `provider` | string | No | Optional provider prefix filter (e.g. `"openrouter/"`, `"azure/"`) |
 | `limit` | integer | No | Most models to return, at least 1; default 50 |
 
-**Returns:** Array of model identifiers.
+**Returns:** Without `provider`, an object with `providers` (counts by prefix), `total_models` and `hint`. With `provider`, an object with `models`, `count` and `truncated`.
 
-**When to use:** When configuring an `llm` transform and the user hasn't specified a model, or wants to see what's available.
+**When to use:** When choosing a model for an unprofiled `llm` transform. For a web-authored `llm` node, use the `profile` aliases from `get_plugin_schema`.
 
 ---
 
@@ -254,7 +254,7 @@ Get the guidance that a plugin publishes about itself.
 | `plugin_name` | string | **Yes** | Plugin name (e.g. `"csv"`, `"web_scrape"`) |
 | `issue_code` | string or null | No | The `requirement_code` of a `semantic_contracts` entry. Omit it for general guidance. |
 
-**Returns:** `plugin_name`, `plugin_type` and `summary`. Without an `issue_code` also `composer_hints`; with one, `suggested_fixes` and `examples`, each a `title` with a `before` and an `after` configuration. A plugin without published guidance returns a null `summary` and empty lists.
+**Returns:** `plugin_name`, `plugin_type` and `summary`. The result also includes `issue_code`, `composer_hints`, `suggested_fixes` and `examples`. Examples can appear with or without an issue code and have a `title` with a `before` and an `after` configuration. A plugin without published guidance returns a null `summary` and empty lists.
 
 **When to use:** After choosing a plugin, or when a validation result names a `requirement_code` for it.
 
@@ -347,7 +347,7 @@ row unions, queues, or collectors.
 |-----------|------|----------|-------------|
 | `id` | string | **Yes** | Unique node identifier (e.g. `"classifier"`, `"quality_gate"`) |
 | `node_type` | string | **Yes** | `transform`, `gate`, `aggregation`, `coalesce`, `row_union`, `queue`, or `collector` |
-| `input` | string | **Yes** | Input connection name (must match an upstream `on_success`) |
+| `input` | string | **Yes** | Input connection from `on_success`, a route or `fork_to`. Use the shared connection for a queue and the first branch connection for a coalesce or row union. |
 | `routing_only` | boolean | No | Default `false`. `true` changes only `input`, `on_success` and `on_error` of an existing transform; see below. |
 | `plugin` | string | No | Plugin name. Required for transforms, aggregations, and collectors. Null for gates, coalesces, row unions, and queues. |
 | `on_success` | string | No | Output connection name. Required for transforms, row unions, and collectors. Null for gates and queues. |
@@ -376,9 +376,9 @@ row unions, queues, or collectors.
 
 | Type | Required fields | Key behaviour |
 |------|----------------|---------------|
-| `transform` | `plugin`, `on_success` | Processes rows, emits to `on_success` |
+| `transform` | `plugin`, `on_success`, `on_error` for new transforms | Processes rows, emits to `on_success` |
 | `gate` | `condition`, `routes`, `on_error` | Uses `on_error` when evaluation fails, the route is unknown, or the result is neither a boolean nor text. |
-| `aggregation` | `plugin` | Batches rows until trigger fires |
+| `aggregation` | `plugin`, `on_error` for new aggregations | Batches rows until trigger fires |
 | `coalesce` | `branches`, `policy` | Waits according to `policy`, then merges correlated branch payloads according to `merge` |
 | `row_union` | `branches`, `on_success` | A plugin-free, fixed `require_all` N-to-N barrier that releases every original row unchanged in declared branch order |
 | `queue` | `id == input` | Declares a shared pass-through connection for multiple producers; omit plugin and routing fields, and use only an optional `options.description` |
@@ -467,7 +467,7 @@ Add or replace a pipeline output (sink).
 
 **Behaviour:** If a sink with the given name exists, it is replaced. A pipeline must have at least one sink.
 
-**File sink collision control:** For generated `csv` and `json` file sinks, include `options.collision_policy` explicitly. Use `fail_if_exists` when the requested filename must be free, `auto_increment` when repeated runs may create `name-1.ext`, or `append_or_create` with `mode: "append"`.
+**File sink collision control:** For generated `csv` and `json` file sinks, include `options.collision_policy` explicitly. Use `fail_if_exists` when the requested filename must be free, `auto_increment` when repeated runs may create `name-1.ext`, or `append_or_create` with `mode: "append"` (for `json`, use `format: "jsonl"`).
 
 Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
 
@@ -590,7 +590,7 @@ Change exact text in one inline prompt of an LLM node.
 | `target` | object | **Yes** | `{kind: "node_option", node_id, option}` with `option` `prompt_template` or `system_prompt`, or `{kind: "prompt_part", node_id, part_index}` |
 | `expected_sha256` | string | **Yes** | Hash of the current text, from `inspect_prompt_targets` |
 | `expected_state_id` | string or null | **Yes** | State ID from `inspect_prompt_targets` |
-| `edits` | array | **Yes** | 1 to 32 edits `{old, replacement, replace_all}`, applied in order. Without `replace_all`, `old` must match exactly once. |
+| `edits` | array | **Yes** | 1 to 32 edits `{old, replacement, replace_all}`, applied in order. With `replace_all: false`, `old` must match exactly once. |
 
 **Returns:** `target`, `changed`, `replacement_count`, `length_chars`, `size_bytes` and `sha256`. The prompt review reopens after a change.
 
@@ -610,7 +610,7 @@ List uploaded/created files (blobs) in this session with metadata.
 |-----------|------|----------|-------------|
 | `offset` | integer | No | Number of newer files to skip; default 0 |
 
-**Returns:** Array of blob records with ID, filename, MIME type, size, and creation time. At most the 50 newest files are listed. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older files not listed. An unlisted file still works by its ID.
+**Returns:** Array of blob records with ID, filename, MIME type, size, status, creator and creation modality. Pages list up to 50 files, newest first. On a partial listing the `Incomplete list:` hint in `post_call_hints` gives the next offset or marks the end. An unlisted file still works by its ID.
 
 ---
 
@@ -622,7 +622,7 @@ List ready blobs using the inline-content authoring visibility shape.
 |-----------|------|----------|-------------|
 | `offset` | integer | No | Number of newer files to skip; default 0 |
 
-**Returns:** `{blobs: [...]}` descriptors with `blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`. Content bytes, previews, storage paths, and source descriptions are not returned. At most the 50 newest ready files are listed. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older ready files not listed. An unlisted file still works by its ID.
+**Returns:** `{blobs: [...]}` descriptors with `blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`. Content bytes, previews, storage paths, and source descriptions are not returned. Pages list up to 50 ready files, newest first. On a partial listing the `Incomplete list:` hint in `post_call_hints` gives the next offset or marks the end. An unlisted file still works by its ID.
 
 ---
 
@@ -821,7 +821,7 @@ List available secret references (API keys, credentials). Shows names and scopes
 
 **Parameters:** None
 
-**Returns:** Array of secret reference names available to the current user.
+**Returns:** Array of reference records with `name`, `scope`, `source_kind`, `available` and `reason`.
 
 **When to use:** When the user wants to configure a plugin that requires credentials (LLM API keys, database passwords, Azure credentials). Check what's available before asking the user to provide secrets.
 
@@ -993,7 +993,7 @@ Delete a saved session. Its event history stays.
 
 ## Tool Result Format
 
-Every tool returns a `ToolResult`. For each model or MCP request, Composer
+The shared tools return a `ToolResult`. Standalone MCP session and export tools return their own responses. For each model or MCP request, Composer
 delivers hints as strings only when the request offers all the tools each hint
 requires. The audit row receives the redaction manifest's projection.
 The key vocabulary is one registry (`src/elspeth/web/composer/tool_result_envelope.py`)
@@ -1016,12 +1016,12 @@ twin all derive from, and this section is pinned to it by
   },
   "affected_nodes": ["classifier", "quality_gate"],
   "version": 3,
-  "applied_component": {"nodes": [{"id": "classifier", "node_type": "transform", "plugin": "llm_classifier", "input": "source"}]},
+  "applied_component": {"nodes": [{"id": "classifier", "node_type": "transform", "plugin": "llm", "input": "source"}]},
   "validation_delta": {"new_errors": [], "resolved_errors": [], "new_warnings": [], "resolved_warnings": []}
 }
 ```
 
-Always present:
+Standard fields:
 
 | Field | Description |
 |-------|-------------|
@@ -1069,10 +1069,10 @@ leave through `on_error`. Change the gate only if the request needs those rows.
 | Construct | Example |
 |-----------|---------|
 | Field access | `row['field']`, `row.get('field')` |
-| Built-in functions | `len()`, `abs()` |
-| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` |
+| Built-in functions | `len()`, `abs()`, `lower()`, `upper()`, `strip()`, `casefold()`, `starts_with()`, `word_count()`, `decimal_within()` |
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `is None`, `is not None` |
 | Boolean operators | `and`, `or`, `not` |
-| Arithmetic | `+`, `-`, `*`, `/`, `%` |
+| Arithmetic | `+`, `-`, `*`, `/`, `//`, `%` |
 | Membership | `in`, `not in` |
 | Literals | `True`, `False`, `None`, numbers, strings |
 | Ternary | `x if condition else y` |

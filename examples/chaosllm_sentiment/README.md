@@ -13,12 +13,14 @@ source ─(source_out)─> llm ─┬─(output)─> results.json
 
 ## Prerequisites
 
-Start the ChaosLLM server:
+For a manual run, set the fingerprint key in the pipeline terminal and start the server in a separate terminal. Skip both steps when using the convenience script.
 
 ```bash
 export ELSPETH_FINGERPRINT_KEY="$(
   .venv/bin/python -c 'import secrets; print(secrets.token_hex(32))'
 )"
+
+# In the server terminal
 chaosllm serve --port 8199 --config examples/chaosllm_sentiment/chaos_config.yaml --workers=1
 ```
 
@@ -40,7 +42,7 @@ elspeth run --settings examples/chaosllm_sentiment/settings.yaml --execute
 ## Output
 
 - `output/results.json` — Enriched rows with sentiment classification (JSONL format)
-- `output/quarantined.json` — Rows that failed after all retry attempts
+- `output/quarantined.json` — Rows with non-retryable errors or exhausted retries
 
 Fault injection is stochastic. A retry-exhausted row is routed to
 `quarantined.json` and makes the run `PARTIAL` with process exit 1; a run in

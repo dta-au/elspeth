@@ -7,8 +7,13 @@ It can also POST a JSON object, URL-encoded form, or multipart form from each ro
 
 ```yaml
 transforms:
-  - plugin: web_scrape
+  - name: fetch_page
+    plugin: web_scrape
+    input: source_out
+    on_success: output
+    on_error: discard
     options:
+      schema: {mode: observed}
       url_field: url
       content_field: page_content
       fingerprint_field: page_fingerprint
@@ -74,7 +79,11 @@ query parameter to a row field with `query_fields`:
 
 ```yaml
 transforms:
-  - plugin: web_scrape
+  - name: fetch_page
+    plugin: web_scrape
+    input: source_out
+    on_success: output
+    on_error: discard
     options:
       url: https://abr.business.gov.au/Search/ResultsActive
       query_fields: {SearchText: search_text}
@@ -134,7 +143,11 @@ row and name its field explicitly:
 
 ```yaml
 transforms:
-  - plugin: web_scrape
+  - name: fetch_page
+    plugin: web_scrape
+    input: source_out
+    on_success: output
+    on_error: discard
     options:
       url_field: endpoint_url
       method: POST
@@ -191,7 +204,11 @@ For an HTML form, set `method: POST`, a fixed `url` or a row `url_field`, and
 
 ```yaml
 transforms:
-  - plugin: web_scrape
+  - name: fetch_page
+    plugin: web_scrape
+    input: source_out
+    on_success: output
+    on_error: discard
     options:
       url: https://example.org/search
       method: POST
@@ -374,13 +391,14 @@ extraction). Other response headers are not covered: values such as `Date`,
 `format: text` defaults to `text_separator: " "`, which returns compact plain
 text — a single logical line.
 
-When a downstream `line_explode` transform consumes `web_scrape` output, the
+When a downstream `line_explode` transform consumes this single-line output, the
 composer's semantic validator emits a `semantic_contracts` violation with
 `requirement_code: line_explode.source_field.line_framed_text`. Composer agents
 should call
 
 ```text
 get_plugin_assistance(
+    plugin_type="transform",
     plugin_name="line_explode",
     issue_code="line_explode.source_field.line_framed_text",
 )
@@ -392,7 +410,7 @@ hardcodes the fix; the plugin owns it.
 
 ## Security
 
-- SSRF prevention (blocks private IPs, loopback, cloud metadata)
+- SSRF prevention (blocks private IPs, loopback, cloud metadata by default)
 - Configurable host policy via `http.allowed_hosts`
 - Optional exact destination and redirect policy via `http.allowed_origins`
 - Scheme whitelist (http/https only)

@@ -32,8 +32,9 @@ Choose one mode before doing anything:
   the existing service, and verify it.
 - **Stop/resume**: change desired count without deleting infrastructure.
 - **Bootstrap/destroy environment**: out of scope unless the user explicitly
-  asks. The tracked repository does not contain the Terraform package needed
-  to recreate the acceptance environment.
+  asks. The Terraform package is tracked in `deploy/aws-ecs/terraform/`.
+  For an upgrade to 0.8.21, preserve both databases and use the
+  [cold-install runbook](../../../docs/runbooks/aws-ecs-cold-install.md) with new stores.
 
 Do not merge branches merely to build or deploy. Build from the worktree and
 commit the user selected. AWS CLI login lives under `~/.aws`, so it is shared
@@ -164,7 +165,7 @@ image-only deploy. Register and restart if any of these change:
 - `ELSPETH_WEB__PLUGIN_PREFERENCES`
 - `ELSPETH_WEB__PLUGIN_CONTROL_MODES`
 - `ELSPETH_WEB__LLM_PROFILES`
-- `ELSPETH_WEB__TUTORIAL_LLM_PROFILE`
+- `ELSPETH_WEB__DEFAULT_LLM_PROFILE`
 - `ELSPETH_WEB__BEDROCK_GUARDRAIL_PROFILES`
 - `ELSPETH_WEB__BEDROCK_GUARDRAIL_DEFAULT_PROFILES`
 
@@ -209,7 +210,8 @@ At minimum:
 For AWS capability changes, also run the applicable in-task checks:
 
 - `verify-s3`
-- `verify-bedrock`
+- `verify-bedrock` (required for full acceptance, but exits 1 before the
+  model call in 0.8.21; stop before provisioning for full acceptance)
 - `verify-bedrock-guardrails`
 - `verify-operator-telemetry`
 
@@ -273,13 +275,8 @@ Discover-don't-remember still applies, but these are the traps that cost time.
   tracked document. The web container is `elspeth-web`, arch `X86_64`
   (linux/amd64). Model access varies by account: if the account lacks frontier
   Bedrock access, the composer runs on OpenRouter instead; `verify-s3` needs
-  `ELSPETH_TEST_S3_BUCKET` (absent → opt-in); `verify-bedrock` reads
-  `ELSPETH_BEDROCK_LIVE_TEST_MODEL`, and a Bedrock **Marketplace** model there
-  fails on *access*, not transport, when the account lacks the subscription
-  (doctor `bedrock_provider` still reports OK). For a temporary transport
-  verifier, point the one-shot verifier task at a model the account can call
-  (e.g. `apac.amazon.nova-micro-v1:0`); do not mistake that for the current
-  service configuration.
+  `ELSPETH_ACCEPTANCE_S3_BUCKET` and `ELSPETH_ACCEPTANCE_S3_PREFIX` in the
+  task. The host-side S3 tests use `ELSPETH_TEST_S3_BUCKET`.
 
 - **Bedrock `bedrock:InvokeModel` is RESOURCE-scoped on the task role**
   (`…-task-role`, inline policy `…-task-policy`). It grants InvokeModel only on:
@@ -301,26 +298,12 @@ Discover-don't-remember still applies, but these are the traps that cost time.
   injects it as `ELSPETH_WEB__SESSION_DB_URL`/`LANDSCAPE_URL` via
   `<runtime-arn>:session_url::`); `…-database-schema` — **owns all tables**, used
   for DDL/init; `…-database-bootstrap` — master. Two Postgres DBs: `elspeth_session`
-  (17 tables), `elspeth_landscape` (40 tables).
+  and `elspeth_landscape` (57 tables each in 0.8.21).
 
-- **STALE normally blocks automatic deployment.** For this disposable pre-1.0
-  acceptance install only, an explicit owner request to destroy and rebuild the
-  database activates the reset procedure below. That is a destructive reset,
-  not an automatic migration and not permission inferred from a `STALE` result.
-  `doctor --init-schema` connects as the **runtime** role,
-  which cannot reset a STALE schema (init only repairs `MISSING`; runtime owns no
-  objects and can't `DROP SCHEMA`). To reset: register a throwaway web-only
-  task-def with the DB-URL secrets repointed to the **`…-database-schema`** ARN
-  and `entryPoint:["python","-c"]`, then drop **all** `_schema`-owned public
-  objects filtered by `owner=current_user`, `CASCADE`, in order: tables →
-  **ROUTINES** → sequences → enum types → (mat)views. **Gotcha:** dropping tables
-  alone leaves the `elspeth_chat_messages_immutable_content` function →
-  `DuplicateFunction` on re-init — you MUST drop routines. Then run
-  `doctor --init-schema` **as `_schema`** (same repointed task-def) to rebuild at
-  the current epoch, and confirm with a read-only `doctor` **as runtime**
-  (schemas → `CURRENT`; default-priv grants flow to runtime automatically).
-  `run-task` cannot override `entryPoint` — a throwaway task-def is the only way
-  to run `python -c` DB surgery in-container.
+- **STALE blocks deployment.** Preserve existing stores. For a fresh
+  installation, provision the EFS directories, run `doctor aws-ecs --init-schema`
+  with schema-owner credentials for `MISSING` schemas, then run the read-only
+  `doctor aws-ecs` with runtime credentials.
 
 - **The cloudwatch-agent sidecar is fragile.** It is `essential:false`, pinned
   to an ECR digest the lifecycle policy (`Expire temporary acceptance images`,
@@ -360,6 +343,5 @@ Discover-don't-remember still applies, but these are the traps that cost time.
   acceptance, not the everyday redeploy command sheet.
 
 Before using the exhaustive runbook for a new environment, reconcile every
-hard-coded schema epoch with the live constants. It currently contains stale
-epoch prose/commands and is not safe to execute mechanically from top to
-bottom. The Terraform package it describes is not tracked in this repository.
+hard-coded schema epoch with the live constants. Only fresh Scenario A is
+supported. Scenario B is historical.

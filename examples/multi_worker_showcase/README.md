@@ -14,14 +14,14 @@ ELSPETH 0.6.0 ADR-030 ("One-Host WAL Pack") lets independent OS processes share
 a single in-flight run over one WAL SQLite audit DB. One process is the epoch-
 fenced **leader** (ingests rows, owns barriers, writes sinks, finalises the run);
 the others are **followers** (claim READY token work items from the queue, run
-the transform, mark dispositions — never write sinks). All coordination state
-lives in the DB; followers discover the live `run_id` by reading the `runs` table
-and are admitted if they present an identical `config_hash` (same `settings.yaml`).
+the transform, mark dispositions — never write sinks). The run coordination state
+lives in the DB. The demonstration barrier also uses local files. The launcher reads the live `run_id` from `runs` and passes it to
+followers. Admission requires an identical `config_hash` and a compatible graph and implementation.
 
 ### Pipeline DAG
 
 ```
-input.jsonl (10 batches × 20 texts)
+input/input.jsonl (10 batches × 20 texts)
   └─> json_explode ─> demonstration_start_barrier ─> 200 child items ─> (llm: sentiment)
                                                 ├─> output/results.json
                                                 └─> output/quarantined.json
@@ -54,10 +54,10 @@ The script:
 1. Generates a process-scoped audit fingerprint key when the operator has not
    already configured one, then starts ChaosLLM (`--workers 1`) on port 8199.
 2. Backgrounds the **leader** through the example entrypoint, which registers the demonstration transform and invokes the ordinary CLI.
-3. Polls the audit DB (read-only) until the run is `RUNNING` with ≥1 claimed
+3. Polls the audit DB (read-only) for a `RUNNING` run with ≥1 leased
    work item, then launches `WORKERS` **followers** with
-   `start_barrier.py join "$RUN_ID" --settings "$PIPELINE_CONFIG"` (no `--execute` —
-   `join` executes unconditionally; `--execute` is only a flag on `elspeth run`).
+   `examples/multi_worker/start_barrier.py join "$RUN_ID" --settings "$PIPELINE_CONFIG"` (no `--execute` —
+   `join` executes unconditionally).
 4. Tails live `token_work_items` status counts every ~2s while the leader runs.
 5. Reaps all PIDs, renders an ASCII stats card, and asserts that every process
    exited cleanly and at least two workers processed outcomes.
@@ -81,9 +81,9 @@ The example's start barrier makes the worker-sharing demonstration deterministic
 
 | Code | Meaning |
 |------|---------|
-| `0`  | Clean departure — the follower left after the run reached a terminal status. This does not mean the run succeeded: the departure message names the status (`run ended with status failed`, for example) |
-| `1`  | JoinRefusedError — admission refused (config-hash mismatch, no live leader, or run not RUNNING) |
-| `2`  | FollowerSeatDeadError — no live leader while the run is still running; run `elspeth resume <run_id>` |
+| `0`  | Clean departure — the follower left after the run reached a terminal status or its record disappeared. This does not mean the run succeeded: the departure message names the status (`run ended with status failed`, for example) |
+| `1`  | Setup error or admission refusal, including `JoinRefusedError` for a config-hash mismatch |
+| `2`  | FollowerSeatDeadError — no live leader while the run is still running — follow the CLI recovery message |
 | `3`  | SIGINT / RunWorkerEvictedError |
 | `4`  | Framework / Tier-1 error |
 
@@ -99,7 +99,7 @@ server on exit. Any non-zero leader or follower exit fails the launcher.
 ## Output
 
 - `output/results.json` — JSONL of successfully processed rows (sentiment analysis)
-- `output/quarantined.json` — JSONL of rows that exhausted retries
+- `output/quarantined.json` — JSONL of rows with non-retryable errors or exhausted retries
 
 Both files plus the audit DB are git-ignored (`examples/**/output/*` +
 `examples/**/runs/*`).

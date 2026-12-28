@@ -13,12 +13,14 @@ source ─(source_out)─> llm ─┬─(output)─> results.csv
 
 ## Prerequisites
 
-Start the ChaosLLM server:
+For a manual run, start the ChaosLLM server in a separate terminal. Set the fingerprint key in the pipeline terminal. The convenience script handles both steps itself.
 
 ```bash
 export ELSPETH_FINGERPRINT_KEY="$(
   .venv/bin/python -c 'import secrets; print(secrets.token_hex(32))'
 )"
+
+# In the server terminal
 chaosllm serve --port 8199 --config examples/chaosllm_endurance/chaos_config.yaml --workers=1
 ```
 
@@ -35,7 +37,8 @@ process-scoped value automatically. Manual runs need the export above.
 # Bounded dogfood smoke: 20 rows = 200 mock LLM calls
 CHAOSLLM_ENDURANCE_ROWS=20 ./examples/chaosllm_endurance/run.sh
 
-# Or manually
+# Or manually, after generating the input
+.venv/bin/python -m scripts.generate_test_data multi --rows 10000 --case-studies 2 --fields-per-cs 3 --output examples/chaosllm_endurance/input.csv --seed 42
 elspeth run --settings examples/chaosllm_endurance/settings.yaml --execute
 ```
 
@@ -57,12 +60,12 @@ or quarantine sink with the failure reasons retained in Landscape.
 ## Output
 
 - `output/results.csv` — Scored assessments with per-criterion scores and rationales
-- `output/quarantined.json` — Rows that failed after all retry attempts
+- `output/quarantined.json` — Rows with non-retryable errors or exhausted retries
 
 ## Key Concepts
 
 - **Multi-query transform**: Each input row generates multiple LLM calls (2 case studies x 5 criteria = 10 calls per row)
 - **Pooled execution**: `pool_size: 30` for concurrent LLM calls within batches
-- **Retry resilience**: 5 attempts with exponential backoff (0.5s initial, 10s max, base 2.0)
-- **Template-driven prompts**: Jinja2 templates with `row.input_1`, `row.criterion.name`, etc.
+- **Retry resilience**: The engine allows 5 attempts with exponential backoff (0.5s initial, 10s max, base 2.0). The pool retries individual queries with adaptive backoff
+- **Template-driven prompts**: Jinja2 templates with `row.input_1`, `row.input_2`, etc.
 - **Structured output mapping**: LLM JSON responses mapped to typed columns (`score` as integer, `rationale` as string)

@@ -21,8 +21,8 @@ FROM runs
 WHERE run_id = :run_id;
 ```
 
-Only enforce terminal-outcome completeness after the run is no longer actively
-processing.
+Check final outcomes once the run cannot resume. Undecided tokens in a
+non-resumable failed or interrupted run have an `abandoned` record.
 
 ## Step 2: Classify By Pair
 
@@ -38,7 +38,7 @@ ORDER BY completed, outcome, path;
 
 Classify the gap as:
 
-- missing completed outcome
+- missing decision or abandonment record
 - duplicate completed outcome
 - illegal `(outcome, path, completed)` pair
 - missing required discriminator field
