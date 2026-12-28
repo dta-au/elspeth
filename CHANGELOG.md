@@ -1026,6 +1026,12 @@ requested output to stdout. Read stderr by line. JSON log records have
   would lose every row, it blocks the pipeline only when it can show that
   no source can deliver a row. Correct the header or schema, or send
   rejected rows to a named output for inspection.
+- An outage of a model service can cost rows or end a resume. A row is not
+  tried again when an Azure endpoint cannot be reached, or when the gateway
+  returns 502 or 503 without its own error format. A resume first tests each
+  model step and fails if the service stays away for all configured
+  attempts. Send failed rows to a named output, and resume again once the
+  service answers.
 
 ### Dependencies and tools
 
