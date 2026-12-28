@@ -1081,6 +1081,8 @@ class AuditedCallModeSession:
                 f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions, "
                 f"{pending_preflights} unsettled managed-identity preflights"
             )
+        if self._mode is RunMode.VERIFY:
+            self._factory.query.verify_deterministic_results(source_run_id=self._source_run_id, current_run_id=self._current_run_id)
         if self._row_mismatches:
             raise VerificationMismatchError(
                 f"Verify row outcomes differ from the source run: {len(self._row_mismatches)} rows, "

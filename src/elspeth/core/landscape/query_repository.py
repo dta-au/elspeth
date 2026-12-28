@@ -61,6 +61,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.landscape.step_verification import assert_deterministic_results
 from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.row_references import require_direct_on
@@ -128,6 +129,11 @@ class QueryRepository:
         self._token_outcome_loader = token_outcome_loader
         self._scheduler_event_loader = scheduler_event_loader or SchedulerEventLoader()
         self._payload_store = payload_store
+
+    def verify_deterministic_results(self, *, source_run_id: str, current_run_id: str) -> None:
+        """Compare the two runs on a single read snapshot after the last drain."""
+        with self._ops.read_snapshot() as snapshot:
+            assert_deterministic_results(snapshot, source_run_id, current_run_id)
 
     def get_rows(self, run_id: str) -> list[Row]:
         """Get all rows for a run.

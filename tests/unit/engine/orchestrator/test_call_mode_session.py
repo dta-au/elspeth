@@ -8,17 +8,161 @@ from unittest.mock import Mock
 
 import pytest
 
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, LLMCallError
 from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.enums import CallStatus, CallType, Determinism, NodeStateStatus, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, VerificationMismatchError
 from elspeth.contracts.row_data import CallDataResult, CallDataState
+from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession, _verification_response
+from tests.fixtures.landscape import make_recorder_with_run, register_test_node
 
 _CURRENT_TOKEN = CoordinationToken(run_id="current", worker_id="worker:current:test", leader_epoch=1)
+
+
+@pytest.mark.parametrize("answer", [2, 1], ids=["different", "equal"])
+def test_verify_call_free_deterministic_result(answer: int) -> None:
+    db = LandscapeDB.in_memory()
+    try:
+        hashes = []
+        for run_id, value in (("source", 1), ("current", answer)):
+            run = make_recorder_with_run(db=db, run_id=run_id, source_node_id="input")
+            node = register_test_node(run.data_flow, run_id, "calculate")
+            _, token = run.data_flow.create_row_with_token(
+                "input", 0, {"x": 1}, source_row_index=0, ingest_sequence=0, coordination_token=run.coordination_token
+            )
+            member = run.coordination_token.membership
+            state = run.execution.begin_node_state(token.token_id, node, 1, {"x": 1}, member_token=member)
+            completed = run.execution.complete_node_state(
+                state.state_id, NodeStateStatus.COMPLETED, output_data={"answer": value}, duration_ms=1.0, member_token=member
+            )
+            hashes.append(completed.output_hash)
+        assert (hashes[0] == hashes[1]) == (answer == 1)
+        session = AuditedCallModeSession(
+            run.factory, current_run_id="current", source_run_id="source", mode=RunMode.VERIFY, coordination_token=run.coordination_token
+        )
+        if answer == 1:
+            session.assert_complete()
+        else:
+            with pytest.raises(VerificationMismatchError, match=r"1 difference.*calculate.*row 0"):
+                session.assert_complete()
+    finally:
+        db.close()
+
+
+def _verify_pair(db: LandscapeDB, *, mode: RunMode = RunMode.VERIFY) -> AuditedCallModeSession:
+    from tests.fixtures.landscape import leader_token_for, make_factory
+
+    return AuditedCallModeSession(
+        make_factory(db), current_run_id="current", source_run_id="source", mode=mode, coordination_token=leader_token_for(db, "current")
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "differences"),
+    [
+        ("expand-order", 1),
+        ("expand-count", 1),
+        ("batch-order", 1),
+        ("batch-count", 1),
+        ("skipped", 1),
+        ("extra", 1),
+        ("failed", 1),
+        ("retry", 2),
+        ("same-retry", 0),
+        ("resumed", 0),
+        ("resumed-change", 1),
+        ("diverted", 1),
+        ("replay", 0),
+        ("external", 0),
+    ],
+)
+def test_verify_step_evidence(case: str, differences: int) -> None:
+    with LandscapeDB.in_memory() as db:
+        for run_id in ("source", "current"):
+            current = run_id == "current"
+            run = make_recorder_with_run(db=db, run_id=run_id, source_node_id="input")
+            node_type = NodeType.AGGREGATION if case.startswith("batch") else NodeType.TRANSFORM
+            run.data_flow.register_node(
+                coordination_token=run.coordination_token,
+                plugin_name="probe",
+                node_type=node_type,
+                plugin_version="1.0",
+                config={},
+                node_id="probe",
+                schema_config=SchemaConfig.from_dict({"mode": "observed"}),
+                determinism=Determinism.EXTERNAL_CALL if case == "external" else Determinism.DETERMINISTIC,
+            )
+            _, token = run.data_flow.create_row_with_token(
+                "input", 0, {"x": 1}, source_row_index=0, ingest_sequence=0, coordination_token=run.coordination_token
+            )
+            if case == ("skipped" if current else "extra"):
+                continue
+            claim = 0
+            if case.startswith("resumed") and not current:
+                run.execution.record_completed_node_state(
+                    token.token_id, "probe", 1, {}, {"lost": True}, 1.0, coordination_token=run.coordination_token
+                )
+                claim = 3
+            retry = case == "same-retry" or (case == "retry" and not current)
+            if retry or (case in ("failed", "diverted") and current):
+                member = run.coordination_token.membership
+                state = run.execution.begin_node_state(token.token_id, "probe", 1, {}, member_token=member)
+                run.execution.complete_node_state(
+                    state.state_id,
+                    NodeStateStatus.FAILED,
+                    duration_ms=1.0,
+                    error={"reason": "bad_row"},
+                    output_data={"diverted_to": "errors"} if case == "diverted" else None,
+                    member_token=member,
+                )
+                if not retry:
+                    continue
+            output = [{"item": 1}, {"item": 2}]
+            if current:
+                if case.endswith("count"):
+                    output.pop()
+                elif case.endswith("order") or case in ("external", "replay", "resumed-change"):
+                    output.reverse()
+            run.execution.record_completed_node_state(
+                token.token_id,
+                "probe",
+                1,
+                {},
+                output,
+                1.0,
+                coordination_token=run.coordination_token,
+                attempt=NodeAttempt(claim + int(retry), claim),
+            )
+        session = _verify_pair(db, mode=RunMode.REPLAY if case == "replay" else RunMode.VERIFY)
+        if differences:
+            with pytest.raises(VerificationMismatchError, match=rf"{differences} difference.*probe.*row 0"):
+                session.assert_complete()
+        else:
+            session.assert_complete()
+
+
+def test_verify_reports_first_in_ingest_then_step_order_and_counts_all() -> None:
+    with LandscapeDB.in_memory() as db:
+        for run_id in ("source", "current"):
+            run = make_recorder_with_run(db=db, run_id=run_id, source_node_id="input")
+            for node in ("a", "z"):
+                register_test_node(run.data_flow, run_id, node)
+            for index in (1, 0):
+                _, token = run.data_flow.create_row_with_token(
+                    "input", index, {}, source_row_index=index, ingest_sequence=index, coordination_token=run.coordination_token
+                )
+                for step, node in ((2, "a"), (1, "z")):
+                    run.execution.record_completed_node_state(
+                        token.token_id, node, step, {}, {"answer": run_id}, 1.0, coordination_token=run.coordination_token
+                    )
+        with pytest.raises(VerificationMismatchError, match=r"4 differences.*step 1 .*z.*row 0"):
+            _verify_pair(db).assert_complete()
 
 
 def _factory() -> tuple[Mock, SimpleNamespace]:
