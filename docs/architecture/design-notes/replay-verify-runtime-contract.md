@@ -123,10 +123,6 @@ give the row another content; the limit then applies as in a live run. A templat
 keeps its limits in each mode: if its worker is too slow or is lost now, and was
 not in the source run, the run stops.
 
-The run writes each call together with the publication of its payloads. Before
-the first row, replay and verify check that each published call is still
-recorded, so that a missing last call cannot look like the end of the row.
-
 Verify makes its live call only after explicit mode admission, records the
 actual result, compares it with the corresponding source call, and durably
 records match, mismatch, missing-recording, or unverifiable evidence. A
