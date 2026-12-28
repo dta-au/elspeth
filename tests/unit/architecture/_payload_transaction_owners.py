@@ -42,14 +42,17 @@ _OPERATIONS: dict[str, tuple[str, ...]] = {
 }
 _INDEPENDENT = {
     "store.LedgerStore.register.save": (_USE,),
+    "store.LedgerStore.record_file_failure.save": (),
     "rejections._save_refusals.save": (),
     "grants.ShareGrants.create": (_USE,),
     "grants.ShareGrants.close": (),
     "grants.ShareGrants._decide_import": (_USE,),
 }
-_WRITERS = {_USE, _INHERIT, *_INDEPENDENT} - {"store.LedgerStore.register.save"}
+# Both store callbacks forward the fenced connection to the table's existing writer.
+_WRITERS = {_USE, _INHERIT, *_INDEPENDENT} - {"store.LedgerStore.register.save", "store.LedgerStore.record_file_failure.save"}
 _CALLBACKS = {
     "store.LedgerStore.register": "self.settle(save, confirmed, members=len(facts))",
+    "store.LedgerStore.record_file_failure": "self.settle(save, confirmed)",
     "rejections._save_refusals": "ledger.settle(save, saved)",
 }
 _READERS = {
@@ -67,6 +70,7 @@ _SHAPES = {
     "store.LedgerStore._locked_worker_run": "b7ed084887d232026b14c2e9",
     "store.LedgerStore._current_query": "c325091b8483e2ceedc692bc",
     "store.LedgerStore.register": "bebd4b34eafaf9cb603cf911",
+    "store.LedgerStore.record_file_failure": "83624e19dce4d3a795991999",
     "rejections._save_refusals": "bf8d2599fc1b038ae86f62e2",
     "store.LedgerStore.settle": "7e7924a1ba48f2a2c64511cf",
     "grants.ShareGrants._decide_import": "9207dc5149102f6440f33c41",
@@ -154,6 +158,8 @@ _FACTORIES = {
     "recorded_on": _PREFIX + "uses.recorded_on",
     "fenced_member_transaction": _BUSINESS + "run_coordination_repository.fenced_member_transaction",
     "read_landscape_decision_time": _BUSINESS + "database_clock.read_landscape_decision_time",
+    "record_coordination_event": _BUSINESS + "run_coordination_repository.record_coordination_event",
+    "payload_event_id": _BUSINESS + "run_coordination_repository.payload_event_id",
     "verify_membership_fence": _BUSINESS + "run_coordination_repository.verify_membership_fence",
     "verify_and_extend_leader_fence": _BUSINESS + "run_coordination_repository.verify_and_extend_leader_fence",
     "require_no_active_transaction": _BUSINESS + "transaction_ownership.require_no_active_transaction",

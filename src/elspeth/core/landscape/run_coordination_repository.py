@@ -55,6 +55,7 @@ admit_follower              slice 5: ``elspeth join`` atomic admission (§B.1 st
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import socket
@@ -93,7 +94,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.core.canonical import canonical_json
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.database import (
     WRITE_INTENT_OPTION,
     SQLiteBeginBusy,
@@ -134,6 +135,7 @@ __all__ = [
     "RunCoordinationRepository",
     "fenced_leader_transaction",
     "fenced_member_transaction",
+    "payload_event_id",
     "record_coordination_event",
     "record_refused_call",
     "verify_and_extend_leader_fence",
@@ -291,6 +293,11 @@ def record_coordination_event(
     )
 
 
+def payload_event_id(run_id: str, event_type: str, digest: str) -> str:
+    """Keep the first reader's evidence across retries and changes of worker."""
+    return stable_hash((run_id, event_type, digest))
+
+
 def _coordination_event_id(
     *,
     run_id: str,
@@ -301,6 +308,8 @@ def _coordination_event_id(
     context_json: str,
 ) -> str:
     """The ledger row's ``event_id``: ``sha256(canonical_json(identity))``, one recipe for every writer."""
+    if event_type in ("payload_missing", "payload_damaged"):
+        return payload_event_id(run_id, event_type, json.loads(context_json)["digest"])
     identity = canonical_json(
         {
             "context_json": context_json,

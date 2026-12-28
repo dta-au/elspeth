@@ -528,7 +528,7 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        stopped before the end of its input, and cut_short_error_id names
 #        the validation error that says why. The state ``loaded``, which no
 #        path wrote, is gone. An earlier store says ``exhausted`` for both.
-#   57 → Immutable payload uses and row refusals. Requires newly paired stores.
+#   57 → Immutable payload uses, row refusals and missing or damaged file events. Requires newly paired stores.
 SQLITE_SCHEMA_EPOCH = 57
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -1890,7 +1890,7 @@ run_coordination_events_table = Table(
     CheckConstraint(
         "event_type IN ('worker_register', 'worker_depart', 'worker_evict', 'worker_stalled', "
         "'leader_acquire', 'leader_release', 'leadership_lost', "
-        "'fence_refusal', 'heartbeat_degraded', 'finalize', 'resume_refused')",
+        "'fence_refusal', 'heartbeat_degraded', 'finalize', 'resume_refused', 'payload_missing', 'payload_damaged')",
         name="ck_run_coordination_events_event_type",
     ),
     # Mandatory: without the table kwarg, SQLAlchemy emits a bare INTEGER

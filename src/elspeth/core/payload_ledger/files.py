@@ -44,6 +44,7 @@ class PayloadUnavailableError(PayloadLedgerError):
     """An operational failure or temporary visibility delay."""
 
     def __init__(self, message: str, *, unseen_digest: str | None = None) -> None:
+        self.file_failure: str | None = None
         self.unseen_digest = unseen_digest
         super().__init__(message)
 
@@ -97,14 +98,14 @@ def _open_entry(parent_fd: int, name: str, *, directory: bool = False) -> int:
         return os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO):
-            raise IntegrityError("Unexpected payload entry type") from exc
+            raise IntegrityError("Unexpected payload entry type", file_failure=None if directory else "damaged") from exc
         raise
 
 
 def _regular_file(fd: int, *, canonical: bool = False) -> os.stat_result:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-        raise IntegrityError("Expected a single regular payload file")
+        raise IntegrityError("Expected a single regular payload file", file_failure="damaged")
     if info.st_nlink == 0 and not canonical:
         raise PayloadUnavailableError("Payload entry was replaced during open")
     # A canonical descriptor can lose its name between open and fstat.
@@ -124,11 +125,11 @@ def _still_verified(parent: int, name: str, verified: os.stat_result) -> bool:
     """
     current = os.stat(name, dir_fd=parent, follow_symlinks=False)
     if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
-        raise IntegrityError("Payload file type changed during verification")
+        raise IntegrityError("Payload file type changed during verification", file_failure="damaged")
     if not os.path.samestat(verified, current):
         return False
     if verified.st_nlink != 1:
-        raise IntegrityError("Payload link changed during verification")
+        raise IntegrityError("Payload link changed during verification", file_failure="damaged")
     return (verified.st_size, verified.st_mtime_ns, verified.st_ctime_ns) == (current.st_size, current.st_mtime_ns, current.st_ctime_ns)
 
 
@@ -152,7 +153,7 @@ def _verify_bytes(fd: int, sha256: str, *, collect: bool = False, max_bytes: int
                 return None
         digest.update(chunk)
     if digest.hexdigest() != sha256:
-        raise IntegrityError("Payload file differs from the acquired digest")
+        raise IntegrityError("Payload file differs from the acquired digest", file_failure="damaged")
     return bytes(payload) if collect else None
 
 
@@ -267,9 +268,12 @@ def read(binding: PayloadBinding, key: str, *, policy: ReopenPolicy, max_bytes: 
         try:
             return _canonical(root_fd, key, _ReopenBudget(policy), collect=collect, max_bytes=max_bytes)
         except _LookupMiss as exc:
+            failure = "missing" if isinstance(exc.__cause__, FileNotFoundError) and exc.__cause__.filename in (key[:2], key) else None
             if exc.kind is MissKind.MISSING:
-                raise MissingPayloadError("Registered payload absent from the local store") from exc
-            raise PayloadUnavailableError(PayloadNotYetVisibleError.message, unseen_digest=key) from exc
+                raise MissingPayloadError("Registered payload absent from the local store", file_failure=failure) from exc
+            error = PayloadUnavailableError(PayloadNotYetVisibleError.message, unseen_digest=key)
+            error.file_failure = failure
+            raise error from exc
 
 
 def install(binding: PayloadBinding, key: str, content: bytes, *, policy: ReopenPolicy) -> None:

@@ -139,6 +139,9 @@ time to expand storage.
 **Never delete individual files by hand.** Runs can share the same file.
 A recorded hash cannot restore its contents. Keep the folder with its
 database in a [matched backup](backup-and-recovery.md).
+If an active run finds a registered file missing after retries or damaged,
+look in `run_coordination_events` for one `payload_missing` or
+`payload_damaged` entry per run, digest and failure kind.
 
 ### Enroll before first use
 

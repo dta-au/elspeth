@@ -24,9 +24,15 @@ from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.fenced_proofs import proofs_on
 from elspeth.core.landscape.journal import defer_journal_delivery
-from elspeth.core.landscape.run_coordination_repository import verify_and_extend_leader_fence, verify_membership_fence
+from elspeth.core.landscape.run_coordination_repository import (
+    payload_event_id,
+    record_coordination_event,
+    verify_and_extend_leader_fence,
+    verify_membership_fence,
+)
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
 from elspeth.core.landscape.schema import (
     SQLITE_SCHEMA_EPOCH,
@@ -38,6 +44,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.landscape.schema import operations_table as operations
 from elspeth.core.landscape.schema import run_attributions_table as attributions
+from elspeth.core.landscape.schema import run_coordination_events_table as events
 from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
@@ -258,6 +265,32 @@ class LedgerStore:
             return recorded_on(conn, facts) == set(facts)
 
         self.settle(save, confirmed, members=len(facts))
+
+    def record_file_failure(self, key: str, kind: str, step: str | None) -> None:
+        auth, event_type = self.authority, f"payload_{kind}"
+        query = select(events.c.event_id).where(events.c.event_id == payload_event_id(auth.run_id, event_type, key))
+        context = {"digest": key, "kind": kind}
+        if step is not None:
+            context["step"] = step
+        if auth.item is not None:
+            context["work_item_id"] = auth.item.work_item_id
+
+        def save(conn: Connection) -> None:
+            if conn.scalar(query) is None:
+                record_coordination_event(
+                    conn,
+                    run_id=auth.run_id,
+                    event_type=event_type,
+                    worker_id=auth.worker_id,
+                    leader_epoch=auth.token.leader_epoch if auth.token is not None else None,
+                    recorded_at=read_landscape_decision_time(conn),
+                    context=context,
+                )
+
+        def confirmed(conn: Connection, _done: None) -> bool:
+            return conn.scalar(query) is not None
+
+        self.settle(save, confirmed)
 
     def settle[T](self, save: Callable[[Connection], T], confirmed: Callable[[Connection, T], bool], *, members: int = 0) -> None:
         """Commit one independent decision, fencing every attempt before its first write."""

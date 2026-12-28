@@ -244,6 +244,8 @@ result or unknown route now affects that row. For example, a gate with
   shared storage retries can fail one row. A missing file for `blob_rows`
   stops the run before the first row. Restore access and start again.
   Missing local files or damaged registered content can stop the run.
+  Each run now records `payload_missing` or `payload_damaged` in the audit
+  trail once per registered file and failure kind, even across retries and resumes.
 
 #### Services and retries
 

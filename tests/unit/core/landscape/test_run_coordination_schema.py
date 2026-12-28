@@ -205,10 +205,12 @@ class TestRunCoordinationEvents:
             "heartbeat_degraded",
             "finalize",
             "resume_refused",
+            "payload_missing",
+            "payload_damaged",
         ],
     )
     def test_every_event_type_is_accepted(self, engine: Engine, event_type: str) -> None:
-        """All design-§A.2 event types — including the slice-4 producers — and epoch 48's resume_refused pass the CHECK."""
+        """The CHECK accepts each coordination event through epoch 57."""
         self._insert_event(engine, event_id=f"ev-{event_type}", event_type=event_type)
 
     def test_unknown_event_type_is_rejected(self, engine: Engine) -> None:

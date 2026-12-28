@@ -85,7 +85,7 @@ def prepare_field(
     """Read from the configured destination or consume its verified same-root bytes."""
     if ref is None:
         return None
-    from elspeth.core.payload_ledger.files import PayloadUnavailableError, read
+    from elspeth.core.payload_ledger.files import PayloadUnavailableError
 
     try:
         if supplied is not None:
@@ -95,7 +95,7 @@ def prepare_field(
         elif source is not None:
             # The call writer has checked the exact refs under the current
             # policy. The new owner sites commit only after this copy.
-            content = read(source.binding, ref, policy=source.policy.reopen_policy, max_bytes=max_bytes)
+            content = source._read_file(ref, max_bytes)
         else:
             content = reader.retrieve_bounded(ref, max_bytes=max_bytes)
         if content is None:

@@ -1,5 +1,6 @@
 """Payload cut regressions across real owner transactions and filesystem reads."""
 
+import json
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -19,6 +20,7 @@ from elspeth.contracts.enums import RunMode, RunStatus, TerminalOutcome, Termina
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.scheduler import SourceIngestSpec
 from elspeth.contracts.schema import SchemaConfig
@@ -32,8 +34,10 @@ from elspeth.core.landscape.execution.result_payloads import prepare_aggregation
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import payload_refusals_table, payload_uses_table, token_work_items_table
+from elspeth.core.landscape.schema import run_coordination_events_table as events
+from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.member import for_member
+from elspeth.core.payload_ledger.member import for_claim, for_member
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.uses import PayloadUse, recorded_on, sites_on, write_uses_on
@@ -439,6 +443,136 @@ def test_receipts_mutex_never_spans_registration_or_eligibility_sql(db: Landscap
     assert observed and not any(observed)
 
 
+def _file_events(db: LandscapeDB) -> list[tuple[str, str, str, int | None, str]]:
+    e = events.c
+    with db.read_only_connection() as conn:
+        query = select(e.run_id, e.event_type, e.worker_id, e.leader_epoch, e.context_json).where(e.event_type.startswith("payload_"))
+        return list(conn.execute(query.order_by(e.seq)).tuples())
+
+
+@pytest.mark.parametrize("reader", ["leader", "claim", "replay"])
+@pytest.mark.parametrize("kind", ["missing", "damaged"])
+def test_file_event_survives_retries_and_resume(db: LandscapeDB, tmp_path: Path, reader: str, kind: str) -> None:
+    from elspeth.contracts.errors import RunLeadershipLostError
+    from tests.fixtures.landscape import expire_leader_seat
+
+    run = _start(db, tmp_path)
+    key = run.store(_BLOB)
+    if reader == "replay":
+        _finish(run)
+        run = _start(db, tmp_path, "child", parent=run.run_id)
+    leader = run.authority.token
+    assert leader
+    context = {"digest": key, "kind": kind}
+    if reader == "claim":
+        item_id = _enqueue(run, 0, key)
+        scheduler = RecorderFactory(db, payload_store=run).scheduler
+        item = scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60)
+        assert item and item.work_item_id == item_id
+        port = PluginPayloadStore(for_claim(run, member_token=leader.membership, work_item=item))
+        row_id = item.row_id
+        context.update(step="read", work_item_id=item_id)
+    path = run.binding.root / key[:2] / key
+    if kind == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"changed")
+    error = files.MissingPayloadError if kind == "missing" else PayloadIntegrityError
+    for _ in range(2):
+        with pytest.raises(error) as caught:
+            if reader == "claim":
+                with port.reading_rows((row_id,), node_id="read"):
+                    port.retrieve(key)
+            elif reader == "replay":
+                with run.reading_page([key]):
+                    run.retrieve(key)
+            else:
+                run.retrieve(key)
+        assert type(caught.value) is error
+        ((owner, event_type, worker, epoch, encoded),) = _file_events(db)
+        assert (owner, event_type, worker) == (run.run_id, f"payload_{kind}", leader.worker_id)
+        assert epoch == (None if reader == "claim" else leader.leader_epoch)
+        assert json.loads(encoded) == context
+    with pytest.raises(RunLeadershipLostError) as stale, run.reading_page([key]):
+        expire_leader_seat(db, run.run_id)
+        next_leader = RecorderFactory(db, payload_store=run).run_coordination.acquire_run_leadership(
+            run_id=run.run_id, worker_id="next", entry_point="resume", window_seconds=60, payload_binding=run.binding
+        )
+        run.retrieve(key)
+    assert isinstance(stale.value.__cause__, error)
+    resumed = RunPayloadStore.resume(db, binding=run.binding, token=next_leader)
+    with pytest.raises(error):
+        resumed.verify([key])
+    assert _file_events(db) == [(owner, event_type, worker, epoch, encoded)]
+
+
+def test_file_event_only_after_exhausted_shared_lookup(db: LandscapeDB, tmp_path: Path) -> None:
+    from elspeth.contracts.errors import PayloadNotYetVisibleError
+    from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+    from tests.fixtures.payload_files import SHARED
+
+    run = _start(db, tmp_path, policy=RunPayloadPolicy(reopen_policy=SHARED))
+    key = run.store(_BLOB)
+    assert run.retrieve_bounded(key, max_bytes=1) is None
+    with pytest.raises(PayloadNotFoundError):
+        run.retrieve("f" * 64)
+    (run.binding.root / key[:2] / key).unlink()
+    with pytest.raises(files.MissingPayloadError):
+        DiagnosticPayloadStore(db, run.binding.root, run_id=run.run_id).retrieve(key)
+    with pytest.raises(files.MissingPayloadError):
+        PluginPayloadStore(_start(db, tmp_path, "borrower")).retrieve(key)
+    assert not _file_events(db)
+    with pytest.raises(PayloadNotYetVisibleError):
+        PluginPayloadStore(run).retrieve(key)
+    assert [row[1] for row in _file_events(db)] == ["payload_missing"]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_removed_shard_records_missing_file(db: LandscapeDB, tmp_path: Path, shared: bool) -> None:
+    from tests.fixtures.payload_files import LOCAL, SHARED
+
+    run = _start(db, tmp_path, policy=RunPayloadPolicy(reopen_policy=SHARED if shared else LOCAL))
+    key = run.store(_BLOB)
+    shard = run.binding.root / key[:2]
+    (shard / key).unlink()
+    shard.rmdir()
+    with pytest.raises(files.PayloadUnavailableError if shared else files.MissingPayloadError):
+        run.retrieve(key)
+    ((owner, event_type, _, _, encoded),) = _file_events(db)
+    assert (owner, event_type, json.loads(encoded)) == (run.run_id, "payload_missing", {"digest": key, "kind": "missing"})
+
+
+def test_file_event_each_kind_for_a_follower(db: LandscapeDB, tmp_path: Path) -> None:
+    from tests.fixtures.payload_members import _writers
+
+    run, follower, member = _writers(db, tmp_path)
+    key = run.store(_BLOB)
+    path = run.binding.root / key[:2] / key
+    path.unlink()
+    with pytest.raises(files.MissingPayloadError):
+        follower.verify([key])
+    path.mkdir()
+    with pytest.raises(PayloadIntegrityError):
+        follower.retrieve(key)
+    assert [row[1:4] for row in _file_events(db)] == [
+        ("payload_missing", member.worker_id, None),
+        ("payload_damaged", member.worker_id, None),
+    ]
+
+
+def test_file_event_failure_chains_the_read_error(db: LandscapeDB, tmp_path: Path) -> None:
+    run = _start(db, tmp_path)
+    key = run.store(_BLOB)
+    (run.binding.root / key[:2] / key).unlink()
+    with db.write_connection() as conn:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER reject_event BEFORE INSERT ON run_coordination_events BEGIN SELECT RAISE(ABORT, 'failed'); END"
+        )
+    with pytest.raises(IntegrityError, match="failed") as caught:
+        run.retrieve(key)
+    assert isinstance(caught.value.__cause__, files.MissingPayloadError)
+
+
 def test_plugin_read_sql_budget(db: LandscapeDB, tmp_path: Path) -> None:
     run = _start(db, tmp_path)
     key = run.store(_BLOB)
@@ -455,6 +589,7 @@ def test_plugin_read_sql_budget(db: LandscapeDB, tmp_path: Path) -> None:
     with _statements(db) as again:
         assert plugin.retrieve(other) == b"other"
     assert (len(declared), len(first), len(again)) == (9, 21, 8)
+    assert not _file_events(db)
 
 
 @pytest.mark.parametrize("count", [16, 64, 128, 256])

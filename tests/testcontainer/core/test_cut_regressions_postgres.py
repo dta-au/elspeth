@@ -15,7 +15,7 @@ from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.payload_postgres import postgres_url as postgres_url
 from tests.fixtures.run_payload_admission import completed_source, promoted, staged
 from tests.testcontainer.core.test_coordination_deadline_finalization_postgres import _wait_for_blocker
-from tests.unit.core.payload_ledger.test_cut_regressions import _enqueue, _start, _statements
+from tests.unit.core.payload_ledger.test_cut_regressions import _enqueue, _file_events, _start, _statements
 
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.hashing import stable_hash
@@ -25,11 +25,26 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
 from elspeth.core.landscape.schema import payload_namespaces_table, runs_table
+from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.core.payload_ledger.member import for_member
 from elspeth.core.payload_ledger.uses import PayloadUse, sites_on, write_uses_on
 
 ledger_db = payload_postgres.ledger_db
 pytestmark = pytest.mark.testcontainer
+
+
+def test_concurrent_file_reports_keep_one_event(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    run = _start(ledger_db, tmp_path)
+    leader = run.authority.token
+    assert leader
+    member = for_member(run, member_token=leader.membership)
+    key = run.store(b"registered")
+    (run.binding.root / key[:2] / key).unlink()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for result in (pool.submit(run.retrieve, key), pool.submit(member.retrieve, key)):
+            with pytest.raises(MissingPayloadError):
+                result.result(timeout=15)
+    assert [row[1] for row in _file_events(ledger_db)] == ["payload_missing"]
 
 
 def test_postgres_takeover_during_member_registration_has_no_lock_cycle(ledger_db: LandscapeDB, tmp_path: Path) -> None:

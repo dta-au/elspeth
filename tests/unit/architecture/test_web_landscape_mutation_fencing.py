@@ -1294,7 +1294,8 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de
 # to _insert_pin_on, _insert_headers_on, _insert_declarations_on and store_drafted_pin_on and one from
 # store_staged_rows_on arrive; two to renew_staging_on, issue_source_pin_on -> _issue and
 # _write_on -> _write_staged_on depart, and _publish_on -> _write_on moves back.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 182
+# LedgerStore.record_file_failure.save calls record_coordination_event on the ledger's fenced connection.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 183
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1345,7 +1346,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 182
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
 # Beside them, the two renamed callers of _insert_event_on in rejections: 9606d4e8… -> the value below.
 # Measured by the gate's scanner on the merged tree: 274 before and after.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "e86e371f553bc96dd3104d7559da7187b6bfe98cec7fa663fd259642bc376cf5"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "4e5a462c4702dc5407fa7d1c9d1473b5064c349d9b44c158d5bf96890b4541d1"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -19835,7 +19836,7 @@ _FINALIZATION_PAYLOAD_MODULES = {
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "4f8a2c8b1d2f68229c881ae045a939ad61dfe86a11ce1f578f19c02289ab60ed",
     f"{_PAYLOAD_LEDGER_PREFIX}inheritance.py": "04b7becd38f0e344dca2de104db79c8621a660975001c1acf8a8eaf59f4483f2",
     f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "b422dc5e78b8aacec406aa091694ab1e79adc304c4cd254ad8f5c2276ee73e4f",
-    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "2fb24f97bf9dc65c9e522acade90bf69b873a42f3daf90f8c9e3843f3cd97032",
+    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "1e48edec6cd10796046b41738ccce1f0c1ab962e9108fc028d3388b5c5b7d97a",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
 
@@ -24160,6 +24161,23 @@ def _transaction_order_violations(
         if caller_key not in index:
             return "is unresolved"
         coordination_path = "src/elspeth/core/landscape/run_coordination_repository.py"
+        if helper_key == (coordination_path, "record_coordination_event") and caller_key == (
+            _CURRENT_QUERY_PATH,
+            "LedgerStore.record_file_failure.save",
+        ):
+            # The ledger proof binds auth to self.authority and requires self._authorize(conn)
+            # before save(conn) in the reviewed settlement phase.
+            if caller_key not in ledger_writers:
+                return "lacks the proven ledger settlement fence"
+            caller, helper = index[caller_key], index[helper_key]
+            calls = helper_calls_in(caller, caller_key[0], helper_key)
+            if reason := call_site_violation(calls, transaction_scope=caller, caller=caller):
+                return reason
+            if not exact_connection_argument(calls[0], helper, "conn"):
+                return "does not forward the settlement connection"
+            if not run_subjects_bound(calls[0], helper, bound_to=lambda value: _dotted_name(value) == "auth.run_id"):
+                return "does not forward the authorized run"
+            return None
         if helper_key == (coordination_path, "_check_run_payloads"):
             # Only the four reviewed establishment bodies call this readback.
             # The closed recipes require existing=True and the original conn.

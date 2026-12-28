@@ -22,7 +22,9 @@ class IntegrityError(Exception):
     investigated - we never silently return corrupted data.
     """
 
-    pass
+    def __init__(self, *args: object, file_failure: str | None = None) -> None:
+        self.file_failure = file_failure
+        super().__init__(*args)
 
 
 class PayloadNotFoundError(Exception):

@@ -36,6 +36,7 @@ def test_ledger_ownership_covers_writers_and_relays_only(graph: _Graph) -> None:
     assert writers and writers <= proven, ledger_ownership_problems(units, dml)
     assert (_P + "row_references.py", "settle_on") in proven
     assert (_P + "store.py", "LedgerStore.register.save") in proven
+    assert (_P + "store.py", "LedgerStore.record_file_failure.save") in proven
     assert (_P + "store.py", "LedgerStore.settle") not in proven
     assert (_P + "grants.py", "ShareGrants._transaction") not in proven
     assert not proven & gate._PAYLOAD_PROVISIONING_WRITERS
@@ -47,6 +48,16 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
     assert before in original.source
     changed = gate._parse_source(path, original.source.replace(before, after, 1))
     return tuple(changed if u is original else u for u in units)
+
+
+def test_file_event_requires_authority_before_save(graph: _Graph) -> None:
+    units, dml = graph
+    changed = _change(units, _P + "store.py", "self._authorize(conn)\n            return save(conn)", "return save(conn)")
+    assert any("fence must precede the write" in issue for issue in ledger_ownership_problems(changed, dml))
+    violations = gate._transaction_order_violations(changed, dml)
+    assert any(
+        "record_coordination_event subordinate caller" in issue and "LedgerStore.record_file_failure.save" in issue for issue in violations
+    )
 
 
 @pytest.mark.parametrize(

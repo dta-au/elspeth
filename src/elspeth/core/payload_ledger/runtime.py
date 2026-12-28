@@ -303,7 +303,7 @@ class RunPayloadStore:
                 with self._receipts.lock:
                     self._receipts.supplied.add(key)
             else:
-                files.read(self.binding, key, policy=self.policy.reopen_policy, collect=False)
+                self._read_file(key, None, collect=False)
         return self._facts((), fresh.keys())
 
     def settle_staged(self) -> tuple[int, int]:
@@ -323,7 +323,7 @@ class RunPayloadStore:
         if outstanding:
             self._check(preparing=True)
             for key in sorted(outstanding):
-                files.read(self.binding, key, policy=self.policy.reopen_policy, collect=False)
+                self._read_file(key, None, collect=False)
             self._ledger.register(self._facts(missing, unsaved))
         with self._receipts.lock:
             self._receipts.supplied.difference_update(keys)
@@ -355,14 +355,27 @@ class RunPayloadStore:
         finally:
             self._page.reset(token)
 
+    def _read_file(self, key: str, max_bytes: int | None, *, collect: bool = True, step: str | None = None) -> bytes | None:
+        try:
+            return files.read(self.binding, key, policy=self.policy.reopen_policy, max_bytes=max_bytes, collect=collect)
+        except (IntegrityError, files.PayloadUnavailableError) as error:
+            if self.authority.active_run and error.file_failure is not None:
+                try:
+                    # Borrowed or staged content may not yet belong to this run.
+                    if not self._check((key,), owned=True, preparing=True)[0]:
+                        self._ledger.record_file_failure(key, error.file_failure, step)
+                except Exception as failure:
+                    raise failure from error
+            raise
+
     def _read(self, key: str, max_bytes: int | None, *, collect: bool = True) -> bytes | None:
         if key in self._page.get()[0]:
             require_no_active_transaction(self.db.engine)
-            return files.read(self.binding, key, policy=self.policy.reopen_policy, max_bytes=max_bytes, collect=collect)
+            return self._read_file(key, max_bytes, collect=collect)
         missing, _ = self._check((key,), owned=True)
         if missing:
             raise PayloadNotFoundError(key)
-        data = files.read(self.binding, key, policy=self.policy.reopen_policy, max_bytes=max_bytes, collect=collect)
+        data = self._read_file(key, max_bytes, collect=collect)
         self._check()
         return data
 
@@ -437,7 +450,7 @@ class RunPayloadStore:
             detail = "Continue through the web interface to use new session files."
             logging.getLogger(__name__).warning("Payload unavailable during command-line continuation. %s", detail)
             raise PayloadNotFoundError(key, detail=detail) from exc
-        data = files.read(self.binding, key, policy=self.policy.reopen_policy, max_bytes=max_bytes, collect=collect)
+        data = self._read_file(key, max_bytes, collect=collect, step=step)
         if collect and data is None:
             return None
         if registered:
