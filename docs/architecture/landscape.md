@@ -1,6 +1,6 @@
 # Landscape System Architecture
 
-Maintained subsystem reference for 0.8.21.
+Maintained subsystem reference for 0.8.22.
 
 Landscape is ELSPETH's audit database and lineage read model. It records run
 configuration, source rows, DAG nodes and edges, token lineage, node execution
@@ -16,7 +16,7 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 57 and Sessions epoch 85. Startup accepts an empty
+requires Landscape epoch 58 and Sessions epoch 85. Startup accepts an empty
 unstamped target or the exact current schema. Epoch 57 records each run's
 payload mode. Runs with a payload store also record the namespace and
 input roles. Provision both databases and the payload folder together.
@@ -288,7 +288,8 @@ durable row (`SCREAM` invariant in the drain loop).
 
 | Column | Type | Notes |
 |--------|------|-------|
-| `work_item_id` | `String(64)` PK | `sha256(f"{run_id}:{token_id}:{node_id or '<terminal>'}:{attempt}")` — deterministic. |
+| `creation_seq` | Database-generated 64-bit integer PK | Insertion order within a step's emissions. Survives retry. |
+| `work_item_id` | `String(64)` UNIQUE NOT NULL | `sha256(f"{run_id}:{token_id}:{node_id or '<terminal>'}:{attempt}")` — deterministic. |
 | `run_id` | `String(64)` NOT NULL | Indexed; tenant of the work item. |
 | `token_id` | `String(64)` NOT NULL | Composite FK to `(tokens.token_id, tokens.run_id)`. |
 | `row_id` | `String(64)` NOT NULL | Composite FK to `(rows.row_id, rows.run_id)`. |
@@ -323,11 +324,11 @@ Constraints:
 Indexes:
 
 - `ix_token_work_items_ready` and `ix_token_work_items_pending_sink`, partial
-  on `(run_id, ingest_sequence, step_index, created_at, work_item_id)` where
+  on `(run_id, ingest_sequence, step_index, creation_seq)` where
   `status='ready'` and `status='pending_sink'` — `claim_ready` and
   `claim_pending_sink` read their first item from them without a sort.
 - `ix_token_work_items_intake` partial on `(run_id, barrier_key,
-  ingest_sequence, work_item_id)` where `status='blocked'`,
+  ingest_sequence, step_index, creation_seq)` where `status='blocked'`,
   `barrier_key IS NOT NULL` and `barrier_adopted_epoch IS NULL` — the
   barrier holds an intake pass still has to adopt.
 - `ix_token_work_items_lease` on `(run_id, status, lease_expires_at)` —

@@ -143,6 +143,12 @@ is 0.8.21; the package version alone does not establish qualification or image
 publication. Automatic image publication from main is held; verify the release
 tag and image digest before installing a published image.
 
+**For the 0.8.22 candidate**, finish any interrupted runs before upgrading.
+Preserve the 0.8.21 installation and its stores together.
+Provision a fresh Landscape database (epoch 58), an empty payload folder
+and a fresh Sessions store (epoch 85) together. The scheduler now records
+the order in which a step emits siblings. There is no migration.
+
 ## Upgrading from earlier releases
 
 Apply each release's upgrade actions in order, oldest first. This section

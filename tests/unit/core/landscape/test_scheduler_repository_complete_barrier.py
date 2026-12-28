@@ -310,7 +310,8 @@ def _row_for_token(engine: Tier1Engine, token_id: str):
 
 def _events(engine: Tier1Engine) -> list[dict]:
     with engine.connect() as conn:
-        return [dict(row) for row in conn.execute(select(scheduler_events_table)).mappings().all()]
+        events = select(scheduler_events_table).order_by(scheduler_events_table.c.seq)
+        return [dict(row) for row in conn.execute(events).mappings().all()]
 
 
 def _terminal_lane_work_item_id(token_id: str, attempt: int = 1) -> str:
@@ -477,6 +478,7 @@ def test_complete_barrier_refuses_when_durable_rows_outnumber_the_consumed_set()
     with engine.begin() as conn:
         duplicate = dict(conn.execute(select(token_work_items_table).where(token_work_items_table.c.token_id == "t1")).mappings().one())
         duplicate["work_item_id"] = f"{duplicate['work_item_id']}-second"
+        del duplicate["creation_seq"]
         duplicate["attempt"] = duplicate["attempt"] + 1
         conn.execute(insert(token_work_items_table).values(**duplicate))
     events_before = len(_events(engine))
@@ -795,8 +797,8 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
         run_id=RUN_ID,
         rows=[("r1", 0)],
         tokens=[
-            ("r1", "held-a"),
             ("r1", "held-b"),
+            ("r1", "held-a"),
             ("r1", "token-a"),
             ("r1", "token-b"),
         ],
@@ -804,7 +806,7 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
     )
     _enqueue_and_block(
         repo,
-        token_id="held-a",
+        token_id="held-b",
         row_id="r1",
         ingest_sequence=0,
         payload=payload,
@@ -812,7 +814,7 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
     )
     _enqueue_and_block(
         repo,
-        token_id="held-b",
+        token_id="held-a",
         row_id="r1",
         ingest_sequence=0,
         payload=payload,
@@ -849,6 +851,13 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
 
     first_row = _row_for_token(engine, "token-a")
     second_row = _row_for_token(engine, "token-b")
+    assert first_row["created_at"] == first_row["available_at"]
+    assert second_row["created_at"] == second_row["available_at"]
+    assert first_row["creation_seq"] < second_row["creation_seq"]
+    assert [event["token_id"] for event in _events(engine) if event["event_type"] == SchedulerEventType.MARK_BLOCKED_BARRIER_TERMINAL] == [
+        "held-b",
+        "held-a",
+    ]
     assert first_row["work_item_id"] > second_row["work_item_id"], (
         "test tokens must collide against declared order under the hash tiebreaker"
     )
@@ -1526,6 +1535,7 @@ def test_complete_barrier_refuses_a_consumed_token_with_two_blocked_rows() -> No
     _seed_three_blocked(engine, repo)
     original = dict(_row_for_token(engine, "t1"))
     duplicate = {**original, "work_item_id": "f" * 64, "attempt": original["attempt"] + 1}
+    del duplicate["creation_seq"]
     with engine.begin() as conn:
         conn.execute(insert(token_work_items_table).values(**duplicate))
     events_before = len(_events(engine))

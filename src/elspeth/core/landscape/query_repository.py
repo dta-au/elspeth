@@ -433,14 +433,13 @@ class QueryRepository:
 
         Returns:
             List of TokenParent models where this token is the parent.
-            Ordered by child token_id for deterministic results.
-            Note: ordinal represents the parent's position in the child's merge,
-            not a child ordering (which doesn't exist semantically).
+            A fork or expansion numbers children in emission order. For a
+            merge the sole child edge gives this parent's input position.
         """
         query = (
             select(token_parents_table)
             .where(token_parents_table.c.parent_token_id == parent_token_id)
-            .order_by(token_parents_table.c.token_id)
+            .order_by(token_parents_table.c.ordinal, token_parents_table.c.token_id)
         )
         db_rows = self._ops.execute_fetchall(query)
         return [self._token_parent_loader.load(r) for r in db_rows]

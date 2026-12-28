@@ -443,4 +443,4 @@ def test_terminal_batch_is_all_or_nothing(pending_sink: tuple[Tier1Engine, Token
         events = _durable_image(engine, first_id)[1]
         terminal_events = [event for event in events if event["event_type"] == "mark_pending_sink_terminal"]
         assert {event["token_id"] for event in terminal_events} == {"token-1", "token-2"}
-        assert [event["work_item_id"] for event in terminal_events] == sorted((first_id, second.work_item_id))
+        assert [event["work_item_id"] for event in terminal_events] == [first_id, second.work_item_id]

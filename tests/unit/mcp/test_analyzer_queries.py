@@ -56,6 +56,7 @@ from elspeth.mcp.analyzers.queries import (
     get_calls,
     get_operation_calls,
     get_sink_effect_history,
+    get_token_children,
     list_artifacts,
     list_operations,
     list_rows,
@@ -445,6 +446,24 @@ def test_get_sink_effect_history_exposes_recovery_state_without_provider_bodies(
 
 class TestListTokensLineagePath:
     """Pins list_tokens' lineage_path projection and derived legacy names (ruling 21)."""
+
+    def test_forward_lineage_reports_siblings_in_emission_order(self) -> None:
+        from elspeth.core.landscape.schema import token_parents_table
+
+        setup = make_recorder_with_run()
+        row, parent = setup.data_flow.create_row_with_token(
+            setup.source_node_id, 0, {}, source_row_index=0, ingest_sequence=0, coordination_token=setup.coordination_token
+        )
+        for ordinal, token_id in enumerate(("z", "a", "m")):
+            setup.data_flow.create_token(row.row_id, token_id=token_id, coordination_token=setup.coordination_token)
+            with setup.db.engine.begin() as conn:
+                conn.execute(
+                    token_parents_table.insert().values(
+                        run_id=setup.run_id, parent_token_id=parent.token_id, token_id=token_id, ordinal=ordinal
+                    )
+                )
+        children = get_token_children(setup.db, setup.factory, parent.token_id)
+        assert [(child["child_token_id"], child["ordinal"]) for child in children] == [("z", 0), ("a", 1), ("m", 2)]
 
     def test_list_tokens_projects_lineage_path_and_derived_names(self) -> None:
         setup = make_recorder_with_run(run_id="run-fork-lineage", source_node_id="src")

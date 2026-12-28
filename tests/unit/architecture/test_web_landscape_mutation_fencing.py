@@ -16242,7 +16242,7 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Two more engine listeners, and a shorter lock request of a stopped run that writes its end.
     # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
     # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
-    "src/elspeth/core/landscape/database.py": "6923bf0b74994424297f903ffa338bb4c2ab40b0d85c18ae82c4b5920cc4e5e8",
+    "src/elspeth/core/landscape/database.py": "1bc5e3693d00086b3e36de46dd743d8a5fb0fbab3a91db55207877171e7f7672",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -18408,7 +18408,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # stop: both writable constructors install these two listeners after keep_connections_alive.
     # begin_write notes how long a run holds the lock itself, and a stopped run that writes its end
     # asks with a shorter limit. Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "6fd67c305ce7870b468e7e4a8e93f415ab9e1b21a5f6aa4309205995fe3bcec0",
+    "src/elspeth/core/landscape/database.py": "f5f6c478f4af3533e3cf28cda88f42defb41b2af2316bcbb716cf65209763df0",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -19464,7 +19464,12 @@ if locked_row is None:
     raise AuditIntegrityError(
         f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
     )
-if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+if (
+    row["row_id"] != locked_row["row_id"]
+    or row["ingest_sequence"] != locked_row["ingest_sequence"]
+    or row["step_index"] != locked_row["step_index"]
+    or row["creation_seq"] != locked_row["creation_seq"]
+):
     raise AuditIntegrityError("Scheduler claim order changed during preparation")
 row = locked_row
 parked = None
@@ -19517,7 +19522,12 @@ def _deadline_target_lock_before(use, function, resolver, proof, parameters, *, 
         expected = ast.parse("""
 if locked_row is None:
     return None
-if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+if (
+    row["row_id"] != locked_row["row_id"]
+    or row["ingest_sequence"] != locked_row["ingest_sequence"]
+    or row["step_index"] != locked_row["step_index"]
+    or row["creation_seq"] != locked_row["creation_seq"]
+):
     raise AuditIntegrityError("Scheduler claim order changed during preparation")
 row = locked_row
 if membership_fenced and row["status"] == TokenWorkStatus.READY.value:
@@ -22399,7 +22409,7 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
             existing_terminal_rows = [row for chunk in bind_budget_chunks(sorted_terminal_token_ids, binds_per_item=1) for row in conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.run_id == coordination_token.run_id).where(token_outcomes_table.c.token_id.in_(chunk)).where(token_outcomes_table.c.completed == 1)).all()]
             if existing_terminal_rows:
                 raise AuditIntegrityError(f'Scheduler barrier completion for run_id={run_id!r} barrier_key={barrier_key!r} would duplicate terminal outcomes for token_ids={sorted((str(row.token_id) for row in existing_terminal_rows))!r}.')
-        blocked_rows = conn.execute(select(token_work_items_table).where(*blocked_predicates).order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.step_index, token_work_items_table.c.work_item_id)).mappings().all()
+        blocked_rows = conn.execute(select(token_work_items_table).where(*blocked_predicates).order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.step_index, token_work_items_table.c.creation_seq)).mappings().all()
         self._payloads.existing_on(conn, blocked_rows)
         blocked_by_token: dict[str, list[RowMapping]] = {}
         for row in blocked_rows:
@@ -22450,7 +22460,7 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
         record_terminal_outcomes_guarded(conn, run_id=coordination_token.run_id, outcomes=terminal_outcomes, recorded_at=database_now)
         self._transition_passthrough_pending_sink(conn, run_id=coordination_token.run_id, barrier_key=barrier_key, blocked_rows=blocked_rows, passthrough_emissions=passthrough_emissions, emission_context=emission_context, database_now=database_now, parked_lease_owner=pending_sink_lease_owner)
         pending = [prepare_fresh_pending_sink_item(conn, run_id=coordination_token.run_id, emission=emission, context=emission_context, database_now=database_now, parked_lease_owner=pending_sink_lease_owner, refusal_prefix=f'Scheduler barrier completion for run_id={coordination_token.run_id!r} barrier_key={barrier_key!r}') for emission in fresh_emissions]
-        ready = [self._prepare_ready_emission(conn, run_id=coordination_token.run_id, barrier_key=barrier_key, emission=emission, emission_context=emission_context, database_now=database_now, claim_order_at=database_now - timedelta(microseconds=len(emitted_ready) - emission_index - 1)) for emission_index, emission in enumerate(emitted_ready)]
+        ready = [self._prepare_ready_emission(conn, run_id=coordination_token.run_id, barrier_key=barrier_key, emission=emission, emission_context=emission_context, database_now=database_now) for emission in emitted_ready]
         insert_work_items(conn, values=[values for values, _event in (*pending, *ready)], operation='barrier-completion emissions')
         self._payloads.publish_batch_on(conn, run_id=run_id, item_ids=[event.work_item_id for _values, event in (*pending, *ready)] + [blocked_by_token[emission.token_id][0]['work_item_id'] for emission in passthrough_emissions], prepared=prepared)
         self._events.record_many(conn, records=[event for _values, event in (*pending, *ready)])
@@ -22485,12 +22495,11 @@ def _park_source_quarantine_on(self, conn: Connection, *, run_id: str, emission:
 """
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/barrier.py", "BarrierJournalRepository._prepare_ready_emission")] = r"""
-def _prepare_ready_emission(self, conn: Connection, *, run_id: str, barrier_key: str, emission: BarrierEmission, emission_context: PendingParkContext, database_now: datetime, claim_order_at: datetime) -> tuple[dict[str, object], SchedulerEventRecord]:
+def _prepare_ready_emission(self, conn: Connection, *, run_id: str, barrier_key: str, emission: BarrierEmission, emission_context: PendingParkContext, database_now: datetime) -> tuple[dict[str, object], SchedulerEventRecord]:
     if emission.row_id is None or emission.step_index is None or emission.ingest_sequence is None:
         raise AuditIntegrityError(f'Scheduler barrier completion for run_id={run_id!r} barrier_key={barrier_key!r} ready emission token_id={emission.token_id!r} requires row_id, step_index and ingest_sequence; the inserted journal row must be a complete resume cursor.')
     validate_work_item_references(conn, run_id=run_id, token_id=emission.token_id, row_id=emission.row_id, ingest_sequence=emission.ingest_sequence, node_id=emission.node_id, coalesce_node_id=emission.coalesce_node_id)
     values = ready_work_item_values(run_id=run_id, token_id=emission.token_id, row_id=emission.row_id, node_id=emission.node_id, step_index=emission.step_index, ingest_sequence=emission.ingest_sequence, row_payload_json=emission.row_payload_json, available_at=read_landscape_transaction_time(conn), attempt=emission.attempt, queue_key=emission.queue_key, barrier_key=emission.barrier_key, on_success_sink=emission.on_success_sink, join_group_id=emission.join_group_id, lineage_path=emission.lineage_path, coalesce_node_id=emission.coalesce_node_id, coalesce_name=emission.coalesce_name, row_union_name=emission.row_union_name, collector_name=emission.collector_name)
-    values['created_at'] = claim_order_at
     event = SchedulerEventRecord(event_type=SchedulerEventType.ENQUEUE, run_id=run_id, token_id=emission.token_id, work_item_id=str(values['work_item_id']), node_id=emission.node_id, from_status=None, to_status=TokenWorkStatus.READY, from_lease_owner=None, to_lease_owner=None, from_attempt=None, to_attempt=emission.attempt, recorded_at=database_now, context=emission_context)
     return (values, event)
 """

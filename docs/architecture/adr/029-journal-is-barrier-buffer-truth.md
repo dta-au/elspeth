@@ -432,7 +432,7 @@ bumps for D2 anyway; adding one nullable column is negligible cost.
   the §E.5 branch-loss ledger amended into D2/D3/D6/D7 above.
 - **ADR-026** ([durable-token-scheduler](026-durable-token-scheduler.md)) —
   the scheduler primitive that F1 promotes to barrier-buffer truth. The 4-key
-  claim order (`ingest_sequence, step_index, created_at, work_item_id`), the
+  claim order (`ingest_sequence, step_index, creation_seq`), the
   CAS discipline, and the `BLOCKED` lifecycle state that F1 builds on are all
   defined and justified there.
 - **ADR-028** ([queue-vs-coalesce-not-duplicates](028-queue-vs-coalesce-not-duplicates.md))
