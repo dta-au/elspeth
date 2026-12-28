@@ -41,7 +41,7 @@
       },
       {
         "default": null,
-        "description": "Header output mode: 'normalized', 'original', or {field: header} mapping",
+        "description": "Header output mode: 'normalized', 'original', or {field: header} mapping. Custom CSV headers cannot end in '__fallback' or equal '__diversion_reason', '__diverted_from' or '__diversion_timestamp'.",
         "kind": "json-value",
         "label": "Headers",
         "name": "headers",
@@ -71,7 +71,7 @@
       },
       {
         "default": "write",
-        "description": "Whether to create/replace the CSV file or append rows.",
+        "description": "Whether to create/replace the CSV file or append rows. If a new run cannot distinguish direct from fallback columns on append, specify the direct fields in a fixed schema or use a new file.",
         "enum": [
           "write",
           "append"

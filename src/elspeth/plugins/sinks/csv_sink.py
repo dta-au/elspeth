@@ -15,7 +15,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -54,7 +54,7 @@ if TYPE_CHECKING:
 from elspeth.contracts.contexts import SinkContext
 from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSink
-from elspeth.plugins.infrastructure.config_base import CSVDelimiter, OutputCollisionPolicy, SinkPathConfig, TextEncoding
+from elspeth.plugins.infrastructure.config_base import CSVDelimiter, HeaderModeOption, OutputCollisionPolicy, SinkPathConfig, TextEncoding
 from elspeth.plugins.infrastructure.display_headers import (
     display_name_for,
     get_effective_display_headers,
@@ -128,9 +128,19 @@ _CELL_LIMIT_LOCK = threading.Lock()
 _NO_CELL_LIMIT = 2**31 - 1
 
 
-def _unmapped_column_name(field: str, display_map: Mapping[str, str]) -> str:
-    """Header text for a fallback field that ``headers`` does not map: its own name, unless another column shows that text."""
-    return f"{field}__fallback" if field in display_map.values() else field
+_FALLBACK_SUFFIX = "__fallback"
+_RESERVED_HEADERS = (
+    "Custom CSV headers cannot end in '__fallback' or equal '__diversion_reason', '__diverted_from' or '__diversion_timestamp'."
+)
+_APPEND_GUIDANCE = (
+    "If a new run cannot distinguish direct from fallback columns on append, specify the direct fields in a fixed schema or use a new file."
+)
+
+
+def _fallback_headers(display_map: dict[str, str]) -> dict[str, str]:
+    """Only an unmapped field hidden by a display name needs a generated label."""
+    hidden = {name: name + _FALLBACK_SUFFIX for name in display_map.values() if name not in display_map}
+    return hidden | display_map
 
 
 def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
@@ -262,9 +272,15 @@ class CSVSinkConfig(SinkPathConfig):
     - Header output mode (headers: normalized | original | {mapping})
     """
 
+    headers: HeaderModeOption = Field(
+        default=None,
+        description="Header output mode: 'normalized', 'original', or {field: header} mapping. " + _RESERVED_HEADERS,
+    )
     delimiter: CSVDelimiter = Field(default=",", description="Single-character delimiter used when writing CSV fields.")
     encoding: TextEncoding = Field(default="utf-8", description="Text encoding used when writing the CSV file.")
-    mode: Literal["write", "append"] = Field(default="write", description="Whether to create/replace the CSV file or append rows.")
+    mode: Literal["write", "append"] = Field(
+        default="write", description="Whether to create/replace the CSV file or append rows. " + _APPEND_GUIDANCE
+    )
     require_all_rows: bool = Field(
         default=False,
         strict=True,
@@ -316,6 +332,15 @@ class CSVSinkConfig(SinkPathConfig):
             "names are not rewritten. The written cells then differ from the audited row values; false writes verbatim."
         ),
     )
+
+    @model_validator(mode="after")
+    def _check_reserved_headers(self) -> CSVSinkConfig:
+        headers = self.headers_mapping
+        if headers is not None:
+            for field, header in headers.items():
+                if header.endswith(_FALLBACK_SUFFIX) or header in FALLBACK_ROW_FIELDS:
+                    raise ValueError(f"Change headers[{field!r}]. The header {header!r} is reserved for CSV fallback rows.")
+        return self
 
     @model_validator(mode="after")
     def _validate_collision_policy_mode(self) -> CSVSinkConfig:
@@ -378,7 +403,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c0fe8a15fca8a127"
+    source_file_hash: str | None = "sha256:e795b46ae474cfe2"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -522,7 +547,15 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         if not existing:
             return OutputValidationResult.success()
 
-        # Dynamic schema = no validation needed
+        return self._validate_header(existing)
+
+    def _validate_header(self, existing: list[str]) -> OutputValidationResult:
+        from elspeth.contracts.sink import OutputValidationResult
+
+        if len(set(existing)) != len(existing):
+            return OutputValidationResult.failure(message="CSV header names must be unique", target_fields=existing)
+
+        # Dynamic schema = no declared fields to check
         if self._schema_config.is_observed:
             return OutputValidationResult.success(target_fields=existing)
 
@@ -557,7 +590,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             # Fixed: exact match including order. Fallback rows add their
             # columns to the right, always with the three that say why a row
             # is there; without those the extra columns are not ours.
-            fallback_columns = {display_name_for(display_map, field) for field in FALLBACK_ROW_FIELDS}
+            fallback_map = _fallback_headers(display_map or {})
+            fallback_columns = {display_name_for(fallback_map, field) for field in FALLBACK_ROW_FIELDS}
             if existing != expected and not (existing[: len(expected)] == expected and fallback_columns <= set(existing[len(expected) :])):
                 return OutputValidationResult.failure(
                     message="CSV headers do not match schema (fixed mode)",
@@ -720,19 +754,14 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             rows = [deep_thaw(member.row) for member in emitted_members]
 
         if baseline_nonempty:
-            validation = self.validate_output_target()
+            validation = self._validate_header(existing_headers)
             if not validation.valid:
                 raise ValueError(f"Existing CSV output {ctx.sink_node_id} is incompatible: {validation.error_message}")
-            columns = self._append_columns(
-                existing_headers,
-                emitted_members=emitted_members,
-                earlier_members=[member for member in target_snapshot_members if member.member_effect_id not in current_by_effect_id],
-            )
-        elif self._include_audit_context:
+        if self._include_audit_context:
             audit_fields = tuple(self._audit_context_fields())
             columns = _Columns(audit_fields, audit_fields, frozenset(audit_fields))
         else:
-            columns = self._new_file_columns(emitted_members)
+            columns = self._columns(existing_headers, target_snapshot_members, emitted_members)
         data_fields = columns.data_fields
         display_fields = columns.display_fields
         widening = len(display_fields) != len(existing_headers)
@@ -873,65 +902,89 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         del rows, ctx
         raise RuntimeError("CSVSink publication requires the recoverable sink effect coordinator") from None
 
-    def _new_file_columns(self, members: Sequence[SinkEffectMember]) -> _Columns:
-        """Columns of a file written in full: those of the direct rows, then what fallback rows add."""
-        first_direct = next((member.row for member in members if member.primary_effect_id is None), {})
-        data_fields, display_fields = self._get_field_names_and_display(dict(first_direct))
-        columns = _Columns(tuple(data_fields), tuple(display_fields), frozenset(data_fields))
-        return self._with_fallback_columns(columns, members)
-
-    def _append_columns(
+    def _columns(
         self,
-        existing_headers: list[str],
-        *,
-        emitted_members: Sequence[SinkEffectMember],
-        earlier_members: Sequence[SinkEffectMember],
+        existing: Sequence[str],
+        snapshot: Sequence[SinkEffectMember],
+        emitted: Sequence[SinkEffectMember],
     ) -> _Columns:
-        """Columns of a file that is extended: those it has, then what the new rows may add at the right."""
-        display_map = get_effective_display_headers(self) or {}
-        field_by_display = {value: key for key, value in display_map.items()}
-        field_by_display |= {_unmapped_column_name(name, display_map): name for name in display_map.values()}
-        data_fields = tuple(display_name_for(field_by_display, header) for header in existing_headers)
-        columns = _Columns(data_fields, tuple(existing_headers), frozenset(data_fields))
-        first_direct = next((member.row for member in emitted_members if member.primary_effect_id is None), None)
-        if (
-            first_direct is not None
-            and self._schema_config.is_observed
-            and earlier_members
-            and all(member.primary_effect_id is not None for member in earlier_members)
-            and set(data_fields) == {field for member in earlier_members for field in member.row}
-        ):
-            # Only this run's fallback rows made the header so far. The first
-            # direct row still decides the direct columns, as in a new file.
-            added = [
-                pair
-                for pair in zip(*self._get_field_names_and_display(dict(first_direct)), strict=True)
-                if pair[0] not in columns.data_fields
-            ]
-            data_fields += tuple(field for field, _display in added)
-            columns = _Columns(data_fields, columns.display_fields + tuple(display for _field, display in added), frozenset(data_fields))
-        elif self._schema_config.mode == "fixed":
-            columns = replace(columns, direct_fields=frozenset(field.name for field in self._schema_config.fields or ()))
-        return self._with_fallback_columns(columns, emitted_members)
+        """Keep physical order separate from the fields a direct row may supply.
 
-    def _with_fallback_columns(self, columns: _Columns, members: Sequence[SinkEffectMember]) -> _Columns:
-        """Give every field of a fallback row a column.
-
-        A fallback row has the fields of the output that refused it and the
-        three that say why it is here, so it does not have to fit the columns
-        of the direct rows. It was already refused once; there is no further
-        output for it.
+        The coordinator puts earlier accepted members before this effect's
+        members, including on resume. A fallback member never locks the direct
+        schema. Empty cells cannot tell us which keys a direct row supplied.
         """
         display_map = get_effective_display_headers(self) or {}
-        added: dict[str, str] = {}
-        known = frozenset(columns.data_fields)
-        for member in members:
+        fallback_map = _fallback_headers(display_map)
+        by_header = {header: field for field, header in fallback_map.items()}
+        diversion = {display_name_for(fallback_map, field) for field in FALLBACK_ROW_FIELDS}
+        widened = diversion.issubset(existing)
+        prior_count = len(snapshot) - len(emitted)
+        if existing and not widened:
+            # An ordinary append target already establishes its direct columns.
+            direct_map = {header: field for field, header in display_map.items()}
+            direct = [display_name_for(direct_map, header) for header in existing]
+            labels = list(existing)
+        else:
+            # Fallback-only batches need no direct-row permissions. Don't
+            # walk an ever longer fallback prefix looking for a direct row.
+            first = None
+            if any(member.primary_effect_id is None for member in emitted):
+                first = next(member for member in snapshot if member.primary_effect_id is None)
+            direct, labels = self._get_field_names_and_display(dict(first.row) if first is not None else {})
+            if widened and self._schema_config.mode != "fixed":
+                declared = {display_name_for(display_map, field.name) for field in self._schema_config.fields or ()}
+                if not prior_count:
+                    # With no history, only declared fields and the three
+                    # diversion fields have a known role.
+                    if set(existing) - diversion - declared:
+                        raise ValueError(
+                            "Existing CSV header cannot tell which columns belong only to fallback rows. "
+                            "Use a fixed schema for the direct columns or choose a new output file."
+                        )
+                    direct, labels = self._get_field_names_and_display({})
+                elif first is not None and first.ordinal >= prior_count:
+                    # A pre-run header can also have been widened by this run.
+                    # Only grow it for the first direct row if this run's
+                    # fallback rows and declared fields account for it all.
+                    accounted = declared.copy()
+                    for index in range(prior_count):
+                        accounted.update(display_name_for(fallback_map, field) for field in snapshot[index].row)
+                    if not accounted.issubset(existing):
+                        raise ValueError("Existing CSV header is missing columns of earlier fallback rows")
+                    if set(existing) != accounted:
+                        # The file already had a direct prefix. Appends only
+                        # grow to the right, so it extends at least this far.
+                        end = max(i for i, header in enumerate(existing) if header not in accounted)
+                        labels = list(existing[: end + 1])
+                        direct = [display_name_for(by_header, header) for header in labels]
+
+        # Resolve known keys forwards. A literal x__fallback is a real key,
+        # never an instruction to strip a suffix from a header.
+        fields = dict(zip(labels, direct, strict=True))
+        if len(fields) != len(direct):
+            raise ValueError("CSV header names must be unique")
+        known = set(direct)
+        for member in emitted:
             if member.primary_effect_id is None:
                 continue
             for field in member.row:
-                if field not in known and field not in added:
-                    added[field] = display_map[field] if field in display_map else _unmapped_column_name(field, display_map)
-        return replace(columns, data_fields=(*columns.data_fields, *added), display_fields=(*columns.display_fields, *added.values()))
+                if field in known:
+                    continue
+                header = display_name_for(fallback_map, field)
+                if header in fields or (header in by_header and by_header[header] != field):
+                    # No position for this key. The extra-fields check will
+                    # refuse only the rows that carry it.
+                    continue
+                fields[header] = field
+                known.add(field)
+
+        # Existing positions are immutable. Append only genuinely new labels.
+        ordered = {header: display_name_for(by_header, header) for header in existing}
+        ordered.update(fields)
+        if len(set(ordered.values())) != len(ordered):
+            raise ValueError("Existing CSV header maps multiple columns to the same field. Choose a new output file.")
+        return _Columns(tuple(ordered.values()), tuple(ordered), frozenset(direct))
 
     def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.
@@ -1022,6 +1075,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     ),
                     ComposerHint(
                         "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Appends must preserve established order.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        _RESERVED_HEADERS + " " + _APPEND_GUIDANCE,
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
