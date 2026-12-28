@@ -4154,9 +4154,6 @@ async def _plan_pipeline_inner(
             received: tuple[PrivateReceivedDiagnostic, ...] = (),
         ) -> ComposerLLMCall:
             nonlocal continuation_cost_known
-            # Preserve the historical validated-success accumulator. Unknown
-            # earlier transport cost cannot become free END allowance.
-            continuation_cost_known = False
             # A size rejection is a rejected request: named only on a call recorded as one.
             size_rejection = request_size_rejection(exc) if status is ComposerLLMCallStatus.BAD_REQUEST_ERROR else None
             header_refused = isinstance(exc, InvalidHTTPHeaderValue)
@@ -4187,6 +4184,10 @@ async def _plan_pipeline_inner(
                 provider_custody=provider_custody,
                 context_budget=context_budget,
             )
+            # A proven refusal costs zero. A later refusal cannot restore
+            # headroom lost to an earlier attempt whose cost is unknown.
+            if failed_call.provider_cost is None:
+                continuation_cost_known = False
             if received:
                 failed_call = replace(
                     failed_call,
@@ -4424,20 +4425,8 @@ async def _plan_pipeline_inner(
                     )
                     if (unshed_history or unshed_hatch) and not shed_all_history:
                         # The provider judged the request too large while an
-                        # earlier turn was still in it: fit the request again
-                        # with every earlier turn left out and send once more,
-                        # as a new call with its own record and manifest. Its
-                        # own ordinary retries are counted afresh; the provider
-                        # call cap and the deadline still bound it.
-                        return await call_model_body(
-                            model_override=model_override,
-                            tools_override=tools_override,
-                            allow_text_reply=allow_text_reply,
-                            reasoning_effort=reasoning_effort,
-                            attempt_phase_hint=attempt_phase_hint,
-                            provider_custody=provider_custody,
-                            shed_all_history=True,
-                        )
+                        # earlier turn was still in it: send a smaller one.
+                        break
                     # The gateway or the model refused the request as over its
                     # context limit. That is the size refusal it is, naming the
                     # provider as the ceiling, never a provider outage; sized on
@@ -4749,7 +4738,22 @@ async def _plan_pipeline_inner(
                 preflight_error=preflight_error,
                 terminal_canonicalization_error=terminal_canonicalization_error,
             )
-        raise AssertionError("provider attempt loop exited without return or exception")
+        else:
+            raise AssertionError("provider attempt loop exited without return or exception")
+        # Fit the request again with every earlier turn left out and send once
+        # more, as a new call with its own record and manifest. Its own ordinary
+        # retries are counted afresh; the provider call cap and the deadline
+        # still bound it. Outside the handler, so that a failure of this call
+        # is not chained to the refusal of the one before.
+        return await call_model_body(
+            model_override=model_override,
+            tools_override=tools_override,
+            allow_text_reply=allow_text_reply,
+            reasoning_effort=reasoning_effort,
+            attempt_phase_hint=attempt_phase_hint,
+            provider_custody=provider_custody,
+            shed_all_history=True,
+        )
 
     @quota_provider_calls
     async def call_model_legacy(
