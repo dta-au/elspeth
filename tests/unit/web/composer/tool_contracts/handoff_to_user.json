@@ -3,6 +3,7 @@
 ["reset_to_turn_start restores the starting graph or an empty draft if none was saved.","test_handoff","Saved graphs, empty start in test_empty_reset_remembers_the_open_gate_on_the_newest_draft"],
 ["reset_to_safe_checkpoint opens an editable checkpoint or an empty draft if none exists.","open","recorded, not proved"],
 ["Resets keep decisions owed and need not save the broken draft.","open","recorded, not proved"],
+["Saving a new draft version closes a pending pipeline proposal without approval.","test_handoff","Saved graphs, empty start in test_empty_reset_remembers_the_open_gate_on_the_newest_draft"],
 ["Wait for the server receipt before claiming success.","open","recorded, not proved"],
 ["`handoff_to_user` and `restore_parked_graph` are available throughout authoring, including discovery, repair, restricted replies and the proposal planner's escape hatch.","open","recorded, not proved"],
 ["Call exactly one of these tools alone, with your message to the user.","open","recorded, not proved"],

@@ -10252,8 +10252,8 @@ class SessionServiceImpl:
         recovery: GraphRecoverySettlement,
         context: SessionOperationContext,
         created_at: datetime,
-    ) -> UUID | None:
-        """Apply the frozen recovery selection in the terminal transaction."""
+    ) -> tuple[UUID | None, str]:
+        """Return the settled state and any proposal notice for both user messages."""
         sid = str(recovery.session_id)
         if recovery.operation_id != context.fence.operation_id or sid != context.fence.session_id:
             raise AuditIntegrityError("Graph recovery authority does not match the terminal operation")
@@ -10270,10 +10270,11 @@ class SessionServiceImpl:
 
         if recovery.failure_reason is not None:
             self._write_graph_recovery_receipt(conn, recovery=recovery, context=context, created_at=created_at)
-            return None
+            return None, ""
         if recovery.state_id is None or recovery.data is None:
             raise AuditIntegrityError("Successful graph recovery requires a frozen checkpoint")
 
+        proposal_notice = ""
         if recovery.intent.action != "park" or recovery.state_id != current_id:
             # Validate pending proposal authority before invalidating it. This
             # retains all creation evidence and never resurrects old approvals.
@@ -10323,6 +10324,7 @@ class SessionServiceImpl:
                 )
                 if changed.rowcount != 1:
                     raise AuditIntegrityError("Recovery proposal disposition lost its pending authority")
+                proposal_notice = " The pending pipeline proposal was closed without approval."
             self._insert_composition_checkpoint(
                 conn,
                 session_id=sid,
@@ -10343,8 +10345,8 @@ class SessionServiceImpl:
                     created_at=created_at,
                 )
             )
-        self._write_graph_recovery_receipt(conn, recovery=recovery, context=context, created_at=created_at)
-        return recovery.state_id
+        self._write_graph_recovery_receipt(conn, recovery=recovery, context=context, created_at=created_at, proposal_notice=proposal_notice)
+        return recovery.state_id, proposal_notice
 
     def _write_graph_recovery_receipt(
         self,
@@ -10353,6 +10355,7 @@ class SessionServiceImpl:
         recovery: GraphRecoverySettlement,
         context: SessionOperationContext,
         created_at: datetime,
+        proposal_notice: str = "",
     ) -> None:
         sid = str(recovery.session_id)
         self._assert_session_write_lock_held(conn, sid, caller="_write_graph_recovery_receipt")
@@ -10393,7 +10396,7 @@ class SessionServiceImpl:
             conn,
             session_id=sid,
             role="system",
-            content=notice,
+            content=notice + proposal_notice,
             raw_content=None,
             tool_calls=None,
             sequence_no=self._reserve_sequence_range(conn, sid, count=1),
@@ -10497,7 +10500,7 @@ class SessionServiceImpl:
                 terminal_review = self._validate_terminal_graph_review(
                     conn, running=running, drafts=audit_cohort, audit_state_id=audit_composition_state_id
                 )
-                recovery_state_id = (
+                recovery_state_id, proposal_notice = (
                     self._settle_graph_recovery_on_connection(
                         conn,
                         recovery=recovery,
@@ -10505,7 +10508,7 @@ class SessionServiceImpl:
                         created_at=frozen_created_at,
                     )
                     if recovery is not None
-                    else None
+                    else (None, "")
                 )
                 if assistant is not None:
                     bound_assistant_state_id = recovery_state_id if recovery_state_id is not None else assistant.composition_state_id
@@ -10516,8 +10519,8 @@ class SessionServiceImpl:
                         conn,
                         session_id=sid,
                         role="assistant",
-                        content=assistant.content,
-                        raw_content=assistant.raw_content,
+                        content=assistant.content + proposal_notice,
+                        raw_content=assistant.content if proposal_notice else assistant.raw_content,
                         tool_calls=None,
                         sequence_no=self._reserve_sequence_range(conn, sid, count=1),
                         writer_principal="compose_loop",

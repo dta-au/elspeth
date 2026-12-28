@@ -135,7 +135,9 @@ def test_what_the_server_derived_from_the_earlier_file_does_not_carry_over(blob_
     plain = _upload_csv(blob_env, "b.csv", "order_id,total\n2,20\n")
     bound = _bind(blob_env, _SINGLE, tabbed, _empty_state(), options={"schema": {"mode": "observed"}})
     assert _options(bound)["delimiter"] == "\t"
-    assert "delimiter" not in _options(_bind(blob_env, _SINGLE, plain, bound.updated_state))
+    rebound = _bind(blob_env, _SINGLE, plain, bound.updated_state)
+    assert "delimiter" not in _options(rebound)
+    assert "Source 'source' changed delimiter from '\\t' to ','." in rebound.approval_notes
 
     # The user's promise about the first file's columns stays with that file.
     source = bound.updated_state.sources["source"]

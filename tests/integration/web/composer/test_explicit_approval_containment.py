@@ -165,7 +165,7 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
             "recorded as a proposal, and the errors clear with the last change" in message
         )
         assert (
-            "A set_pipeline or splice_transform must leave the whole pipeline valid, or it is refused with no "
+            "A set_pipeline or new insertion with splice_transform must leave the whole pipeline valid, or it is refused with no "
             "proposal; for a splice_transform, that includes errors that were there before it, unless the insertion "
             "repairs them. Some other changes also refuse an invalid node configuration anywhere in the pipeline, "
             "even one already there." in message

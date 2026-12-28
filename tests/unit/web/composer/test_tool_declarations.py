@@ -203,8 +203,9 @@ class TestSetSourceFromBlobMigration:
                 "Wire a blob as the pipeline source. Resolves the blob's storage path internally and infers the source plugin from its "
                 "MIME type. Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). Rebinding with the "
                 "same plugin: omit 'options' to reuse settings except file-specific ones. Check what was kept. The binding and reviews "
-                "follow the new file. Supplied options replace all settings. Inspect first. Send options for a changed layout. Column "
-                "guarantees can drop. Detected mismatches are refused by name. Check unverified settings yourself."
+                "follow the new file. Supplied options replace all settings. Inspect first. If refused, check the named setting and "
+                "send options for the new file. Report any change the answer names with both values. Column guarantees can drop. "
+                "Check unverified settings yourself."
             ),
             "parameters": {
                 "type": "object",
@@ -686,7 +687,7 @@ class TestStep3MutationTierMigration:
     def test_remove_edge(self) -> None:
         assert self._get("remove_edge") == {
             "name": "remove_edge",
-            "description": "Remove an edge by ID.",
+            "description": "Remove an edge by ID. Removing a source edge leaves its required on_success route in place.",
             "parameters": {
                 "type": "object",
                 "properties": {

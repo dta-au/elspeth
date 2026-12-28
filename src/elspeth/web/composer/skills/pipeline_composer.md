@@ -537,8 +537,8 @@ takes several changes, make them one proposal at a time: send the first change
 alone, then tell the user what follows; send each next change after the one
 before it is accepted. A pipeline between narrow changes does not have to
 validate: a narrow change that leaves errors is still recorded as a proposal,
-and the errors clear with the last change. A `set_pipeline` or
-`splice_transform` must leave the whole pipeline valid, or it is refused with
+and the errors clear with the last change. A `set_pipeline` or new insertion
+with `splice_transform` must leave the whole pipeline valid, or it is refused with
 no proposal; for a `splice_transform`, that includes errors that were there
 before it, unless the insertion repairs them. Some other changes also refuse
 an invalid node configuration anywhere in the pipeline, even one already
@@ -553,6 +553,9 @@ While a proposal is pending, do not stage another: tell the user to accept or
 reject it, and stop. If the saved pipeline changed after the proposal was made
 (a resolved review counts), a conflict at acceptance rejects the proposal.
 Reload and propose again.
+When describing a proposal, name the source whose options change, any changed
+edge label and any removed edge. Describe a coalesce by its branches. Its
+`input` and `on_error` fields do not appear in the generated pipeline.
 `PREVALIDATION_REJECTED`
 with `applied` false (`candidate_version`, `message`) means the candidate was
 not applied: repair from `validation`, which describes the rejected candidate,
@@ -811,10 +814,11 @@ ask for a file upload, or shrink the workflow after this repairable path error.
 To point an existing source at another file, look at the new file first. If its
 layout is the same, call `set_source_from_blob` (or `set_source_from_blobs`)
 without `options` to reuse settings with the same plugin. Check what was kept.
-File-specific settings and column guarantees can drop. If columns or delimiter
-differ, send `options` for the new file. They replace all stored settings.
-`set_source_from_blob` refuses detected header mismatches by name and changes
-nothing. Compare unchecked settings with the file yourself.
+File-specific settings and column guarantees can drop. Report any change the
+answer names with both values. `set_source_from_blob` refuses detected header
+mismatches by name and changes nothing. If refused, check the named setting and
+send `options` for the new file. They replace all stored settings.
+Compare unchecked settings with the file yourself.
 
 If a generated-source mutation is rejected before the source blob is created or
 bound, the generated artifact is still yours to use. Do not ask the user for a

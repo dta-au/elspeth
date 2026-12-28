@@ -301,7 +301,7 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
     bound = sha256(obs._json({"values": args, "supplied_paths": paths}).encode()).hexdigest()
     assert json.loads(made.payload["admission"]["canonical"])["arguments_hash"] == bound
     summary = {
-        SOURCE: "Update source options.",  # Known fault. Reviewers should see the source name "orders".
+        SOURCE: 'Update options for source "orders".',
         NODE: f'Update options for node "{args.get("node_id")}".',
         OUTPUT: 'Update options for output "result".',
         SPLICE: "Apply composer tool splice_transform.",
@@ -338,7 +338,7 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
     }
     assert final._asdict() == row._asdict() | changes
     edit.same_draft(after[0], draft(start, edited=True, profiled=True))
-    assert row.summary.splitlines() == ([summary, *detail] if n == SPLICE else [summary])  # known
+    assert row.summary.splitlines() == ([summary, *detail] if n == SPLICE else [summary])
     assert wire["data"] == {"status": "APPROVAL_REQUIRED", "proposal_id": row.id, "tool_name": n, "summary": summary, "message": message}
     return after
 
@@ -627,16 +627,13 @@ def teaching(n: str, registry: Any) -> list[list[str]]:
             "plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; repeating an identical splice returns "
             "`already_applied`: true with the node ids but no edge ids, instead of failing."
         ] = "Drawn and bare insertion, edited graph and replay receipts"
-        proofs["An exact already-applied replay may omit on_error to preserve its existing choice."] = "Direct replay preserves discard"
     assert proofs.keys() <= set(texts)
     known = (
         "equivalent source-binding patch",
         "matching questions and answers",
         "selected bookmark",
         "on_success carried over",
-        "whole resulting pipeline",
         "must leave the whole pipeline",
-        "identical replay",
         "If it is refused, use",
         "Top-level keys",
         "Each old substring",
@@ -647,10 +644,31 @@ def teaching(n: str, registry: Any) -> list[list[str]]:
         "own review card",
     )
     labels = {text: ["test_variations" if "omit on_error" in text else "test_option", proof] for text, proof in proofs.items()}
+    if n == RESTORE:
+        labels["Restoring a draft closes a pending pipeline proposal without approval."] = ["test_restore", "Reply, notice and decision"]
+    if n == NODE:
+        labels["Null normally deletes a key, but resending unchanged prompt text keeps its parts."] = [
+            "test_variations",
+            "The stored parts survive a null patch with identical text",
+        ]
+    if n == SPLICE:
+        labels["A new insertion must fix any earlier errors and leave the whole pipeline valid, or nothing changes."] = [
+            "test_variations",
+            "The missing output prevents a new insertion and leaves the draft intact",
+        ]
+        for sentence in (
+            "Repeating an insertion may omit on_error to keep its existing choice.",
+            "Omit on a repeat to keep the route, even when editing the description.",
+            "A repeat reports existing errors without refusing the same insertion.",
+            "A changed description updates only that text.",
+        ):
+            labels[sentence] = ["test_variations", "Repeat with a changed description, a missing output or an omitted error route"]
+    if n == SOURCE:
+        labels["Source root name to patch."] = ["approve", "The approval names orders among three sources"]
     for text in texts:
         if n == NODE and text == "Changed prompt context requires fresh review, possibly automatic or deferred.":
             labels[text] = ["open", "test_changed_approved_prompt_is_accepted_and_requires_fresh_review covers the pending case only"]
-        elif any(part in text for part in known) or (n == NODE and text in ("Keys set to null are deleted.", "Null deletes them.")):
+        elif any(part in text for part in known):
             labels[text] = ["known", "qualification needed"]
     return [[text, *labels.get(text, ["open", "recorded only"])] for text in dict.fromkeys(texts)]
 
@@ -708,16 +726,21 @@ async def test_option(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Mon
         record(n, variants, registry, tmp_path)
 
 
-@pytest.mark.parametrize("case", ["prompt", "sink", "description", "missing_output", "replay"])
+@pytest.mark.parametrize("case", ["prompt", "sink", "description", "description_only", "missing_output", "replay"])
 def test_variations(case: str, live: Any) -> None:
     state = draft(case) if case in ("prompt", "sink") else draft("drawn", edited=True)
-    n, args, error = SPLICE, INSERT, None
-    if case == "description":
+    n, args = SPLICE, INSERT
+    if case in ("description", "description_only"):
         args = dict(INSERT, node=dict(ADDED, description="Revised purpose."))
-        error = "splice_replay_conflict"
+        if case == "description_only":
+            del args["node"]["on_error"]
     elif case == "missing_output":
+        original = draft("drawn")
+        incomplete = replace(original, outputs=(), edges=original.edges[:-1])
+        refused = execute_tool(n, args, incomplete, live[1], plugin_snapshot=live[1].snapshot)
+        assert not refused.success and refused.updated_state is incomplete
+        assert "splice_validation_failed" in {entry.error_code for entry in refused.validation.errors}
         state = replace(state, outputs=(), edges=state.edges[:-1])
-        error = "splice_validation_failed"
     elif case == "replay":
         args = dict(INSERT, node={k: v for k, v in ADDED.items() if k != "on_error"})
     else:
@@ -725,10 +748,21 @@ def test_variations(case: str, live: Any) -> None:
         n, args = (NODE if case == "prompt" else OUTPUT), dict(EDITS[case], patch=patch)
     result = execute_tool(n, args, state, live[1], plugin_snapshot=live[1].snapshot)
     assert result.success
-    if error:
-        # Known faults. Both replays report success instead of the refusal named above.
+    if n == SPLICE:
         data = result.to_dict()["data"]
-        assert isinstance(data, dict) and data["already_applied"] is True
+        assert isinstance(data, dict) and "new_edge_id" not in data and "replaced_edge_id" not in data
+        if case in ("description", "description_only"):
+            assert data["already_applied"] is False
+            before, inserted, after = state.nodes
+            state = replace(state, nodes=(before, replace(inserted, description="Revised purpose."), after), version=state.version + 1)
+            again = execute_tool(n, args, result.updated_state, live[1], plugin_snapshot=live[1].snapshot)
+            assert again.success and again.updated_state is result.updated_state and again.to_dict()["data"]["already_applied"] is True
+        else:
+            assert data["already_applied"] is True and result.updated_state is state
+            if case == "missing_output":
+                assert result.validation.errors
+    if case == "prompt":
+        assert result.updated_state.nodes[0].options["prompt_template_parts"] == state.nodes[0].options["prompt_template_parts"]
     if case in ("prompt", "sink"):
         state = replace(state, version=2)  # Known fault. Identical options should leave version 1 intact.
     edit.same_draft(result.updated_state, state)
@@ -784,6 +818,10 @@ async def test_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
                 "Restored saved draft {} as a new editable version. Execution readiness and approvals require current checks. "
                 "The abandoned working candidate was not captured. Uploads and history remain."
             )
+            if proposal:
+                suffix = " The pending pipeline proposal was closed without approval."
+                text += suffix
+                message += suffix
         else:
             assert head == current and body["state"] is None
             message = (
@@ -806,6 +844,8 @@ async def test_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
             for entry, role, content in ((notice, "system", text.format(parked.id)), (body["message"], "assistant", message)):
                 row = c.execute(select(table).where(table.c.id == entry["id"])).one()
                 assert row.role == role and row.content == entry["content"] == content
+                if role == "assistant" and proposal and applied:
+                    assert row.raw_content == "Please check this draft."
             audit = c.execute(select(table).where(table.c.id == str(uuid5(UUID(notice["id"]), "audit")))).one()
             assert audit.role == "audit" and audit.composition_state_id == str(head.id)
             assert c.execute(select(models.composition_graph_parks_table.c.id)).scalar_one() == args["park_id"]
@@ -823,7 +863,7 @@ async def test_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
         assert json.loads(audit.content) == receipt
         if proposal:
             (now,) = await h.service.list_composition_proposals(h.session_id)
-            assert now.id == pending.id and now.status == ("rejected" if applied else "pending")  # Known fault. Silent rejection.
+            assert now.id == pending.id and now.status == ("rejected" if applied else "pending")
             if not applied:
                 assert now == pending
             continue

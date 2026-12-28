@@ -157,7 +157,9 @@ def test_a_format_kept_from_another_file_yields_to_the_type_of_the_new_one(blob_
     document = _file(blob_env, way, "orders.json", _DOCUMENT, "application/json")
     bound = _bind(blob_env, way, document, options={"format": "json"}).updated_state
     lines = _file(blob_env, way, "more.json", _LINES, "application/x-jsonlines")
-    assert _format(_bind(blob_env, way, lines, options=None, state=bound)) == "jsonl"
+    rebound = _bind(blob_env, way, lines, options=None, state=bound)
+    assert _format(rebound) == "jsonl"
+    assert "Source 'source' changed format from 'json' to 'jsonl'." in rebound.approval_notes
 
 
 @pytest.mark.parametrize("way", _WAYS[:2])

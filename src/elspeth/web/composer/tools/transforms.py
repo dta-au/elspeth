@@ -666,7 +666,7 @@ _REMOVE_EDGE_DECLARATION = ToolDeclaration(
     response_contract=REMOVE_EDGE_RESPONSE,
     binding=bind_arguments(_RemoveByIdArgumentsModel, _handle_remove_edge, label="remove_edge arguments"),
     kind=ToolKind.MUTATION,
-    description="Remove an edge by ID.",
+    description="Remove an edge by ID. Removing a source edge leaves its required on_success route in place.",
     json_schema={
         "type": "object",
         "properties": {
@@ -1369,9 +1369,7 @@ def _normalized_splice_node_projection(node: NodeSpec) -> dict[str, Any]:
 def _sink_route_still_expressed(state: CompositionState, edge: EdgeSpec) -> bool:
     """Return whether another edge in ``state`` expresses the same sink route.
 
-    Legacy persisted states can carry semantic duplicates from before the
-    slot-uniqueness admission rule; clearing a scalar mirror while a surviving
-    duplicate still draws the route would desynchronise graph and runtime.
+    Edges drawn before their output exists can share a slot once it is added.
     """
     return any(
         candidate.id != edge.id
@@ -1385,9 +1383,8 @@ def _sink_route_still_expressed(state: CompositionState, edge: EdgeSpec) -> bool
 def _apply_sink_edge_route(state: CompositionState, edge: EdgeSpec) -> CompositionState:
     """Write the scalar route a sink-targeting edge expresses.
 
-    Exact dual of :func:`_clear_removed_sink_edge_route`. Callers must have
-    admitted the edge through :func:`edge_lowering_error` first — this maps an
-    already-legal edge onto its scalar slot; it decides nothing. Edges whose
+    Callers must have admitted the edge through :func:`edge_lowering_error`
+    first. This maps a legal edge onto its scalar slot. Edges whose
     target is not a declared output are advisory and left unmirrored.
     """
     output_names = {output.name for output in state.outputs}
@@ -1479,11 +1476,7 @@ def _clear_removed_sink_edge_route(state: CompositionState, edge: EdgeSpec) -> C
         return state
 
     if edge.from_node in state.sources:
-        if edge.edge_type != "on_success":
-            return state
-        source = state.sources[edge.from_node]
-        if source.on_success == edge.to_node:
-            return state.with_named_source(edge.from_node, replace(source, on_success="discard"))
+        # A source must publish somewhere. Removing a drawing supplies no replacement route.
         return state
 
     node = next((candidate for candidate in state.nodes if candidate.id == edge.from_node), None)
@@ -1722,11 +1715,15 @@ def _execute_splice_transform(
                 error_code="interpretation_requirements_invalid",
                 rejected_component=None,
             )
+        # The same insertion may carry an edit to the Spec text alone.
+        updated = state
+        if "description" in node_args.model_fields_set and replay_node.description != existing.description:
+            updated = state.with_node(replace(existing, description=replay_node.description))
         return _mutation_result(
-            state,
+            updated,
             (predecessor_id, node_args.id, successor_id),
             data={
-                "already_applied": True,
+                "already_applied": updated is state,
                 "predecessor_id": predecessor_id,
                 "successor_id": successor_id,
                 "inserted_node_id": node_args.id,
@@ -2065,7 +2062,7 @@ def _execute_upsert_edge(
 
     # Atomic commit: the visual edge and its scalar mirror derive from one
     # model. Replacing an edge id first releases the route the old edge
-    # expressed (unless a legacy duplicate still draws it), then writes the
+    # expressed (unless another edge still draws it), then writes the
     # route the new edge expresses — no ordering leaves a stale mirror.
     old_edge = next((candidate for candidate in state.edges if candidate.id == edge.id), None)
     new_state = state.with_edge(edge)
@@ -2880,7 +2877,7 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     binding=bind_arguments(PatchNodeOptionsArgumentsModel, _handle_patch_node_options, label="patch_node_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a node's options. Use this for option-only edits. "
-    "Overwrite named keys. Null deletes them. "
+    "Overwrite named keys. Null normally deletes a key, but resending unchanged prompt text keeps its parts. "
     "Omitted options normally stay. Prompt edits can reset reviews. A nested value like queries "
     "is replaced whole, so send every query (a queries value that omits an existing query is refused; queries: null removes every query). "
     "To change the wording of an existing structured LLM prompt, edit prompt_template_parts and preserve "
@@ -3139,8 +3136,8 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
         "Requires one direct logical on_success connection, no routed error branches on either endpoint, "
         "and no other consumers or visual branches on that path. When visual edges exist, exactly one must "
         "directly connect the endpoints; an entirely edge-free graph stays edge-free. "
-        "The whole resulting pipeline must validate, or the splice is refused and nothing changes; that includes "
-        "errors that were there before the splice, unless the insertion repairs them. "
+        "A new insertion must fix any earlier errors and leave the whole pipeline valid, or nothing changes. "
+        "A repeat reports existing errors without refusing the same insertion. A changed description updates only that text. "
         "Use this for insert/between/before/after edits; the server derives input, on_success, connection, and edge IDs. "
         "Returns `inserted_node_id`, `predecessor_id`, `successor_id`, `derived_connection` (the inserted node's on_success), plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; "
         "repeating an identical splice returns `already_applied`: true with the node ids but no edge ids, instead of failing."
@@ -3160,7 +3157,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "description": (
                     "The single transform to insert: provide id, plugin, options, and an explicit non-empty on_error choice for a NEW insertion. "
-                    "An exact already-applied replay may omit on_error to preserve its existing choice. Description is optional. "
+                    "Repeating an insertion may omit on_error to keep its existing choice. Description is optional. "
                     "Do not supply node_type, input, or on_success: the tool authors the transform kind and derives routing "
                     "from the insertion point."
                 ),
@@ -3173,7 +3170,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
                     },
                     "on_error": {
                         "type": ["string", "null"],
-                        "description": "Explicit non-empty failure choice required for a NEW insertion. Omit only on a verified identical replay to preserve its choice. Null/empty is invalid; no default.",
+                        "description": "Explicit non-empty failure choice required for a NEW insertion. Omit on a repeat to keep the route, even when editing the description. Null/empty is invalid; no default.",
                     },
                     "description": {
                         "type": ["string", "null"],

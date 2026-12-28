@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from dataclasses import asdict, fields, replace
 from typing import Any
 
 import pytest
@@ -10,7 +10,8 @@ import pytest
 from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.proposals import ToolProposalSummary
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.state import CompositionState, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
 from tests.unit.web.composer.test_decision_rows_stay_owed import _apply, _decided, _gate, _state
 
@@ -118,6 +119,35 @@ def test_another_order_of_the_sources_is_named() -> None:
     before = replace(_draft(), sources={"a": SOURCE, "b": SOURCE})
     after = replace(_draft(), sources={"b": SOURCE, "a": SOURCE})
     assert _changes(before, after) == ('Order of the sources: ["a", "b"] becomes ["b", "a"].',)
+
+
+def test_merge_approval_matches_generated_settings() -> None:
+    merge = replace(
+        GATE,
+        node_type="coalesce",
+        branches={"a": "left", "b": "right"},
+        policy="require_all",
+        merge="nested",
+        options={},
+        condition=None,
+        routes=None,
+        on_success="main",
+    )
+    draft = _draft(merge)
+    (entry,) = generate_pipeline_dict(draft)["coalesce"]
+    assert entry["branches"] == {"a": "left", "b": "right"}
+    assert "input" not in entry and "on_error" not in entry
+    (line,) = _changes(_draft(None), draft)
+    assert 'branches {"a": "left", "b": "right"}' in line
+    assert "input" not in line and "on_error" not in line
+    assert _changes(draft, _draft(replace(merge, input="other", on_error="failures"))) == ()
+
+
+def test_only_the_label_changes() -> None:
+    edge = EdgeSpec("feed", "source", "g", "on_success", "Before")
+    before = replace(_state(_gate()), edges=(edge,))
+    after = _apply(before, ("upsert_edge", {**asdict(edge), "label": "New\nlabel"}))
+    assert _changes(before, after, "upsert_edge") == ('Edge "feed", label: "Before" becomes "New\\nlabel".',)
 
 
 @pytest.mark.parametrize("names", [("a", "b", "c"), ("2", "10", "1")], ids=["words", "numbers"])

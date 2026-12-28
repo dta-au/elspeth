@@ -250,7 +250,9 @@ _SET_SOURCE_DECLARATION = ToolDeclaration(
     response_contract=SET_SOURCE_RESPONSE,
     binding=bind_arguments(SetSourceArgumentsModel, _handle_set_source, label="set_source arguments"),
     kind=ToolKind.MUTATION,
-    description="Set or replace a named pipeline source.",
+    description=(
+        "Set or replace a named pipeline source. A drawn output edge follows a new output or disappears for a processing connection."
+    ),
     json_schema={
         "type": "object",
         "properties": {
@@ -853,6 +855,7 @@ def _resolve_source_blob(
     session_id: str | None,
     tool_name: str = "set_source_from_blob",
     source_name: str = "source",
+    file_layout: str | None = None,
     existing_options: Mapping[str, Any] | None = None,
 ) -> _ResolvedSourceBlob | ToolResult:
     """Resolve an existing ready blob into authoritative source options."""
@@ -925,7 +928,7 @@ def _resolve_source_blob(
         **_source_authoring_options(creation_modality, blob["content_hash"]),
     }
     bound_content: bytes | None = None
-    if SOURCE_AUTHORING_KEY in merged_options or plugin == "json":
+    if SOURCE_AUTHORING_KEY in merged_options or plugin == "json" or file_layout is not None:
         # Row + bytes must be observed as ONE version under the session
         # custody lock: an unlocked read racing update_blob's in-transaction
         # file swap pairs the stale committed hash with the new bytes and
@@ -955,6 +958,17 @@ def _resolve_source_blob(
                 error_code="source_blob_changed",
             )
         bound_content = data
+        if file_layout is not None:
+            config = {**deep_thaw(_source_options_for_prevalidation(merged_options)), "on_validation_failure": on_validation_failure}
+            if file_layout == "delimiter":
+                sample = FileSample(data[:_INSPECT_SOURCE_MAX_BYTES], blob["filename"], blob["mime_type"], len(data))
+                misfit = "delimiter" in csv_rebind_fit(CSVSourceConfig.from_dict(config), sample).misfits
+            else:
+                misfit = json_format_misfit(JSONSourceConfig.from_dict(config), data) is not None
+            if misfit:
+                remaining = {k: v for k, v in merged_options.items() if k != file_layout}
+                defaults = _file_implied_options(plugin, mime_type=blob["mime_type"], filename=blob["filename"], caller_options=remaining)
+                merged_options = {**remaining, **defaults}
         if SOURCE_AUTHORING_KEY in merged_options:
             try:
                 content = data.decode("utf-8")
@@ -1269,6 +1283,21 @@ def _execute_set_source(
         description=validated.description,
     )
     proposed_state = state.with_named_source(source_name, source)
+    edge_hints: list[ComposerHint] = []
+    if source_name in state.sources and state.sources[source_name].on_success != source.on_success:
+        outputs = {output.name for output in state.outputs}
+        # Only a drawn sink route mirrors on_success. A connection name is not a node ID.
+        edges = []
+        for edge in state.edges:
+            if edge.from_node != source_name or edge.edge_type != "on_success" or edge.to_node not in outputs:
+                edges.append(edge)
+            elif source.on_success in outputs:
+                edges.append(replace(edge, to_node=source.on_success))
+                if edge.to_node != source.on_success:
+                    edge_hints.append(ComposerHint(f"Edge {edge.id!r} moved from {edge.to_node!r} to {source.on_success!r}."))
+            else:
+                edge_hints.append(ComposerHint(f"Removed edge {edge.id!r} to {edge.to_node!r}."))
+        proposed_state = replace(proposed_state, edges=tuple(edges))
     try:
         new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1281,7 +1310,7 @@ def _execute_set_source(
     affected = (_source_component_id(source_name),)
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
     data = {"server_owned_metadata_note": echo_note} if echo_note is not None else None
-    return _mutation_result(new_state, affected, data=data)
+    return _mutation_result(new_state, affected, data=data, post_call_hints=tuple(edge_hints))
 
 
 # Options a file binding writes itself, or that record facts about the bound file's content.
@@ -1305,39 +1334,39 @@ def _source_kept_by_rebind(stored: SourceSpec | None, *, plugin: str) -> SourceS
 
 def _source_kept_by_single_blob_rebind(
     stored: SourceSpec | None, *, blob_id: str, explicit_plugin: str | None, context: ToolContext
-) -> SourceSpec | None:
-    """``_source_kept_by_rebind`` for one file, without what the server derived from the earlier file.
+) -> tuple[SourceSpec | None, str | None]:
+    """Return the kept settings and the one that may yield to the new file if it cannot read it.
 
     Returns nothing when the file cannot be bound: the resolver refuses it.
     """
     selector = canonical_resource_uuid(blob_id)
     if stored is None or selector is None or context.session_engine is None or context.session_id is None:
-        return None
+        return None, None
     blob = _sync_get_blob(context.session_engine, selector, context.session_id)
     if blob is None:
-        return None
+        return None, None
     plugin = explicit_plugin
     if not plugin:
         if blob["mime_type"] not in _MIME_TO_SOURCE:
-            return None
+            return None, None
         plugin, _mime_options = _MIME_TO_SOURCE[blob["mime_type"]]
     kept_source = _source_kept_by_rebind(stored, plugin=plugin)
     if kept_source is None:
-        return None
+        return None, None
     kept = deep_thaw(kept_source.options)
 
     earlier_id = stored.options[_SOURCE_BLOB_REF_OPTION_KEY] if _SOURCE_BLOB_REF_OPTION_KEY in stored.options else None
+    file_layout = None
     if earlier_id != selector:
         earlier = _sync_get_blob(context.session_engine, earlier_id, context.session_id) if type(earlier_id) is str else None
         if earlier is not None:
             implied = _file_implied_options(plugin, mime_type=earlier["mime_type"], filename=earlier["filename"], caller_options={})
             for key, value in implied.items():
                 if key in kept and kept[key] == value:
-                    del kept[key]
-        # A layout given for the earlier file yields to the one the new file's type states.
+                    file_layout = key
         for key in _type_implied_options(plugin, blob["mime_type"]):
-            if key in kept:
-                del kept[key]
+            if key in kept and kept[key] is not None:
+                file_layout = key
     # An observed-mode guarantee is a promise about one file's columns.
     if (
         earlier_id != selector
@@ -1347,7 +1376,7 @@ def _source_kept_by_single_blob_rebind(
         for schema_key in _GUARANTEE_SCHEMA_OPTION_KEYS:
             if _guarantee_stamp_is_card_owned(kept, stored_options=None, schema_key=schema_key):
                 kept[schema_key] = {key: value for key, value in kept[schema_key].items() if key != "guaranteed_fields"}
-    return replace(kept_source, options=kept) if kept else None
+    return replace(kept_source, options=kept), file_layout
 
 
 def _rebind_reads_another_file(stored: SourceSpec, resolved: _ResolvedSourceBlob, *, context: ToolContext) -> bool:
@@ -1408,9 +1437,13 @@ def _check_kept_options(
     else:
         fit = json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
     if fit.misfits:
+        advice = ""
+        if "delimiter" in fit.misfits:
+            delimiter = delimiter_for_filename(sample.filename) or ","
+            advice = f" The records split with {delimiter!r}, so send options with delimiter {delimiter!r}."
         return refuse(
             f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
-            "Nothing was changed. Look at the new file, then call again and send options for it.",
+            f"Nothing was changed. Look at the new file, then call again and send options for it.{advice}",
             "source_options_file_mismatch",
         )
     return None, fit.checked
@@ -1431,6 +1464,12 @@ def _rebind_cautions(
     if kept is None:
         return ()
     cautions: list[ComposerHint] = []
+    for key in ("delimiter", "format"):
+        if key in kept.options and kept.options[key] is not None:
+            default = "," if key == "delimiter" else "jsonl" if source.options["path"].endswith(".jsonl") else "json"
+            value = source.options[key] if key in source.options else default
+            if kept.options[key] != value:
+                cautions.append(ComposerHint(f"Source '{source_name}' changed {key} from {kept.options[key]!r} to {value!r}."))
     if not checked:
         cautions.append(
             ComposerHint(
@@ -1458,12 +1497,13 @@ def _rebind_hints(
     """Fact lines for what a rebind kept: option names only, and never the description's text."""
     hints: list[ComposerHint] = []
     if kept is not None:
-        hints.append(
-            ComposerHint(
-                f"Source '{source_name}' kept its stored options ({', '.join(sorted(kept.options))}); send options to replace them all.",
-                requires_tools=frozenset(),
-            )
+        names = sorted(
+            k for k in kept.options if k not in ("delimiter", "format") or (k in source.options and kept.options[k] == source.options[k])
         )
+        if names:
+            hints.append(
+                ComposerHint(f"Source '{source_name}' kept its stored options ({', '.join(names)}); send options to replace them all.")
+            )
         hints.extend(cautions)
     if source.description is not None:
         hints.append(
@@ -1496,8 +1536,8 @@ def _execute_set_source_from_blob(
     stored_source = state.sources[source_name] if source_name in state.sources else None
     stored_source_options = stored_source.options if stored_source is not None else None
     # Omitted options keep the stored ones; supplied options replace them whole.
-    kept = (
-        None
+    kept, file_layout = (
+        (None, None)
         if "options" in validated.model_fields_set
         else _source_kept_by_single_blob_rebind(stored_source, blob_id=validated.blob_id, explicit_plugin=validated.plugin, context=context)
     )
@@ -1552,6 +1592,7 @@ def _execute_set_source_from_blob(
         )
     resolved = _resolve_source_blob(
         blob_id=validated.blob_id,
+        file_layout=file_layout,
         rejection_operation=_RejectionOperation.SAVED_GRAPH,
         explicit_plugin=validated.plugin,
         caller_options=caller_options,
@@ -1898,7 +1939,8 @@ _REBIND_OPTIONS_NOTE: Final[str] = (
 )
 # Only the single binding reads the file, so only it can check what it keeps.
 _REBIND_FIT_NOTE: Final[str] = (
-    "Inspect first. Send options for a changed layout. Column guarantees can drop. Detected mismatches are refused by name. Check unverified settings yourself."
+    "Inspect first. If refused, check the named setting and send options for the new file. "
+    "Report any change the answer names with both values. Column guarantees can drop. Check unverified settings yourself."
 )
 
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(

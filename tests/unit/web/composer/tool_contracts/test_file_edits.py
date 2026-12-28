@@ -911,7 +911,9 @@ def record(s: Any, n: str, out: Row) -> None:
     labels = []
     for text in dict.fromkeys(texts):
         tag = ("open", "recorded, not proved")
-        if text.startswith(("Create a new file", "Delete a blob", "Returns the new blob", "Returns the deleted")):
+        if text.startswith(("Report any change the answer names", "If refused, check the named setting")):
+            tag = ("test_rebind_table", "Named refusal with advice or changed file default with both values")
+        elif text.startswith(("Create a new file", "Delete a blob", "Returns the new blob", "Returns the deleted")):
             tag = ("file_effect", "Bytes, metadata, answer and receipt")
         elif text.startswith(("Blob ID to use", "Blob IDs in authoring", "Wire one or more READY", "Ready inline-text blob")):
             tag = ("consume", "Bound file, ordered payloads or reviewed prompt")
@@ -974,15 +976,53 @@ def test_rebind(blob_env: Any, kind: str) -> None:
     assert option.items() <= facts._options(first).items()
     args = {"blob_id": TABLE, "on_success": "rows", "on_validation_failure": "discard"}
     rebound = _execute(ONE, args, first.updated_state, blob_env)
-    # known faults. Explicit settings should survive and each replacement should succeed.
-    if kind == "tab":
-        assert rebound.success and facts._options(rebound)["blob_ref"] == TABLE
-        assert "delimiter" not in facts._options(rebound)  # known lost tab
+    assert rebound.success, [error.message for error in rebound.validation.errors]
+    assert facts._options(rebound)["blob_ref"] == TABLE
+    assert option.items() <= facts._options(rebound).items()
+
+
+@pytest.mark.parametrize("setting", ["delimiter", "format"])
+@pytest.mark.parametrize("derived", [False, True], ids=["kept", "dropped"])
+@pytest.mark.parametrize("reads", [False, True], ids=["misfit", "fits"])
+def test_rebind_table(blob_env: Any, setting: str, derived: bool, reads: bool) -> None:
+    if setting == "delimiter":
+        name, mime, other, replacement = "a.tsv" if derived else "a.csv", "text/csv", "b.csv", "text/csv"
+        old, new = "\t", ","
+        first, second = b"id\tqty\n1\t2\n", b"id\tqty\n3\t4\n" if reads else b"id,qty\n3,4\n"
     else:
-        assert not rebound.success and rebound.updated_state == first.updated_state
-        error = rebound.validation.errors[0]
-        assert error.error_code == "source_options_file_mismatch"
-        if kind == "jsonl":
-            assert f"would read blob '{TABLE}' with format 'json', but the file is not one JSON document" in error.message
-        else:
-            assert "its kept settings (delimiter) do not fit the new file" in error.message
+        name, mime, other, replacement = "a.json", "text/jsonl" if derived else "application/json", "b.json", "application/json"
+        old, new = "jsonl", "json"
+        first, second = b'{"id":1}\n', b'{"id":2}\n{"id":3}\n' if reads else b'[{"id":2}]'
+    with blob_env["engine"].begin() as c:
+        upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], ORIGINAL, name, mime, first)
+        upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], TABLE, other, replacement, second)
+    bound = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=edits.OBSERVED | {setting: old})
+    assert facts._options(bound)[setting] == old
+    result = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, bound.updated_state, blob_env)
+    if not reads and not derived:
+        assert not result.success and result.updated_state is bound.updated_state
+        (error,) = [entry for entry in result.validation.errors if entry.error_code == "source_options_file_mismatch"]
+        assert setting in error.message
+        advice = f"send options with delimiter {new!r}" if setting == "delimiter" else f"Send format {new!r}"
+        assert advice in error.message
+        return
+    assert result.success and facts._options(result)["blob_ref"] == TABLE
+    notice = f"Source 'source' changed {setting} from {old!r} to {new!r}."
+    hints = [hint.text for hint in result.post_call_hints]
+    if reads:
+        assert facts._options(result)[setting] == old
+        assert notice not in hints and notice not in result.approval_notes
+    else:
+        assert setting not in facts._options(result)
+        assert notice in hints and notice in result.approval_notes
+        assert not any(setting in text and "kept its stored options" in text for text in hints)
+
+
+def test_rebind_keeps_unchecked_encoding(blob_env: Any) -> None:
+    with blob_env["engine"].begin() as c:
+        for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, "name\nZoë\n".encode())):
+            upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
+    bound = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=edits.OBSERVED | {"encoding": "ascii"})
+    result = facts._bind(blob_env, ONE, TABLE, bound.updated_state)
+    assert facts._options(result)["encoding"] == "ascii"
+    assert any("not checked" in hint.text for hint in result.post_call_hints)

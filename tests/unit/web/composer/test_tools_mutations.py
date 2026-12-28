@@ -2379,7 +2379,7 @@ class TestRemoveEdge:
         assert len(result.updated_state.edges) == 0
         assert route_of(next(n for n in result.updated_state.nodes if n.id == "t1")) is None
 
-    def test_remove_sink_edge_clears_source_runtime_route(self) -> None:
+    def test_remove_sink_edge_keeps_source_runtime_route(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()
         with_source = execute_tool(
@@ -2417,7 +2417,7 @@ class TestRemoveEdge:
 
         assert result.success is True
         assert len(result.updated_state.edges) == 0
-        assert _default_source(result.updated_state).on_success == "discard"
+        assert _default_source(result.updated_state).on_success == "main"
 
     def test_remove_gate_sink_edges_clears_route_and_fork_runtime_routes(self) -> None:
         state = _empty_state().with_node(

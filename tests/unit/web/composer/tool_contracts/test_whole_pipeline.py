@@ -142,7 +142,7 @@ def document(root: Path, sid: str) -> Row:
 
 def variant(doc: Row, case: str) -> Row:
     args = deepcopy(doc)
-    # Known fault. The wire requires input even for a coalesce, whose runtime uses branches and ignores input and on_error.
+    # The wire requires input even for a coalesce, whose runtime uses branches and ignores input and on_error.
     merge = args["nodes"][-1]
     merge["input"] = merge["branches"]["summary"]
     if case == "extra":
@@ -360,6 +360,8 @@ async def send(ws: Any, tool: str, patch: pytest.MonkeyPatch, doc: Row, action: 
     steps: list[Row] = []
     offers: list[Row] = []
     calls = [variant(doc, key) for key in keys]
+    if action == "reject":
+        calls[-1]["pipeline"]["nodes"][-1]["on_error"] = "discard"
     count = 0
 
     async def reply(**request: Any) -> Any:
@@ -457,7 +459,8 @@ def display(staged: Row, seeded: bool) -> Row:
         lines.append(f'Source "{name}" is added: plugin "csv", on_success "{source["on_success"]}", {suffix}')
     settings = ("node_type", "plugin", "input", "condition", "routes", "fork_to", "on_success", "on_error", "branches", "policy", "merge")
     for node in visible["nodes"]:
-        fields = ['route "both" "fork"' if k == "routes" else f"{k} {json.dumps(node[k])}" for k in settings if k in node]
+        shown = ("node_type", "on_success", "branches", "policy", "merge") if node["node_type"] == "coalesce" else settings
+        fields = ['route "both" "fork"' if k == "routes" else f"{k} {json.dumps(node[k])}" for k in shown if k in node]
         if "options" in node:
             fields.append("options (values not shown)")
         lines.append(f'Node "{node["id"]}" is added: {", ".join(fields)}.')
@@ -612,6 +615,7 @@ def teaching(tool: str, offer: Row, steps: list[Row]) -> list[list[str]]:
         ],
     }
     if tool == EDIT:
+        proofs["Branch inputs for coalesce or row_union."] = ["decide", "The merge approval shows branches without input or on_error"]
         assert proofs.keys() <= set(texts)
     return [[s, *proofs.get(s, ["known" if known.search(s) else "open", "Recorded, not proved"])] for s in texts]
 

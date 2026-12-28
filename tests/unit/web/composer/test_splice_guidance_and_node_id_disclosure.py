@@ -65,10 +65,8 @@ def test_splice_description_discloses_the_whole_pipeline_validity_requirement() 
     # learns the tool, so it states that precondition.
     definitions = {definition["name"]: definition for definition in get_tool_definitions()}
     description = " ".join(definitions["splice_transform"]["description"].split())
-    assert (
-        "The whole resulting pipeline must validate, or the splice is refused and nothing changes; that includes "
-        "errors that were there before the splice, unless the insertion repairs them." in description
-    )
+    assert "A new insertion must fix any earlier errors and leave the whole pipeline valid, or nothing changes." in description
+    assert "A repeat reports existing errors without refusing the same insertion." in description
     assert "Errors that were there before the splice also refuse it." not in description
 
 

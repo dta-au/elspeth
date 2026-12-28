@@ -110,7 +110,10 @@ def test_a_kept_setting_that_does_not_fit_the_new_file_is_refused(
     assert f"kept settings ({', '.join(misfits)})" in error.message
     assert "Nothing was changed" in error.message
     assert "send options for it" in error.message
-    # Setting names only: no column of either file, and no suggested value.
+    if "delimiter" in misfits:
+        separator = "\t" if filename.endswith(".tsv") else ","
+        assert f"send options with delimiter {separator!r}" in error.message
+    # No column of either file or raw control character.
     for word in ("order_id", "email", "oid", "flexible", "\t", ";"):
         assert word not in error.message.replace("; ", " ")
 
@@ -435,3 +438,25 @@ def test_a_source_with_a_file_and_new_content_is_repaired_by_keeping_one(blob_en
     assert "either an existing blob_id or new inline_blob content, never both" in explained[1]
     kept = propose(blob_id=uploaded)
     assert kept.acceptable, [(error.error_code, error.message) for error in kept.result.validation.errors]
+
+
+@pytest.mark.parametrize("kept", [";", "\t"])
+@pytest.mark.parametrize(
+    ("content", "is_misfit"),
+    [
+        ("a,b\n1,2\n3,4\n", True),
+        ("a,b\n1,2\n3,4,5\n6,7\n", True),
+        ("a,b\n1\n3,4\n", True),
+        ("a,b\n", True),
+        ('"name, first"\nAnn\nBob\n', False),
+        ("name, first\nAnn\nBob\n", False),
+    ],
+    ids=["clean", "ragged", "short-record", "header-only", "quoted-name", "plain-name"],
+)
+def test_a_kept_delimiter_stands_only_where_no_record_splits(kept: str, content: str, is_misfit: bool) -> None:
+    """One irregular record does not turn a comma file into a file with one column."""
+    config = CSVSourceConfig.from_dict(
+        {"path": "new.csv", "delimiter": kept, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+    )
+    raw = content.encode()
+    assert ("delimiter" in csv_rebind_fit(config, FileSample(raw, "new.csv", "text/csv", len(raw))).misfits) is is_misfit

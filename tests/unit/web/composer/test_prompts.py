@@ -1727,7 +1727,7 @@ class TestSkillFollowsCurrentToolBehaviour:
         # tools that run _post_mutation_invariant_error also refuse a standing
         # invalid node configuration, so the text is not a closed list.
         assert (
-            "A `set_pipeline` or `splice_transform` must leave the whole pipeline valid, or it is refused with no "
+            "A `set_pipeline` or new insertion with `splice_transform` must leave the whole pipeline valid, or it is refused with no "
             "proposal; for a `splice_transform`, that includes errors that were there before it, unless the insertion "
             "repairs them. Some other changes also refuse an invalid node configuration anywhere in the pipeline, "
             "even one already there." in flattened

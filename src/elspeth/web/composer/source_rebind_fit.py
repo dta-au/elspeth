@@ -10,6 +10,7 @@ module.
 from __future__ import annotations
 
 import codecs
+import csv
 import io
 import json
 from collections.abc import Sequence
@@ -91,6 +92,17 @@ def _encoding_shown(encoding: str, sample: FileSample) -> bool:
     return text.isascii() or codecs.lookup(encoding).name in ("utf-8", "utf-8-sig")
 
 
+def _only_the_header_splits(config: CSVSourceConfig, sample: FileSample, delimiter: str) -> bool:
+    """Whether the delimiter occurs in the one column's name alone: there are records, and it splits none."""
+    try:
+        text = decode_leading_text(sample.content, config.encoding, complete=sample.size_bytes == len(sample.content))
+        rows = [row for row in csv.reader(io.StringIO(text), delimiter=delimiter) if row]
+    except (UnicodeError, csv.Error):
+        return False
+    records = rows[config.skip_rows + 1 :]
+    return bool(records) and all(len(row) == 1 for row in records)
+
+
 def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
     """Check kept CSV settings against the new file's header, or its first record when ``columns`` is set."""
     usual_delimiter = delimiter_for_filename(sample.filename) or ","
@@ -127,7 +139,7 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
     misfits: list[str] = []
     if len(kept.observed_headers) == 1 and usual.runtime_headers is not None and len(usual.runtime_headers) > 1:
         declared = declared_source_schema_field_names(config.schema_config)
-        if not (declared and names is not None and fits(names)):
+        if not (declared and names is not None and fits(names)) and not _only_the_header_splits(config, sample, usual_delimiter):
             misfits.append("delimiter")
             names = usual.runtime_headers
     if names is None:

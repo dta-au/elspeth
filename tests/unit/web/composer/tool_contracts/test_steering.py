@@ -84,7 +84,11 @@ PROOFS = {
     HANDOFF: (
         "test_handoff",
         "Saved graphs, empty start in test_empty_reset_remembers_the_open_gate_on_the_newest_draft",
-        {"Park keeps the visible draft.", "reset_to_turn_start restores the starting graph or an empty draft if none was saved."},
+        {
+            "Park keeps the visible draft.",
+            "reset_to_turn_start restores the starting graph or an empty draft if none was saved.",
+            "Saving a new draft version closes a pending pipeline proposal without approval.",
+        },
     ),
     HINT: ("offer", "Trigger enum", {"Valid triggers: `proactive_security_safety` and `proactive_red_listed_plugin`."}),
 }
@@ -498,7 +502,9 @@ begin: Callable[[Any, UUID], Awaitable[tuple[ComposerOperationRunning, GraphReco
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("path", "action"), [(p, a) for p in read.PROVIDER for a in (ACTIONS if p == "web" else ACTIONS[:1])])
+@pytest.mark.parametrize(
+    ("path", "action"), [(p, a) for p in read.PROVIDER for a in (ACTIONS if p == "web" else ACTIONS[:1])] + [("web", "park_changed")]
+)
 async def test_handoff(
     operation_store: Any, path: str, action: str, registry: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -553,6 +559,10 @@ async def test_handoff(
     state = await store.stored_draft(sessions, sid)
     assert state == changed
     assert [p.id for p in await sessions.list_composition_proposals(sid, status="pending")] == [proposal.id]
+    changed_park = action == "park_changed"
+    if changed_park:
+        action = "park"
+        state = replace(state, metadata=replace(state.metadata, name="Candidate to park"))
     args = {"action": action, "message": "Which output do you need?"}
     lead = [planner._response_with_call_id(f"lead_{i}", read.GRAMMAR, []) for i in range(3 if senior else 0)]
     if path == "web" and action == "park":
@@ -597,14 +607,15 @@ async def test_handoff(
     )
     assert terminal.status == "completed" and authority.get(session_id=sid, operation_id=running.claim.operation_id) == terminal
     head = await sessions.get_current_state(sid)
-    assert head.id == current.id if park else head.derived_from_state_id == target.id
-    expected = initial if target == first else changed
+    kept_head = park and not changed_park
+    assert head.id == current.id if kept_head else head.derived_from_state_id == target.id
+    expected = state if changed_park else initial if target == first else changed
     saved = await store.stored_draft(sessions, sid)
-    assert saved == replace(expected, version=(1 if plan else 2) if park else 3)
+    assert saved == replace(expected, version=(1 if plan else 2) if kept_head else 3)
     ledger(engine, sid, [("provider/planner-v1", 10, 5)] * count)
     with engine.connect() as c:
         states = models.composition_states_table
-        if not park:
+        if not kept_head:
             assert c.scalar(select(states.c.provenance).where(states.c.id == str(head.id))) == "graph_recovery"
         table = models.chat_messages_table
         messages = c.execute(select(table).order_by(table.c.sequence_no)).all()
@@ -612,7 +623,7 @@ async def test_handoff(
         pending = c.execute(select(models.composition_proposals_table)).one()
         assert not c.execute(select(models.approvals_table)).all()
         events = c.execute(select(models.interpretation_events_table)).all()
-    assert pending.id == str(proposal.id) and pending.status in ({"pending"} if park else {"pending", "rejected"})  # known
+    assert pending.id == str(proposal.id) and pending.status == ("pending" if kept_head else "rejected")
     if not plan:
         (event,) = events
         assert event.id == str(opened.event.id) and (event.choice, event.accepted_value, event.resolved_at) == ("pending", None, None)
@@ -623,7 +634,10 @@ async def test_handoff(
     assert [m.id for m in visible] == [str(user.id), str(settlement.receipt_id), str(parent)]
     notice, audit, reply = messages[messages.index(visible[1]) : messages.index(visible[2]) + 1]
     assert audit.role == "audit" and sum(bool(m.tool_calls and m.tool_calls[0]["_kind"] == "llm_call_audit") for m in messages) == count
-    assert audit.id == str(uuid5(settlement.receipt_id, "audit")) and reply.content == args["message"]
+    suffix = "" if kept_head else " The pending pipeline proposal was closed without approval."
+    assert reply.raw_content == (None if kept_head else args["message"])
+    assert audit.id == str(uuid5(settlement.receipt_id, "audit"))
+    assert reply.content == args["message"] + suffix
     assert notice.composition_state_id == audit.composition_state_id == reply.composition_state_id == str(head.id)
     fact = json.loads(audit.content)
     assert fact["action"] == action and fact["target_state_id"] == str(target.id) and fact["state_id"] == str(head.id)
@@ -631,20 +645,20 @@ async def test_handoff(
     if park:
         (bookmark,) = parks
         assert bookmark.state_id == str(head.id) and bookmark.id == fact["park_id"]
-        assert notice.content == f"Draft parked as {bookmark.id}. The graph remains visible.", HANDOFF
+        assert notice.content == f"Draft parked as {bookmark.id}. The graph remains visible.{suffix}", HANDOFF
     else:
         assert not parks and fact["park_id"] is None
         restored = (
             f"Restored saved draft {target.id} as a new editable version. Execution readiness and approvals require current checks. "
             "The abandoned working candidate was not captured. Uploads and history remain."
         )
-        assert notice.content == restored or (notice.content.startswith(restored) and str(proposal.id) in notice.content)  # known
+        assert notice.content == restored + suffix
     response = json.loads(terminal.result_json)
     assert response["recovery_notice"]["id"] == notice.id and response["recovery_notice"]["content"] == notice.content
     if pending.status == "pending":
         assert [p["id"] for p in response["proposals"]] == [pending.id]
-    assert response["message"]["id"] == reply.id and response["message"]["content"] == args["message"]
-    if path == "web" and park:
+    assert response["message"]["id"] == reply.id and response["message"]["content"] == reply.content
+    if path == "web" and kept_head:
         step = {
             "arguments": args,
             "answer": {"message": reply.content, "action": fact["action"], "notice": notice.content.replace(bookmark.id, "<park>")},

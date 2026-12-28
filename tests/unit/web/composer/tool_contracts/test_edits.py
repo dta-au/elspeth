@@ -161,7 +161,10 @@ Source "orders": options change (values not shown).""".splitlines(),
     "set_output": """Output "main", plugin: "csv" becomes "json".
 Output "main", description: not set becomes "Write orders.".
 Output "main": options change (values not shown).""".splitlines(),
-    "remove_output": ('Output "main" is removed. It had: plugin "csv", on_write_failure "other", options (values not shown).',),
+    "remove_output": (
+        'Output "main" is removed. It had: plugin "csv", on_write_failure "other", options (values not shown).',
+        'Edge "send" from "step" to "main" is removed.',
+    ),
     "upsert_node": """Node "prep", input: "raw" becomes "fresh".
 Node "prep", on_success: "mid" becomes "other".
 Node "prep", on_error: "discard" becomes "archive".
@@ -170,9 +173,11 @@ Node "prep": options change (values not shown).""".splitlines(),
     "remove_node": (
         'Node "prep" is removed. It had: node_type "transform", plugin "passthrough", input "raw", on_success "mid", '
         'on_error "discard", options (values not shown).',
+        'Edge "feed" from "source" to "prep" is removed.',
+        'Edge "link" from "prep" to "step" is removed.',
     ),
-    "upsert_edge": ('Node "step", on_success: "main" becomes "other".',),
-    "remove_edge": ('Node "step", on_success: "main" becomes not set.',),
+    "upsert_edge": ('Node "step", on_success: "main" becomes "other".', 'Edge "send", label: not set becomes "Orders".'),
+    "remove_edge": ('Node "step", on_success: "main" becomes not set.', 'Edge "send" from "step" to "main" is removed.'),
 }
 EXAMPLE = {
     "id": "e_judge_layers_error",
@@ -211,6 +216,45 @@ def draft(n: str) -> CompositionState:
 def same_draft(actual: CompositionState, wanted: CompositionState) -> None:
     assert tuple(actual.sources) == tuple(wanted.sources)
     assert actual == wanted
+
+
+@pytest.mark.parametrize("target", ["other", "fresh"])
+def test_source_route_takes_its_drawn_sink_edge(target: str, live: Any) -> None:
+    state = draft("set_source")
+    side, *other = state.edges
+    side = replace(side, label="Order stream")
+    state = replace(state, edges=(side, *other))
+    if target == "fresh":
+        consumer = replace(state.nodes[0], id="next_step", input=target)
+        state = replace(state, nodes=(*state.nodes, consumer))
+    args = dict(GRAPH["set_source"], on_success=target)
+    result = execute_tool("set_source", args, state, live[1], plugin_snapshot=live[1].snapshot)
+    assert result.success and result.updated_state.sources["orders"].on_success == target
+    if target == "other":
+        assert result.to_dict()["applied_component"]["edges"][0]["id"] == side.id
+        large = replace(state, edges=(replace(side, label="X" * 17000), *other))
+        moved = execute_tool("set_source", args, large, live[1], plugin_snapshot=live[1].snapshot)
+        assert moved.success and "applied_component" not in moved.to_dict()
+        notice = "Edge 'side' moved from 'archive' to 'other'."
+        assert moved.to_dict()["post_call_hints"][0]["text"] == notice
+    else:
+        notice = "Removed edge 'side' to 'archive'."
+    assert result.to_dict()["post_call_hints"][0]["text"] == notice
+    assert not result.validation.errors
+    expected = (replace(side, to_node=target), *other) if target == "other" else tuple(other)
+    assert result.updated_state.edges == expected
+    bare = execute_tool("set_source", args, replace(state, edges=tuple(other)), live[1], plugin_snapshot=live[1].snapshot)
+    assert bare.success and bare.updated_state.edges == tuple(other)
+    assert not bare.post_call_hints
+
+
+def test_remove_source_edge_keeps_required_route(live: Any) -> None:
+    state = draft("remove_edge")
+    result = execute_tool("remove_edge", {"id": "side"}, state, live[1], plugin_snapshot=live[1].snapshot)
+    assert result.success
+    assert result.updated_state.sources == state.sources
+    assert result.updated_state.edges == state.edges[1:]
+    assert "source_on_success_dangling" not in {error.error_code for error in result.validation.errors}
 
 
 def seed(s: Any) -> None:
@@ -384,6 +428,10 @@ def evidence(n: str) -> dict[str, tuple[str, str]]:
     return {
         "set_source": {
             "Source plugin name.": ("effect", "orders.plugin becomes null"),
+            "A drawn output edge follows a new output or disappears for a processing connection.": (
+                "effect",
+                "test_source_route_takes_its_drawn_sink_edge checks both destinations and a bare route",
+            ),
             "Explicit non-empty failure choice required for new sources.": ("rejection", "incoming needs on_validation_failure"),
             "Omit only to preserve the same existing source's choice.": ("effect", "orders retains main"),
         },
@@ -415,10 +463,14 @@ def evidence(n: str) -> dict[str, tuple[str, str]]:
             "Remove a node and all its edges.": ("effect", "prep, feed and link removed, side retained"),
             "Node ID to remove.": ("rejection", "main is not a node"),
         },
-        "upsert_edge": {},
+        "upsert_edge": {"Display label.": ("effect", "The approval names the edge and the label change")},
         "remove_edge": {
-            "Remove an edge by ID.": ("effect", "send removed and step success route cleared"),
+            "Remove an edge by ID.": ("effect", "The approval names send and its endpoints and the step success route clears"),
             "Edge ID to remove.": ("rejection", "step is not an edge"),
+            "Removing a source edge leaves its required on_success route in place.": (
+                "effect",
+                "test_remove_source_edge_keeps_required_route checks source and edge",
+            ),
         },
     }[n]
 

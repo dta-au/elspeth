@@ -642,8 +642,8 @@
     ],
     [
       "Branch inputs for coalesce or row_union.",
-      "open",
-      "Recorded, not proved"
+      "decide",
+      "The merge approval shows branches without input or on_error"
     ],
     [
       "For row_union, every branches value is a real consumed input connection; input must repeat the first value only as an adapter placeholder.",

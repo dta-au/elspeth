@@ -94,12 +94,12 @@ def _node_component(node: NodeSpec) -> _Component:
         (
             ("node_type", node.node_type),
             ("plugin", node.plugin),
-            ("input", node.input),
+            ("input", None if node.node_type == "coalesce" else node.input),
             ("condition", node.condition),
             *((f"route {_shown(label)}", target) for label, target in (node.routes or {}).items()),
             ("fork_to", node.fork_to),
             ("on_success", node.on_success),
-            ("on_error", node.on_error),
+            ("on_error", None if node.node_type == "coalesce" else node.on_error),
             *((f"trigger {name}", value) for name, value in (node.trigger or {}).items()),
             ("branches", node.branches),
             ("policy", node.policy),
@@ -162,6 +162,15 @@ def _draft_changes(before: CompositionState, after: CompositionState, *, name_op
                 yield f"{component.title}, {name}: {was} becomes {now}."
         if name_options and earlier.options_hash != component.options_hash:
             yield f"{component.title}: options change (values not shown)."
+    edges = {edge.id: edge for edge in after.edges}
+    for edge in before.edges:
+        if edge.id not in edges:
+            yield f"Edge {_shown(edge.id)} from {_shown(edge.from_node)} to {_shown(edge.to_node)} is removed."
+        elif edge.label != edges[edge.id].label:
+            label = edges[edge.id].label
+            was = _shown(edge.label) if edge.label is not None else "not set"
+            now = _shown(label) if label is not None else "not set"
+            yield f"Edge {_shown(edge.id)}, label: {was} becomes {now}."
     # The order of the sources is the order in which a run reads them.
     kept_before = tuple(name for name in before.sources if name in after.sources)
     kept_after = tuple(name for name in after.sources if name in before.sources)
@@ -245,8 +254,9 @@ def build_tool_proposal_summary(
         )
 
     if tool_name == "patch_source_options":
+        source_name = redacted_arguments.text("source_name") or "source"
         return ToolProposalSummary(
-            summary="Update source options.",
+            summary=f"Update options for source {_shown(source_name)}.",
             rationale=rationale,
             affects=affects,
             redacted_arguments=redacted_arguments,

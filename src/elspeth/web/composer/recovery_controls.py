@@ -49,12 +49,14 @@ def recovery_tool_definitions(dialect: ToolContractDialect) -> list[FunctionTool
             "Use alone to end this turn and talk to the user. Park keeps the visible draft. "
             "reset_to_turn_start restores the starting graph or an empty draft if none was saved. reset_to_safe_checkpoint opens an editable checkpoint "
             "or an empty draft if none exists. Resets keep decisions owed and need not save the broken draft. "
+            "Saving a new draft version closes a pending pipeline proposal without approval. "
             "Wait for the server receipt before claiming success.",
         ),
         (
             "restore_parked_graph",
             RestoreArguments,
             "Use alone to restore the advertised draft and end this turn with your message. "
+            "Restoring a draft closes a pending pipeline proposal without approval. "
             "Match decisions owed, pending review sites, source contract demands and ordered sources and nodes except their descriptions. This neither approves a run nor undoes external effects.",
         ),
     ):
