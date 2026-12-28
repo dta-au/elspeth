@@ -262,7 +262,7 @@ class TestStage1Validation:
             pytest.param(
                 {"transform_on_error": ""},
                 "connection_label_invalid",
-                "on_error must be a sink name or 'discard'",
+                "Set on_error to a sink name or 'discard'.",
                 id="transform-on_error-empty",
             ),
             pytest.param({"output_name": "Main"}, "output_name_invalid", "must be lowercase", id="output-name-uppercase"),

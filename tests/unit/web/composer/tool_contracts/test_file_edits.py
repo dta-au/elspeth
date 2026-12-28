@@ -915,7 +915,9 @@ def record(s: Any, n: str, out: Row) -> None:
             tag = ("file_effect", "Bytes, metadata, answer and receipt")
         elif text.startswith(("Blob ID to use", "Blob IDs in authoring", "Wire one or more READY", "Ready inline-text blob")):
             tag = ("consume", "Bound file, ordered payloads or reviewed prompt")
-        elif text.startswith(("Composer pins sha256", "Returns the `field_path`", "Place a secret reference", "Top-level config option")):
+        elif text.startswith(
+            ("Composer pins sha256", "Once applied, returns `field_path`", "Place a secret reference", "Top-level config option")
+        ):
             tag = ("test_file_edit", "Named field, saved marker and answer")
         elif any(
             word in text

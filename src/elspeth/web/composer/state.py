@@ -378,6 +378,25 @@ def _label_message(value: str, *, field_label: str) -> str | None:
     return None
 
 
+def on_error_guidance(
+    input_name: str | None, sources: Mapping[str, SourceSpec], nodes: tuple[NodeSpec, ...], *, brief: bool = False
+) -> str:
+    """Describe gate and transform choices. Only the DAG decides actual group membership."""
+    possible_group = (
+        bool(input_name)
+        and not any(source.on_success == input_name for source in sources.values())
+        and any(node.node_type in ("coalesce", "row_union", "collector") for node in nodes)
+    )
+    if brief:
+        if possible_group:
+            return "on_error: sink, 'discard' or group's last step (row counts as lost)."
+        return "Set on_error to a sink name or 'discard'."
+    choices = "Use a sink name to keep failed rows or 'discard' for no output."
+    if possible_group:
+        return choices + " In a group, name the step that closes it to count the row as lost."
+    return choices
+
+
 @trust_boundary(
     tier=3,
     source="NodeSpec.from_dict accepts only text labels, but directly constructed nodes can contain non-text branch entries.",
@@ -441,9 +460,9 @@ def _routing_label_errors(
                     label(component, node.on_success, "Transform on_success connection name")
             if node.on_error is not None:
                 if not node.on_error.strip():
-                    add(component, "on_error must be a sink name or 'discard'")
+                    add(component, on_error_guidance(node.input, sources, nodes, brief=True))
                 elif node.on_error != _DISCARD_ROUTE_TARGET:
-                    label(component, node.on_error, "Transform on_error sink name")
+                    label(component, node.on_error, "Transform on_error destination")
         elif node.node_type == "aggregation":
             if node.on_success is not None:
                 if not node.on_success.strip():
@@ -469,9 +488,9 @@ def _routing_label_errors(
                 label(component, destination, f"Route destination for label '{route_label}'")
             if node.on_error is not None:
                 if not node.on_error.strip():
-                    add(component, "on_error must be a sink name or 'discard'")
+                    add(component, on_error_guidance(node.input, sources, nodes, brief=True))
                 elif node.on_error != _DISCARD_ROUTE_TARGET:
-                    label(component, node.on_error, "Gate on_error sink name")
+                    label(component, node.on_error, "Gate on_error destination")
             for branch in node.fork_to or ():
                 if not branch or not branch.strip():
                     add(component, "Fork branch names must not be empty")
@@ -3884,9 +3903,7 @@ def edge_lowering_error(edge: EdgeSpec, *, from_kind: ComponentKind | None, to_k
         return f"Only gates can use '{edge_type}' edges; '{edge.from_node}' is a {from_kind}."
     if from_kind in ("transform", "aggregation"):
         if edge_type == "on_error" and to_kind is not None and to_kind != "output":
-            return (
-                f"{from_kind.capitalize()} '{edge.from_node}' on_error must route to a sink or 'discard'; '{edge.to_node}' is a {to_kind}."
-            )
+            return f"{from_kind.capitalize()} '{edge.from_node}' on_error edges must target a sink; '{edge.to_node}' is a {to_kind}."
         return None
     if from_kind == "collector":
         if edge_type == "on_error":
@@ -9578,8 +9595,7 @@ class CompositionState:
                     errors.append(
                         _err(
                             f"node:{node.id}",
-                            f"Gate '{node.id}' is missing required field 'on_error'. Set on_error to a sink name "
-                            "that receives the rows the gate cannot route, or to 'discard' to send them to no output.",
+                            f"Gate '{node.id}' needs on_error. " + on_error_guidance(node.input, self.sources, self.nodes),
                             "high",
                             "gate_missing_on_error",
                         )

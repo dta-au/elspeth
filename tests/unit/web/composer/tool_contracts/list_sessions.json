@@ -1,9 +1,9 @@
 {
  "teaching": [
   [
-   "List all saved composition sessions.",
-   "open",
-   "Readable files only"
+   "List readable saved composition sessions.",
+   "check_directory",
+   "Readable sessions listed, invalid JSON excluded"
   ]
  ],
  "mcp": {
@@ -23,21 +23,10 @@
        "success": true,
        "data": {
         "sessions": []
-       },
-       "state": {
-        "version": 1,
-        "metadata": {
-         "name": "Untitled Pipeline",
-         "description": ""
-        },
-        "sources": {},
-        "nodes": [],
-        "edges": [],
-        "outputs": []
        }
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {},
        "variant": "completed"
       }
@@ -52,10 +41,10 @@
        6
       ],
       "answer": {
-       "$block": "a87151bc3e8d0d78"
+       "$block": "d3f25fadc58bcedb"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {},
        "variant": "completed"
       }
@@ -70,10 +59,10 @@
        6
       ],
       "answer": {
-       "$block": "a87151bc3e8d0d78"
+       "$block": "d3f25fadc58bcedb"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {},
        "variant": "completed"
       }
@@ -102,7 +91,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -115,7 +104,7 @@
    }
   ],
   "blocks": {
-   "a87151bc3e8d0d78": {
+   "d3f25fadc58bcedb": {
     "success": true,
     "data": {
      "sessions": [
@@ -135,17 +124,6 @@
        "version": 5
       }
      ]
-    },
-    "state": {
-     "version": 6,
-     "metadata": {
-      "name": "Unsaved",
-      "description": ""
-     },
-     "sources": {},
-     "nodes": [],
-     "edges": [],
-     "outputs": []
     }
    }
   }

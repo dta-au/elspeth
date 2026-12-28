@@ -34,16 +34,16 @@ def test_delivered_new_structured_requirements_do_not_offer_flat_token_wiring() 
     delivered = " ".join(build_system_prompt(None).split())
     rule = delivered.split("**HARD RULE", 1)[1].split("These checks stack.", 1)[0]
 
-    assert "A legacy flat token is not an alternative to structured wiring" in rule
+    assert "A flat token is not an alternative to structured wiring" in rule
     assert "slot (preferred), or the legacy flat token" not in rule
     assert "staging and wiring happen in the same mutation" in rule
 
 
-def test_delivered_legacy_compatibility_does_not_replace_structured_slots() -> None:
+def test_delivered_flat_placeholder_rule_does_not_replace_structured_slots() -> None:
     delivered = " ".join(build_system_prompt(None).split())
 
-    assert "Historical legacy-only flat tokens remain supported when no pending `vague_term` requirement matches that term" in delivered
-    assert "Other review kinds may coexist with that legacy token" in delivered
+    assert "A flat placeholder works only without a matching pending `vague_term` requirement" in delivered
+    assert "Other review kinds may coexist with it" in delivered
     assert "A flat `{{interpretation:<term>}}` placeholder also wires the slot" not in delivered
 
 
@@ -108,7 +108,7 @@ def test_structured_wiring_matches_actual_resolution(mode: str) -> None:
             delivered_error = arg_error_payload(rejection.value, "request_interpretation_review")["error"]
             assert "one matching pending vague_term requirement" in delivered_error
             assert "at least one matching interpretation_ref" in delivered_error
-            assert "legacy-only: exactly one placeholder with no matching pending vague_term" in delivered_error
+            assert "without a staged row: exactly one placeholder with no matching pending vague_term" in delivered_error
         with pytest.raises(InterpretationPlaceholderConsumedError):
             _patch_structured_interpretation_prompt(
                 options=node.options, affected_node_id=node.id, user_term="clarity", accepted_value="Use concrete nouns."

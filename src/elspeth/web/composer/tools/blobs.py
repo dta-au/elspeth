@@ -506,8 +506,7 @@ def _sync_get_blob(engine: Engine, blob_id: str, session_id: str | None = None) 
 _BLOB_ID_UUID_ERROR = (
     "blob_id is not a valid UUID. Use list_blobs or "
     "list_composer_blobs to select an uploaded blob, ask the user to "
-    "upload the source file, or use create_blob for inline content "
-    "before calling this tool."
+    "upload the source file, or submit inline text if supported."
 )
 
 
@@ -533,15 +532,15 @@ _BLOB_LIST_SCHEMA: Final = {
 }
 _BLOB_LIST_GUIDANCE: Final[str] = (
     "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
-    "`Incomplete list:` gives this tool's next offset or End of list. "
-    "An unlisted file still works by its id; no tool finds a file by name."
+    "`Incomplete list:` gives the next offset or End of list. "
+    "Use eligible ready files on other pages by ID. No tool finds a file by name."
 )
 
 # Fixed lead-in of the one hint that marks a listing as incomplete. It is the
 # marker: ``blob_list_is_incomplete`` and the planner recognise the hint by it
 # alone, so the wording after it can change without touching either.
 _BLOB_LIST_INCOMPLETE_PREFIX: Final[str] = "Incomplete list: "
-_BLOB_LIST_BY_ID: Final[str] = "A file that is not listed still exists and still works by its id. No tool finds a file by name."
+_BLOB_LIST_BY_ID: Final[str] = "Use eligible ready files on other pages by ID. No tool finds a file by name."
 
 
 def _blob_list_incomplete_hint(*, total: int, ready_only: bool, offset: int = 0) -> ComposerHint:
@@ -745,7 +744,7 @@ _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_COMPOSER_BLOBS_RESPONSE,
     description=(
-        "List ready blobs available for audited inline-content authoring. "
+        "List ready files. Only text files can be used inline. "
         "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, "
         "and `filename`; never content bytes. " + _BLOB_LIST_GUIDANCE
     ),
@@ -1598,7 +1597,7 @@ def _structured_prompt_template_refusal(
         return (
             f"Node '{node_id}' has a structured prompt with interpretation slots, and this path cannot put a file on it. "
             f"To replace the whole prompt with a file, call wire_blob_inline_ref on node:{node_id}.options.prompt_template: "
-            "it removes the structured parts and the old prompt's term reviews, and the file gets its own review card. "
+            "it removes the structured parts and the old prompt's term reviews, and the file needs approval. "
             "To keep the structured prompt, edit its text parts in place with change_substring or patch_node_options on "
             "prompt_template_parts, preserving interpretation_ref entries."
         )
@@ -1627,11 +1626,10 @@ def _structured_prompt_template_refusal(
             f"Node '{node_id}' has a structured prompt, and this call sends different prompt_template text without "
             "prompt_template_parts. Nothing was changed. If you are NOT replacing this prompt (for example the node was "
             "re-sent while changing something else), make the other change with a narrower tool that leaves this node "
-            "alone, or send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') returns "
+            "alone, or send the node whole and unedited if get_pipeline_state(component='set_pipeline_arguments') returns "
             "it. To keep the term, edit the text in prompt_template_parts and preserve its interpretation_ref entries. "
             "Only to REPLACE the whole prompt with new text, send prompt_template together with "
-            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets its own review "
-            "card."
+            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text needs review."
         )
     return None
 
@@ -1850,13 +1848,13 @@ _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
         "Author a widened blob_ref inline_content marker at a canonical field_path. "
         "Composer pins sha256 from blob metadata; callers must not pass content bytes. "
         "Only inline-text MIME is accepted; upload or create a plain-text .txt or .md file for a prompt. "
-        "A user-created or agent-authored UTF-8 prompt file opens a mandatory full-content llm_prompt_template review card; changes require review again. "
+        "User and agent UTF-8 prompt files need full-content llm_prompt_template approval after binding or changes. Cards can be delayed or unavailable. "
         "Only prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole queries. "
-        "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
+        "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file needs approval. "
         "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
         "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
         "The refusal names the repairs. "
-        "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
+        "Once applied, returns `field_path` and, for removed prompt reviews, `superseded_review_ids`."
     ),
     json_schema={
         "type": "object",

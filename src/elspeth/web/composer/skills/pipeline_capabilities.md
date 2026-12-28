@@ -56,31 +56,30 @@ repetition window but does not un-supply anything already read: a fact stays
 supplied for the whole request, so repair through step 3's structured-repair
 reads, which carry what a re-read cannot. Where your palette also carries
 state-mutating tools, a turn's calls apply in order against the state each one
-leaves behind. When a successful mutation result includes `applied_component`,
-that field is the authoritative post-change state of everything it names,
-except that its review rows omit `id` and `status`; do
-not call `get_pipeline_state` to confirm those components. Use
-`get_pipeline_state` only for an untouched component, a whole-document
-question, a review's status, or a successful mutation that omits the echo. A successful result
-whose hint reports the pipeline unchanged needs no confirming read. A
-routing-only `upsert_node` returns `routing_update` instead of the echo; it is
-authoritative for the routes it names.
+leaves behind. `applied_component` gives the authoritative post-change state
+in authoring form. For named components, do not call `get_pipeline_state` to confirm.
+Review rows omit `id` and `status` and may exclude the structured prompt review.
+Use `get_pipeline_state` only for untouched components, whole-document questions,
+review status or a missing echo after success. Never recheck an echo or a
+successful no-op. For applied routing-only edits, trust `routing_update`
+instead of the echo for the routes it names.
 
-For an existing transform's routing edit, send `upsert_node` with
-`routing_only=true`, `id`, `node_type`, `input` (the current one when it does
-not change) and only the routes that change; its plugin, options, description
-and every route you leave out stay as stored, and a null route is refused. A
-review of what feeds the step (prompt shield) re-opens when the rewire changes
-that fact; the result names each in `reopened_reviews`, and each must be approved again
-before a run. Any other change to a step re-sends it whole. `upsert_node`
-replaces the whole node: an omitted `description` is dropped and the supplied
-`options` replace the old ones, so resupply both; an omitted `on_error` keeps
-the existing choice.
+For an existing transform's routing edit, use `upsert_node` where offered.
+Send `routing_only=true`, `id`, `node_type`, `input` (even unchanged) and only
+changed routes. Never send null routes. Omitted routes, plugin, options and
+description stay. A prompt shield review re-opens if what feeds the step
+changes. After the edit, `reopened_reviews` lists up to 32 and
+`reopened_review_count` counts all. Each needs approval again before a run.
+Use narrow tools for wording or options. Without `routing_only`, `upsert_node`
+replaces the node. Resend both fields because an omitted `description` is dropped
+and the supplied `options` replace the old ones. Only for the same node kind,
+an omitted `on_error` keeps the existing choice.
 
-Use `get_pipeline_state(since_start=true)` for the net changes since this turn
-began: exact values, components keyed by identity, their order reported
-separately (`sources_order` and a merge's `branches_order` only when it
-changed). A whole-graph read too large to return becomes a structural `view`
+With a request-start baseline, use `get_pipeline_state(since_start=true)` for
+net changes this turn. It gives exact values keyed by component identity and
+reports node, edge and output order separately. `sources_order` and a merge's
+`branches_order` appear only on reordering. An oversized graph read returns a
+structural `view`
 without option values or descriptions, or is refused
 (`inspection_response_too_large`) when diagnostics fill the response: name a
 component or a `field_path` instead. Read an exact value with `field_path`;
@@ -120,14 +119,14 @@ environment interpolation.
 [capability:topology]
 
 Pipelines have one or more named sources, zero or more structural/processing
-nodes, explicit connections, and one or more named outputs. Connection strings
-are the routing contract: a producer's `on_success`, `routes`, or `fork_to`
-value must match a downstream node's `input` or an output's `sink_name`.
+nodes, explicit connections, and one or more named outputs. Match `on_success`,
+`fork_to` and named `routes` destinations to downstream inputs, branch
+bindings or `sink_name`. Gate targets `fork` and `discard` are special.
 New sources, transforms, aggregations, gates and sinks require an explicit non-empty
 failure choice. Do not rely on an implicit discard default. Choose `discard`
 or an eligible named route according to the requested workflow; named routing
 still must satisfy sink and required-control policy. An incremental update may
-omit the field to preserve that same component's existing choice. Full pipeline
+omit the field to preserve that component's choice if its kind stays the same. Full pipeline
 replacement requires the choices again. Null and empty are not choices.
 Public YAML import uses this explicit-choice rule even for
 internal placeholder plugin names; it grants no resume authority.
@@ -146,8 +145,8 @@ route alone does not disprove required-row retention.
 
 Error policies are narrower: transform/aggregation/gate `on_error` ordinarily
 names `discard` or an output `sink_name`, never an arbitrary processing input.
-A transform or gate inside a valid bound region may instead divert loss to
-that enclosing region's closer. Aggregations cannot use this exception. Node
+In a group a transform or gate can name the step that closes it to count
+the row as lost. Aggregations cannot. Node
 ids ordinarily identify components rather than connections. The only implicit
 self-publishing node kinds are `aggregation`, `queue`, and `coalesce`: when
 `on_success` is omitted, each publishes under its own node id, and a downstream
@@ -163,13 +162,14 @@ component; `row_union` requires an explicit `on_success` connection.
   by subscripting the row namespace — `row['field']`; a bare field name is
   not in scope and is rejected. `get_expression_grammar` is the full grammar
   authority. A boolean `condition` routes on exactly the labels `"true"` and
-  `"false"`; each route value is a sink name, a downstream node's `input`
-  connection, `fork`, or `discard`.
+  `"false"`. For text, use the returned labels. Map each label to a sink,
+  downstream `input`, `fork`, or `discard`. Supply `fork_to` with all branch
+  names exactly when a route targets `fork`.
   Every gate requires node-level `on_error`, never an edge. It handles
   rows where the condition fails to evaluate, returns an unknown route, or
   returns neither a boolean nor text (null, a number, or a list).
-  Name a declared sink when those rows matter. Inside a valid bound region,
-  you may also name an eligible enclosing closer as described above.
+  Name a declared sink to keep those rows. In a group, name the step that
+  closes it to count the row as lost.
   Choose `discard` to send those rows to no output.
   Ask the user if the choice is unclear. Use `discard` for a gate that only copies rows.
   Gate semantics are the user's, never invented: use the user's stated
@@ -182,8 +182,7 @@ component; `row_union` requires an explicit `on_success` connection.
   requirement on that gate node. Where your palette carries
   `request_interpretation_review`, also call it with
   `kind="pipeline_decision"`; where it does not, the staged requirement rides
-  in that gate node's own options inside the terminal proposal and its review
-  card is surfaced from the sealed proposal. A gate is not an `llm` node, so
+  in that gate node's own options. Review may be automatic or deferred. A gate is not an `llm` node, so
   every other review kind (including `vague_term`) is dropped there and never
   surfaces.
 - [capability-node:aggregation] An `aggregation` applies a batch-aware plugin
@@ -264,13 +263,16 @@ to converge.
 
 The terminal schema is authoritative. Its covered structural families are:
 
-`get_pipeline_state` inspection uses these canonical structural field names:
-the full document has the pipeline containers and metadata below. A component
-request returns a single `node` with the node family's fields, or a single
-`output` with the output family's fields (including `sink_name`). These are
-inspection records, not a substitute for exact `set_pipeline_arguments`.
+<!-- taught:begin tool-data get_pipeline_state data.source -->
+Exact `set_pipeline_arguments` uses `source` for a sole default source.
+<!-- taught:end -->
 
-<!-- taught:begin tool-data get_pipeline_state data.source row=pipeline; tool-data get_pipeline_state data.sources row=pipeline; tool-data get_pipeline_state data.nodes row=pipeline; tool-data get_pipeline_state data.edges row=pipeline; tool-data get_pipeline_state data.outputs row=pipeline; tool-data get_pipeline_state data.metadata row=pipeline; tool-data get_pipeline_state data.node.* row=node; tool-data get_pipeline_state data.output.* row=output; tool-data get_pipeline_state data.metadata.* row=metadata -->
+Full `get_pipeline_state` inspection returns `sources`, `nodes`, `edges`,
+`outputs`, `metadata` and `inspection`. A component read returns `sources`,
+a single `node` or a single `output` (including `sink_name`). Author with `source` or
+`sources` as below. Only `source` accepts `blob_id` or `inline_blob`.
+
+<!-- taught:begin tool-data get_pipeline_state data.sources row=pipeline; tool-data get_pipeline_state data.nodes row=pipeline; tool-data get_pipeline_state data.edges row=pipeline; tool-data get_pipeline_state data.outputs row=pipeline; tool-data get_pipeline_state data.metadata row=pipeline; tool-data get_pipeline_state data.node.* row=node; tool-data get_pipeline_state data.output.* row=output; tool-data get_pipeline_state data.metadata.* row=metadata -->
 <!-- canonical-field-inventory:start -->
 | Family | Fields |
 | --- | --- |

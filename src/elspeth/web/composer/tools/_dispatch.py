@@ -141,14 +141,15 @@ _REQUEST_ADVISOR_HINT_DEFINITION: Final = _validate_and_freeze_tool_definition(
             "ESCAPE HATCH — use cannot_complete as soon as missing or contradictory information, "
             "an unavailable capability, or an unreasonable requirement prevents a faithful result. "
             "Give your specific reason, evidence and attempted actions. Call it ALONE in its batch. "
-            "The advisor receives the actual request, graph and available evidence and returns "
-            "CONTINUE or CONTINUE_WITH_LIMITATION with a supported next action while useful work remains. "
+            "The advisor gets the request, graph and available evidence. On CONTINUE or CONTINUE_WITH_LIMITATION, "
+            "take the supported next action. "
             "Retain each scoped limitation for final review. STOP_CONFIRMED applies only when no remaining "
             "authorized useful action can proceed: explain the limit or ask the precise missing question without claiming completion. "
             "Unread available information is a discovery action, not evidence of impossibility. "
             "Proactive security/safety and red-listed-plugin triggers remain advice before set_pipeline. "
             "Security covers moderation, injection defence, secrets, PII/regulatory sinks and fetched content sent to LLMs. "
-            "Apply advice through your own verified mutation calls. Inspect status; errors do not confirm a stop. "
+            "Apply advice through verified mutations. Check status. Time or budget limits can prevent a decision, "
+            "and errors do not confirm a stop. "
             "Read validator output and do not repeat unsupported attempts. Independent END publication review still applies."
         ),
         "parameters": {
@@ -221,18 +222,12 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final = _validate_and_freeze_tool_def
     {
         "name": "request_interpretation_review",
         "description": (
-            "Ask the user to review an LLM-authored assumption before it is "
-            "finalised into the pipeline. This session-aware, kind-tagged "
-            "review surface handles vague terms, invented source data, "
-            "pipeline-shaping decisions, model choices, and source data "
-            "contracts. Prompt-template reviews are surfaced automatically "
-            "by the backend; never request one through this tool. Use "
-            "affected_node_id='source' for "
-            "invented_source and source_data_contract; use the LLM node id "
-            "for vague_term and llm_model_choice; use the implementing node id for "
-            "pipeline_decision. Surface ONE assumption per call. The user "
-            "will see your draft and resolve it in the review surface. Do not ask "
-            "the user in assistant prose; this tool is the review surface. If "
+            "Request review of ONE LLM-authored assumption per call before it becomes final. "
+            "The server handles prompt-template reviews automatically. Never request one here. "
+            "For invented_source and source_data_contract set affected_node_id='source' for the default source "
+            "or 'source:<name>' for a named source. Use the LLM node id for vague_term and llm_model_choice "
+            "and the implementing node id for pipeline_decision. Check _kind before telling the user a card is waiting. "
+            "Do not ask the user in assistant prose. This tool is the review surface. If "
             "no composition state exists yet, stage the affected source or node "
             "first, wait for that tool result, then call this tool. "
             "Finish the requested topology and all independent authorized authoring first: "
@@ -277,9 +272,8 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final = _validate_and_freeze_tool_def
                     "type": "string",
                     "enum": list(REQUEST_INTERPRETATION_REVIEW_KIND_VALUES),
                     "description": (
-                        "Class of assumption being surfaced for review. source_data_contract asks the user to "
-                        "acknowledge the data contract for an uploaded/path-bound source the pipeline requires "
-                        "fields from: target 'source' or 'source:<name>', set user_term='source_data_contract', "
+                        "Assumption type. For source_data_contract, request acknowledgement of required fields "
+                        "on an uploaded or path-bound source. Target 'source' or 'source:<name>', set user_term='source_data_contract', "
                         "and OMIT llm_draft — the server computes the demanded field set from the graph."
                     ),
                 },

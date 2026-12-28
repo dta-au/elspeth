@@ -118,7 +118,7 @@ def arg_error_payload(exc: ToolArgumentError, tool_name: str, *, wire_tool: Wire
         minimum, maximum = declared_argument_length_bounds(tool_name, "llm_draft")
         payload["repair_instruction"] = (
             f"Inline llm_draft must contain {minimum} to {maximum} characters. "
-            "Omit llm_draft to use the exact staged draft. If there is no staged draft, "
+            "Omit llm_draft to use the exact staged draft (pass null if the schema requires the key). If there is no staged draft, "
             "ask the user for a nonempty review draft within these bounds. Keep the existing document and pipeline content unchanged."
         )
     elif tool_name in _CONTENT_HASH_REPAIR and any(

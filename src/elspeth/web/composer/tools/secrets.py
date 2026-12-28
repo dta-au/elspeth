@@ -227,9 +227,8 @@ _LIST_SECRET_REFS_DECLARATION = ToolDeclaration(
     kind=ToolKind.SECRET_DISCOVERY,
     response_contract=_SECRET_INVENTORY_RESPONSE,
     description=(
-        "List available secret references (API keys, credentials). Each entry carries the reference `name`, its "
-        "`scope`, `source_kind`, `available` (true when it resolves for you), and `reason` (why not, when it "
-        "does not); never values."
+        "List secret references by `name`, `scope`, `source_kind`, inventory availability (`available`) "
+        "and `reason` when unavailable. Never returns values. Use validate_secret_ref to check access."
     ),
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
 )
@@ -554,7 +553,7 @@ _WIRE_SECRET_REF_DECLARATION = ToolDeclaration(
                 "enum": ["source", "node", "output"],
                 "description": "Which component to wire the secret into.",
             },
-            "target_id": {"type": "string", "description": "Node ID or output name (required for node/output targets)."},
+            "target_id": {"type": "string", "description": "Node ID, output name or source name. Optional only for a sole source."},
             "option_key": {"type": "string", "description": "Top-level config option key to set (e.g. 'api_key')."},
         },
         "required": ["name", "target", "option_key"],

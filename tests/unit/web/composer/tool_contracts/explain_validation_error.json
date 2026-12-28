@@ -1,13 +1,15 @@
 {
   "teaching": [
     ["Get a human-readable explanation of a validation error with suggested fixes.", "check_read", "no-output draft validation and absent code"],
-    ["Pass the entry's `error_code`; only an entry without one is looked up by its full `message`.", "known", "recorded, not proved"],
+    ["Pass the entry's `error_code` first.", "check_read", "Exact code, embedded code and full message"],
+    ["A full `message` or embedded code can also match.", "check_read", "Exact code, embedded code and full message"],
     ["Returns the `error_text` echoed, an `explanation`, a `suggested_fix`, and — when the text matched a closed code — the `error_code`.", "check_read", "no-output draft validation and absent code"],
     ["Use `get_plugin_assistance` and `explain_validation_error` for structured repair when a proposal is rejected, rather than guessing.", "open", "recorded, not proved"],
     ["Issue-specific `get_plugin_assistance` and `explain_validation_error` can add repair facts that the schema does not contain; use those when correcting a prior conclusion.", "open", "recorded, not proved"],
     ["| Validation error or unclear rejection | Use `validation_guidance` if present, else `explain_validation_error` or `get_plugin_assistance`.", "open", "recorded, not proved"],
     ["- **Diagnostics:** `explain_validation_error`, `request_advisor_hint`, `request_interpretation_review`", "open", "recorded, not proved"],
-    ["The entry's exact error_code, or its full message when it has no code.", "open", "recorded, not proved"]
+    ["Prefer the exact error_code.", "check_read", "Exact code, embedded code and full message"],
+    ["You can also pass the full message.", "check_read", "Exact code, embedded code and full message"]
   ],
   "recorded, not proved": ["wording and standing diagnostics"],
   "web": {"variants": [{"start": "ordinary", "steps": [{"tool": "explain_validation_error", "arguments": {"error_text": "no_sinks_configured", "extra": true}, "answer": {"success": false, "error_code": "schema_validation", "error": "Tool 'explain_validation_error' arguments do not match the declared schema.", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}]}}, {"tool": "explain_validation_error", "arguments": {"error_text": "no_sinks_configured"}, "answer": {"success": true, "validation": "a01e34b4cf832b1ef1353d38f8cd0eb5e75ae7f25b438a2486a3b74569ed13f9", "affected_nodes": [], "version": 1, "data": {"error_text": "no_sinks_configured", "error_code": "no_sinks_configured", "explanation": "The pipeline has no outputs; rows must land in at least one sink.", "suggested_fix": "Include at least one outputs[] entry — sink_name, plugin, and options (file-based sinks need a path under outputs/)."}}}]}], "blocks": {}}

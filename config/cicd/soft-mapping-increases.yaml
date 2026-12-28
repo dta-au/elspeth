@@ -1317,7 +1317,6 @@ reasons:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_validate_sink_path', position: 'param:options', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_validate_source_path', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_validate_transform_provider_config_path', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/_common.py, context: '_validate_transform_provider_config_policy', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: 'validate_composer_file_sink_collision_policy', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_set_nested_option', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/generation.py, context: '_declared_input_type_diagnostics_for_observed_csv._declared_concrete_fields', position: 'param:options', form: 'Mapping[str, Any]', boundary: false, count: 1}

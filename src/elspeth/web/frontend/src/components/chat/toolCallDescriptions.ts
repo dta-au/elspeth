@@ -23,7 +23,7 @@ const READ_ONLY_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   list_sinks: "Browses the catalog of available sink plugins.",
   list_models:
     "Looks up the LLM models available on this deployment's credentials.",
-  list_sessions: "Looks up your previous composer sessions.",
+  list_sessions: "Lists readable saved Composer sessions.",
   get_plugin_schema:
     "Reads a plugin's configuration schema to understand its options.",
   get_plugin_assistance:
@@ -31,13 +31,13 @@ const READ_ONLY_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   get_pipeline_state:
     "Reads the current pipeline state being composed in this session.",
   inspect_prompt_targets:
-    "Reads an LLM node's prompt text lengths and hashes without returning the text.",
+    "Lists editable prompt targets, their lengths and hashes.",
   get_audit_info:
-    "Looks up audit metadata for the current session (run IDs, lineage anchors).",
+    "Explains how pipeline runs are audited and who configures audit exports.",
   get_expression_grammar:
     "Looks up the expression-language grammar used by routing and templating.",
   diff_pipeline:
-    "Compares two pipeline configurations to show what changed between them.",
+    "Compares pipeline components and metadata with a baseline. Order can differ.",
   preview_pipeline:
     "Builds the pipeline in memory to check for errors before applying.",
   explain_validation_error:
@@ -47,12 +47,12 @@ const READ_ONLY_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   read_attachment: "Reads a session attachment's complete text for inspection.",
   get_blob_metadata: "Looks up a session file's name, size, and status.",
   inspect_source:
-    "Reads a session file's headers, inferred types, and sample-row count to plan the source.",
-  list_blobs: "Lists the files uploaded or created in this session.",
+    "Reports the sample size and any field names and type hints found in a file.",
+  list_blobs: "Lists a page of uploaded or created session files.",
   list_composer_blobs:
-    "Lists the ready files available for audited inline authoring.",
+    "Lists a page of ready files, including binary files.",
   list_secret_refs:
-    "Lists the credential references available to this session — names only, never values.",
+    "Lists credential reference details and inventory availability, never values.",
   validate_secret_ref:
     "Checks that a credential reference exists and is accessible.",
 };
@@ -68,9 +68,9 @@ const MUTATING_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   set_metadata:
     "Sets the pipeline's metadata (name, description, tags).",
   upsert_node:
-    "Adds a new transform or gate node, or replaces an existing one with the same id.",
+    "Adds or replaces a step, or changes an existing transform’s routing.",
   upsert_edge:
-    "Adds or replaces a connection between two nodes in the pipeline.",
+    "Draws a connection. A link to an output can also change where rows go.",
   remove_node: "Removes a transform or gate node from the pipeline.",
   remove_edge: "Removes a connection between two nodes.",
   remove_output: "Removes an output sink from the pipeline.",
@@ -100,7 +100,7 @@ const MUTATING_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   wire_secret_ref:
     "Places a credential reference in the pipeline configuration, resolved at run time.",
   request_interpretation_review:
-    "Asks you to review an assumption the planner made before it is built into the pipeline.",
+    "Submits a planner assumption for review using your session preferences.",
 };
 
 export const TOOL_CALL_DESCRIPTIONS: Record<string, string> = {

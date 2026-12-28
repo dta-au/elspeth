@@ -114,10 +114,7 @@ class StaleSessionVersionError(ValueError):
     """Raised when a save is not based on the current durable session."""
 
     def __init__(self, session_id: str, *, incoming_version: int, on_disk_version: int) -> None:
-        super().__init__(
-            f"Refusing stale save for {session_id}: incoming version {incoming_version} "
-            f"does not match the current base at on-disk version {on_disk_version}."
-        )
+        super().__init__(f"Refusing stale save for {session_id}. Reload the session before saving.")
         self.session_id = session_id
         self.incoming_version = incoming_version
         self.on_disk_version = on_disk_version
@@ -351,7 +348,7 @@ class SessionManager:
             raise SessionNotFoundError(session_id) from exc
 
     def list_sessions(self) -> list[SessionListingRow]:
-        """List all saved sessions with ID, name, and version."""
+        """List readable saved sessions with ID, name, and version."""
         if not self._dir.exists():
             return []
         sessions: list[SessionListingRow] = []

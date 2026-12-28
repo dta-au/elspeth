@@ -11,12 +11,22 @@
       "Recorded, not proved"
     ],
     [
-      "Use read-only discovery as needed in earlier turns, then call emit_pipeline_proposal alone in its turn with one complete canonical set_pipeline argument object: pipeline is a JSON object, never a JSON-encoded string, and carries exactly one of source or sources.",
+      "Finish any discovery first.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Never batch it with discovery or another call: a mixed terminal batch executes no calls.",
+      "Call emit_pipeline_proposal alone in its turn with one complete canonical set_pipeline argument object: pipeline is a JSON object, never a JSON-encoded string, and carries exactly one of source or sources.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Never batch calls with it.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A mixed batch runs nothing and returns error_code and message.",
       "open",
       "Recorded, not proved"
     ],
@@ -26,12 +36,12 @@
       "Recorded, not proved"
     ],
     [
-      "At any stage, you may instead call handoff_to_user or restore_parked_graph alone with your message to end authoring and talk to the user.",
+      "At any stage, you may instead call handoff_to_user or restore_parked_graph alone with your message to exit authoring.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "You may also reply in plain text to explain, ask a question, or decline.",
+      "Or explain, ask or decline in plain text.",
       "open",
       "Recorded, not proved"
     ],
@@ -41,8 +51,18 @@
       "Recorded, not proved"
     ],
     [
-      "This is the proposal-only surface: your palette is read-only discovery, the two recovery tools and emit_pipeline_proposal, and nothing is saved until a proposal is accepted.",
-      "known",
+      "This is the proposal-only surface: your palette is read-only discovery, the two recovery tools and emit_pipeline_proposal.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "The graph waits for acceptance.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Files and proposal evidence may already be saved.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -61,13 +81,23 @@
       "Recorded, not proved"
     ],
     [
-      "Review cards are surfaced from the accepted proposal.",
+      "Acceptance applies review preferences.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "A rejected proposal returns success false with validation.errors; each entry names its component and error_code and may carry explanation, suggested_fix, detail and plugin_contracts.",
-      "known",
+      "Argument refusals carry error and error_code.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Candidate and schema refusals carry validation.errors.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Each entry names its component and error_code and may carry explanation, suggested_fix, detail and plugin_contracts.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -166,12 +196,12 @@
       "Recorded, not proved"
     ],
     [
-      "For coalesce/row_union use their branch/input rules.",
+      "Follow coalesce/row_union branch rules.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Error routes cannot feed arbitrary processing nodes; only a permitted enclosing bound-region closer is eligible.",
+      "The only processing step an error route can name closes the row's group and counts the row as lost.",
       "open",
       "Recorded, not proved"
     ],
@@ -181,12 +211,17 @@
       "Recorded, not proved"
     ],
     [
-      "A transform or gate inside a valid bound region may instead divert loss to that enclosing region's closer; aggregations cannot.",
+      "A transform or gate in a group can name the step that closes it to count the row as lost.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Arbitrary processing inputs are forbidden.",
+      "Aggregations cannot.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "No other processing step is allowed.",
       "open",
       "Recorded, not proved"
     ],
@@ -206,13 +241,13 @@
       "Recorded, not proved"
     ],
     [
-      "Discard records quarantine outcomes.",
+      "Discard records a gate error as a failure and a transform or aggregation error as quarantine.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Connection-name string this node PUBLISHES; some downstream input/sink_name MUST equal it.",
-      "known",
+      "Match a downstream input, branches value or sink_name by connection name.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -291,7 +326,7 @@
       "Recorded, not proved"
     ],
     [
-      "Gate route mapping to sink names, downstream connection names, 'fork', or 'discard' for an audited terminal drop.",
+      "Map both 'true' and 'false' for booleans, or returned text labels, to a sink, connection, 'fork' with fork_to, or 'discard' for an audited terminal drop.",
       "open",
       "Recorded, not proved"
     ],
@@ -391,8 +426,13 @@
       "Recorded, not proved"
     ],
     [
-      "Bind with blob_id or create a blob atomically with inline_blob.",
-      "known",
+      "Use blob_id or inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Files can survive rejection.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -456,17 +496,12 @@
       "Recorded, not proved"
     ],
     [
-      "Connection-name string the source PUBLISHES.",
+      "Published connection.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Some downstream consumer (node 'input' or output 'sink_name') MUST equal this.",
-      "known",
-      "Recorded, not proved"
-    ],
-    [
-      "Connections match by string, not by node id.",
+      "Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID.",
       "open",
       "Recorded, not proved"
     ],
@@ -496,13 +531,13 @@
       "Recorded, not proved"
     ],
     [
-      "Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring.",
+      "Omit server-owned source options: blob_ref, blobs, source_authoring.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob.",
-      "known",
+      "Only singular source takes blob_id or inline_blob.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -591,13 +626,13 @@
       "Recorded, not proved"
     ],
     [
-      "Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring.",
+      "Omit server-owned source options: blob_ref, blobs, source_authoring.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob.",
-      "known",
+      "Only singular source takes blob_id or inline_blob.",
+      "open",
       "Recorded, not proved"
     ],
     [

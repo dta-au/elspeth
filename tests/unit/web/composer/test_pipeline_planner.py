@@ -2279,7 +2279,7 @@ async def test_initial_request_declares_supplied_information_and_keeps_discovery
     # messages[2] is the mixed request; the separate catalog reference is [1].
     reference = json.loads(request["messages"][1]["content"])
     payload = json.loads(request["messages"][2]["content"])
-    assert "reply in plain text" in payload["instruction"]
+    assert "Or explain, ask or decline in plain text." in payload["instruction"]
     # Literal model identifiers are discovered through list_models, regardless
     # of SDK inventory size. The initial brief supplies aliases and grammar.
     supplied = {
@@ -10346,7 +10346,7 @@ async def test_plain_text_exit_preserves_model_text_and_terminal_audit(
     assert excinfo.value.decline_text == body
     assert len(completion.requests) == 1
     payload = json.loads(completion.requests[0]["messages"][2]["content"])
-    assert "reply in plain text" in payload["instruction"]
+    assert "Or explain, ask or decline in plain text." in payload["instruction"]
     # Same disposition shape as a hatch-turn decline, with the honest origin.
     attempt = recorder.planner_attempts[-1]
     assert attempt.phase is ComposerPlannerAttemptPhase.PROSE

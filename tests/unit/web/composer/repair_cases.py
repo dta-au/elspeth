@@ -388,9 +388,10 @@ CASES: tuple[RepairCase, ...] = (
             "gate_missing_on_error",
             _graph(_route(on_error=None)),
             _graph(_route(on_error=choice)),
-            "Keep the gate's id, input, condition, routes and any fork_to, and add on_error",
-            "a declared sink name when these rows matter",
-            "'discard' to send them to no output",
+            "Keep id, input, condition, routes and any fork_to",
+            "Set on_error to a sink to keep rows",
+            "'discard' for no output",
+            "In a group, name the step that closes it to count the row as lost",
             "Ask the user",
             name=choice,
             stored=True,
@@ -399,7 +400,11 @@ CASES: tuple[RepairCase, ...] = (
     ),
     _case("gate_missing_condition", _graph(_route(condition=None)), _GATED, "Set condition to a row expression"),
     _case(
-        "gate_missing_routes", _graph(_route(condition="row['text']", routes=None)), _GATED, "Set routes={'true': <connection-or-'fork'>"
+        "gate_missing_routes",
+        _graph(_route(condition="row['text']", routes=None)),
+        _GATED,
+        "Map 'true' and 'false' or each text label",
+        "target 'fork' and set fork_to=[...]",
     ),
     _case("gate_condition_invalid", _graph(_route(condition="open('x')")), _GATED, "Set condition to a valid row expression"),
     _case(
@@ -646,7 +651,7 @@ CASES: tuple[RepairCase, ...] = (
         "coalesce_on_success_must_be_sink",
         _graph(_FORK, _coalesce(on_success="merged"), _AFTER),
         _graph(_FORK, _coalesce(on_success=None), _step("after", "merge", "main")),
-        "leave on_success null and give the downstream node input='<coalesce node id>'",
+        "leave on_success null and use the coalesce ID as a downstream input or branches value",
     ),
     _case(
         "coalesce_on_success_unknown_sink",

@@ -1,11 +1,11 @@
 """Bounded inspection of blob-backed source content.
 
 Contract:
-  * **Bounded reads.** At most 8 KiB or 100 rows, whichever comes first.
+  * **Bounded reads.** Sample up to 100 rows within the first 8 KiB.
     Inspection MUST be cheap — it runs on every preview_pipeline call.
   * **No row-level logging.** Sensitive data may be present in the blob.
-    Logger is reserved for inspection-success/decline summaries; raw row
-    content never leaves this module.
+    Log only inspection summaries. Returned facts include URL candidates
+    and CSV labels, which can be first-record values.
   * **Redacted identity only.** Filename, MIME, byte size, and content
     hash prefix are safe to surface; storage paths and full content
     hashes are not.
@@ -131,7 +131,7 @@ def inspect_blob_content(
 ) -> SourceInspectionFacts:
     """Inspect raw blob bytes and return bounded structural facts.
 
-    Cheap and deterministic. Reads at most ``_MAX_BYTES`` and parses at
+    Cheap and deterministic. Reads at most ``_MAX_BYTES`` and samples at
     most ``_MAX_ROWS``. Returns facts even on parse error — partial
     inspection beats no inspection.
     """
@@ -462,7 +462,7 @@ def _detect_kind(filename: str, mime_type: str, sample: bytes, *, truncated: boo
     name = filename.lower()
     if mime == "text/csv" or name.endswith((".csv", ".tsv")):
         return "csv"
-    if mime in ("application/x-jsonlines", "application/jsonl") or name.endswith((".jsonl", ".ndjson")):
+    if mime in ("application/x-jsonlines", "application/jsonl", "text/jsonl") or name.endswith((".jsonl", ".ndjson")):
         return "jsonl"
     if _is_named_json(filename, mime_type):
         layout = json_layout(_decode_sample(sample, truncated=truncated)[0], truncated=truncated)

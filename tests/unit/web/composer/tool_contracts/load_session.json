@@ -76,7 +76,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "012345abcdef",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -111,7 +111,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -144,7 +144,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -170,7 +170,7 @@
        "error": "Tool 'load_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -196,7 +196,7 @@
        "error": "Tool 'load_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -218,7 +218,7 @@
       ],
       "answer": "Corrupt session file for dddddddddddd: invalid JSON: Expecting property name enclosed in double quotes",
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "dddddddddddd",
        "args": {
         "session_id": "dddddddddddd"
        },
@@ -238,21 +238,10 @@
       ],
       "answer": {
        "success": false,
-       "error": "Session not found: 000000000000",
-       "state": {
-        "version": 6,
-        "metadata": {
-         "name": "Unsaved",
-         "description": ""
-        },
-        "sources": {},
-        "nodes": [],
-        "edges": [],
-        "outputs": []
-       }
+       "error": "Session not found: 000000000000"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "000000000000",
        "args": {
         "session_id": "000000000000"
        },

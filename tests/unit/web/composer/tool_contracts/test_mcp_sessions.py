@@ -118,22 +118,25 @@ class Walk:
         self.ask, self.root = ask, root
         self.draft = empty()
         self.active: str | None = None
-        self.pending: list[Row] = []
         self.seen: set[str] = set()
         self.steps: dict[str, list[Row]] = {n: [] for n in TOOLS}
 
     def audit(self, before: dict[str, bytes], step: Row) -> None:
-        self.pending.append(step)
+        tool = step["tool"]
+        if tool in (LOAD, SAVE, DELETE):
+            selector = step["arguments"].get("session_id")
+            owner = selector if selector in (A, B, GRAPH, BAD, MISSING) else "sessionless"
+        elif tool == LIST or (tool == NEW and step["status"] != "success"):
+            owner = "sessionless"
+        else:
+            owner = self.active or "sessionless"
         after = files(self.root)
-        if self.active is not None:
-            name = f"{self.active}.events.jsonl"
-            old = before.get(name, b"")
-            assert after[name].startswith(old) and after[name].endswith(b"\n")
-            lines = after[name][len(old) :].splitlines()
-            for line, call in zip(lines, self.pending, strict=True):
-                check_event(line, call, self.seen, self.active)
-            self.pending.clear()
-            before[name] = after[name]
+        name = f"{owner}.events.jsonl"
+        old = before.get(name, b"")
+        assert after[name].startswith(old) and after[name].endswith(b"\n")
+        (line,) = after[name][len(old) :].splitlines()
+        check_event(line, step, self.seen, owner)
+        before[name] = after[name]
         assert after == before, step["case"]
 
     async def call(self, n: str, case: str, args: Row, *, draft: Row | None = None, status: str = "success") -> Row:
@@ -155,7 +158,7 @@ class Walk:
                 assert block.text.startswith(f"Corrupt session file for {BAD}: invalid JSON")
                 before[f".{BAD}.lock"] = b""
             else:
-                assert "stale" in block.text
+                assert f"Refusing stale save for {sid}. Reload the session before saving." in block.text
             step["answer"] = block.text
             self.audit(before, step)
             return {}
@@ -171,7 +174,10 @@ class Walk:
         elif n == YAML and status == "success":
             check_yaml(self.draft, wire)
         else:
-            assert _json(wire["state"]) == _json(self.draft), (n, case)
+            if n in (LIST, DELETE) or (n == LOAD and status == "failed"):
+                assert set(wire) == {"success", "error" if status == "failed" else "data"}
+            else:
+                assert _json(wire["state"]) == _json(self.draft), (n, case)
             if status == "failed":
                 if n == YAML:
                     assert wire["validation"]["is_valid"] is False and wire["validation"]["errors"]
@@ -253,7 +259,7 @@ async def check_directory(w: Walk) -> None:
     assert (await w.call(LIST, "manual", {}))["data"]["sessions"] == expected
     (w.root / f"{BAD}.json").write_bytes(b"{")
     listed = await w.call(LIST, "mixed", {})
-    assert [row for row in listed["data"]["sessions"] if row["session_id"] != BAD] == expected
+    assert listed["data"]["sessions"] == expected
     for n in TOOLS:
         selector = n in (LOAD, SAVE, DELETE)
         args = {"session_id": A if n == SAVE else GRAPH} if selector else {}
@@ -290,8 +296,7 @@ async def check_delete(w: Walk) -> None:
     await w.call(DELETE, "missing", {"session_id": B}, status="failed")
     await w.diff(1, True)
     await w.call(LOAD, "reattach", {"session_id": GRAPH}, draft=graph())
-    assert not w.pending
-    for sid in (A, B, GRAPH):
+    for sid in (A, B, GRAPH, BAD, MISSING, "sessionless"):
         verify_events_sidecar_integrity(w.root / f"{sid}.events.jsonl")
 
 
@@ -321,7 +326,7 @@ def document(n: str, offer: Row, steps: list[Row]) -> Row:
             (check_directory.__name__, "Only the checked out ID"),
         ],
         LOAD: [(check_directory.__name__, "Handwritten graph and diff baseline"), (check_directory.__name__, "Selected file")],
-        LIST: [("open", "Readable files only")],
+        LIST: [(check_directory.__name__, "Readable sessions listed, invalid JSON excluded")],
         DELETE: [(check_delete.__name__, "Selected file removed"), (check_delete.__name__, "Other files and event history retained")],
         YAML: [(check_yaml.__name__, "Runtime settings after an unsaved graph edit")],
     }

@@ -168,7 +168,7 @@ from elspeth.web.composer.tools.declarations import (
 from elspeth.web.composer.tools.mutation_responses import PROMPT_UNCHANGED_NOTE
 from elspeth.web.composer.tools.pipeline_responses import SET_PIPELINE_RESPONSE
 from elspeth.web.composer.tools.sources import (
-    _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
+    _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE,
     _data_key_advice,
     _drop_echoed_source_authoring,
     _file_implied_options,
@@ -316,7 +316,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
                 code="semantic_rule",
                 argument="llm_draft",
                 expected=(
-                    "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft, "
+                    "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft (pass null if the schema requires the key), "
                     "or ask the user for a shorter review draft"
                 ),
                 actual_type="review draft exceeds the 8192-character inline limit",
@@ -331,7 +331,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
                 code="semantic_rule",
                 argument="kind",
                 expected=REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
-                actual_type=("llm_prompt_template — surfaced automatically by the backend at turn finalization; do not request it"),
+                actual_type=("llm_prompt_template — leave review to the backend at turn finalization. Do not request it."),
             )
         return value
 
@@ -2556,13 +2556,13 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.MUTATION,
     description=(
-        "Atomically create or fully rebuild a pipeline. For a narrow edit to an existing pipeline, name the "
+        "Atomically create or fully rebuild the graph. For narrow edits, use the "
         "tool that matches the edit: `patch_node_options` for an option-only change, `splice_transform` to "
         "insert one transform on a direct linear path, `upsert_node` / `upsert_edge` to add or rewire a node. "
-        "For an llm node that has a structured prompt, options with prompt_template text and prompt_template_parts: null "
-        "replace the whole prompt; `superseded_review_ids` names the old prompt's vague-term reviews that were removed. "
-        "To keep that prompt, send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') "
-        "returns it; changed prompt_template text without prompt_template_parts is refused (prompt_template_parts_required)."
+        "On structured prompts, changed prompt_template with prompt_template_parts: null "
+        "replaces the whole prompt. Identical rendered text keeps its parts. Applied results list removed vague-term reviews in `superseded_review_ids`. "
+        "Resend unchanged nodes from get_pipeline_state(component='set_pipeline_arguments') "
+        "if available. Blob bindings need a sole 'source' for this read. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
     ),
     json_schema={
         "type": "object",
@@ -2571,7 +2571,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "additionalProperties": False,
                 "description": (
-                    "Bind with blob_id or create a blob atomically with inline_blob. "
+                    "Use blob_id or inline_blob. Files can survive rejection. "
                     "Two non-null bindings are ambiguous and rejected. Supply a source or sources object. "
                     "A null source never preserves the current source. On rebuild, repeat the full source "
                     "block including any existing blob_id."
@@ -2585,14 +2585,12 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                     "options": {
                         "type": "object",
                         "description": "Plugin-specific source config. Required by most file/data sources."
-                        + _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
+                        + _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE,
                     },
                     "on_success": {
                         "type": "string",
                         "description": (
-                            "Connection-name string the source PUBLISHES. Some downstream "
-                            "consumer (node 'input' or output 'sink_name') MUST equal this. "
-                            "Connections match by string, not by node id."
+                            "Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."
                         ),
                     },
                     "on_validation_failure": {
@@ -2637,7 +2635,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                         "plugin": {"type": "string"},
                         "options": {
                             "type": "object",
-                            "description": "Plugin-specific source config." + _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
+                            "description": "Plugin-specific source config." + _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE,
                         },
                         "on_success": {"type": "string"},
                         "on_validation_failure": {
@@ -2665,15 +2663,15 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "description": (
                                 "Upstream published connection this node consumes, normally an on_success or gate route. "
                                 "Valid implicit aggregation/queue/coalesce publications can equal the publisher's node id. "
-                                "For coalesce/row_union use their branch/input rules. Error routes cannot feed arbitrary "
-                                "processing nodes; only a permitted enclosing bound-region closer is eligible."
+                                "Follow coalesce/row_union branch rules. The only processing step an error route can name "
+                                "closes the row's group and counts the row as lost."
                             ),
                         },
                         "on_success": {
                             "type": ["string", "null"],
                             "description": (
-                                "Connection-name string this node PUBLISHES; some downstream "
-                                "input/sink_name MUST equal it. Omit for gates (they route via "
+                                "Match a downstream input, branches value or sink_name by connection name. "
+                                "Omit for gates (they route via "
                                 "condition+routes). A coalesce publishes under its own node id, and "
                                 "its on_success, when set, may ONLY name a sink. A row_union's "
                                 "on_success must name a downstream processing connection, never a sink."
@@ -2684,11 +2682,11 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "minLength": 1,
                             "description": (
                                 "Node-level error policy (transform/aggregation/gate): 'discard' or a declared sink "
-                                "name. A transform or gate inside a valid bound region may instead divert loss to that "
-                                "enclosing region's closer; aggregations cannot. Arbitrary processing inputs are forbidden. "
+                                "name. A transform or gate in a group can name the step that closes it to count the row as lost. "
+                                "Aggregations cannot. No other processing step is allowed. "
                                 "Transforms, aggregations and gates require an explicit choice on every replacement. "
                                 "Set it on the gate, never as an edge, for evaluation failures, unknown routes or results other than booleans or text. "
-                                "A failed aggregation batch applies this policy to every buffered row. Discard records quarantine outcomes."
+                                "A failed aggregation batch applies this policy to every buffered row. Discard records a gate error as a failure and a transform or aggregation error as quarantine."
                             ),
                         },
                         "options": {
@@ -2701,7 +2699,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "type": ["object", "null"],
                             "additionalProperties": {"type": "string"},
                             "description": (
-                                "Gate route mapping to sink names, downstream connection names, 'fork', or "
+                                "Map both 'true' and 'false' for booleans, or returned text labels, to a sink, connection, 'fork' with fork_to, or "
                                 "'discard' for an audited terminal drop."
                             ),
                         },
@@ -2995,7 +2993,7 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
             "field_path": {
                 "type": "string",
                 "maxLength": 512,
-                "description": "Exact JSON pointer: node /input or /options/system_prompt; output /options/<key>. Wrapper /node/input works. Source /sources/<name>/on_success or /on_success. Empty reads bounded pages.",
+                "description": "Exact JSON pointer: node /input or /options/system_prompt; output /options/<key>. Wrapper /node/input works. Source /sources/<name>/on_success. Use /on_success only for a sole source in a source read. Empty reads bounded pages.",
             },
             "offset_chars": {
                 "type": "integer",
@@ -3009,13 +3007,13 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
             },
             "since_start": {
                 "type": "boolean",
-                "description": "Return `changes` from `baseline_kind` request_start and `from_version`: each `operation` has a `path` and optional `value`. The `projection` keys components by ID. Do not combine with component; default false.",
+                "description": "Requires request_start. Return `changes` with `baseline_kind` and `from_version`: each `operation` has a `path` and optional `value`. The `projection` keys components by ID. Do not combine with component; default false.",
             },
             "component": {
                 "type": "string",
                 "description": (
-                    "Optional: return only one component — 'source', a node ID, or an output name. "
-                    "Accepted full-state aliases: omit component, pass 'full', 'all', 'pipeline', "
+                    "Use 'source' for all sources. Exact node IDs and output names take precedence over full-state aliases. "
+                    "For full state omit component, or pass 'full', 'all', 'pipeline', "
                     "or pass the empty string. Use 'set_pipeline_arguments' for the flat authoring document; "
                     'the web set_pipeline call requires {"pipeline": <document>}. '
                     "That document is refused when a source bound with set_source_from_blob is named other than 'source' "
@@ -3324,7 +3322,7 @@ def _assert_affected_component(
                 f"node {affected_node_id!r} to wire the requested interpretation into the prompt — "
                 "one matching pending vague_term requirement with at least one matching interpretation_ref "
                 "in prompt_template_parts (repeated slots are supported); "
-                "legacy-only: exactly one placeholder with no matching pending vague_term requirement"
+                "without a staged row: exactly one placeholder with no matching pending vague_term requirement"
             ),
             actual_type=("pending vague_term requirement with no resolvable prompt wiring (the operator's resolve would dead-end)"),
         )

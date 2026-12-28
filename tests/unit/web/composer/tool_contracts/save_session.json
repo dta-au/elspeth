@@ -196,7 +196,7 @@
        5,
        null
       ],
-      "answer": "Refusing stale save for aaaaaaaaaaaa: incoming version 5 does not match the current base at on-disk version 5.",
+      "answer": "Refusing stale save for aaaaaaaaaaaa. Reload the session before saving.",
       "receipt": {
        "owner": "aaaaaaaaaaaa",
        "args": {
@@ -265,7 +265,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -298,7 +298,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -324,7 +324,7 @@
        "error": "Tool 'save_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -350,7 +350,7 @@
        "error": "Tool 'save_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -378,7 +378,7 @@
        "active_session_id": "aaaaaaaaaaaa"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "012345abcdef",
        "args": {
         "session_id": "012345abcdef"
        },
@@ -476,7 +476,7 @@
        "active_session_id": null
       },
       "receipt": {
-       "owner": "012345abcdef",
+       "owner": "bbbbbbbbbbbb",
        "args": {
         "session_id": "bbbbbbbbbbbb"
        },

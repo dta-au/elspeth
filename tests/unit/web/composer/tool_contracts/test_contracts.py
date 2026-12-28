@@ -964,6 +964,15 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
         whole = raw(query({"component": "main", "field_path": ""}))["data"]
         assert whole["encoding"] == "json" and json.loads(whole["content"]) == {"output": sink}
         flat = raw(query({"component": "set_pipeline_arguments"}))["data"]
+        assert "source" in flat and "sources" not in flat
+        pipeline = _dispatch._closed_root_schema("set_pipeline")
+        families = pipeline["properties"]
+        assert pipeline["oneOf"] == [{"required": ["source"]}, {"required": ["sources"]}]
+        assert set(families) == {"source", "sources", "nodes", "edges", "outputs", "metadata"}
+        singular = families["source"]["properties"]
+        assert set(singular) == {"plugin", "blob_id", "options", "on_success", "on_validation_failure", "description", "inline_blob"}
+        assert set(singular["inline_blob"]["properties"]) == {"filename", "mime_type", "content", "description"}
+        assert set(families["sources"]["additionalProperties"]["properties"]) == set(singular) - {"inline_blob", "blob_id"}
         assert "pending interpretation" in flat["nodes"][0]["options"]["prompt_template"]
         decode = vars(tool_batch)["decode_wire_arguments"]
         assert deep_thaw(decode("set_pipeline", ToolContractDialect.NONE, {"pipeline": flat}).semantic) == flat
@@ -1009,6 +1018,18 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
         }
         assert not query({"since_start": True, "component": "source"}, baseline=state, baseline_kind="request_start").success
         assert not query({"since_start": True}).success
+        multiple = replace(state, sources={"one": src, "two": src})
+        assert set(raw(query({"component": "source"}, multiple))["data"]["sources"]) == {"one", "two"}
+        assert not query({"component": "source", "field_path": "/on_success"}, multiple).success
+        assert raw(query({"component": "source", "field_path": "/sources/two/on_success"}, multiple))["data"]["content"] == src.on_success
+        for alias in ("full", "all", "pipeline"):
+            named = replace(state, nodes=(replace(node, id=alias),))
+            assert raw(query({"component": alias}, named))["data"]["node"]["id"] == alias
+            named = replace(state, outputs=(replace(output, name=alias),))
+            assert raw(query({"component": alias}, named))["data"]["output"]["sink_name"] == alias
+        ordered = replace(multiple, sources={"two": src, "one": src})
+        reordered = query({"since_start": True}, ordered, baseline=multiple, baseline_kind="request_start")
+        assert raw(reordered)["data"]["changes"] == [{"operation": "set", "path": ["sources_order"], "value": ["two", "one"]}]
         large = replace(state, outputs=(replace(output, description="x" * 32768),))
         bounded = raw(query({"component": "main", "field_path": ""}, large))["data"]
         assert 0 < len(bounded["content"]) == bounded["next_offset_chars"] < bounded["total_chars"]
@@ -1089,8 +1110,14 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
         assert changed["baseline_kind"] == "request_start"
         assert changed["from_version"] == baseline.version and changed["metadata_changed"] is True
         assert changed["total_changes"] == 2 and changed["outputs"] == empty | {"added": [state.outputs[0].name]}
-        unavailable = query({})  # known
-        assert not unavailable.success and "diff_baseline_unavailable" in json.dumps(unavailable.to_dict())
+        unavailable = query({})
+        assert not unavailable.success and unavailable.to_dict()["validation"]["errors"][0]["error_code"] == "diff_baseline_unavailable"
+        (source,) = state.sources.values()
+        pair = replace(state, sources={"first": source, "second": source})
+        reordered = replace(pair, sources={"second": source, "first": source})
+        by_order = raw(query({}, reordered, baseline=pair, baseline_kind="request_start"))["data"]
+        assert by_order["order_changed"] == ["sources"] and by_order["total_changes"] == 1
+        assert by_order["sources_changed"] is False
     elif n == EXPLAIN:
         errors = replace(state, outputs=()).validate().errors
         (code,) = [e.error_code for e in errors if e.error_code == "no_sinks_configured"]
@@ -1098,6 +1125,7 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
         assert "no outputs" in data["explanation"] and "at least one outputs[]" in data["suggested_fix"]
         message = next(e.message for e in errors if e.error_code == code)
         assert raw(query({"error_text": message}))["data"]["error_text"] == message
+        assert raw(query({"error_text": f"Problem: {code}"}))["data"]["error_code"] == code
         unknown = raw(query({"error_text": "absent"}))["data"]
         assert unknown["explanation"] == "The text does not match any known validation message or closed error_code."
         assert "error_code" not in unknown and unknown["error_text"] == "absent" and code in unknown["suggested_fix"]
@@ -1109,7 +1137,7 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
         assert data["enabled"] is settings.enabled is True and data["composer_modifiable"] is False
         assert "landscape" not in _dispatch._closed_root_schema("set_pipeline")["properties"]
         assert data["summary"].startswith("Landscape audit is mandatory and always on for every pipeline run.")
-        assert "by the operator at deploy time and is intentionally NOT addressable from the composer" in data["summary"]
+        assert "by the operator at deploy time. Composer cannot change it." in data["summary"]
         assert data["audit_export_summary"].startswith("A separate optional feature ('landscape.export') can copy each run's audit data")
         assert "operator-configured and is not currently composer-controllable" in data["audit_export_summary"]
     else:
@@ -1138,15 +1166,55 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
     assert [s for s, _, _ in proofs] == read_teaching(n, live, repair)
     # Only these teaching entries have assertions. Renewing an answer cannot grant a new proof.
     checked = {
-        STATE: (1, 3, 5, 6, 7, 9, 15, 17, 19, 20, 21, 46, 47, 49, 50, 52, 53, 54, 55, 58, 61),
-        SCHEMA: (1, 2, 3, 6, 11, 14, 15),
+        STATE: (
+            1,
+            3,
+            5,
+            6,
+            7,
+            19,
+            20,
+            21,
+            22,
+            23,
+            26,
+            27,
+            28,
+            29,
+            30,
+            32,
+            33,
+            34,
+            42,
+            52,
+            53,
+            56,
+            58,
+            59,
+            60,
+            61,
+            62,
+            63,
+            65,
+            66,
+            67,
+            68,
+            69,
+            70,
+            71,
+            72,
+            73,
+            76,
+            77,
+        ),
+        SCHEMA: (1, 2, 3, 8, 13, 16, 17),
         HELP: (9, 12, 14, 16, 18),
         MODELS: (1, 2, 3, 5, 12, 13, 14, 15, 16, 17, 18, 19),
-        PREVIEW: (3, 4, 12, 13),
-        DIFF: (2, 5, 11, 12, 16, 17),
-        EXPLAIN: (1, 3),
-        AUDIT: (1, 6, 7, 12, 13, 14),
-        TARGETS: (1, 2, 3, 8, 9),
+        PREVIEW: (3, 4, 9, 12, 13),
+        DIFF: (3, 7, 10, 11, 13, 14, 15, 18, 19),
+        EXPLAIN: (1, 2, 3, 4, 9, 10),
+        AUDIT: (1, 6, 7, 8, 10, 11),
+        TARGETS: (1, 2, 3, 4, 8, 9),
     }
     assert tuple(i for i, (_, label, _) in enumerate(proofs, 1) if label not in ("open", "known")) == checked[n]
     for sentence, test, source in proofs:

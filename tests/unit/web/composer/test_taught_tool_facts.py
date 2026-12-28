@@ -150,7 +150,10 @@ def test_rebind_texts_state_the_options_rule() -> None:
         assert _REBIND_OPTIONS_NOTE in _description(tool)
         # Only the single binding checks what it keeps (test_source_rebind_fit.py).
         assert (_REBIND_FIT_NOTE in _description(tool)) is (tool == _SINGLE)
-    assert "a source of the same plugin keeps its configured options" in _skill("pipeline_composer")
+    skill = _skill("pipeline_composer")
+    assert "reuse settings with the same plugin" in skill
+    assert "File-specific settings and column guarantees can drop" in skill
+    assert "refuses detected header mismatches by name" in skill
 
 
 def test_a_file_the_composer_wrote_needs_the_single_binding(blob_env: dict[str, Any]) -> None:
@@ -181,7 +184,7 @@ def test_a_file_the_composer_wrote_needs_the_single_binding(blob_env: dict[str, 
     bound = _bind(blob_env, _SINGLE, uploaded, _empty_state(), options={"schema": {"mode": "observed"}})
     assert [row["kind"] for row in _options(bound)[INTERPRETATION_REQUIREMENTS_KEY]] == ["invented_source"]
 
-    assert "Files you wrote are refused; bind one of those with set_source_from_blob." in _description(_PLURAL)
+    assert "LLM-authored files are refused. Try set_source_from_blob if supported." in _description(_PLURAL)
     assert "makes the file yours, not the user's" in _description("update_blob")
 
 
@@ -263,9 +266,10 @@ def test_the_echo_omits_review_status_and_the_component_read_has_it(tmp_path: Pa
     assert '"status":"pending"' in str(read.to_dict()).replace(" ", "").replace("\\", "")
 
     skill = _skill("pipeline_composer")
-    assert "in authoring form, without `id` or `status`" in skill
+    assert "authoring form can omit the structured prompt review" in skill
+    assert "Review rows omit `id` and `status`" in skill
     assert "`outputs`, `edges` as stored)" not in skill
-    assert "its review rows omit `id` and `status`" in _skill("pipeline_capabilities")
+    assert "Review rows omit `id` and `status`" in _skill("pipeline_capabilities")
 
 
 def test_every_literal_model_gets_its_own_review(tmp_path: Path) -> None:
@@ -285,11 +289,11 @@ def test_skill_texts_state_the_tool_limits() -> None:
     # Each line pairs with the behaviour test named beside it.
     for text, taught in (
         # test_interpretation_events_service.py: opted-out reviews resolve without a card.
-        (composer, "unless they turned review off for this session; a prompt held in a file needs their approval even then"),
+        (composer, "Opt-out can resolve inline reviews automatically. Prompt files always need user approval."),
         # test_authoring_reconciliation.py::test_named_blob_source_reports_round_trip_unavailable
         (composer, "(`round_trip_unavailable`): read the step by its id instead"),
         # test_explicit_approval_containment.py: "can no longer be accepted"
-        (composer, "accepting is refused: ask the user to reject it"),
+        (composer, "a conflict at acceptance rejects the proposal. Reload and propose again."),
         # test_request_interpretation_review_tool.py: accepts a named source component.
         (composer, 'or `"source:<name>"` for a named source'),
         (composer, 'use `on_miss: "null"` (that string; a bare `null` means unset'),

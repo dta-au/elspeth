@@ -667,6 +667,7 @@ class TestBuildSystemPrompt:
         about ``request_advisor_hint`` (there is no disabled projection)."""
         text = build_system_prompt(None)
         assert "request_advisor_hint" in text
+        assert "The advisor may give no decision if time or budget runs short or the call fails." in text
 
     def test_missing_deployment_skill_returns_core_only(self, tmp_path: Path) -> None:
         """data_dir with no skills/ subdir returns core skill only."""
@@ -764,17 +765,17 @@ class TestBuildSystemPrompt:
         assert "Copy the staged requirement's `user_term` exactly; never invent or derive your own" in flattened
         # elspeth-9d59c33480: the skill instructs omitting llm_draft so the
         # server resolves the staged draft — never byte re-emission.
-        assert "Omit `llm_draft` in the review call" in flattened
+        assert "omit `llm_draft` unless the schema requires the key, then pass `null`" in flattened
         assert "the server resolves the staged requirement's `draft` verbatim" in flattened
         assert "Never re-type the artifact into the tool call" in flattened
         assert "Do not report a source-review handoff mismatch merely because there is no transform node named `source`" in flattened
         assert "never summarize, reformat, or describe it as" in flattened
         assert "A missing or mismatched handoff is not a product blocker when the matching pending requirement exists" in flattened
-        assert "retry with its exact `kind` and `user_term`, and omit `llm_draft`" in flattened
+        assert "retry with its exact `kind` and `user_term`, and let the server resolve the draft" in flattened
         assert "exact `draft`" not in flattened
         assert "mutation's `applied_component` first to find the exact requirement" in flattened
         assert "then call `get_pipeline_state` for that component to see whether it is pending" in flattened
-        assert "Then retry only if a matching pending requirement exists, omitting `llm_draft`" in flattened
+        assert "Then retry only if a matching pending requirement exists, leaving the draft to the server" in flattened
         assert "using its exact draft" not in flattened
         assert "If it is resolved, continue without another review call" in flattened
         assert "If it is absent, establish whether the current change actually requires a new review before staging one" in flattened
@@ -783,8 +784,11 @@ class TestBuildSystemPrompt:
         assert 'Use `affected_node_id="source"` (or `"source:<name>"` for a named source) for requirements stored on' in flattened
         assert "For persisted review kinds, if review handoff fails for a staged requirement" in flattened
         assert "do not describe the workflow as otherwise complete and ask whether to keep repairing" in flattened
-        assert "For source rows or URLs you generated yourself, create a session blob first" in flattened
-        assert "never put a guessed future file path such as `data/...` or `inputs/...`" in flattened
+        assert (
+            "For source rows or URLs you generated yourself, use `source.inline_blob` or, if offered, `create_blob` followed by source binding."
+            in flattened
+        )
+        assert "Never put a guessed future file path such as `data/...` or `inputs/...`" in flattened
         assert "If a generated-source mutation is rejected because `source.options.path` is outside the allowed blob directory" in flattened
         assert "call `create_blob` with the generated artifact, then retry the full requested topology" in flattened
         assert "If a generated-source mutation is rejected before the source blob is created or bound" in flattened
@@ -838,7 +842,7 @@ class TestBuildSystemPrompt:
         assert "For a `reference_join` table, use `get_blob_metadata` and wire the existing uploaded blob" in flattened
         assert "For a file-backed LLM prompt, wire a ready UTF-8 text session blob" in flattened
         assert "The file may be user-created or agent-authored" in flattened
-        assert "Binding opens a mandatory `llm_prompt_template` card showing the full file text" in flattened
+        assert "Binding requires full-text `llm_prompt_template` approval before validation or Run admits the file." in flattened
         assert "**Prompt text over 100 words goes in a file.**" in result
         assert "a structured prompt's compiled text hold at most that" in flattened
         assert (
@@ -1119,7 +1123,7 @@ class TestBuildSystemPrompt:
         assert "Declare that known field through the selected source's schema-defined contract mechanism" in flattened
         assert "do not ask the user to confirm a field you authored or inspected" in flattened
         assert "Rejected `set_pipeline` used `source.inline_blob` and the source blob is absent afterward" in flattened
-        assert "Failed mutations do not create reusable blobs" in flattened
+        assert "Files can survive rejection. Resubmit with the same corrected `source.inline_blob`" in flattened
         assert "do not ask for a blob id" in flattened
         assert "Pending interpretation reviews do not block mechanical repair" in flattened
         assert "carry the same pending interpretation requirements forward" in flattened
@@ -1752,17 +1756,15 @@ class TestSkillFollowsCurrentToolBehaviour:
         assert _stages_composition_proposal("create_blob") is False
         assert _stages_composition_proposal("set_pipeline") is True
 
-    def test_approval_mode_says_cards_for_a_pending_proposal_come_at_accept(self) -> None:
-        # True only because accepting a proposal records its review cards
-        # (test_explicit_approve_accept_review_cards.py pins the refusal of
-        # the review tool while the proposal is pending, and the cards at
-        # accept).
+    def test_approval_mode_explains_review_when_a_proposal_is_accepted(self) -> None:
+        # Acceptance handles eligible reviews. A pending proposal has
+        # no saved rows for the review tool to act on.
         flattened = " ".join(SYSTEM_PROMPT.split())
 
         assert (
             "Do not call `request_interpretation_review` for rows inside a proposal that is still pending: "
-            "the call is refused because the saved pipeline does not hold them yet, "
-            "and their cards are raised when the user accepts the proposal."
+            "the call is refused because the saved pipeline does not hold them yet. "
+            "On acceptance, some cards may be delayed or unavailable. Opt-out can resolve reviews automatically."
         ) in flattened
 
     def test_declared_schema_modes_say_which_need_fields(self) -> None:
@@ -1818,12 +1820,17 @@ class TestSkillFollowsCurrentToolBehaviour:
         assert "it refuses a pipeline whose `edges` is empty" not in flattened
         assert "only when the saved `edges` list holds" not in flattened
         assert "`splice_transform`: one call, with or without `edges`" in flattened
+        assert "Split any drawn edge with two `upsert_edge` calls, reusing its ID for the first." in flattened
         assert "use `upsert_node` for the new node and re-point the successor's `input`" in flattened
 
     def test_preview_and_diff_limits_are_stated(self) -> None:
         flattened = " ".join(SYSTEM_PROMPT.split())
 
-        assert "`preview_pipeline` reports structure and contract verdicts, never row data" in flattened
+        assert "`preview_pipeline` reports structure and contract verdicts. Diagnostics can quote source values such as URLs" in flattened
+        assert "Never present rows you composed as preview output" in flattened
+        assert "no component or metadata differences from `from_version`." in flattened
+        assert "`order_changed` names reordered collections and counts toward the total." in flattened
+        assert "Reordering a merge's branches marks it `modified`. Source and branch order can change values." in flattened
         assert "never tell the user that earlier versions do not exist" in flattened
         assert "then preview and diff it" not in flattened
 

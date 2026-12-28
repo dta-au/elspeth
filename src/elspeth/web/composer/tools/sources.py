@@ -132,11 +132,13 @@ _INLINE_CSV_HEADER_READ_BYTES = 64 * 1024
 _CSV_FIELD_MAX_CHARS = 64 * 1024
 _CSV_MAX_COLUMNS = 4096
 _INLINE_CSV_CANDIDATE_SCAN_LIMIT = 50
+_SOURCE_OPTION_KEYS_NOTE: Final[str] = " Omit server-owned source options: " + ", ".join(sorted(_SERVER_OWNED_SOURCE_OPTION_KEYS)) + "."
+_SOURCE_BINDING_NOTE: Final[str] = (
+    " Only singular source takes blob_id or inline_blob." + _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE
+)
+_PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE: Final[str] = _SOURCE_OPTION_KEYS_NOTE + _SOURCE_BINDING_NOTE
 _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
-    " Server/resolver-owned source option roots are not settable: "
-    + ", ".join(sorted(_SERVER_OWNED_SOURCE_OPTION_KEYS))
-    + ". Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob."
-    + _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE
+    _SOURCE_OPTION_KEYS_NOTE + " Use set_source_from_blob or set_source_from_blobs if offered." + _SOURCE_BINDING_NOTE
 )
 
 
@@ -254,16 +256,12 @@ _SET_SOURCE_DECLARATION = ToolDeclaration(
         "properties": {
             "source_name": {
                 "type": "string",
-                "description": "Stable source root name. Defaults to 'source' for legacy single-source pipelines.",
+                "description": "Stable source root name. Defaults to 'source'.",
             },
             "plugin": {"type": "string", "description": "Source plugin name."},
             "on_success": {
                 "type": "string",
-                "description": (
-                    "Connection-name string this source PUBLISHES. Some downstream consumer "
-                    "(transform 'input' or output 'sink_name') MUST equal this value — the "
-                    "runtime matches strings, not graph topology."
-                ),
+                "description": ("Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."),
             },
             "options": {
                 "type": "object",
@@ -1895,13 +1893,12 @@ def _execute_set_source_from_blobs(
 
 
 _REBIND_OPTIONS_NOTE: Final[str] = (
-    "Rebinding a source: omit 'options' to keep its configured options when the source plugin stays the same; "
-    "options you send replace all of them. The file binding, its reviews and what was derived from the earlier file "
-    "always follow the new file."
+    "Rebinding with the same plugin: omit 'options' to reuse settings except file-specific ones. "
+    "Check what was kept. The binding and reviews follow the new file. Supplied options replace all settings."
 )
 # Only the single binding reads the file, so only it can check what it keeps.
 _REBIND_FIT_NOTE: Final[str] = (
-    "Look at the new file first and send options if its layout differs: kept settings that do not fit its header are refused by name."
+    "Inspect first. Send options for a changed layout. Column guarantees can drop. Detected mismatches are refused by name. Check unverified settings yourself."
 )
 
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
@@ -1915,8 +1912,8 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
         "is resolved from the session's authoritative records — never pass document content. "
         "Use this for pasted/uploaded binary documents (jpeg/png/pdf) feeding "
         "aws_textract_inline_analysis (directly, or via pdf_rasterize for multipage PDFs); "
-        "mixed formats need one homogeneous source per format. "
-        "Files you wrote are refused; bind one of those with set_source_from_blob. "
+        "route each format to its configured consumer. "
+        "LLM-authored files are refused. Try set_source_from_blob if supported. "
         f"{_REBIND_OPTIONS_NOTE}"
     ),
     json_schema={
@@ -1931,14 +1928,11 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
             },
             "source_name": {
                 "type": "string",
-                "description": "Source root name to bind. Defaults to 'source' for legacy single-source pipelines.",
+                "description": "Source root name to bind. Defaults to 'source'.",
             },
             "on_success": {
                 "type": "string",
-                "description": (
-                    "Connection-name string the source PUBLISHES. Some downstream consumer "
-                    "(node 'input' or output 'sink_name') MUST equal this value."
-                ),
+                "description": ("Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."),
                 "examples": ["documents"],
             },
             "on_validation_failure": {
@@ -1975,7 +1969,7 @@ _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
             "blob_id": {"type": "string", "description": "Blob ID to use as source."},
             "source_name": {
                 "type": "string",
-                "description": "Source root name to bind. Defaults to 'source' for legacy single-source pipelines.",
+                "description": "Source root name to bind. Defaults to 'source'.",
             },
             "plugin": {
                 "type": "string",
@@ -1983,12 +1977,7 @@ _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
             },
             "on_success": {
                 "type": "string",
-                "description": (
-                    "Connection-name string the source PUBLISHES. Some downstream consumer "
-                    "(node 'input' or output 'sink_name') MUST equal this value. Despite the "
-                    "field name, this is NOT a node id — connections match by string, not by "
-                    "topology."
-                ),
+                "description": ("Published connection. Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID."),
                 "examples": ["raw_url_rows", "csv_rows", "fetched_text"],
             },
             "on_validation_failure": {
@@ -2179,11 +2168,10 @@ def _execute_inspect_source(
     Mirrors the lifecycle and integrity guards of ``_execute_get_blob_content``
     (only ``ready`` blobs are readable; SHA-256 verified; UnicodeDecodeError
     surfaced as tool-failure) but returns ``SourceInspectionFacts`` rather
-    than raw content. Inspects at most an 8 KiB prefix and parses at most
-    100 rows; streams the full file to verify its integrity hash.
+    than raw content. Samples up to 100 rows within the first 8 KiB and streams the full file to verify its integrity hash.
 
-    Never returns raw row content — only summary facts (headers, inferred
-    types, URL candidates, warnings, redacted identity).
+    Facts include inferred types, URL candidates, warnings, redacted identity
+    and headers. CSV labels can be first-record values.
     """
     assert context.session_engine is not None and context.session_id is not None, "inspect_source requires admitted session context"
 
@@ -2273,20 +2261,19 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
         "`sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), "
         "`url_candidates`, and `warnings`, plus `byte_range_inspected` (the byte window "
         "inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, "
-        "`content_hash_prefix` — nothing secret). Inspects at most an 8 KiB prefix and parses at most 100 rows; "
+        "`content_hash_prefix` — nothing secret). Samples up to 100 rows within the first 8 KiB and "
         "streams the full file to verify its integrity hash. Use this "
-        "before declaring a fixed CSV/JSON schema — observed_headers are raw headers. "
-        "For CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; "
+        "before declaring a fixed CSV/JSON schema — observed_headers gives the first CSV record (even headerless) or the union of sampled JSON/JSONL keys. "
+        "For headered CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; "
         "field_name_mapping preserves the raw-label provenance and headerless columns are carried as written. "
-        "Null runtime_headers means the bounded header could not be resolved reliably because of naming, parsing, "
-        "truncation, or encoding; follow warnings to correct or inspect the input before declaring fields. "
+        "Expect null runtime_headers outside CSV/TSV. If null for CSV/TSV, check warnings about names, parsing, "
+        "truncation or encoding before declaring fields. "
         "For CSV/TSV, pass encoding when the intended source encoding is known (for example utf-8-sig for a UTF-8 BOM). "
         "This selects only the inspection's decoding; configure the same encoding on the source separately. "
         "Uploaded/path-bound headers are samples, not guaranteed_fields: use a flexible/fixed schema with "
         "non-optional fields for a runtime contract, or source_data_contract review and user acknowledgement "
-        "for observed-mode guarantees. Inferred types are lexical observations that tell you what numeric coercion is "
-        "needed before any gate or value_transform numeric op. Never returns raw row "
-        "content; only summary facts."
+        "for observed-mode guarantees. Numbers and numeric strings can look alike. Check runtime types and convert "
+        "as needed before a numeric gate or value_transform."
     ),
     json_schema={
         "type": "object",

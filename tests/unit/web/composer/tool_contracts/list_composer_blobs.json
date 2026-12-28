@@ -1,9 +1,14 @@
 {
   "teaching": [
     [
-      "List ready blobs available for audited inline-content authoring.",
-      "known",
-      "Ready includes binary files"
+      "List ready files.",
+      "test_paths",
+      "Ready listing includes PNG and excludes pending"
+    ],
+    [
+      "Only text files can be used inline.",
+      "open",
+      "recorded, not proved"
     ],
     [
       "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`; never content bytes.",
@@ -21,17 +26,22 @@
       "Default first page"
     ],
     [
-      "In `post_call_hints`, `Incomplete list:` gives this tool's next offset or End of list.",
+      "In `post_call_hints`, `Incomplete list:` gives the next offset or End of list.",
       "test_examples",
       "Exact next offset and end notices"
     ],
     [
-      "An unlisted file still works by its id; no tool finds a file by name.",
-      "known",
-      "Only eligible files outside this page"
+      "Use eligible ready files on other pages by ID.",
+      "test_examples",
+      "Read metadata by ID outside the first page"
     ],
     [
-      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "No tool finds a file by name.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blob`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
       "open",
       "recorded, not proved"
     ],

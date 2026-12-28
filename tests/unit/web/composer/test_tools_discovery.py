@@ -710,7 +710,7 @@ class TestToolDefinitions:
         get_pipeline_state = next(defn for defn in get_tool_definitions() if defn["name"] == "get_pipeline_state")
         component_schema = get_pipeline_state["parameters"]["properties"]["component"]
 
-        assert "Accepted full-state aliases" in component_schema["description"]
+        assert "Exact node IDs and output names take precedence over full-state aliases" in component_schema["description"]
         assert "full" in component_schema["description"]
         assert "all" in component_schema["description"]
         assert "pipeline" in component_schema["description"]

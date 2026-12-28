@@ -1001,7 +1001,7 @@ async def test_provider_receives_bounded_review_limit_and_recovers_exact_staged_
     assert len(error_messages) == 1
     payload = json.loads(error_messages[0]["content"])
     assert "8192" in payload["repair_instruction"]
-    assert "Omit llm_draft to use the exact staged draft" in payload["repair_instruction"]
+    assert "Omit llm_draft to use the exact staged draft (pass null if the schema requires the key)" in payload["repair_instruction"]
     assert draft not in json.dumps(payload)
     events = await sessions_service.list_interpretation_events(session_id, status="pending")
     assert len(events) == 1

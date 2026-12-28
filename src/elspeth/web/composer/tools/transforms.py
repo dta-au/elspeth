@@ -53,6 +53,7 @@ from elspeth.web.composer.state import (
     _validate_gate_route_parity,
     composer_component_kind,
     edge_lowering_error,
+    on_error_guidance,
     queue_node_contract_error,
 )
 from elspeth.web.composer.tools._common import (
@@ -355,9 +356,9 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
         "input": {
             "type": "string",
             "description": (
-                "Connection-name string this node CONSUMES: must equal an upstream's on_success "
-                "(or routes value or fork_to connection), NOT the upstream node's id — connections match "
-                "by string, not by graph topology. For queue use its shared connection name; for coalesce "
+                "Match the upstream connection by name (on_success, routes or fork_to), regardless of graph topology. "
+                "An aggregation, queue or coalesce can publish under its own id. "
+                "For queue use its shared connection name; for coalesce "
                 "and row_union use the first branch connection as the required placeholder, while branches "
                 "provide the actual consuming bindings."
             ),
@@ -374,9 +375,9 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
         "on_success": {
             "type": ["string", "null"],
             "description": (
-                "Output connection, consumed by a downstream input/sink_name (matched by string). "
+                "Match a downstream input, branches value or sink_name by connection name. "
                 "Required for transform/collector/row_union. Aggregation may omit it to publish under its own node id. "
-                "Gates use routes/fork_to; queues omit it. A row_union MUST publish to a processing connection, never "
+                "Gates use routes and, for forks, fork_to; queues omit it. A row_union MUST publish to a processing connection, never "
                 "directly to a sink. A coalesce normally publishes under its own node id; its "
                 "optional on_success may name only a sink."
             ),
@@ -385,11 +386,10 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
             "type": ["string", "null"],
             "minLength": 1,
             "description": (
-                "Node-level error policy (transform/aggregation/gate): 'discard' or an eligible named sink. "
-                "Transforms, aggregations and gates require an explicit choice. Omit it only to keep the same node kind's "
-                "existing choice. Set it on the gate, never as an edge, for evaluation failures, unknown routes or results "
-                "other than booleans or text. A failed aggregation batch applies this policy to every buffered row. "
-                "Discard records quarantine outcomes."
+                "Transforms, aggregations and gates require an explicit choice. Omit only to keep a same-kind choice. "
+                "Use 'discard' or an eligible sink. A transform or gate in a group can name the step that closes it to count the row as lost. "
+                "Gate on_error is node-level, never an edge. It covers evaluation errors, unknown routes and non-boolean, non-text results. "
+                "A failed batch applies it to every row. Discard records gate failures and quarantines transform or aggregation errors."
             ),
         },
         "options": {
@@ -406,19 +406,19 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
                 + _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE
             ),
         },
-        "condition": {"type": ["string", "null"], "description": "Boolean expression (gate only). Evaluated per row."},
+        "condition": {"type": ["string", "null"], "description": "Gate expression per row. Return a boolean or a text route label."},
         "routes": {
             "type": ["object", "null"],
             "additionalProperties": {"type": "string"},
             "description": (
-                "Gate route mapping {true: ..., false: ...}; each value is a sink, a connection, or "
-                "'discard' for an audited gate_discarded terminal drop. Mutually exclusive with fork_to."
+                "Map both 'true' and 'false' for booleans, or the returned text labels, to a sink, a connection, "
+                "'discard' for an audited gate_discarded drop, or 'fork' with fork_to."
             ),
         },
         "fork_to": {
             "type": ["array", "null"],
             "items": {"type": "string"},
-            "description": "Fork destinations — row is copied to all listed paths (gate only, mutually exclusive with routes).",
+            "description": "List branches exactly when a gate route targets 'fork'. That route copies the row to every branch.",
         },
         "branches": {
             "type": ["array", "object", "null"],
@@ -540,18 +540,18 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
     description=(
         "Add or update a pipeline node. "
         "upsert_node replaces the node: when updating an existing configured transform/aggregation/collector, "
-        "explicitly supply plugin and complete author-owned options; read "
-        "get_pipeline_state(component='set_pipeline_arguments') for that authoring payload. "
+        "explicitly supply plugin and complete author-owned options. Try "
+        "get_pipeline_state(component='set_pipeline_arguments'). For named or multiple blob sources, read the node by id. "
         "To change only what an existing transform reads or where its rows go, send routing_only=true with id, "
         "node_type, input and only the routes that change: its plugin, options and description stay as stored, and "
-        "the call does not re-check them; the `validation` in the result covers the whole graph. Instead of the echo, "
-        "the result carries `routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved` true, "
+        "the call does not re-check them. Applied edits return whole-graph `validation` and, instead of the echo, "
+        "`routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved` true, "
         "`reopened_reviews` (`component_id`, `kind`, `user_term`; at most 32) and `reopened_review_count` (all of "
         "them). A review of what feeds the step (prompt shield) "
         "re-opens when the rewire changes that fact; each one must be approved again before a run. "
         "Fields are node_type-dependent: "
         "transform/aggregation use plugin+options; "
-        "gate uses condition+routes (or fork_to) and required node-level on_error; "
+        "gate requires condition, routes and node-level on_error. Pair a 'fork' destination with fork_to. "
         "coalesce uses branches+policy+merge; "
         "row_union is a plugin-free require_all N-to-N barrier: provide at least "
         "two ordered branches, set input to the first branch connection, set "
@@ -566,10 +566,10 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "set scope_name, scope_opener (the multi-row transform that opens the "
         "group), and scope_policy ('require_all' or 'best_effort', no default). "
         "Omit fields that don't apply to your node_type. "
-        "For an llm node that has a structured prompt, options with prompt_template text and prompt_template_parts: null "
-        "replace the whole prompt; `superseded_review_ids` names the old prompt's vague-term reviews that were removed. "
-        "To keep that prompt, send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') "
-        "returns it; changed prompt_template text without prompt_template_parts is refused (prompt_template_parts_required)."
+        "On structured prompts, changed prompt_template with prompt_template_parts: null "
+        "replaces the whole prompt. Identical rendered text keeps its parts. Applied results list removed vague-term reviews in `superseded_review_ids`. "
+        "Resend unchanged nodes from get_pipeline_state(component='set_pipeline_arguments') "
+        "if available. Blob bindings need a sole 'source' for this read. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
     ),
     json_schema=_UPSERT_NODE_DECLARATION_JSON_SCHEMA,
     augments_on_failure=True,
@@ -590,27 +590,25 @@ _UPSERT_EDGE_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_UpsertEdgeArgumentsModel, _handle_upsert_edge, label="upsert_edge arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Add or update a connection between nodes. When the edge targets a sink, "
-        "this also updates the source/node routing field used by runtime. "
+        "Add or update an edge. A declared sink target updates an existing producer's runtime route. "
+        "Retargeting can clear the former sink route. "
         "edge_type='on_error' sink wiring is supported for transform/aggregation nodes only; "
         "a gate's expression-error policy is node-level and must be set with upsert_node.on_error. "
-        "Gate success routing uses route_true, route_false, or fork."
+        "Use route_true or route_false for booleans, fork for fan-out. Set text routes on the gate."
     ),
     json_schema={
         "type": "object",
         "properties": {
             "id": {"type": "string", "description": "Unique edge identifier."},
-            "from_node": {"type": "string", "description": "Source node ID or 'source'."},
+            "from_node": {"type": "string", "description": "Producer node ID or source name (default 'source')."},
             "to_node": {"type": "string", "description": "Destination node ID or sink name."},
             "edge_type": {
                 "type": "string",
                 "enum": list(literal_values(EdgeType)),
                 "description": (
                     "Connection kind. Use on_success for a direct success relationship; on_error only from a transform or "
-                    "aggregation to a sink; route_true or route_false for gate routes; fork for a gate fan-out relationship. "
-                    "Gate expression errors use the gate node's on_error field instead. Edges targeting sinks also update "
-                    "the producer's corresponding runtime routing field; other edges are display relationships and do not "
-                    "replace node connection fields."
+                    "aggregation to a sink; route_true or route_false for boolean routes; fork for gate fan-out. "
+                    "Set gate error policy on the node. Processing edges are for display. Set connection fields separately."
                 ),
             },
             "label": {"type": ["string", "null"], "description": "Display label."},
@@ -1249,8 +1247,8 @@ def _execute_routing_only_upsert(
     server supplies no route; each one after the call is the model's value or
     the stored one. The graph tail is the one ``upsert_node`` runs
     (:func:`_commit_node_candidate`), so review reconciliation re-opens a review
-    whose fact the rewire changed, and the receipt names each review the run
-    gate now waits on that it did not wait on before. Plugin admission is not
+    whose fact the rewire changed. The receipt counts all reviews newly
+    blocking the run and lists up to 32. Plugin admission is not
     re-run: it is a function of the plugin, options, node type, output mode and
     trigger, none of which this call can change; the whole-graph validation in
     the result still reports a rewire the step cannot accept.
@@ -1297,7 +1295,8 @@ def _execute_routing_only_upsert(
     if type(failure_route) is ExplicitNullFailureRoute:
         return _saved_graph_rejection_result(
             state,
-            f"on_error: null is not a route. Give 'discard' or a sink name, or leave on_error out to keep '{existing.on_error}'.",
+            f"on_error: null is not a route. Omit it to keep '{existing.on_error}'. "
+            + on_error_guidance(validated.input, state.sources, state.nodes, brief=True),
             error_code="routing_only_edit_invalid",
             rejected_component=node_ref,
         )
@@ -1547,9 +1546,9 @@ def _splice_topology_error(
             return "splice_transform does not support gates, forks, queues, coalesces, or branched paths."
         if type(node) is NodeSpec and node.on_error not in (None, "discard"):
             return (
-                "splice_transform does not support predecessors or successors with routed error branches. "
-                "Instead, add the new step with upsert_node, then re-point the successor's input with "
-                "upsert_node with routing_only=true."
+                "With routed error branches, add the new step with upsert_node. "
+                "Rewire the next input via upsert_node with routing_only=true. "
+                "Split any drawn edge with two upsert_edge calls, reusing its ID."
             )
 
     if inserted is None:
@@ -2204,7 +2203,7 @@ def _execute_set_metadata(
     return _mutation_result(new_state, (), data={"changed_fields": changed_fields})
 
 
-def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node_type: NodeType) -> str | None:
+def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node: NodeSpec, state: CompositionState) -> str | None:
     """Return guidance when plugin-option patches contain node routing fields."""
     if not (_NODE_ROUTING_OPTION_PATCH_KEYS & patch.keys()):
         return None
@@ -2215,14 +2214,13 @@ def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node_type: Nod
         # keeps its options; every other kind re-sends the whole node.
         node_route = (
             "upsert_node with routing_only=true (the transform's options stay as stored)"
-            if node_type == "transform"
+            if node.node_type == "transform"
             else f"upsert_node with {key} as a sibling of options"
         )
         if key == "on_error":
-            if node_type == "gate":
-                return (
-                    "on_error is a node-level gate error policy, not a plugin option. "
-                    "Use upsert_node with on_error as a sibling of options; set it to 'discard' or a declared sink name."
+            if node.node_type == "gate":
+                return "In upsert_node, set the gate's on_error beside options. " + on_error_guidance(
+                    node.input, state.sources, state.nodes
                 )
             return (
                 "on_error is a node-level routing field, not a plugin option. "
@@ -2241,7 +2239,7 @@ def _node_routing_option_patch_error(patch: Mapping[str, Any], *, node_type: Nod
             return (
                 f"{key} is a gate-level routing field, not a plugin option. "
                 "Use upsert_edge with edge_type='route_true', edge_type='route_false', or edge_type='fork' "
-                f"for sink routing, or use upsert_node with {key} as a sibling of options."
+                f"for boolean or fork sink edges. Set {key} on the gate with upsert_node. Pair a 'fork' destination with fork_to."
             )
     return None
 
@@ -2319,7 +2317,7 @@ def _apply_guarded_node_option_patch(
         return _saved_graph_rejection_result(
             state, f"Node '{node_id}' not found.", error_code="node_not_found", rejected_component=node_ref
         )
-    routing_patch_error = _node_routing_option_patch_error(patch, node_type=current.node_type)
+    routing_patch_error = _node_routing_option_patch_error(patch, node=current, state=state)
     if routing_patch_error is not None:
         return _saved_graph_rejection_result(
             state, routing_patch_error, error_code="node_routing_patch_invalid", rejected_component=node_ref
@@ -2766,7 +2764,7 @@ _INSPECT_PROMPT_TARGETS_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.DISCOVERY,
     response_contract=PROMPT_TARGETS_RESPONSE_CONTRACT,
-    description="Inspect an LLM node's inline prompt text targets. Result `state_id` is the inspected composition revision; `targets` lists text targets. In each entry, `target` identifies the prompt option or text part, `length_chars` counts characters, `size_bytes` counts UTF-8 bytes, and `sha256` hashes those bytes. No prompt text or interpretation slot values are returned.",
+    description="Inspect an LLM node's inline prompt text targets. Result `state_id` is the inspected composition revision; `targets` lists text targets. In each entry, `target` identifies the prompt option or text part, `length_chars` counts characters, `size_bytes` counts UTF-8 bytes, and `sha256` hashes those bytes. Target entries contain no prompt text or interpretation slot values.",
     json_schema={
         "type": "object",
         "properties": {"node_id": {"type": "string", "description": "ID of the LLM node whose prompt text targets should be inspected."}},
@@ -2786,7 +2784,7 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
         effects=_substring_target_effects,
     ),
     kind=ToolKind.MUTATION,
-    description="Change exact text in one LLM prompt target. Inspect the target hash and state ID first. Each old substring must match once, counting overlapping starts; replace_all replaces left to right without rematching inserted text. Prompt review reopens after a change; a term whose row is still resolved kept its definition. Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Inspect in a later tool batch to obtain the committed revision ID.",
+    description="Edit one LLM prompt. Inspect its hash and state ID first. Match old once (count overlapping starts) or use replace_all for one or more non-overlapping matches, left to right without rematching inserted text. Changes need review, possibly automatic or deferred. Resolved terms keep their definitions. Applied `target` names the text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Once applied, inspect in a later batch for the revision ID.",
     json_schema={
         "type": "object",
         "properties": {
@@ -2882,15 +2880,15 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     binding=bind_arguments(PatchNodeOptionsArgumentsModel, _handle_patch_node_options, label="patch_node_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a node's options. Use this for option-only edits. "
-    "Keys in the patch overwrite existing keys. "
-    "Keys set to null are deleted. Top-level keys the patch does not name are unchanged; a nested value such as queries "
+    "Overwrite named keys. Null deletes them. "
+    "Omitted options normally stay. Prompt edits can reset reviews. A nested value like queries "
     "is replaced whole, so send every query (a queries value that omits an existing query is refused; queries: null removes every query). "
     "To change the wording of an existing structured LLM prompt, edit prompt_template_parts and preserve "
     "interpretation_ref entries; prompt_template is compiled from those parts. "
-    "To REPLACE the whole prompt with new text, send prompt_template (the new text) with prompt_template_parts: null "
-    "and no interpretation_requirements key: the parts and every vague-term review of the old prompt are removed, "
-    "`superseded_review_ids` names the removed reviews, and the new text gets its own review card. "
-    "Changed prompt context requires fresh review. "
+    "To REPLACE the whole prompt, send new prompt_template text with prompt_template_parts: null "
+    "and no interpretation_requirements key. Identical text keeps its parts. Changed text removes parts and all old vague-term reviews. "
+    "After application, `superseded_review_ids` lists removed reviews. "
+    "Changed prompt context requires fresh review, possibly automatic or deferred. "
     "Do not use this for node routing fields such as on_success/on_error/input/routes; "
     "use upsert_edge or upsert_node (routing_only=true for a transform) for routing edits. "
     "Gate on_error is node-level and must use upsert_node.",
@@ -2912,7 +2910,7 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
                     "If prompt_template_parts exists, edit that structure, preserving interpretation_ref entries, to change the prompt's wording; "
                     "a changed prompt_template sent without prompt_template_parts is refused. "
                     "To REPLACE the whole prompt with new text, send prompt_template with prompt_template_parts: null; "
-                    "that removes the old prompt's term reviews. "
+                    "only changed text removes term reviews. "
                     "A patched schema declares arriving types for consumed fields and output types for created fields. "
                     "To convert an arriving value, change the source contract (patch_source_options) or insert a type_coerce upstream; a declaration does not convert."
                     + _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE
@@ -3144,8 +3142,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
         "The whole resulting pipeline must validate, or the splice is refused and nothing changes; that includes "
         "errors that were there before the splice, unless the insertion repairs them. "
         "Use this for insert/between/before/after edits; the server derives input, on_success, connection, and edge IDs. "
-        "Returns `inserted_node_id`, `predecessor_id`, `successor_id`, `derived_connection` (the on_success carried "
-        "over), plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; "
+        "Returns `inserted_node_id`, `predecessor_id`, `successor_id`, `derived_connection` (the inserted node's on_success), plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; "
         "repeating an identical splice returns `already_applied`: true with the node ids but no edge ids, instead of failing."
     ),
     json_schema={

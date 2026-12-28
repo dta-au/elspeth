@@ -1117,7 +1117,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             "only the optional 'source_name' key",
             "source artifact content without template metacharacters, credential patterns, or non-printable controls",
             "review content that passes the reported rule; correct that issue and request the review again",
-            "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft, or ask the user for a shorter review draft",
+            "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft (pass null if the schema requires the key), or ask the user for a shorter review draft",
             (
                 "a review draft: this site has no staged requirement draft to resolve, so llm_draft is required — "
                 "either stage a structured interpretation_requirements entry with a draft or provide llm_draft"
@@ -1143,7 +1143,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             "id of an existing LLM transform",
             "one of: the allowed values",
             "one matching pending vague_term requirement with at least one matching interpretation_ref in prompt_template_parts; "
-            "legacy-only: exactly one placeholder with no matching pending vague_term",
+            "without a staged row: exactly one placeholder with no matching pending vague_term",
             "the current non-empty options.model",
             "the current non-empty options.prompt_template",
             LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
@@ -1184,7 +1184,7 @@ _SAFE_TOOL_ARGUMENT_ACTUAL_TYPES = frozenset(
         "invalid_session_id",
         "invented_source event draft does not match the source review requirement draft",
         "pipeline_decision event draft does not match the node review requirement draft",
-        "llm_prompt_template — surfaced automatically by the backend at turn finalization; do not request it",
+        "llm_prompt_template — leave review to the backend at turn finalization. Do not request it.",
         "missing",
         "missing current_state_id",
         "mutation_or_unknown",
@@ -1275,7 +1275,7 @@ def _canonical_tool_argument_expectation(value: object, argument: str) -> str:
     if "prompt_template_parts" in lowered or "interpretation_ref" in lowered:
         return (
             "one matching pending vague_term requirement with at least one matching interpretation_ref in prompt_template_parts; "
-            "legacy-only: exactly one placeholder with no matching pending vague_term"
+            "without a staged row: exactly one placeholder with no matching pending vague_term"
         )
     if "preserves raw html/fingerprint field" in lowered:
         return "a pipeline decision without preserved raw HTML/fingerprint fields"

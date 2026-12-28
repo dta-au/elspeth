@@ -6,7 +6,7 @@
     ["Name can only be replaced with a nonblank string.", "answer", "Blank and replacement names"],
     ["When the change is applied, `changed_fields` lists the fields whose values changed.", "answer", "Patch against the prior metadata"],
     ["When nothing changed it is empty, and `message` says so.", "answer", "Repeated name and unchanged receipt"],
-    ["- **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_source_from_blob`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`", "test_teaching", "Registered edit tools"],
+    ["- **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`", "test_teaching", "Registered edit tools"],
     ["Partial metadata update.", "effect", "Rename and clear separately"],
     ["Only included fields are changed.", "effect", "Fields outside the patch"],
     ["Pipeline name.", "effect", "Saved name after rename"],

@@ -3661,17 +3661,16 @@ class _ToolResultResponseModel(BaseModel):
 
 
 _INSPECT_SOURCE_REASON = HandlesNoSensitiveDataReason(
-    sensitive_data_locations=("source inspection facts — headers / types / URL candidates, never raw row content",),
+    sensitive_data_locations=("source inspection facts — headers / types / URL candidates",),
     why_arguments_safe=(
         "inspect_source accepts a blob_id scalar string selecting one inventory row "
         "and an optional bounded encoding scalar selecting CSV/TSV decoding. "
-        "The handler reads at most 8 KiB and parses at most 100 rows, returning only "
+        "The handler samples up to 100 rows within the first 8 KiB, returning only "
         "structural facts; the schema and redaction allowlist reject or strip any other keys."
     ),
     why_responses_safe=(
-        "Response is the SourceInspectionFacts struct — observed headers, inferred scalar "
-        "types per column, URL candidate count, and warnings; the inspector explicitly never "
-        "returns raw row content (tools.py:3724 docstring) so payload bytes never appear."
+        "SourceInspectionFacts reports observed headers, inferred types, URL candidates and warnings. "
+        "CSV headers can include first-record values on headerless files."
     ),
 )
 

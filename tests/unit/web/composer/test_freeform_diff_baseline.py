@@ -130,10 +130,14 @@ async def test_zero_change_diff_teaches_provider_what_to_report(
     assert "For `last_validated`, `from_version` is a validated milestone" in description
     assert "older history may be missing from the menu" in description
     assert "a broken pipeline compares with its last validated version; a valid one with the previous validated version" in description
+    assert "If `total_changes` is 0, report no component or metadata differences from `from_version`" in description
+    assert "`order_changed` names reordered collections. Each counts toward `total_changes`." in description
+    assert "Reordering a merge's branches marks it `modified`." in description
     if baseline_kind == "last_validated":
-        assert "nothing has changed since the compared validated version `from_version`" in description
+        assert "including a valid request start after edits" in description
     else:
-        assert "`baseline_kind` is `request_start`, say nothing has changed in this turn" in description
+        assert "falls back to `request_start`" in description
+    assert "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable`" in description
 
 
 @pytest.mark.asyncio

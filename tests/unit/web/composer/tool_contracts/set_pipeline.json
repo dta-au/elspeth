@@ -1,23 +1,43 @@
 {
   "teaching": [
     [
-      "Atomically create or fully rebuild a pipeline.",
+      "Atomically create or fully rebuild the graph.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "For a narrow edit to an existing pipeline, name the tool that matches the edit: `patch_node_options` for an option-only change, `splice_transform` to insert one transform on a direct linear path, `upsert_node` / `upsert_edge` to add or rewire a node.",
+      "For narrow edits, use the tool that matches the edit: `patch_node_options` for an option-only change, `splice_transform` to insert one transform on a direct linear path, `upsert_node` / `upsert_edge` to add or rewire a node.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "For an llm node that has a structured prompt, options with prompt_template text and prompt_template_parts: null replace the whole prompt; `superseded_review_ids` names the old prompt's vague-term reviews that were removed.",
-      "known",
+      "On structured prompts, changed prompt_template with prompt_template_parts: null replaces the whole prompt.",
+      "open",
       "Recorded, not proved"
     ],
     [
-      "To keep that prompt, send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') returns it; changed prompt_template text without prompt_template_parts is refused (prompt_template_parts_required).",
-      "known",
+      "Identical rendered text keeps its parts.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Applied results list removed vague-term reviews in `superseded_review_ids`.",
+      "test_set_pipeline_reports_a_kept_prompt_and_a_replaced_prompt_per_node",
+      "test_prompt_patch_reviews"
+    ],
+    [
+      "Resend unchanged nodes from get_pipeline_state(component='set_pipeline_arguments') if available.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Blob bindings need a sole 'source' for this read.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Changed prompt_template needs prompt_template_parts (prompt_template_parts_required).",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -66,7 +86,7 @@
       "Recorded, not proved"
     ],
     [
-      "A failed mutation does not persist partial state, so resubmit the complete intended pipeline rather than patching a nonexistent draft.",
+      "A failed mutation saves no partial graph, so resubmit the complete intended pipeline rather than patching a nonexistent draft.",
       "open",
       "Recorded, not proved"
     ],
@@ -81,12 +101,17 @@
       "Recorded, not proved"
     ],
     [
-      "A `set_pipeline` that resolved `source.inline_blob` returns the created blob under `inline_blob`: `blob_id` identifies the bound source blob; `filename` and `mime_type` describe the created file, `size_bytes` is its size in bytes, `content_hash` identifies its bytes, and `originated_in` is `this_tool_call` because this call authored it.",
-      "known",
-      "Recorded, not proved"
+      "An applied `set_pipeline` that resolved `source.inline_blob` returns the created blob under `inline_blob`. `blob_id` identifies the bound source blob; `filename` and `mime_type` describe the created file, `size_bytes` is its size in bytes, `content_hash` identifies its bytes, and `originated_in` is `this_tool_call` because this call authored it.",
+      "test_current_executor_inline_blob_effects_are_single_settlement",
+      "test_set_pipeline_candidate"
     ],
     [
       "Do not call `list_blobs` to rediscover it.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "An approval receipt omits these file details.",
       "open",
       "Recorded, not proved"
     ],
@@ -131,12 +156,17 @@
       "Recorded, not proved"
     ],
     [
-      "On a full-replacement candidate (`set_pipeline`), a plugin-options rejection can arrive alongside `no_source_configured` / `no_sinks_configured` riders: those riders are cascade artifacts of the same rejection — the source and sinks exist in your submitted arguments — so never respond by re-adding components that are already present or by restructuring the pipeline mid-repair.",
+      "A full-replacement (`set_pipeline`) rejection excludes findings from the saved graph.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Repair the named defect, resubmit the same complete topology, and treat any redesign impulse as a signal you are outside the repair path.",
+      "Repair the named defect and resubmit the same complete topology.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Do not re-add components already present or redesign the pipeline mid-repair.",
       "open",
       "Recorded, not proved"
     ],
@@ -171,12 +201,12 @@
       "Recorded, not proved"
     ],
     [
-      "- **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_source_from_blob`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`",
+      "- **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`",
       "open",
       "Recorded, not proved"
     ],
     [
-      "If you call `create_blob` for source data, your immediate next build/edit action in the same turn is `set_source_from_blob`, `set_pipeline` with `source.blob_id`, or an equivalent source-binding patch.",
+      "If you call `create_blob` for source data, your immediate next build/edit action in the same turn is `set_source_from_blob` or `set_pipeline` with `source.blob_id`.",
       "open",
       "Recorded, not proved"
     ],
@@ -196,13 +226,13 @@
       "Recorded, not proved"
     ],
     [
-      "If you were not replacing that node's prompt, do not add the `null`: to reword it, edit its parts with `change_substring`; to re-send it, send the node whole and unedited as `get_pipeline_state` with `component=\"set_pipeline_arguments\"` returns it.",
+      "If you were not replacing that node's prompt, do not add the `null`: to reword it, edit its parts with `change_substring`; to re-send it, send the node whole and unedited as `get_pipeline_state` with `component=\"set_pipeline_arguments\"` returns it when available.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "| Rejected `set_pipeline` used `source.inline_blob` and the source blob is absent afterward | Failed mutations do not create reusable blobs.",
-      "known",
+      "| Rejected `set_pipeline` used `source.inline_blob` and the source blob is absent afterward | Files can survive rejection.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -211,8 +241,13 @@
       "Recorded, not proved"
     ],
     [
-      "Bind with blob_id or create a blob atomically with inline_blob.",
-      "known",
+      "Use blob_id or inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Files can survive rejection.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -256,13 +291,13 @@
       "Recorded, not proved"
     ],
     [
-      "Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring.",
+      "Omit server-owned source options: blob_ref, blobs, source_authoring.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob.",
-      "known",
+      "Only singular source takes blob_id or inline_blob.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -296,17 +331,12 @@
       "Recorded, not proved"
     ],
     [
-      "Connection-name string the source PUBLISHES.",
+      "Published connection.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Some downstream consumer (node 'input' or output 'sink_name') MUST equal this.",
-      "known",
-      "Recorded, not proved"
-    ],
-    [
-      "Connections match by string, not by node id.",
+      "Match a downstream 'input', 'branches' value or 'sink_name' by name, not node ID.",
       "open",
       "Recorded, not proved"
     ],
@@ -376,13 +406,13 @@
       "Recorded, not proved"
     ],
     [
-      "Server/resolver-owned source option roots are not settable: blob_ref, blobs, source_authoring.",
+      "Omit server-owned source options: blob_ref, blobs, source_authoring.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Bind blobs through set_source_from_blob, set_source_from_blobs, source.blob_id, or source.inline_blob.",
-      "known",
+      "Only singular source takes blob_id or inline_blob.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -481,18 +511,18 @@
       "Recorded, not proved"
     ],
     [
-      "For coalesce/row_union use their branch/input rules.",
+      "Follow coalesce/row_union branch rules.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Error routes cannot feed arbitrary processing nodes; only a permitted enclosing bound-region closer is eligible.",
+      "The only processing step an error route can name closes the row's group and counts the row as lost.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Connection-name string this node PUBLISHES; some downstream input/sink_name MUST equal it.",
-      "known",
+      "Match a downstream input, branches value or sink_name by connection name.",
+      "open",
       "Recorded, not proved"
     ],
     [
@@ -516,12 +546,17 @@
       "Recorded, not proved"
     ],
     [
-      "A transform or gate inside a valid bound region may instead divert loss to that enclosing region's closer; aggregations cannot.",
+      "A transform or gate in a group can name the step that closes it to count the row as lost.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Arbitrary processing inputs are forbidden.",
+      "Aggregations cannot.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "No other processing step is allowed.",
       "open",
       "Recorded, not proved"
     ],
@@ -541,7 +576,7 @@
       "Recorded, not proved"
     ],
     [
-      "Discard records quarantine outcomes.",
+      "Discard records a gate error as a failure and a transform or aggregation error as quarantine.",
       "open",
       "Recorded, not proved"
     ],
@@ -601,7 +636,7 @@
       "Recorded, not proved"
     ],
     [
-      "Gate route mapping to sink names, downstream connection names, 'fork', or 'discard' for an audited terminal drop.",
+      "Map both 'true' and 'false' for booleans, or returned text labels, to a sink, connection, 'fork' with fork_to, or 'discard' for an audited terminal drop.",
       "open",
       "Recorded, not proved"
     ],

@@ -16,14 +16,19 @@
       "Default first page"
     ],
     [
-      "In `post_call_hints`, `Incomplete list:` gives this tool's next offset or End of list.",
+      "In `post_call_hints`, `Incomplete list:` gives the next offset or End of list.",
       "test_examples",
       "Exact next offset and end notices"
     ],
     [
-      "An unlisted file still works by its id; no tool finds a file by name.",
-      "known",
-      "Only eligible files outside this page"
+      "Use eligible ready files on other pages by ID.",
+      "test_examples",
+      "Read metadata by ID outside the first page"
+    ],
+    [
+      "No tool finds a file by name.",
+      "open",
+      "recorded, not proved"
     ],
     [
       "Do not call `list_blobs` and stop because a blob from a failed mutation is absent.",
@@ -31,7 +36,7 @@
       "recorded, not proved"
     ],
     [
-      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blob`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
       "open",
       "recorded, not proved"
     ],

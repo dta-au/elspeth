@@ -40,7 +40,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "012345abcdef",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -75,7 +75,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -108,7 +108,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -134,7 +134,7 @@
        "error": "Tool 'delete_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -160,7 +160,7 @@
        "error": "Tool 'delete_session' failed: 'session_id' must be a 12-character lowercase hex string, got invalid_session_id"
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -184,21 +184,10 @@
        "success": true,
        "data": {
         "session_id": "aaaaaaaaaaaa"
-       },
-       "state": {
-        "version": 2,
-        "metadata": {
-         "name": "Keep",
-         "description": ""
-        },
-        "sources": {},
-        "nodes": [],
-        "edges": [],
-        "outputs": []
        }
       },
       "receipt": {
-       "owner": "bbbbbbbbbbbb",
+       "owner": "aaaaaaaaaaaa",
        "args": {
         "session_id": "aaaaaaaaaaaa"
        },
@@ -220,17 +209,6 @@
        "success": true,
        "data": {
         "session_id": "bbbbbbbbbbbb"
-       },
-       "state": {
-        "version": 2,
-        "metadata": {
-         "name": "Keep",
-         "description": ""
-        },
-        "sources": {},
-        "nodes": [],
-        "edges": [],
-        "outputs": []
        }
       },
       "receipt": {
@@ -254,21 +232,10 @@
       ],
       "answer": {
        "success": false,
-       "error": "Session not found: bbbbbbbbbbbb",
-       "state": {
-        "version": 2,
-        "metadata": {
-         "name": "Keep",
-         "description": ""
-        },
-        "sources": {},
-        "nodes": [],
-        "edges": [],
-        "outputs": []
-       }
+       "error": "Session not found: bbbbbbbbbbbb"
       },
       "receipt": {
-       "owner": "012345abcdef",
+       "owner": "bbbbbbbbbbbb",
        "args": {
         "session_id": "bbbbbbbbbbbb"
        },

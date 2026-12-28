@@ -1155,7 +1155,7 @@ async def test_oversized_explicit_review_recovers_by_omitting_exact_staged_draft
     projected = arg_error_payload(caught.value, "request_interpretation_review")
     message = projected["error"]
     assert "8192" in message
-    assert "omit llm_draft to use the exact staged draft" in message
+    assert "omit llm_draft to use the exact staged draft (pass null if the schema requires the key)" in message
     assert draft not in str(projected)
     assert await service.list_interpretation_events(session_id, status="pending") == []
 
@@ -1457,6 +1457,9 @@ def test_01_tool_registered_in_get_tool_definitions() -> None:
     ]
     assert "Do not ask the user in assistant prose" in tool["description"]
     assert "review surface" in tool["description"]
+    assert "affected_node_id='source' for the default source or 'source:<name>' for a named source" in tool["description"]
+    assert "Check _kind before telling the user a card is waiting" in tool["description"]
+    assert "interpretation_review_suppressed_by_opt_out" in tool["description"]
 
 
 def test_pipeline_decision_tool_schema_advertises_public_vocabulary_through_supported_provider_adapters() -> None:

@@ -97,7 +97,7 @@ from elspeth.web.interpretation_state import (
 )
 
 # The prompt never models a fabricated identifier — provenance is the lesson.
-PLACEHOLDER_BLOB_ID: Final[str] = "<blob_id copied verbatim from a list_blobs or create_blob result>"
+PLACEHOLDER_BLOB_ID: Final[str] = "<blob_id copied verbatim from a blob discovery result>"
 
 # Prompt-injection exposure follows every untrusted-content producer, but
 # the raw-HTML/fingerprint cleanup contract is specific to web_scrape output.
@@ -377,10 +377,9 @@ class _PlannerAuthoringAids(TypedDict, total=False):
 
 
 _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
-    "A blob_id comes ONLY from blob-tool output in this session (list_blobs, "
-    "list_composer_blobs, create_blob, get_blob_metadata). Copy it verbatim.",
+    "A blob_id comes ONLY from blob-tool output in this session (list_blobs, list_composer_blobs, get_blob_metadata). Copy it verbatim.",
     "If no tool returned the identifier, bind the data with source.inline_blob "
-    "(filename, mime_type, content) or create_blob first. Never fabricate a "
+    "(filename, mime_type, content). Never fabricate a "
     "blob_id, secret reference, model identifier, or any other identifier.",
     "inline_blob.content must be verbatim source data. Usually that is the "
     "user's data exactly as it appears in their message; custody records it "
@@ -522,7 +521,7 @@ _GATE_ROUTING_EXEMPLAR_CONTENT: Final[str] = "parcel_id,weight_kg\nP-3001,4\nP-3
 # schemas and source typing from scattered rules on every such request.
 _GATE_ROUTING_RULES: Final[tuple[str, ...]] = (
     "A boolean condition (a comparison, and/or/not) routes on exactly the labels 'true' and 'false'. "
-    "Each route value is a sink_name, a downstream node's input connection, fork, or discard.",
+    "For text, use the returned labels. Map each label to a sink_name, a downstream node's input connection, fork, or discard. Supply fork_to with all branch names exactly when a route targets fork.",
     "Declare the compared field's type in the source schema so the source coerces it at ingestion; "
     "an observed CSV cell is a string. Sinks never coerce: each sink declares the fields and types that arrive, "
     "and a fixed sink refuses any field it does not declare.",
@@ -683,10 +682,9 @@ _LLM_ON_ERROR_CONTROLLED_RULE_TEMPLATE: Final[str] = (
     "output. Before that control, use on_error='discard' rather than a direct "
     "quarantine sink: that sink would be an uncontrolled write path and is rejected. "
     "An arbitrary processing transform cannot consume an on_error route, so do not "
-    "try to insert {control} directly on that route. A transform or gate inside a "
-    "valid bound region may divert loss to its enclosing closer; this exception "
-    "still must satisfy topology and required-control coverage and does not "
-    "authorize an uncontrolled sink. The same coverage rule applies to transforms "
+    "try to insert {control} directly on that route. In a group a transform or gate "
+    "can name the step that closes it to count the row as lost. Topology and "
+    "required-control coverage still apply. No uncontrolled sink is allowed. This includes transforms "
     "between the llm node and {control}. Downstream OF that control, or for "
     "transforms that never carry llm output, a quarantine sink may be eligible."
 )
@@ -846,7 +844,7 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "source_data_contract is a computed review site: current missing source fields establish the demand, "
     "with no persisted interpretation_requirements row needed before the call. For a source the composer "
     "cannot preflight, request that review using the source target and user_term='source_data_contract'; "
-    "omit llm_draft so the server computes it. Do not author a row or field list, and do not call it when "
+    "omit llm_draft (pass null if required) so the server computes it. Do not author a row or field list, and do not call it when "
     "there is no current missing-field demand or the source content is composer-authored.",
     "pipeline_decision user_term values are a CLOSED registry — choose ONLY "
     "from registered_pipeline_decision_user_terms above. A minted term is "
@@ -863,11 +861,10 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "kinds are vague_term (wired via prompt_template_parts) and registered "
     "pipeline_decision. Never author invented_source: the server stages "
     "it when it binds source rows you generated.",
-    "Only the llm_prompt_template review auto-surfaces through ordinary "
-    "no-tool finalization at TURN END against the final frozen pipeline "
-    "skeleton — an "
-    "intermediate valid=True preview mid-turn is not a completion signal; "
-    "finish mutating and let the backend surface that prompt-template review.",
+    "At TURN END, ordinary no-tool finalization handles llm_prompt_template review "
+    "against the final pipeline. Review may be automatic or deferred. "
+    "A mid-turn valid=True preview is not a completion signal. "
+    "Finish edits and leave prompt review to the server.",
     # The staging half is unconditional; the CALL half is not. These aids ride
     # on two surfaces with different palettes — the planner request, whose
     # palette carries no request_interpretation_review (a call made on an
@@ -881,9 +878,9 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "reviewed schema fact established — stage a pipeline_decision row with "
     "user_term gate_condition_authored ON THAT GATE NODE. Where your palette "
     "carries request_interpretation_review, also call it for that row; where "
-    "it does not, the staged requirement rides in that gate node's own options "
-    "inside the terminal proposal and its review card is surfaced from the "
-    "sealed proposal. The row is valid only on a gate node; the review pins "
+    "it does not, the staged requirement rides in that gate node's own options. "
+    "Review may be automatic or deferred. "
+    "The row is valid only on a gate node; the review pins "
     "the gate's condition, route destinations, fork targets and on_error.",
 )
 

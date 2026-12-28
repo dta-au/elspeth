@@ -404,7 +404,13 @@ def evidence(n: str) -> dict[str, tuple[str, str]]:
             "Remove a pipeline output (sink) by name.": ("effect", "main and send removed, other retained"),
             "Sink name to remove.": ("rejection", "step is not an output"),
         },
-        "upsert_node": {"Default false.": ("effect", "omitting routing_only replaces options and description")},
+        "upsert_node": {
+            "Default false.": ("effect", "omitting routing_only replaces options and description"),
+            "Only for the same node kind, an omitted `on_error` keeps the existing choice.": (
+                "test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty",
+                "test_explicit_failure_choices.test_omission_cannot_borrow_a_different_identity_or_node_kind",
+            ),
+        },
         "remove_node": {
             "Remove a node and all its edges.": ("effect", "prep, feed and link removed, side retained"),
             "Node ID to remove.": ("rejection", "main is not a node"),
@@ -1200,7 +1206,13 @@ def test_teaching(n: str, live: Any) -> None:
         names = bullet.split("`")[1::2]
         assert n in names and set(names) <= set(registry.flat)
         assert all(is_mutation_tool(name) and name in registry.proposal for name in names)
-        checks_used = {"effect", "send", "rejection", "schema_refusal"}
+        checks_used = {
+            "effect",
+            "send",
+            "rejection",
+            "schema_refusal",
+            "test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty",
+        }
         assert {text: (check, source) for text, check, source in proofs if check in checks_used} == evidence(n)
         for text, check, source in proofs:
             assert source.strip()

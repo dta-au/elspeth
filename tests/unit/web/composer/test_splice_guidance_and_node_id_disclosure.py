@@ -40,11 +40,10 @@ def test_splice_validation_failed_resolves_to_direct_guidance() -> None:
     )
     assert suggested_fix == (
         "Repair each error the insertion added: fix the inserted node's options (for a schema_contract_violation, "
-        "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Errors "
-        "that were there before the splice, reworded or not, also refuse it unless the insertion repairs them, and the "
-        "same splice is refused again until they are repaired: repair them first, or, when no node configuration is "
-        "invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point the successor's "
-        "input."
+        "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Existing "
+        "errors, even reworded, block retries unless the insertion fixes them. Repair them first or, when no node "
+        "configuration is invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point "
+        "the successor's input. Split any drawn edge with two upsert_edge calls, reusing its ID for the first."
     )
     # The upsert_node fallback is refused while any node configuration is
     # invalid (_post_mutation_invariant_error), so its condition is stated.

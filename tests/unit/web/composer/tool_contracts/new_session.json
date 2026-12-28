@@ -77,7 +77,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",
@@ -112,7 +112,7 @@
        ]
       },
       "receipt": {
-       "owner": "aaaaaaaaaaaa",
+       "owner": "sessionless",
        "args": {
         "_redaction_status": "invalid_tool_arguments",
         "error_class": "ToolArgumentError",

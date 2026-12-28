@@ -30,7 +30,7 @@ def test_skill_insertion_row_states_the_error_route_rule() -> None:
 
 
 @pytest.mark.parametrize("endpoint", ["before", "after"])
-def test_refusal_names_the_two_step_fallback(endpoint: str) -> None:
+def test_refusal_explains_node_and_edge_edits(endpoint: str) -> None:
     base = _state()
     state = replace(
         base,
@@ -47,6 +47,7 @@ def test_refusal_names_the_two_step_fallback(endpoint: str) -> None:
     assert "routed error branches" in error.message
     assert "add the new step with upsert_node" in error.message
     assert "upsert_node with routing_only=true" in error.message
+    assert "Split any drawn edge with two upsert_edge calls" in error.message
     assert "{" not in error.message  # words, not a ready-made call
 
 

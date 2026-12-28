@@ -81,7 +81,11 @@ SAVES = "Saves a JSON report file in this session and returns its `blob_id`, `fi
 PROOFS = {
     REPORT: ("check_report", "File bytes and returned identity", {SAVES}),
     REVIEW: ("check_review", "Staged and repeated call messages", {"`message` restates the outcome in prose."}),
-    HANDOFF: ("test_handoff", "Saved graphs", {"Park keeps the visible draft.", "reset_to_turn_start restores the starting graph."}),
+    HANDOFF: (
+        "test_handoff",
+        "Saved graphs, empty start in test_empty_reset_remembers_the_open_gate_on_the_newest_draft",
+        {"Park keeps the visible draft.", "reset_to_turn_start restores the starting graph or an empty draft if none was saved."},
+    ),
     HINT: ("offer", "Trigger enum", {"Valid triggers: `proactive_security_safety` and `proactive_red_listed_plugin`."}),
 }
 
@@ -130,7 +134,7 @@ def teaching(name: str, registry: Any, request: Row) -> list[list[str]]:
             continue
         for block in teaching_blocks(content(message), frozenset(registry.flat), site="system-prompt"):
             text = " ".join(block.text.split())
-            adjacent = {REVIEW: ("llm_draft", "| YOU |"), HANDOFF: ("Only a safe",), HINT: ("The advisor either",), REPORT: ()}
+            adjacent = {REVIEW: ("llm_draft", "| YOU |"), HANDOFF: ("A safe reset",), HINT: ("The advisor either",), REPORT: ()}
             if (
                 name in text
                 or any(word in text for word in adjacent[name])
@@ -146,6 +150,18 @@ def teaching(name: str, registry: Any, request: Row) -> list[list[str]]:
     )
     result = []
     for sentence in sentences:
+        qualified = sentence == "For staged or computed drafts, omit `llm_draft` unless the schema requires the key, then pass `null`."
+        computed = sentence == (
+            "Target 'source' or 'source:<name>', set user_term='source_data_contract', and OMIT llm_draft "
+            "— the server computes the demanded field set from the graph."
+        )
+        if name == REVIEW and (qualified or computed):
+            strict = composer_loop_tool_definitions(ToolContractDialect.OPENAI_STRICT)
+            fields = offer({"tools": strict}, name, True)["parameters"]["properties"]
+            assert "pass null for llm_draft — the server computes" in fields["kind"]["description"]
+            assert fields["llm_draft"]["description"].startswith("Pass null for llm_draft when the review site already carries")
+            result.append([sentence, "teaching", "Strict null projection and test_boundary_returns_server_computed_draft"])
+            continue
         conflict = name == REVIEW and "llm_draft" in sentence and re.search(r"\b(?:omit\w*|no)\b", sentence, re.I)
         label = "known" if conflict or known.search(sentence) else "recorded, not proved"
         result.append([sentence, test, evidence] if sentence in checked else [sentence, "open", label])

@@ -1,8 +1,8 @@
 {
   "teaching": [
     ["Retrieve plugin-owned guidance for a source, transform, or sink. Two modes by ``issue_code``:", "open", "recorded, not proved"],
-    ["* Omit ``issue_code`` (or pass null) to get discovery-time guidance     — a `summary` of the plugin and its `composer_hints`. get_plugin_schema also returns these hints for the chosen plugin. `examples`     may also be populated in this mode — it is plugin-defined, not exclusive     to failure mode.", "open", "recorded, not proved"],
-    ["* Pass an ``issue_code`` (validators emit these as requirement_code     on semantic_contracts entries) to get failure-time guidance —     `summary`, `suggested_fixes`, and `examples` — each a `title` with the     `before` and `after` configurations it contrasts.", "known", "recorded, not proved"],
+    ["* Omit ``issue_code`` (or pass null) to get discovery-time guidance     — a `summary` of the plugin and its `composer_hints`. Check get_plugin_schema for profile-specific hints. `examples`     may also be populated in this mode — it is plugin-defined, not exclusive     to failure mode.", "open", "recorded, not proved"],
+    ["* Pass an ``issue_code`` (validators emit these as requirement_code     on semantic_contracts entries) to get failure-time guidance —     `summary`, `suggested_fixes` (strings), and `examples` with a `title`. Either `before` or `after` can be null.", "open", "recorded, not proved"],
     ["Every result names the `plugin_name` and `plugin_type` it describes; a plugin with no published guidance returns `summary` null and empty lists.", "open", "recorded, not proved"],
     ["Use `get_plugin_assistance` and `explain_validation_error` for structured repair when a proposal is rejected, rather than guessing.", "open", "recorded, not proved"],
     ["Before authoring each binding, obtain the selected plugin's exact configuration and generated structured/raw/usage/model output names from `get_plugin_schema` and `get_plugin_assistance`; never infer them from query names or prompt prose.", "open", "recorded, not proved"],
@@ -16,7 +16,7 @@
     ["Optional.", "check_read", "class hints, CSV selections, omitted and null issue"],
     ["Stable issue identifier owned by the plugin for failure-time guidance.", "open", "recorded, not proved"],
     ["Omit or pass null for discovery-time guidance.", "check_read", "class hints, CSV selections, omitted and null issue"],
-    ["* Pass null for ``issue_code`` to get discovery-time guidance     — a `summary` of the plugin and its `composer_hints`. get_plugin_schema also returns these hints for the chosen plugin. `examples`     may also be populated in this mode — it is plugin-defined, not exclusive     to failure mode.", "open", "recorded, not proved"],
+    ["* Pass null for ``issue_code`` to get discovery-time guidance     — a `summary` of the plugin and its `composer_hints`. Check get_plugin_schema for profile-specific hints. `examples`     may also be populated in this mode — it is plugin-defined, not exclusive     to failure mode.", "open", "recorded, not proved"],
     ["Pass null for discovery-time guidance.", "check_read", "class hints, CSV selections, omitted and null issue"]
   ],
   "recorded, not proved": ["wording and standing diagnostics"],

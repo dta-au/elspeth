@@ -399,7 +399,7 @@ def _pending_interpretation_review_repair_message(
         '{"kind": "interpretation_ref", "requirement_id": "<the requirement id>"} '
         "referencing it. A requirement with no wiring cannot be resolved, so the "
         "review would dead-end; if either is missing, patch the node before "
-        "calling request_interpretation_review. Omit llm_draft — the server resolves "
+        "calling request_interpretation_review. Omit llm_draft (pass null if required) — the server resolves "
         "the staged interpretation_requirements draft (or the current options value) "
         "itself; never re-type multi-line draft text into the tool call. Provide "
         "llm_draft only for a site with no staged draft, where it must match the "

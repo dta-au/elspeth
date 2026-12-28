@@ -58,7 +58,7 @@ SESSION_TOOL_DEFS: tuple[ToolDefinition, ...] = (
     },
     {
         "name": "list_sessions",
-        "description": "List all saved composition sessions.",
+        "description": "List readable saved composition sessions.",
         "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     },
     {

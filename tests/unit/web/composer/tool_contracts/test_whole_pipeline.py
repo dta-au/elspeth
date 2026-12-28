@@ -599,7 +599,21 @@ def teaching(tool: str, offer: Row, steps: list[Row]) -> list[list[str]]:
         "superseded_review_ids|returns the created blob under|To keep that prompt|Bind blobs through|"
         "repair that component|ask the user to reject it|Failed mutations do not create reusable blobs"
     )
-    return [[s, "known" if known.search(s) else "open", "Recorded, not proved"] for s in texts]
+    proofs = {
+        "Applied results list removed vague-term reviews in `superseded_review_ids`.": [
+            "test_set_pipeline_reports_a_kept_prompt_and_a_replaced_prompt_per_node",
+            "test_prompt_patch_reviews",
+        ],
+        "An applied `set_pipeline` that resolved `source.inline_blob` returns the created blob under `inline_blob`. "
+        "`blob_id` identifies the bound source blob; `filename` and `mime_type` describe the created file, `size_bytes` is its size in bytes, "
+        "`content_hash` identifies its bytes, and `originated_in` is `this_tool_call` because this call authored it.": [
+            "test_current_executor_inline_blob_effects_are_single_settlement",
+            "test_set_pipeline_candidate",
+        ],
+    }
+    if tool == EDIT:
+        assert proofs.keys() <= set(texts)
+    return [[s, *proofs.get(s, ["known" if known.search(s) else "open", "Recorded, not proved"])] for s in texts]
 
 
 def recording(tool: str, offer: Row, steps: list[Row], tmp_path: Path) -> None:

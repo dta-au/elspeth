@@ -362,10 +362,10 @@ _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
         "Get a plugin's configuration schema. Both `data` shapes share "
         + ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
         + ". Compact results add `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type` and `description`. "
-        "`usage_when_not_to_use` is the plugin's own stated prohibition, binding on selection, and is null when it states none. "
+        "`usage_when_not_to_use` is binding on selection. It may come from a profile and is null if none applies. "
         "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
-        "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
-        "author raw options, author `options.profile` instead)."
+        "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — supply "
+        "`options.profile` and any other required public fields. Leave profile-managed settings alone)."
     ),
     json_schema={
         "type": "object",
@@ -601,7 +601,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"row_union_on_success_invalid",
         "A row_union must publish released rows through an on_success connection with a valid name.",
-        f"Set on_success to a downstream processing connection: a name {_CONNECTION_NAME_RULE}. Give the reader's input the same name.",
+        f"Set on_success to a downstream processing connection {_CONNECTION_NAME_RULE}. Match an input or branches value.",
     ),
     (
         r"row_union_timeout_invalid",
@@ -720,9 +720,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"on_error_closer_out_of_region|names closer .* but .* is not inside that closer's bound region",
-        "on_error names a barrier closer, but the failing node is not inside that closer's bound region, "
-        "so the closer has no membership to settle for it.",
-        "From inside a bound region, on_error may name the region's own closer; elsewhere use a sink name or 'discard'.",
+        "The row is outside the group closed by the step named in on_error. That group cannot count this row as lost.",
+        "Use a sink name or 'discard'. Only a step in a group can name the step that closes it.",
     ),
     # ── Collector node kind (barrier-scopes spec §3, Task 12) ──────────────
     (
@@ -786,7 +785,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"collector_on_success_dangling|Collector '(.+)' on_success '(.+)' is neither a sink",
         "The collector's flush destination resolves to neither a declared sink nor a connection any downstream node consumes.",
-        "Set the collector's on_success to a declared sink name, or add a downstream node whose input equals it.",
+        "Set the collector's on_success to a declared sink name, downstream input or branches value.",
     ),
     (
         r"scope_name_duplicate|Scope name '(.+)' is declared twice",
@@ -1018,9 +1017,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"coalesce_on_success_must_be_sink|coalesce_on_success_unknown_sink|Coalesce on_success must point to a sink|Coalesce '(.+)' on_success references unknown sink",
-        "A coalesce node's on_success may only name an existing sink; merged rows otherwise flow to whichever node reads the coalesce id as its input. "
+        "A coalesce on_success may name only a sink. Otherwise match its ID to a downstream input or branches value. "
         "For coalesce_on_success_unknown_sink the rejection's 'connectivity' facts, when present, carry the offending value ('dangling_on_success') and the candidate's sink names ('declared_sinks').",
-        "Either set the coalesce on_success to a sink name from outputs[] (the connectivity facts' declared_sinks) exactly, or leave on_success null and give the downstream node input='<coalesce node id>'.",
+        "Either set the coalesce on_success to a sink name from outputs[] exactly (see declared_sinks), or leave on_success null and use the coalesce ID as a downstream input or branches value.",
     ),
     (
         r"coalesce_missing_branches|Coalesce '(.+)' is missing required field 'branches'",
@@ -1045,13 +1044,13 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"gate_missing_condition|Gate '(.+)' is missing required field 'condition'",
-        "A gate node needs a boolean row expression to route on.",
+        "A gate condition must return a boolean or a text route label.",
         "Set condition to a row expression (call get_expression_grammar for syntax); a pure fan-out gate uses condition='True'.",
     ),
     (
         r"gate_missing_routes|Gate '(.+)' is missing required field 'routes'",
         "A gate node needs a routes mapping for its condition outcomes.",
-        "Set routes={'true': <connection-or-'fork'>, 'false': <connection-or-'fork'>}; use 'fork' with fork_to=[...] to fan a row out to several branches.",
+        "Map 'true' and 'false' or each text label to a connection, sink or 'discard'. For fan-out, target 'fork' and set fork_to=[...].",
     ),
     (
         r"fork_branch_no_destination|fork branch '(.+)' with no destination",
@@ -1099,7 +1098,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"transform_on_success_dangling|aggregation_on_success_dangling|source_on_success_dangling|is neither a sink nor a known connection",
-        "An on_success destination must be an existing sink name or a connection another node reads as its input. "
+        "Match on_success to a sink name, downstream input or branches value. "
         "The rejection's 'connectivity' facts, when present, name the exact mismatch in YOUR rejected candidate: "
         "'dangling_on_success' is the value that matched nothing; 'declared_sinks' and 'consumable_connections' are the only valid destinations.",
         "Re-emit with on_success set to one of the connectivity facts' declared_sinks or consumable_connections, copied exactly — "
@@ -1109,23 +1108,23 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"gate_on_error_unknown_sink",
-        "A gate's node-level on_error policy may name 'discard', an existing sink, or an eligible enclosing "
-        "bound-region closer. Arbitrary processing destinations are forbidden. The rejection's "
+        "A gate's on_error takes 'discard' or a sink. Only the step closing the row's group may also be named. "
+        "The group counts that row as lost. The rejection's "
         "'connectivity' facts carry the offending value as 'dangling_on_error' and the candidate's sink names as "
         "'declared_sinks'.",
         "Set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
-        "exactly. If the intended destination is an eligible enclosing closer, correct that binding instead. "
+        "exactly. For a group loss, correct the name of the step that closes the group. "
         "Preserve the user's retention choices and required-control coverage. Gate evaluation-error routing "
         "is configured on the gate node; do not add an on_error edge.",
     ),
     (
         r"transform_on_error_unknown_sink|references unknown sink",
-        "An on_error destination ordinarily names 'discard' or an existing sink. A transform or gate inside a valid "
-        "bound region may instead name its enclosing closer; aggregations cannot. Required-control coverage still applies. "
+        "Use 'discard' or a sink for on_error. In a group a transform or gate can name the step that closes it "
+        "to count the row as lost. Aggregations cannot. Required-control coverage still applies. "
         "The rejection's 'connectivity' facts, when present, "
         "carry the offending value as 'dangling_on_error' and the candidate's sink names as 'declared_sinks'.",
         "Set on_error='discard', or point it at one of the connectivity facts' declared_sinks (outputs[].sink_name) exactly. "
-        "For a transform or gate whose intended destination is an eligible enclosing closer, correct that binding instead. "
+        "For a transform or gate in a group, check the name of the step that closes it if the row should count as lost. "
         "Preserve the user's retention choices and required-control coverage.",
     ),
     (
@@ -1691,14 +1690,14 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "an existing sink name. The rejection's 'connectivity' facts carry the offending value as 'dangling_on_error' "
         "and the candidate's sink names as 'declared_sinks'.",
         "Set the aggregation's on_error='discard', or copy one of the connectivity facts' declared_sinks exactly. It "
-        "cannot name a coalesce, row_union or collector: an aggregation never sits inside a bound region.",
+        "cannot name a coalesce, row_union or collector. Aggregations run outside groups.",
     ),
     DirectValidationGuidance(
         "gate_missing_on_error",
         "Every gate must say where a row goes if its condition cannot be evaluated or its result is not one of the routes.",
-        "Keep the gate's id, input, condition, routes and any fork_to, and add on_error: a declared sink name when these "
-        "rows matter, or 'discard' to send them to no output. Send the whole gate with upsert_node (where offered), or the "
-        "whole graph with set_pipeline. Ask the user if the choice is unclear.",
+        "Keep id, input, condition, routes and any fork_to. Set on_error to a sink to keep rows or 'discard' for no output. "
+        "In a group, name the step that closes it to count the row as lost. Ask the user if unsure. "
+        "Resend the whole gate if you can edit nodes, otherwise the whole graph.",
     ),
     DirectValidationGuidance(
         "failure_route_required",
@@ -1733,7 +1732,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "A gate is a built-in structural node; it has no runtime options contract, so authored options other than "
         "review metadata cannot be preserved and would silently disappear before the pipeline runs.",
         "Remove the named keys from the gate's options. Express the routing decision in the gate's condition and "
-        "routes (plus fork_to and on_error where needed), not in options.",
+        "routes and on_error (plus fork_to when a route targets 'fork'), not in options.",
     ),
     DirectValidationGuidance(
         "node_not_found",
@@ -1789,11 +1788,10 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "error, reworded. When no rejected_mutation entry follows, the insertion added no error: the errors were there "
         "before the splice. Nothing was mutated.",
         "Repair each error the insertion added: fix the inserted node's options (for a schema_contract_violation, "
-        "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Errors "
-        "that were there before the splice, reworded or not, also refuse it unless the insertion repairs them, and the "
-        "same splice is refused again until they are repaired: repair them first, or, when no node configuration is "
-        "invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point the successor's "
-        "input.",
+        "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Existing "
+        "errors, even reworded, block retries unless the insertion fixes them. Repair them first or, when no node "
+        "configuration is invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point "
+        "the successor's input. Split any drawn edge with two upsert_edge calls, reusing its ID for the first.",
     ),
     DirectValidationGuidance(
         "batch_dependency_refused",
@@ -1858,7 +1856,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "acknowledged stamp unchanged. Either declare a runtime-enforced schema with mode 'flexible' or "
         "'fixed' and non-optional fields using the source's runtime field names, then retry the proposal; "
         "or retain observed mode and call request_interpretation_review (where offered) with (kind='source_data_contract', "
-        "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, "
+        "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft (pass null if required), "
         "only when the intended source and demanding consumers are already saved and have a pending "
         "source data-contract review site. The review reads the current saved graph, never the rejected "
         "candidate; if that graph is still a scaffold, repair the full candidate with an explicit runtime "
@@ -2421,15 +2419,15 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
-    "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
-    "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
+    "with suggested fixes. Pass the entry's `error_code` first. A full `message` "
+    "or embedded code can also match. Returns the `error_text` echoed, an `explanation`, a "
     "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
     json_schema={
         "type": "object",
         "properties": {
             "error_text": {
                 "type": "string",
-                "description": "The entry's exact error_code, or its full message when it has no code.",
+                "description": "Prefer the exact error_code. You can also pass the full message.",
             },
         },
         "required": ["error_text"],
@@ -2563,13 +2561,13 @@ _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
         "Two modes by ``issue_code``:\n"
         "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
         "    — a `summary` of the plugin and its `composer_hints`. "
-        "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
+        "Check get_plugin_schema for profile-specific hints. `examples` "
         "    may also be populated in this mode — it is plugin-defined, not exclusive "
         "    to failure mode.\n"
         "  * Pass an ``issue_code`` (validators emit these as requirement_code "
         "    on semantic_contracts entries) to get failure-time guidance — "
-        "    `summary`, `suggested_fixes`, and `examples` — each a `title` with the "
-        "    `before` and `after` configurations it contrasts.\n"
+        "    `summary`, `suggested_fixes` (strings), and `examples` with a `title`. "
+        "Either `before` or `after` can be null.\n"
         "Every result names the `plugin_name` and `plugin_type` it describes; a plugin with no published "
         "guidance returns `summary` null and empty lists."
     ),
@@ -2677,9 +2675,7 @@ def _execute_get_audit_info(
         "summary": (
             "Landscape audit is mandatory and always on for every pipeline run. "
             "The audit backend (database type, location, encryption) is configured "
-            "by the operator at deploy time and is intentionally NOT addressable "
-            "from the composer — letting the composer set it would be a security "
-            "regression (audit-DSN injection, encryption bypass, audit split-brain). "
+            "by the operator at deploy time. Composer cannot change it. "
             "When a user asks for 'audit logging', 'SQLite audit', or similar: "
             "acknowledge that audit is already enabled for every run, do NOT add a "
             "sink shape for it, and do NOT silently remove an audit-shaped node by "
@@ -2709,7 +2705,7 @@ _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
         "database, SQLite/Postgres audit, audit backend, audit export, "
         "Landscape, or 'how do I record what the pipeline did'. Audit is "
         "mandatory and operator-managed; the composer cannot configure the "
-        "backend (security boundary — see yaml_generator.py:179, fix S1). "
+        "backend. "
         "Returns `enabled`, the `composer_modifiable` flag, a canonical "
         "`summary` to paraphrase, and `audit_export_summary` (the optional "
         "operator-configured export feature, also not composer-controllable). "
@@ -3575,7 +3571,7 @@ def _gate_evaluation_failure_text(
                     f"{subject} reads {names}, which the sampled row does not carry. "
                     "row.get() of an absent field yields None, so a comparison can fail with incompatible types. "
                     f"{_GATE_EVALUATION_WITHHELD_NOTE}",
-                    f"Compare {names} with the source's field names (call inspect_source; runtime_headers are the names in the run, before the source's field_mapping) "
+                    f"Compare {names} with the source's field names (use inspect_source and for headered CSV check runtime_headers before field_mapping) "
                     "and correct a misspelt name in the gate condition. Only if every name is right and the field is "
                     "meant to be numeric, patch the source schema to declare it with an explicit numeric type, for "
                     "example schema.mode='fixed' or 'flexible' with schema.fields including <field>: int, then "
@@ -3612,7 +3608,7 @@ def _gate_evaluation_failure_text(
                 )
                 return (
                     f"{subject} looks up a key that is not there. It reads {names}, {description}. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                    f"Compare {names} with the source's field names (call inspect_source and check runtime_headers, then apply the source's field_mapping). "
+                    f"Compare {names} with the source's field names (use inspect_source, runtime_headers for headered CSV, then field_mapping). "
                     "Correct the name in the gate condition or the source's field_mapping, then re-run preview_pipeline.",
                 )
             return (
@@ -5077,7 +5073,7 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     "list is not proof of a satisfied contract: `from`, `to` which is "
     "`output:<name>` for a sink, the `producer_guarantees` and "
     "`consumer_requires` field names, the `missing_fields` between them, "
-    "and `satisfied`), `proof_diagnostics`, "
+    "and `satisfied`), `proof_diagnostics` (may include source URLs), "
     "`structural_preview` when present (an advisory re-check whose "
     "`is_valid` is not the verdict), and a read-only overview: `sources` "
     "(keyed by source name, each with `plugin`, `on_success` and "
@@ -5098,7 +5094,7 @@ def _execute_diff_pipeline(
 
     The baseline is passed explicitly by the MCP server or web composer
     via ``context.baseline``. If no baseline is available, returns a
-    notice instead.
+    validation refusal.
 
     Pre-computed current-state validation is threaded through
     ``context.current_validation`` so this handler avoids redundant
@@ -5147,23 +5143,23 @@ _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     response_contract=DIFF_PIPELINE_RESPONSE_CONTRACT,
     binding=bind_arguments(EmptyToolArgumentsModel, _execute_diff_pipeline, label="diff_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
-    description="Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` "
-    "or `request_start` if none is used. In-request edits can compare with request start; planner: `request_start`. "
+    description="Compare by identity. Web uses the newest available validated baseline (`baseline_kind` "
+    "`last_validated`), including a valid request start after edits, or falls back to `request_start`. "
+    "Planner uses `request_start`. MCP compares from session creation or load without `baseline_kind`. "
     "With no edits yet this turn, `last_validated` compares with the validated version before the current one. "
-    "When available, a broken pipeline compares with its last validated version; a valid one with the previous validated version. "
+    "With that history, a broken pipeline compares with its last validated version; a valid one with the previous validated version. "
     "Name `from_version` and envelope `version`: `version` is the working pipeline's number at this call. "
     "Give it as the compared version, not the user's final version. "
     "For `last_validated`, `from_version` is a validated milestone selectable in the version menu, which marks milestones; "
     "older history may be missing from the menu. "
-    "If `total_changes` is 0 and `baseline_kind` is `last_validated`, say nothing has changed since the compared validated "
-    "version `from_version`. If `total_changes` is 0 and `baseline_kind` is `request_start`, say nothing has changed in this turn. "
+    "If `total_changes` is 0, report no component or metadata differences from `from_version` "
+    "(the validated baseline or request start as indicated). `order_changed` names reordered collections. "
+    "Each counts toward `total_changes`. Reordering a merge's branches marks it `modified`. "
     "`data`: `from_version` (baseline), `sources_changed`, "
     "`metadata_changed`, `total_changes`, `warnings_introduced`, "
     "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
     "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
-    "`order_changed` names collections in another order. Without a "
-    "baseline it fails with `error` and "
-    "`error_code` only.",
+    "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=False,
 )

@@ -63,6 +63,17 @@ class TestSourceKindDetection:
         f = inspect_blob_content(content=b'[{"a": 1}]', filename="x.json", mime_type="application/json")
         assert f.source_kind == "json"
 
+    def test_jsonl_text_mime_without_jsonl_extension(self) -> None:
+        content = b'{"id":1,"item":"a"}\n{"id":2,"item":"b"}\n'
+        facts = inspect_blob_content(content=content, filename="orders.txt", mime_type="text/jsonl")
+        assert facts.source_kind == "jsonl"
+        assert facts.sample_row_count == 2
+        assert facts.observed_headers == ("id", "item")
+
+        plain = inspect_blob_content(content=content, filename="orders.txt", mime_type="text/plain")
+        assert plain.source_kind == "text"
+        assert plain.observed_headers is None
+
     def test_jsonl_by_extension(self) -> None:
         f = inspect_blob_content(
             content=b'{"a": 1}\n{"a": 2}\n',

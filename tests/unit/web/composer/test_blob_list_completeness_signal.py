@@ -1,9 +1,9 @@
 """A capped file listing says it is capped.
 
-``list_blobs`` and ``list_composer_blobs`` show at most the 50 newest files.
+``list_blobs`` and ``list_composer_blobs`` show up to 50 files per page.
 A session holds more than that as soon as prompts live in files and every
 revision is a new file. When the cap hides files the model-visible result must
-say how many, and that an unlisted file still works by its id; and the planner
+give the count and explain access to eligible ready files by ID. The planner
 must not treat such a listing as the whole inventory. These tests drive the
 real dispatcher over real session rows.
 
@@ -172,7 +172,7 @@ def test_capped_listing_tells_the_model_how_many_files_it_left_out(tool: str, co
     assert hints[0].startswith(
         f"Incomplete list: the 50 newest of {count} {kind} in this session are shown; {omitted} older {kind} are not listed. "
     )
-    assert "A file that is not listed still exists and still works by its id." in hints[0]
+    assert "Use eligible ready files on other pages by ID." in hints[0]
     assert "No tool finds a file by name." in hints[0]
 
 
@@ -295,7 +295,7 @@ def test_both_tools_default_to_page_one_and_teach_the_cap(tool: str) -> None:
     assert "At most 50 per page, newest first." in description
     assert "`post_call_hints`" in description and "`Incomplete list:`" in description
     assert "offset" in description and "End of list" in description
-    assert "An unlisted file still works by its id; no tool finds a file by name." in description
+    assert "Use eligible ready files on other pages by ID. No tool finds a file by name." in description
 
 
 @pytest.mark.parametrize("tool", _TOOLS)

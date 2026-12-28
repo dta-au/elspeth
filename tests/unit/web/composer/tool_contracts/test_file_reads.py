@@ -48,6 +48,7 @@ from elspeth.web.composer import pipeline_planner, tool_batch
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.source_inspection import inspect_blob_content
 from elspeth.web.composer.state import ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import _dispatch
 from elspeth.web.composer.tools._common import ToolContext
@@ -219,7 +220,7 @@ STRICT_FIELDS[PAGE] = ID | HASH | {"offset_chars": {"type": ["integer", "null"],
 STRICT_FIELDS[ALL] = STRICT_FIELDS[READY] = {"offset": {"type": ["integer", "null"], "minimum": 0, "maximum": MAX}}
 ARGS: dict[str, Row] = {n: {"blob_id": IDS[i]} for n, i in ((PAGE, NOTE), (META, LINES), (WHOLE, NOTE), (INSPECT, CSV))}
 ARGS.update({ALL: {}, READY: {}, REFS: {}, CHECK: {"name": "SAVED"}})
-UUID_ERROR = "blob_id is not a valid UUID. Use list_blobs or list_composer_blobs to select an uploaded blob, ask the user to upload the source file, or use create_blob for inline content before calling this tool."
+UUID_ERROR = "blob_id is not a valid UUID. Use list_blobs or list_composer_blobs to select an uploaded blob, ask the user to upload the source file, or submit inline text if supported."
 REPAIR = "This tool takes no arguments. Call it with {}."
 
 
@@ -650,6 +651,12 @@ async def test_examples(catalog: Any, tmp_path: Path, monkeypatch: pytest.Monkey
             call(PAGE, NOTE, offset_chars=1)
         for i in (CSV, LINES, LARGE):
             assert deep_thaw(call(INSPECT, i, encoding=None).data) == inspection(i)
+        numbers = inspect_blob_content(content=b'{"qty":42,"code":"42"}\n{"later":true}\n', filename="orders.txt", mime_type="text/jsonl")
+        assert numbers.source_kind == "jsonl" and numbers.observed_headers == ("qty", "code", "later")
+        assert numbers.inferred_types == {"qty": "int", "code": "int", "later": "bool"}
+        headerless = inspect_blob_content(content=b"123,42\n456,43\n", filename="orders.csv", mime_type="text/csv")
+        assert headerless.observed_headers == ("123", "42")
+        assert headerless.inferred_types == {"123": "int", "42": "int"}
         assert deep_thaw(call(INSPECT, CSV, encoding="utf8").data) == inspection(CSV, True)
         call(INSPECT, CSV, ok=False, encoding="unsupported")
         call(INSPECT, LINES, ok=False, encoding="utf8")
@@ -669,6 +676,6 @@ async def test_examples(catalog: Any, tmp_path: Path, monkeypatch: pytest.Monkey
                 else:
                     lead = f"showing {max(0, min(50, total - pos))} of {total} {kind} at offset {pos}."
                 next_page = f'To see older files, call this same tool with `{{"offset": {pos + 50}}}`.'
-                tail = "A file that is not listed still exists and still works by its id. No tool finds a file by name."
+                tail = "Use eligible ready files on other pages by ID. No tool finds a file by name."
                 assert hint.text == f"Incomplete list: {lead} {next_page if pos + 50 < total else 'End of list.'} {tail}"
         assert call(META, ORDERS).data == META_ROWS[ORDERS]

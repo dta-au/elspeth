@@ -61,7 +61,7 @@
       "recorded, not proved"
     ],
     [
-      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
+      "- **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blob`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`",
       "open",
       "recorded, not proved"
     ],
@@ -91,9 +91,9 @@
       "Exact invalid UUID refusal"
     ],
     [
-      "Use list_blobs or list_composer_blobs to select an uploaded blob, ask the user to upload the source file, or use create_blob for inline content before calling this tool.",
-      "known",
-      "Planner offer omits create_blob"
+      "Use list_blobs or list_composer_blobs to select an uploaded blob, ask the user to upload the source file, or submit inline text if supported.",
+      "test_examples",
+      "Exact invalid UUID refusal and offered discovery tools"
     ]
   ],
   "recorded, not proved": [

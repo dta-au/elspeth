@@ -278,7 +278,7 @@ async def test_planner_missing_artifact_reply_can_ask_the_model_authored_focused
     payload = json.loads(messages[2]["content"])
     assert payload["information_manifest"]["supplied"]["plugin_selection"] == "policy_snapshot"
     assert payload["information_manifest"]["unresolved"] == []
-    assert "reply in plain text" in payload["instruction"]
+    assert "Or explain, ask or decline in plain text." in payload["instruction"]
     rendered = completion.requests[0]["messages"][0]["content"]
     assert "In the freeform Composer" in rendered
     assert "proposal planner, reply in ordinary text or use explicit `handoff_to_user`" in rendered

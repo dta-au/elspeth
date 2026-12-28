@@ -1016,6 +1016,8 @@ class TestGateRoutingExemplar:
         assert candidate.acceptable is True, f"discard route rejected: {rejection}"
         rendered = " ".join(planner_authoring_aids._GATE_ROUTING_RULES)
         assert "a sink_name, a downstream node's input connection, fork, or discard" in rendered
+        assert "For text, use the returned labels" in rendered
+        assert "Supply fork_to with all branch names exactly when a route targets fork" in rendered
 
     @pytest.mark.parametrize("generated", [True, False])
     def test_an_authored_invented_source_row_is_replaced_only_on_generated_rows(self, tmp_path: Path, generated: bool) -> None:
@@ -2713,10 +2715,7 @@ class TestReviewRegistry:
         assert "The row is valid only on a gate node" in rules
         for phrase in (
             "Where your palette carries",
-            (
-                "the staged requirement rides in that gate node's own options inside the terminal "
-                "proposal and its review card is surfaced from the sealed proposal"
-            ),
+            ("the staged requirement rides in that gate node's own options. Review may be automatic or deferred."),
         ):
             assert phrase in rules, f"review-registry rule lacks shared phrase: {phrase!r}"
             assert phrase in core_flat, f"capability core lacks shared phrase: {phrase!r}"
@@ -3145,7 +3144,7 @@ def test_content_safety_reuses_complete_controlled_error_contract(tmp_path: Path
     assert all(rule in rules for rule in common)
     assert planner_authoring_aids._LLM_ON_ERROR_QUARANTINE_RULE not in rules
     rendered = "\n".join(rules)
-    assert "enclosing closer" in rendered and "required-control coverage" in rendered
+    assert "name the step that closes it to count the row as lost" in rendered and "required-control coverage" in rendered
     assert "Never relax the control or switch execution surfaces" in rendered
     assert REQUIRED_CONTROL_MODE_FACT in rendered
     assert "on_error on a transform, on_validation_failure on a source" in rendered

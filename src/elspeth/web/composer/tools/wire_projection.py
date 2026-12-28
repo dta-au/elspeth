@@ -230,8 +230,8 @@ _DescriptionOverrides = Mapping[tuple[str, str], tuple[str | None, str]]
 _STRICT_DESCRIPTION_OVERRIDES: Final[_DescriptionOverrides] = MappingProxyType(
     {
         ("get_pipeline_state", "/parameters/properties/component/description"): (
-            "Accepted full-state aliases: omit component,",
-            "Accepted full-state aliases: pass null for component,",
+            "For full state omit component,",
+            "For full state pass null for component,",
         ),
         ("get_plugin_assistance", "/description"): (
             "Omit ``issue_code`` (or pass null) to get discovery-time guidance",

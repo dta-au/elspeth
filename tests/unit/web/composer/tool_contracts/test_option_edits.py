@@ -218,10 +218,10 @@ def errors(start: str, key: str) -> list[Row]:
             "Node 'code_themes' has a structured prompt, and this call sends different prompt_template text without "
             "prompt_template_parts. Nothing was changed. If you are NOT replacing this prompt (for example the node was "
             "re-sent while changing something else), make the other change with a narrower tool that leaves this node "
-            "alone, or send the node whole and unedited as get_pipeline_state(component='set_pipeline_arguments') returns "
-            "it. Only to REPLACE the whole prompt with new text, send prompt_template together with "
-            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets its own review "
-            "card. prompt_template is compiled from prompt_template_parts and their interpretation_ref entries."
+            "alone, or send the node whole and unedited if get_pipeline_state(component='set_pipeline_arguments') returns "
+            "it. To keep the term, edit the text in prompt_template_parts and preserve its interpretation_ref entries. "
+            "Only to REPLACE the whole prompt with new text, send prompt_template together with "
+            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text needs review."
         )
         issue = edit.finding("rejected_mutation", message, "prompt_template_parts_required")
         findings.append(dict(issue, rejected_component="node:code_themes"))
@@ -600,7 +600,9 @@ def teaching(n: str, registry: Any) -> list[list[str]]:
     assert set(schema["required"]) == ({"patch"} if n == SOURCE else set(props))
     proofs = {}
     if n in (SOURCE, NODE, OUTPUT):
-        proofs["Keys in the patch overwrite existing keys."] = "Named value replaced on one component"
+        proofs["Overwrite named keys." if n == NODE else "Keys in the patch overwrite existing keys."] = (
+            "Named value replaced on one component"
+        )
         if n != NODE:
             proofs["Keys set to null are deleted."] = "Delimiter absent"
             proofs["Missing keys are unchanged."] = "Path and schema retained"
@@ -612,14 +614,19 @@ def teaching(n: str, registry: Any) -> list[list[str]]:
         edits = props["edits"]
         assert (edits["minItems"], edits["maxItems"]) == (1, 32)
         texts.extend(language.sentences(edits["items"]["properties"]["old"]["description"]))
-        proofs["Change exact text in one LLM prompt target."] = "System text unchanged after both replacements"
+        proofs["Edit one LLM prompt."] = "System text unchanged after both replacements"
         proofs["One to 32 exact substring replacements, applied in order to this one target."] = "Schema bounds and dependent second edit"
         proofs[
-            "Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, "
+            "Applied `target` names the text, `changed` reports whether it differs, `replacement_count` counts replacements, "
             "`length_chars` and `size_bytes` measure the result, and `sha256` hashes it."
         ] = "Both texts measured independently"
     if n == SPLICE:
         proofs["Insert one transform between a predecessor and successor on an existing direct linear on_success path."] = "Both links"
+        proofs[
+            "Returns `inserted_node_id`, `predecessor_id`, `successor_id`, `derived_connection` (the inserted node's on_success), "
+            "plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; repeating an identical splice returns "
+            "`already_applied`: true with the node ids but no edge ids, instead of failing."
+        ] = "Drawn and bare insertion, edited graph and replay receipts"
         proofs["An exact already-applied replay may omit on_error to preserve its existing choice."] = "Direct replay preserves discard"
     assert proofs.keys() <= set(texts)
     known = (
@@ -641,7 +648,9 @@ def teaching(n: str, registry: Any) -> list[list[str]]:
     )
     labels = {text: ["test_variations" if "omit on_error" in text else "test_option", proof] for text, proof in proofs.items()}
     for text in texts:
-        if any(part in text for part in known) or (n == NODE and text == "Keys set to null are deleted."):
+        if n == NODE and text == "Changed prompt context requires fresh review, possibly automatic or deferred.":
+            labels[text] = ["open", "test_changed_approved_prompt_is_accepted_and_requires_fresh_review covers the pending case only"]
+        elif any(part in text for part in known) or (n == NODE and text in ("Keys set to null are deleted.", "Null deletes them.")):
             labels[text] = ["known", "qualification needed"]
     return [[text, *labels.get(text, ["open", "recorded only"])] for text in dict.fromkeys(texts)]
 
