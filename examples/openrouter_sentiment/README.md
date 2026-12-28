@@ -11,6 +11,8 @@ This example demonstrates using ELSPETH with the unified `llm` transform (provid
 
 ## Prerequisites
 
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
+
 1. Get an OpenRouter API key from https://openrouter.ai/
 2. Set the environment variable:
    ```bash
@@ -55,9 +57,9 @@ max_capacity_retry_seconds: 60    # Wait 1 to 3600 seconds for service capacity 
 Each JSON Lines output record contains the original columns plus:
 - `sentiment_analysis` - The LLM's JSON response
 - `sentiment_analysis_usage` - Token usage metadata
-- `sentiment_analysis_template_hash` - Hash of the prompt template (for audit)
-- `sentiment_analysis_variables_hash` - Hash of the fields the template could see: its `required_input_fields` (for audit)
 - `sentiment_analysis_model` - The actual model that responded
+
+Landscape records the template and variables hashes in the audit trail.
 
 ## Changing the model
 
@@ -78,13 +80,13 @@ See https://openrouter.ai/models for all available models.
 
 ## Audit trail
 
-The pipeline records full audit data to `runs/audit.db`, including:
+The default settings record the audit trail in `runs/audit.db` and the pooled variant uses `runs/audit_pooled.db`. Each database references its own payload directory under `runs/payloads/`. Together they record:
 - Every input row processed
 - The full LLM request (prompt, parameters)
 - The full LLM response (content, tokens, latency)
 - Content hashes for verification
 
-Query the audit trail:
+Query the default run and its payloads:
 ```bash
-uv run elspeth explain --run latest --database examples/openrouter_sentiment/runs/audit.db
+uv run elspeth explain --run latest --settings examples/openrouter_sentiment/settings.yaml --database examples/openrouter_sentiment/runs/audit.db
 ```

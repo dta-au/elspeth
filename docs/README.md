@@ -26,15 +26,15 @@ history.
 | Contributing to the codebase | [Contributing](../CONTRIBUTING.md) |
 | Developing a web or agent head | [Architecture Overview](../ARCHITECTURE.md), then [Local web development](guides/web-local-development.md) |
 | Evaluating ELSPETH | [Composer Guide](release/composer-guide.md), [Platform Architecture](release/platform-architecture.md), and [Audit and Lineage Guarantees](release/guarantees.md) |
-| Reviewing delivery confidence and decisions | [Project Control](project-control/README.md) — the control registers are maintained by the project but not published in the repository |
+| Reviewing delivery confidence and decisions | [Project Control](project-control/README.md) — status and access for the unpublished control registers |
 
 ---
 
 ## Project Control
 
-ELSPETH uses a lean four-document control set, not a full project-management
+ELSPETH plans a lean four-document control set, not a full project-management
 method: a Project Control Report with supporting T&M, RAID, and milestone and
-forecast registers. They are maintained by the project but are not published
+forecast registers. The RAID register is held locally. The registers are not published
 in this repository; [docs/project-control/README.md](project-control/README.md)
 explains the arrangement and how to request them.
 

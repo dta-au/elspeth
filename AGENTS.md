@@ -68,9 +68,9 @@ only.
 
 ```bash
 source .venv/bin/activate      # uv-managed venv (Python 3.14)
-pytest tests/                  # default selection (~20 min at -n 12) = what CI's "Test" job runs; EXCLUDES slow, stress, performance, live_provider, testcontainer and timing_sensitive
-pytest tests/ -m testcontainer -n 0   # CI's required "Testcontainer" job (Docker, serial); never part of the default run
-pytest tests/ -m timing_sensitive -n 0   # CI's required timing-sensitive job (serial); never part of the default run
+pytest tests/                  # CI splits this selection between Test shards and Landscape long-run proofs. Excludes slow, stress, performance, live_provider, testcontainer and timing_sensitive
+pytest tests/ -m testcontainer -n 0   # CI's required "Testcontainer (PostgreSQL contention proofs)" job (Docker, serial)
+pytest tests/ -m timing_sensitive -n 0   # all timing-sensitive tests, serial (CI exclusions below)
 pytest tests/path::test -n 0   # ONE test: -n 0 disables the default 12 workers (needed for pdb / -s)
 ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
   elspeth-lints check --rules all --root src/elspeth   # keyless operator trust-tier diagnostic
@@ -80,8 +80,8 @@ elspeth run --settings examples/<name>/settings.yaml --execute
 ### Canonical scripts: worktree cleanup, branch safety, full-suite gate, examples gate
 
 Four scripts under `scripts/` are the canonical way to do the tasks agents
-otherwise improvise by hand. All four are **dry-run by default**, print the
-exact commands they would run and change nothing without `--execute`. Each
+otherwise improvise by hand. The branch check runs immediately and is
+read-only by default. The other three preview their actions without `--execute`. Each
 script's header documents its flags, classifications, exit codes and the
 reasons behind its safety rules: read it before the first use. Prefer them over
 retyping the underlying git and pytest incantations, and fix the script when a
@@ -93,13 +93,15 @@ rule is wrong rather than working around it.
   `--link-node-modules` links the frontend's `node_modules` from the main
   checkout and refuses when the `package-lock.json` files differ.
 - `scripts/branch-safety-check.sh` is the read-only pre-flight before a commit,
-  rebase, merge or push; ahead/behind uses a **named two-dot** base range.
+  rebase, merge or push. It uses **named two-dot** ranges for the base
+  and a three-dot symmetric difference for the upstream.
   Exit 1 on any FAIL.
-- `scripts/full-suite-gate.sh` runs the release gate as CI runs it. The default
+- `scripts/full-suite-gate.sh` runs the local release checks. The default
   stages are only `ruff,pytest`; name the rest with `--stages`. Logs go under
   `~/.pt/gates` by default, never `/tmp`. From an agent shell run it with
   `--execute` as a background task (`--detach` only when it must outlive the
-  session). Read its `summary.txt`; `frozen=NO` means the run is not evidence.
+  session). Read its `summary.txt`. Neither `frozen=NO` nor `frozen=UNKNOWN`
+  counts as evidence.
   The suite is never piped through `tail`.
 - `scripts/examples-gate.sh` runs every offline example against its documented
   result inside a bubblewrap (`bwrap`) private network and refuses to run
@@ -137,7 +139,7 @@ never edited by hand.
 |---|---|
 | any `getattr`, `hasattr` or `getattr_static`, tests and scripts included | `tests/unit/elspeth_lints/test_masquerade_gate.py`; under `web/sessions` or `web/composer` also `tests/unit/web/test_sessions_composer_attribute_contracts.py` |
 | a `dict[str, Any]`-style annotation (`Mapping`, `object` too) in `src/elspeth` | `python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"` |
-| any file under `src/elspeth/plugins/` | recompute its `source_file_hash` after `ruff format`, then `tests/integration/core/dag tests/unit/architecture tests/unit/plugins/test_process_path_type_error_gate.py`; a new plugin has its own checklist |
+| any file under `src/elspeth/plugins/` | recompute any affected plugin `source_file_hash` after `ruff format`, then `tests/integration/core/dag tests/unit/architecture tests/unit/plugins/test_process_path_type_error_gate.py`; a new plugin has its own checklist |
 | evidence that a transform puts into its result under `src/elspeth/plugins/` | `python -m elspeth_lints.core.cli check --rules audit_evidence.bounded_transform --root src/elspeth` |
 | Jinja or template rendering, or an `except TIER_1_ERRORS` handler | `tests/unit/plugins/infrastructure/test_template_call_sites.py`, `tests/unit/engine/test_executors.py::TestReRaiseGuardPattern` |
 | a `raise` in `core/dag/` or `core/config.py`, or a settings `Field(...)` constraint | `tests/unit/scripts/cicd/test_runtime_rejection_parity_gate.py` |
@@ -168,7 +170,8 @@ Scratch reproduction tests go in `tests/_scratch/` only: anywhere else under
   xdist workers.
 - `timing_sensitive`: tests that assert wall-clock deadlines or spawn and kill
   real processes. Run `pytest tests/ -m timing_sensitive -n 0`; they can fail
-  when the host is busy.
+  when the host is busy. CI's Timing-sensitive tests job also excludes
+  `slow`, `stress`, `performance`, `testcontainer` and `live_provider`.
 
 CI runs each as its own required job.
 
@@ -223,7 +226,7 @@ Which tests and whole-tree gates to run is under
   honest release obligation. Never hand-edit signatures: agents leave or stage
   key-free work and the operator signs when the package or release is complete.
 - `elspeth-lints check` exits 2 without an explicit `--rules` selection; scope
-  `--root src/elspeth` so whole-repo rules do not walk `.venv`. The
+  `--root src/elspeth` to select the production source tree. The
   `ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE` prefix lets a keyless agent
   run it: verification otherwise demands `ELSPETH_JUDGE_METADATA_HMAC_KEY`,
   which agents must never hold ([O1]). Shape-only verification cannot detect
@@ -328,7 +331,7 @@ first test run, HANDOFF or merge. These rules bind every session:
 
 ## Shared CI runners
 
-There are only two shared CI runners. Do not push a release branch (e.g.
+There are only four shared CI runners. Do not push a release branch (e.g.
 `release/0.8.N+1`) until its predecessor (`release/0.8.N`) has landed. Push
 only when the branch can actually merge, and say why the push is needed before
 doing it.
@@ -437,7 +440,7 @@ CI does not run the signed trust-tier check or the historical blanket ratchet;
 its green covers only the checks that run, not operator signature clearance.
 Fix tier-model defects as you find them, do not add drift, and compare keyless
 finding sets before and after a change. An agent must NEVER hold
-`ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule), signing never runs
+`ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule), judge signing never runs
 in CI, and nobody hand-edits a `judge_metadata_signature`: agents stage
 key-free through the `elspeth-judge` MCP server and the operator signs with
 `elspeth-lints sign-bundle` / `rekey`. Stage a worklist only when the

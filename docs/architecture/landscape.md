@@ -1,6 +1,6 @@
 # Landscape System Architecture
 
-Maintained subsystem reference for the unreleased 0.8.21 candidate.
+Maintained subsystem reference for 0.8.21.
 
 Landscape is ELSPETH's audit database and lineage read model. It records run
 configuration, source rows, DAG nodes and edges, token lineage, node execution
@@ -64,12 +64,15 @@ Important consequences:
 - External calls have exactly one parent: either a node state or a source/sink
   operation.
 - Landscape retains the recorded hash and reference when a file is missing.
+  The payload store records `payload_missing` or `payload_damaged` in
+  `run_coordination_events` once per run, file and kind. ELSPETH 0.8.21
+  removes no stored payload files.
 - Per-source schema contracts and per-source lifecycle state (ADR-025) live
   in `run_sources`. The singular run-level `contract_json` writer has been
   removed; resume of a run with no `run_sources` rows raises
   `EmptyResumeStateError` rather than reconstructing a fabricated contract.
 - Scheduler lease ownership is CAS-gated (ADR-026). A row in
-  `token_work_items.status = LEASED` with `NULL` or empty `lease_owner` is
+  `token_work_items.status = 'leased'` with `NULL` or empty `lease_owner` is
   a Tier-1 invariant violation; the schema enforces the invariant
   structurally via `ck_token_work_items_lease_owner_required_when_leased`.
   Mismatched `expected_lease_owner` on a state-changing call raises
@@ -203,7 +206,7 @@ there for the empty groups that no verdict has closed.
 ### Multi-source ingestion (ADR-025)
 
 `run_sources` records per-source lifecycle state, per-source schema
-contract, and per-source plugin configuration for every named source in a
+contract, and per-source plugin configuration hash for every named source in a
 run. The singular `runs.contract_json` writer has been removed; per-source
 contracts are the single source of truth.
 
@@ -264,7 +267,7 @@ verified calls to the original source call; `call_verifications` records
 comparison evidence. Missing or incompatible retained evidence cannot silently
 downgrade either mode to live execution. Both modes write a new audit run and
 suppress configured sink publication. See the
-[replay/verify contract](design-notes/replay-verify-runtime-contract.md).
+[dated replay/verify design](design-notes/replay-verify-runtime-contract.md).
 
 Audit-export reservations reuse the original durable effect and stream
 position on exact retry. Delivered JSON or CSV evidence can be checked without
@@ -292,18 +295,18 @@ durable row (`SCREAM` invariant in the drain loop).
 | `node_id` | `String(64)` | Composite FK to `(nodes.node_id, nodes.run_id)`; `NULL` for terminal-handoff rows. |
 | `step_index` | `Integer` NOT NULL | Secondary ordering within a token's lifetime. |
 | `ingest_sequence` | `Integer` NOT NULL | Cross-source ordering primitive; mirrors `rows.ingest_sequence`. |
-| `row_payload_json` | `Text` NOT NULL | Cached row payload; scrubbed on terminal/failure. |
-| `status` | `String(32)` NOT NULL | One of `READY`, `LEASED`, `WAITING`, `BLOCKED`, `PENDING_SINK`, `TERMINAL`, `FAILED`. |
+| `row_payload_json` | `Text` NOT NULL | Cached row payload. Terminal work is scrubbed. Failed work keeps the row while recovery still owes work. |
+| `status` | `String(32)` NOT NULL | One of `ready`, `leased`, `blocked`, `pending_sink`, `terminal`, `failed`. |
 | `queue_key`, `barrier_key` | `String(128)` | Used by QUEUE fan-in and barrier-join coalesce. |
 | `on_success_sink` | `String(128)` | Sink-bound continuation (preserved across resume). |
-| `pending_sink_name` | `String(128)` | Set when the row is in `PENDING_SINK`. |
+| `pending_sink_name` | `String(128)` | Set when the row is in `pending_sink`. |
 | `pending_outcome` / `pending_path` / `pending_error_hash` / `pending_error_message` | `String(32)` / `String(64)` / `String(64)` / `Text` | Pre-computed sink-outcome record so the transform does not re-run on lease expiry. |
 | `join_group_id` | `String(128)` | Coalesce merge-event identity. |
 | `lineage_path_json` | `Text` NOT NULL | Unified lineage path carried into the durable row; the token's frames live in `token_lineage_frames`. |
 | `row_union_name`, `collector_name` | `String(128)` | Declared row-union or collector context retained across recovery. |
 | `coalesce_node_id`, `coalesce_name` | `String(NODE_ID_COLUMN_LENGTH)` / `String(128)` | Resume-target for coalesce cursors. |
-| `attempt` | `Integer` NOT NULL | Incremented when `recover_expired_leases` reaps a non-`PENDING_SINK` row; preserved for `PENDING_SINK`. |
-| `lease_owner` | `String(128)` | Registered `worker:<run_id>:<uuid>` identity holding the row in production; direct legacy repository harnesses may use an explicit opaque identity. Required non-empty when `status='LEASED'` (see check constraint). |
+| `attempt` | `Integer` NOT NULL | Incremented when `recover_expired_leases` recovers a transform lease. Preserved for sink redrive. |
+| `lease_owner` | `String(128)` | Registered `worker:<run_id>:<uuid>` identity holding the row in production; direct legacy repository harnesses may use an explicit opaque identity. Required non-empty when `status='leased'` (see check constraint). |
 | `lease_expires_at` | `DateTime(tz)` | Used by `recover_expired_leases`; CAS predicate. |
 | `available_at` | `DateTime(tz)` NOT NULL | Earliest claim time (delayed-retry support). |
 | `created_at`, `updated_at` | `DateTime(tz)` NOT NULL | Audit timestamps. |
@@ -313,7 +316,7 @@ Constraints:
 - `UniqueConstraint(run_id, token_id, node_id, attempt)` — one row per
   attempt per token-node continuation.
 - `CheckConstraint ck_token_work_items_lease_owner_required_when_leased`
-  — `status='LEASED'` implies `lease_owner IS NOT NULL` and non-empty.
+  — `status='leased'` implies `lease_owner IS NOT NULL` and non-empty.
 - Composite FKs to `tokens`, `rows`, `nodes` (twice — `node_id` and
   `coalesce_node_id`).
 
@@ -342,8 +345,8 @@ Indexes:
 `rows` carries the source-identity primitives `source_node_id`,
 `source_row_index`, and `ingest_sequence` as non-nullable columns. These
 fields are Tier-1 evidence and must not be fabricated by sources or by
-synthesized-run write paths; the `create_row` write boundary raises
-`AuditIntegrityError` when any are missing. `row_index` is not a substitute
+synthesized-run write paths; the `prepare_source_row` write boundary checks the source index and
+ingest sequence. `row_index` is not a substitute
 for either source index or ingest sequence. See [Plugin Protocol — Source row identity](../contracts/plugin-protocol.md#source-row-identity--no-fabrication).
 
 | Identity column | Meaning |
@@ -351,14 +354,14 @@ for either source index or ingest sequence. See [Plugin Protocol — Source row 
 | `source_node_id` | Which named source emitted the row. Composite FK to `nodes`. |
 | `source_row_index` | The source's own row index within its emission stream. |
 | `ingest_sequence` | Global per-run monotone ordering across all sources. |
-| `row_index` | Position in source as observed by the orchestrator (may differ from `source_row_index` during resume; do not use as a substitute). |
+| `row_index` | Zero-based position among rows yielded by this source. A discarded record can advance `source_row_index` without a yield. |
 
 ## Key Schema Rules
 
 - `nodes` is keyed by `(node_id, run_id)`. Join nodes with both keys.
 - `edges` carries `run_id` and uses composite foreign keys to nodes.
 - `tokens` carries `run_id` and points to source rows.
-- `token_outcomes` stores one terminal row per token via a partial unique index
+- `token_outcomes` permits at most one terminal row per token via a partial unique index
   on `completed = 1`.
 - `calls` is parented by exactly one of `state_id` or `operation_id`.
 - `validation_errors.row_id` is nullable because some validation failures occur
@@ -369,8 +372,8 @@ for either source index or ingest sequence. See [Plugin Protocol — Source row 
   named source. `(run_id, source_node_id, source_row_index)` is unique;
   `(run_id, ingest_sequence)` is unique (global per-run monotone ordering).
 - `rows.source_row_index` and `rows.ingest_sequence` are Tier-1 fields
-  that the engine refuses to fabricate. Source plugins must supply both
-  on every emitted row; the `create_row` boundary raises
+  that the engine refuses to fabricate. Source plugins supply `source_row_index`.
+  The orchestrator assigns `ingest_sequence`. `prepare_source_row` raises
   `AuditIntegrityError` when either is missing. See
   [Plugin Protocol — Source row identity](../contracts/plugin-protocol.md#source-row-identity--no-fabrication).
 - `run_sources` is the per-source contract surface: `(run_id,
@@ -381,9 +384,9 @@ for either source index or ingest sequence. See [Plugin Protocol — Source row 
 - `token_work_items` lease state mutations are CAS-gated on
   `expected_lease_owner` (ADR-026). The `LEASED` status carries a
   non-empty `lease_owner` by check constraint; `recover_expired_leases`
-  rotates `work_item_id` and `attempt` when a lease expires or its holder
-  has left the run (`departed` or `evicted`), except for
-  `PENDING_SINK` rows where both are preserved (sink work isn't replayed).
+  rotates `work_item_id` and `attempt` for a transform lease when its
+  holder has left or the expired lease meets the liveness or stall criteria.
+  Sink redrive preserves both identifiers and returns to `pending_sink`.
 - `token_parents` and `validation_errors` use run-scoped foreign keys; neither
   lineage nor quarantine evidence can cross a run boundary.
 - `nodes.output_contract_hash` stores the canonical output-contract identity
@@ -420,7 +423,7 @@ Preferred read paths:
 - `elspeth explain --run <RUN_ID> --row <ROW_ID> --database <DB>` for operator
   lineage investigations.
 - `QueryRepository` for in-process lineage queries.
-- `LandscapeExporter` for complete export/reimport evidence.
+- `LandscapeExporter` for audit export evidence.
 - `elspeth-mcp` for read-only MCP analysis against a Landscape database.
 
 The MCP Landscape server exposes read-only tools from `src/elspeth/mcp/server.py`,

@@ -61,7 +61,7 @@ def test_interrupted_provision_needs_explicit_exact_recovery(tmp_path: Path) -> 
         assert not active.cold
         active.require_current()
         with target.launch() as peer:
-            assert peer.activation_id == active.activation_id
+            assert peer.target == active.target
             peer.require_binding(binding)
     with pytest.raises(ActivationError), target.provision(url, root):
         pytest.fail("reprovisioned an active target")
@@ -205,7 +205,7 @@ def test_first_enrollment_cannot_claim_a_populated_web_volume(tmp_path: Path, en
 
 def _hold_launch(target: ActivationTarget, pipe: Connection) -> None:
     with pipe, target.launch() as active:
-        pipe.send(active.activation_id)
+        pipe.send(active.target)
         pipe.recv()
 
 
@@ -282,7 +282,7 @@ def test_restore_activation_survives_component_replacement(tmp_path: Path) -> No
         operation.complete("payloads")
     with successor.launch() as replacement:
         replacement.require_binding(new_binding)
-        assert replacement.activation_id != old.activation_id
+        assert replacement.target.generation != old.target.generation
         extra.write_bytes(b"a normal write after activation")
         replacement.require_current()
     # A generation reached by restore can never be mistaken for a cold start.
@@ -404,7 +404,7 @@ def test_live_launcher_blocks_restore_even_before_its_first_db_open(tmp_path: Pa
     process.start()
     child.close()
     try:
-        assert parent.recv() == target.require_active().activation_id
+        assert parent.recv() == target.require_active().target
         with pytest.raises(ActivationError), target.restore(backup):
             pytest.fail("issued a replacement permit while a launcher was alive")
     finally:

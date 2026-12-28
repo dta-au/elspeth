@@ -16,8 +16,8 @@ This CLI is provided by the `errorworks` package and was checked against the ins
 ### CLI
 
 ```bash
-# Start with gentle defaults (2% errors, 50ms latency)
-chaosllm serve
+# Use the gentle preset (about 2% errors, 50ms base latency) and save metrics
+chaosllm serve --preset=gentle --database=./chaosllm-metrics.db
 
 # Start with a preset for stress testing
 chaosllm serve --preset=stress_aimd
@@ -31,7 +31,11 @@ chaosllm serve --port=9000 --rate-limit-pct=20
 
 ### Pytest Fixture
 
+Use these examples where the local `conftest.py` imports `chaosllm_server` from `tests.fixtures.chaosllm`.
+
 ```python
+import pytest
+
 def test_my_pipeline(chaosllm_server):
     """Server starts automatically, isolated per test."""
     response = chaosllm_server.post_completion()
@@ -64,10 +68,9 @@ def test_under_stress(chaosllm_server):
 | `/admin/reset` | POST | Clear metrics, start fresh run |
 | `/admin/export` | GET | Export raw metrics data for external analysis |
 
-> **Security Notice:** All admin endpoints are unauthenticated. ChaosLLM is a test
-> tool intended for local or trusted-network use only. Do not expose admin endpoints
-> to untrusted networks. There are no CORS restrictions or rate limits on admin
-> endpoints. When running on shared infrastructure, bind to `127.0.0.1` (the default).
+> **Security Notice:** Admin endpoints require bearer authentication with
+> `server.admin_token`, generated automatically if omitted. Keep ChaosLLM on
+> a trusted network and bind to `127.0.0.1` (the default).
 
 ### Request Format
 
@@ -103,13 +106,13 @@ Standard OpenAI chat completion format:
 
 Built-in configurations for common testing scenarios:
 
-| Preset | Purpose | Error Rate | Latency | Bursts |
+| Preset | Purpose | Configured rate outside bursts | Base latency | Bursts |
 |--------|---------|------------|---------|--------|
 | `gentle` | Basic functionality testing | 2% total | 50ms | No |
-| `realistic` | Mimics typical Azure behavior | ~7% total | 80ms | Occasional |
-| `stress_aimd` | Stress test AIMD throttle | 15% rate limit | 50ms | Every 30s |
+| `realistic` | Mimics typical Azure behavior | 5% rate limit | 100ms | Every 60s |
+| `stress_aimd` | Stress test AIMD throttle | 15% rate limit | 30ms | Every 30s |
 | `stress_extreme` | Extreme stress and failure-mode testing | Higher than `stress_aimd` | Variable | Frequent |
-| `chaos` | Everything breaks constantly | 25%+ total | Variable | Frequent |
+| `chaos` | Everything breaks constantly | 6.25% rate limit | 100ms | Every 20s |
 | `silent` | Zero errors, baseline throughput | 0% | 10ms | No |
 
 ```bash
@@ -152,12 +155,13 @@ Test your JSON parsing and error handling:
 Simulate real-world provider behavior where errors spike then recover:
 
 ```yaml
-burst:
-  enabled: true
-  interval_sec: 30      # Time between bursts
-  duration_sec: 5       # How long each burst lasts
-  rate_limit_pct: 80    # Rate limit % during burst
-  capacity_pct: 50      # 529 error % during burst
+error_injection:
+  burst:
+    enabled: true
+    interval_sec: 30      # Time between bursts
+    duration_sec: 5       # How long each burst lasts
+    rate_limit_pct: 80    # Rate limit % during burst
+    capacity_pct: 50      # 529 error % during burst
 ```
 
 Bursts are essential for testing AIMD throttle recovery behavior.
@@ -186,13 +190,13 @@ response:
   mode: template
   template:
     body: |
-      {"classification": "{{ random_choice(['positive', 'negative', 'neutral']) }}",
+      {"classification": "{{ random_choice('positive', 'negative', 'neutral') }}",
        "confidence": {{ random_float(0.7, 0.99) }},
        "summary": "{{ random_words(5, 15) }}"}
 ```
 
 Available template functions:
-- `random_choice(list)` - Pick random item from list
+- `random_choice(a, b, ...)` - Pick one argument
 - `random_float(min, max)` - Random float in range
 - `random_int(min, max)` - Random integer in range
 - `random_words(min, max)` - Random word count
@@ -238,7 +242,7 @@ Override the server default for specific requests using headers:
 
 ```
 X-Fake-Response-Mode: template
-X-Fake-Template: {"result": "{{ random_choice(['A','B','C']) }}"}
+X-Fake-Template: {"result": "{{ random_choice('A','B','C') }}"}
 ```
 
 ## Configuration
@@ -268,7 +272,7 @@ response:
     max_words: 100
     vocabulary: english
   template:
-    body: '{"result": "{{ random_choice([''A'',''B'',''C'']) }}"}'
+    body: '{"result": "{{ random_choice(''A'',''B'',''C'') }}"}'
 
 latency:
   base_ms: 50
@@ -307,12 +311,8 @@ error_injection:
 
 ```python
 def test_basic(chaosllm_server):
-    """Server auto-starts with gentle preset."""
-    # Make requests to chaosllm_server.url
-    response = requests.post(
-        f"{chaosllm_server.url}/v1/chat/completions",
-        json={"model": "gpt-4", "messages": [{"role": "user", "content": "Hi"}]}
-    )
+    """The in-process client starts without injected errors or latency."""
+    response = chaosllm_server.post_completion()
     assert response.status_code == 200
 ```
 
@@ -324,7 +324,7 @@ def test_stress(chaosllm_server):
     """Use stress_aimd preset."""
     pass
 
-@pytest.mark.chaosllm(rate_limit_pct=50, burst_enabled=True)
+@pytest.mark.chaosllm(rate_limit_pct=50)
 def test_custom(chaosllm_server):
     """Custom error rates."""
     pass
@@ -335,16 +335,16 @@ def test_custom(chaosllm_server):
 The `chaosllm_server` fixture provides:
 
 ```python
-chaosllm_server.url          # "http://127.0.0.1:54321"
-chaosllm_server.port         # 54321
+chaosllm_server.url          # "http://testserver"
+chaosllm_server.port         # 8000 (no listening socket)
 chaosllm_server.metrics_db   # Path to SQLite metrics database
-chaosllm_server.admin_url    # "http://127.0.0.1:54321/admin"
+chaosllm_server.admin_url    # "http://testserver/admin"
 
 # Methods
-chaosllm_server.get_stats()              # Fetch /admin/stats
-chaosllm_server.update_config(**kwargs)  # POST to /admin/config
-chaosllm_server.reset()                  # POST to /admin/reset
-chaosllm_server.wait_for_requests(n)     # Block until n requests processed
+chaosllm_server.get_stats()              # Read server statistics
+chaosllm_server.update_config(**kwargs)  # Update server configuration directly
+chaosllm_server.reset()                  # Reset the server directly
+chaosllm_server.wait_for_requests(n)     # Wait up to 10s by default, return bool
 
 # Convenience methods for making requests
 chaosllm_server.post_completion(messages=None, model="gpt-4")
@@ -377,7 +377,7 @@ ChaosLLM records every request to SQLite for analysis.
 ```sql
 -- One row per request
 CREATE TABLE requests (
-    request_id TEXT PRIMARY KEY,
+    request_id TEXT PRIMARY KEY NOT NULL,
     timestamp_utc TEXT NOT NULL,
     endpoint TEXT NOT NULL,
     deployment TEXT,
@@ -385,6 +385,7 @@ CREATE TABLE requests (
     outcome TEXT NOT NULL,      -- 'success', 'error_injected', 'error_malformed'
     status_code INTEGER,
     error_type TEXT,
+    injection_type TEXT,
     latency_ms REAL,
     injected_delay_ms REAL,
     message_count INTEGER,
@@ -393,15 +394,17 @@ CREATE TABLE requests (
     response_mode TEXT
 );
 
--- Time-series aggregates (one row per second)
+-- Time-series aggregates (one row per bucket, one second by default)
 CREATE TABLE timeseries (
-    bucket_utc TEXT PRIMARY KEY,
-    requests_total INTEGER,
-    requests_success INTEGER,
-    requests_rate_limited INTEGER,
-    requests_capacity_error INTEGER,
-    requests_server_error INTEGER,
-    requests_malformed INTEGER,
+    bucket_utc TEXT PRIMARY KEY NOT NULL,
+    requests_total INTEGER NOT NULL DEFAULT 0,
+    requests_success INTEGER NOT NULL DEFAULT 0,
+    requests_rate_limited INTEGER NOT NULL DEFAULT 0,
+    requests_capacity_error INTEGER NOT NULL DEFAULT 0,
+    requests_server_error INTEGER NOT NULL DEFAULT 0,
+    requests_client_error INTEGER NOT NULL DEFAULT 0,
+    requests_connection_error INTEGER NOT NULL DEFAULT 0,
+    requests_malformed INTEGER NOT NULL DEFAULT 0,
     avg_latency_ms REAL,
     p99_latency_ms REAL
 );
@@ -437,24 +440,27 @@ See [ChaosLLM MCP Server](chaosllm-mcp.md) for the full tool reference.
 | Tool | Returns |
 |------|---------|
 | `diagnose()` | One-paragraph summary: success rate, top errors, patterns |
-| `analyze_aimd_behavior()` | Recovery times, backoff effectiveness |
-| `analyze_errors()` | Errors grouped by type with counts and samples |
+| `analyze_aimd_behavior()` | Average recovery in buckets, backoff effectiveness |
+| `analyze_errors()` | Errors grouped by type with counts and sample timestamps |
 | `get_burst_events()` | Detected burst periods with before/during/after stats |
 
 ### Example `diagnose()` Output
 
 ```json
 {
-  "summary": "50,000 requests over 180s (277 req/s avg). 89.2% success rate.",
-  "error_breakdown": {
-    "rate_limit_429": {"count": 3200, "pct": 6.4},
-    "capacity_529": {"count": 1800, "pct": 3.6}
-  },
-  "patterns_detected": [
-    "Burst at t=45s: 80% rejection for 5s, recovery took 15s",
-    "Burst at t=105s: 80% rejection for 5s, recovery took 8s (improved)"
+  "summary": "10 requests, 80.0% success. Top errors: rate_limit (2). Patterns: none. AIMD: MODERATE: Noticeable 429s, AIMD should be adjusting.",
+  "status": "OK",
+  "total_requests": 10,
+  "success_rate_pct": 80,
+  "rate_limit_pct": 20,
+  "top_errors": [
+    [
+      "rate_limit",
+      2
+    ]
   ],
-  "aimd_assessment": "AIMD throttle responding correctly"
+  "patterns_detected": [],
+  "aimd_assessment": "MODERATE: Noticeable 429s, AIMD should be adjusting"
 }
 ```
 
@@ -462,33 +468,16 @@ See [ChaosLLM MCP Server](chaosllm-mcp.md) for the full tool reference.
 
 ### Testing AIMD Throttle Recovery
 
-```python
-@pytest.mark.chaosllm(preset="stress_aimd")
-def test_aimd_recovery(chaosllm_server, my_pipeline):
-    """Verify throttle recovers after burst errors."""
-    # Run pipeline with many concurrent requests
-    results = my_pipeline.run(rows=1000, concurrency=50)
-
-    # Check recovery behavior
-    stats = chaosllm_server.get_stats()
-    assert stats["success_rate"] > 0.80  # Should recover despite bursts
-```
+Run your AIMD client through the stress suite’s `chaosllm_http_server` fixture with `@pytest.mark.chaosllm(preset="stress_aimd")` and check `analyze_aimd_behavior()` against its metrics database.
 
 ### Testing Malformed Response Handling
 
 ```python
-@pytest.mark.chaosllm(
-    invalid_json_pct=10,
-    truncated_pct=10,
-    missing_fields_pct=10
-)
-def test_malformed_handling(chaosllm_server, my_transform):
-    """Verify transform handles malformed responses gracefully."""
-    results = [my_transform.process(row) for row in test_rows]
-
-    # Should quarantine bad responses, not crash
-    errors = [r for r in results if r.is_error]
-    assert all("malformed" in e.error_type or "parse" in e.error_type for e in errors)
+@pytest.mark.chaosllm(missing_fields_pct=100)
+def test_malformed_handling(chaosllm_server):
+    response = chaosllm_server.post_completion()
+    assert response.status_code == 200
+    assert "choices" not in response.json()
 ```
 
 ### Baseline Throughput Measurement
@@ -501,8 +490,7 @@ def test_baseline_throughput(chaosllm_server, benchmark):
         for _ in range(100):
             chaosllm_server.post_completion()
 
-    result = benchmark(run_batch)
-    assert result.stats.mean < 0.5  # 100 requests in < 500ms
+    benchmark(run_batch)  # Run pytest with -n 0
 ```
 
 ### Mid-Test Configuration Changes
@@ -519,7 +507,7 @@ def test_progressive_degradation(chaosllm_server):
             chaosllm_server.post_completion()
 
         stats = chaosllm_server.get_stats()
-        print(f"Error rate {error_rate}%: {stats['success_rate']*100:.1f}% success")
+        print(f"Error rate {error_rate}%: {100 - stats['error_rate']:.1f}% success")
 ```
 
 ## Troubleshooting
@@ -540,8 +528,8 @@ chaosllm serve --port=9000
 # Check database exists and has data
 sqlite3 chaosllm-metrics.db "SELECT COUNT(*) FROM requests"
 
-# Check server logs for errors
-chaosllm serve --log-level=debug
+# Record metrics in a file for the next run
+chaosllm serve --database=./chaosllm-metrics.db
 ```
 
 ### Fixture Isolation Issues

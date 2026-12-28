@@ -13,8 +13,8 @@
 #
 # HOW THE ARM IS LOST
 # -------------------
-# The candidate rubric weights financial exposure, so arm B computes an
-# exposure weight before it will assess anything. Three of the 24 records do
+# Arm B requires an exposure weight before assessment. The prompt itself
+# uses only the case study. Three of the 24 records do
 # not carry an `exposure_aud` key AT ALL (C-203, C-210, C-214) — not empty, not
 # zero, absent — so that transform fails for exactly those three and
 # `on_error: discard` drops their arm-B tokens. Nothing is random and nothing
@@ -37,7 +37,7 @@
 # toward whichever arm survives more often.
 #
 # So three arm-A LLM calls are paid for and thrown away. That is the CORRECT
-# outcome, and the audit records the asymmetry: 45 llm calls (24 on arm A, 21
+# outcome, and the audit records the asymmetry: 45 row-level llm calls (24 on arm A, 21
 # on arm B) against 42 admitted observations. The gap is the point.
 #
 # WHY THE ERROR ROUTE IS `discard` AND NOT A SINK
@@ -71,7 +71,7 @@ sources:
 
 gates:
 # Fork every case into the two prompt arms. The condition is constant because
-# the fork is unconditional — every case is assessed by both arms.
+# the fork is unconditional — every case is sent to both arms.
 - name: variant_fork
   input: routed
   condition: "True"
@@ -118,9 +118,8 @@ transforms:
         - suffix: rationale
           type: string
 
-# ARM B'S PRECONDITION — and the source of the loss. The candidate rubric
-# weights financial exposure, so this arm computes the weight up front and
-# cannot proceed without it. Three records have no `exposure_aud` key, so this
+# ARM B'S PRECONDITION — and the source of the loss. This arm computes the
+# weight up front and cannot proceed without it. Three records have no `exposure_aud` key, so this
 # transform raises for them and `on_error: discard` drops those arm-B tokens.
 #
 # Note the position: BEFORE the provider call. Arm B never spends an LLM call

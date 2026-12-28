@@ -2,7 +2,7 @@
 
 Deploy ELSPETH web to Azure Container Apps at replica count > 1 with Azure
 Database for PostgreSQL Flexible Server, an NFS 4.1 Azure Files share, Key
-Vault secret references, a user-assigned managed identity, and Log Analytics;
+Vault secret references, separate runtime and schema-owner managed identities, and Log Analytics;
 exercise the four multi-replica probes; collect sanitized evidence; and destroy
 the resource group. This runbook is the Azure equivalent of
 [the AWS ECS disposable acceptance program](aws-ecs-deployment.md) in
@@ -12,7 +12,7 @@ fact, the receipt records a sanitized projection of it.
 > **Status.** The implemented ACA slice received desktop acceptance:
 > `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
 > acceptance is claimed. This executable procedure can produce a future receipt
-> at `docs/operator/evidence/azure-container-apps/0.8.21.json` for the unreleased candidate. Steps marked
+> at `docs/operator/evidence/azure-container-apps/0.8.21.json` for the 0.8.21 release. Steps marked
 > **LIVE** require measurements from that operator run. Neither a live run nor
 > a receipt is an outstanding closure condition. See
 > [Deployment Platforms](../reference/deployment-platforms.md) for support scope.
@@ -94,13 +94,14 @@ Analytics evidence replaces the Landscape audit record.
   front of the ingress; the example parameter file uses 210.
 - The image is referenced by **digest only**, published to the registry as a
   digest-preserving copy of the GitHub Container Registry image (facts §6).
-- One user-assigned managed identity carries `AcrPull`, `Key Vault Secrets
-  User` and, for the acceptance blob container only, `Storage Blob Data
-  Contributor`. PostgreSQL authentication is a role password held in Key
+- Both managed identities carry `AcrPull` on the registry and `Key Vault
+  Secrets User` on the runtime vault. Only the schema-owner identity reads the owner vault.
+  Only the runtime identity has `Storage Blob Data Contributor` on the
+  acceptance blob container. PostgreSQL authentication is a role password held in Key
   Vault; Entra token authentication is excluded on the record (plan D4).
 - Every response carries `X-Elspeth-Instance` and `/api/system/status`
-  reports `instance_id`, `CONTAINER_APP_REVISION` and
-  `CONTAINER_APP_REPLICA_NAME` (facts §2.1); the probe driver
+  reports `instance_id`, `deployment_revision` and
+  `deployment_replica` (facts §2.1). The probe driver
   refuses to score a trial until it has seen two distinct values.
 - No credential enters a receipt. Receipts record secret **names and
   versions**, never values.
@@ -112,16 +113,14 @@ Analytics evidence replaces the Landscape audit record.
 - An operator-owned, non-production subscription; `az login` with
   `Contributor` on a disposable resource group, `Log Analytics Reader` on the
   workspace and `Reader` on the resource group.
-- The existing container registry that `build-push.yaml` publishes to, its
-  resource id (for the `AcrPull` assignment) and the candidate digest.
+- An existing Azure container registry, its resource id for the `AcrPull`
+  assignments and permission to copy the candidate image into it.
 - Azure CLI with the `containerapp` extension, the pinned Bicep CLI
   (facts §1.1), `jq`, `curl`, `psql`, `cosign`, Node 24/npm 11 and Playwright
   Chromium installed from reviewed locks before mutation.
-- The exact published candidate image digest (session epoch 85, Landscape epoch 57), once available, in the registry.
+- The exact published 0.8.21 image digest (session epoch 85, Landscape epoch 57) in the registry.
   The epoch literals in this runbook are byte-bound to the live constants by
   `tests/unit/web/test_azure_container_apps_runbook_contract.py`.
-- 6b-2's membership writer merged, or P3 is recorded as unreachable rather
-  than run.
 
 ### Protected command capture
 
@@ -234,13 +233,12 @@ worktree; only sanitized receipts are committed.
 The executable driver uses concrete operator-local ARM JSON inputs. Compile
 the local completed environment parameters into `MAIN_PARAMETERS`; replace
 the sample registry identity, administrator login/password, region and IP
-allowlists before what-if. After the environment stage, resolve
-`WORKLOAD_PARAMETERS` with the cold-install resolver and inventory outputs.
-Copy that resolved file to `WORKLOAD_A_PARAMETERS` and
-`WORKLOAD_B_PARAMETERS`; in all three files set the same `acceptanceRuntimeSecretUrls`
-object to `{a: {sessionDbUrl, landscapeUrl}, b: {sessionDbUrl, landscapeUrl}}`,
-using each role's versioned URLs. Set Multiple mode, none affinity, min/max
-replicas 1 and runtimeRoleLabel a/b on the two labelled files. Preserve the
+allowlists before what-if. The `bootstrap` stage runs the cold-install resolver
+and writes `WORKLOAD_PARAMETERS`, `WORKLOAD_A_PARAMETERS` and
+`WORKLOAD_B_PARAMETERS` under `$EVIDENCE_DIR/parameters`. All three carry
+the same `acceptanceRuntimeSecretUrls` object with each role's versioned URLs.
+The two labelled files set Multiple mode, none affinity, min/max
+replicas 1 and runtimeRoleLabel a/b. Preserve the
 production runtime URL parameters in all files. Every deployment retains
 production and both acceptance roles' named application secrets through the
 final Single-revision pass; the label selects the references used by that revision.
@@ -256,7 +254,7 @@ tracked placeholder example to a deployment.
 | `WORKLOAD_A_PARAMETERS`, `WORKLOAD_B_PARAMETERS` | Local role-specific workload ARM parameters with pinned secret versions |
 | `COMPATIBILITY_RECORD` | Candidate-bound compatibility record; the driver produces `TESTCONTAINER_RECEIPT` against the provisioned Flexible Server |
 | `ELSPETH_ACCEPTANCE_PYTHON` | Existing venv Python; bind both worktree source roots with `PYTHONPATH` |
-| `P1_TRIAL_REQUESTS` | JSON file of at least 20 unique `{session_id, body}` freeform message requests, each with a fresh `client_request_id` |
+| `P1_TRIAL_REQUESTS` | JSON array of at least 20 `{session_id, body}` requests in distinct fresh sessions. Each body contains exactly nonempty `content`, a fresh canonical UUID `operation_id` and `state_id: null` |
 | `P2_SESSION_IDS` | JSON array of at least 20 unique fresh executable session IDs, one per trial |
 | `P4_SESSION_ID` | Prepared executable session for cross-replica progress |
 | `P3_SESSION_ID` | Prepared long-running session when running the probes stage separately |
@@ -265,8 +263,8 @@ tracked placeholder example to a deployment.
 | `SENTINEL_HASH` | Expected sentinel from the selected candidate |
 | `PROBE_YAML`, `P3_YAML` | Local executable P2/P4 YAML and a long-running CSV-sink P3 YAML for the `prepare` stage |
 | `PROBE_SOURCE_BLOB`, `PROBE_SOURCE_NAME` | Local CreateInlineBlobRequest JSON (`filename`, `content`, `mime_type`) and source mapping name (default `input`) |
-| `P4_MESSAGE_BODY` | Valid Composer message JSON asking for an explanation without changing pipeline structure |
-| `P1_BODY` | JSON template with nonempty `content`; `prepare` creates a fresh session and adds a new `client_request_id` for each trial |
+| `P4_MESSAGE_BODY` | JSON template with `content` asking for an explanation without changing pipeline structure. The driver adds a fresh `operation_id` and the imported `state_id` |
+| `P1_BODY` | JSON template containing only nonempty `content`. For each trial `prepare` creates a fresh session and adds a new `operation_id` and `state_id: null` |
 | `ACCEPTANCE_SECRET_DIR` | Private directory of the bootstrap password and application-secret files listed below |
 | `PGSSLROOTCERT` | Operator-host CA bundle for Flexible Server TLS verification |
 | `BOOTSTRAP_PRINCIPAL_ID`, `BOOTSTRAP_PRINCIPAL_TYPE` | Explicit operator object ID and `User` or `ServicePrincipal`, granted Key Vault Secrets Officer on both disposable vaults |
@@ -280,8 +278,9 @@ files (`elspeth-schema-owner-password`, `elspeth-runtime-password`,
 `elspeth-runtime-a-password`, `elspeth-runtime-b-password`) and the application
 value files `elspeth-secret-key`, `elspeth-shareable-link-signing-key`,
 `elspeth-fingerprint-key`, `elspeth-operator-metrics-bearer-token`. Optional
-Composer credentials use `COMPOSER_ENDPOINT_SECRET_NAME` and a file of that
-name. Files stay mode 0600 outside Git. The operator needs role-assignment
+Composer endpoint credentials use `COMPOSER_ENDPOINT_SECRET_NAME` for the
+primary and `COMPOSER_ADVISOR_ENDPOINT_SECRET_NAME` for the advisor, each
+with a file of the selected name. Files stay mode 0600 outside Git. The operator needs role-assignment
 permission and network access to PostgreSQL and Key Vault. The helper creates
 the four database roles, writes versioned secrets, and emits all three concrete
 workload parameter files and a private `acceptance-env.json` containing host
@@ -338,7 +337,8 @@ admitted acceptance user.
 Run each acceptance attempt against an exact candidate commit and published
 image digest. Give each attempt a fresh `ACCEPTANCE_RUN_ID` and private
 `EVIDENCE_DIR`, retaining the candidate SHA, digest, resolved parameters and
-compatibility record. For a local-auth installation, run the complete driver:
+compatibility record. Use the staged workflow above for first login. The
+complete driver requires an admitted user's bearer to be available already.
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
@@ -405,9 +405,8 @@ schema-owner user-assigned identities. Only the schema-owner identity reads
 the owner vault; both identities can read application keys in the runtime
 vault. Bootstrap grants the operator secret-write access to both vaults. The what-if
 output replaces the ECS plan review; its SHA-256 is bound into the receipt.
-Create the runtime and schema-owner roles and their grants before writing
-their Key Vault URL versions and starting the doctor Jobs; the Bicep database
-resources do not create application PostgreSQL roles.
+Bootstrap tests vault access before creating the runtime and schema-owner
+roles and their grants. Complete bootstrap before starting the doctor Jobs.
 
 > **LIVE:** record the NFS share root's ownership and mode, the mount options
 > the platform applied (`mount | grep /mnt/elspeth` through `az_exec_capture`),
@@ -416,6 +415,10 @@ resources do not create application PostgreSQL roles.
 ## 2. Resolve and copy the image
 
 ```bash
+cosign verify "ghcr.io/dta-au/elspeth@${CANDIDATE_IMAGE_DIGEST}" \
+  --certificate-identity-regexp '^https://github.com/dta-au/elspeth/\.github/workflows/build-push\.yaml@refs/.+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  >"$EVIDENCE_DIR/cosign-verify.json"
 az_capture acr login --name "${ACR_LOGIN_SERVER%%.*}"
 docker buildx imagetools create \
   --tag "${ACR_LOGIN_SERVER}/elspeth:sha-${CANDIDATE_SHA}" \
@@ -423,16 +426,12 @@ docker buildx imagetools create \
 ACR_DIGEST=$(az_capture acr manifest show-metadata \
   "${ACR_LOGIN_SERVER}/elspeth:sha-${CANDIDATE_SHA}" --query digest --output tsv)
 test "$ACR_DIGEST" = "$CANDIDATE_IMAGE_DIGEST"
-cosign verify "${ACR_LOGIN_SERVER}/elspeth@${ACR_DIGEST}" \
-  --certificate-identity-regexp '^https://github.com/dta-au/elspeth/' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  >"$EVIDENCE_DIR/cosign-verify.json"
 export CANDIDATE_IMAGE="${ACR_LOGIN_SERVER}/elspeth@${ACR_DIGEST}"
 ```
 
-Two independent builds never share a digest; only a copy does (facts §6.2).
-When `build-push.yaml` already copied the image, `imagetools create` is a
-no-op that re-asserts the same digest.
+Require identical source and destination digests. The copy does not publish
+a signature in ACR. If the workflow also signed the ACR reference, verify
+that signature separately.
 
 ## 3. Run the Jobs in order
 
@@ -477,8 +476,8 @@ RUNTIME_A_EXECUTION=$(run_job_to_completion doctor-runtime-a)
 RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
 ```
 
-- `provision-storage` runs a digest-pinned root image (the runtime image is
-  `USER 1654` and Container Apps offers no `runAsUser`; facts §2.8) and creates
+- `provision-storage` runs a digest-pinned root image (the runtime image uses
+  `USER elspeth`, UID 1654, and Container Apps offers no `runAsUser`; facts §2.8) and creates
   `/mnt/elspeth/data`, `/mnt/elspeth/data/blobs` and `/mnt/elspeth/payloads`
   owned `1654:1654`, mode `0700`.
 - `doctor-schema-init` runs `elspeth doctor deployment --init-schema --json`
@@ -525,7 +524,7 @@ Proof of rollout (replaces the ECS `jq` gate): exactly one active revision at
 100 % carrying the candidate digest; `replica list` shows `N` running
 replicas; `/api/health` and `/api/ready` return 200 through the ingress; and
 `/api/system/status` reports `deployment_target: azure-container-apps`, the
-`frontend_build` and, after 6b-3, `instance_id`. Production runs
+`frontend_build` and `instance_id`. Production runs
 `activeRevisionsMode: Single`, `stickySessions.affinity: sticky` (single
 revision mode only; facts §2.3), `minReplicas: 2`, `maxReplicas: 4`,
 startup probe `/api/health` 15 s × 10, liveness `/api/health` 30 s × 3,
@@ -623,7 +622,7 @@ cross-checks every replica name against `az containerapp replica list`.
 Both runtime roles need write access to `web_instances`. Each replica registers
 itself in that table at boot, so a role holding only `SELECT` fails startup with
 `permission denied for table web_instances` and P3 never gets a row to expire.
-In 0.8.9, startup also needs `UPDATE` on `quota_policies` to authorize its
+Startup also needs `UPDATE` on `quota_policies` to authorise its
 population lock, even when no container ceiling is configured. For a startup
 proof with no configured quota, the session-database minimum is:
 
@@ -696,7 +695,7 @@ tree proves, and overclaiming is a schema violation rather than a convention.
 
 | probe | action | passing evidence | `mechanism` |
 |---|---|---|---|
-| **P1** concurrent freeform turns from two replicas | 20 trials in fresh sessions; the same `POST /api/sessions/{id}/messages` body with nonempty `content` and canonical UUID `client_request_id` fired at `LABEL_A_URL` and `LABEL_B_URL` within 5 ms | per trial exactly one 2xx and one 409 `"Session operation is already active"`; `session_operation_fences.operation_epoch` advances by exactly one, `owner_instance_id` equals the winner, and exactly one `message_ingress_receipts` row exists for `(session_id, client_request_id)` | `session_operation_fence` |
+| **P1** concurrent freeform turns from two replicas | At least 20 fresh sessions. Send paired `POST /api/sessions/{id}/messages` requests to distinct replicas within 5 ms, alternating shared and distinct `operation_id` values | Shared ID gives two 202s. Distinct IDs give one 202 and one 409 `composer_operation_active`. Each trial advances `session_operation_fences.operation_epoch` by one and records one `composer_async_operations` row (`completed` or `failed`) and one `message_ingress_receipts` row for the accepted operation. The claim owner must be one of the two replicas, with at least two owners across the trials | `session_operation_fence` |
 | **P2** run-start coordination | 20 trials; `POST /api/sessions/{id}/execute` from both labels concurrently | exactly one `runs` row and one Landscape run per trial; one 202 and one 409. This legacy receipt does not measure durable permit admission or handoff; its field set records run-start contention only | `session_operation_fence_execute` |
 | **P4** cross-replica progress | session and run created via `LABEL_A_URL`; status, outputs, messages and a blob written by `rA` read via `LABEL_B_URL` | **P4a (must pass):** all DB-backed state visible from `rB` within one poll interval; blob bytes identical through NFS; terminal status observed on `rB`. **P4b (recorded, cannot pass):** the legacy v2 receipt conservatively retains its owner-affine result and records production sticky sessions; it does not measure the new durable ticket/event replay mechanisms | `postgresql_and_nfs` (P4a); `owner_affine` (P4b) |
 | **P3** lease takeover after a partitioned owner | long run started via `LABEL_A_URL` (owner `rA`); partition `rA` by role revocation (below); observe the survivor before and after the session-operation and membership lease deadlines; restore the role afterwards | before expiry `LABEL_B_URL` gets 409; after expiry the survivor's sweep cancels the run with the orphan reason and `rB` acquires the session; `rA`'s `web_instances` row is still `state='active'` with an expired lease; no duplicate sink effect; the fence's `owner_instance_id` becomes `rB`'s | `role_revocation_lease_expiry`; downgraded to `graceful_stop` if a `stopped` row landed |
@@ -719,7 +718,7 @@ replicas. It creates fresh freeform trial sessions and a fresh executable P4a
 session through the default ingress. Two persistent cookie clients discover
 distinct process UUIDs, and `/api/system/status` binds their revision and
 platform replica names to the live Azure inventory. P1 still requires at least
-20 fresh client-request-ID requests; P4a checks fresh messages, run status, output
+20 fresh sessions and both operation ID cases. P4a checks fresh messages, run status, output
 metadata and uploaded blob bytes across those clients.
 
 To run only this final stage before cleanup, retain the same `EVIDENCE_DIR`,
@@ -823,9 +822,9 @@ facts §2.5); the receipt records the observed row state and downgrades to
 `az containerapp exec` is a kernel no-op for a PID-namespace init (measured;
 facts §7.1) and is recorded, not used.
 
-> **LIVE:** P3's row and fence observations need 6b-2's membership writer;
-> until it is merged the driver records `mechanism: unreachable` and the
-> probe is not waived.
+> **LIVE:** If the owner's `web_instances` row is missing, P3 records
+> `outcome: unreachable` and retains the selected lease-expiry mechanism.
+> The probe is not waived.
 
 ---
 

@@ -10,6 +10,8 @@ llm source (one prompt) ──> result (one row)
 
 ## Prerequisites
 
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
+
 Create an OpenRouter API key and expose it to ELSPETH:
 
 ```bash

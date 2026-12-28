@@ -5,7 +5,7 @@ more claim-only **followers** — independent OS processes — cooperate on a si
 RUNNING run over one WAL SQLite audit database (ADR-030 "One-Host WAL Pack").
 
 The `run.sh` launcher backgrounds the leader, polls the audit DB read-only
-until the run is RUNNING with at least one claimed work item, then attaches
+for a RUNNING run with at least one leased work item, then attaches
 WORKERS (default 1) followers via `elspeth join <run_id>`. After all processes
 exit, it queries `scheduler_events` grouped by `from_lease_owner` and asserts
 **≥2 distinct workers each completed ≥1 row**, printing `✓ PASS` on success.
@@ -20,7 +20,7 @@ input.jsonl (1 row, items array of 120 texts)
 
 The `json` source reads one JSONL row whose `items` array contains 120 short
 text strings. The `json_explode` transform fans them out into 120 individual
-tokens, each carrying a single `text` field. This gives the leader+follower
+tokens, each carrying `id`, `text` and `item_index`. This gives the leader+follower
 pack enough work to share before the leader drains the queue alone.
 
 ## Leader vs follower roles
@@ -30,11 +30,11 @@ pack enough work to share before the leader drains the queue alone.
 | **Leader** | Ingests source rows, manages barriers and checkpoints, writes sinks, finalises the run |
 | **Follower** | Claims READY work items, runs transforms, marks dispositions — never writes sinks |
 
-The follower discovers the `run_id` by reading the `runs` table in the shared
+The launcher discovers the `run_id` by reading the `runs` table in the shared
 WAL SQLite DB. Admission is atomic: the follower computes
 `stable_hash(resolve_config(settings))` and is refused unless it matches the
 leader's `runs.config_hash`. This is why the leader and every follower must
-pass the **same** `settings.yaml`.
+resolve to the **same** settings.
 
 ## Running
 
@@ -58,11 +58,11 @@ contract. `chaos_config_faults.yaml` retains the resilience profile separately.
 The follower invocation inside `run.sh` is:
 
 ```bash
-    .venv/bin/python examples/multi_worker/start_barrier.py join "$RUN_ID" --settings "$PIPELINE_CONFIG" &
+    ELSPETH_DEMO_BARRIER_ROLE=follower ELSPETH_DEMO_BARRIER_SLOT="$i" .venv/bin/python examples/multi_worker/start_barrier.py join "$RUN_ID" --settings "$PIPELINE_CONFIG" &
 ```
 
 **There is no `--execute` flag on `elspeth join`** — join executes
-unconditionally. Only `elspeth run` takes `--execute`.
+unconditionally.
 
 The launcher also sources `examples/chaosllm_env.sh`. In a clean checkout it
 generates one process-scoped `ELSPETH_FINGERPRINT_KEY` before starting the
@@ -109,9 +109,9 @@ rows.
 
 | Exit | Meaning |
 |------|---------|
-| `0` | Clean departure — the follower left after the run reached a terminal status. This does not mean the run succeeded: the departure message names the status (`run ended with status failed`, for example) |
-| `1` | `JoinRefusedError` — admission refused (config-hash mismatch, no live leader, or run not RUNNING) |
-| `2` | `FollowerSeatDeadError` — no live leader while the run is still running; run `elspeth resume <run_id>` to recover |
+| `0` | Clean departure — the follower left after the run reached a terminal status or its record disappeared. This does not mean the run succeeded: the departure message names the status (`run ended with status failed`, for example) |
+| `1` | Setup error or admission refusal, including `JoinRefusedError` for a config-hash mismatch |
+| `2` | `FollowerSeatDeadError` — no live leader while the run is still running — follow the CLI recovery message |
 | `3` | SIGINT / `RunWorkerEvictedError` — follower was interrupted or evicted |
 | `4` | Framework / Tier-1 error |
 
@@ -133,6 +133,5 @@ retained here.*
 - **`json_explode`** — fans one JSONL record whose `items` array has 120
   elements into 120 individual work tokens, giving the pack enough shared work
   to demonstrate concurrent processing.
-- **ChaosLLM** (`chaosllm_sentiment` shape) — keyless mock LLM with deterministic
-  default latency and a separate opt-in fault profile; `--workers 1` keeps the
+- **ChaosLLM** (`chaosllm_sentiment` shape) — keyless mock LLM with latency jitter and a separate opt-in fault profile; `--workers 1` keeps the
   local server single-process.

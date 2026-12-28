@@ -24,7 +24,7 @@ latency:
   jitter_ms: 20
 
 error_injection:
-  # HTTP errors (~12%)
+  # HTTP errors (11%)
   rate_limit_pct: 5.0
   capacity_529_pct: 2.0
   service_unavailable_pct: 1.0

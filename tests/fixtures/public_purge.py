@@ -22,7 +22,7 @@ from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.schema import metadata, payload_uses_table
 from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import runs_table as runs
-from elspeth.core.payload_ledger.activation import ActivationTarget
+from elspeth.core.payload_ledger.activation import ActivationTarget, _existing_identity
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -168,6 +168,8 @@ def enrolled_deployment(landscape_url: str, tmp_path: Path) -> Iterator[PublicPu
         active.require_payload_root(root)
         active.require_binding(binding)
         with LandscapeDB.from_url(landscape_url, create_tables=False) as db:
-            active.require_open_database(db)
+            active.require_current()
+            active.require_landscape(db.connection_string)
+            assert _existing_identity(db, active._record.stores) == active._record.identity
             settings = _write_settings(tmp_path, db.engine.dialect.name, root)
             yield PublicPurgeDeployment(db, binding, FilesystemPayloadStore.open_existing(binding), target, settings, landscape_url)

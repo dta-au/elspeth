@@ -26,6 +26,9 @@ ELSPETH containers follow a **CLI-first design** - arguments are passed directly
 
 ```bash
 : "${IMAGE_TAG:?export an exact published sha-* or v* image tag}"
+# Confirm the tag exists before use
+docker buildx imagetools inspect \
+  "ghcr.io/dta-au/elspeth:${IMAGE_TAG}" >/dev/null
 
 # Show help
 docker run ghcr.io/dta-au/elspeth:${IMAGE_TAG} --help
@@ -35,13 +38,6 @@ docker run ghcr.io/dta-au/elspeth:${IMAGE_TAG} --version
 
 # List available plugins
 docker run ghcr.io/dta-au/elspeth:${IMAGE_TAG} plugins list
-```
-
-Confirm the tag exists before use:
-
-```bash
-docker buildx imagetools inspect \
-  "ghcr.io/dta-au/elspeth:${IMAGE_TAG}" >/dev/null
 ```
 
 Do not infer an image tag from the Python package version. A source release and
@@ -164,7 +160,7 @@ docker run --rm \
 |----------|---------|
 | `ELSPETH_FINGERPRINT_KEY` | Secret fingerprinting (required if config contains API keys) |
 | `OPENROUTER_API_KEY` | LLM provider API key |
-| `DATABASE_URL` | Audit database (default: SQLite) |
+| `DATABASE_URL` | Database for `health` and for pipelines that reference `${DATABASE_URL}` in `landscape.url` |
 
 For PostgreSQL, ELSPETH also accepts bare `postgresql://...`, which uses the
 bundled psycopg2 driver. Images built with the `postgres` extra contain both
@@ -173,6 +169,7 @@ with `INSTALL_EXTRAS=all`; verify an artifact's selected profile before
 promotion with:
 
 ```bash
+IMAGE="ghcr.io/dta-au/elspeth:${IMAGE_TAG}"
 docker image inspect --format '{{ index .Config.Labels "io.elspeth.install-extras" }}' "$IMAGE"
 ```
 
@@ -205,13 +202,23 @@ docker run --rm \
 
 ### Explain a Row
 
+Set `ROW_ID` to a Landscape row ID from the latest run, for example:
+
+```bash
+ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data:ro" \
+  ghcr.io/dta-au/elspeth:${IMAGE_TAG} -c '
+import sqlite3
+db = sqlite3.connect("file:/app/data/audit.db?mode=ro", uri=True)
+print(db.execute("SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) ORDER BY ingest_sequence LIMIT 1").fetchone()[0])')
+```
+
 For interactive exploration, mount the state and use the TUI (requires `-it`):
 
 ```bash
 docker run -it --rm \
   -v $(pwd)/data:/app/data:ro \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} \
-  explain --run latest --row 42 --database /app/data/audit.db
+  explain --run latest --row "$ROW_ID" --database /app/data/audit.db
 ```
 
 For non-interactive environments (CI/CD), use text or JSON explain output:
@@ -220,12 +227,12 @@ For non-interactive environments (CI/CD), use text or JSON explain output:
 docker run --rm \
   -v $(pwd)/data:/app/data:ro \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} \
-  explain --run latest --row 42 --no-tui --database /app/data/audit.db
+  explain --run latest --row "$ROW_ID" --no-tui --database /app/data/audit.db
 
 docker run --rm \
   -v $(pwd)/data:/app/data:ro \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} \
-  explain --run latest --row 42 --json --database /app/data/audit.db
+  explain --run latest --row "$ROW_ID" --json --database /app/data/audit.db
 ```
 
 ### Resume an Interrupted Run
@@ -237,7 +244,7 @@ docker run --rm \
   -v $(pwd)/output:/app/output \
   -v $(pwd)/data:/app/data \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} \
-  resume abc123 --execute
+  resume abc123 --execute --settings /app/config/pipeline.yaml
 ```
 
 ---
@@ -276,7 +283,11 @@ docker compose run --rm elspeth validate --settings /app/config/pipeline.yaml
 docker compose run --rm elspeth health --verbose
 
 # Explain a decision (interactive TUI)
-docker compose run -it --rm elspeth explain --run latest --row 42 --database /app/data/audit.db
+ROW_ID=$(docker compose run --rm -T --entrypoint python elspeth -c '
+import sqlite3
+db = sqlite3.connect("file:/app/data/audit.db?mode=ro", uri=True)
+print(db.execute("SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) ORDER BY ingest_sequence LIMIT 1").fetchone()[0])')
+docker compose run --rm elspeth explain --run latest --row "$ROW_ID" --database /app/data/audit.db
 ```
 
 ### Production Docker Compose
@@ -468,16 +479,16 @@ image without `DATABASE_URL` reports the database check as skipped:
 ```json
 {
   "status": "healthy",
-  "version": "0.8.0",
+  "version": "0.8.21",
   "commit": "unavailable",
   "checks": {
-    "version": {"status": "ok", "value": "0.8.0"},
+    "version": {"status": "ok", "value": "0.8.21"},
     "commit": {"status": "warn", "value": "unavailable"},
     "python": {"status": "ok", "value": "3.14.10"},
     "database": {"status": "skip", "value": "DATABASE_URL not set"},
     "config_dir": {"status": "ok", "value": "/app/config"},
     "output_dir": {"status": "ok", "value": "/app/output"},
-    "plugins": {"status": "ok", "value": "9 sources, 35 transforms, 9 sinks"},
+    "plugins": {"status": "ok", "value": "10 sources, 41 transforms, 9 sinks"},
     "web": {"status": "skip", "value": "skipped via --skip-web"}
   }
 }
@@ -558,7 +569,7 @@ payload_store:
   base_path: /app/data/payloads
 ```
 
-**Common mistake:** Using host paths like `./input/data.csv` instead of container paths `/app/input/data.csv`.
+**Common mistake:** Using a host path outside the mounts instead of the container path `/app/input/data.csv`.
 
 ---
 
@@ -581,8 +592,8 @@ docker build \
   -t elspeth:aws-postgres .
 ```
 
-The Python and Node versions are pinned in `Dockerfile` and `.node-version`;
-they are not Docker build arguments. Update those reviewed version surfaces
+The Dockerfile sets `PYTHON_VERSION` as a build argument and pins the Node
+image directly. `.node-version` pins the local Node version. Update those reviewed version surfaces
 and their contract tests together when intentionally changing a toolchain.
 
 ## Runtime Image Contract
@@ -636,7 +647,7 @@ For general ELSPETH troubleshooting (API errors, configuration issues, etc.), se
 - **"File not found"** - See [File Not Found Errors](troubleshooting.md#file-not-found-errors) (verify volume mounts and container paths)
 - **"Permission denied"** - The published image runs as UID/GID 1654. Create
   the bind-mounted directory and assign it to that identity, for example
-  `mkdir -p ./output && sudo chown 1654:1654 ./output && chmod 0700 ./output`.
+  `mkdir -p ./output && sudo chown 1654:1654 ./output && sudo chmod 0700 ./output`.
   Do not make deployment data world-writable.
 
 ### Database connection refused
@@ -652,18 +663,22 @@ For general ELSPETH troubleshooting (API errors, configuration issues, etc.), se
 
 ### Secrets not fingerprinted
 
-**Symptom:** `SecretFingerprintError: ELSPETH_FINGERPRINT_KEY not set`
+**Symptom:** `ELSPETH_FINGERPRINT_KEY is not set`
 
 **Cause:** Missing required environment variable.
 
-**Fix:**
+**Fix:** Pass the key when you are ready to execute the pipeline.
 ```bash
 export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
 : "${IMAGE_TAG:?set the confirmed published image tag}"
 docker run --rm \
   -e ELSPETH_FINGERPRINT_KEY="${ELSPETH_FINGERPRINT_KEY}" \
+  -v "$(pwd)/config:/app/config:ro" \
+  -v "$(pwd)/input:/app/input:ro" \
+  -v "$(pwd)/output:/app/output" \
+  -v "$(pwd)/data:/app/data" \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} \
-  health --json
+  run --settings /app/config/pipeline.yaml --execute
 ```
 
 ## See Also
@@ -671,7 +686,7 @@ docker run --rm \
 - [Deployment Platforms](../reference/deployment-platforms.md) - Maintained and BYO support boundaries
 - [AWS ECS Cold Install](../runbooks/aws-ecs-cold-install.md) - Complete disposable stack with Aurora, monitoring, and Bedrock
 - [AWS ECS Existing-Service Redeploy](../runbooks/aws-ecs-existing-service-redeploy.md) - Everyday immutable image redeploy
-- [AWS ECS Full Acceptance Runbook](../runbooks/aws-ecs-deployment.md) - Disposable two-scenario provisioning and acceptance
+- [AWS ECS Full Acceptance Runbook](../runbooks/aws-ecs-deployment.md) - Disposable Scenario A provisioning and acceptance
 - [Azure Container Apps Cold Install](../runbooks/azure-container-apps-cold-install.md) - Bicep environment with external PostgreSQL and NFS Azure Files
 - [Azure Container Apps Existing-Service Redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md) - Digest-pinned revision rollout
 - [Azure Container Apps Full Acceptance Runbook](../runbooks/azure-container-apps-deployment.md) - Disposable 0.8.21 test and fix-on-fail procedure

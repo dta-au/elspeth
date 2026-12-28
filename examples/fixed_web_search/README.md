@@ -44,8 +44,8 @@ completed node states, and the zero/one/multiple candidate counts. It prints
 the temporary directory, elapsed time, and peak child memory. This rate
 setting must not be copied into a public-site configuration.
 
-This batch checks a completed run. ELSPETH currently cannot resume a CSV
-source stopped before exhaustion; see the source-resume limitation in
+This batch checks a completed run. This CSV source has no
+`snapshot_for_resume`, so a stop before exhaustion prevents resume. See
 [`checkpoint_resume`](../checkpoint_resume/README.md).
 
 For a small live canary, replace the example contact address with your own,

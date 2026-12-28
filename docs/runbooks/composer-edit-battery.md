@@ -6,13 +6,13 @@ measure is "longest run in a row: K of N". Gold is a complete attempt: every
 applicable edit judged and passed in one attempt, with at least 50 applicable
 edits, that leaves the graph as it found it. Each passing edit completed,
 made exactly the change asked for, changed nothing else, used one of its
-acceptable editing tools, and kept working when the session's history was
-shed to fit the context budget. An incomplete attempt, an attempt with any
+acceptable editing tools when required, and passed even if the session's history
+was shed to fit the context budget. An incomplete attempt, an attempt with any
 failed edit (`--keep-going` included), a plan with fewer than 50 applicable
 edits, or an attempt that leaves any difference in the graph is never gold.
 
 Written 2026-11-20 for the 0.8.16 release. The tool is
-`scripts/staging/composer_edit_battery.py`. Two plans ship in
+`scripts/staging/composer_edit_battery.py`. The two general edit plans ship in
 `scripts/staging/edit_plans/`:
 
 | Plan | For | Edits |
@@ -56,7 +56,7 @@ make the same right change, so an edit accepts either, and a gold run may
 leave some of them unused. The summary's `tool_coverage` says which were used.
 `wire_secret_ref` comes into use only with the secret edits. `set_pipeline`
 rebuilds the whole pipeline, which is never a small edit, so the plan forbids
-it. The dry run prints the same lists.
+it. The `plan` action prints the same lists.
 
 `tests/unit/scripts/staging/test_gold_plan_real_server.py` runs the whole
 plan against the real app and its tools, with a scripted planner in place of
@@ -66,9 +66,10 @@ and is judged correctly, at no cost. It does not measure a model.
 
 ## Before you start
 
-- The server must offer the plugins the plan adds. The battery reads
-  `GET /api/catalog/policy` and refuses to start, before any paid call, when
-  one is missing. Beyond the plugins every server offers, the default plan needs
+- The server must offer the plugins the plan adds. For new components named
+  in applicable edits' expectations, the battery checks `GET /api/catalog/policy`
+  before any paid call. It refuses to start if one of those plugins is missing.
+  Beyond the plugins every server offers, the default plan needs
   `transform:truncate`, `transform:passthrough` and `source:blob_rows` in
   `ELSPETH_WEB__PLUGIN_ALLOWLIST`.
 - For the three database edits, also allow `sink:database`, and set up two
@@ -95,17 +96,18 @@ and is judged correctly, at no cost. It does not measure a model.
 ## What a run does
 
 The battery reads the session's graph and resolves the plan's roles on it.
-Before sending each edit it checks that none of the edit's expectations
-already holds on the live graph. An edit whose change already holds is a plan
+Before sending each edit it checks that the requested changes do not
+already hold on the live graph. An `unchanged` expectation must already hold.
+An edit whose change already holds is a plan
 or precondition error: it is recorded as a failure (`not_sent`) and never
 sent. Otherwise it sends the edit as a normal
 `POST /api/sessions/{id}/messages` turn, answered by the configured provider,
 and waits for the turn to finish. It never writes the graph itself.
 
 A turn's evidence rows can be stored after the operation reports
-`completed`. The battery therefore re-reads the turn's rows, `--poll-seconds`
-apart and at most six times, until two reads agree and the provider audit
-row is present. Evidence that does not settle within that bound fails the
+`completed`. The battery therefore checks the turn's rows up to six times,
+`--poll-seconds` apart, until two consecutive checks see the same row count
+and both include the provider audit. Evidence that does not settle within that bound fails the
 edit (`evidence_not_settled_after_6_reads`).
 
 After every turn it records one JSON verdict (`edit_result`):
@@ -156,8 +158,8 @@ text, and server-written fields are ignored). Gold needs it to be empty. It
 also reports `files_left_in_session`: each file in the session that was not
 there when the attempt started, by id and filename, with `referenced` saying
 whether the final graph still uses it. Prompt-file rounds leave such files
-behind; `cleanup` can delete the unused ones. The process exits 0 only on
-gold.
+behind; `cleanup` can delete the unused ones. For the default and mixed
+plans, an executed run exits 0 only on gold.
 
 `tool_coverage` lists the editing tools used at least once against the 22
 editing tools the Composer offers. The list is `EDITING_TOOLS` in the
@@ -199,7 +201,8 @@ The sanitising rule for `calls` is the reference rule: a text field is kept only
 when it is a short token of letters, digits and `_ . / : -` that is not a
 path or a URL; any other value drops the field. No prompt or reply text,
 tool argument or result, hash, request id, call id or tool-call id is ever
-written to the checkpoint.
+written to the sanitised `calls` list. The checkpoint itself contains the
+graph, edit messages, operation ids and file hashes.
 
 Not available from the API, so not reported:
 
@@ -298,7 +301,7 @@ whole graph instead.
 
 Plan-file edits never required an end review. They required a completed
 turn, a successful provider call, settled evidence, the plan's expectations,
-no unrelated change, no new validation error and no refused tool call.
+no unrelated change, no new validation error and the specified tool checks.
 
 The reference runner read each turn's end review from the database. A
 server with the END review view returns it through the audit-grade messages
@@ -400,9 +403,9 @@ a graph near the total needs many files. Measured through the real import
 Over the cap the import is refused with the figures and "Nothing was
 imported"; no graph is saved.
 
-**State scan: 4,096 values.** The server scans the whole state for
-credential material and refuses one whose scan visits more than 4,096
-values (`CredentialTraversalPolicy.max_nodes`). The manifest's
+**State scan: 4,096 values.** The credential scan stops at 4,096 values
+(`CredentialTraversalPolicy.max_nodes`). Reaching that limit does not
+refuse the import. The manifest's
 `state_scan_values_at_import` is that count for the graph as the YAML
 alone reads, measured with the server's own importer and scan. Each file-held
 template's marker adds values once bound, and the import scans the state with
@@ -411,14 +414,12 @@ the markers bound:
 | Fixture (single-node) | Values in the YAML | Values bound | Result |
 | --- | --- | --- | --- |
 | 251 file-held queries | 3,080 | 4,092 | imports, valid, readable |
-| 252 file-held queries | 3,092 | 4,108 | HTTP 422 at import; nothing saved |
+| 252 file-held queries | 3,092 | 4,108 | imports, valid, readable |
 | 309 inline queries (400 B) | 4,085 | 4,094 | imports, valid |
-| 310 inline queries (400 B) | 4,098 | - | HTTP 422 at import |
+| 310 inline queries (400 B) | 4,098 | - | imports, valid, readable |
 
 In this generator's query shape a file-held query adds 16 stored values and
-an inline one 13. Both refusals are `credential_material_rejected` with
-category `traversal_limit`, and the text tells the user the content "appears
-to contain a credential" (the credential-scan size limit is 0.8.17 work).
+an inline one 13.
 
 ### `file_inject` content
 
@@ -482,8 +483,8 @@ python -m scripts.staging.composer_edit_battery plan [--plan <file>]
 python -m scripts.staging.composer_edit_battery report --session <session-id> --state-dir <state-dir> [--attempt <n>]
 ```
 
-`plan` lists the edits, their roles and the tools they accept, with the
-plan's tool coverage. `report` prints the saved verdicts and summary of an
+`plan` lists the edits and their roles, with the plan's tool coverage.
+`report` prints the saved verdicts and summary of an
 attempt without contacting the server.
 
 ### Leftovers and cleanup
@@ -611,7 +612,7 @@ id, `outputs` keyed by name, `metadata` and `edges` keyed by content.
 `{role}` fills in a resolved role. `{was:/pointer}` fills in the value at the
 start of the attempt. The expectation forms are listed in the docstring of
 `scripts/staging/edit_plan.py`:
-- `equals`, `ends_with`, `present`, `absent`;
+- `equals`, `ends_with`, `present`, `absent`, `unchanged`;
 - `restored`;
 - `chain`;
 - `text` with `append`, `replace` or `remove`;
@@ -701,8 +702,8 @@ python -m scripts.staging.composer_edit_battery run --plan scripts/staging/edit_
 
 It has 54 edits, all applicable on that fixture, and is judged by the gold
 rule. Each of its 14 roles is one LLM step named by id (`named_llm_step`): the
-step must exist and hold a prompt in a file, so on any other graph the battery
-stops before sending anything. Each edit adds a marker sentence directly after
+step must exist and hold a prompt in a file. The battery checks those roles
+before sending anything. Each edit adds a marker sentence directly after
 a named sentence of the file, changes that marker or removes it again, in 26
 of the fixture's 41 prompt slots across all 14 steps: system prompts (three of
 them rubrics of about 21 KB), prompts and query templates. It also asks for two prompts
@@ -790,20 +791,23 @@ the signed-in account: run the battery only on a session made for testing.
 - It refuses a session in `explicit_approve` trust mode, and a new attempt on
   a graph holding leftovers.
 - Each edit's operation id is saved before it is submitted. A resumed run
-  polls that operation instead of submitting again.
+  polls a recorded submission. If submission was not recorded, it sends the
+  edit with the saved operation id.
 - An attempt resumes only from a checkpoint for the same session, attempt and
-  plan file (by SHA-256).
+  plan (SHA-256 includes the plan's attachments).
 - Before each new edit, the live graph must equal the graph the previous edit
   left. A change made outside the battery stops the attempt.
-- A stopped attempt never continues. Inspect the per-edit receipts
-  (`edit-battery-<attempt>-<session>-edit-<n>.json` in `<state-dir>`), then
+- A stopped attempt never continues. Inspect the checkpoint and the receipts
+  for submitted edits (`edit-battery-<attempt>-<session>-edit-<n>.json` in `<state-dir>`), then
   start a new `--attempt`.
 
-Each test is named in `tests/unit/scripts/staging/test_composer_edit_battery.py`.
+The battery tests are in `tests/unit/scripts/staging/`.
 
-Load on the server: per edit the battery makes two state reads (before and
-after, plus one after an approval), one turn submission, and polls no more
-often than `--poll-seconds` (default 2) or the server's `poll_after_ms`. It
-reads the message rows added since the previous edit at least twice and at
-most six times. Those reads use the audit-grade messages view, which records
-an access entry each time. Each attempt also reads the trust mode once.
+Load on the server: per submitted edit the battery makes two state reads (before
+and after, plus one after an approval) and one turn submission. It polls once
+immediately, then waits the longer of `--poll-seconds` (default 2) and the
+saved `poll_after_ms` between polls. It makes two to six checks of the message
+rows. Each check can read several pages and starts again at offset zero if
+the new rows omit the operation. Those reads use the audit-grade messages
+view, which records an access entry each time. The battery reads the trust
+mode at each start or resume.

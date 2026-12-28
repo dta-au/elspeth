@@ -1,6 +1,6 @@
 # Composer live acceptance battery
 
-Ten synthetic workflows exercise ordinary Composer authoring, edits, interpretation reviews, validation, execution, output contents and audit accounting. The runner never submits or patches pipeline structure. Fixtures contain natural-language requests and data, not canonical graphs. This promotes the public HTTP workflow from the existing `evals/composer-harness/hardmode` harness into tracked, self-contained modules; the ignored historical evaluation archive is not required.
+Ten synthetic workflows exercise ordinary Composer authoring, edits, interpretation reviews, validation, execution, output contents and audit accounting. The runner never submits or patches pipeline structure. Fixtures contain natural-language requests and data, not canonical graphs. The public HTTP workflow is self-contained and uses the tracked fixtures in `tests/fixtures/composer_convergence/`.
 
 The separate parameterless-tool canary calls every production zero-argument tool using the full tool list, AUTO selection, Together routing and the production wire decoder. It proves wire conformance, not pipeline execution.
 
@@ -38,7 +38,7 @@ In another terminal with the same source path and variables:
 cd "$ACCEPTANCE_ROOT" && .venv/bin/python -m scripts.composer_acceptance.runner --execute --output "$ACCEPTANCE_OUT"
 ```
 
-Exit 0 means selected cases passed; 1 means at least one failed; 2 means actual interpretation cards await inspection. Each case is independently resumable. Read `cases/<id>/pending-reviews.json`, its fixture's `review_policy.constraints`, and the model's actual response. Confirm that drafts preserve the requested semantics, supplied data, source identity and operator model profile. Broad allowed review kinds never authorize blanket acceptance. For inspected cards only:
+The runner checks all saved results, including earlier cases outside `--case`. Exit 0 means all passed, 1 means at least one failed and 2 means interpretation cards await inspection with no failures. Each case is independently resumable. Read `cases/<id>/pending-reviews.json`, its fixture's `review_policy.constraints`, and the model's actual response. Confirm that drafts preserve the requested semantics, supplied data, source identity and operator model profile. Broad allowed review kinds never authorize blanket acceptance. For inspected cards only:
 
 ```bash
 cd "$ACCEPTANCE_ROOT" && .venv/bin/python -m scripts.composer_acceptance.runner --execute --output "$ACCEPTANCE_OUT" --case 05_complaint_sla --accept-reviewed EVENT_UUID --accept-reviewed ANOTHER_EVENT_UUID

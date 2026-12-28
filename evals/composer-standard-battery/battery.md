@@ -22,7 +22,7 @@ picks the right one unaided.
 ## complaint_triage
 
 Two turns. Exercises: invented CSV source, an LLM classification into a closed
-vocabulary, an operator-authored reference CSV, and a `lookup` join keyed on
+vocabulary, a generated reference CSV, and a `reference_join` keyed on
 the LLM's own output.
 
 ### turn 1

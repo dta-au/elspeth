@@ -75,7 +75,7 @@ Explore lineage for any row:
 ```bash
 # Landscape row IDs are UUIDs, not the CSV's integer `id` values.
 DB=examples/large_scale_test/runs/audit.db
-ROW_ID="$(sqlite3 "$DB" 'SELECT row_id FROM rows ORDER BY source_row_index LIMIT 1')"
+ROW_ID="$(sqlite3 "$DB" 'SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) ORDER BY source_row_index LIMIT 1')"
 elspeth explain --run latest --row "$ROW_ID" --no-tui --database "$DB"
 ```
 
@@ -84,13 +84,13 @@ Query the audit database directly:
 ```bash
 sqlite3 examples/large_scale_test/runs/audit.db
 
-# Check completed terminal outcomes
+-- Check completed terminal outcomes
 SELECT outcome, COUNT(*)
 FROM token_outcomes
 WHERE completed = 1
 GROUP BY outcome;
 
-# View gate routing decisions
+-- View gate routing decisions
 SELECT * FROM routing_events LIMIT 10;
 ```
 
@@ -153,25 +153,28 @@ This example is useful for:
 
 ### Add Transforms
 
+Set `value_threshold.input` to `transformed` and insert this step before the gate.
+
 ```yaml
 transforms:
-  - name: your_transform_0
-    plugin: your_transform
+  - name: pass_values
+    plugin: passthrough
     input: gate_in
-    on_success: output
-    on_error: output
+    on_success: transformed
+    on_error: discard
     options:
       schema:
         mode: observed
-      # transform-specific options
 ```
 
 ### Multiple Gates
 
+Starting from the shipped settings, replace `gates` and define sinks for `priority_categories` and `other` in place of `output`.
+
 ```yaml
 gates:
   - name: value_threshold
-    input: rows
+    input: gate_in
     condition: "row['value'] >= 5000"
     routes:
       "true": high_value

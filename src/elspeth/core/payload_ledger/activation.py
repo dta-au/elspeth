@@ -170,12 +170,6 @@ class _Stores(_Value):
     data: str | None
     local_auth: bool
 
-    def sqlite_files(self) -> tuple[Path, ...]:
-        files = [Path(dsn) for dsn in (self.landscape, self.sessions) if dsn is not None and not dsn.startswith("postgresql://")]
-        if self.data is not None and self.local_auth:
-            files.append(Path(self.data) / "auth.db")
-        return tuple(files)
-
     def components(self, backup: BackupSet) -> dict[_Role, tuple[Path, str]]:
         if self.landscape.startswith("postgresql://") or (self.sessions is not None and self.sessions.startswith("postgresql://")):
             raise ActivationError("PostgreSQL restore requires a qualified snapshot verifier")
@@ -270,20 +264,6 @@ class _Control:
     target: ActivationTarget
     directory: int
     provisioning: bool = False
-
-    def require_idle(self, record: _Record) -> None:
-        """Upgrade for an offline SQLite inspection and recheck after the lock conversion."""
-        import fcntl
-
-        try:
-            fcntl.flock(self.directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ActivationError("SQLite preview requires an idle deployment. Please stop all managed clients and retry.") from exc
-        except OSError as exc:
-            raise ActivationError("Cannot lock the deployment for inspection") from exc
-        # A shared-to-exclusive conversion can briefly drop the old lock.
-        if self.read() != record:
-            raise ActivationError("Deployment activation changed before inspection")
 
     def read(self, *, initial: bool = False) -> _Record | None:
         try:
@@ -388,27 +368,13 @@ class ActivationTarget:
             raise ActivationError("Invalid deployment activation target")
 
     @contextmanager
-    def launch(self, *, inspect_only: bool = False) -> Iterator[ActiveDeployment]:
+    def launch(self) -> Iterator[ActiveDeployment]:
         """Hold until all clients, including background work, have stopped."""
         with _lock(self) as control:
             record = control.read()
             if record is None or record.state != "ACTIVE":
                 raise ActivationError("Deployment is offline")
-            if inspect_only:
-                files = record.stores.sqlite_files()
-                if files:
-                    control.require_idle(record)
-                with ExitStack() as inspection:
-                    try:
-                        inspection.enter_context(inspect_locked_files(files))
-                    except (ValueError, OSError) as exc:
-                        raise ActivationError(
-                            "SQLite preview requires a cleanly shut down deployment. Verify the stores, "
-                            "stop all managed clients and retry. Preserve any journal and WAL files."
-                        ) from exc
-                    yield ActiveDeployment(self, record, control)
-            else:
-                yield ActiveDeployment(self, record)
+            yield ActiveDeployment(self, record)
 
     def require_active(self) -> ActiveDeployment:
         """Read a fresh snapshot. A managed service must retain launch() as well."""
@@ -525,10 +491,6 @@ class ActiveDeployment:
     _control: _Control | None = field(default=None, compare=False, repr=False)
 
     @property
-    def activation_id(self) -> str:
-        return f"{self.target.deployment_id}:{self.target.generation}"
-
-    @property
     def cold(self) -> bool:
         return self._record.state == "COLD"
 
@@ -540,18 +502,8 @@ class ActiveDeployment:
         if self.cold:
             if self._control is None or not self._control.provisioning or self._control.read() != self._record:
                 raise ActivationError("Cold enrollment is no longer current")
-        elif self._control is not None:
-            if self._control.directory < 0 or self._control.read() != self._record:
-                raise ActivationError("Deployment inspection is no longer current")
         elif self.target.require_active() != self:
             raise ActivationError("Deployment activation changed")
-
-    def require_inspection(self) -> None:
-        """A fresh snapshot alone cannot keep restore excluded during a preview."""
-        control = self._control
-        if self._record.state != "ACTIVE" or control is None or control.provisioning or control.target != self.target:
-            raise ActivationError("Expected the current deployment inspection lease")
-        self.require_current()
 
     def require_landscape(self, url: str) -> None:
         if self._record.stores.landscape != _database(url):
@@ -574,15 +526,6 @@ class ActiveDeployment:
     def require_payload_root(self, root: Path) -> None:
         if self._record.stores.payloads != str(root.resolve()):
             raise ActivationError("Wrong payload root for this deployment")
-
-    def require_open_database(self, db: LandscapeDB) -> None:
-        """Match the actual open handle, including its dedicated Web registration."""
-        self.require_current()
-        if self.cold:
-            raise ActivationError("Cold enrollment is incomplete")
-        self.require_landscape(db.connection_string)
-        if _existing_identity(db, self._record.stores) != self._record.identity:
-            raise ActivationError("Open Landscape does not belong to this deployment")
 
     def require_web(self, session_url: str, data_dir: Path, *, local_auth: bool) -> None:
         stores = self._record.stores

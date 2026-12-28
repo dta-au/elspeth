@@ -23,8 +23,8 @@ elspeth run --settings examples/reference_join/settings_chained.yaml --execute  
 
 | Config | Table | Rows | Ends |
 |---|---|---|---|
-| `settings.yaml` | `products.csv` (flat) | 5 | SUCCESS, exit 0 |
-| `settings_nested.yaml` | `products.json` (nested, one sparse entry) | 5 | SUCCESS, exit 0 |
+| `settings.yaml` | `products.csv` (flat) | 5 | COMPLETED, exit 0 |
+| `settings_nested.yaml` | `products.json` (nested, one sparse entry) | 5 | COMPLETED, exit 0 |
 | `settings_missing_product.yaml` | `products.csv` (flat) | 3 | **PARTIAL, exit 1 by design** |
 | `settings_multi.yaml` | `products.csv`, `regions.csv`, `tax_rates.csv` | 5 | **PARTIAL, exit 1 by design**: 4 enriched, 1 original row quarantined |
 | `settings_chained.yaml` | `product_aliases.csv`, `products.csv`, `fulfilment.csv` | 4 | **PARTIAL, exit 1 by design**: 3 enriched, 1 original row quarantined |

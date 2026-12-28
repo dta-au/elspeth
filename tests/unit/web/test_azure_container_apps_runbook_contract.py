@@ -352,7 +352,7 @@ def test_replica_probes_name_their_mechanism_and_run_in_order() -> None:
         "P4b (recorded, cannot pass)",
         "`kill -9 1`",
         "recorded, not used",
-        "`mechanism: unreachable`",
+        "`outcome: unreachable`",
         "https://elspeth-web---<label>.<defaultDomain>",
         "X-Elspeth-Instance",
         "stickySessions.affinity: none",

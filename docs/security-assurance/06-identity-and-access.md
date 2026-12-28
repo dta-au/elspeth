@@ -1,8 +1,8 @@
 # 06 — Identity and access
 
 **Status:** product control baseline complete; deployment records open ·
-**Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) · **Owner:** DTA Cloud
+**Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
 Engineering
 
 Describes how users are identified, authenticated and authorised, and how
@@ -584,7 +584,7 @@ targets, review cadence and evidence location.
 
 ### 5.1 Inside the application
 
-Unattended machine-to-Web-API access is outside the 0.8.1 assessed use case.
+Unattended machine-to-Web-API access is outside the 0.8.21 assessed use case.
 The identity model reserves a `service` kind for a future organisation
 console acting on a person's behalf, restricted to `admin` or `oversight`,
 but service identity authentication is unimplemented. Pre-provisioning a

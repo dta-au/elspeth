@@ -13,15 +13,13 @@
 #     grandfathering is rotation-stable: an entry whose fingerprint shifted
 #     because of an upstream AST refactor still matches its baseline
 #     counterpart, so refactors are not penalised by demanding fresh judge runs.
-#     This gate is unsatisfiable on the current branch because the signing
-#     tooling covers trust_tier.tier_model only while C1 also sees non-tier-model
-#     per_file_rules.
+#     New per_file_rules entries are reported separately by C1.
 #
-#   C3 (check-override-rate): on every configured PR and push to
-#     main/master/RC*/release/* branches, the rolling-30d OVERRIDDEN_BY_OPERATOR
+#   C3 (check-override-rate): on admitted PRs and pushes to
+#     main/master/RC* branches, the rolling-30d OVERRIDDEN_BY_OPERATOR
 #     rate is checked against the workflow-pinned --max-rate 0.10
 #     threshold. Insufficient-data windows pass with a notice; the diagnostic
-#     produces stable signal only once the denominator grows past
+#     produces stable signal only once the denominator reaches
 #     --min-samples (default 10). Above-threshold data fails this advisory
 #     workflow without making it a repository merge gate.
 #
@@ -50,8 +48,7 @@
 # status for this additional workflow. Neither it nor the individual
 # diagnostics is a required Git check. The aggregate fails unless C3 succeeds.
 #
-# Spec: notes/cicd-judge-cli-prototype-plan.md + the convergent-findings
-# remediation diff that introduced this workflow.
+# See elspeth-lints/src/elspeth_lints/core/override_rate.py.
 
 name: enforce-allowlist-judge-gates
 
@@ -143,7 +140,7 @@ jobs:
         # passed explicitly because it is CI policy, not a CLI implementation
         # detail.
         # Insufficient-data windows pass with a notice; the gate is
-        # informational until the denominator grows past min-samples.
+        # informational until the denominator reaches min-samples.
         # Threshold changes are policy decisions and must land via ADR,
         # not by editing this workflow.
         run: |
@@ -189,11 +186,9 @@ jobs:
 
       - name: Check all judge gates passed
         run: |
-          # C1 (new-entry judge-coverage) is temporarily removed: the judge
-          # sign tooling supports trust_tier.tier_model only, so audit-evidence
-          # per_file_rules (freeze_guards / guard_symmetry / gve_attribution)
-          # cannot acquire judge metadata and C1 is unsatisfiable on-branch.
-          # Re-add the check-judge-coverage job + this guard once that lands.
+          # C1 (new-entry judge-coverage) is temporarily removed.
+          # Re-add the check-judge-coverage job and its guard once all
+          # covered allowlist shapes can acquire judge metadata.
           if [[ "${{ needs.check-override-rate.result }}" != "success" ]]; then
             echo "C3 override-rate drift gate did not pass (result: ${{ needs.check-override-rate.result }})"
             exit 1

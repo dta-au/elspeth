@@ -1,6 +1,6 @@
 # `docs/release/` — Release Histories and Snapshots
 
-**Release metadata reviewed:** 2026-12-17 (0.8.21 unreleased candidate)
+**Release:** 0.8.21 (2026-12-28)
 **Audience:** Anyone navigating to release-level documentation
 **Register:** Lightly technical / directory-index
 
@@ -8,7 +8,7 @@ This directory holds the current evaluator guides and the long-lived assurance
 narrative.
 
 The directory is intentionally small. **Current** documents are the maintained
-tier for the release currently being prepared (0.8.21). Superseded point-in-time
+tier for release 0.8.21. Superseded point-in-time
 release docs and frozen historical snapshots are no longer part of the active
 public docs tree; use git history or maintainer-local archives when historical
 provenance is needed. New readers should start with the current tier below.
@@ -35,7 +35,7 @@ Before diving into the documents below, know which sources they aggregate. **If 
 
 - **Release changelog:** [`/CHANGELOG.md`](../../CHANGELOG.md) — the current release in full; earlier releases are summarised to their upgrade notes and breaking changes, and the repository's releases and commit history hold the full record.
 - **Architectural decisions:** [`/docs/architecture/adr/`](../architecture/adr/) — the binding ADRs.
-- **In-code architecture analyses:** [`/docs/architecture/`](../architecture/) and the layer-import graph emitted by `elspeth-lints dump-edges`.
+- **In-code architecture analyses:** [`/docs/architecture/`](../architecture/) and the layer-import graph emitted by `elspeth-lints dump-edges --root src/elspeth --output edges.json`.
 
 ---
 

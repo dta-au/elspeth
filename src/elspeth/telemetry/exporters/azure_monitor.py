@@ -46,7 +46,7 @@ class AzureMonitorExporter:
         connection_string: Application Insights connection string (required).
             Typically from APPLICATIONINSIGHTS_CONNECTION_STRING env var.
         batch_size: Number of events to buffer before export (default: 100)
-        service_name: Service name for resource attributes (default: "elspeth")
+        service_name: Service name for resource attributes (required)
         service_version: Service version (optional)
         deployment_environment: Deployment environment (optional, e.g. "production")
 
@@ -104,7 +104,7 @@ class AzureMonitorExporter:
             config: Exporter-specific configuration dict containing:
                 - connection_string (required): Application Insights connection string
                 - batch_size (optional): Buffer size before auto-flush (default: 100)
-                - service_name (optional): Service name for resource attributes (default: "elspeth")
+                - service_name (required): Service name for resource attributes
                 - service_version (optional): Service version for resource attributes
                 - deployment_environment (optional): Deployment environment (e.g. "production")
 

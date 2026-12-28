@@ -11,6 +11,8 @@ This example demonstrates using ELSPETH with the Azure OpenAI LLM transform to p
 
 ## Prerequisites
 
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
+
 1. An Azure OpenAI resource with a deployed model (e.g., gpt-4o, gpt-4o-mini)
 2. Set the environment variables:
    ```bash
@@ -99,13 +101,13 @@ See [Azure OpenAI API versions](https://learn.microsoft.com/en-us/azure/ai-servi
 
 ## Audit trail
 
-The pipeline records full audit data to `runs/audit.db`, including:
+The default settings record the audit trail in `runs/audit.db` and the pooled variant uses `runs/audit_pooled.db`. Each database references its own payload directory under `runs/payloads/`. Together they record:
 - Every input row processed
 - The full LLM request (prompt, parameters)
 - The full LLM response (content, tokens, latency)
 - Content hashes for verification
 
-Query the audit trail:
+Query the default run and its payloads:
 ```bash
-uv run elspeth explain --run latest --database examples/azure_openai_sentiment/runs/audit.db
+uv run elspeth explain --run latest --settings examples/azure_openai_sentiment/settings.yaml --database examples/azure_openai_sentiment/runs/audit.db
 ```

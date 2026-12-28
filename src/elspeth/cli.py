@@ -439,7 +439,7 @@ def doctor_deployment(
     init_schema: bool = typer.Option(
         False,
         "--init-schema",
-        help="Initialize only eligible missing or repairable PostgreSQL schemas.",
+        help="Create eligible missing PostgreSQL schemas. Partial schemas are refused.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit a bare ordered JSON check list."),
 ) -> None:
@@ -463,7 +463,7 @@ def doctor_aws_ecs(
     init_schema: bool = typer.Option(
         False,
         "--init-schema",
-        help="Initialize only eligible missing or repairable PostgreSQL schemas.",
+        help="Create eligible missing PostgreSQL schemas. Partial schemas are refused.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit a bare ordered JSON check list."),
 ) -> None:
@@ -1280,7 +1280,7 @@ def run(
         False,
         "--dry-run",
         "-n",
-        help="Validate and show what would run without executing.",
+        help="Validate and show what would run without executing. Requires console output.",
     ),
     execute: bool = typer.Option(
         False,
@@ -1304,7 +1304,8 @@ def run(
     """Execute a pipeline run.
 
     Requires --execute flag to actually run (safety feature).
-    Use --dry-run to validate configuration without executing.
+    Use --dry-run with console output to validate configuration without executing.
+    JSON output requires --execute without --dry-run.
     """
     if output_format == "json":
         route_elspeth_logs_to_stderr()
@@ -3191,14 +3192,12 @@ def composer_users_bootstrap_admin(
         None, "--quota-storage-bytes", min=1, max=2**63 - 1, help="The D31 allowance row; both quota options or neither."
     ),
 ) -> None:
-    """Make the first administrator, once: the operator's lockout recovery (spec D20).
+    """Create or recover an administrator when no active human administrator exists.
 
-    Writes the whole state in one audited transaction -- the identity row
-    is created or bound, made active, granted a deployment-wide ``admin``
-    with no workload role, and given its quota row -- and is refused once
-    an active human admin exists. Adding a subject to
-    ``sso_admin_subjects`` does nothing after that point; this command is
-    the only path.
+    Activates a new or existing identity with deployment-wide admin access.
+    Supplying both quota options creates a quota only if none is active.
+    Once a human administrator has held the role, adding a subject to
+    ``sso_admin_subjects`` cannot restore access. Use this command for recovery.
     """
     from elspeth.web.auth.models import IdentityClaims
     from elspeth.web.coordination.identity_authority import (
@@ -3718,10 +3717,7 @@ def resume(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     execute: bool = typer.Option(
         False,
@@ -3736,7 +3732,7 @@ def resume(
         help="Output format: 'console' (human-readable) or 'json' (structured JSON).",
     ),
 ) -> None:
-    """Resume a failed run from its last checkpoint.
+    """Resume an eligible failed, interrupted or leaderless run from its last checkpoint.
 
     By default, shows what WOULD happen (dry run). Use --execute to
     actually resume processing.
@@ -4219,10 +4215,7 @@ def export_resume(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     execute: bool = typer.Option(
         False,
@@ -4239,11 +4232,8 @@ def export_resume(
 ) -> None:
     """Resume a finalized run's unfinished audit export.
 
-    Production recovery path for the window after run finalization where a
-    crash or transient sink failure left the run's export PENDING/FAILED and
-    its durable sink effect PREPARED/IN_FLIGHT. The immutable snapshot winner
-    is reused (never re-derived) and the durable effect is reconciled, so
-    publication happens exactly once.
+    The export status may be pending, failed or unset. Execution reuses an
+    existing immutable snapshot and reconciles any recorded sink effect.
 
     By default, shows eligibility (dry run). Use --execute to actually
     resume the export.
@@ -4483,10 +4473,7 @@ def abandon(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     execute: bool = typer.Option(
         False,
@@ -4742,10 +4729,7 @@ def join(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     output_format: Literal["console", "json"] = typer.Option(
         "console",
@@ -5322,13 +5306,13 @@ def health(
     skip_web: bool = typer.Option(
         True,
         "--skip-web/--check-web",
-        help="Skip web interface check. Default: skip (batch containers). Use --check-web to probe.",
+        help="Probe with --check-web, --host or --port. Explicit --skip-web overrides --host and --port.",
     ),
 ) -> None:
     """Check system health for deployment verification.
 
-    Verifies that ELSPETH is properly configured and can connect to
-    required services. Used by deployment scripts and container health checks.
+    Reports version and directory checks. Tests database connectivity when
+    DATABASE_URL is set and probes the web server when requested.
 
     Examples:
 

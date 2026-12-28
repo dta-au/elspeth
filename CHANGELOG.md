@@ -11,8 +11,9 @@ The full history is in the repository's releases and commit history.
 ## 0.8.21 - 2026-12-28
 
 Upgrading from 0.8.20 requires new databases and a new payload directory.
-Every gate needs an error route. Runs report when a source stopped short,
-even if it discards invalid rows. Web servers can continue interrupted runs.
+Every routing gate needs an error route. Runs report when a source stopped
+short, even if it discards invalid rows. Web servers can continue
+interrupted runs.
 Review [payload storage and capacity](docs/runbooks/database-maintenance.md#payload-retention) before upgrading.
 
 ### Upgrade notes
@@ -24,10 +25,10 @@ Review [payload storage and capacity](docs/runbooks/database-maintenance.md#payl
 5. [Update gates, sources, collectors and outputs](#pipeline-validation).
 6. [Check connections, service rates and request budgets](#services-and-retries).
 7. [Update extensions and audit readers](#extensions-and-audit-readers).
-8. [Validate CLI settings and enrol if needed before first use](#payload-retention-and-restore).
-9. [Update Web clients and rebuild saved work](#web-and-composer).
-10. [Update stop and recovery procedures](#stopping-and-recovering-runs).
-11. [Prepare for replay and verification](#replay-and-verification).
+8. [Prepare for replay and verification](#replay-and-verification).
+9. [Validate settings and enrol if needed](#payload-retention-and-restore).
+10. [Set up Web, update clients and rebuild saved work](#web-and-composer).
+11. [Update stop and recovery procedures](#stopping-and-recovering-runs).
 12. [Check the first run and its report](#first-run-and-reporting).
 
 #### Before stopping 0.8.20
@@ -46,9 +47,9 @@ preview any interrupted work.
 
 Leave unfinished work in the old store. Check for writes already made before
 starting a replacement run. Finish any replay or verification you need.
-Finish open Composer drafts. 0.8.20 does not export a draft with an open review
-card or a validation error.
-Export pipeline YAML and keep the input, prompt and lookup files it needs.
+Finish open Composer drafts. Resolve open reviews and validation errors
+before you export them. Keep the exported YAML and the input, prompt and
+lookup files it needs.
 
 Stop all clients. Keep a consistent backup of the old databases, payloads,
 change journals and Web data with the application that wrote them. Keep that
@@ -59,15 +60,19 @@ Do not restamp a store or open the new stores with an earlier release.
 #### Earlier 0.8.21 builds
 
 Finish pending imports and other work with the build that started them.
-Export the pipelines and keep their input, prompt and lookup files.
-Before stopping Web, check the library.
+Before stopping Web, export readable drafts that pass export checks.
+Keep the YAML and its input, prompt and lookup files even if you get
+409 `session_conversation_earlier_release`.
 
-**Sessions epoch 85.** If a step, source or output option of a published
-pipeline took its text from an uploaded file, the library entry does not
-contain that text. Compare such entries with the original drafts. Ask a
-curator other than the publisher to recall them. Put the text into the
-pipeline itself and publish again on the new build. Use profile-bound
-sources for uploaded inputs.
+**Sessions epoch 85.** Rebuild library entries whose step, source or output
+options took text from an uploaded file. Have a curator other than the
+publisher recall each entry. Put the text into the pipeline itself and
+publish again on the new build following the
+[library publication instructions](#web-and-composer).
+
+Stop checking for the `payloads_purged` resume reason. Remove
+`elspeth --managed purge` and `elspeth --managed reconcile-payloads`
+from scheduled jobs. Both exit 2.
 
 Stop clients and preserve the installation with its databases and files.
 Replace Landscape epochs 52–56, the payload folder and Sessions epochs
@@ -78,10 +83,9 @@ If the new build refuses a current Landscape store solely for missing additive
 indexes, back it up, apply the statements it prints and reopen the store.
 This cannot change the epoch.
 
-When reopening work, recreate old proposals. Start a new session if the
-server refuses an earlier tool history, automatic control review or contract
-card. On 409 `session_conversation_earlier_release` export YAML if the draft
-is readable and passes export checks. Answer any reopened review cards.
+When [rebuilding work on the new installation](#web-and-composer), import
+the YAML in a new session, recreate proposals and answer any reopened
+review cards.
 
 #### Installation
 
@@ -123,7 +127,7 @@ or creating accounts.
 
 - **SQLite.** Use a URL such as `sqlite:///data/audit.db`. For writable
   unencrypted Landscape and Sessions stores use plain paths without query
-  options or symlink targets. SQLite writes now use full synchronous
+  options or symlink targets. SQLite writes use full synchronous
   commits. Allow for slower writes.
 - **SQLCipher.** Use a SQLite URL. Set `landscape.backend` to `sqlcipher`
   and export the passphrase in the variable named by
@@ -145,6 +149,10 @@ or creating accounts.
   Azure Container Apps acceptance checks require PostgreSQL.
   A CLI SQLite output can use `timeout` on a plain path. For
   SQLite URI options such as `cache` use a `file:` URI with `uri=true`.
+  Percent-encode delimiters in database usernames and passwords. Remove
+  surrounding spaces, control characters and `=`, `;`, `{` or `}` from URL
+  parameter names. For Azure Container Apps remove literal tabs and line
+  breaks from both database URLs.
 
 For external PostgreSQL Web deployments set
 `ELSPETH_WEB__DEPLOYMENT_STATE_MODE=external-postgresql`. Give
@@ -157,48 +165,61 @@ Remove `dsn`, `conninfo` and `requiressl`. Omit `gssencmode` or set it
 to `disable`.
 
 To keep a change journal set `landscape.dump_to_jsonl` to `true` (default
-`false`). Give each database its own `landscape.dump_to_jsonl_path` and
-check it before using `--database`. The `--execute` forms of `resume`,
-`export-resume` and `abandon` recover and write the journal. Keep [journals with their backups](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
+`false`). For PostgreSQL set `landscape.dump_to_jsonl_path` explicitly.
+For SQLite keep the journal in the database directory or below it.
+Relative paths start there. With journalling enabled, `--execute` refuses
+a `--database` override that would share another database's journal.
+Use a separate settings file for the selected database. The `--execute`
+forms of `resume`, `export-resume` and `abandon` recover and write the journal.
+Keep [journals with their backups](docs/runbooks/backup-and-recovery.md#cli-change-journal-backup-and-restore).
 
 #### Settings and launch
 
 Use UTF-8 YAML. Relative `--settings` paths start in the working directory.
 Move values from sibling `<name>.local.yaml` files, Dynaconf hooks, includes and
 `DYNACONF_*` or `*_FOR_DYNACONF` variables into the named settings file or
-`ELSPETH_*` overrides. For a run you may replay or verify, apply the
-[YAML restrictions](#replay-and-verification) before validation.
-Replace markers that refer to Dynaconf's own settings,
-such as `@jinja {{ this.current_env }}`, with the intended value. The loader
-no longer fills them in from Dynaconf's environment.
+`ELSPETH_*` overrides. Replace markers that refer to Dynaconf's own
+settings, such as `@jinja {{ this.current_env }}`, with the intended value.
+The loader no longer fills them in from Dynaconf's environment.
 
 For ordinary CLI commands put `.env` in the working directory or name it with
 `elspeth --env-file /path/to/.env run ...`. The CLI reports the loaded path
 on stderr. `--no-dotenv` skips loading. Export variables for MCP and Web
-servers started directly. LiteLLM defaults to production mode. Check any
-explicit `LITELLM_MODE=DEV`. `scripts/skill_rgr/run.py` loads a file only
-with `--env-file`.
+servers started directly. LiteLLM defaults to production mode. If you need
+`LITELLM_MODE=DEV`, export it before starting ELSPETH. Setting it in the
+CLI's dotenv file has no effect. `scripts/skill_rgr/run.py` loads a file
+only with `--env-file`.
+
+Remove every `ELSPETH_ACTIVATION_*` variable from ordinary CLI environments
+and dotenv files. Even one requires managed launch. Supply activation
+variables through the managed process environment.
 
 Remove duplicate YAML keys and names that differ only in case where settings
 are normalised. Check source, queue and output names and nested `ELSPETH_*`
 overrides. Keep just one environment variable per setting. A variable can
-still override a file value. Remove trailing line breaks from component
-names, route labels and destinations. Review earlier
-outputs if names collided. Check every `depends_on` path, including paths
-through a shared dependency. The top-level file counts towards the limit of
-three files in a chain.
+still override a file value. Remove `${NAME}` and `${NAME:-default}`
+placeholders from inline `lookup` data on `llm` sources and transforms
+and from `field_mapping` on `dataverse` outputs. Supply the lookup data
+and column names directly.
+
+Remove trailing line breaks from component names, route labels and
+destinations. Review earlier outputs if names collided. Check every
+`depends_on` path, including paths through a shared dependency. The
+top-level file counts towards the limit of three files in a chain.
 
 #### Pipeline validation
 
-**Add `on_error` to every gate**, including gates in Web imports. Use a
-named sink to keep the original row, `discard` for no output, or the eligible
-closer of the enclosing region inside a branch. An expression error, null
-result or unknown route now affects that row. For example, a gate with
+**Add `on_error` to every entry in `gates`**, including Web imports.
+Leave `commencement_gates` unchanged. Use a named sink to keep the
+original row, `discard` for no output, or the eligible closer of the
+enclosing region inside a branch. An expression error, null result or
+unknown route affects that row. For example, a gate with
 `on_error: gate_errors` needs a `gate_errors` sink.
 
-- Split expressions that grow a value by more than 4,194,304 characters or
-  items beyond their longest input. Keep integer products within 4,300
-  digits. A refusal takes the error route.
+- Keep total growth across one expression within 4,194,304 characters or
+  items. Count each operation's increase over its longest input, including
+  nested items. Keep integer products within 4,300 digits. A refusal takes
+  the error route.
 - Check `guaranteed_fields` and required fields. A `text` or `blob_rows`
   source that cannot produce them fails validation. A missing guarantee on
   an input row follows `on_validation_failure`. A missing field promised by
@@ -234,9 +255,11 @@ result or unknown route now affects that row. For example, a gate with
 - The CLI has no file staging command. For HTTP input use `blob_fetch`
   and pass its `blob_ref` to the reader. For `blob_rows` supply an existing
   registered digest as `payload_ref` in each file entry. Scripts that supply
-  their own files for a later CLI run must register them in a short
-  [preparation run](examples/prepare_payloads.py). It processes no rows
-  and appears as `empty` in the run list.
+  their own files need a [preparation run](examples/prepare_payloads.py).
+  Register the files after
+  [validation and any enrolment](#payload-retention-and-restore), before
+  starting the pipeline. The preparation run processes no rows and appears
+  as `empty` in the run list.
   A step reading an invalid or unregistered reference gets a row error.
   The decision stays with that row across resume. Correct the reference
   and start a new run. For Web runs supply the file under the account and
@@ -244,7 +267,7 @@ result or unknown route now affects that row. For example, a gate with
   shared storage retries can fail one row. A missing file for `blob_rows`
   stops the run before the first row. Restore access and start again.
   Missing local files or damaged registered content can stop the run.
-  Each run now records `payload_missing` or `payload_damaged` in the audit
+  Each run records `payload_missing` or `payload_damaged` in the audit
   trail once per registered file and failure kind, even across retries and resumes.
 
 #### Services and retries
@@ -254,9 +277,8 @@ tables, S3 buckets, Dataverse environments, Power Automate triggers, Azure
 storage accounts, endpoints and search indexes. Validation rejects marked
 example values with `unfilled_placeholder_option`.
 
-Check `composer_model` and `composer_advisor_model`. Set each custom
-endpoint's base URL and API key together. Startup rejects a mismatch when
-ELSPETH recognises the provider and LiteLLM resolves another one.
+Check `composer_model` and `composer_advisor_model`. Startup rejects a
+mismatch when ELSPETH recognises the provider and LiteLLM resolves another one.
 Prefix a custom OpenAI-compatible model with
 `openai/`. Check shared `OPENAI_*` and `LITELLM_*` variables too. Use
 nonblank endpoint keys and printable ASCII header values without leading or
@@ -294,8 +316,9 @@ only at a storage account address the operator permits.
   Omit `secret`. Without a matching rule, validation and launch refuse
   the pipeline and show an example rule.
 
-Leave all other rules as they are. Omit `origin` for every other option,
-including `connection_string`. These rule changes require no store migration.
+Remove rules for options written to output and for paths inside those
+options. Use `origin` only for the Azure Blob options listed above.
+Omit it for `connection_string`. These rule changes require no store migration.
 
 A Web pipeline that calls a Power Automate flow with managed identity or
 a service principal needs the flow's current address. If the host is
@@ -344,7 +367,7 @@ after decoding. Under `http` keep `max_body_bytes`, `max_encoded_body_bytes`
 and `max_decoded_body_bytes` at or below 10,485,760.
 
 Recheck `web_scrape` selectors and pagination against saved pages. The HTML
-parser is now lxml. The switch from html2text to markdownify can change
+parser is lxml. The switch from html2text to markdownify can change
 spacing, lists, tables and links. Reduce the page size for parsing limits or
 use text output for Markdown limits. Correct invalid `url_field` values in
 `web_scrape` and `blob_fetch`. Use forward slashes and encode spaces as
@@ -357,13 +380,49 @@ Update audit consumers for export v4 and source snapshot v3. Remove
 `landscape.export.serialization_version` or set it to `audit-export-v4`.
 Update row and call readers to handle `missing` instead of `purged` when
 a referenced file is absent. The hash remains. Reproducibility grades
-are now `full_reproducible` and `replay_reproducible`. Remove any dependency
-on `attributable_only` or the `payloads_purged` resume reason.
+are `full_reproducible` and `replay_reproducible`. Remove any dependency
+on `attributable_only`.
+
+Update Landscape queries that read `sink_effect_streams.role`. That column
+is gone. Each output has one stream for both roles. Read `primary` or
+`failsink` from `sink_effects.role` for each write.
 
 For Composer MCP use `elspeth-composer --scratch-dir <new-directory>`.
 Check [Composer integrations](#composer-integrations) against fresh data.
 Read `order_changed` when present in `diff_pipeline`. Accept `sources_order`
 and a merge's `branches_order` in `get_pipeline_state` changes.
+
+#### Replay and verification
+
+**New in 0.8.21.** Plan a fresh capture in the new Landscape store.
+Keep its stored payloads. Put `payload_store` in YAML and remove
+`ELSPETH_PAYLOAD_STORE` and its nested overrides. Run the queries in
+each multi-query LLM step in sequence. Set `pool_size: 1` on the step
+or its profile. Profile queries with `query_input_mode: ordered` already
+run in sequence.
+
+**As in 0.8.20**, use supported built-in plugins without Key Vault.
+Put `run_mode`, `landscape.url`, concurrency and plugin settings in YAML.
+Remove environment overrides for these and for `replay_from`, dependencies,
+probes, commencement gates and telemetry. Set `telemetry.enabled` and
+`landscape.export.enabled` to `false`. Leave out `depends_on`,
+`collection_probes` and `commencement_gates`. Omit LLM tracing or set
+`tracing: {provider: none}`.
+
+For replay or verification, choose a capture with a completion time and
+status `completed`, `completed_with_failures` or `empty`. Set `replay_from`
+to its literal run ID and `run_mode` to `replay` or `verify`. Set
+`concurrency.max_workers: 1` even if the capture used more workers.
+Keep all other effective settings, plugins and routes the same as in the
+capture. Do not join or resume a replay or verification run.
+
+Capture again if the source needed substitutions in quarantined rows or
+the required call evidence is missing. Replay uses the source run's call
+records as its inventory. It checks where each required call belongs and
+that it is used exactly once. Textract needs the recorded attempt
+and the bucket check each call joined. Replay can repeat a recorded
+`BatchDeliveryTimeout` after confirmed worker success. An unconfirmed
+completion cannot supply that replay. Verify uses live responses.
 
 #### Payload retention and restore
 
@@ -374,38 +433,43 @@ Remove `payload_store.retention_days` from pipeline YAML,
 `payload_store_retention_days` from Web settings and
 `ELSPETH_WEB__PAYLOAD_STORE_RETENTION_DAYS` from the environment.
 Even the old default of 90 is refused. Disable scheduled cleanup jobs.
-**0.8.21 removes no stored files.** The payload directory only grows, so plan
-disk space for it. Do not delete files from it by hand.
-`elspeth purge` and `elspeth reconcile-payloads` now refuse with exit 2,
-including with `--managed`. The old flags no longer produce a preview or
-report. Remove calls to `PurgeManager` and payload store deletion methods
-from scripts. See [payload storage and capacity](docs/runbooks/database-maintenance.md#payload-retention).
+**0.8.21 never removes a file from the payload directory.** The directory
+only grows, so plan disk space for it. Do not delete files from it by hand.
+`elspeth purge` exits 2 without a preview or a purge. Remove calls to
+`PurgeManager` and payload store deletion methods from scripts.
 
 For ordinary CLI pipelines run `elspeth validate --settings settings.yaml`.
-Expect `Pipeline configuration valid!` and exit 0.
+Both validation commands in this section print
+`✅ Pipeline configuration valid!` and exit 0 on success.
 
 **For managed deployments, enrol before first use.** Existing stores cannot be
 adopted. Use one Linux host with local ext4, XFS or Btrfs storage. Mount a
 local volume in containers. Follow the [Web systemd procedure](deploy/linux-systemd/README.md)
 for Web. Set `deployment_target: linux-systemd` and
 `deployment_state_mode: sqlite-single`. Use one process (`WEB_CONCURRENCY=1`).
-Leave database URLs unset for the systemd installation. With Web stopped
-run `sudo systemctl start elspeth-enroll.service`. After success transfer
-the data tree and complete the linked ownership checks. Keep Web stopped
-during account setup. For closed local registration follow the
-[service account commands](deploy/linux-systemd/README.md#first-administrator-with-closed-local-registration).
-Run `add alice` then `bootstrap-admin local alice --note 'Initial installation'`
-under `elspeth --managed composer users`. Substitute your administrator's
-username in both commands. Omit storage overrides and use a visible
-username of at most 256 characters.
+Leave database URLs unset for the systemd installation. Before enrolment,
+set the Web configuration, including any LLM profiles the deployment uses.
+If you set `default_llm_profile`, name a configured profile.
 
-For managed CLI only, use an unused file-backed SQLite path or an empty
-PostgreSQL database. Set `landscape.url` explicitly. Use
-`payload_store.backend: filesystem` and `payload_store.shared: false`.
+With Web stopped run `sudo systemctl start elspeth-enroll.service`.
+After success transfer the data tree and complete the linked ownership
+checks. Keep Web stopped during account setup. For closed local
+registration follow the
+[service account commands](deploy/linux-systemd/README.md#first-administrator-with-closed-local-registration).
+Under `elspeth --managed composer users` run `add <username>` then
+`bootstrap-admin local <username> --note 'Initial installation'`.
+Omit storage overrides and use the administrator's visible username
+of at most 256 characters.
+
+For managed CLI set `landscape.url` explicitly. For SQLite or SQLCipher
+use an unused plain file path without URL options. For PostgreSQL use
+an empty database and include the host and database name. The only
+PostgreSQL URL options allowed are `sslmode`, `sslrootcert` and
+`connect_timeout`. Use `payload_store.backend: filesystem` and
+`payload_store.shared: false`.
 Export the pipeline settings and credentials first. Before setting the
 activation variables run `elspeth --no-dotenv validate --settings settings.yaml`.
-Expect `Pipeline configuration valid!` and exit 0. After activation the CLI
-requires `--managed`, which excludes `validate`.
+After activation the CLI requires `--managed`, which excludes `validate`.
 
 For [CLI enrolment](docs/runbooks/database-maintenance.md#enroll-before-first-use),
 create a private permanent control directory on local storage outside the
@@ -418,8 +482,10 @@ Continue only on exit 0. Otherwise preserve the installation offline for inspect
 Keep those three variables and the same working directory afterwards. Put
 `--managed` before the command. Supply
 `--settings` explicitly for managed `run`, `join`, `explain`, `resume`,
-`abandon` and `export-resume`. Managed commands skip dotenv files and
-refuse `--env-file`.
+`abandon` and `export-resume`. For `explain` also supply `--database`
+with the enrolled SQLite file path. `explain` cannot open a managed
+PostgreSQL database. Managed commands skip dotenv files and refuse
+`--env-file`.
 
 Back up the databases and payloads together. Restore them from the same
 backup. Keep the activation record in place. Follow the
@@ -429,11 +495,28 @@ stores. Keep an enrolled PostgreSQL deployment offline if it needs restore.
 
 #### Web and Composer
 
-Configure Web profiles on the deployment before starting the server.
+For unmanaged Web configure profiles before starting the server.
 For external PostgreSQL Web deployments run
 `elspeth doctor deployment --init-schema` against the fresh targets.
 Then run `elspeth doctor deployment`. Require exit 0 and
 `OK landscape_commit_route`.
+
+New stores hold no people or roles. Complete managed account setup before
+starting Web. If you appointed the administrator during enrolment, skip
+bootstrap here.
+
+For unmanaged Web use the server's database URLs and data directory.
+Set `username` to the administrator's username. For closed local
+registration, create the account with the first command. Use the second
+command to appoint the administrator once. For another sign-in provider,
+run only the second command. Replace `local` with the provider's name and
+`"$username"` with the person's provider subject.
+
+```sh
+elspeth composer users add "$username" --data-dir "$ELSPETH_WEB__DATA_DIR"
+elspeth composer users bootstrap-admin local "$username" \
+  --note 'Initial installation' --data-dir "$ELSPETH_WEB__DATA_DIR"
+```
 
 After provisioning, check that Sessions accepts writes. If the store
 refuses the initial recovery pass, the server does not start. A server
@@ -442,12 +525,11 @@ already running retries the pass. Start Web. For managed Web use
 `ready: true` from `GET /api/ready`. Before opening access, update
 clients from `/openapi.json` and check the [Web API changes](#web-api-changes).
 
-New stores hold no people or roles. Appoint the first administrator with
-`elspeth composer users bootstrap-admin` and admit everyone else again. Give
-people who build or run pipelines the role `user`. An administrator cannot
-hold that role as well, so use a second account.
+Admit everyone else again. Give people who build or run pipelines the role
+`user`. An administrator cannot hold that role as well, so use a second
+account.
 
-Keep a separate Web import copy of the YAML. Remove `checkpoint`,
+Keep a separate Web import copy of the YAML. As in 0.8.20, omit `checkpoint`,
 `collection_probes`, `commencement_gates`, `concurrency`, `depends_on`,
 `max_bound_region_depth`, `max_expand_group_width`, `rate_limit`, `retry`,
 `run_mode`, `replay_from`, `telemetry`, `metadata`, `llm_profiles` and
@@ -468,7 +550,7 @@ can use the step's common prompt, supply its file or choose that prompt
 explicitly. Otherwise fill in any missing prompts before running.
 
 Check the order of sources, branches and routes before sharing again. Web
-runs, shared copies, paged reads and MCP files now keep declaration order.
+runs, shared copies, paged reads and MCP files keep declaration order.
 Old copies can still be sorted by name. Compare old results where source order
 matters or `merge: union` has competing values. For `union_collision_policy`,
 both `last_wins` (the default) and `first_wins` follow branch order. In the
@@ -479,14 +561,18 @@ before rerunning affected pipelines.
 
 Ask the planner to include every required prompt shield and content safety
 step. Check each queue input and every output that receives model answers.
-- Drafts are refused when a step changes a protected model-answer field but a
-  required output control omits an earlier copy that still carries the answer.
-  Cover the named copy too (or use `fields: all`), or write the changed value
-  into a new field so the protected answer reaches the control unchanged.
-  When branches are joined into one row, cover every copy made before the join,
-  changed or not. After a join with `merge: nested`, use `fields: all`; for a
-  control without it, lift the texts into fields and drop the branch objects
-  with a `field_mapper` that has `select_only: true`.
+
+- Cover earlier copies of a model answer by name or use `fields: all`.
+  Composer refuses a draft if a step changes a protected answer field and
+  a required output control misses a copy that still carries the answer.
+  You can also write the changed value into a new field so the protected
+  answer reaches the control unchanged.
+- When joining branches into one row, cover every copy made before the
+  join, changed or not.
+- After a join with `merge: nested`, use `fields: all`. If the control
+  lacks that option, lift the texts into fields and drop the branch
+  objects with a `field_mapper` that has `select_only: true`.
+
 Complete open reviews before execution or library publication. Check the
 fields, queries, lookup data, images and answer format on prompt cards.
 Changes to these, term definitions or upstream paths can reopen decisions.
@@ -508,37 +594,43 @@ version or start empty if no version is editable. Check the restored graph
 before resending. Review every rebuilt gate's condition and routes before
 running. The session retains its history.
 
-Before launch, check the storage account address now shown when you
+Before launch, check the storage account address shown when you
 approve an Azure Blob SAS token or client secret.
 
 #### Stopping and recovering runs
 
-Keep `checkpoint.enabled` true. A run needs a compatible checkpoint and
-the end of each input recorded or a complete snapshot. For a single `csv`
-or `json` source, including JSON Lines, set `snapshot_for_resume: true`
-before starting to keep unread rows. The default is `false`. The encoded
-snapshot must fit 64 MiB. It covers unread rows only after capture finishes.
+For new runs keep `checkpoint.enabled` true. If you need unread rows from
+a single `csv` or `json` source, keep `snapshot_for_resume: true`. The
+64 MiB limit still applies. A snapshot can supply unread rows only after
+capture finishes.
 If input stopped without a complete copy, start a new run.
 
 CLI resume refuses JSON array, document, S3 and Azure Blob outputs and
-`web_scrape` with `method: POST`. Check dependent pipelines separately.
-The startup warning covers the directly launched pipeline. Check remote
-results before starting again and existing files before resuming.
-A resumed `mode: write` output can replace a file changed since the stop.
-An unreachable output during reconciliation can give exit 1. Restore access
-and retry. For a Dataverse write marked `UNKNOWN`,
+`web_scrape` with `method: POST`. The startup warning lists unsupported
+outputs in the directly launched pipeline. Check POST steps and dependent
+pipelines separately. Check remote results before starting again.
+Before resuming a `mode: write` output, check that nothing else has
+written to that file since the stop. The resume can replace it.
+With `--format json`, `run` and `resume` can report `output_unavailable`
+on stderr and exit 1. Read `plugin` and `cause`. Restore access to the
+output before retrying. For a Dataverse write marked `UNKNOWN`,
 [check the destination before starting a new run](docs/runbooks/sink-effect-recovery.md#finish-the-work-after-unknown).
 
 **Stopping.** CLI Ctrl-C or a termination signal normally pauses work with
-exit 3. Completed work keeps its result. To write finished rows, allow up
-to 80 more seconds for the SQLite Landscape write lock or five seconds for
-a local output file lock. A second Ctrl-C can end the wait. Web allows
+exit 3. Completed work keeps its result. To write finished rows, allow
+about 90 more seconds for one wait on the SQLite Landscape write lock or five
+seconds for a local output file lock. A second Ctrl-C can end the wait. Web allows
 30 seconds for process recovery. If the final write fails, check again
 after the leader's lease expires. Expiry alone leaves the status unchanged.
 
+For `elspeth join --format json`, accept `interrupted` without `worker_id`
+if the worker stopped before joining. A follower can exit 1 with
+`payload_error` on stderr and `error_type` set to `RunTakenOverError`.
+Another worker has taken over the run.
+
 **Web recovery.** The new server cannot continue unfinished Web runs
-accepted before the upgrade. Check for writes already made and submit
-the work again.
+accepted before the upgrade. Submit that work again after the
+[checks on the old installation](#before-stopping-0820).
 
 Keep the runtime, allowed plugins, profiles, credentials,
 fingerprint key, rate limits and settings stable. Changing even an unused
@@ -556,8 +648,8 @@ leader epoch in one process also end recovery. Check the server log.
   `runs.recovery_required_reason` in Sessions. A run in `recovery_required`
   needs intervention. Check external writes and the owner before cancelling.
 - On `run_recovery_continuations_used_up` check outputs before starting again.
-  On `run_recovery_record_damaged` arrange repair or start a new session.
-  Damage to the run record itself can prevent abandonment.
+- On `run_recovery_record_damaged` arrange repair. For replacement work
+  start a new session.
 
 **CLI takeover.** Stop Web recovery first. Use matching settings and stores.
 On enrolled installations put `--managed` immediately after `elspeth`. Undecided
@@ -565,49 +657,27 @@ rows can repeat steps and provider calls. When resuming a Web run, the CLI
 can read only the recorded user's own files and those the run already accepted.
 
 1. Check Landscape. For `interrupted` or `failed` go straight to step 3.
-   For a Web run still `running`, CLI resume reports
-   `run_owned_by_admitting_service`. Wait for the leader to leave or expire.
+   For a Web run still `running`, wait for the leader to leave or its lease
+   to expire. A live leader gives `leader_live`. If the other resume checks
+   pass, `--format json` then reports `run_owned_by_admitting_service`.
 2. Preview `elspeth abandon <run_id> --settings settings.yaml --format json`.
    Abandonment can permanently settle outstanding work. Proceed only if
    `admissible` is true, `forecast_abandoned_tokens` is null and
    `resume_reason` identifies Web ownership as the only obstacle.
    Only then repeat the command with `--execute` and confirm that
-   `run_status` is `interrupted`.
+   `run_status` is `interrupted`. In the `abandon` result, `abandoned_tokens`
+   can be null if the whole-run count could not be read. On
+   `abandon_seat_release_failed` the command exits 1 after recording
+   `interrupted`. Check the run and the leader's lease before continuing.
 3. Run `elspeth resume <run_id> --settings settings.yaml --format json`.
-   This also checks the graph. Add `--execute` only if `can_resume` is true.
+   This preview checks the graph. If `can_resume` is true, repeat with
+   `--execute`.
    For an interrupted audit export use `export-resume` instead.
 
 After Ctrl-C during CLI resume, the next Web recovery pass can continue
 the run when Web restarts if the session's run is still open. Use **Cancel**
 on the run page to end it. Cancellation may wait for a lock or recovery.
 It cannot undo a completed result.
-
-#### Replay and verification
-
-Plan the original capture without Key Vault. Use supported built-in plugins.
-Put `run_mode`, `landscape.url`, `payload_store`, concurrency and plugin
-settings in YAML. Remove environment overrides for these and for dependencies,
-probes, commencement gates and telemetry. Set `telemetry.enabled` and
-`landscape.export.enabled` to `false`. Leave out `depends_on`,
-`collection_probes` and `commencement_gates`.
-
-Use `concurrency.max_workers: 1` and sequential
-multi-query LLM steps. Set `pool_size: 1` on the step or its profile.
-Profile queries with `query_input_mode: ordered` already run in sequence.
-Omit LLM tracing or set `tracing: {provider: none}`.
-
-Use a capture with a completion time and status `completed`,
-`completed_with_failures` or `empty`. Set `replay_from` to its literal run ID and
-`run_mode` to `replay` or `verify`. All other effective settings must match
-the original. Do not join or resume a replay or verification run.
-
-Capture again if the source needed substitutions in quarantined rows or
-the required call evidence is missing. Replay uses the source run's call
-records as its inventory. It checks where each required call belongs and
-that it is used exactly once. Textract needs the recorded attempt
-and the bucket check each call joined. Replay can repeat a recorded
-`BatchDeliveryTimeout` after confirmed worker success. An unconfirmed
-completion cannot supply that replay. Verify uses live responses.
 
 #### First run and reporting
 
@@ -621,6 +691,14 @@ and `succeeded` match the input count, `discarded_by_source` and
 `sent_to_fallback` are zero and `sources_cut_short` is empty. Check outputs,
 error routes and [run results](#run-results) before restarting schedules.
 
+For `elspeth health --json` check `checks.database.status` for failure.
+`checks.database.value` gives the exception name for connection errors
+and a message for invalid URLs or SQLite filenames.
+
+`scripts/acceptance_battery.py run-graph` expects `completed`. Use
+`--expect-status` for another result. Handle exit 1 for an unexpected
+result, a failed status poll or HTTP 403, and exit 3 on polling timeout.
+
 ### Web API changes
 
 For the request and response formats see the
@@ -629,11 +707,18 @@ For the request and response formats see the
 - Complete `POST /api/auth/sso/complete` with the cookies of the browser
   that began sign-in. `POST /api/auth/verify-email` returns
   `{"status":"verified"}`. Sign in with the password afterwards.
+- Local password sign-in failures return HTTP 401 with
+  `{"detail":"Invalid credentials"}` for every reason. The authentication
+  audit record has the category.
+- An open Web page keeps using the account it shows when another tab
+  signs in. Reload the page to pick up the latest stored sign-in.
 - When setting `freeform_intro_dismissed_at` or `tutorial_completed_at`
   with `PATCH /api/composer-preferences`, include `Z` or an offset. A time
-  without a zone returns 422. Include `tutorial_completed_via` with a
-  completion time. SQLite-backed Web responses now give UTC offsets.
+  without a zone returns 422. SQLite-backed Web responses give UTC offsets.
 - Send only `yaml` to `POST /api/sessions/{id}/state/yaml/missing-files`.
+  Upload any files the session still needs with
+  `POST /api/sessions/{id}/blobs`, one multipart `file` per request.
+  Use each uploaded file's ID once its status is `ready`.
   Then send `yaml` to `POST /api/sessions/{id}/state/yaml` with the applicable
   `source_blob_ids` or `source_blob_rows`, `inline_blob_bindings`,
   `common_prompt_queries` and `sink_path_bindings`. An unanswered choice
@@ -647,20 +732,31 @@ For the request and response formats see the
   original and share again. For execution errors
   `literal_credential_not_durable` or `environment_reference_not_durable`
   (422), replace the value with a supported Web reference before retrying.
+- For `POST /api/sessions/shared/{token}/import`, omit `Idempotency-Key`
+  for a new import each time. To retry one import, send a canonical UUID
+  on the first request and reuse it with the same recipient and exact link.
+  An invalid key returns 422, a pending decision or conflicting link 409,
+  and a deleted destination or discarded transfer 410.
 - On 409 `composition_state_unavailable` confirm the offered target, then
   send `POST /api/sessions/{id}/state/revert` with a fresh canonical UUID
   in `operation_id`. Set `state_id` to `revert_target.state_id` or `"empty"`
   when offered. Set `expected_current_state_id` to the unavailable version's
   ID. Reload and confirm again after a conflict.
-- A turn can report `stored_graph_unavailable`. Execution returns 404 for
-  an absent state. Execution, message listing and forking can return
-  500 `audit_integrity_error`. Stop retrying and report the affected session.
-- A stale proposal can return 409 `proposal_base_state_changed` and stay
-  pending. A tool ineligible for approval returns 422
+- `GET /api/sessions/{id}/state/versions` can return an entry with only
+  `id`, `session_id`, `version`, `created_at` and `error_type`. Check for
+  this form before opening a version. It has no graph, validation result
+  or milestone.
+- A turn can report `stored_graph_unavailable`. Execution, message listing
+  and forking can return 500 `audit_integrity_error`. Stop retrying and
+  report the affected session.
+- A graph proposal made before the first draft can return
+  409 `proposal_base_state_changed` and stay pending if a draft has since
+  been saved. A tool ineligible for approval returns 422
   `proposal_tool_not_eligible` and the proposal is rejected. Another
-  acceptance returns 409. A change with no effect returns 422
-  `proposal_no_change`. Failed validation on acceptance returns 422
-  `proposal_validation_failed`. Refresh the draft and request a new proposal.
+  acceptance returns 409. Refresh the draft and request a new proposal.
+- On 422 `proposal_required_controls_changed`, read `detail.missing_controls`.
+  The pending proposal is rejected. Ask Composer to propose the change
+  again with those controls.
 - With `include_tool_rows=true` use `stored_payload_hash`,
   `stored_display_arguments_hash` and `stored_display_result_hash`.
   On fallback receipts use `stored_arguments_hash`, `stored_result_hash`
@@ -670,31 +766,60 @@ For the request and response formats see the
   and `since`. A null `since` clears the wait. There is no sequence number,
   timestamp or `data` envelope. Read `sources_cut_short` from run accounting
   and `transform_details_error` from the discard summary.
+- `POST /api/runs/{id}/cancel` can return 409 after recording the
+  cancellation. If the response says the request was kept, arrange repair
+  of the run record. The request takes effect after repair.
+- In discard summaries, `transform_validation` can occur several times for
+  one step, once per reason. Read `reason`, `reason_text` and the sampled
+  `rows`. Each sample gives `row_id`, `source_row_index` and `token_id`.
 
 ### Plugin and audit contracts
 
-- For scripts that start runs, pass the staged inputs in `payload_admission`
-  to `begin_run`. Remove the separate `payload_associations` argument.
-  Use `store_as` to record the input field and whether it is critical.
-  `RunPayloadContext.activate` requires the current leader's coordination token.
+- In scripts that start runs, create `stage` with `RunPayloadContext.stage`.
+  Call `stage.store.store_as` for each input, giving `field_name` and
+  `critical`. Then call `begin_run` with `payload_admission=stage.admission`
+  and `payload_policy=stage.store.policy`. After the run header is committed,
+  call `stage.activate(token=leader_token)` with the current leader's
+  coordination token before writing run payloads.
 - For [custom sources](docs/contracts/plugin-protocol.md) that cannot finish,
-  record the refusal with `ctx.record_validation_error`. Use the returned
-  token to raise `SourceNotReadToEndError(reason, error_id=token.error_id, last_row=row)`
-  for a quarantined final row. Do not yield it separately. Omit `last_row`
-  for discard. `verified_sources` maps names to `SourceReading` records
-  containing rows and an optional stop.
+  make `ctx.record_validation_error` the last record and lock the source
+  contract. Use the returned token to raise `SourceNotReadToEndError` with
+  the same reason and `error_id=token.error_id`. For quarantine pass the
+  `SourceRow.quarantined(...)` for that refusal as `last_row`. Do not yield
+  it separately. Omit `last_row` for discard.
+  `verified_sources` maps names to `SourceReading` records containing rows
+  and an optional stop.
 - Outside `BaseTransform` implement `author_promised_output_fields()`.
   Return a `frozenset` of fields promised only by configuration. Set
   `flush_may_emit_multiple_rows` to `True` if a configured flush can emit
   several rows and `False` otherwise.
-  Collector plugins now receive start, preflight where required, completion
+  Collector plugins receive start, preflight where required, completion
   and close calls on runs and resumes.
+- Implement `longest_call_seconds` on custom `BatchTransformRuntime` classes.
+  Include retries inside one call and exclude the local rate limiter wait.
+  `BatchTransformMixin` defaults to 3,600 seconds. `batch_wait_timeout`
+  must fit within the declared call time.
 - Check custom sinks against `SinkProtocol`, including `write_target()`,
   `declared_display_headers()`, `bind_original_header_contract()` and
   `_log_diversions()`. Implement `reconcile_fresh_member_effect` if declaring
-  `FreshMemberReconcileCapability`. HTTP clients should catch
-  `HTTPResponseBodyRefused` in place of `HTTPResponseBodyTooLargeError` and
-  `HTTPResponseEncodingLimitError`.
+  `FreshMemberReconcileCapability`.
+- For sinks with `supports_resume=True`, implement `configure_for_resume()`
+  without changing the configured write mode or collision policy. Remove
+  code that switches to append mode on resume.
+- Remove uses of `SinkCapabilities.default_file_extension` and
+  `FILE_SINK_REPAIR_EXTENSIONS`. Supply the output filename explicitly.
+- HTTP clients should catch `HTTPResponseBodyRefused` in place of
+  `HTTPResponseBodyTooLargeError` and `HTTPResponseEncodingLimitError`.
+  Pass `response_classifier` to `AuditedHTTPClient.post`, `get`,
+  `request_ssrf_safe` and `get_ssrf_safe`. Supply a classifier for
+  admitted 2xx responses or `TransportOnly` when no service verdict is needed.
+- Replace `HTTPLimiterRefusal` with `LimiterWaitExceeded` from
+  `elspeth.contracts.errors`. For `HTTPPolicyError` with code
+  `limiter_wait_exceeded`, read the wait budget from
+  `limiter_refusal.wait_budget_seconds`.
+- Supply `parse_response` on `SinkEffectHTTPPostRequest` and
+  `PowerAutomateOperationClient.post_json`. It receives the response bytes.
+  Include its result in `SinkEffectHTTPPostResponse.parsed`.
 - Return transform errors as dictionaries with string keys and a recognised
   `reason`. Convert set views to lists. Reserve `repr`, `representation`,
   `serialization_error` and `__non_canonical__` at the root and
@@ -716,11 +841,19 @@ For the request and response formats see the
   `rate_limit_policy` on runs, `limiter_wait_ms` on calls and
   `claim_first_attempt` on node states. Record hashes change. Keep v3 bundles
   with their original reader. Do not relabel them.
+- In v4 exports, `sink_effect_stream` records no longer have `role`.
+  Read it from `sink_effect` or `sink_effect_member` records. Direct and
+  diverted writes can share one stream.
+- Import `RowDataState`, `RowDataResult`, `CallDataState` and `CallDataResult`
+  from `elspeth.contracts.row_data` or `elspeth.core.landscape`. Remove
+  calls to `update_grade_after_purge`.
 - Check `run_sources.lifecycle_state` for `cut_short` and read
   `run_sources.cut_short_error_id`. Retire `loaded`. The quarantine sink
   also receives null for substituted values. Check the substitution record
   before reusing that output. Successful collector flushes record ordered
   child and payload evidence as well as counts.
+- Use `ValidationErrorSchemaMode` from `elspeth.contracts.audit`. Accept
+  the new values `field_normalization`, `odata_strip` and `validation`.
 - Invalid lineage can stop resume, export, run diagnostics and lineage
   analysis. Callers of `can_resume` must handle `AuditIntegrityError` as
   well as a refusal. Count `StartedWorkHandedBack` as a failed attempt.
@@ -746,12 +879,17 @@ For the request and response formats see the
   and string `text`. The only optional field is `cache_control`, null or
   `type: ephemeral` with optional `ttl` of `5m` or `1h`. Unsupported fields
   can cause a retry and another charge.
-- Read tool `error_code` and ordered `validation_errors`. An empty location
-  refers to the whole argument object. `repair_instruction` is optional.
+- For argument errors read `error_code`. When `validation_errors` is
+  present, read it in order. An empty location refers to the whole
+  argument object. `repair_instruction` is optional.
   In `set_metadata` omit the description to retain it or send an empty
   string to clear it. Explicit null is refused. A blank name gives
   `invalid_metadata_name`.
-  MCP callers should check `isError`. Inspect inline prompt targets again
+- For `duplicate_connection_consumer`, `validation.graph_repair_suggestions`
+  gives one code and reason. It no longer lists `connection` or
+  `affected_consumers`. Read the connection names from
+  `validation.errors[].component`.
+- MCP callers should check `isError`. Inspect inline prompt targets again
   after a change, checkout or restart. `change_substring` refuses file targets.
   Composer MCP tools `list_sessions` and `delete_session` no longer return `state`.
 - Update filters to lower case for planner refusal codes and the tool codes
@@ -760,15 +898,22 @@ For the request and response formats see the
   `discovery_no_gain` and `terminal_call_not_alone`. The planner code
   `DISCOVERY_ONLY` is gone. An unoffered tool gives `arg_error` with
   `tool_not_offered`. Compare historical captures by release.
-- Direct Sessions readers should expect plural `sources`, a null reserved
-  `source` and optional `metadata.owed_decisions`. The latter is absent from
-  the API and YAML. Tool records use `admission_reference` and can include
-  `staged_proposal_id`. Read `composer.private-tool-evidence.v2`,
+- Direct Sessions readers can find `metadata.owed_decisions` on saved
+  drafts. It is absent from the API and YAML.
+- Handle `failed` in `ComposerToolStatus`. A tool that completed with a
+  refusal keeps its result and hash without advancing the revision.
+  Argument errors still use `arg_error`.
+- Tool records use `admission_reference` and can include `staged_proposal_id`.
+  Read `composer.private-tool-evidence.v2`,
   `tool_proposal_created.v2` and `pipeline_proposal_created.v4` with this
-  release. Treat `email_redactions` as optional when reading archived
-  advisor checkpoints.
+  release. New advisor checkpoints omit `email_redactions`. Older
+  checkpoints can contain a count or null.
 
 ### Run results
+
+The table gives `execution_result.status` and the CLI exit code.
+In `run_completed.status`, `empty` appears as `completed` and
+`completed_with_failures` appears as `partial`.
 
 | What happened | Result for an otherwise clean run |
 |---|---|
@@ -777,19 +922,24 @@ For the request and response formats see the
 | A step failed or an output discarded a row, and some rows succeeded | `completed_with_failures`, exit 1 |
 | A source quarantined rows, even if the output diverted or discarded them | `completed_with_failures`, exit 1 |
 | Work was taken but nothing succeeded or counted as quarantined | `failed`, exit 2 |
-| A source stopped short | Exit 1 with a success, otherwise 2 |
+| A source stopped short and some rows succeeded | `completed_with_failures`, exit 1 |
+| A source stopped short and no rows succeeded | `failed`, exit 2 |
 
 An output schema mismatch follows `on_write_failure`. If the fallback also
 refuses the row, it is discarded. A step failure still counts as failed when
 its error sink diverts the row again. To retain varied rows use a fallback
-with `schema: {mode: observed}`. A diverted row's `__diversion_timestamp`
-is the start of the run in UTC. On CSV outputs `require_all_rows: true`
-stops preparation at a refusal. Earlier writes remain.
+with `schema: {mode: observed}`. On CSV outputs `require_all_rows: true`
+also stops preparation at schema refusals. Earlier writes remain.
 
-For a short read, check `sources_cut_short` for the source and reason.
-Correct the input and start a new run. Rows before the fault can already
-be in the outputs. A dependent pipeline requires `completed`. A failed run
-does not start its audit export.
+A diverted row's `__diversion_timestamp` uses the original run's start
+time in UTC, including during replay and verification. A stored start time
+without an offset is treated as UTC.
+
+For a short read, check `source_name` and `reason` in each CLI
+`sources_cut_short` entry. Web run accounting gives one text entry per
+source instead. Correct the input and start a new run. Rows before the
+fault can already be in the outputs. A failed run does not start its
+audit export.
 
 Keep stdout and stderr separate. With `--format json` the CLI sends the
 requested output to stdout. Read stderr by line. JSON log records have
@@ -815,8 +965,11 @@ requested output to stdout. Read stderr by line. JSON log records have
   in the body of `POST /api/sessions/{id}/execute?state_id={revision}`
   on the first request. Retry with the same identity, session, revision
   and key after a lost response or 409 `execution_admission_busy`.
-  Expect 202 with the original run ID. A different revision returns 409
-  and omitting `state_id` returns 422.
+  On 428, review the indicated risk and resubmit the same revision and key
+  with `fanout_ack_token` or `secret_ack_token` as requested. Once the run
+  has been admitted, a retry returns 202 with the original run ID. Reusing
+  the key for another revision returns 409 `execution_key_conflict`.
+  A key without `state_id` returns 422 `execution_key_requires_state_id`.
 - The Web run page shows final counts, discards by stage, recent errors
   and waits for the audit database. Reconnecting opens at the current state.
   Browser clients can read download, preview and diagnostic headers from
@@ -837,7 +990,7 @@ requested output to stdout. Read stderr by line. JSON log records have
   UTF-8. JSON Lines accepts a mark alone. CSV skips blank lines before the
   header, supplies a missing final newline and names the output for
   incompatible headers or records.
-  File lookup errors now stop a write. Direct and diverted rows for one
+  File lookup errors stop a write. Direct and diverted rows for one
   output share its file. CSV adds columns for diverted rows on the right.
 - Database outputs insert rows with different sets of fields and leave
   omitted columns to their defaults. Unexpected fields can reject one row.
@@ -852,8 +1005,8 @@ requested output to stdout. Read stderr by line. JSON log records have
   Resume checks existing values before sending outstanding updates.
 - `blob_json_expand` routes unrepresentable projections through `on_error`.
   A fixed `blob_csv_expand` schema can reject a document with undeclared
-  columns. In `file_inject` write `on_miss: "null"` for a null result.
-  Bare YAML null leaves the policy unset.
+  columns. In select mode `file_inject` tells you to quote
+  `on_miss: "null"` for a null result. Bare YAML null leaves the policy unset.
 
 #### Execution and recovery
 
@@ -888,8 +1041,13 @@ requested output to stdout. Read stderr by line. JSON log records have
 - When a joined worker leaves after a row error the leader can retry the
   row. Followers apply `max_expand_group_width` and the run's recorded
   payload decisions. `elspeth explain` and failure reports use the deciding
-  attempt. MCP `get_failure_context` lists only final failures per token and step.
-- The `abandon` result reports `abandoned_tokens` for the whole run.
+  attempt.
+- In MCP `get_failure_context`, `failed_node_states` lists final failures
+  per token and step. `transform_errors` and `validation_errors` still
+  sample the run's error records.
+- In MCP `get_llm_usage_report`, accept null `total_latency_ms` and
+  `avg_latency_ms` when no latency was measured. Read `total_limiter_wait_ms`
+  and `avg_limiter_wait_ms` separately. These too can be null.
 - For payload store delays check `payload_ledger_phase_waits_total`,
   `payload_ledger_phase_retries_total` and
   `payload_ledger_phase_budget_exhausted_total`. The phases are `start`, `settle`,
@@ -916,6 +1074,8 @@ requested output to stdout. Read stderr by line. JSON log records have
   `invalid_http_header_value` for HTTP or `InvalidHTTPHeaderValue` for LLM.
   For `HeaderRetryNotSent` earlier requests were sent. Check
   `prior_statuses` and `retry.request_sent`.
+- Read each `redirect_hops` entry as a `request` followed by either
+  `response` or `error`. A failed hop can end the chain without a response.
 - An image response that cannot be checked for recording is refused.
   Check the provider's response format before retrying. Textract reports
   an unencodable service code as `unknown` and does not retry it.
@@ -924,6 +1084,9 @@ requested output to stdout. Read stderr by line. JSON log records have
   fail the row. Request records preserve query spelling. Web scrape
   records `stop`, `link_evidence` and, on failure, delivered pages in
   `reason.response.pagination_pages`.
+- Have Power Automate flows return UTF-8 JSON with
+  `Content-Type: application/json`. If the response declares a charset,
+  it must name UTF-8.
 - Azure AI Search reports `key_count` for a skipped result without an ID.
   It can report `id_status` in place of the ID. The encoded ID limit is
   256 bytes. Dataverse can use a final page with an unencodable paging
@@ -964,8 +1127,10 @@ requested output to stdout. Read stderr by line. JSON log records have
 - When an attachment exceeds the read limit, `get_blob_content` and
   `read_attachment` report its recorded size in bytes.
 - Composer keeps files named by pending changes. It edits text files only.
-  Rebinding a source to the same plugin keeps omitted options. Supplying
-  options replaces the set. A mismatch with the new file can return
+  When rebinding a source to the same plugin, omit `options` to keep the
+  configured settings. The file binding, reviews and settings derived from
+  the previous file follow the new file. Supplying `options` replaces the
+  configured set. A mismatch with the new file can return
   `source_options_file_mismatch`. Specify `format: jsonl` for JSON Lines
   when the filename suggests a JSON document. If you attach a file to an
   unknown query, Composer lists the choices and leaves the step unchanged.
@@ -982,8 +1147,10 @@ requested output to stdout. Read stderr by line. JSON log records have
   block execution only when no row can get through. Exceeding 256 field
   declarations alone never blocks a run. Preview reports incomplete checks
   and counts omitted type findings.
-- Composer judges all sources together. If one source discards every row
-  but another can still deliver rows, it warns and lets the run proceed.
+- When the CSV type check reaches its work limit, `preview_pipeline`
+  returns `source_inspection_warning` with severity `info`. The evidence
+  locator retains `max_declared_input_type_checks` and drops
+  `max_declared_input_type_diagnostics`.
 - Composer reports duplicate names and unknown endpoints together.
   A change from another tab can return 409 `stale_compose_state`.
   Reload before resubmitting.
@@ -1034,12 +1201,13 @@ requested output to stdout. Read stderr by line. JSON log records have
   would lose every row, it blocks the pipeline only when it can show that
   no source can deliver a row. Correct the header or schema, or send
   rejected rows to a named output for inspection.
-- An outage of a model service can cost rows or end a resume. A row is not
-  tried again when an Azure endpoint cannot be reached, or when the gateway
-  returns 502 or 503 without its own error format. A resume first tests each
-  model step and fails if the service stays away for all configured
-  attempts. Send failed rows to a named output, and resume again once the
-  service answers.
+- An outage of a model service can cost rows or end a resume.
+  An Azure connection error the client cannot classify can fail a
+  row without a retry. The same can happen when the gateway returns
+  502 or 503 without its own error format. Resume checks model steps
+  before processing rows. A non-retryable error or exhausted retries
+  can stop resume. Send failed rows to a named output and resume
+  again once the service answers.
 
 ### Dependencies and tools
 

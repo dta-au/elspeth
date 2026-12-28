@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.payload_ledger.activation import _lock
+from elspeth.core.sqlite_inspection import inspect_locked_files
 from tests.fixtures.public_purge import PublicPurgeDeployment, _database_rows, assert_refused, enrolled_deployment, tree_listing
 
 _LEFT = b"written by a run that stopped before recording it"
@@ -20,11 +22,14 @@ def _command(case: PublicPurgeDeployment, *args: str) -> list[str]:
 
 
 def _rows(case: PublicPurgeDeployment) -> dict[str, list[tuple[object, ...]]]:
-    with (
-        case.target.launch(inspect_only=True),
-        LandscapeDB.from_url(case.landscape_url, create_tables=False, read_only=True) as db,
-    ):
-        return _database_rows(db)
+    # Keep the observation itself from creating SQLite sidecars.
+    with _lock(case.target, exclusive=True) as control:
+        record = control.read()
+        assert record is not None and record.state == "ACTIVE"
+        location = record.stores.landscape
+        files = () if location.startswith("postgresql://") else (Path(location),)
+        with inspect_locked_files(files), LandscapeDB.from_url(case.landscape_url, create_tables=False, read_only=True) as db:
+            return _database_rows(db)
 
 
 def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:

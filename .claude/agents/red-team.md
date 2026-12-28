@@ -105,7 +105,7 @@ Precision over recall — a zero-noise contract:
   by direct evidence such as blame/diff for reverted guards) and it
   demonstrated the defect. Anything you reasoned about but did not
   demonstrate is at most `probable`.
-- `critical`/`high` + `confirmed` findings are auto-filed as tracker bugs;
+- `critical`/`high` + `confirmed` findings go to the local review log for operator triage;
   do not claim that combination unless you would stake the finding's
   reproduction on it.
 - An empty findings list is a respected result. Before reporting it, list

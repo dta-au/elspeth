@@ -25,7 +25,7 @@ ELSPETH's schema contracts automatically:
 
 2. **Preserve original names** in the audit trail for compliance and debugging
 
-3. **Infer types** from the first row of data
+3. **Use declared types** for the six fields in the flexible source schema
 
 4. **Enable dual-name access** via `PipelineRow`:
    ```python
@@ -50,7 +50,7 @@ After running, use these MCP tools to explore the contract:
 ```
 > get_run_contract("<run_id>")
 {
-  "mode": "OBSERVED",
+  "mode": "FLEXIBLE",
   "locked": true,
   "fields": [
     {"normalized_name": "customer_id", "original_name": "Customer ID!!", "python_type": "str"},
@@ -65,8 +65,8 @@ After running, use these MCP tools to explore the contract:
   "normalized_name": "amount_usd",
   "original_name": "  Amount (USD)  ",
   "python_type": "float",
-  "source": "inferred",
-  "provenance": {"discovered_at": "source", "schema_mode": "OBSERVED"}
+  "source": "declared",
+  "contract_mode": "FLEXIBLE"
 }
 ```
 

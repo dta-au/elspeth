@@ -43,9 +43,11 @@ Original columns plus 20 assessment columns (5 criteria × 2 case studies × 2 f
 - `cs2_diagnosis_score`, `cs2_diagnosis_rationale`
 - ... (same pattern for cs2)
 
-Plus metadata columns per query (usage, model, template_hash, etc.)
+Each query also adds `<query>_llm_response`, `<query>_llm_response_usage` and `<query>_llm_response_model`. Landscape records the template hash in the audit trail.
 
 ## Running
+
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
 
 ```bash
 # Set OpenRouter API key (get one at https://openrouter.ai/keys)
@@ -92,50 +94,36 @@ See [OpenRouter Models](https://openrouter.ai/models) for the full list.
 
 ### Adding More Case Studies
 
-Add entries to `case_studies` in settings.yaml:
-```yaml
-case_studies:
-  - name: cs3
-    input_fields: [cs3_background, cs3_symptoms, cs3_history]
-```
+Add the new columns to the input CSV and source schema. Under `transforms[0].options.queries`, copy each `cs2_` entry to a `cs3_` entry and map its `input_fields` to the new columns.
 
 ### Adding More Criteria
 
-Add entries to `criteria` in settings.yaml:
-```yaml
-criteria:
-  - name: safety
-    code: SAFE
-    description: "Assess patient safety considerations"
-    subcriteria:
-      - Medication interactions
-      - Fall risk
-```
+Add a named query for each case study under `queries`, for example `cs1_safety` and `cs2_safety`. Copy the corresponding diagnosis query and change its `template` to describe the new criterion.
 
 ### Using Lookup Data
 
 The `criteria_lookup.yaml` file contains weights and guidance for each criterion.
-You can reference this in your template:
+To use it, set `lookup_file: criteria_lookup.yaml` in the LLM options. For example, in a diagnosis query template:
 ```jinja2
-Guidance: {{ lookup[criterion.code].guidance }}
-Weight: {{ lookup[criterion.code].weight }}
+Guidance: {{ lookup.DIAG.guidance }}
+Weight: {{ lookup.DIAG.weight }}
 ```
 
 ## Comparison with Azure Version
 
-Both examples use the unified `llm` plugin, differing only in the `provider` setting:
+Both examples use the unified `llm` plugin, with different provider settings and success sinks:
 
 | Feature | `provider: azure` | `provider: openrouter` |
 |---------|------------------|------------------------|
 | API | Azure OpenAI SDK | HTTP REST API |
 | Models | Azure-hosted OpenAI | 100+ providers |
-| Auth | Azure AD / API Key | API Key |
+| Auth | API Key | API Key |
 | Rate Limits | Per-deployment | Per-account |
 | Error Codes | SDK exceptions | HTTP status codes |
 
 Both configurations use identical:
-- Query expansion (case_studies × criteria)
-- Template rendering with `{{ row.input_N }}` and `{{ row.criterion }}`
+- Named queries (one per case study and criterion)
+- Template rendering with `{{ row.input_1 }}`, `{{ row.input_2 }}` and `{{ row.input_3 }}`
 - Output mapping (JSON field → column suffix)
 - Pooled parallel execution with AIMD retry
 - All-or-nothing row semantics

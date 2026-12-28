@@ -284,7 +284,6 @@ class RowTokenRepository:
         self._payload_store = payload_store
         self._outcomes = outcomes
         self._node_states = node_states
-        # The run whose source nodes were last asked for, and whether each needs its row payloads for a replay.
 
     def _load_lineage_frames(self, conn: Connection, *, token_id: str, run_id: str) -> tuple[LineageFrame, ...]:
         """Verify the token's durable mint path inside the current transaction."""

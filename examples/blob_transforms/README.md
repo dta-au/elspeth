@@ -1,18 +1,18 @@
 # Blob Transform Examples
 
-This folder shows the blob-ingress pattern — and the four expander plugins that
+This folder shows the blob-ingress pattern — and the three expander plugins that
 turn ingested bytes into rows — without adding an end-to-end test that depends
 on live network behaviour.
 
 ## The two arms
 
-Every expander answers the same question, "where do the bytes come from?", in
+The CSV and JSON expanders answer the same question, "where do the bytes come from?", in
 one of two ways. The distinction is the point of this example, and it is easy
 to miss because only one half is widely known:
 
 | Arm | How it is configured | Where the bytes live |
 |-----|----------------------|----------------------|
-| **blob** | `source: blob` (the default), `blob_ref_field: blob_ref` | the payload store, addressed by a content hash an upstream `blob_fetch` produced |
+| **blob** | `blob_ref_field: blob_ref` (CSV and JSON default to `source: blob`, text always reads blobs) | the payload store, addressed by a content hash from the preparer or an upstream `blob_fetch` |
 | **inline** | `source: field`, `text_field: <column>` | a plain column of the row, already text |
 
 Both arms run the *same* parser with the *same* options and the *same* error
@@ -167,9 +167,7 @@ Listing it is a build-time graph error. This inverted when the inline arm
 started consuming its column: the same schema previously HAD to list `csv_text`,
 and omitting it failed with `Extra fields forbidden by consumer: csv_text`. The
 inline JSON sink sidesteps the question by declaring `mode: observed`, which
-takes the emitted shape as it comes. The blob configs are the reverse: they
-must list `blob_ref`, because it does arrive. Neither is a quietly narrower file;
-both fail loudly at build time, which is the intended behaviour.
+takes the emitted shape as it comes. The fixed CSV blob sink must list `blob_ref` because it arrives. The JSON and text blob sinks use `mode: observed`.
 
 ## Hosted Tutorial HTML Fetch
 

@@ -194,9 +194,9 @@ List available LLM model identifiers for use in LLM transform nodes.
 | `provider` | string | No | Optional provider prefix filter (e.g. `"openrouter/"`, `"azure/"`) |
 | `limit` | integer | No | Most models to return, at least 1; default 50 |
 
-**Returns:** Array of model identifiers.
+**Returns:** Without `provider`, an object with `providers` (counts by prefix), `total_models` and `hint`. With `provider`, an object with `models`, `count` and `truncated`.
 
-**When to use:** When configuring an `llm` transform and the user hasn't specified a model, or wants to see what's available.
+**When to use:** When choosing a model for an unprofiled `llm` transform. For a web-authored `llm` node, use the `profile` aliases from `get_plugin_schema`.
 
 ---
 
@@ -265,7 +265,7 @@ Get the guidance that a plugin publishes about itself.
 | `plugin_name` | string | **Yes** | Plugin name (e.g. `"csv"`, `"web_scrape"`) |
 | `issue_code` | string or null | No | The `requirement_code` of a `semantic_contracts` entry. Omit it for general guidance. |
 
-**Returns:** `plugin_name`, `plugin_type` and `summary`. Look for `composer_hints`, `suggested_fixes` (strings) and `examples` in either mode. Each example has a `title`. `before` and `after` may be null. A plugin without published guidance returns a null `summary` and empty lists.
+**Returns:** `plugin_name`, `plugin_type`, `issue_code` and `summary`. Look for `composer_hints`, `suggested_fixes` (strings) and `examples` in either mode. Each example has a `title`. `before` and `after` may be null. A plugin without published guidance returns a null `summary` and empty lists.
 
 **When to use:** After choosing a plugin, or when a validation result names a `requirement_code` for it.
 
@@ -358,7 +358,7 @@ row unions, queues, or collectors.
 |-----------|------|----------|-------------|
 | `id` | string | **Yes** | Unique node identifier (e.g. `"classifier"`, `"quality_gate"`) |
 | `node_type` | string | **Yes** | `transform`, `gate`, `aggregation`, `coalesce`, `row_union`, `queue`, or `collector` |
-| `input` | string | **Yes** | Upstream connection name, including gate routes and fork branches. Aggregations, queues and coalesces can publish under their own IDs. |
+| `input` | string | **Yes** | Input connection from `on_success`, a route or `fork_to`. Use the shared connection for a queue and the first branch connection for a coalesce or row union. Aggregations, queues and coalesces can publish under their own IDs. |
 | `routing_only` | boolean | No | Default `false`. `true` changes only `input`, `on_success` and `on_error` of an existing transform; see below. |
 | `plugin` | string | No | Plugin name. Required for transforms, aggregations, and collectors. Null for gates, coalesces, row unions, and queues. |
 | `on_success` | string | No | Match `input`, a `branches` value or an allowed sink. Required for transforms, row unions and collectors. Null for gates and queues. |
@@ -387,9 +387,9 @@ row unions, queues, or collectors.
 
 | Type | Required fields | Key behaviour |
 |------|----------------|---------------|
-| `transform` | `plugin`, `on_success` | Processes rows, emits to `on_success` |
+| `transform` | `plugin`, `on_success`, `on_error` for new transforms | Processes rows, emits to `on_success` |
 | `gate` | `condition`, `routes`, `on_error` | Uses `on_error` when evaluation fails, the route is unknown, or the result is neither a boolean nor text. |
-| `aggregation` | `plugin` | Batches rows until trigger fires |
+| `aggregation` | `plugin`, `on_error` for new aggregations | Batches rows until trigger fires |
 | `coalesce` | `branches`, `policy` | Waits according to `policy`, then merges correlated branch payloads according to `merge` |
 | `row_union` | `branches`, `on_success` | A plugin-free, fixed `require_all` N-to-N barrier that releases every original row unchanged in declared branch order |
 | `queue` | `id == input` | Declares a shared pass-through connection for multiple producers; omit plugin and routing fields, and use only an optional `options.description` |
@@ -478,7 +478,7 @@ Add or replace a pipeline output (sink).
 
 **Behaviour:** If a sink with the given name exists, it is replaced. A pipeline must have at least one sink.
 
-**File sink collision control:** For generated `csv` and `json` file sinks, set `options.mode` (`write` or `append`) and `options.collision_policy` explicitly. Use `fail_if_exists` when the requested filename must be free, `auto_increment` when repeated runs may create `name-1.ext`, or `append_or_create` with `mode: "append"`.
+**File sink collision control:** For generated `csv` and `json` file sinks, set `options.mode` (`write` or `append`) and `options.collision_policy` explicitly. Use `fail_if_exists` when the requested filename must be free, `auto_increment` when repeated runs may create `name-1.ext`, or `append_or_create` with `mode: "append"` (for `json`, use `format: "jsonl"`).
 
 Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
 
@@ -621,7 +621,7 @@ List uploaded/created files (blobs) in this session with metadata.
 |-----------|------|----------|-------------|
 | `offset` | integer | No | Number of newer files to skip; default 0 |
 
-**Returns:** Array of blob records with ID, filename, MIME type, size, and creation time. Up to 50 files per page, newest first. For longer lists, `Incomplete list:` in `post_call_hints` gives the next offset or marks the end. Use eligible ready files on other pages by ID.
+**Returns:** Array of blob records with ID, filename, MIME type, size, status, creator and creation modality. Up to 50 files per page, newest first. For longer lists, `Incomplete list:` in `post_call_hints` gives the next offset or marks the end. Use eligible ready files on other pages by ID.
 
 ---
 
@@ -1012,7 +1012,7 @@ Delete a saved session. Its event history stays.
 
 ## Tool Result Format
 
-Ordinary tools return a `ToolResult`. Argument refusals carry `error` and `error_code`. Advisor replies use `status`. Recovery ends the turn. For each model or MCP request, Composer
+The shared tools return a `ToolResult`. Standalone MCP session and export tools return their own responses. Argument refusals carry `error` and `error_code`. Advisor replies use `status`. Recovery ends the turn. For each model or MCP request, Composer
 delivers hints as strings only when the request offers all the tools each hint
 requires. The audit row receives the redaction manifest's projection.
 An `applied_component` echo uses authoring fields. Source entries appear under `source` or `sources`. The echo can omit a structured prompt review. Inspect the component or full state for review status.
@@ -1036,12 +1036,12 @@ twin all derive from, and this section is pinned to it by
   },
   "affected_nodes": ["classifier", "quality_gate"],
   "version": 3,
-  "applied_component": {"nodes": [{"id": "classifier", "node_type": "transform", "plugin": "llm_classifier", "input": "source"}]},
+  "applied_component": {"nodes": [{"id": "classifier", "node_type": "transform", "plugin": "llm", "input": "source"}]},
   "validation_delta": {"new_errors": [], "resolved_errors": [], "new_warnings": [], "resolved_warnings": []}
 }
 ```
 
-Standard result fields
+Standard fields:
 
 | Field | Description |
 |-------|-------------|
@@ -1089,10 +1089,10 @@ leave through `on_error`. Change the gate only if the request needs those rows.
 | Construct | Example |
 |-----------|---------|
 | Field access | `row['field']`, `row.get('field')` |
-| Built-in functions | `len()`, `abs()` |
-| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` |
+| Built-in functions | `len()`, `abs()`, `lower()`, `upper()`, `strip()`, `casefold()`, `starts_with()`, `word_count()`, `decimal_within()` |
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `is None`, `is not None` |
 | Boolean operators | `and`, `or`, `not` |
-| Arithmetic | `+`, `-`, `*`, `/`, `%` |
+| Arithmetic | `+`, `-`, `*`, `/`, `//`, `%` |
 | Membership | `in`, `not in` |
 | Literals | `True`, `False`, `None`, numbers, strings |
 | Ternary | `x if condition else y` |

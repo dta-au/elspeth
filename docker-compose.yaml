@@ -1,4 +1,5 @@
-# ELSPETH's base Compose file is CLI-first and uses local SQLite state.
+# ELSPETH's base Compose file is CLI-first. For a live run set landscape.url
+# to ${DATABASE_URL} in the pipeline settings to use the mounted SQLite state.
 #
 # Run CLI commands with an immutable release image, for example:
 #   IMAGE_TAG=sha-<full-commit> docker compose run --rm elspeth --version

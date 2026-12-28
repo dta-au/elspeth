@@ -11,7 +11,7 @@ transcript or audit-grade transcript access becomes non-zero.
 | `composer.audit.tool_row_integrity_violation_total` | Critical | A schema or writer invariant rejected an audit row, such as a duplicate tool-call id, invalid writer principal, or sequence collision. |
 | `composer.audit.audit_access_log_write_failed_total` | High | A request for audit-grade transcript rows could not be recorded in `audit_access_log`; the API must fail closed and return no transcript rows. |
 | `composer.audit.tool_row_persist_failed_during_unwind_total` | High | A plugin crashed and the best-effort failure-unwind audit write also failed. The plugin error remains primary, but audit evidence is incomplete. |
-| `composer.audit.audit_grade_view_total` | Informational | Count of successful audit-grade transcript reads, currently `GET /api/sessions/{id}/messages?include_tool_rows=true`. |
+| `composer.audit.audit_grade_view_total` | Informational | Count of recorded audit-grade view requests, before the transcript is fetched, e.g. `GET /api/sessions/{id}/messages?include_tool_rows=true`. |
 | `composer.tool_call_cap_exceeded_total` | Informational | The composer emitted more tool calls in one turn than the configured cap and the turn was rejected before tool execution. |
 
 The SLO for the two critical counters is zero. Treat any non-zero increment as
@@ -49,8 +49,8 @@ Adjust the database path for the deployment. For staging, inspect
 A user can only quote what the browser showed them. Two fields make that
 quotable value sufficient to find the server-side record:
 
-- The `X-Request-ID` response header, stamped on **every** response by
-  `RequestIdMiddleware`. This is the handle that always works.
+- The `X-Request-ID` response header stamped by `RequestIdMiddleware`.
+  A body-size rejection (HTTP 413) before that middleware has no request ID.
 - The `request_id` field in the error body. When set it is always equal to the
   header. A `null` value means no middleware stamped an id for that request —
   it does not happen in a normally-configured deployment, and it is the signal
@@ -76,8 +76,8 @@ error was rendered:
   failures (HTTP 422). The validation handler strips untrusted input before
   rendering the error list and adds the middleware-issued id separately.
 
-Only `HTTPException`s whose `detail` is a plain string carry no body
-`request_id`; use the `X-Request-ID` header for those responses.
+For `HTTPException`s with a plain string `detail`, use the `X-Request-ID`
+header because the body has no `request_id`.
 
 Search the structured server log for that id. The terminal-error events are:
 
@@ -85,7 +85,7 @@ Search the structured server log for that id. The terminal-error events are:
 |-------|-----------|---------|
 | `http_error_envelope` | app-level structured `HTTPException` handler | A dict-shaped HTTP error was returned. The event contains only the bounded middleware-issued `request_id` and status code; envelope fields are deliberately withheld. |
 | `http_validation_error_envelope` | app-level request-validation handler | A redacted request-body validation 422 was returned. The event contains only the bounded middleware-issued `request_id` and status code; validation details and input are deliberately withheld. |
-| `http_audit_integrity_error` | app-level `AuditIntegrityError` handler | A Tier-1 read-side verification refused to proceed. `message` carries the server-authored raise-site text, which is the only discriminator between the byte-identical 500 bodies. |
+| `http_audit_integrity_error` | app-level `AuditIntegrityError` handler | An audit integrity check failed. `message` carries the raise-site text and `failed_turn_present` indicates whether the error has failed-turn metadata. |
 | `run_recovery_record_damaged` | run recovery, at start-up and in its periodic pass | The stored record of the run named by `run_id` failed its integrity checks; only that run waits, and the server keeps serving. Another server on the same databases learns of the damage at its own next recovery pass. The record is the run's rows in the audit database and in the session database, where its start permit and its session's operation fence belong to it too. For an interrupted run, the recorded release (`runs.runtime_val_manifest_json`) and the latest checkpoint are checked as well. Repair the record: the next recovery pass then recovers the run without a restart. If it cannot be repaired and the damage is in the recorded release or in the latest checkpoint, end the run with `elspeth abandon <run_id> --settings <settings> --execute`: the run ends as `interrupted`, the next recovery pass closes it in the web application, and its session can start a new run. `elspeth abandon` refuses a run whose own row (`runs`) is damaged; repair that row first. Where a daily token limit is set, new chargeable work under that limit can be refused with `token_accounting_unavailable`; repairing the record ends this, and it ends at the latest with the UTC day. |
 | `run_recovery_candidate_failed` | run recovery, at start-up and in its periodic pass | Recovery of the run named by `run_id` failed with `error_type`, at the place in the program that `traceback_frames` ends with. The run is left as it is, the other runs are recovered and the server keeps serving. Each pass tries the run again; the failure is logged once for as long as it lasts, and `run_recovery_candidate_no_longer_fails` follows when it is over. A failure that stays needs a repair of the cause, such as a store that is away. |
 | `run_recovery_rows_without_an_id` | run recovery, at start-up and in its periodic pass | The session database holds `rows` run rows whose own run or session id is malformed. They belong to no run that could be named, so none of them is recovered, and every other run is. Logged when the number changes. Repair the ids. |
@@ -130,10 +130,11 @@ SELECT session_id, tool_call_id, COUNT(*) AS count
  GROUP BY session_id, tool_call_id
 HAVING COUNT(*) > 1;
 
--- Audit-grade transcript reads that were recorded.
-SELECT session_id, actor, route_name, created_at
+-- Audit-grade transcript requests that were recorded.
+SELECT session_id, requesting_principal, request_path, timestamp
   FROM audit_access_log
- ORDER BY created_at DESC
+ WHERE writer_principal = 'audit_grade_view'
+ ORDER BY timestamp DESC
  LIMIT 20;
 ```
 
@@ -155,10 +156,5 @@ SELECT session_id, actor, route_name, created_at
 
 ## Production-Deploy Follow-Ups
 
-This repository currently has telemetry documentation and runbooks, but no
-deployable Alertmanager/Grafana dashboard configuration under `config/` or
-`infra/` for this PR to patch. These legacy issue tracker tasks must be resolved before
-Phase 3 ships to production:
-
-- `elspeth-6e55a05547` — alert route for compose-loop Tier-1 audit failures.
-- `elspeth-2255661995` — dashboard visibility for compose-loop audit counters.
+Before production deployment, verify the alert route for compose-loop Tier-1
+audit failures and dashboard visibility for the compose-loop audit counters.

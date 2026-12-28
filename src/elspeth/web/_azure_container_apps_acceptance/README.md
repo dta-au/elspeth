@@ -1,7 +1,7 @@
 # Azure Container Apps acceptance package
 
-Two acceptance methodologies ship in 0.8.0 on one shared core. The AWS ECS
-harness (`_aws_ecs_acceptance/`, ~15,000 lines) is **thick Python**: it owns
+Two acceptance methodologies ship on one shared core. The AWS ECS
+harness (`_aws_ecs_acceptance/`) is **thick Python**: it owns
 the scenario engine, the control manifest, the gate ledger, HMAC approvals, the
 orphan sweep and the operator-telemetry round trip, because it was written
 before a second provider existed and Phase 6 runs on exactly those surfaces.

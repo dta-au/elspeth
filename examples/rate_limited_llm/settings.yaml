@@ -8,7 +8,8 @@
 # The rate_limit section caps API calls to 30 requests per minute.
 # Uses ChaosLLM so no real API key is needed.
 #
-# Prerequisites: Start ChaosLLM server first:
+# In the pipeline terminal, run `source examples/chaosllm_env.sh`.
+# In a separate terminal, start ChaosLLM first:
 #   chaosllm serve --port 8199 --preset=realistic --workers=1 --no-burst
 
 sources:

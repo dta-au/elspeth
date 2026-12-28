@@ -34,7 +34,9 @@ recovery points in the controlled deployment copy of the
 | Outputs and external stores | Deployment-owned | Include when they are authoritative or cannot be regenerated |
 
 Online backups of separate databases are individually consistent; they are not
-an atomic cross-store snapshot. Before a deployment recovery, stop all writers
+an atomic cross-store snapshot. Before taking a matched Web backup, resolve
+any interrupted session archives. Files in `<data_dir>/.archive_quarantine`
+are outside the blobs tree. Stop all writers before backup or restore
 and record the selected backup identifiers, timestamps, application revision,
 configuration revision and the intended recovery point for every member.
 
@@ -58,7 +60,7 @@ if target.get_backend_name() == "sqlite":
     print(f"landscape_db={Path(target.database).resolve()}")
 else:
     print(f"landscape_host={target.host} port={target.port} database={target.database}")
-print(f"payload_root={Path(settings.payload_store.base_path).resolve()}")
+print(f"payload_root={settings.payload_store.base_path.expanduser().resolve()}")
 PY
 ```
 
@@ -161,6 +163,8 @@ the backup directory.
 
 ## Payload And Managed-Blob Backup
 
+For PostgreSQL, run [the database backup](#postgresql-backup-and-restore-boundary)
+first. Use the same `BACKUP_DIR` for the archives.
 Archive the resolved roots, not hard-coded `data/` paths. Record a relative
 file manifest and archive digest for each root. The following function stores
 only the root basename, so restore can target any approved parent directory:
@@ -176,7 +180,7 @@ archive_tree() {
   name=$(basename -- "$root")
   if ! (
     set -o pipefail
-    cd "$root"
+    cd "$root" || exit 1
     find . -type f -print0 | sort -z | xargs -0 -r sha256sum
   ) >"$manifest"; then
     return 1
@@ -204,10 +208,14 @@ system.
 ## PostgreSQL Backup And Restore Boundary
 
 A Web deployment can have separate Landscape and Sessions PostgreSQL URLs.
-Dump both resolved URLs; `$ELSPETH_DATABASE_URL` is not a substitute for this
-two-database inventory:
+Set `LANDSCAPE_DATABASE_URL` and, for Web, `SESSION_DATABASE_URL` to the
+resolved connection details in libpq format (`postgresql://`, without a
+SQLAlchemy driver suffix). Use a new private backup directory:
 
 ```bash
+set -euo pipefail
+BACKUP_DIR=/backups/elspeth/20261001T020000Z
+mkdir -m 0700 "$BACKUP_DIR"
 pg_dump --format=custom --dbname="$LANDSCAPE_DATABASE_URL" --file="$BACKUP_DIR/landscape.dump"
 if [[ "$PROFILE" != cli ]]; then
   pg_dump --format=custom --dbname="$SESSION_DATABASE_URL" --file="$BACKUP_DIR/sessions.dump"
@@ -249,10 +257,10 @@ requires recovery and consult the deployment's recovery authority.
    preserve original ownership and modes. For SQLCipher, supply the approved
    passphrase privately and use SQLCipher-aware verification and installation.
 
-Prepare the selection from the verified backup copies. Set `BACKUP_DIR` to
-the directory containing the self-contained database files and the extracted
-`payloads` and `blobs` trees and export it to the interpreter. Use the same
-backup ID and digests on every retry.
+Export `BACKUP_DIR` containing the self-contained database files and the
+paths returned by `stage_tree` (`STAGED_PAYLOADS` and, for Web, `STAGED_BLOBS`)
+to the interpreter. On retry, stage fresh copies from the same backup and
+use the same backup ID and digests.
 
 ```python
 import os
@@ -266,9 +274,9 @@ passphrase = None
 base = Path(os.environ["BACKUP_DIR"])
 members = {
     "landscape": base / "landscape.db",
-    "payloads": base / "payloads",
+    "payloads": Path(os.environ["STAGED_PAYLOADS"]),
     "sessions": base / "sessions.db",
-    "blobs": base / "blobs",
+    "blobs": Path(os.environ["STAGED_BLOBS"]),
     "auth": base / "auth.db",
 }
 backup = BackupSet(
@@ -367,7 +375,9 @@ restore_sqlite() {
     fi
   done
 
-  staged="${target}.restore.$$"
+  if ! staged=$(mktemp "${target}.restore.XXXXXX"); then
+    return 1
+  fi
   if ! install -m 0600 -- "$backup" "$staged"; then
     return 1
   fi
@@ -393,6 +403,7 @@ restore_sqlite() {
 }
 
 # Unenrolled deployments only
+set -euo pipefail
 RECOVERY_ID=20261001T041500Z
 QUARANTINE="$DATA_DIR/recovery-quarantine/$RECOVERY_ID"
 restore_sqlite "$LANDSCAPE_DB" "$BACKUP_DIR/landscape.db" landscape "$QUARANTINE"
@@ -484,6 +495,7 @@ PY
   printf '%s\n' "$stage/$name"
 }
 
+set -euo pipefail
 STAGED_PAYLOADS=$(stage_tree "$BACKUP_DIR/payloads.tar.gz" "$BACKUP_DIR/payloads.manifest.sha256" "$PAYLOAD_ROOT")
 if [[ "$PROFILE" != cli ]]; then
   STAGED_BLOBS=$(stage_tree "$BACKUP_DIR/blobs.tar.gz" "$BACKUP_DIR/blobs.manifest.sha256" "$BLOB_ROOT")
@@ -499,7 +511,7 @@ unverified current files.
 
 ## Recovery Validation
 
-Keep writers stopped until every applicable check succeeds:
+Keep writers stopped through step 4 and user traffic off until all checks pass:
 
 1. Run native integrity and schema/version checks against Landscape, Sessions
    and `auth.db` where applicable.
@@ -516,15 +528,15 @@ Keep writers stopped until every applicable check succeeds:
    `FilesystemPayloadStore`; the AWS deployment's maintained equivalent is the
    `verify-payloads` acceptance command. Treat a missing required payload as
    recovery loss.
-5. Through an authorised session/service path, retrieve representative ready
+5. For Web, start the service without user traffic and check that `/api/ready`
+   returns HTTP 200. Through an authorised session/service path, retrieve ready
    managed blobs and prove their stored paths, sizes and content hashes agree
    with Sessions. ELSPETH does not currently ship a comprehensive offline
    all-blob verifier; record that limitation or supply a deployment-owned
    enumerating check before claiming complete blob validation.
 6. Test local authentication and administrative recovery when `auth.db` was
    restored.
-7. Start the service without user traffic, run `/api/ready`, then exercise a
-   representative authenticated workflow before reopening ingress.
+7. Exercise a representative authenticated workflow before reopening ingress.
 
 `/api/ready` proves database connectivity/schema and directory writability. It
 does not enumerate existing payloads or blobs, re-hash restored content, or

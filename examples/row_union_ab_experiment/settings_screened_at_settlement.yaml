@@ -4,12 +4,12 @@
 # the SOURCE already carries (`baseline_quality`), so the screen can move
 # ahead of the fork with zero semantic change. Here the screening predicate
 # is the computed `score` field — a value that exists only AFTER the control
-# branch's own transform runs, so it is genuinely unknowable before the fork.
+# branch's own transform runs, where it copies the baseline quality.
 # The screen therefore has to live INSIDE the bound region, downstream of
 # `tag_control`.
 #
-#   source ─(routed)─> [variant_fork] ─┬─ control_branch ─> tag_control ─> [quality_settle_screen] ─(pass)─┐
-#                                       │                                              └─(fail)─> discard   │
+#   source ─(routed)─> [variant_fork] ─┬─ control_branch ─> tag_control ─> [quality_settle_screen] ─(control_gated)─┐
+#                                       │                                              └─(false)─> discard   │
 #                                       └─ treatment_branch ─> tag_treatment ─────────────────────────────┤
 #                                                                                                ├─ [variant_union]
 #                                                        ─(experiment_in)─> [prompt_experiment] ─> output

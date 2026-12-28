@@ -52,7 +52,7 @@ def node_writer(
 
 
 def hold_routing_reason(store: RunPayloadStore, event: RoutingEvent) -> None:
-    """Hold a recorded decision's reason before a later step or a resumed leader reads it."""
+    """Verify the existing payload uses for a recorded decision's reason."""
     if event.reason_ref is None or event.reason_ref != event.reason_hash:
         raise AuditIntegrityError("Routing event has no exact durable reason")
     key = site_prefix(run_id=store.run_id, table="routing_events", durable_key=event.event_id)

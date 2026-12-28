@@ -41,10 +41,15 @@ ELSPETH uses YAML configuration files with environment variable expansion:
 
 ```yaml
 # Standard variable expansion
-database_url: ${DATABASE_URL}
+landscape:
+  url: ${DATABASE_URL}
 
+```
+
+```yaml
 # With default value
-database_url: ${DATABASE_URL:-sqlite:///./audit.db}
+landscape:
+  url: ${DATABASE_URL:-sqlite:///./audit.db}
 ```
 
 Configuration is loaded with this precedence (highest first):
@@ -172,17 +177,9 @@ Authorize every optional web plugin with its kind-qualified ID in
 available to CLI and batch runs but is hidden from every web discovery,
 authoring, import, validation, and execution surface.
 
-The allowlist *authorizes*; it does not *guarantee availability*. A small
-number of plugins are banned from the web authoring surface categorically —
-independent of `plugin_allowlist` — because their web-authored form would let
-an author redirect a server-held credential (see the
-[AWS S3 sink](#aws-s3-sink)'s source ban for a worked example). Allowlisting
-one of these does not enable it on the web: the entry still authorizes the
-plugin for CLI/batch runtime, but the web availability snapshot carries it
-as a *declined authorization* (`PluginUnavailableReason.WEB_SURFACE_PROHIBITED`),
-never as an offer. Deleting the allowlist entry to "clear" that decline
-only narrows the CLI/batch runtime authorization — it does not change web
-availability, which the categorical ban already controls.
+The allowlist *authorizes*; it does not *guarantee availability*. For example,
+the [AWS S3 source](#aws-s3-sink) also needs a usable operator profile.
+The web allowlist has no effect on CLI or batch runs.
 
 The required authorization set above is always authorized regardless of
 `plugin_allowlist`; the allowlist only adds optional plugins on top of it,
@@ -236,7 +233,7 @@ implementations, list every implementation exactly once in the desired order.
 available and covers every applicable path. `recommend` mode keeps the
 control advisory.
 
-An OpenRouter or Azure LLM profile must declare `credential_scope` and an
+An OpenRouter, Azure or gateway LLM profile must declare `credential_scope` and an
 operator-owned `credential_ref`. A server-scoped profile resolves only through
 the server store; a user-scoped profile resolves only through that principal's
 store. Web-authored pipeline state stores the opaque profile alias, not the
@@ -262,10 +259,9 @@ temperature directly. Use explicit sampling only for a deployment that
 supports it; deployment aliases do not identify model capabilities.
 
 **Omission and zero are different.** Leaving temperature out of a profile
-preserves ELSPETH's provider default: omitted for Azure, `0.0` for Bedrock,
-OpenRouter and gateway. To omit it from completion and runtime-preflight
-requests on any provider, set `temperature: null` explicitly (JSON profiles
-use `"temperature": null`). An explicit number, including zero, is sent
+omits it from completion and runtime-preflight requests on every provider,
+as does `temperature: null` (JSON profiles use `"temperature": null`).
+An explicit number, including zero, is sent
 unchanged in both paths; a provider rejection is a configuration error, not
 a reason to retry with a different sampling setting.
 
@@ -722,11 +718,8 @@ Omit `origin` for every other option, including `connection_string`.
 
 ### Authentication (Key Vault)
 
-Uses Azure DefaultAzureCredential, which tries (in order):
-1. Managed Identity (Azure VMs, App Service, AKS)
-2. Azure CLI (`az login`)
-3. Environment variables (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`)
-4. Visual Studio Code Azure extension
+Uses Azure DefaultAzureCredential. By default it tries environment credentials
+before workload identity, managed identity and developer tools such as Azure CLI.
 
 ### Examples
 
@@ -777,7 +770,7 @@ Per-source fields:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `plugin` | string | **Yes** | Plugin name: `csv`, `json`, `text`, `aws_s3`, `azure_blob`, `dataverse`, `null` |
+| `plugin` | string | **Yes** | Plugin name: `csv`, `json`, `text`, `aws_s3`, `azure_blob`, `blob_rows`, `dataverse`, `llm`, `power_automate`, `"null"` |
 | `on_success` | string | **Yes** | Connection name for source output (transforms reference this via `input`) |
 | `options` | object | No | Plugin-specific configuration |
 
@@ -808,10 +801,13 @@ directing the operator to rewrite it as `sources: { <name>: { ... } }`.
 | `csv` | Load from CSV file |
 | `json` | Load from JSON file or JSONL |
 | `text` | Load one output row per text line into a configured column |
-| `aws_s3` | Load bounded CSV, JSON-array, or JSONL rows from one immutable S3 object (CLI and batch only — see [AWS S3 sink](#aws-s3-sink)) |
+| `aws_s3` | Load bounded CSV, JSON-array, or JSONL rows from one S3 object (see [web policy](#aws-s3-sink)) |
 | `azure_blob` | Load from Azure Blob Storage |
 | `dataverse` | Load from Microsoft Dataverse via OData v4 REST API |
-| `null` | Empty source (for testing) |
+| `blob_rows` | Emit one row per file with its payload reference and metadata |
+| `llm` | Generate data with an LLM |
+| `power_automate` | Read pages of rows from a [Power Automate flow](power-automate.md) |
+| `"null"` | Empty source for resume |
 
 ### CSV field and record limits
 
@@ -932,6 +928,7 @@ sources:
     on_success: inbound
     options:
       path: input/orders.csv
+      on_validation_failure: discard
       schema:
         mode: observed
   refunds:
@@ -939,6 +936,7 @@ sources:
     on_success: inbound
     options:
       path: input/refunds.csv
+      on_validation_failure: discard
       schema:
         mode: observed
 
@@ -970,7 +968,7 @@ schema:
     - "id: int"       # Field name and type
     - "name: str"
     - "amount: float"
-on_validation_failure: quarantine  # quarantine or discard
+on_validation_failure: quarantine  # sink name or discard
 ```
 
 | Schema Mode | Behavior |
@@ -1124,7 +1122,7 @@ sinks:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `plugin` | string | **Yes** | Plugin name: `csv`, `json`, `text`, `document`, `aws_s3`, `database`, `azure_blob`, `dataverse` |
+| `plugin` | string | **Yes** | Plugin name: `csv`, `json`, `text`, `document`, `aws_s3`, `database`, `azure_blob`, `dataverse`, `power_automate` |
 | `on_write_failure` | string | **Yes** | Handling of a row that the sink cannot write or that does not fit its schema: `discard` to drop with audit record, or a sink name to divert to a failsink |
 | `options` | object | No | Plugin-specific configuration |
 
@@ -1162,6 +1160,8 @@ objects. The audit export always needs its own path. One output can still receiv
 | `csv` | Write to CSV file |
 | `json` | Write to JSON file |
 | `text` | Write one configured string field per row as canonical LF-delimited text |
+| `document` | Write one string value as a whole document |
+| `power_automate` | Send selected fields to a [Power Automate flow](power-automate.md) |
 | `aws_s3` | Write one bounded cumulative CSV, JSON, or JSONL object to AWS S3 |
 | `database` | Write to PostgreSQL or, on the CLI, SQLite using a [supported database URL](#database-urls) |
 | `azure_blob` | Write to Azure Blob Storage |
@@ -1240,11 +1240,11 @@ is a mere allowlist question:
   `sink:aws_s3` to `plugin_allowlist` — it is not in the required core
   authorization set (see [Web Plugin Policy](#web-plugin-policy)), so an
   unallowlisted deployment simply does not offer it.
-- The **source** is prohibited outright and no allowlist entry enables it. An
-  `aws_s3` source reads with the server's AWS credential chain while `bucket`
-  and `key` are author-controlled, which would let an author read any object the
-  server can reach. Use an operator-controlled connector, an allowlisted
-  ingestion job, or the batch/CLI runtime for S3 reads.
+- The **source** needs `source:aws_s3` in `plugin_allowlist` and a usable
+  profile in `aws_s3_source_profiles`. Install the `aws` extra and set
+  `AWS_REGION` or `AWS_DEFAULT_REGION` (both must agree if set).
+  Select the `profile` and give a `key`
+  relative to its prefix.
 - `endpoint_url` is forbidden in web-authored options for **both** the source
   and the sink, because a custom storage endpoint redirects server-side requests
   to an author-chosen destination. Omit it and use operator-controlled AWS
@@ -1300,9 +1300,9 @@ earlier ones.
 |-------|------|----------|-------------|
 | `name` | string | **Yes** | Unique node identifier (human-readable, used in audit trail) |
 | `plugin` | string | **Yes** | Plugin name |
-| `input` | string | **Yes** | Connection name to receive data from (source `on_success` or another transform's `on_success`) |
+| `input` | string | **Yes** | Input connection published by an upstream step, source or queue |
 | `on_success` | string | **Yes** | Where successful rows go (sink name or connection name for downstream node) |
-| `on_error` | string | **Yes** | Sink name for rows that fail processing, or `discard` |
+| `on_error` | string | **Yes** | Sink name for rows that fail processing, `discard` or the join that closes this branch |
 | `options` | object | No | Plugin-specific configuration |
 | `options.required_input_fields` | list | No | Fields this transform requires in input (enables DAG validation) |
 
@@ -1312,7 +1312,11 @@ Transforms can declare which fields they require, enabling the DAG to catch miss
 
 ```yaml
 transforms:
-  - plugin: llm
+  - name: classify
+    plugin: llm
+    input: source_out
+    on_success: output
+    on_error: discard
     options:
       required_input_fields: [customer_id, message_text]
       # ... other options
@@ -1629,7 +1633,7 @@ transforms:
         mode: observed
 ```
 
-Single-query mode writes three row fields: the response itself
+Single-query mode writes three row fields plus any structured output fields: the response itself
 (`<response_field>`), plus `<response_field>_usage` (token counts) and
 `<response_field>_model` (the model that actually answered).
 
@@ -1784,6 +1788,10 @@ hosted server, which is why the web boundary pins `base_url` separately.
 | `azure_content_understanding` | Enrich rows with an Azure AI Content Understanding analyzer (documents, images, audio, video) |
 | `blob_fetch` | Fetch an operator-authorised remote document into the run payload store |
 | `blob_csv_expand` | Expand a payload-store CSV blob into output rows |
+| `blob_json_expand` | Emit one row per JSON record |
+| `blob_text_expand` | Emit one row per text line or chunk |
+| `line_explode` | Split a string field into one row per line |
+| `type_coerce` | Convert specified fields to declared types |
 | `passthrough` | Pass rows unchanged |
 | `field_mapper` | Rename, select, and drop fields (renaming only — it computes nothing) |
 | `value_transform` | Compute new or replacement field values from expressions |
@@ -1791,13 +1799,22 @@ hosted server, which is why the web boundary pins `base_url` separately.
 | `keyword_filter` | Filter rows by regex patterns |
 | `json_explode` | Expand list-valued fields to multiple rows |
 | `batch_stats` | Compute statistics over a batch, optionally one row per `group_by` value |
+| `batch_classifier_metrics` | Compute a confusion matrix and F-scores |
+| `batch_data_quality_report` | Report field quality counts and rates |
+| `batch_drift_compare` | Compare baseline and current distributions |
+| `batch_effect_size` | Compute effect sizes for variant comparisons |
+| `batch_experiment_compare` | Compare variant means |
+| `batch_outlier_annotator` | Annotate outliers using standard and robust z-scores |
+| `batch_paired_preference` | Compare paired variant scores |
+| `batch_threshold_summary` | Report threshold match counts and rates |
+| `batch_top_k` | Report the most frequent scalar values |
 | `batch_replicate` | Batch deaggregation; configure as an aggregation with `output_mode: transform` |
 | `batch_distribution_profile` | Numeric-only batch distribution statistics; use `batch_top_k` for categorical counts/frequencies |
 | `batch_rank` | Add each row's rank and percentile of a numeric field within its batch, keeping every row; supports `output_mode: passthrough` |
 | `batch_duplicate_annotator` | Annotate every exact duplicate participant across selected string fields in one finite complete source; requires EOF-only aggregation and supports `output_mode: passthrough` ([admission guide](../guides/ordered-llm-queries.md#checking-the-completed-result)) |
 | `report_assemble` | Assemble a batch of text rows into one report/text row with pagination metadata |
 | `web_scrape` | HTML content extraction with SSRF prevention |
-| `llm` | Unified LLM transform (azure/openrouter/bedrock providers, single/multi-query) |
+| `llm` | Unified LLM transform (azure/openrouter/bedrock/gateway providers, single/multi-query) |
 | `azure_content_safety` | Detect harmful content via Azure AI |
 | `azure_prompt_shield` | Detect prompt injection via Azure AI |
 | `aws_bedrock_content_safety` | Detect configured harmful-content categories through Bedrock Guardrails |
@@ -2113,10 +2130,11 @@ transform and the `llm` source) accepts exactly one explicit credential:
 | `aws_access_key_id`, `aws_secret_access_key` | A static IAM credential pair; required together. |
 | `aws_session_token` | Supply alongside the pair for temporary credentials. An explicit pair does not inherit `AWS_SESSION_TOKEN`. |
 
-Supply these as references, never literals: `${AWS_BEARER_TOKEN_BEDROCK}`
-expansion in batch/CLI settings, or a `{secret_ref: NAME}` marker in the web
-Composer (each destination must be authorised by
-`ELSPETH_WEB__SECRET_WIRING_ALLOWLIST`). Credential values are fingerprinted,
+Supply explicit credentials through environment references such as
+`${AWS_BEARER_TOKEN_BEDROCK}` in batch/CLI settings. In Web Composer select an
+operator profile. A profile can reference a Bedrock API key with
+`credential_scope` and `credential_ref`. An IAM pair requires explicit
+batch/CLI options. Credential values are fingerprinted,
 never stored, and never enter the recorded LLM call. A value beginning
 `os.environ/` is refused.
 
@@ -2647,7 +2665,7 @@ gates:
 | `input` | string | **Yes** | Connection name to receive data from |
 | `condition` | string | **Yes** | Expression to evaluate (see [Expression Syntax](#expression-syntax)) |
 | `routes` | object | **Yes** | Maps evaluation results to destinations |
-| `on_error` | string | **Yes** | Sink name or `discard` for a row the gate cannot route |
+| `on_error` | string | **Yes** | Sink name, `discard` or the join that closes this branch for a row the gate cannot route |
 | `fork_to` | list | No | Branch paths for fork operations |
 
 ### Route Destinations
@@ -2747,7 +2765,7 @@ aggregations:
       count: 100              # Fire after 100 rows
       timeout_seconds: 3600   # Or after 1 hour
     output_mode: transform
-    expected_output_count: 1  # Optional; omit when group_by can emit multiple rows
+    # Omit expected_output_count because group_by can emit multiple rows
     options:
       schema:
         mode: observed
@@ -3029,6 +3047,7 @@ landscape:
     format: json
     signing_mode: hmac_sha256
     authentication_policy: required
+    compartment_id: production
     signer_key_id: audit-export-2026-q3-v1
     signing_secret_ref: ELSPETH_AUDIT_EXPORT_SIGNING_KEY
     signer_rotation_policy: multi_version
@@ -3058,7 +3077,7 @@ for worker paths and startup recovery.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | bool | `true` | Enable audit trail recording |
+| `enabled` | bool | `true` | Audit recording is mandatory. `false` is refused |
 | `backend` | string | `sqlite` | Database backend: `sqlite`, `sqlcipher`, `postgresql` |
 | `encryption_key_env` | string | `ELSPETH_AUDIT_KEY` | Environment variable holding the SQLCipher passphrase (`backend: sqlcipher` only) |
 | `url` | string | `sqlite:///./data/audit.db` | [Database URL](#database-urls) matching the selected backend |
@@ -3660,6 +3679,7 @@ sources:
     on_success: classify_in
     options:
       path: data/prompts.csv
+      on_validation_failure: discard
       schema:
         mode: observed
 
@@ -3675,7 +3695,9 @@ transforms:
       deployment_name: gpt-4o
       endpoint: ${AZURE_OPENAI_ENDPOINT}
       api_key: ${AZURE_OPENAI_KEY}
-      template: "Classify: {{ row.text }}"
+      prompt_template: "Classify: {{ row.text }}"
+      required_input_fields: [text]
+      response_field: classification
       schema:
         mode: observed
 
@@ -3690,7 +3712,9 @@ transforms:
       deployment_name: gpt-4o
       endpoint: ${AZURE_OPENAI_ENDPOINT}
       api_key: ${AZURE_OPENAI_KEY}
-      template: "Summarize: {{ row.text }}"
+      prompt_template: "Summarize: {{ row.text }}"
+      required_input_fields: [text]
+      response_field: summary
       schema:
         mode: observed
 
@@ -3804,9 +3828,15 @@ transforms:
       deployment_name: gpt-4o
       endpoint: ${AZURE_OPENAI_ENDPOINT}
       api_key: ${AZURE_OPENAI_KEY}
+      schema: {mode: observed}
+      required_input_fields: [text]
       queries:
-        - template: "Classify: {{ row.text }}"
-        - template: "Summarize: {{ row.text }}"
+        - name: classify
+          input_fields: {text: text}
+          template: "Classify: {{ row.text }}"
+        - name: summarize
+          input_fields: {text: text}
+          template: "Summarize: {{ row.text }}"
       pool_size: 8                      # Concurrent queries per row
       max_dispatch_delay_ms: 5000       # Max AIMD backoff delay (ms)
       max_capacity_retry_seconds: 3600  # Give up after 1 hour of 429s
@@ -3853,7 +3883,7 @@ telemetry:
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable telemetry emission |
 | `granularity` | string | `lifecycle` | Event verbosity: `lifecycle`, `rows`, or `full` |
-| `backpressure_mode` | string | `block` | How to handle slow exporters: `block`, `drop`, or `slow` |
+| `backpressure_mode` | string | `block` | How to handle slow exporters: `block` or `drop`. The runtime refuses `slow` |
 | `fail_on_total_exporter_failure` | bool | `true` | Crash run if all exporters fail repeatedly |
 | `exporters` | list | `[]` | Exporter configurations |
 
@@ -3874,6 +3904,11 @@ telemetry:
   granularity: lifecycle
   exporters:
     - name: datadog
+      options:
+        service_name: elspeth
+        env: production
+        agent_host: localhost
+        agent_port: 8126
 
 # Development: see row-by-row progress
 telemetry:
@@ -3898,11 +3933,11 @@ telemetry:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Block pipeline when exporters can't keep up | Complete telemetry, may slow pipeline |
-| `drop` | Drop events when buffer is full | No pipeline impact, lossy telemetry |
-| `slow` | Adaptive rate limiting | (Not yet implemented) |
+| `block` | Wait up to 30 seconds for queue space | Drop the incoming event on timeout |
+| `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
+| `slow` | Reserved | Refused at runtime |
 
-**Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
+**Recommendation:** Use `block` for debugging sessions (wait for queue space), `drop` for production (no pipeline impact).
 
 ### Exporter Configuration
 
@@ -3945,16 +3980,17 @@ spaces.
 ```yaml
 options:
   connection_string: ${APPLICATIONINSIGHTS_CONNECTION_STRING}  # required
+  service_name: elspeth                                        # required
   batch_size: 100                                              # optional
 ```
 
 **Datadog**
 ```yaml
 options:
-  service_name: "elspeth"         # optional
-  env: "production"               # optional
-  agent_host: "localhost"         # optional
-  agent_port: 8126                # optional
+  service_name: "elspeth"         # required
+  env: "production"               # required
+  agent_host: "localhost"         # required
+  agent_port: 8126                # required
   version: "1.0.0"                # optional
 ```
 
@@ -4039,12 +4075,14 @@ retry:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_attempts` | int | `3` | Maximum retry attempts |
+| `max_attempts` | int | `3` | Maximum attempts including the first call |
 | `initial_delay_seconds` | float | `1.0` | Initial backoff delay |
 | `max_delay_seconds` | float | `60.0` | Maximum backoff delay |
 | `exponential_base` | float | `2.0` | Exponential backoff base |
 
-Delay calculation: `min(initial_delay * base^attempt, max_delay)`
+Backoff is `min(initial_delay_seconds * exponential_base^n + jitter, max_delay_seconds)`.
+The first backoff uses `n = 0`. Jitter is uniform between 0 and 1 second.
+A malformed generation retries without backoff and does not advance `n`.
 
 A follower started with `elspeth join` applies these settings too. Admission
 requires the follower's settings to hash equal to the run's, so a transient
@@ -4127,12 +4165,12 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 ## Environment Variables
 
-See the [Environment Variables Reference](environment-variables.md) for the complete list of supported environment variables, including:
+See the [Environment Variables Reference](environment-variables.md) for commonly used environment variables, including:
 
-- **Security variables:** `ELSPETH_FINGERPRINT_KEY`, `ELSPETH_SIGNING_KEY`
+- **Security variables:** `ELSPETH_FINGERPRINT_KEY` and the variable named by `landscape.export.signing_secret_ref`
 - **LLM provider keys:** `OPENROUTER_API_KEY`, `AZURE_OPENAI_API_KEY`
 - **Azure service credentials:** Content Safety, Prompt Shield, Blob Storage
-- **Telemetry credentials:** `OTEL_TOKEN`, `APPLICATIONINSIGHTS_CONNECTION_STRING`, `DD_API_KEY`
+- **Telemetry credentials:** `OTEL_TOKEN`, `APPLICATIONINSIGHTS_CONNECTION_STRING`
 - **Secret field detection patterns**
 
 Configuration is loaded with this precedence (highest first):
@@ -4161,14 +4199,14 @@ by the same grammar, so everything below applies to them too.
 |-----------|---------|
 | Field access | `row['field']`, `row.get('field')` |
 | Built-in functions | `len()`, `abs()`, `lower()`, `upper()`, `strip()`, `casefold()`, `starts_with()`, `word_count()`, `decimal_within()` |
-| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=` |
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `is None`, `is not None` |
 | Boolean operators | `and`, `or`, `not` |
-| Arithmetic | `+`, `-`, `*`, `/`, `%` |
+| Arithmetic | `+`, `-`, `*`, `/`, `//`, `%` |
 | Membership | `in`, `not in` |
 | Literals | `True`, `False`, `None`, numbers, strings |
 | Ternary | `x if condition else y` |
 
-**`row.get()` does not accept default values.** `row.get('field')` returns `None` if the key is missing. `row.get('field', 'fallback')` is **forbidden** — default values fabricate data the source never provided. Use `row.get('field') is not None` to test for field presence.
+**`row.get()` does not accept default values.** `row.get('field')` returns `None` if the key is missing. `row.get('field', 'fallback')` is **forbidden** — default values fabricate data the source never provided. Use `row.get('field') is not None` to test for a non-null value.
 
 `starts_with(value, prefix)` requires two strings and tests the exact,
 case-sensitive leading prefix, without trimming. An empty prefix matches.
@@ -4235,7 +4273,10 @@ sources:
     plugin: csv
     on_success: raw_data
     options:
+      path: data/transactions.csv
+      on_validation_failure: discard
       schema:
+        mode: flexible
         fields:
           - "amount: int"  # CSV strings are coerced to int at load time
 

@@ -7,13 +7,14 @@ single-axis `RowOutcome` model.
 
 ## Invariants
 
-1. Every token has exactly one completed outcome after terminal run completion.
-2. Non-terminal rows are limited to `(outcome IS NULL, path='buffered',
-   completed=0)`.
+1. Every token in a completed run has exactly one completed outcome.
+   In a non-resumable failed or interrupted run, an undecided token has one `abandoned` record instead.
+2. Non-terminal rows are limited to `outcome IS NULL`, `completed=0`
+   and `path` of `buffered` or `abandoned`.
 3. Completed rows use a legal `(outcome, path)` pair.
 4. Pair-specific required fields are present.
 5. Pair-specific forbidden fields are absent.
-6. Completed sink states and success outcomes with sinks agree.
+6. Every completed sink write has a sink outcome, including error, quarantine and failsink deliveries.
 7. Fork, expand, coalesce, and batch-consumed paths preserve parent/child or
    batch evidence.
 

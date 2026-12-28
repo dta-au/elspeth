@@ -87,9 +87,10 @@ the selected worktree with an explicit `PYTHONPATH` covering `src` and
    PostgreSQL Flexible Server; `data`, `data/blobs`, `payloads` on one NFS 4.1
    Azure Files share at `/mnt/elspeth`; SMB is not supported; no SQLite at
    replicas > 1. **Azure Files carries no database.**
-8. **The transport ceiling is bound below 240 s.** The ingress request
-   timeout is fixed; `ELSPETH_WEB__COMPOSER_TRANSPORT_IDLE_CEILING_SECONDS` is
-   a required parameter with no default and is the minimum across every hop.
+8. **The Bicep transport ceiling is 31–240 s.** The ingress request
+   timeout is fixed. Bicep requires `composerTransportIdleCeilingSeconds` and
+   sets `ELSPETH_WEB__COMPOSER_TRANSPORT_IDLE_CEILING_SECONDS` to the minimum
+   across every hop.
 9. **Never bake credentials into the image or the template.** Secrets are
    versioned Key Vault references. Only `doctor-schema-init` attaches the
    schema-owner identity and reads owner URLs from its dedicated vault. Web
@@ -165,8 +166,9 @@ reach a cached token), or a missing image.
 For a cold start the resolver also requires `APPLICATION_PARAMETERS` (flat
 Bicep parameter names to values) and `SECRET_VERSION_DIR` containing captured
 `<secret-name>.version` files. Use `application.example.json` as the editable
-operator input. Four mandatory Composer budgets must reach web and both
-doctors; `extraEnvironment` only reaches web. Choose nonlocal authentication,
+operator input. The four mandatory Composer budgets, prompt-token limit and
+transport ceiling must reach web and both doctors; `extraEnvironment` only
+reaches web. Choose nonlocal authentication,
 closed registration, quota defaults and the first administrator subject.
 Complete both Composer model roles, pipeline LLM profiles and versioned
 `extraSecrets` for every SSO/provider `secretRef`.

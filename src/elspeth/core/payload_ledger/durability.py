@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from threading import Lock
 
-from sqlalchemy import Connection, Engine, event, func, or_
+from sqlalchemy import Connection, Engine, event
 from sqlalchemy.engine import RootTransaction
 from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.exc import DBAPIError
@@ -50,19 +50,6 @@ class _CommitRoute(Enum):
 # column recognises Aurora PostgreSQL. Its version function counts only in
 # pg_catalog, where an ordinary role cannot create one. SQL cannot create a
 # setting without a dot in its name. Both forms return a value on every server.
-POSTGRES_DURABILITY_COLUMNS = (
-    func.pg_catalog.current_setting("fsync").label("fsync"),
-    func.pg_catalog.current_setting("full_page_writes").label("pages"),
-    func.pg_catalog.current_setting("synchronous_commit").label("sync"),
-    func.pg_catalog.current_setting("synchronous_standby_names").label("standbys"),
-    func.pg_catalog.pg_is_in_recovery().label("recovery"),
-    or_(
-        func.pg_catalog.to_regprocedure("pg_catalog.aurora_version()").is_not(None),
-        func.pg_catalog.current_setting("apg_enable_batch_mode_function_execution", True).is_not(None),
-    ).label("aurora"),
-)
-# The same columns as one fixed statement, for a raw cursor and a session of its
-# own. A test compiles the columns and requires exactly this text.
 POSTGRES_DURABILITY_SQL = (
     "SELECT pg_catalog.current_setting('fsync') AS fsync, pg_catalog.current_setting('full_page_writes') AS pages, "
     "pg_catalog.current_setting('synchronous_commit') AS sync, "

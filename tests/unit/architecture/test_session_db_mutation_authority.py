@@ -5063,7 +5063,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         # The URL and filename are checked before opening. The engine is disposed after the single SELECT.
-        fingerprint="42da23b74236977c",
+        fingerprint="5b31c518c8d7f5b5",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -7030,7 +7030,7 @@ _DECLARED_NON_SESSION_PACKAGES = (
     "src/elspeth/core/retention/",
 )
 _SESSION_SHAPED_IMPORT_ROOT = "elspeth.web"
-_DURABILITY_SHA256 = "e2ce72f34fff24627648b1f92ac547a13d0bb7d150a29bd3385be06d4ca82cd9"
+_DURABILITY_SHA256 = "9b14bc8c6dd1f432a52149f77b63839f66cb6d17de35ce620f4599ad43e5530b"
 _REPLAY_STORE_SHA256 = "1a4911f17e6a88871b92c055e11a078f5f63028b2b8945810dc16dfc283d5482"
 # Exact read transfers whose receivers are reached through the run store or
 # a confirmation reader. A change to the opening expression, enclosing code
@@ -7052,7 +7052,7 @@ _PAYLOAD_READ_TRANSFERS = {
     ),
     ("src/elspeth/core/landscape/execution/node_payloads.py", "hold_routing_reason"): (
         "settle_on(conn, store, {key: facts}, prior=True)",
-        "47f6e2a7bcd739709e5eb61e6b29be468de23b4e35b361d5d62ad6d799ee0354",
+        "084e017a3ca0aaa75c2e0edd4e45663d95314889e1d70198d86c03394948afa0",
     ),
     ("src/elspeth/core/landscape/execution/result_payloads.py", "hold_sink_member"): (
         "require_sink_members_on(conn, run_id=store.run_id, effect_id=member.effect_id)",
@@ -12245,7 +12245,7 @@ class _CallerSideProof:
                 and _symbol(call) == "RunPayloadStore._check.check_on"
                 and ast.unparse(call) == "source_is_current_on(conn, self._ledger, *source)"
                 and hashlib.sha256(stable_ast_dump(caller.tree).encode()).hexdigest()
-                == "aaa043f6bd50b49e559245f68c62c905b8a19afd40b197c6802baadb0ca1e9da"
+                == "55ec8cf539902d62cc96d910d6d53d55a691aad47bdf1604769c9fde73ecdaf4"
                 and not definition.args.posonlyargs
                 and definition.args.args
                 and definition.args.args[0].arg == parameter

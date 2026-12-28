@@ -18,7 +18,7 @@ Use this sheet when:
 - A system has rule firings, governor verdicts, scheduler dispatches, eligibility determinations, gate checks, automated approvals, policy evaluations, or workflow transitions that someone might later be asked to justify.
 - The team is reaching for "we'll just add a log line" and you need a richer artifact.
 - The system already has logging but cannot answer "why did it decide X for input Y on date Z?"
-- You are starting `axiom-audit-pipelines` and need to emit `00-scope-and-decisions.md` and `01-decision-log-schema.md`.
+- You are starting `using-audit-pipelines` and need to emit `00-scope-and-decisions.md` and `01-decision-log-schema.md`.
 
 ## Core Principle
 
@@ -75,7 +75,7 @@ A pipeline can use different patterns for different decision types — a content
 
 ## Mandatory Fields
 
-Every entry MUST carry these fields. They are non-negotiable; missing fields fail Check 2 of the consistency gate.
+Every entry MUST carry these fields.
 
 | Field | Type | Purpose |
 |-------|------|---------|
@@ -175,7 +175,7 @@ When you bump `entry_version`, write a migration note in `01-decision-log-schema
 
 ## Scope Tier Classification
 
-Run this classification at the end of `decision-log-architecture` and record in `00-scope-and-decisions.md`. The result drives the consistency-gate's required-artifact set.
+Run this classification at the end of `decision-log-architecture` and record in `00-scope-and-decisions.md`.
 
 | Tier | Characteristics |
 |------|-----------------|

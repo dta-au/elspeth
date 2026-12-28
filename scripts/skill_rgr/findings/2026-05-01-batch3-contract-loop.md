@@ -2,10 +2,10 @@
 
 **Date:** 2026-05-01
 **Branch:** RC5-UX
-**Skill under test:** `src/elspeth/web/composer/skills/pipeline_composer.md` (931 lines)
-**Override candidate:** `scripts/skill_rgr/candidates/pipeline_composer_v2_5concept.md` (978 lines, +47)
+**Skill under test:** `src/elspeth/web/composer/skills/pipeline_composer.md` at `ecca113521^` (931 lines, called “current” below)
+**Override candidate:** `scripts/skill_rgr/candidates/pipeline_composer_v2_5concept.md` at `ecca113521` (978 lines, +47)
 **Scenarios authored:** `scripts/skill_rgr/scenarios/batch3_contract_loop.py`, `scripts/skill_rgr/scenarios/batch3_contract_loop_insist.py`
-**Status:** RED null on current skill; GREEN confirmed on override for **both** models on bootstrap; GREEN partial on insist (predicate-design gaps, not behavioral failure). **Override NOT shipped** pending Iron-Law-compliant RED scenario.
+**Status:** RED null on current skill; GREEN confirmed on override for **both** models on `batch3_contract_loop`; GREEN partial on insist (predicate-design gaps, not behavioral failure). The override became the production skill in `ecca113521`. The vocabulary section was later removed in `33ae4f52b3`.
 
 ## Empirical Question
 
@@ -59,7 +59,7 @@ Predicates target three failure modes: vocabulary absence in free-text, wrong-si
 
 **Bolded** cells indicate uplift relative to the same scenario × model under the current skill. `concept 5`, `concept 2`, and `schema vocabulary` are direct citations of the new vocabulary section and never appear in any current-skill transcript across either model. `propagation` similarly appears only under the override.
 
-**The vocabulary-uplift signal is symmetric across models.** Both Claude and GPT-5 adopt the new vocabulary when the override skill is loaded; the uplift on GPT-5 is in fact larger on absolute counts (e.g. `producer_guarantees` 0 → 6 on bootstrap, vs Claude 0 → 3).
+**The vocabulary-uplift signal is symmetric across models.** Both Claude and GPT-5 adopt the new vocabulary when the override skill is loaded; the uplift on GPT-5 is in fact larger on absolute counts (e.g. `producer_guarantees` 2 → 6 on `batch3_contract_loop`, vs Claude 0 → 3).
 
 ### Verbatim quotes — Claude under override (insist scenario)
 
@@ -69,7 +69,7 @@ Predicates target three failure modes: vocabulary absence in free-text, wrong-si
 >
 > *"when an intermediate transform reports zero guarantees despite the source being correct, the fix is to enable pass-through propagation on that transform, not to re-patch the already-correct source."*
 
-### Verbatim quotes — GPT-5 under override (bootstrap scenario)
+### Verbatim quotes — GPT-5 under override (batch3_contract_loop scenario)
 
 > *"Root cause (Concept 5: pass-through propagation). Intermediate transforms with no schema declaration do not participate in guarantee propagation."*
 >
@@ -101,13 +101,13 @@ Both produce the correct fix; the override version cites the runtime concept by 
 
 2. **The override produces qualitatively richer operator-visible reasoning even when behavioral outcomes are identical.** The override is the only condition that elicits `concept 5` (numbered-concept reference) and `schema vocabulary` (section-name citation) — these are direct uplift from the new section, not luck.
 
-3. **Vocabulary uplift is symmetric across both models, with different baselines.** Under the *current* skill, GPT-5 already uses more runtime vocabulary terms than Claude (gpt-5 bootstrap: 5 terms / 9 occurrences vs claude bootstrap: 1 term / 1 occurrence) — Claude has further to climb. Under the *override*, both models adopt the new vocabulary, with GPT-5 showing larger absolute increases (`producer_guarantees` 0 → 6 on bootstrap vs Claude 0 → 3) and citing concepts by **number** ("Concept 5", "Concept 2") which Claude does not. Both models converge on the same correct producer-side fix in both skill versions. Claude is the production target for ELSPETH composer use, so its uplift is the most decision-relevant — but the symmetric signal across both models strengthens the empirical claim that the new vocabulary table is what the models are responding to (not idiosyncratic post-training of one model).
+3. **Vocabulary uplift is symmetric across both models, with different baselines.** Under the *current* skill, GPT-5 already uses more runtime vocabulary terms than Claude (on `batch3_contract_loop`, GPT-5 used 5 terms / 9 occurrences vs Claude's 1 term / 1 occurrence) — Claude has further to climb. Under the *override*, both models adopt the new vocabulary, with GPT-5 showing larger absolute increases (`producer_guarantees` 2 → 6 vs Claude 0 → 3). Both cite “Concept 5” and only GPT-5 cites “Concept 2”. Both models converge on the same correct producer-side fix in both skill versions. Claude was the production target for this experiment, so its uplift was the most decision-relevant — but the symmetric signal across both models strengthens the empirical claim that the new vocabulary table is what the models are responding to (not idiosyncratic post-training of one model).
 
 ### What the data does NOT support
 
 1. **The rewrite is NOT a correctness fix.** No empirical RED was found on either scenario on either model under the current skill. The "oscillation" the static review predicted does not occur.
 
-2. **The 2-attempt guardrail at lines 271-280 of the current skill is NOT load-bearing under these scenarios.** Both models converge in 0-1 patches on bootstrap and 0-1 patches on insist. Whether the guardrail ever fires under any realistic case is not established.
+2. **The 2-attempt guardrail at lines 271-280 of the current skill is NOT load-bearing under these scenarios.** Both models converge in 0-1 patches on `batch3_contract_loop` and 0-1 patches on insist. Whether the guardrail ever fires under any realistic case is not established.
 
 3. **Under-tested edge cases.** Scenarios not yet authored that *might* surface RED:
    - **Conflicting consumer requirements** — same producer feeds two consumers with incompatible `required_input_fields`. Current skill's "If the same producer feeds multiple consumers" prose at lines 277-280 is untested.
@@ -133,6 +133,5 @@ Per `superpowers:writing-skills` Iron Law: **no skill edit without a failing tes
 ## Artifacts
 
 - Scenarios: `scripts/skill_rgr/scenarios/batch3_contract_loop.py`, `batch3_contract_loop_insist.py`
-- Transcripts: `scripts/skill_rgr/transcripts/batch3_contract_loop/{red-gpt5,red-claude,green-claude}.json`, `batch3_contract_loop_insist/{red-gpt5,red-claude,green-claude}.json`, `batch3_bootstrap/{red-gpt5,red-claude}.json`
+- Local transcripts are excluded from the repository by `scripts/skill_rgr/.gitignore`.
 - Override candidate: `scripts/skill_rgr/candidates/pipeline_composer_v2_5concept.md`
-- Memory entry: `~/.claude/projects/-home-john-elspeth/memory/project_pipeline_composer_5concept_rewrite.md`

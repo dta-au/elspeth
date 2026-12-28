@@ -108,7 +108,7 @@ echo "=== multi_worker_showcase — self-verifying 4-worker swarm (200 outcomes)
 echo "    leader + $WORKERS follower(s) = $((WORKERS+1))-way pack"
 echo ""
 
-# --- Start ChaosLLM (errorworks bug: must use --workers 1) ---
+# --- Start ChaosLLM (single process for this example) ---
 if { true >"/dev/tcp/127.0.0.1/$CHAOS_PORT"; } 2>/dev/null; then
     echo "ERROR: port $CHAOS_PORT is already in use; refusing to attach to an unowned service." >&2
     exit 1

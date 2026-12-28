@@ -57,9 +57,8 @@ fails, fix the harness before debugging any other spec.
 
 ## What's stubbed (tracked test.skip)
 
-The remaining specs target the composer-correctness epic
-[`elspeth-e1ab67e55a`](../../../../../../) and its sub-issues. Five of them
-are gated with a describe-level `test.skip(true, "…tracked as <issue>")` —
+Five specs target the composer-correctness epic `elspeth-e1ab67e55a` and its
+sub-issues. They are gated with a describe-level `test.skip(true, "…tracked as <issue>")` —
 NOT `test.fixme`, which silently reports as passing; a tracked skip is
 CI-visible in the run summary — and detailed step-by-step bodies so a
 contributor can pick them up without re-deriving intent:
@@ -73,8 +72,8 @@ contributor can pick them up without re-deriving intent:
 | `compose-happy-path.spec.ts`      | through-UI proof; `elspeth-528bde62bb` | `elspeth-617e1ca703` LLM stub server                          |
 
 `llm-provider-schema.spec.ts` is different: its describe-level `test.fixme()`
-gate was already removed (per plan 16c Task 6 Step 3a) — most of its tests run
-on every CI pass, with a single per-test `test.skip(!hasStateSeed, "state-seed
+gate was already removed. Its catalogue test runs in CI. The second test has a
+per-test `test.skip(!hasStateSeed, "state-seed
 gap — see elspeth-dcf12c061b")` for the one path still needing the
 add-node-without-LLM affordance.
 
@@ -90,8 +89,8 @@ state.
 The remaining unblocker is a **JS-side LLM stub server**. The pytest suite uses the `ChaosLLM`
    fixture (under `tests/`) — a real HTTP server impersonating an LLM
    provider that returns scripted responses. Porting that to a JS shape
-   the Playwright `webServer` can dial via `ELSPETH_WEB__composer_model`
-   env override unblocks `compose-happy-path.spec.ts` and would also let
+   the Playwright `webServer` can dial through the Composer and advisor
+   endpoint settings unblocks `compose-happy-path.spec.ts` and would also let
    seeded specs drive through the LLM as a fallback.
 
 ## Selectors
@@ -105,13 +104,12 @@ selector can disambiguate.
 
 ## CI
 
-A `e2e-frontend` GitHub Actions job runs the suite on every PR with
-`continue-on-error: true` for the first 2 weeks (informational baseline).
-After ≥99% green pass-rate, flip the gate. See `.github/workflows/ci.yaml`
-and the follow-up issue created during Step 4 of the install plan.
+The `e2e-frontend` GitHub Actions job runs the suite in every full CI run,
+except for pull requests from forks. `CI Success` requires it. See
+`.github/workflows/ci.yaml`.
 
 ## Debugging a CI failure
 
-1. Download the `playwright-report/` artifact from the failed job.
+1. Download the `playwright-report` and `playwright-traces` artifacts from the failed job.
 2. Locally: `npx playwright show-trace path/to/trace.zip`.
 3. The trace replays the full DOM, network, and console — frame-by-frame.

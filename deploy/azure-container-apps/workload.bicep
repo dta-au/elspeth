@@ -1,7 +1,7 @@
 // ELSPETH on Azure Container Apps — workload (resource-group scope).
 //
-// One container app plus the manual Jobs, all on the same digest, the same
-// NFS mount. Schema init has a separate identity; the provisioner has none.
+// The app and manual Jobs share the NFS mount. The provisioner uses a
+// separate root image and has no identity. Schema init has its own identity.
 // Every secret is a versioned
 // Key Vault reference; nothing here carries a secret value.
 targetScope = 'resourceGroup'

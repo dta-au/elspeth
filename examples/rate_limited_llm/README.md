@@ -13,12 +13,14 @@ source ─(source_out)─> llm (30 req/min) ─┬─ results.json
 
 ## Prerequisites
 
-Start the ChaosLLM server:
+Set the fingerprint key in the pipeline terminal and start ChaosLLM in a separate terminal:
 
 ```bash
 export ELSPETH_FINGERPRINT_KEY="$(
   .venv/bin/python -c 'import secrets; print(secrets.token_hex(32))'
 )"
+
+# In the server terminal
 chaosllm serve --port 8199 --preset=realistic --workers=1 --no-burst
 ```
 
@@ -35,7 +37,7 @@ elspeth run --settings examples/rate_limited_llm/settings.yaml --execute
 ## Output
 
 - `output/results.json` — Enriched rows with sentiment analysis (JSONL)
-- `output/quarantined.json` — Rows that failed after all retries
+- `output/quarantined.json` — Rows with non-retryable errors or exhausted retries
 
 The realistic preset is stochastic. Row-level retry exhaustion produces a
 `PARTIAL` run and process exit 1 after error routing. `--no-burst` turns off
@@ -92,5 +94,5 @@ distinguish the wait from provider time.
 
 ## See Also
 
-- [`chaosllm_sentiment`](../chaosllm_sentiment/) — Same pipeline without rate limiting, for comparison
+- [`chaosllm_sentiment`](../chaosllm_sentiment/) — Sentiment pipeline with the default rate limit, for comparison
 - [`openrouter_sentiment`](../openrouter_sentiment/) — Real OpenRouter API (bring your own key)

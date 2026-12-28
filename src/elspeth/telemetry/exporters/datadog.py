@@ -35,10 +35,10 @@ class DatadogExporter:
     Each telemetry event is exported as a span with appropriate tags.
 
     Configuration options:
-        service_name: Service name for Datadog APM (default: "elspeth")
-        env: Environment tag (default: "production")
-        agent_host: Datadog agent hostname (default: "localhost")
-        agent_port: Datadog agent port (default: 8126)
+        service_name: Service name for Datadog APM (required)
+        env: Environment tag (required)
+        agent_host: Datadog agent hostname (required)
+        agent_port: Datadog agent port (required)
         version: Service version tag (optional)
 
     Example configuration:

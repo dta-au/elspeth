@@ -26,7 +26,7 @@ link. A recipient of such a link sees **Import a copy into my workspace**,
 which creates a new session of their own holding a copy of the graph and of
 every uploaded file it uses (see [Import-time](#import-time)). The shared
 session is never modified. Links created without that option stay view-only.
-The 0.8.21 candidate refuses links from earlier releases.
+ELSPETH 0.8.21 refuses links from earlier releases.
 
 ## Deployment requirements
 
@@ -79,7 +79,7 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 ## First-deploy operator action
 
 Since 0.8.1, shareable-review state is part of the broader web session
-database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=85`
+database contract. ELSPETH 0.8.21 expects `SESSION_SCHEMA_EPOCH=85`
 and `SQLITE_SCHEMA_EPOCH=57`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
@@ -103,7 +103,7 @@ Compatibility keys do not automatically evict old replicas.
 **Temporary deployment policy:** only fresh/new stores are supported until
 explicit revision; this policy has no fixed expiry. Preserve existing stores:
 do not delete, recreate, restamp, migrate or silently modify them to satisfy
-the candidate. A stale store or predecessor transition is a stop condition,
+the release. A stale store or predecessor transition is a stop condition,
 not permission to reset it. An approved historical compatibility receipt cannot
 override this policy.
 
@@ -307,12 +307,12 @@ even after the original grant expires. The owner receives no notification.
 
 ## YAML export audit
 
-Every call to `GET /api/sessions/{session_id}/state/yaml` records an
+Every successful call to `GET /api/sessions/{session_id}/state/yaml` records an
 `event_type='export_yaml'` row in `composer_completion_events_table`.
 The row carries the actor (user_id), the composition_state_id, and the
 timestamp. `payload_digest` and `expires_at` stay NULL — YAML export
-does not mint a token or write a blob; the audit row is the entire side
-effect.
+does not mint a token or write a blob. The completion counter is updated
+after the audit write commits.
 
 Two YAML exports of the same state produce two distinct audit rows
 (append-only audit table, no deduplication).
@@ -321,10 +321,8 @@ Two YAML exports of the same state produce two distinct audit rows
 
 ### A signing key has been leaked
 
-**Symptoms:** unauthorized share URLs appearing; an attacker has
-unauthenticated access (note: they still need an account on your
-deployment to call the inspect route — the token grants *which session*
-they can read, not *whether they can read at all*).
+**Symptoms:** unexpected share URLs appearing. The inspect route still
+requires a signed-in user and an active grant.
 
 **Procedure:**
 
@@ -380,16 +378,15 @@ with `openssl rand -base64 32` and replace.
 ### Service refuses to start with "shareable_link_signing_key string inputs must be base64-encoded"
 
 The configured value is a string that is not valid base64. String inputs
-are base64-decoded at the boundary — never utf-8-encoded — so a
-passphrase or a hex string is refused outright. Regenerate with
+are always decoded as base64, even if they look like hex. Regenerate with
 `openssl rand -base64 32` and replace.
 
 ### Service refuses to start with a `SESSION_SCHEMA_EPOCH` mismatch
 
-The sessions DB predates the running code. Stop the candidate deployment and
+The sessions DB predates the running code. Stop the deployment and
 preserve both stores. Under the temporary fresh-store-only policy, do not
 delete, recreate, restamp, migrate or silently modify either store to satisfy
-the candidate. Writable, read-only and inspection opens do not migrate any
+the release. Writable, read-only and inspection opens do not migrate any
 predecessor Landscape epoch. Do not roll older code over a database initialized
 by newer code. Diagnose the incompatibility with read-only inspection; a reset
 or predecessor transition is outside the current policy.
@@ -525,8 +522,8 @@ The user-facing entry points landed by Phase 6B:
 * **Shared inspect view** — `components/shared/SharedInspectView.tsx`.
   Mounted at app-root by a top-level branch in `App.tsx` when the URL
   hash matches `#/shared/{token}`. Renders read-only: pipeline
-  metadata, the six-row audit-readiness panel served verbatim from the
-  frozen blob, and the rendered YAML. The composer chat panel, run
+  metadata, the six-row audit-readiness panel with the secrets detail withheld from the
+  frozen snapshot, and the rendered YAML. The composer chat panel, run
   controls, and edit affordances are deliberately absent. On a link that
   allows import it shows the files that come with it and **Import a copy
   into my workspace**, which navigates to the new session on success and
@@ -537,8 +534,8 @@ The user-facing entry points landed by Phase 6B:
 * **Narrative results panel** —
   `components/composer/NarrativeResults.tsx`, conditionally rendered
   by `InlineRunResults` when `useNarrativeMode().narrativeMode` is
-  true. Surfaces the plugin-emitted `summary` field; the tabular
-  `RunOutputsPanel` remains visible alongside.
+  true. Surfaces the plugin-emitted `summary` field; otherwise `InlineRunResults`
+  renders the tabular `RunOutputsPanel`.
 
 The hash-router extension (`useSharedToken` + `useHashRouter` guards)
 ensures the shared-route URL is preserved across the entire shared-view

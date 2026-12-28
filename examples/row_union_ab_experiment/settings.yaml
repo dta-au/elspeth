@@ -23,8 +23,8 @@
 # cross-variant statistics (means, delta, lift, confidence interval).
 #
 # WHY NOT COALESCE? Coalesce is an N-to-1 FIELD merge: it would collapse the
-# two variants into one wide row (control_score + treatment_score as separate
-# columns), which the batch statistics plugins cannot consume — they need one
+# two variants into one row (both arms write score and prompt_variant),
+# which the comparison plugin cannot consume — it needs one
 # row per observation with a discriminator column. row_union preserves
 # cardinality instead of collapsing it.
 #

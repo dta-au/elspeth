@@ -693,7 +693,7 @@ class AggregationSettings(BaseModel):
 
     name: str = Field(description="Aggregation identifier (unique within pipeline)")
     plugin: str = Field(description="Plugin name to instantiate")
-    input: str = Field(description="Named input connection (must match an upstream on_success value)")
+    input: str = Field(description="Named input connection from an upstream producer")
     on_success: str | None = Field(
         default=None,
         description="Connection name or sink name for aggregation output",
@@ -811,7 +811,7 @@ class GateSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     name: str = Field(description="Gate identifier (unique within pipeline)")
-    input: str = Field(description="Named input connection (must match an upstream on_success value)")
+    input: str = Field(description="Named input connection from an upstream producer")
     condition: str = Field(description="Expression to evaluate (validated by ExpressionParser)")
     routes: dict[str, str] = Field(
         max_length=32,
@@ -1238,7 +1238,7 @@ class SourceSettings(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid"}
 
-    plugin: str = Field(description="Plugin name (csv_local, json, http_poll, etc.)")
+    plugin: str = Field(description="Plugin name (csv, json, text, etc.)")
     on_success: str = Field(
         ...,  # Required - no default
         description="Connection name or sink name for rows that pass source validation",
@@ -1537,7 +1537,7 @@ class TransformSettings(BaseModel):
 
     name: str = Field(description="Unique identifier for this transform (drives node IDs and audit records)")
     plugin: str = Field(description="Plugin name")
-    input: str = Field(description="Named input connection (must match an upstream on_success value)")
+    input: str = Field(description="Named input connection from an upstream producer")
     on_success: str = Field(
         description="Connection name or sink name for successfully processed rows",
     )
@@ -1591,7 +1591,7 @@ class SinkSettings(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
-    plugin: str = Field(description="Plugin name (csv, json, database, webhook, etc.)")
+    plugin: str = Field(description="Plugin name (csv, json, database, etc.)")
     options: dict[str, Any] = Field(
         repr=False,
         default_factory=dict,
@@ -1849,7 +1849,7 @@ class LandscapeSettings(BaseModel):
     )
     dump_to_jsonl_path: str | None = Field(
         default=None,
-        description="Optional path for JSONL change journal (default: derived from landscape.url)",
+        description="JSONL change journal path. SQLite derives it from landscape.url when omitted. PostgreSQL requires an explicit path.",
     )
     dump_to_jsonl_fail_on_error: bool = Field(
         default=False,
@@ -1996,7 +1996,7 @@ class RetrySettings(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid"}
 
-    max_attempts: int = Field(default=3, gt=0, description="Maximum retry attempts")
+    max_attempts: int = Field(default=3, gt=0, description="Maximum total attempts, including the first attempt")
     initial_delay_seconds: float = Field(default=1.0, ge=0.01, description="Initial backoff delay")
     max_delay_seconds: float = Field(default=60.0, ge=0.1, description="Maximum backoff delay")
     exponential_base: float = Field(default=2.0, gt=1.0, description="Exponential backoff base")
@@ -2104,7 +2104,7 @@ class TelemetrySettings(BaseModel):
     )
     fail_on_total_exporter_failure: bool = Field(
         default=True,
-        description="Fail the run if all exporters fail (when enabled)",
+        description="Raise an error on flush when consecutive total exporter failures reach max_consecutive_failures",
     )
     max_consecutive_failures: int = Field(
         default=10,
@@ -2173,7 +2173,7 @@ class ElspethSettings(BaseModel):
     transforms: list[TransformSettings] = Field(
         default_factory=list,
         max_length=500,
-        description="Ordered list of transforms/gates to apply",
+        description="Transform configurations. Connections determine execution order.",
     )
 
     # Optional - engine-level gates (config-driven routing)

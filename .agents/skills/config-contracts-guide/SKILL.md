@@ -42,13 +42,18 @@ class RuntimeRetryProtocol(Protocol):
 class RuntimeRetryConfig:
     """Implements RuntimeRetryProtocol."""
     max_attempts: int
+    base_delay: float
+    max_delay: float
+    jitter: float
     exponential_base: float
-    # ... other fields
 
     @classmethod
-    def from_settings(cls, settings: "RetrySettings") -> "RuntimeRetryConfig":
+    def from_settings(cls, settings: RetrySettingsProtocol) -> "RuntimeRetryConfig":
         return cls(
             max_attempts=settings.max_attempts,
+            base_delay=settings.initial_delay_seconds,
+            max_delay=settings.max_delay_seconds,
+            jitter=float(INTERNAL_DEFAULTS["retry"]["jitter"]),
             exponential_base=settings.exponential_base,  # Explicit mapping!
         )
 
@@ -114,7 +119,8 @@ operator-only step, load `judge-signature-workflow` and
 Run the rule with:
 
 ```bash
-env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check \
+ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
+  PYTHONPATH="$PWD/src:$PWD/elspeth-lints/src" .venv/bin/python -m elspeth_lints.core.cli check \
   --rules trust_tier.tier_model \
   --root src/elspeth
 ```

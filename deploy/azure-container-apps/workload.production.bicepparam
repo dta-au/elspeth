@@ -1,7 +1,7 @@
 // Production workload: one revision, session affinity on, N replicas.
 //   az deployment group create --resource-group <rg> --template-file workload.bicep \
 //     --parameters workload.production.bicepparam \
-//     --parameters image=<registry>/elspeth@sha256:<digest> revisionSuffix=<sha12>
+//     --parameters image=<registry>/elspeth@sha256:<digest> candidateSourceSha=<sha40> revisionSuffix=r<sha12>
 // Every secret URL is a VERSIONED Key Vault reference; replace the placeholders
 // with the outputs of environment.bicep and the versions you created.
 using 'workload.bicep'

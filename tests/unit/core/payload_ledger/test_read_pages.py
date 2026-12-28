@@ -105,11 +105,11 @@ class ReadPageCases:
         event.listen(ledger_db.engine, "before_cursor_execute", record)
         try:
             with record_statement_binds() as binds:
-                assert reader.disallowed_user_digests(keys) == frozenset()
+                assert reader._check(keys)[0] == frozenset()
                 pages = (count + 899) // 900
                 assert statements == ["registration"] * pages + ["supply"] * pages
                 statements.clear()
-                assert reader.disallowed_user_digests(keys) == frozenset()
+                assert reader._check(keys)[0] == frozenset()
                 assert statements == ["registration"] * pages
                 assert binds.executions > 0 and binds.max_binds <= 999
         finally:

@@ -177,7 +177,8 @@ def export_landscape(
             pipeline's sinks have already completed their lifecycle.
 
     Raises:
-        ValueError: If signing requested but ELSPETH_SIGNING_KEY not set,
+        ValueError: If signing is requested but the environment variable named
+                   by landscape.export.signing_secret_ref is missing or blank,
                    or if sink_factory raises for the configured sink name
     """
     try:

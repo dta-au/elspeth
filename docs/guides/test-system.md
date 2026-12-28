@@ -23,16 +23,16 @@ Default behavior:
 - `src` and `elspeth-lints/src` are on `pythonpath`.
 - Strict marker and strict config checks are enabled.
 - The default run excludes `slow`, `stress`, `performance`, `testcontainer`,
-  `live_provider`, and `timing_sensitive` tests. It is the selection CI's
-  `Test` job runs. A green `pytest tests/` does NOT cover `timing_sensitive`
-  tests; run `pytest tests/ -m timing_sensitive -n 0` serially, as the separate
-  required `timing-sensitive` CI job does.
+  `live_provider`, and `timing_sensitive` tests. CI splits this selection between the
+  `Test` shards and the separate Landscape long-run proofs. A green `pytest tests/` does NOT cover `timing_sensitive`
+  tests; run `pytest tests/ -m timing_sensitive -n 0` serially. The separate
+  `timing-sensitive` CI job also excludes the other five markers.
 - The `testcontainer` tests (real PostgreSQL 16 via testcontainers-python,
   Docker required) run in CI in their own required job,
   `Testcontainer (PostgreSQL contention proofs)` in
   `.github/workflows/ci.yaml`, as `pytest tests/ -m testcontainer -n 0`. The
-  selection is the whole tree, not only `tests/testcontainer/`: four
-  integration files under `tests/integration/web/` carry per-test
+  selection is the whole tree, not only `tests/testcontainer/`: modules
+  under `tests/integration/web/` also carry
   `testcontainer` marks. The run is serial because
   `tests/testcontainer/web/conftest.py` shares one TLS PostgreSQL container
   across the deployment-acceptance files and rejects xdist workers. Every
@@ -64,7 +64,7 @@ python -m pytest --collect-only -q
 Use the repository virtualenv for local checks:
 
 ```bash
-/srv/elspeth/.venv/bin/python -m pytest
+.venv/bin/python -m pytest
 ```
 
 ## Suite Layout

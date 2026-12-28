@@ -22,7 +22,7 @@
       "mcpServers": {
         "elspeth-landscape": {
           "command": "elspeth-mcp",
-          "args": ["--database", "sqlite:///./examples/my_pipeline/runs/audit.db"]
+          "args": ["--database", "sqlite:///examples/threshold_gate/runs/audit.db"]
         }
       }
     },
@@ -33,7 +33,7 @@
         "elspeth-landscape": {
           "command": "elspeth-mcp",
           "env": {
-            "ELSPETH_DATABASE_URL": "sqlite:///./examples/my_pipeline/runs/audit.db"
+            "ELSPETH_DATABASE_URL": "sqlite:///examples/threshold_gate/runs/audit.db"
           }
         }
       }
@@ -44,7 +44,7 @@
       "mcpServers": {
         "elspeth-landscape": {
           "command": "elspeth-mcp",
-          "args": ["--database", "postgresql://user:pass@localhost:5432/elspeth_audit"]
+          "args": ["--database", "postgresql://user@localhost:5432/elspeth_audit"]
         }
       }
     },
@@ -63,7 +63,7 @@
       "_description": "Explicit Python path (if not in PATH)",
       "mcpServers": {
         "elspeth-landscape": {
-          "command": "/home/user/elspeth/.venv/bin/elspeth-mcp",
+          "command": "/path/to/elspeth/.venv/bin/elspeth-mcp",
           "args": []
         }
       }

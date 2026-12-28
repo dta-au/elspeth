@@ -7,6 +7,10 @@ description: "Use when designing append-only storage at rest \u2014 write-once-v
 
 ## Overview
 
+These are storage design options. ELSPETH 0.8.21 keeps stored payload files.
+For a managed run, the ledger records `payload_missing` or `payload_damaged`
+in `run_coordination_events` once per run, file digest and kind.
+
 **The chain proves what bytes were written. Storage decides whether they stay written, who can read them, and what happens to them at rest. A perfect chain on a mutable, attacker-readable database is not an audit trail; it is a leak with extra steps.**
 
 This sheet specifies append-only storage models, encryption-at-rest, write-once-verify-many guarantees, the boundary between trail and registry, and the operational discipline (backup, restore, migration) that keeps storage from becoming the weak link. Retention policy, expiry, and right-to-be-forgotten are the next sheet (`retention-expiry-and-rtbf.md`); this sheet covers what stores the bytes and how.
