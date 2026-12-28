@@ -73,7 +73,7 @@ variables (`settings_from_env` in `src/elspeth/web/config.py`); an unknown
 | Secret | Purpose | How it is supplied | Notes |
 |---|---|---|---|
 | LLM provider keys | Planner, advisor and LLM transforms | CLI: `${VAR}` references in plugin options. Web: server secrets from the operator allowlist (default `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AZURE_API_KEY`) or per-user secrets | Bedrock can use the task role, the Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) or static IAM keys |
-| Cloud data and service keys | S3, Azure Blob, Dataverse, Azure AI Search, Content Safety, Document Intelligence, Content Understanding, Textract and similar | As above; web authors reach cloud targets through operator profiles ([02 § 4.2](02-data-flows-and-trust-boundaries.md#42-operator-profiles-for-web-authored-pipelines)) | Default server allowlist also names `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`; the AWS default credential chain needs none of them |
+| Cloud data and service keys | S3, Azure Blob, Dataverse, Azure AI Search, Content Safety, Document Intelligence, Content Understanding, Textract and similar | As above. Web authors use [operator profiles](02-data-flows-and-trust-boundaries.md#42-operator-profiles-for-web-authored-pipelines) where required. Azure Blob uses the wiring rules in § 2.3. | Default server allowlist also names `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`; the AWS default credential chain needs none of them |
 | Sink database credentials | `database` sink connection | DSN in the sink's `url` option, which is the one non-heuristic field allowed to carry a secret reference | Password fingerprinted in the stored configuration [EV-208] [EV-215] |
 | LLM gateway credentials | Inbound bearer and OAuth client for the optional gateway service | AWS bundle: `ELSPETH_LLM_GATEWAY_INBOUND_BEARER`, `ELSPETH_LLM_GATEWAY_OAUTH_CLIENT_ID`, `ELSPETH_LLM_GATEWAY_OAUTH_CLIENT_SECRET` | The gateway is out of scope unless deployed ([01 § 3](01-system-overview-and-boundary.md#3-product-components)) |
 | Azure identity for Key Vault | Lets the CLI read Key Vault | `DefaultAzureCredential` (managed identity, workload identity, Azure CLI login or service-principal environment) | No ELSPETH setting; the vault itself is restricted (§ 2.1) |
@@ -243,8 +243,12 @@ Further controls on this path:
   permitted `(secret, component type, plugin, option)` destination exactly.
   With no rules, no secret can be wired anywhere, and nothing the model
   writes can extend the list (`src/elspeth/web/secrets/wiring_policy.py`)
-  [EV-214]. Azure Blob SAS and service-principal rules name the exact HTTPS origin; managed-identity rules omit `secret` and name it.
-  Validation and launch enforce it, clients do not redirect, and the approval of a named secret binds its address. Give the server's AWS role only the S3 buckets it needs, because an author of an S3 output chooses the bucket.
+  [EV-214]. Azure Blob SAS and service-principal rules also name the exact
+  HTTPS origin. The user approves that address with the secret. Managed
+  identity rules name the origin and omit `secret`. Validation and launch
+  check the origin for these three methods and the client disables redirects.
+  Connection string rules omit `origin`. Give the server's AWS role only the
+  S3 buckets it needs, because an author of an S3 output chooses the bucket.
 - **Placement is checked.** A marker may sit only in a credential-bearing
   field. `is_secret_field` in `src/elspeth/core/secrets.py` recognises a
   closed set of exact names and suffixes, and the database sink additionally

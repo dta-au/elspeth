@@ -345,11 +345,12 @@ Controls:
 - `${VAR}` is refused in plugin options whose value reaches output, derived
   from plugin declarations.
 - Server secrets come only from the operator allowlist and never include
-  `ELSPETH_*` internal names; wiring a secret into an option is denied
-  unless the operator's wiring allowlist names that exact destination, for
-  Azure Blob with its exact origin; Azure Blob with managed identity needs
-  such a rule too; the user must acknowledge the exact wiring set immediately
-  before launch; the model sees secret names, never values
+  `ELSPETH_*` internal names. The operator's wiring allowlist must name each
+  exact destination. Azure Blob rules for SAS, service principals and
+  managed identity also require the storage account origin. Connection
+  string rules omit it. The user approves the exact set of secret references
+  and destinations immediately before launch. The model sees secret names,
+  never values
   ([07 § 2.3](07-secrets-and-key-management.md#23-secrets-used-by-web-authored-pipelines))
   [EV-211] [EV-214] [EV-215].
 - A finite, versioned detector refuses credential-named control fields,
