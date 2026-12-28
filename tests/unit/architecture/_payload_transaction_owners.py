@@ -58,19 +58,19 @@ _READERS = {
 }
 # Bind the connection owners, callbacks and both fresh and prior-image decisions.
 _SHAPES = {
-    _ADMIT: "76d154df75f374076ab138d6",
+    _ADMIT: "132f347db875cb959fd45f24",
     "grants.ShareGrants.create": "8f1a6d2072ca76440f532f2a",
     "grants.ShareGrants.close": "ef194e0e0281e4188ead1b2c",
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "84dd16fbf759856543927aa1",
-    "store.LedgerStore._authorize": "b3491ce93058ea03f963b5d3",
+    "store.LedgerStore._authorize": "db44133eb3fa2f532e6b1164",
     "store.LedgerStore._locked_worker_run": "b7ed084887d232026b14c2e9",
     "store.LedgerStore._current_query": "c325091b8483e2ceedc692bc",
     "store.LedgerStore.register": "bebd4b34eafaf9cb603cf911",
     "rejections._save_refusals": "bf8d2599fc1b038ae86f62e2",
     "store.LedgerStore.settle": "7e7924a1ba48f2a2c64511cf",
     "grants.ShareGrants._decide_import": "9207dc5149102f6440f33c41",
-    _USE: "b889a73c1072bda2125c06b4",
+    _USE: "ee0717d84c20ddaddaeedcdb",
     _SITE: "c16efcaf31c3aed1016f1ef6",
     _HEADER: "5ecf009def602693294fdc11",
     "inheritance._source_on": "aaae1666acf207cadf664327",

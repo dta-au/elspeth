@@ -13442,13 +13442,22 @@ def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> No
             "files.c.sha256.in_(page)",
         ),
     ):
-        [expected] = [site for site in baseline if site.symbol == symbol and site.table == table]
+        [writer] = [site for site in baseline if site.symbol == symbol and site.table == table]
+        expected = [writer]
+        if symbol == "SessionImportRepository.accept":
+            # accept opens its own transaction. Its connection fingerprint
+            # includes the whole method, including the manifest predicate.
+            [connection] = [site for site in baseline if site.symbol == symbol and site.operation == "write_connection"]
+            expected.append(connection)
         assert source.count(before) == 1
         mutant.write_text(source.replace(before, after))
         changed = scan_production_writers([mutant], anchor=tmp_path)
         unexpected, removed = inventory_drift(changed, baseline)
-        assert removed == [expected]
-        assert len(unexpected) == 1 and replace(unexpected[0], fingerprint=expected.fingerprint) == expected
+        assert removed == expected
+        assert len(unexpected) == len(expected)
+        for current, original in zip(unexpected, expected, strict=True):
+            assert current.fingerprint != original.fingerprint
+            assert replace(current, fingerprint=original.fingerprint) == original
 
 
 @pytest.mark.parametrize(

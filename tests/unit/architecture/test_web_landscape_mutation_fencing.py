@@ -896,7 +896,8 @@ _EXPECTED_DML_COUNT = 182
 # against the base tree: two moved, 269 remain, write set unchanged.
 # Admission records fresh inputs separately from both dialects' idempotent uses.
 # Inheritance, grants, import decisions and refusals replace the holder and purge writes.
-_EXPECTED_DML_INVENTORY_SHA256 = "4f9dfef6fc2adbc20df1d1972c4eca070a14d7475755da442b65382fbff19c8a"
+# The canonical postgresql_insert name changes only write_uses_on (0676472a5241b806 -> f85307d995f69a81).
+_EXPECTED_DML_INVENTORY_SHA256 = "074ed0a48c8b254dc08dc0df734d9d7133ca5116ca4bb74a54679845c04b032f"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -19831,10 +19832,10 @@ _PAYLOAD_CONTRACTS = {
 _FINALIZATION_PAYLOAD_MODULES = {
     **_PAYLOAD_CONTRACTS,
     # Header identity, prior-run membership and active writer authority.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "115ba400689f645873235de955bdc6f906ae4e37dd0b03677a496753e9b08608",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "4f8a2c8b1d2f68229c881ae045a939ad61dfe86a11ce1f578f19c02289ab60ed",
     f"{_PAYLOAD_LEDGER_PREFIX}inheritance.py": "04b7becd38f0e344dca2de104db79c8621a660975001c1acf8a8eaf59f4483f2",
-    f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "018cb4735f57c312e50705122a5e1a6e220cfe5a782605ca0b6a97a0aed29c9d",
-    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "f5b5bd2f77717ba3a045ef318a920f2b338a5ca15e630ae5fb1cc2c39590feac",
+    f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "b422dc5e78b8aacec406aa091694ab1e79adc304c4cd254ad8f5c2276ee73e4f",
+    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "2fb24f97bf9dc65c9e522acade90bf69b873a42f3daf90f8c9e3843f3cd97032",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
 
@@ -21463,12 +21464,16 @@ def test_finalization_binds_admission_membership_and_writer(finalization_source_
         ("admission", "web_run=web,", "web_run=False,"),
         ("admission", "write_uses_on(conn, facts, new_run=True)", "write_uses_on(other, facts, new_run=True)"),
         ("admission", "new_run=True", "new_run=False"),
+        ("admission", "runs.c.run_id == admission.source_run_id", "runs.c.run_id == run_id"),
+        ("admission", ".with_for_update(read=True, key_share=True)", ""),
         ("admission", "_source_on(conn, admission.binding, admission.source_run_id)", "pass"),
         ("inheritance", "conn.scalar(mode) != PayloadRunMode.RUNNABLE", "False"),
         ("inheritance", "u.owner_id == parent", "True"),
         ("inheritance", "missing = source.except_(copied)", "missing = copied.except_(source)"),
         ("uses", "options[WRITE_INTENT_OPTION] is not True", "False"),
         ("uses", "if written != wanted:", "if False:"),
+        ("uses", "stmt = postgresql_insert(uses)", "stmt = postgresql_insert(other)"),
+        ("store", ".where(r.run_id == owner).with_for_update(key_share=True)", ".where(r.run_id == owner)"),
         ("store", "self._locked_worker_run().scalar_subquery() if token is not None", "self.authority.run_id if token is not None"),
         ("store", "live = live.where(r.run_id == self._locked_worker_run().scalar_subquery())", "pass"),
         ("store", ".correlate(None)\n            .with_for_update()", ".correlate(None)"),
