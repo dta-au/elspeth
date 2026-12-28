@@ -937,6 +937,16 @@ reasons:
     reason: >-
       Both observed provider replies and current messages enter here. Only exact text
       or null can be recorded as visible event content.
+  - file: src/elspeth/web/composer/provider_errors.py
+    context: _response_reason
+    position: param:response
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Reads the response held by a caught provider exception, which third-party code
+      can set to anything. Only an httpx.Response with a buffered body of at most
+      65,536 bytes is parsed, and only an owned _ReasonObservation is returned.
   - file: src/elspeth/web/composer/provider_gateway.py
     context: ProviderGateway._call_text_llm
     position: param:messages
