@@ -9,12 +9,13 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from sqlalchemy import Connection, String, column, select, tuple_, union_all, values
+from sqlalchemy import Connection, String, column, select, union_all, values
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyFailure, DependencyManifest, DependencyRejection
+from elspeth.core.index_use import rows_in
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.database import WRITE_INTENT_OPTION
 from elspeth.core.landscape.schema import payload_uses_table as uses
@@ -41,7 +42,7 @@ def recorded_on(conn: Connection, wanted: Collection[PayloadUse]) -> set[Payload
     return {
         PayloadUse(*row)
         for page in bind_budget_chunks(sorted(wanted), binds_per_item=len(PayloadUse._fields))
-        for row in conn.execute(select(uses).where(tuple_(*uses.c).in_(page)))
+        for row in conn.execute(select(uses).where(rows_in(tuple(uses.c), page)))
     }
 
 
