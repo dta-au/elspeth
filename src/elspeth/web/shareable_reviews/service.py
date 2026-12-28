@@ -270,8 +270,8 @@ class _ParsedBlob(TypedDict):
     pipeline_metadata: Any  # handed raw to the constructor of SharedInspectResponse, which checks it
     composition_snapshot: JsonValue
     audit_readiness: JsonValue
-    # Not checked in ``parse_snapshot``; ``require_issue`` compares it with
-    # the recorded grant.
+    # Not checked in ``parse_snapshot``; ``require_issue`` compares it with the
+    # signed-in owner, or with the creator named in the signed token.
     created_by_user_id: str
     created_by_username: str
     compartment_id: str | None
