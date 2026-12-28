@@ -91,6 +91,7 @@ def _required_textract_policy(tmp_path: Path) -> tuple[PolicyCatalogView, Plugin
             "transform:aws_textract_document_analysis",
             "transform:aws_bedrock_prompt_shield",
             "transform:aws_bedrock_content_safety",
+            "transform:value_transform",
         ),
         plugin_preferences={
             PluginCapability.PROMPT_SHIELD: ("transform:aws_bedrock_prompt_shield",),
@@ -511,6 +512,57 @@ async def test_adding_an_llm_step_without_its_controls_is_refused_at_propose(
     )
     result = await _compose(harness, view, before, "splice_transform", arguments, expect_refusal=True)
     await _assert_outcome(harness, before, result, mode, "new-gap", "splice_transform", arguments, {node.id for node in before.nodes})
+
+
+@pytest.mark.asyncio
+async def test_set_pipeline_refuses_an_uncovered_copy_before_start(tmp_path: Path) -> None:
+    harness = _harness(tmp_path)
+    view, snapshot = _required_textract_policy(tmp_path)
+    _, args = await _fixture_graph(harness, view, snapshot, tmp_path)
+    drafted = _with_authored_controls(args, llm_id="summarise_document")
+    llm = next(node for node in drafted["nodes"] if node["id"] == "summarise_document")
+    control = next(node for node in drafted["nodes"] if node["id"] == "screen_response")
+    llm["on_success"] = "rewrite_in"
+    rewrite = {
+        "id": "shorten_summary",
+        "node_type": "transform",
+        "plugin": "value_transform",
+        "input": "rewrite_in",
+        "on_success": control["input"],
+        "on_error": "discard",
+        "options": {
+            "schema": {"mode": "observed"},
+            "operations": [
+                {"target": "full_summary", "expression": "row['summary']"},
+                {"target": "summary", "expression": "'long' if 'REST' in row['summary'] else 'short'"},
+            ],
+        },
+    }
+    drafted["nodes"].insert(drafted["nodes"].index(control), rewrite)
+    before = _incremental_base_state(tmp_path)
+    await harness.sessions.update_composer_preferences(
+        UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
+    )
+
+    result, llm = await _compose_seen_by_model(harness, view, before, "set_pipeline", drafted)
+
+    # The stored copy shortens the text. The model has to receive the field name.
+    (tool_message,) = [m for m in llm.message_snapshots[1] if m["role"] == "tool" and m["tool_call_id"] == "call_control_admission"]
+    message = json.loads(tool_message["content"])["validation"]["errors"][0]["message"]
+    assert "full_summary" in message
+    assert "Use fields: 'all' there" in message
+    assert "Add each control" not in message
+
+    await _assert_outcome(
+        harness,
+        before,
+        result,
+        "auto_commit",
+        "new-gap",
+        "set_pipeline",
+        drafted,
+        {node["id"] for node in drafted["nodes"]},
+    )
 
 
 @pytest.mark.asyncio

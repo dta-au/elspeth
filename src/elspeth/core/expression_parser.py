@@ -1291,6 +1291,29 @@ class ExpressionParser:
         """
         return self._set_reaches_value(self._ast.body)
 
+    def value_may_carry_field(self, fields: frozenset[str]) -> bool:
+        """Return whether the expression's result can carry text from ``fields``."""
+
+        def access(key: ast.expr) -> bool:
+            return key.value in fields if isinstance(key, ast.Constant) and isinstance(key.value, str) else bool(fields)
+
+        def carries(node: ast.expr) -> bool:
+            if isinstance(node, (ast.Compare, ast.UnaryOp)):
+                return False
+            if isinstance(node, ast.IfExp):
+                return carries(node.body) or carries(node.orelse)
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+                return carries(node.values[-1])
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    return node.func.id not in _ALWAYS_NUMERIC_BUILTINS | _ALWAYS_BOOLEAN_BUILTINS and carries(node.args[0])
+                return access(node.args[0])
+            if isinstance(node, ast.Subscript):
+                return access(node.slice) if isinstance(node.value, ast.Name) and node.value.id == "row" else carries(node.value)
+            return any(carries(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
+
+        return carries(self._ast.body)
+
     def _set_reaches_value(self, node: ast.expr) -> bool:
         if isinstance(node, ast.Set):
             return True
