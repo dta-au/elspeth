@@ -143,6 +143,7 @@ from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
 from tests.helpers.proposal_admission import admitted
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
+from tests.unit.web.composer.test_context_budget_history import stored_budget
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # Sentinel empty state for mock composer responses
@@ -12678,9 +12679,7 @@ class TestSendMessageTranscriptSnapshot:
                     role="audit",
                     content=json.dumps({"_kind": "llm_call_audit"}),
                     raw_content=None,
-                    tool_calls=[
-                        {"_kind": "llm_call_audit", "call": {"status": "error", "prompt_tokens": None, "request_byte_split": None}}
-                    ],
+                    tool_calls=_llm_call_audit_tool_calls(),
                     created_at=record.created_at,
                     sequence_no=record.sequence_no + 1,
                     composition_state_id=None,
@@ -12714,8 +12713,7 @@ class TestSendMessageTranscriptSnapshot:
         """The route derives the context-budget history from the turn's records and hands it to compose.
 
         A stored budgeted call record that shed history index 1 must reach the
-        composer as exactly that shed set. Historical ratios are no longer derived:
-        admission uses live anchors or authored-prefix pricing.
+        composer as exactly that shed set and its measured density.
         """
         mock_composer = _make_composer_mock(response_text="Budgeted")
         app, _service = _make_app(tmp_path)
@@ -12735,18 +12733,18 @@ class TestSendMessageTranscriptSnapshot:
                     role="audit",
                     content=json.dumps({"_kind": "llm_call_audit"}),
                     raw_content=None,
-                    tool_calls=[
-                        {
-                            "_kind": "llm_call_audit",
-                            "call": {
-                                "model_requested": "test/composer-model",
-                                "status": "success",
-                                "prompt_tokens": 100,
-                                "request_byte_split": {"message_bytes": [90], "tools_bytes": None, "total_bytes": 90},
-                                "context_budget": {"shed_history_indices": [1], "request_wire_bytes": 400},
-                            },
-                        }
-                    ],
+                    tool_calls=_llm_call_audit_tool_calls(
+                        _llm_call(
+                            model_requested="test/composer-model",
+                            prompt_tokens=100,
+                            total_tokens=108,
+                            context_budget=replace(
+                                stored_budget(400, ("history:1",)),
+                                estimated_tokens_before=120,
+                                estimated_tokens_after=100,
+                            ),
+                        )
+                    ),
                     created_at=record.created_at,
                     sequence_no=record.sequence_no + 1,
                     composition_state_id=None,

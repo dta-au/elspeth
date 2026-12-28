@@ -1166,8 +1166,8 @@ def test_hatch_session_fence_loss_reaches_worker_as_lease_lapsed(
     )
 
 
-@pytest.mark.parametrize("stored_shape", ["earlier-release", "current", "invalid-variant"])
-def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
+@pytest.mark.parametrize("stored_shape", ["missing-variant", "current", "invalid-variant"])
+def test_compose_turn_refuses_damaged_tool_history_and_projects_current_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stored_shape: str,
@@ -1177,7 +1177,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
     requests: list[dict[str, Any]] = []
 
     async def completion(**kwargs: Any) -> _Response:
-        assert stored_shape != "earlier-release", "Earlier-release history must fail before provider dispatch"
+        assert stored_shape != "missing-variant", "Incomplete history must fail before provider dispatch"
         if "response_format" in kwargs:
             return _Response(
                 choices=[
@@ -1238,7 +1238,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
                 writer_principal="compose_loop",
                 session_operation_context=context,
             )
-        if stored_shape == "earlier-release":
+        if stored_shape == "missing-variant":
             del envelope["invocation"]["result_variant"], envelope["invocation"]["display_result_variant"]
             with engine.begin() as conn:
                 conn.execute(chat_messages_table.update().where(chat_messages_table.c.id == str(row.id)).values(tool_calls=envelopes))
@@ -1256,14 +1256,11 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
 
     event_id, selected, display, envelopes = asyncio.run(seed())
     settled = settle_sync(client, client.app, path=path, body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())})
-    if stored_shape == "earlier-release":
+    if stored_shape == "missing-variant":
         assert settled.final.json()["status"] == "failed", settled.final.text
         status, body = settled.error()
-        assert status == 409
-        assert body["detail"]["code"] == "session_conversation_earlier_release"
-        assert body["detail"]["message"] == (
-            "This session was recorded by an earlier release. Start a new session to continue in this release."
-        )
+        assert status == 500 and body["error_type"] == "audit_integrity_error"
+        assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
         assert requests == []
         return
     if stored_shape == "invalid-variant":

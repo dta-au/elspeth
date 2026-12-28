@@ -27,10 +27,10 @@ from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PER_TOKEN, escaped_bytes
+from elspeth.web.composer.context_budget_history import require_public_call_fields
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
 from elspeth.web.composer.stored_tool_invocation import (
-    EarlierReleaseStoredToolInvocationError,
     StoredToolInvocation,
     is_stored_tool_invocation_envelope,
     parse_recorded_variant,
@@ -438,11 +438,6 @@ class AdvisorAnchorCall:
         )
 
 
-# The stored public call fields an anchor reads; a call stored before any of
-# them existed prices nothing.
-_ANCHOR_CALL_FIELDS: Final[tuple[str, ...]] = ("model_requested", "status", "prompt_tokens", "tools_spec_hash", "request_byte_split")
-
-
 @final
 @dataclass(frozen=True, slots=True)
 class AdvisorTranscriptHistory:
@@ -501,6 +496,9 @@ class AdvisorTranscriptHistory:
         row_being_read: list[ChatMessageRecord],
     ) -> AdvisorTranscriptHistory:
         events: list[_StoredEvent] = []
+        # Only earlier assistant calls can be parents. Keep references to the
+        # actual events so a tool's evidence still updates the transcript.
+        assistants: dict[UUID, tuple[_StoredEvent, dict[str, _VisibleCall]]] = {}
         row_ids: set[str] = set()
         prior_sequence: int | None = None
         found_current = False
@@ -605,19 +603,21 @@ class AdvisorTranscriptHistory:
             else:
                 event["content"] = control.content if control is not None else row.content
             if public_call_evidence:
-                public_metadata = public_calls[0].get("call")
-                if (
-                    len(public_calls) != 1
-                    or not isinstance(public_metadata, Mapping)
-                    or (public_metadata.get("call_id") is not None and type(public_metadata["call_id"]) is not str)
-                ):
+                if len(public_calls) != 1 or "call" not in public_calls[0]:
+                    raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
+                public_metadata = public_calls[0]["call"]
+                if type(public_metadata) not in (dict, MappingProxyType):
+                    raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
+                require_public_call_fields(public_metadata)
+                physical_id = public_metadata["call_id"]
+                if physical_id is not None and (type(physical_id) is not str or not physical_id):
                     raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
                 gap = response_gaps[0] if response_gaps else None
                 event["authorship"] = "backend_public_call_metadata"
                 event["visible_response_coverage_gap"] = {
-                    "provider_call_id": public_metadata.get("call_id"),
-                    "physical_call_identity": "recorded" if public_metadata.get("call_id") is not None else "unavailable",
-                    "status": public_metadata.get("status"),
+                    "provider_call_id": physical_id,
+                    "physical_call_identity": "recorded" if physical_id is not None else "unavailable",
+                    "status": public_metadata["status"],
                     "reason": gap["reason"]
                     if gap is not None
                     else "Historical public call metadata contains no response bytes; unrecorded visible fields are unavailable.",
@@ -633,24 +633,21 @@ class AdvisorTranscriptHistory:
                     checkpointed_public_event["visible_response_coverage_gap"] = event["visible_response_coverage_gap"]
                     checkpointed_public_event["response_coverage_record_id"] = str(row.id)
                     continue
-                if public_metadata.get("call_id") is not None and public_metadata["call_id"] in public_call_records:
-                    raise AuditIntegrityError("Advisor public call history repeats a physical identity")
-                if public_metadata.get("call_id") is not None:
-                    public_call_records[public_metadata["call_id"]] = (row, event)
-                if all(key in public_metadata for key in _ANCHOR_CALL_FIELDS):
-                    split = public_metadata["request_byte_split"]
-                    if split is not None and "total_bytes" not in split:
-                        raise AuditIntegrityError("Stored composer call request_byte_split lacks its total")
-                    anchor_calls.append(
-                        AdvisorAnchorCall.from_public_fields(
-                            model_requested=public_metadata["model_requested"],
-                            status=public_metadata["status"],
-                            prompt_tokens=public_metadata["prompt_tokens"],
-                            request_bytes=None if split is None else split["total_bytes"],
-                            carries_tools=public_metadata["tools_spec_hash"] is not None,
-                            budgeted="context_budget" in public_metadata and public_metadata["context_budget"] is not None,
-                        )
+                if physical_id is not None:
+                    if physical_id in public_call_records:
+                        raise AuditIntegrityError("Advisor public call history repeats a physical identity")
+                    public_call_records[physical_id] = (row, event)
+                split = public_metadata["request_byte_split"]
+                anchor_calls.append(
+                    AdvisorAnchorCall.from_public_fields(
+                        model_requested=public_metadata["model_requested"],
+                        status=public_metadata["status"],
+                        prompt_tokens=public_metadata["prompt_tokens"],
+                        request_bytes=None if split is None else split["total_bytes"],
+                        carries_tools=public_metadata["tools_spec_hash"] is not None,
+                        budgeted=public_metadata["context_budget"] is not None,
                     )
+                )
             if row.raw_content is not None and row.raw_content != row.content:
                 if row.content.startswith(row.raw_content):
                     event["provider_visible_prose_char_range"] = [0, len(row.raw_content)]
@@ -658,6 +655,8 @@ class AdvisorTranscriptHistory:
                     event["provider_visible_prose_before_backend_augmentation"] = row.raw_content
             if row.role == "assistant":
                 event["tool_calls"] = _visible_calls(row.tool_calls, received=False)
+                if row.writer_principal == "compose_loop" and event["tool_calls"]:
+                    assistants[row.id] = (event, {call["tool_call_id"]: call for call in event["tool_calls"]})
             if withheld is not None:
                 event["publication_status"] = "withheld_visible_provider_reply"
                 event["withheld_origin"] = withheld["origin"]
@@ -666,14 +665,13 @@ class AdvisorTranscriptHistory:
                 event["parent_assistant_id"] = str(row.parent_assistant_id) if row.parent_assistant_id is not None else None
                 event["history_availability"] = "stored_projection_original_result_bytes_unavailable"
                 event["primary_delivery"] = "historical_provider_delivery_not_reconstructed"
-                parent = next((item for item in events if item["event_id"] == str(row.parent_assistant_id)), None)
-                matches = (
-                    [call for call in parent.get("tool_calls", []) if call["tool_call_id"] == row.tool_call_id]
-                    if parent is not None and parent["writer_principal"] == "compose_loop"
-                    else []
-                )
-                if len(matches) == 1:
-                    event["tool_name"] = matches[0]["tool_name"]
+                parent: _StoredEvent | None = None
+                match: _VisibleCall | None = None
+                if row.parent_assistant_id is not None and row.parent_assistant_id in assistants:
+                    parent, parent_calls = assistants[row.parent_assistant_id]
+                    if row.tool_call_id is not None and row.tool_call_id in parent_calls:
+                        match = parent_calls[row.tool_call_id]
+                        event["tool_name"] = match["tool_name"]
                 public_record = None
                 if invocation_envelopes:
                     if any(
@@ -724,9 +722,9 @@ class AdvisorTranscriptHistory:
                             linked = event["legacy_invocations"][0]
                             display_args = public_record.arguments_canonical
                             call_id, name = public_record.tool_call_id, public_record.tool_name
-                        elif len(matches) == 1 and row.tool_call_id is not None:
-                            linked = matches[0]
-                            display_args = matches[0]["effective_arguments"]
+                        elif match is not None and row.tool_call_id is not None:
+                            linked = match
+                            display_args = match["effective_arguments"]
                             call_id, name = row.tool_call_id, linked["tool_name"]
                         else:
                             raise AuditIntegrityError("Visible tool evidence lacks its exact owned parent")
@@ -890,7 +888,7 @@ def _recover_read_bodies(events: list[_StoredEvent], reader: TranscriptBlobReade
                 event["read_body_availability"] = "ordinary_visible_result_secret_redacted_no_blob_reread"
                 continue
             if variant is None:
-                raise EarlierReleaseStoredToolInvocationError
+                raise AuditIntegrityError("Stored read lacks its result variant")
             if parse_recorded_variant(variant, name) is not ToolResultVariant.COMPLETED:
                 continue
             arguments, result = _json_object(arguments_text), _json_object(result_text)

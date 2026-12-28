@@ -521,7 +521,6 @@ owed:
     closes_with: The typing of the audit records.
     sites:
       - {file: src/elspeth/web/composer/advisor_transcript.py, context: '_json_object', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/context_budget_history.py, context: '_budgeted_call', position: 'param:call', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_telemetry.py, context: 'record_settled_composer_audit_message', position: 'param:tool_calls', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'read_recorded_variant', position: 'param:fields', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'VisibleToolEvent.from_envelope', position: 'param:envelope', form: 'Mapping[str, Any]', boundary: false, count: 1}
