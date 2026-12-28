@@ -16243,7 +16243,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
     # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
     "src/elspeth/core/landscape/database.py": "6923bf0b74994424297f903ffa338bb4c2ab40b0d85c18ae82c4b5920cc4e5e8",
-    "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
+    # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
+    "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
 
 

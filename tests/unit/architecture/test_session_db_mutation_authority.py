@@ -11067,10 +11067,11 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
                     and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest() == _DURABILITY_SHA256
                 )
+            # Only restored PostgreSQL array reflection changed. The catalog read and its connection are unchanged.
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
                 and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                == "71d2f183c1b379bd49f3bb908851d48de42923eb353d690ff9bcb20aebb49c1f"
+                == "df10e6906d5b95ab84eabff717e1b33a6b92592a603fbc7ae091c7601d27f0a6"
             )
         if self._forward_is_own_wrapper_acquisition(call, argument, depth=depth, active=active, strict=strict):
             return True
