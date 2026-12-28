@@ -11,6 +11,11 @@
       "Recorded, not proved"
     ],
     [
+      "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
       "Finish any discovery first.",
       "open",
       "Recorded, not proved"

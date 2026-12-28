@@ -541,7 +541,7 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_UpsertNodeArgumentsModel, _handle_upsert_node, label="upsert_node arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Add or update a pipeline node. Prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
+        "Add or update a pipeline node. Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
         "upsert_node replaces the node: when updating an existing configured transform/aggregation/collector, "
         "explicitly supply plugin and complete author-owned options. Try "
         "get_pipeline_state(component='set_pipeline_arguments'). For named or multiple blob sources, read the node by id. "
@@ -593,7 +593,8 @@ _UPSERT_EDGE_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_UpsertEdgeArgumentsModel, _handle_upsert_edge, label="upsert_edge arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Add or update an edge. Create the producer first. A declared sink target updates an existing producer's runtime route. "
+        "Add or update an edge. Create the producer first. Only sources and nodes produce rows. "
+        "A declared sink target updates an existing producer's runtime route. "
         "Retargeting can clear the former sink route. "
         "edge_type='on_error' sink wiring is supported for transform/aggregation nodes only; "
         "a gate's expression-error policy is node-level and must be set with upsert_node.on_error. "
@@ -2048,9 +2049,14 @@ def _execute_upsert_edge(
     from_kind = composer_component_kind(from_node, state.sources, state.nodes, state.outputs)
     if from_kind in (None, "output") or (from_kind == "source" and from_node not in state.sources):
         producers = sorted([*state.sources, *(node.id for node in state.nodes)])
+        message = (
+            f"{from_node!r} is an output and cannot produce rows. Choose a source or node from these producers: {producers!r}."
+            if from_kind == "output"
+            else f"Unknown producer {from_node!r}. Existing producers: {producers!r}. Create the source or node before adding this edge."
+        )
         return _saved_graph_rejection_result(
             state,
-            f"Unknown producer {from_node!r}. Existing producers: {producers!r}. Create the source or node before adding this edge.",
+            message,
             error_code="edge_unknown_node",
             rejected_component=None,
         )
@@ -2901,7 +2907,7 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     binding=bind_arguments(PatchNodeOptionsArgumentsModel, _handle_patch_node_options, label="patch_node_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a node's options. Use this for option-only edits. "
-    "Prompt files must fit 262144 bytes each. For wide field requirements, declare explicit source schemas. "
+    "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. For wide field requirements, declare explicit source schemas. "
     "Overwrite named keys. Null normally deletes a key, but resending unchanged prompt text keeps its parts. "
     "Omitted options normally stay. Prompt edits can reset reviews. A nested value like queries "
     "is replaced whole, so send every query (a queries value that omits an existing query is refused; queries: null removes every query). "
@@ -3156,7 +3162,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
     kind=ToolKind.MUTATION,
     description=(
         "Insert one transform between a predecessor and successor on an existing direct linear on_success path. "
-        "Prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
+        "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
         "Requires one direct logical on_success connection, no routed error branches on either endpoint, "
         "and no other consumers or visual branches on that path. When visual edges exist, exactly one must "
         "directly connect the endpoints; an entirely edge-free graph stays edge-free. "

@@ -227,7 +227,35 @@ async def test_user_file_refused_before_proposal(blob_service, db_engine, sessio
     before = _resources(db_engine, tmp_path)
     result = blobs.admit_blob_mutation(tool_name, ReceivedToolArguments(args), _empty_state(), context)
     assert result is not None and not result.success
-    assert "create_blob" in result.validation.errors[0].message
+    message = result.validation.errors[0].message
+    assert "belongs to the user" in message and "page" in message
+    assert ("create_blob" in message) == (tool_name == "update_blob")
+    assert _resources(db_engine, tmp_path) == before
+
+
+@pytest.mark.asyncio
+async def test_storage_feedback_for_replacement(blob_service, db_engine, session_id, compose_context, tmp_path):
+    record = await blob_service.create_blob(
+        session_id,
+        "file.txt",
+        b"old",
+        "text/plain",
+        created_by="assistant",
+        session_operation_context=compose_context,
+        origin=UserRequest(),
+    )
+    context = replace(
+        _context(blob_service, db_engine, compose_context, tmp_path), user_message_content="longer", max_blob_storage_per_session_bytes=5
+    )
+    args = {"blob_id": str(record.id), "content": "longer"}
+    before = _resources(db_engine, tmp_path)
+    for result in (
+        blobs.admit_blob_mutation("update_blob", ReceivedToolArguments(args), _empty_state(), context),
+        call_declared_tool("update_blob", args, _empty_state(), context),
+    ):
+        assert result is not None and not result.success
+        message = result.validation.errors[0].message
+        assert "3 bytes used, 3 more bytes needed, limit 5 bytes" in message and "Shorten" in message
     assert _resources(db_engine, tmp_path) == before
 
 

@@ -1334,7 +1334,7 @@ def test_teaching(n: str, live: Any) -> None:
         return
     checks = [effect, effect, effect, answer, answer, answer, test_teaching, effect, effect, effect, answer, answer, test_teaching]
     if n == FILE:
-        checks = [test_prompt, effect, answer, test_teaching, test_prompt, effect, effect]
+        checks = [test_prompt, test_prompt, test_prompt, effect, answer, test_teaching, test_prompt, effect, effect]
     for (_, test, source), proof in zip(proofs, checks, strict=True):
         assert source.strip() and test == proof.__name__
     assert n in registry.proposal and (n in registry.mcp) == (n == META)

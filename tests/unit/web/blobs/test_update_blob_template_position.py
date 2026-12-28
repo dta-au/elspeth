@@ -52,7 +52,7 @@ def test_oversized_text_for_a_file_bound_at_a_template_position_is_refused_and_t
     error = refused.validation.errors[0]
     assert error.error_code == "blob_bound_update"
     assert error.message == (
-        f"The user uploaded file '{first['id']}'. The current composition uses this file. "
+        f"File '{first['id']}' belongs to the user. The current composition uses this file. "
         "Use create_blob to save changed content as a new file and connect that file. "
         "The user can delete the original on the page."
     )

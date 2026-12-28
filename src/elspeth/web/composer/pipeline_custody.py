@@ -18,12 +18,14 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 from elspeth.contracts.blobs import (
     AllowedMimeType,
     BlobContentMissingError,
+    BlobQuotaExceededError,
     BlobRecord,
+    IdentityStorageQuotaExceededError,
     InlineCustodyRequest,
 )
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
@@ -46,6 +48,8 @@ from elspeth.web.composer.authority_hashing import canonical_json_and_hash, comp
 from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
 from elspeth.web.composer.received_arguments import DispatchableArguments
+from elspeth.web.coordination.quota_authority import session_storage_bytes_on_connection, storage_bytes_used_on_connection
+from elspeth.web.sessions.models import blobs_table
 from elspeth.web.sessions.protocol import SessionOperationAuthority, SessionOperationMutationTransaction
 
 if TYPE_CHECKING:
@@ -328,6 +332,44 @@ def prepare_pipeline_custody(
         max_storage_per_session=max_storage_per_session,
         additional_requests=tuple(rebound[1:]),
     )
+
+
+def storage_quota_message(used: int, needed: int, limit: int) -> str:
+    return (
+        f"Storage quota exceeded. {used} bytes used, {needed} bytes needed for new files, limit {limit} bytes. "
+        "No new files were saved. Shorten the files or delete unused files you created."
+    )
+
+
+def pipeline_quota_message(
+    error: BlobQuotaExceededError,
+    preparation: PipelineCustodyPreparation,
+    engine: Engine,
+    *,
+    direct_source: _PreparedBlobCreate | None = None,
+) -> str:
+    """Report the complete request after rollback, excluding repeated and previously settled files."""
+    sizes = {inline_custody_blob_id(item): len(item.content) for item in (preparation.request, *preparation.additional_requests)}
+    if direct_source is not None:
+        sizes[UUID(direct_source.blob_id)] = len(direct_source.content_bytes)
+    used = error.current_bytes
+    if len(sizes) > 1:
+        sid = str(preparation.request.session_id)
+        with engine.connect() as connection:
+            existing = connection.scalars(
+                select(blobs_table.c.id).where(blobs_table.c.session_id == sid, blobs_table.c.id.in_([str(key) for key in sizes]))
+            )
+            for key in existing:
+                del sizes[UUID(key)]
+            # The quota evidence includes reservations made earlier in this
+            # transaction. Report usage after rollback for the same limit.
+            if type(error) is IdentityStorageQuotaExceededError:
+                used = storage_bytes_used_on_connection(connection, identity_id=error.identity_id if error.scope == "identity" else None)
+            elif type(error) is BlobQuotaExceededError:
+                used = session_storage_bytes_on_connection(connection, session_id=sid)
+            else:
+                raise error
+    return storage_quota_message(used, sum(sizes.values()), error.limit_bytes)
 
 
 def reserve_pipeline_files(

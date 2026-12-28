@@ -1,9 +1,19 @@
 {
   "teaching": [
     [
-      "Replace an unbound text file's content; for uploads, bound files, PDFs or images, use create_blob and connect the new file.",
+      "Replace an unbound text file's content only if it belongs to the assistant.",
       "test_prompt",
-      "PDF and image refusals and new text file"
+      "File rules exercised by test_prompt and test_source_file_edits"
+    ],
+    [
+      "For file_inject, ask the user to upload the changed file and connect that upload with wire_blob_inline_ref.",
+      "test_prompt",
+      "File rules exercised by test_prompt and test_source_file_edits"
+    ],
+    [
+      "For other user files, bound files, PDFs or images, use create_blob and connect the new file.",
+      "test_prompt",
+      "File rules exercised by test_prompt and test_source_file_edits"
     ],
     [
       "Keeps name and MIME type; content you write makes the file yours, not the user's, so binding it as a source needs the user's review.",

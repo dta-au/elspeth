@@ -6,6 +6,7 @@ import asyncio
 import re
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import patch
@@ -32,9 +33,10 @@ from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate
 from elspeth.web.composer.tools import build_set_pipeline_candidate
 from elspeth.web.composer.tools import sessions as sessions_tools
+from elspeth.web.coordination.quota_authority import QuotaExceeded
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
-from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.models import blobs_table, quota_policies_table
 from elspeth.web.sessions.prompt_file_review import resolve_prompt_review_snapshot
 from tests.helpers.composer_effect_origins import composer_origin
 from tests.helpers.composer_tool_calls import call_declared_tool
@@ -499,6 +501,34 @@ def test_mixed_exact_resend_three_times_reuses_prompt_bytes(tmp_path: Path) -> N
     assert {str(row.id) for row in rows if row.filename == "prompt_template.txt"} == set(prompt_ids)
 
 
+@pytest.mark.parametrize("owner", [None, "candidate-user"])
+def test_quota_feedback_excludes_rolled_back_files(tmp_path: Path, owner: str | None) -> None:
+    engine, sid, args, context = _mixed_prompt_call(tmp_path, two_prompts=True)
+    with engine.begin() as conn:
+        conn.execute(
+            quota_policies_table.insert().values(
+                policy_id="files",
+                identity_id=owner,
+                tokens_per_day=1000,
+                storage_bytes=900,
+                set_by_actor="operator",
+                set_at=datetime.now(UTC),
+            )
+        )
+    recorded: list[QuotaExceeded] = []
+    authority = SQLiteLocalSessionOperationAuthority(engine, quota_exceeded_recorder=recorded.append)
+    with fenced_operation_context(engine, sid) as operation:
+        result = call_declared_tool(
+            "set_pipeline",
+            args,
+            _empty_state(),
+            replace(context, session_operation_context=operation, session_operation_authority=authority),
+        )
+    assert not result.success and len(recorded) == 1
+    assert recorded[0].usage == 610
+    assert "Storage quota exceeded. 0 bytes used, 1210 bytes needed for new files, limit 900 bytes" in result.validation.errors[0].message
+
+
 def test_mixed_quota_retry_reuses_existing_prompt_only(tmp_path: Path) -> None:
     engine, session_id, args, context = _mixed_prompt_call(tmp_path, two_prompts=True)
     first = _run_mixed_prompt(engine, session_id, args, context, quota=900)
@@ -512,6 +542,9 @@ def test_mixed_quota_retry_reuses_existing_prompt_only(tmp_path: Path) -> None:
     markers = second.updated_state.nodes[0].options
     assert markers["system_prompt"]["blob_ref"] != markers["prompt_template"]["blob_ref"]
     # The two settled prompt files cost nothing on a repeat, only the fresh source costs ten bytes.
+    refused = _run_mixed_prompt(engine, session_id, args, context, quota=1_219)
+    assert not refused.success
+    assert "1210 bytes used, 10 bytes needed for new files, limit 1219 bytes" in refused.validation.errors[0].message
     third = _run_mixed_prompt(engine, session_id, args, context, quota=1_220)
     assert third.success, third.validation.errors
     for field in ("system_prompt", "prompt_template"):

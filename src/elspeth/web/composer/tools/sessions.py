@@ -28,7 +28,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.sink import FILE_SINK_PLUGIN_SLASH_TEXT
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
-from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
+from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
 from elspeth.web.composer.authority_hashing import composer_authority_hash
@@ -37,6 +37,7 @@ from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_messa
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
 from elspeth.web.composer.pipeline_custody import (
     finalize_pipeline_custody_sync,
+    pipeline_quota_message,
     prepare_pipeline_custody,
     prompt_call_arguments_hash,
     reserve_pipeline_files,
@@ -68,7 +69,6 @@ from elspeth.web.composer.redaction import (
 from elspeth.web.composer.source_demand import (
     build_source_data_contract_draft,
     sample_header_for_source,
-    source_demand_refusal,
 )
 from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
@@ -164,6 +164,7 @@ from elspeth.web.composer.tools.blobs import (
     _whole_prompt_text_replacement,
     _written_options_for_prompt_replacement,
     _written_options_keeping_an_unchanged_prompt,
+    prompt_file_size_error,
 )
 from elspeth.web.composer.tools.declarations import (
     GRAPH_EFFECTS,
@@ -214,6 +215,7 @@ from elspeth.web.interpretation_state import (
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
+    source_demand_refusal,
     source_name_from_component_id,
     transform_vague_term_site_tuples,
     vague_term_wiring_count,
@@ -684,16 +686,10 @@ def _inline_file_size_refusal(prepared_prompt_blobs: list[tuple[str, _PreparedBl
     Counts only the files this call writes, one per binding; files already
     bound are counted by validation, which applies the same pipeline total.
     """
-    over_file_cap = [
-        f"{field_path} is {len(item.content_bytes)} bytes"
-        for field_path, item in prepared_prompt_blobs
-        if len(item.content_bytes) > BLOB_INLINE_PER_REF_BYTE_CAP
-    ]
-    if over_file_cap:
-        return (
-            f"Inline file over the per-file limit of {BLOB_INLINE_PER_REF_BYTE_CAP} bytes: {'; '.join(over_file_cap)}. "
-            "Shorten each named file."
-        )
+    for field_path, item in prepared_prompt_blobs:
+        error = prompt_file_size_error(field_path, len(item.content_bytes))
+        if error is not None:
+            return error
     total = sum(len(item.content_bytes) for _field_path, item in prepared_prompt_blobs)
     if total > BLOB_INLINE_AGGREGATE_BYTE_CAP:
         return (
@@ -2500,7 +2496,7 @@ def _execute_set_pipeline(
         except BlobQuotaExceededError as exc:
             return _candidate_rejection_result(
                 state,
-                f"The new files would exceed the session blob quota of {exc.limit_bytes} bytes. No new files were saved.",
+                pipeline_quota_message(exc, preparation, session_engine, direct_source=prepared_inline_blob),
                 error_code="blob_quota_exceeded",
                 rejected_component=None,
             )
@@ -2542,7 +2538,7 @@ def _execute_set_pipeline(
     except BlobQuotaExceededError as exc:
         return _candidate_rejection_result(
             state,
-            f"Session blob quota exceeded: {exc.current_bytes} bytes would exceed {exc.limit_bytes} byte limit.",
+            pipeline_quota_message(exc, preparation, session_engine),
             error_code="blob_quota_exceeded",
             rejected_component=None,
         )
@@ -2600,7 +2596,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
     kind=ToolKind.MUTATION,
     description=(
         "Atomically create or fully rebuild the graph. Use explicit source schemas for wide field requirements. "
-        "Each prompt file must fit 262144 bytes. For narrow edits, use the "
+        "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. For narrow edits, use the "
         "tool that matches the edit: `patch_node_options` for an option-only change, `splice_transform` to "
         "insert one transform on a direct linear path, `upsert_node` / `upsert_edge` to add or rewire a node. "
         "On structured prompts, changed prompt_template with prompt_template_parts: null "

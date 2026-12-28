@@ -384,7 +384,7 @@ def refusal(n: str, k: str, staged: bool) -> Row:
     elif k == "bound":
         msg = (
             f"Blob '{COPY}' is referenced by the current composition and cannot be deleted. "
-            "Use create_blob to save changed content as a new file and connect that file."
+            "Disconnect it from the pipeline first, then delete it."
         )
         code = "blob_bound_delete"
     elif k == "file_delimiter":

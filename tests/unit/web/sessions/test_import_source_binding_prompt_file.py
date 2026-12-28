@@ -140,6 +140,28 @@ class _Env:
 # ── The import request shapes ────────────────────────────────────────────────
 #
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pasted", [False, True])
+async def test_import_refuses_large_template_before_review(tmp_path: Path, pasted: bool) -> None:
+    env = _Env(tmp_path)
+    sid = await env.session()
+    csv = await env.upload(sid, "reviews.csv", CSV, "text/csv")
+    template = await env.upload(sid, "template.txt", b"x" * 65537, "text/plain")
+    marker = f"    prompt_template:\n      blob_ref: {template.id}\n      mode: inline_content\n      sha256: {template.content_hash}\n"
+    response = env.import_yaml(
+        sid,
+        {
+            "yaml": _yaml(node_extra=marker if pasted else ""),
+            "inline_blob_bindings": {} if pasted else {PROMPT_SLOT: {"blob_id": str(template.id)}},
+            "source_blob_ids": {"source": str(csv.id)},
+            "sink_path_bindings": SINK_BINDING,
+        },
+    )
+    assert response.status_code == 413, response.text[:500]
+    assert all(str(n) in response.text for n in (65537, 65536, 262144))
+    assert await env.service.get_current_state(sid) is None and not await env.pending(sid)
+
+
+@pytest.mark.asyncio
 async def test_import_refuses_large_system_prompt_at_binding(tmp_path: Path) -> None:
     env = _Env(tmp_path)
     session_id = await env.session()

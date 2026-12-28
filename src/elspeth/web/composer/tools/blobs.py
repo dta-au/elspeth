@@ -54,7 +54,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
-from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
+from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES
 from elspeth.web.blobs.prompt_editor import is_template_binding_path
 from elspeth.web.blobs.protocol import (
     AllowedMimeType,
@@ -78,6 +78,7 @@ from elspeth.web.blobs.service import (
 )
 from elspeth.web.composer._attachment_response import READ_ATTACHMENT_RESPONSE_CONTRACT, AttachmentContentPayload
 from elspeth.web.composer._state_json import project_composition_json_object
+from elspeth.web.composer.pipeline_custody import storage_quota_message
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import (
@@ -1098,12 +1099,15 @@ def prompt_file_size_error(field_path: str, size: int) -> str | None:
     scalar = llm_prompt_file_scalar_field(field_path)
     if scalar is None:
         return None
-    if size > BLOB_INLINE_PER_REF_BYTE_CAP:
-        return (
-            f"Prompt file for {field_path} is {size} bytes and exceeds the {BLOB_INLINE_PER_REF_BYTE_CAP}-byte "
-            f"({BLOB_INLINE_PER_REF_BYTE_CAP // 1024} KiB) inline limit. Shorten the file before connecting it."
-        )
-    return None
+    template = is_template_binding_path(scalar[1])
+    limit = MAX_JINJA_TEMPLATE_BYTES if template else BLOB_INLINE_PER_REF_BYTE_CAP
+    if size <= limit:
+        return None
+    return (
+        f"Prompt file for {field_path} is {size} bytes. The limit for one prompt template is "
+        f"{MAX_JINJA_TEMPLATE_BYTES} bytes and the per-file limit is {BLOB_INLINE_PER_REF_BYTE_CAP} bytes "
+        f"({BLOB_INLINE_PER_REF_BYTE_CAP // 1024} KiB). Shorten this file to {limit} bytes or less."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1733,14 +1737,13 @@ def _execute_wire_blob_inline_ref(
                 )
             size_error = prompt_file_size_error(ref.field_path, blob["size_bytes"])
             if size_error is not None:
-                return _failure_result(state, size_error, error_code="prompt_file_too_large")
-            # Template positions also have the smaller Jinja limit.
-            scalar = llm_prompt_file_scalar_field(ref.field_path)
-            if scalar is not None and is_template_binding_path(scalar[1]) and blob["size_bytes"] > MAX_JINJA_TEMPLATE_BYTES:
+                scalar = llm_prompt_file_scalar_field(ref.field_path)
                 return _failure_result(
                     state,
-                    template_size_refusal(f"{scalar[1]} on step {node_id}", blob["size_bytes"], MAX_JINJA_TEMPLATE_BYTES),
-                    error_code="plugin_options_invalid",
+                    size_error,
+                    error_code="plugin_options_invalid"
+                    if scalar is not None and is_template_binding_path(scalar[1])
+                    else "prompt_file_too_large",
                 )
             if ref.field_path == f"node:{node_id}.options.prompt_template":
                 # Binding a file REPLACES the prompt, whatever form it had, and
@@ -2330,10 +2333,7 @@ def _persist_prepared_blob_create(
             session_operation_authority=session_operation_authority,
         )
     except BlobQuotaExceededError as exc:
-        return (
-            f"Session blob quota exceeded: {exc.current_bytes + len(prepared.content_bytes)} bytes "
-            f"would exceed {exc.limit_bytes} byte limit."
-        )
+        return storage_quota_message(exc.current_bytes, len(prepared.content_bytes), exc.limit_bytes)
     return None
 
 
@@ -2501,28 +2501,53 @@ def _blob_update_type_refusal(state: CompositionState, record: BlobRecord) -> To
     )
 
 
+def _replacement_quota_refusal(state: CompositionState, exc: BlobQuotaExceededError, growth: int) -> ToolResult:
+    return _failure_result(
+        state,
+        f"Storage quota exceeded. {exc.current_bytes} bytes used, {max(0, growth)} more bytes needed, limit {exc.limit_bytes} bytes. "
+        "The file is unchanged. Shorten the replacement or delete unused files you created.",
+    )
+
+
 def _blob_mutation_refusal(state: CompositionState, record: BlobRecord, *, deleting: bool) -> ToolResult | None:
     key = str(record.id)
     bound = _state_references_blob(state, key, record.storage_path)
-    bound_code = "blob_bound_delete" if deleting else "blob_bound_update"
     if record.created_by == "user":
-        reason = f"The user uploaded file '{key}'. "
+        reason = f"File '{key}' belongs to the user. "
         if bound:
             reason += "The current composition uses this file. "
-        if not deleting and record.mime_type not in ALLOWED_MIME_TYPES:
+        if deleting:
+            return _failure_result(
+                state, reason + "Only the user can delete it, on the page.", error_code="blob_bound_delete" if bound else None
+            )
+        if record.mime_type not in ALLOWED_MIME_TYPES:
             reason += f"update_blob changes text files only, so nothing was changed ({record.mime_type}). "
+        if bound and any(
+            node.plugin == "file_inject"
+            and _state_options_reference_blob(node.options, key, record.storage_path, owner=f"Node '{node.id}'")
+            for node in state.nodes
+        ):
+            return _failure_result(
+                state,
+                reason + "Ask the user to upload the changed file. Connect that upload with wire_blob_inline_ref.",
+                error_code="blob_bound_update",
+            )
         return _failure_result(
             state,
             reason + "Use create_blob to save changed content as a new file and connect that file. "
             "The user can delete the original on the page.",
-            error_code=bound_code if bound else None,
+            error_code="blob_bound_update" if bound else None,
         )
     if bound:
+        reason = f"Blob '{key}' is referenced by the current composition and cannot be "
+        if deleting:
+            return _failure_result(
+                state, reason + "deleted. Disconnect it from the pipeline first, then delete it.", error_code="blob_bound_delete"
+            )
         return _failure_result(
             state,
-            f"Blob '{key}' is referenced by the current composition and cannot be {'deleted' if deleting else 'updated'}. "
-            "Use create_blob to save changed content as a new file and connect that file.",
-            error_code=bound_code,
+            reason + "updated. Use create_blob to save changed content as a new file and connect that file.",
+            error_code="blob_bound_update",
         )
     return None if deleting else _blob_update_type_refusal(state, record)
 
@@ -2655,7 +2680,11 @@ def admit_blob_mutation(
                         accepting_proposal_id=None,
                     ),
                 )
-        except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobQuotaExceededError, BlobStateError) as exc:
+        except BlobQuotaExceededError as exc:
+            if content_bytes is None:
+                raise
+            return _replacement_quota_refusal(state, exc, len(content_bytes) - expected.size_bytes)
+        except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobStateError) as exc:
             return _failure_result(state, str(exc))
     return None
 
@@ -2704,7 +2733,9 @@ def _execute_update_blob(
         )
     except SessionDerivedCustodyError:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
-    except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobQuotaExceededError, BlobStateError) as exc:
+    except BlobQuotaExceededError as exc:
+        return _replacement_quota_refusal(state, exc, len(content_bytes) - expected.size_bytes)
+    except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobStateError) as exc:
         return _failure_result(state, str(exc))
     return _discovery_result(
         state,
@@ -2729,7 +2760,9 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
-        "Replace an unbound text file's content; for uploads, bound files, PDFs or images, use create_blob and connect the new file. Keeps name and MIME type; content you write "
+        "Replace an unbound text file's content only if it belongs to the assistant. For file_inject, ask the user to upload "
+        "the changed file and connect that upload with wire_blob_inline_ref. For other user files, bound files, PDFs or images, "
+        "use create_blob and connect the new file. Keeps name and MIME type; content you write "
         "makes the file yours, not the user's, so binding it as a source needs the user's review. "
         "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
     ),
@@ -2805,8 +2838,8 @@ _DELETE_BLOB_DECLARATION = ToolDeclaration(
     response_contract=DELETE_BLOB_RESPONSE,
     binding=bind_arguments(BlobIdArgumentsModel, _execute_delete_blob, label="delete_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
-    description="Delete an unbound blob and its storage. Only the user can delete an upload on the page. "
-    "For edits to uploads or bound files, use create_blob and connect the new file. Returns the deleted `blob_id` and `deleted`: true.",
+    description="Delete an unbound blob belonging to the assistant and its storage. Disconnect it first, then delete it. "
+    "Only the user can delete a user file, on the page. Returns the deleted `blob_id` and `deleted`: true.",
     json_schema={
         "type": "object",
         "properties": {

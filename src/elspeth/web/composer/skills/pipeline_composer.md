@@ -800,13 +800,18 @@ rejoins:
 
 ### Blob Source
 
-Leave uploads and bound files intact. Save changed content as a new file and
-connect that file. The user can delete an upload on the page. Each prompt file
-must fit 262144 UTF-8 bytes. A storage quota refusal saves no new files.
+Only update or delete an unbound assistant file. Disconnect it before deleting it.
+Only the user can delete a user file, on the page. For file_inject, ask the user
+to upload the changed file and connect that upload with wire_blob_inline_ref.
+For other changes to user or bound files use create_blob and connect the new file.
+Prompt and query templates must fit 65536 UTF-8 bytes. Each prompt file must fit
+262144 bytes. A storage quota refusal saves no new files. Shorten the files or
+delete unused files you created before retrying.
 
 Set on_validation_failure outside source options. When rebinding, a drawn
 output edge follows on_success and is removed for a processing connection.
-Create the producer before drawing an edge. Preview checks observed CSV gates
+Create the producer before drawing an edge. Only sources and nodes produce rows.
+Preview checks observed CSV gates
 with schema or schema_config. If the required fields across observed sources
 exceed the review limit, declare explicit schemas for the sources.
 

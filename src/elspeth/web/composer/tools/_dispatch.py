@@ -39,7 +39,6 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
 from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
-from elspeth.web.composer.source_demand import source_demand_refusal
 from elspeth.web.composer.state import (
     CompositionState,
     ValidationSummary,
@@ -82,7 +81,7 @@ from elspeth.web.composer.tools.sessions import (
     ADVISOR_TRIGGER_VALUES,
 )
 from elspeth.web.credential_guard import require_no_credential_material_for_tool
-from elspeth.web.interpretation_state import server_staged_review_preservation_error
+from elspeth.web.interpretation_state import server_staged_review_preservation_error, source_demand_refusal
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority

@@ -17,7 +17,6 @@ from elspeth.contracts.blobs_inline import (
     BlobInlineRef,
     ContentEncoding,
     inline_blob_total_refusal,
-    is_widened_blob_ref,
 )
 from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
 from elspeth.contracts.enums import is_llm_authored_creation_modality
@@ -49,6 +48,7 @@ from elspeth.web.composer.tools.blobs import (
     InlineContentMarker,
     _apply_inline_blob_marker,
     _file_inject_blob_binding_error,
+    _inline_content_marker_blob_ids,
     _llm_authored_prompt_surface_error,
     _structured_prompt_template_refusal,
     prompt_file_size_error,
@@ -1074,7 +1074,16 @@ def _ready_blob_content_hash(blob: BlobRecord) -> str:
     return blob.content_hash
 
 
-async def _reject_pasted_inline_prompt_blob_mime(
+def _require_imported_prompt_size(field_path: str, blob: BlobRecord) -> None:
+    size_error = prompt_file_size_error(field_path, blob.size_bytes)
+    if size_error is not None:
+        raise HTTPException(
+            status_code=413,
+            detail={"error_code": PromptFileTooLargeError.error_code, "message": f"{size_error} Nothing was imported."},
+        )
+
+
+async def _check_pasted_inline_prompt_files(
     state: CompositionState,
     *,
     request: Request,
@@ -1085,23 +1094,24 @@ async def _reject_pasted_inline_prompt_blob_mime(
     for node in state.nodes:
         if node.plugin != "llm":
             continue
-        marker = is_widened_blob_ref(deep_thaw(node.options.get("prompt_template")))
-        if marker is None or marker.mode != "inline_content":
-            continue
-        blob = await _ready_import_blob(
-            marker.blob_id,
-            request=request,
-            session_id=session_id,
-            session_operation_context=session_operation_context,
-        )
-        if blob.mime_type not in ALLOWED_MIME_TYPES:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error_code": INLINE_BLOB_NOT_TEXT_CODE,
-                    "message": f"Blob '{blob.id}' is not inline text. {INLINE_BLOB_NOT_TEXT_REPAIR}",
-                },
+        for field_path, blob_id in _inline_content_marker_blob_ids(deep_thaw(node.options), f"node:{node.id}.options"):
+            if llm_prompt_file_scalar_field(field_path) is None:
+                continue
+            blob = await _ready_import_blob(
+                blob_id,
+                request=request,
+                session_id=session_id,
+                session_operation_context=session_operation_context,
             )
+            if blob.mime_type not in ALLOWED_MIME_TYPES:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error_code": INLINE_BLOB_NOT_TEXT_CODE,
+                        "message": f"Blob '{blob.id}' is not inline text. {INLINE_BLOB_NOT_TEXT_REPAIR}",
+                    },
+                )
+            _require_imported_prompt_size(field_path, blob)
 
 
 async def _state_with_imported_inline_blobs(
@@ -1160,12 +1170,7 @@ async def _state_with_imported_inline_blobs(
         node_id = ref.field_path.partition(".options.")[0].removeprefix("node:")
         node = next((item for item in state.nodes if item.id == node_id), None)
         if node is not None and node.plugin == "llm":
-            size_error = prompt_file_size_error(ref.field_path, blob.size_bytes)
-            if size_error is not None:
-                raise HTTPException(
-                    status_code=413,
-                    detail={"error_code": PromptFileTooLargeError.error_code, "message": f"{size_error} Nothing was imported."},
-                )
+            _require_imported_prompt_size(ref.field_path, blob)
         if node is not None and node.plugin == "llm" and llm_prompt_file_scalar_field(ref.field_path) is not None and encoding != "utf-8":
             raise HTTPException(
                 status_code=400,
@@ -1932,7 +1937,7 @@ async def seed_state_from_runtime_yaml(
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
             marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
-            await _reject_pasted_inline_prompt_blob_mime(
+            await _check_pasted_inline_prompt_files(
                 imported_state,
                 request=request,
                 session_id=session.id,

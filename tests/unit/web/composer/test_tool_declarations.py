@@ -90,10 +90,11 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Replace an unbound text file's content; for uploads, bound files, PDFs or images, use create_blob and connect the new file. "
-        "Keeps name and MIME type; content you write "
-        "makes the file yours, not the user's, so binding it as a source needs the user's review. "
-        "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
+        "Replace an unbound text file's content only if it belongs to the assistant. For file_inject, ask the user to upload the "
+        "changed file and connect that upload with wire_blob_inline_ref. For other user files, bound files, PDFs or images, use "
+        "create_blob and connect the new file. Keeps name and MIME type; content you write makes the file yours, not the user's, "
+        "so binding it as a source needs the user's review. Returns `blob_id`, `filename`, `mime_type`, `content_hash`, "
+        "`size_bytes`."
     ),
     "parameters": {
         "type": "object",
@@ -115,8 +116,10 @@ _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
 
 _EXPECTED_DELETE_BLOB_DEFINITION: dict[str, object] = {
     "name": "delete_blob",
-    "description": "Delete an unbound blob and its storage. Only the user can delete an upload on the page. "
-    "For edits to uploads or bound files, use create_blob and connect the new file. Returns the deleted `blob_id` and `deleted`: true.",
+    "description": (
+        "Delete an unbound blob belonging to the assistant and its storage. Disconnect it first, then delete it. Only the user can "
+        "delete a user file, on the page. Returns the deleted `blob_id` and `deleted`: true."
+    ),
     "parameters": {
         "type": "object",
         "properties": {

@@ -7,6 +7,7 @@ check reads it, and so does every later Retry of the same turn.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -15,12 +16,15 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
 from openai import APIConnectionError
+from sqlalchemy import select
 
 from elspeth.web.composer.prompt_guard import PromptGuardMount
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.prompt_guard_config import PromptGuardSettings
+from elspeth.web.sessions.models import token_usage_ledger_table
 from tests.helpers.composer_operations import message_body, recompose_body, submit_and_settle
+from tests.unit.web.composer.test_pipeline_planner import _inline_pipeline
 from tests.unit.web.sessions.test_routes import _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_draft
 
@@ -33,8 +37,9 @@ class _ScriptedTurns:
 
     def __init__(self, app: FastAPI) -> None:
         self.app = app
-        self.script: list[str | dict[str, str] | tuple[str, dict[str, object]] | Exception] = []
+        self.script: list[str | dict[str, str] | tuple[str, Mapping[str, object]] | tuple[str, Mapping[str, object], str] | Exception] = []
         self.requests: list[str] = []
+        self.first_truncated = False
         self.advisor_requests: list[str] = []
         self.advisor_documents: list[str] = []
 
@@ -63,9 +68,9 @@ class _ScriptedTurns:
                 raise step
             content = step if isinstance(step, str) else None
             if isinstance(step, tuple):
-                name, args = step
+                name, args = step[:2]
                 function = {"name": name, "arguments": json.dumps(args)}
-                tool_calls = [{"id": f"call-{name}", "type": "function", "function": function}]
+                tool_calls = [{"id": step[2] if len(step) == 3 else f"call-{name}", "type": "function", "function": function}]
             elif isinstance(step, dict):
                 function = {"name": "get_plugin_schema", "arguments": json.dumps(step)}
                 tool_calls = [{"id": "call-refused", "type": "function", "function": function}]
@@ -81,7 +86,9 @@ class _ScriptedTurns:
                 {
                     "index": 0,
                     "message": {"role": "assistant", "content": content, "tool_calls": tool_calls},
-                    "finish_reason": "tool_calls" if tool_calls else "stop",
+                    "finish_reason": "length"
+                    if self.first_truncated and len(self.requests) == 1
+                    else ("tool_calls" if tool_calls else "stop"),
                 }
             ],
             usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
@@ -194,3 +201,66 @@ async def test_unencodable_answer_is_retried_before_saving(tmp_path: Path, monke
         replies = [row.content for row in await service.get_messages(session_id, limit=None) if row.role == "assistant"]
         assert replies[-1].startswith(_REPLY) and not turns.script
         assert all("incomplete character" not in reply for reply in replies)
+        assert "tool calls" not in json.loads(turns.requests[1])[-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "truncated"), [(True, False), (False, False), (True, True)])
+@pytest.mark.parametrize("field", ["text", "name", "id"])
+async def test_request_again_and_charge_each_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool, truncated: bool, field: str
+) -> None:
+    app, turns = _scripted_app(tmp_path, monkeypatch)
+    turns.first_truncated = truncated
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        sid = UUID((await client.post("/api/sessions", json={"title": "Answer"})).json()["id"])
+        state = None if first else await _seed_output_only_draft(app, app.state.session_service, sid)
+        bad = "broken\ud800"
+        turns.script = [
+            bad if field == "text" else (bad if field == "name" else "get_plugin_schema", {}, bad if field == "id" else "call"),
+            _REPLY,
+        ]
+        body = message_body("Build a pipeline from CSV to JSON.") if state is None else message_body("Explain the graph", state_id=state.id)
+        result = await submit_and_settle(client, app, path=f"/api/sessions/{sid}/messages", body=body)
+        assert result.final.json()["status"] == "completed", result.final.text
+        assert len(turns.requests) == 2 and "broken" not in json.loads(turns.requests[1])[-1]["content"]
+        assert "\\ud800" not in turns.requests[1]
+        with app.state.session_engine.connect() as conn:
+            ledger = token_usage_ledger_table.c
+            costs = conn.execute(
+                select(ledger.prompt_tokens, ledger.completion_tokens).where(
+                    ledger.session_id == str(sid), ledger.model == app.state.settings.composer_model
+                )
+            ).all()
+        assert costs == [(1, 1), (1, 1)]
+
+
+@pytest.mark.asyncio
+async def test_repeated_bad_text_reports_only_the_problem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, turns = _scripted_app(tmp_path, monkeypatch)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        sid = UUID((await client.post("/api/sessions", json={"title": "Answer"})).json()["id"])
+        head = await _seed_output_only_draft(app, app.state.session_service, sid)
+        turns.script = ["bad \ud800"] * 3
+        result = await submit_and_settle(client, app, path=f"/api/sessions/{sid}/messages", body=message_body("Explain", state_id=head.id))
+        assert len(turns.requests) == 3
+        error = result.final.json()["error"]
+        assert error["http_status"] == 502
+        assert "incomplete" in error["body"]["detail"]["detail"] and "Send" not in error["body"]["detail"]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_first_pipeline_quota_is_model_feedback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, turns = _scripted_app(tmp_path, monkeypatch)
+    planner = app.state.composer_service._planning_application
+    planner._settings = planner._settings.model_copy(update={"max_blob_storage_per_session_bytes": 5})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        sid = UUID((await client.post("/api/sessions", json={"title": "Build"})).json()["id"])
+        turns.script = [("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)}), _REPLY, _REPLY]
+        result = await submit_and_settle(
+            client, app, path=f"/api/sessions/{sid}/messages", body=message_body("Build a pipeline from CSV to JSON.")
+        )
+        assert result.final.json()["status"] == "completed", result.final.text
+        feedback = json.loads(turns.requests[1])[-1]["content"]
+        assert "blob_quota_exceeded" in feedback and "Shorten" in feedback
+        assert "Storage quota exceeded. 0 bytes used, 18 bytes needed for new files, limit 5 bytes" in feedback
