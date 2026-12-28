@@ -198,6 +198,41 @@ def test_sink_receipt_refuses_changed_authority_or_membership(sink_units: tuple[
     assert failures == ["sink-effect owner source shape changed SinkEffectCoordinator"]
 
 
+@pytest.mark.parametrize(
+    ("module", "owner", "before", "after"),
+    (
+        (
+            "execution_repository",
+            "ExecutionRepository",
+            "settle_on(conn, self._payload_store, sites, prior=True)",
+            "settle_on(conn, self._payload_store, sites, prior=False)",
+        ),
+        (
+            "execution/sink_effect_reservation",
+            "SinkEffectReservation",
+            "existing=_member_payloads(prior.values())",
+            "existing=()",
+        ),
+        *(
+            (
+                "execution/sink_effects",
+                "SinkEffectRepository",
+                f"self._reservation.reserve({request}, coordination_token=coordination_token)",
+                f"self._reservation.reserve({request}, coordination_token=other)",
+            )
+            for request in ("request", "built")
+        ),
+    ),
+)
+def test_sink_receipt_binds_prior_evidence_and_both_reserve_delegations(
+    sink_units: tuple[fencing.SourceUnit, ...], module: str, owner: str, before: str, after: str
+) -> None:
+    changed = _changed_unit(sink_units, f"src/elspeth/core/landscape/{module}.py", before, after)
+    failures, receipt = fencing._reserve_sink_effect_disjoint_receipts(changed)
+    assert failures == [f"sink-effect owner source shape changed {owner}"]
+    assert not receipt
+
+
 FRESH_CALL = "                result = sink.reconcile_fresh_member_effect(plan, member, effect_input, attempt_ctx)\n"
 
 

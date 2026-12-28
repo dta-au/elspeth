@@ -73,7 +73,7 @@ def test_postgresql_scheduler_retry_rotation_and_barrier_handoff(tmp_path: Path)
 
         with (
             patch.object(scheduler.leases, "_prepare_candidate", side_effect=change_after_prepare),
-            pytest.raises(AuditIntegrityError, match="Prepared scheduler payload"),
+            pytest.raises(AuditIntegrityError, match="Scheduler image differs from its recorded transition"),
         ):
             scheduler.claim_ready(member_token=member, lease_owner=owner, lease_seconds=60)
         with run.store.db.read_only_connection() as conn:

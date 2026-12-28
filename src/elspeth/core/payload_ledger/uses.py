@@ -10,7 +10,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from sqlalchemy import Connection, String, column, select, tuple_, union_all, values
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
@@ -64,7 +64,7 @@ def write_uses_on(conn: Connection, facts: Iterable[PayloadUse], *, new_run: boo
         if written != wanted:
             raise AuditIntegrityError("RUN admission did not record its exact input evidence")
     elif conn.dialect.name == "postgresql":
-        stmt = pg_insert(uses).on_conflict_do_nothing(index_elements=list(uses.primary_key.columns))
+        stmt = postgresql_insert(uses).on_conflict_do_nothing(index_elements=list(uses.primary_key.columns))
         conn.execute(stmt, [fact._asdict() for fact in sorted(wanted)])
     else:
         # BEGIN IMMEDIATE serializes this difference. The SQLite insert

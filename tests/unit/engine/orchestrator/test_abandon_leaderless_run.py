@@ -23,7 +23,7 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from elspeth.contracts import RunStatus
 from elspeth.contracts.checkpoint import CheckpointDraft, ResumeRefusalCause
-from elspeth.contracts.enums import RunMode, TerminalPath
+from elspeth.contracts.enums import NodeType, RunMode, TerminalPath
 from elspeth.contracts.errors import AbandonRefusedError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -44,6 +44,7 @@ from tests.fixtures.landscape import (
     expire_leader_seat,
     leader_coordination_token,
     make_recorder_with_run,
+    register_test_node,
     register_test_worker,
 )
 
@@ -58,9 +59,29 @@ def _leaderless_run(
     with_checkpoint: bool = True,
     token_count: int = 3,
     expire_seat: bool = True,
+    mode: RunMode = RunMode.LIVE,
 ) -> tuple[RecorderSetup, list[str]]:
     """RUNNING run + ``loading`` source + undecided tokens + active follower, leader seat lapsed."""
-    setup = make_recorder_with_run(run_id="run-leaderless", canonical_version=CANONICAL_VERSION, leader_worker_id=_LEADER_WORKER_ID)
+    if mode is RunMode.LIVE:
+        setup = make_recorder_with_run(run_id="run-leaderless", canonical_version=CANONICAL_VERSION, leader_worker_id=_LEADER_WORKER_ID)
+    else:
+        source = make_recorder_with_run(run_id="source-run")
+        run = source.factory.run_lifecycle.begin_run(
+            config={},
+            canonical_version=CANONICAL_VERSION,
+            run_id="run-leaderless",
+            leader_worker_id=_LEADER_WORKER_ID,
+            run_mode=mode,
+            replay_from_run_id=source.run_id,
+        )
+        node = register_test_node(source.data_flow, run.run_id, "source", node_type=NodeType.SOURCE, plugin_name="source")
+        setup = RecorderSetup(
+            db=source.db,
+            factory=source.factory,
+            run_id=run.run_id,
+            source_node_id=node,
+            coordination_token=leader_coordination_token(source.factory, run.run_id),
+        )
     setup.factory.run_lifecycle.record_run_source(
         source_node_id=setup.source_node_id,
         source_name="primary",
@@ -196,12 +217,7 @@ class TestAbandonLeaderlessRun:
     @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
     @pytest.mark.parametrize("terminal", [RunStatus.FAILED, RunStatus.INTERRUPTED])
     def test_exhausted_nonlive_run_refuses_resume_and_closes_tokens(self, mode: RunMode, terminal: RunStatus) -> None:
-        setup, token_ids = _leaderless_run(lifecycle_state=RunSourceLifecycleState.EXHAUSTED, expire_seat=False)
-        setup.factory.run_lifecycle.begin_run(config={}, canonical_version=CANONICAL_VERSION, run_id="source-run")
-        with setup.db.write_connection() as conn:
-            conn.execute(
-                update(runs_table).where(runs_table.c.run_id == setup.run_id).values(run_mode=mode.value, replay_from_run_id="source-run")
-            )
+        setup, token_ids = _leaderless_run(lifecycle_state=RunSourceLifecycleState.EXHAUSTED, expire_seat=False, mode=mode)
 
         setup.factory.run_lifecycle.complete_run(terminal, coordination_token=setup.coordination_token)
         assert _abandoned_token_ids(setup) == sorted(token_ids)

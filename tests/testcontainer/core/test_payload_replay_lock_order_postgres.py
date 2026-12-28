@@ -77,8 +77,15 @@ def test_concurrent_header_after_content_insert(ledger_db: LandscapeDB, tmp_path
             with separate.read_only_connection() as conn:
                 assert conn.scalar(select(runs_table.c.run_id).where(runs_table.c.run_id == "target")) is None
             if other == "standalone":
-                writing = pool.submit(writer.store, b"source payload 3")
-                assert writing.result(10) == sha256(b"source payload 3").hexdigest()
+
+                def write_after_copy() -> str:
+                    digest = writer.store(b"source payload 3")
+                    assert owner_uses(separate, "RUN", "target") == expected("target")
+                    return digest
+
+                writing = pool.submit(write_after_copy)
+                _wait_until_blocked(ledger_db)
+                assert not writing.done()
                 assert not first.done()
             else:
                 competing = pool.submit(promoted, target if other == "same-start" else beside, mode=RunMode.REPLAY)
@@ -87,7 +94,11 @@ def test_concurrent_header_after_content_insert(ledger_db: LandscapeDB, tmp_path
                     assert not competing.done()
             release.set()
             token = first.result(120)
-            if other == "same-start":
+            if other == "standalone":
+                digest = sha256(b"source payload 3").hexdigest()
+                assert writing.result(10) == digest
+                assert owner_uses(separate, "RUN", "beside") == {(writer.binding.namespace, "RUN", "beside", "CONTENT", "", digest)}
+            elif other == "same-start":
                 assert competing.result(120) == token
             elif other == "second-child":
                 competing.result(120)

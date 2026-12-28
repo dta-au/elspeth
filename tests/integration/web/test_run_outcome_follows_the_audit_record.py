@@ -28,14 +28,13 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core import rate_limit
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape import database as landscape_database
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.held_locks import LockWaitStopped
 from elspeth.core.payload_ledger.activation import ActivationTarget
-from elspeth.core.payload_ledger.files import MissingPayloadError, MissKind, PayloadObservation
+from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.web import app as app_module
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
@@ -616,19 +615,7 @@ class _SetupThatFails:
 
 
 def _content_that_is_gone() -> MissingPayloadError:
-    binding = PayloadBinding(store_id="store", namespace="parent", root_id="root", root=Path("payloads"))
-    return MissingPayloadError(
-        PayloadObservation(
-            binding=binding,
-            sha256="0" * 64,
-            incarnation=1,
-            byte_receipt="receipt",
-            attempt_id="attempt",
-            temp_id=None,
-            quarantine_ids=(),
-            kind=MissKind.MISSING,
-        )
-    )
+    return MissingPayloadError("Registered payload absent from the local store")
 
 
 def _lease_is_held(run: _HeldRun) -> bool:

@@ -32,7 +32,7 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import WRITE_INTENT_OPTION, LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import result_payloads
 from elspeth.core.landscape.execution.result_payloads import SinkPayloads
@@ -236,7 +236,11 @@ class ResultPayloadCases:
         calls: list[bool] = []
         check = RunPayloadStore.require_read_authority_on
 
-        def move(self, conn):
+        def move(self, conn: Connection) -> None:
+            # Acquisition also validates the pages on a read-only connection.
+            if WRITE_INTENT_OPTION not in conn.get_execution_options():
+                check(self, conn)
+                return
             if len(calls) == page:
                 seat = run_coordination_table
                 conn.execute(seat.update().values(leader_epoch=seat.c.leader_epoch + 1))

@@ -53,18 +53,22 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
     ("module", "before", "after"),
     [
         ("uses", "conn.execute(stmt,", "other.execute(stmt,"),
-        ("uses", "conn.execute(uses.insert()", "other.execute(uses.insert()"),
+        ("uses", "conn.execute(uses.insert().returning(uses)", "other.execute(uses.insert().returning(uses)"),
+        ("uses", "conn.execute(uses.insert(),", "other.execute(uses.insert(),"),
         ("uses", "conn.execute(stmt,", "conn.commit()\n        conn.execute(stmt,"),
         ("uses", "conn.execute(stmt,", "conn = other\n        conn.execute(stmt,"),
         ("uses", "conn.execute(stmt,", "with db.write_connection() as other:\n            conn.execute(stmt,"),
         ("uses", "def write_uses_on(conn: Connection", "def write_uses_on(other: Connection"),
-        ("admission", "write_uses_on(conn, facts)", "write_uses_on(other, facts)"),
+        ("admission", "write_uses_on(conn, facts, new_run=True)", "write_uses_on(other, facts, new_run=True)"),
         ("admission", "inherit_on(conn, admission.binding,", "inherit_on(other, admission.binding,"),
         ("inheritance", "conn.execute(uses.insert()", "other.execute(uses.insert()"),
         ("member", "existing=True", "existing=False"),
         ("runtime", "existing=True", "existing=False"),
         ("row_references", "write_uses_on(conn, facts)", "write_uses_on(other, facts)"),
-        ("row_references", "write_uses_on(conn, facts)", "conn.commit()\n        write_uses_on(conn, facts)"),
+        ("row_references", "write_uses_on(conn, facts)", "conn.commit()\n                write_uses_on(conn, facts)"),
+        ("row_references", "if rollback_owner:", "if True:"),
+        ("row_references", "conn.rollback()", "other.rollback()"),
+        ("row_references", "with conn.begin_nested() if", "with other.begin_nested() if"),
         ("store", "from functools import partial", "from foreign import partial"),
         ("store", "from elspeth.core.landscape.run_coordination_repository import", "from foreign import"),
         ("store", "from elspeth.core.payload_ledger.durability import durable_phase", "from foreign import durable_phase"),
@@ -87,6 +91,8 @@ def _change(units: Sequence[gate.SourceUnit], path: str, before: str, after: str
         ("landscape/run_lifecycle_repository", "with admit_run_on(conn,", "with admit_run_on(other,"),
         ("landscape/data_flow/tokens", "_settle_children_on(conn, prepared,", "_settle_children_on(other, prepared,"),
         ("landscape/execution/result_payloads", "settle_on(conn, self.store, page,", "settle_on(other, self.store, page,"),
+        ("landscape/execution/result_payloads", "tuple(existing), prior=True", "tuple(existing), prior=False"),
+        ("landscape/execution/result_payloads", "publish_on(conn, tuple(existing)", "publish_on(other, tuple(existing)"),
         ("landscape/scheduler/payloads", "settle_on(conn, self.store, page,", "settle_on(other, self.store, page,"),
         (
             "landscape/scheduler/leases",
@@ -100,7 +106,7 @@ def test_ledger_owner_requires_exact_connection_and_opener(graph: _Graph, module
     path = (_L + module.removeprefix("landscape/") if module.startswith("landscape/") else _P + module) + ".py"
     original = next(u for u in units if u.path == path)
     changed = next(u for u in _change(units, path, before, after) if u.path == path)
-    # Check the form independently of the pending source fingerprints.
+    # Check the form independently of the final production inventory.
     assert not _unit_problems(original)
     assert _unit_problems(changed)
 

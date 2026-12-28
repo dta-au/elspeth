@@ -573,6 +573,10 @@ async def test_web_run_reads_stored_content_that_belongs_to_its_user(tmp_path: P
                 stable_status = {
                     k: v for k, v in status.json().items() if k not in ("run_id", "landscape_run_id", "started_at", "finished_at")
                 }
+                # Equally frequent failures can put different nodes in the three sample slots.
+                message, marker, samples = stable_status["error"].partition(" Top per-row failures:\n")
+                assert marker and len(samples.splitlines()) == 3
+                stable_status["error"] = message
                 stable_story = {
                     k: v
                     for k, v in story.json().items()

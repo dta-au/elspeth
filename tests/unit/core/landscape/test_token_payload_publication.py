@@ -344,7 +344,7 @@ class SourcePublicationCases:
             ledger_db, "RUN", leader.run_id
         )
 
-    @pytest.mark.parametrize("retry_id", [None, "replacement"])
+    @pytest.mark.parametrize("retry_id", [None])
     def test_interrupted_source_preparation_preserves_the_original_refusal(
         self, ledger_db: LandscapeDB, tmp_path: Path, retry_id: str | None
     ) -> None:

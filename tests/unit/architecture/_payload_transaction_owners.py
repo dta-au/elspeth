@@ -21,6 +21,8 @@ _PREFIX = "elspeth.core.payload_ledger."
 _BUSINESS = "elspeth.core.landscape."
 _USE = "uses.write_uses_on"
 _SITE = "row_references.settle_on"
+_SINK_RETRY = "execution.result_payloads.SinkPayloads.acquire"
+_PRIOR_MEMBERS = "cls(writer, frozenset(rows), ()).publish_on"
 _HEADER = "admission._check_header"
 _INHERIT = "inheritance.inherit_on"
 _ADMIT = "admission.admit_run_on"
@@ -54,24 +56,27 @@ _READERS = {
     "runtime.RunPayloadStore.resume": (_INHERIT,),
     "member.member_payload_store": (_INHERIT,),
 }
-# Existing hashes await the lead's review. New bodies fail closed until reviewed.
+# Bind the connection owners, callbacks and both fresh and prior-image decisions.
 _SHAPES = {
-    _ADMIT: "928b6730f0c82915d2b8de7c",
-    "grants.ShareGrants.create": "08ce8244a5a03d616f160033",
-    "grants.ShareGrants.close": "60e9e3aadfdf5ab13c8b4295",
+    _ADMIT: "76d154df75f374076ab138d6",
+    "grants.ShareGrants.create": "8f1a6d2072ca76440f532f2a",
+    "grants.ShareGrants.close": "ef194e0e0281e4188ead1b2c",
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
-    "grants.ShareGrants._transaction": "3b0471cb674c6d924071f9aa",
-    "store.LedgerStore._authorize": "b79811842d6b285cc1713fe9",
-    "store.LedgerStore.register": "PENDING",
-    "rejections._save_refusals": "PENDING",
-    "store.LedgerStore.settle": "PENDING",
-    "grants.ShareGrants._decide_import": "PENDING",
-    _USE: "PENDING",
-    _SITE: "PENDING",
-    _HEADER: "PENDING",
-    _INHERIT: "PENDING",
-    "admission.matches_admission_on": "PENDING",
-    "admission.load_admission_on": "PENDING",
+    "grants.ShareGrants._transaction": "84dd16fbf759856543927aa1",
+    "store.LedgerStore._authorize": "b3491ce93058ea03f963b5d3",
+    "store.LedgerStore._locked_worker_run": "b7ed084887d232026b14c2e9",
+    "store.LedgerStore._current_query": "c325091b8483e2ceedc692bc",
+    "store.LedgerStore.register": "bebd4b34eafaf9cb603cf911",
+    "rejections._save_refusals": "bf8d2599fc1b038ae86f62e2",
+    "store.LedgerStore.settle": "7e7924a1ba48f2a2c64511cf",
+    "grants.ShareGrants._decide_import": "9207dc5149102f6440f33c41",
+    _USE: "b889a73c1072bda2125c06b4",
+    _SITE: "c16efcaf31c3aed1016f1ef6",
+    _HEADER: "5ecf009def602693294fdc11",
+    "inheritance._source_on": "aaae1666acf207cadf664327",
+    _INHERIT: "9798ff8024338e5239a8f732",
+    "admission.matches_admission_on": "5c2649277a7dfec465473a32",
+    "admission.load_admission_on": "c5277525958f2112be66d105",
 }
 
 # The business repositories forward prepared facts or compare prior sites.
@@ -118,6 +123,7 @@ _FENCED = {
     "scheduler.queue.SchedulerQueueRepository.ingest_quarantine_row_with_pending_sink": ("self._payloads.publish_on",),
 }
 _ESTABLISHMENT = {
+    _SINK_RETRY: (_PRIOR_MEMBERS,),
     "run_lifecycle_repository.RunLifecycleRepository.begin_run": (_ADMIT,),
     "execution.node_payloads.hold_routing_reason": (_SITE,),
     "execution.operation_payloads.prepare_operation_payload": (_SITE,),
@@ -141,6 +147,7 @@ _REVIEWED = _OPERATIONS.keys() | _INDEPENDENT.keys() | _READERS.keys() | _SHAPES
 _REFERENCES = {_PREFIX + symbol: symbol for symbol in (_USE, _SITE, _ADMIT, _INHERIT, _HEADER)}
 _TERMINALS = {name.rsplit(".", 1)[-1] for name in _REFERENCES} | _BRIDGE_METHODS
 _FACTORIES = {
+    "nullcontext": "contextlib.nullcontext",
     "partial": "functools.partial",
     "defer_journal_delivery": _BUSINESS + "journal.defer_journal_delivery",
     "lock_run_admission_on": _PREFIX + "admission.lock_run_admission_on",
@@ -217,9 +224,14 @@ def _connection_parameter(function: _Function, resolver: fence._Resolver) -> boo
 def _operation_problem(symbol: str, function: _Function, resolver: fence._Resolver) -> str | None:
     if not _connection_parameter(function, resolver):
         return "missing or rebound Connection parameter"
+    # Only the reviewed SQLite path may abort its owner on failure. Bind the
+    # guard, savepoint, rollback and re-raise together before admitting either.
+    reviewed_site = symbol == _SITE and _fingerprint(function) == _SHAPES[_SITE]
     for part in fence._walk_same_scope(function):
         if isinstance(part, (ast.With, ast.AsyncWith)):
             for item in part.items:
+                if reviewed_site and ast.unparse(item) == "conn.begin_nested() if sqlite_write and (not rollback_owner) else nullcontext()":
+                    continue
                 if not (
                     isinstance(item.context_expr, ast.Call)
                     and isinstance(item.context_expr.func, ast.Attribute)
@@ -230,6 +242,8 @@ def _operation_problem(symbol: str, function: _Function, resolver: fence._Resolv
         if not isinstance(part, ast.Call):
             continue
         if symbol == _ADMIT and fence._dotted_name(part.func) == "tx.rollback":
+            continue
+        if reviewed_site and ast.unparse(part) == "conn.rollback()":
             continue
         if fence._call_name(part) in _ENDS_TRANSACTION:
             return "helper takes ownership of its caller's transaction"
@@ -295,6 +309,12 @@ def _within_owner(symbol: str, function: _Function, call: ast.Call, resolver: fe
         return False
     if symbol.startswith("grants."):
         return ast.unparse(owners[0]) == "self._decision(confirmed)"
+    if symbol == _SINK_RETRY:
+        return (
+            ast.unparse(owners[0]) == "db.read_only_connection()"
+            and ast.unparse(call) == f"{_PRIOR_MEMBERS}(conn, tuple(existing), prior=True)"
+            and not fence._parameter_rebound(function, "db")
+        )
     if symbol in _READERS:
         expected = "fenced_member_transaction" if symbol.startswith("member.") else "fenced_leader_transaction"
     elif symbol.startswith("execution."):
@@ -366,6 +386,8 @@ def _caller_target(node: ast.Name | ast.Attribute, resolver: fence._Resolver) ->
     if qualified in _REFERENCES:
         return _REFERENCES[qualified]
     if isinstance(node, ast.Attribute) and node.attr in _BRIDGE_METHODS:
+        if node.attr == "publish_on" and ast.unparse(node) == _PRIOR_MEMBERS:
+            return _PRIOR_MEMBERS
         return fence._dotted_name(node) or "<unresolved publication>"
     if isinstance(node, ast.Name) and node.id in _RELAYS:
         expected, unresolved = _RELAYS[node.id]

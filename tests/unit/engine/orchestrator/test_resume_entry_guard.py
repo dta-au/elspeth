@@ -68,11 +68,15 @@ def db() -> LandscapeDB:
     return make_landscape_db()
 
 
-def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str, policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY) -> None:
+def _insert_run(
+    db: LandscapeDB, run_id: str, *, status: RunStatus | str, policy: RateLimitPolicy = NO_RATE_LIMIT_REGISTRY, mode: RunMode = RunMode.LIVE
+) -> None:
     with db.write_connection() as conn:
         conn.execute(
             runs_table.insert().values(
                 run_id=run_id,
+                run_mode=mode.value,
+                replay_from_run_id=None if mode is RunMode.LIVE else "source",
                 started_at=datetime.now(UTC),
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
@@ -326,11 +330,7 @@ class TestResumeEntryGuard:
     @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
     def test_stored_nonlive_run_refused_before_checkpoint_work(self, db: LandscapeDB, mode: RunMode) -> None:
         _insert_run(db, "source", status=RunStatus.COMPLETED)
-        _insert_run(db, "attempt", status=RunStatus.FAILED)
-        with db.write_connection() as conn:
-            conn.execute(
-                update(runs_table).where(runs_table.c.run_id == "attempt").values(run_mode=mode.value, replay_from_run_id="source")
-            )
+        _insert_run(db, "attempt", status=RunStatus.FAILED, mode=mode)
         coordinator, checkpoints = _coordinator(db)
 
         with pytest.raises(OrchestrationInvariantError, match=f"Cannot resume {mode.value} run"):

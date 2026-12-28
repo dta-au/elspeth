@@ -112,9 +112,9 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
         "linear": {
             "counters": {
                 "statements": (923, 124),
-                "commits": (99, 12),
+                "commits": (97, 11),
                 "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (17, 15),
+                "core.canonical.stable_hash": (15, 14),
                 "contracts.hashing.canonical_json": (135, 87),
                 "contracts.hashing.stable_hash": (48, 46),
             },
@@ -223,7 +223,7 @@ UPDATE token_work_items 1 2
                 "statements": (984, 524),
                 "commits": (108, 50),
                 "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (21, 27),
+                "core.canonical.stable_hash": (19, 23),
                 "contracts.hashing.canonical_json": (143, 180),
                 "contracts.hashing.stable_hash": (52, 98),
             },
@@ -341,9 +341,9 @@ UPDATE token_work_items 1 11
         "linear": {
             "counters": {
                 "statements": (784, 95),
-                "commits": (99, 12),
+                "commits": (97, 11),
                 "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (17, 15),
+                "core.canonical.stable_hash": (15, 14),
                 "contracts.hashing.canonical_json": (135, 87),
                 "contracts.hashing.stable_hash": (48, 46),
             },
@@ -449,7 +449,7 @@ UPDATE token_work_items 1 11
                 "statements": (824, 391),
                 "commits": (108, 50),
                 "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (21, 27),
+                "core.canonical.stable_hash": (19, 23),
                 "contracts.hashing.canonical_json": (143, 180),
                 "contracts.hashing.stable_hash": (52, 98),
             },

@@ -1,12 +1,12 @@
 """Direct use and refusal controls for source validation, retries and cold recovery."""
 
 from dataclasses import replace
-from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
-from elspeth.contracts.audit import Token
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
@@ -21,22 +21,28 @@ from elspeth.contracts.payload_dependencies import (
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.dag import ExecutionGraph
-from elspeth.core.landscape.scheduler.queue_identity import queue_image_identity
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.execution.result_payloads import require_barrier_tokens_on
+from elspeth.core.landscape.scheduler.payloads import _Envelope
 from elspeth.core.landscape.scheduler.work_items import work_item_id
+from elspeth.core.landscape.schema import coalesce_effects_table, tokens_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.rejections import RefusedReference
+from elspeth.core.payload_ledger.rejections import RefusedReference, refused_references_on
+from elspeth.core.payload_ledger.row_references import RowReferences
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.uses import (
-    CoalesceEffect,
     PayloadUse,
-    inherited_refusals,
     membership_uses,
     reader_refusal,
     refusal_key,
-    require_coalesce_effect,
+    require_coalesce_hashes,
     settled_dependencies,
     site_prefix,
     site_uses,
 )
+from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
+from tests.fixtures.run_payload_admission import active_run_payload
+from tests.unit.core.landscape.test_token_payload_controls import _Path, _prepare
 
 _SHARED = sha256(b"registered later").hexdigest()
 _GOOD = sha256(b"ok").hexdigest()
@@ -161,7 +167,8 @@ def _image(
     barrier: str | None = None,
     success: str = "out",
 ) -> str:
-    return queue_image_identity(
+    return _Envelope(
+        cursor=(0, None, "[]", None, None, None, None),
         run_id="run",
         token_id=branch,
         row_id=row,
@@ -173,18 +180,43 @@ def _image(
         pending_sink_name=sink,
         held_queue=queue,
         held_barrier=barrier,
+    ).prefix
+
+
+@pytest.fixture
+def refused_member(ledger_db: LandscapeDB, tmp_path: Path) -> RunPayloadStore:
+    store = active_run_payload(ledger_db, tmp_path / "payload", "run")
+    assert (
+        RowReferences(store, row_id="b").prepare(
+            DependencyManifest((_LATER,)), owner_table="tokens", prefix=_image(row="b"), refused=lambda: ("member", _GOOD)
+        )
+        == ()
     )
+    # Registration after the refusal must not change what batch outputs inherit.
+    assert store.store(b"registered later") == _SHARED
+    return store
 
 
 @pytest.mark.parametrize("branch", ["left", "right"])
-def test_waiting_sibling_keeps_its_role_but_new_outputs_continue_member_refusal(branch: str) -> None:
-    decisions: dict[tuple[str, ...], RefusedReference] = {("b", _SHARED): replace(_BATCH, batch_output=False)}
+def test_waiting_sibling_keeps_its_role_but_new_outputs_continue_member_refusal(branch: str, refused_member: RunPayloadStore) -> None:
     waiting = _image(branch=branch, barrier="four")
     manifest = DependencyManifest((_LATER,))
     roles = site_uses(namespace="ns", run_id="run", prefix=waiting, direct=(), manifest=manifest)
-    assert inherited_refusals(row_id="a", member_rows=("a", "b"), manifest=manifest, decisions=decisions) == {_SHARED: _BATCH.failure}
-    decisions["a", _SHARED] = _BATCH
-    assert inherited_refusals(row_id="a", member_rows=("b",), manifest=manifest, decisions=decisions) == {}
+    for members in (("a", "b"), ("b",)):
+        assert (
+            RowReferences(refused_member, row_id="a", batch_rows=members).prepare(
+                manifest,
+                owner_table="aggregation_result_outputs",
+                prefix=site_prefix(run_id="run", table="aggregation_result_outputs", durable_key=canonical_json((branch, 0))),
+                refused=lambda: (branch, _GOOD),
+            )
+            == ()
+        )
+        with refused_member.db.read_only_connection() as conn:
+            decisions = refused_references_on(
+                conn, namespace=refused_member.binding.namespace, run_id="run", references=(("a", _SHARED), ("b", _SHARED))
+            )
+        assert decisions == {("a", _SHARED): _BATCH, ("b", _SHARED): replace(_BATCH, batch_output=False)}
     assert (
         settled_dependencies(
             namespace="ns", run_id="run", prefix=waiting, direct=(), manifest=manifest, row_id="a", recorded=roles, decisions=decisions
@@ -233,7 +265,21 @@ def test_queue_identity_preserves_phase_exact_text_and_zero_file_destinations() 
         ("pending_sink", "one", None, None),
     ):
         assert _image(sink=sink, queue=queue, barrier=barrier) == stable_hash(
-            (f"token_work_items:{item}:{phase}", "run", "right", "a", "read", 2, 1, "out", sink, queue, barrier, sha256(b"{}").hexdigest())
+            (
+                f"token_work_items:{item}:{phase}",
+                "run",
+                "right",
+                "a",
+                "read",
+                2,
+                (0, None, "[]", None, None, None, None),
+                1,
+                "out",
+                sink,
+                queue,
+                barrier,
+                sha256(b"{}").hexdigest(),
+            )
         )
     images = (
         _image(),
@@ -286,11 +332,13 @@ def test_settled_retry_honours_saved_refusal_and_self_evident_malformed_input() 
         )
 
 
-def test_producer_evidence_cannot_inherit_a_members_row_refusal() -> None:
+def test_producer_evidence_cannot_inherit_a_members_row_refusal(refused_member: RunPayloadStore) -> None:
     producer = PayloadDependency(_SHARED, "fetch", "blob_ref", DependencyKind.FETCH)
     manifest = DependencyManifest((producer, _LATER))
     with pytest.raises(AuditIntegrityError, match="producer"):
-        inherited_refusals(row_id="a", member_rows=("b",), manifest=manifest, decisions={("b", _SHARED): _BATCH})
+        RowReferences(refused_member, row_id="a", batch_rows=("b",)).prepare(
+            manifest, owner_table="aggregation_result_outputs", prefix=_image(), refused=lambda: ("out", _GOOD)
+        )
     with pytest.raises(AuditIntegrityError, match="lacks"):
         settled_dependencies(
             namespace="ns",
@@ -471,23 +519,14 @@ def test_aggregation_equal_decoded_values_cannot_replace_the_envelope_contract()
         )
 
 
-_RESULT = Token("child", "a", datetime(2026, 1, 1, tzinfo=UTC), "run", join_group_id="join", step_in_pipeline=3, token_data_ref=_GOOD)
 _PARENTS = ("right", "left")
-_EFFECT = CoalesceEffect(
-    run_id="run",
-    coalesce_node_id="merge",
-    result_token_id="child",
-    row_id="a",
-    result_join_group_id="join",
-    expected_token_data_ref=_GOOD,
-    parent_set_hash=stable_hash(("left", "right")),
-    effect_hash=stable_hash({"ordered_parent_ids": _PARENTS, "step_in_pipeline": 3, "token_data_ref": _GOOD}),
-)
+_PARENT_HASH = stable_hash(("left", "right"))
+_EFFECT_HASH = stable_hash({"ordered_parent_ids": _PARENTS, "step_in_pipeline": 3, "token_data_ref": _GOOD})
 
 
 def test_coalesce_agrees_with_token_identity_and_retains_nested_token_sites() -> None:
-    require_coalesce_effect(token=_RESULT, node_id="merge", ordered_parent_ids=_PARENTS, effect=_EFFECT)
-    prefix = site_prefix(run_id="run", table="tokens", durable_key=_RESULT.token_id)
+    require_coalesce_hashes(_PARENTS, 3, _GOOD, _PARENT_HASH, _EFFECT_HASH)
+    prefix = site_prefix(run_id="run", table="tokens", durable_key="child")
     manifest = DependencyManifest((_LATER,))
     direct = (("token_data_ref", _GOOD),)
     uses = site_uses(namespace="ns", run_id="run", prefix=prefix, direct=direct, manifest=manifest)
@@ -511,29 +550,38 @@ def test_coalesce_agrees_with_token_identity_and_retains_nested_token_sites() ->
 
 
 def test_coalesce_ref_equality_alone_misses_changes_to_both_refs_or_parent_order() -> None:
-    with pytest.raises(AuditIntegrityError, match="Missing"):
-        require_coalesce_effect(token=_RESULT, node_id="merge", ordered_parent_ids=_PARENTS, effect=None)
-    for token in (
-        replace(_RESULT, token_id="other"),
-        replace(_RESULT, row_id="other"),
-        replace(_RESULT, run_id="other"),
-        replace(_RESULT, join_group_id="other"),
-        replace(_RESULT, token_data_ref=_SHARED),
+    for parents, step, digest, parent_hash in (
+        (_PARENTS, 3, _SHARED, _PARENT_HASH),
+        (tuple(reversed(_PARENTS)), 3, _GOOD, _PARENT_HASH),
+        (_PARENTS, 3, _GOOD, _GOOD),
+        (_PARENTS, 4, _GOOD, _PARENT_HASH),
     ):
-        with pytest.raises(AuditIntegrityError, match="differs"):
-            require_coalesce_effect(token=token, node_id="merge", ordered_parent_ids=_PARENTS, effect=_EFFECT)
-    with pytest.raises(AuditIntegrityError, match="differs"):
-        require_coalesce_effect(token=_RESULT, node_id="other", ordered_parent_ids=_PARENTS, effect=_EFFECT)
-    with pytest.raises(AuditIntegrityError, match="hashes"):
-        require_coalesce_effect(
-            token=replace(_RESULT, token_data_ref=_SHARED),
-            node_id="merge",
-            ordered_parent_ids=_PARENTS,
-            effect=_EFFECT._replace(expected_token_data_ref=_SHARED),
-        )
-    with pytest.raises(AuditIntegrityError, match="hashes"):
-        require_coalesce_effect(token=_RESULT, node_id="merge", ordered_parent_ids=tuple(reversed(_PARENTS)), effect=_EFFECT)
-    with pytest.raises(AuditIntegrityError, match="hashes"):
-        require_coalesce_effect(token=_RESULT, node_id="merge", ordered_parent_ids=_PARENTS, effect=_EFFECT._replace(parent_set_hash=_GOOD))
-    with pytest.raises(AuditIntegrityError, match="hashes"):
-        require_coalesce_effect(token=replace(_RESULT, step_in_pipeline=4), node_id="merge", ordered_parent_ids=_PARENTS, effect=_EFFECT)
+        with pytest.raises(AuditIntegrityError, match="hashes"):
+            require_coalesce_hashes(parents, step, digest, parent_hash, _EFFECT_HASH)
+
+
+def test_coalesce_receipt_must_belong_to_the_exact_result(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    drive = _prepare(ledger_db, tmp_path, _Path.COALESCE, finalize_coalesce=True)
+    (child,) = drive.perform(drive.factory, drive.digest).token_ids
+    with ledger_db.write_connection() as conn:
+        token = conn.execute(select(tokens_table).where(tokens_table.c.token_id == child)).one()
+        expected = {child: ("coalesce", token.token_data_ref)}
+        require_barrier_tokens_on(conn, token.run_id, expected, merged=True)
+        with pytest.raises(AuditIntegrityError, match="Missing"):
+            require_barrier_tokens_on(conn, token.run_id, expected, merged=True, effect_id="other")
+        for run_id, token_id, node, digest in (
+            ("other", child, "coalesce", token.token_data_ref),
+            (token.run_id, "other", "coalesce", token.token_data_ref),
+            (token.run_id, child, "other", token.token_data_ref),
+            (token.run_id, child, "coalesce", drive.other),
+        ):
+            with pytest.raises(AuditIntegrityError, match="differs"):
+                require_barrier_tokens_on(conn, run_id, {token_id: (node, digest)}, merged=True)
+        # Read the damaged receipt before the composite foreign keys are checked at commit.
+        conn.exec_driver_sql("PRAGMA defer_foreign_keys=ON")
+        for field in ("row_id", "result_join_group_id"):
+            savepoint = conn.begin_nested()
+            assert conn.execute(coalesce_effects_table.update().values({field: "other"})).rowcount == 1
+            with pytest.raises(AuditIntegrityError, match="receipt differs"):
+                require_barrier_tokens_on(conn, token.run_id, expected, merged=True)
+            savepoint.rollback()

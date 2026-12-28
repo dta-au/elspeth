@@ -1608,16 +1608,16 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "SessionImportRepository.prepare",
         "shared_import_files",
         "insert",
-        "17164e4392c727f2",
+        "69ccff77f62ebb3c",
         1,
         "SharedImportAuthority",
     ),
     # The two dialect constructors feed the same conflict-safe statement.
     WriterIdentity(
-        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "99ddccc85521b080", 1, "SharedImportAuthority"
+        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "2fab9170bfa6d122", 1, "SharedImportAuthority"
     ),
     WriterIdentity(
-        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "99ddccc85521b080", 2, "SharedImportAuthority"
+        _SHARED_IMPORT_PATH, "SessionImportRepository.prepare", "shared_imports", "upsert", "2fab9170bfa6d122", 2, "SharedImportAuthority"
     ),
     WriterIdentity(
         _SHARED_IMPORT_PATH,
@@ -1660,7 +1660,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "SessionImportRepository.prepare",
         "<sessions-write-connection>",
         "write_connection",
-        "e5ed14bf55cc3e52",
+        "709224e984d5efec",
         1,
         "SharedImportAuthority",
     ),
@@ -1669,7 +1669,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "SessionImportRepository.resolve",
         "<sessions-write-connection>",
         "write_connection",
-        "6a1d894e5d4554db",
+        "952efbd80a969c39",
         1,
         "SharedImportAuthority",
     ),
@@ -6245,7 +6245,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "RunLifecycleRepository.materialize_cancelled_permit",
         "<non-session-write-connection>",
         "write_connection",
-        "10f12de40104431b",
+        "5e36c0674bcaf494",
         1,
         None,
         connection_escape=True,
@@ -7030,6 +7030,46 @@ _DECLARED_NON_SESSION_PACKAGES = (
     "src/elspeth/core/retention/",
 )
 _SESSION_SHAPED_IMPORT_ROOT = "elspeth.web"
+_DURABILITY_SHA256 = "e2ce72f34fff24627648b1f92ac547a13d0bb7d150a29bd3385be06d4ca82cd9"
+_REPLAY_STORE_SHA256 = "1a4911f17e6a88871b92c055e11a078f5f63028b2b8945810dc16dfc283d5482"
+# Exact read transfers whose receivers are reached through the run store or
+# a confirmation reader. A change to the opening expression, enclosing code
+# or imports withdraws the proof. Every other caller still needs its own proof.
+_PAYLOAD_READ_TRANSFERS = {
+    # The coordinator takes its LandscapeDB in __init__. Both replay
+    # readers first require RunPayloadStore and use that store's database.
+    ("src/elspeth/engine/orchestrator/run_lifecycle.py", "RunLifecycleCoordinator.run"): (
+        "matches_admission_on(conn, run_id=run_id, admission=admission, permit=run_start_permit)",
+        "bea9625f426938bbc247efd1713e31d462e343890ef7f2eb56014ab0cf31582d",
+    ),
+    ("src/elspeth/core/replay_payload_store.py", "_require_declaration"): (
+        "settled_page_on(conn, store, {prefix: (None, fields, manifest)}, recorded=recorded, source_run_id=source_run_id)",
+        _REPLAY_STORE_SHA256,
+    ),
+    ("src/elspeth/core/replay_payload_store.py", "collect_source_payload_refs.record_inputs"): (
+        "settled_page_on(conn, source_store, page, recorded=published, source_run_id=source_run_id)",
+        _REPLAY_STORE_SHA256,
+    ),
+    ("src/elspeth/core/landscape/execution/node_payloads.py", "hold_routing_reason"): (
+        "settle_on(conn, store, {key: facts}, prior=True)",
+        "47f6e2a7bcd739709e5eb61e6b29be468de23b4e35b361d5d62ad6d799ee0354",
+    ),
+    ("src/elspeth/core/landscape/execution/result_payloads.py", "hold_sink_member"): (
+        "require_sink_members_on(conn, run_id=store.run_id, effect_id=member.effect_id)",
+        "9a3d8fa12ba4e9e95ad92f3f7b520fce9b49303b19ae1ba8ce3b5fba68a84415",
+    ),
+    ("src/elspeth/core/landscape/scheduler/leases.py", "SchedulerLeaseRepository._prepare_candidate"): (
+        "payloads.existing_on(conn, (row,))",
+        "7040440a2ddcd0240a4c80d17c186e2b02ed8f1bd381a2035d546aae49cd549c",
+    ),
+    ("src/elspeth/core/payload_ledger/row_references.py", "RowReferences.prepare"): (
+        "settled_on(conn, store, row_id=self._row_id, prefix=prefix, direct=direct, manifest=manifest)",
+        "cee10ca2fdac5f133cbed84777ee228579c49d8819d3634279c04b69478cc005",
+    ),
+    # _stable_write binds the writer's engine. _confirm checks the fresh
+    # reader's engine, transaction and durability before invoking confirm.
+    ("src/elspeth/core/payload_ledger/durability.py", "_confirm"): ("confirm(conn)", _DURABILITY_SHA256),
+}
 _SESSION_ENGINE_FACTORY_PATH = "src/elspeth/web/sessions/engine.py"
 # Acceptance probe seam (P4-D6 family J, ruling 2026-09-07): the deployment
 # acceptance drivers execute the controller's probe SQL against the
@@ -10994,12 +11034,7 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             if definition.name == "_require_local":
                 return (
                     peer.path == "src/elspeth/core/payload_ledger/durability.py"
-                    # Rebound when the confirmation read gained its repeat
-                    # loop in _confirm, and again when durable_phase was added
-                    # beside it and a parameter of _attempt got another name.
-                    # _require_local itself is unchanged.
-                    and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest()
-                    == "fab748ae06623eaa5ad42ef6afb7f7ae37914ea7971246641ee0ce3a11c5dc76"
+                    and hashlib.sha256(stable_ast_dump(peer.tree).encode()).hexdigest() == _DURABILITY_SHA256
                 )
             return (
                 peer.path == "src/elspeth/core/schema_shape.py"
@@ -12198,6 +12233,24 @@ class _CallerSideProof:
                 parameter,
                 instance_method=instance_method,
             )
+            # Only the source coordinates are unpacked here. Follow the
+            # first argument back through check_on to its actual transaction.
+            if (
+                argument is None
+                and parameter == "conn"
+                and targets is True
+                and collector.path == "src/elspeth/core/payload_ledger/rejections.py"
+                and definition.name == "source_is_current_on"
+                and caller.path == "src/elspeth/core/payload_ledger/runtime.py"
+                and _symbol(call) == "RunPayloadStore._check.check_on"
+                and ast.unparse(call) == "source_is_current_on(conn, self._ledger, *source)"
+                and hashlib.sha256(stable_ast_dump(caller.tree).encode()).hexdigest()
+                == "5bf733c9c43b35fe220563126175bab96e9816cc70560ae63dd876506d977eb2"
+                and not definition.args.posonlyargs
+                and definition.args.args
+                and definition.args.args[0].arg == parameter
+            ):
+                argument = call.args[0]
             if argument is None:
                 return False
             if isinstance(argument, ast.Constant) and argument.value is None:
@@ -12403,6 +12456,24 @@ class _CallerSideProof:
         if local is not None:
             return caller, local
         func = call.func
+        # Refusal settlement passes save through the typed LedgerStore.
+        # Resolve the receiver only here, then follow save through the real
+        # fenced callback, durable_phase and _attempt like any other callback.
+        if (
+            caller.path == "src/elspeth/core/payload_ledger/rejections.py"
+            and _symbol(call) == "_save_refusals"
+            and ast.unparse(call) == "ledger.settle(save, saved)"
+            and isinstance(func, ast.Attribute)
+            and caller._payload_handle_owner(func.value, use=call) == "elspeth.core.payload_ledger.store.LedgerStore"
+            and hashlib.sha256(stable_ast_dump(caller.tree).encode()).hexdigest()
+            == "36ec8425d7c2b04e2377b5fd6477900f64f768a4d5f8288213a130fa7e2f5033"
+        ):
+            entry = self._classes.get("elspeth.core.payload_ledger.store.LedgerStore")
+            if entry is None:
+                return None
+            ledger, owner = entry
+            method = ledger.class_methods.get((id(owner), "settle"))
+            return (ledger, method) if method is not None else None
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute):
             receiver = caller._self_attribute_class(call, func.value)
             entry = self._classes.get(receiver) if receiver is not None else None
@@ -12763,6 +12834,10 @@ class _CallerSideProof:
     ) -> bool | None:
         if self._fresh_credential_schema_argument(caller, call, argument):
             return True
+        if isinstance(call, ast.Call) and isinstance(argument, ast.Name) and argument.id == "conn":
+            transfer = _PAYLOAD_READ_TRANSFERS.get((caller.path, _symbol(call)))
+            if transfer is not None and ast.unparse(call) == transfer[0]:
+                return hashlib.sha256(stable_ast_dump(caller.tree).encode()).hexdigest() == transfer[1]
         acquisitions = caller._connection_acquisitions_for_expression(call, argument)
         if (
             acquisitions
@@ -13384,7 +13459,7 @@ def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> No
             "attach_import_on",
             "_SessionOperationAuthorityRepository.create_session_with_initial_fence",
             "357b09ec6028268b",
-            "d0f0d5b9cced6282",
+            "906615bf89dfc995",
             "_require_draft_on",
         ),
         (
@@ -13392,7 +13467,7 @@ def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> No
             "publish_import_on",
             "SessionServiceImpl.save_composition_state_with_interpretations._sync",
             "35c7e7225b9f7703",
-            "90eff3d378f51fa8",
+            "ac17bc06c4e788cf",
             "_verify_seed_on",
         ),
     ],
@@ -18184,12 +18259,34 @@ def test_use_inserts_require_proven_landscape_callers(tmp_path: Path) -> None:
             with durable_transaction(db, confirm=confirm) as conn:
                 write_uses_on(conn, facts)
     """
-    unproven = Counter({(path, "write_uses_on", "<unresolved-session-write>"): 2})
+    # New-run RETURNING, PostgreSQL conflict handling, SQLite difference.
+    unproven = Counter({(path, "write_uses_on", "<unresolved-session-write>"): 3})
     assert _caller_side_findings(tmp_path, {path: source}) == unproven
     files = {path: source, "src/elspeth/core/payload_ledger/store.py": caller}
     assert _caller_side_findings(tmp_path, files) == Counter()
     foreign = caller.replace("elspeth.core.payload_ledger.durability", "another.store").replace("db: LandscapeDB", "db")
     assert _caller_side_findings(tmp_path, files | {"src/elspeth/web/other.py": foreign}) == unproven
+
+
+@pytest.mark.parametrize(("path", "symbol"), sorted(_PAYLOAD_READ_TRANSFERS))
+def test_payload_read_transfer_requires_its_reviewed_opener(path: str, symbol: str) -> None:
+    root = _repo_root()
+    expression, _ = _PAYLOAD_READ_TRANSFERS[path, symbol]
+
+    def proven(source: str) -> bool | None:
+        tree = ast.parse(source)
+        _attach_parents(tree)
+        caller = _ProductionWriterCollector(path, tree, anchor=root)
+        [call] = [
+            node for node in ast.walk(tree) if isinstance(node, ast.Call) and _symbol(node) == symbol and ast.unparse(node) == expression
+        ]
+        proof = _CallerSideProof([(caller, [])])
+        return proof._argument_proves_non_session(caller, call, call.args[0], depth=0, active=frozenset())
+
+    source = (root / path).read_text()
+    opener = "reader()" if symbol == "_confirm" else "read_only_connection()"
+    assert proven(source) is True
+    assert proven(source.replace(opener + " as conn", "other() as conn")) is False
 
 
 def test_payload_contexts_require_real_ownership(tmp_path: Path) -> None:

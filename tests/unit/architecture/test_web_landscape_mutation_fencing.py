@@ -722,7 +722,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # writes its prepared associations and obligations in publication._write_staged_on.
 # The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
 # is locked; those of a share pin still by pins._issue.
-_EXPECTED_DML_COUNT = 269
+_EXPECTED_DML_COUNT = 182
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -894,7 +894,9 @@ _EXPECTED_DML_COUNT = 269
 # they wrote, which are counted instead of the driver's row count: 5d82bd4bfb3e493a ->
 # b34f43446cff7b89 and 282125e94dd77df6 -> 7a0b3ffaa332d417. Measured by the gate's scanner
 # against the base tree: two moved, 269 remain, write set unchanged.
-_EXPECTED_DML_INVENTORY_SHA256 = "56cd9f384281de17dbede0e944bcc8a064537c903342c024e5ff7a5e37235be4"
+# Admission records fresh inputs separately from both dialects' idempotent uses.
+# Inheritance, grants, import decisions and refusals replace the holder and purge writes.
+_EXPECTED_DML_INVENTORY_SHA256 = "4f9dfef6fc2adbc20df1d1972c4eca070a14d7475755da442b65382fbff19c8a"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -1291,7 +1293,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de
 # to _insert_pin_on, _insert_headers_on, _insert_declarations_on and store_drafted_pin_on and one from
 # store_staged_rows_on arrive; two to renew_staging_on, issue_source_pin_on -> _issue and
 # _write_on -> _write_staged_on depart, and _publish_on -> _write_on moves back.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 275
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 182
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1342,7 +1344,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 275
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
 # Beside them, the two renamed callers of _insert_event_on in rejections: 9606d4e8… -> the value below.
 # Measured by the gate's scanner on the merged tree: 274 before and after.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "f6a5787c004343c0dcf3aff1a7c7d507500a141b422a01d5f52d4b1b121b4145"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "e86e371f553bc96dd3104d7559da7187b6bfe98cec7fa663fd259642bc376cf5"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -1354,8 +1356,8 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "f6a5787c004343c0dcf3aff1a7c7d507500a141b422
 # direct exception call and the ExitStack registration independently.
 # Retirement is now ledger-owned. The former manager's two release_seat
 # calls departed together with its export seat. No new callers arrived.
-_EXPECTED_COORDINATION_CALL_COUNT = 29
-_EXPECTED_COORDINATION_CALL_SHA256 = "635716512f8a3bec4151db0974e9cfd857be059bbf031f4615b64428baff1e30"
+_EXPECTED_COORDINATION_CALL_COUNT = 27
+_EXPECTED_COORDINATION_CALL_SHA256 = "eec68b15ed4b1d11c785f17677265dae8a79dfdb686f07a075eeb93be2183f88"
 _EXPECTED_INTERNAL_EDGE_COUNT = 94
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
@@ -3818,9 +3820,9 @@ def _receiver_field(proof, cls, resolver, field, use, seen, allow_none=False, pa
 
 
 def _startup_payload_scope(owner, resolver):
-    """The two startup managers propagate failed initialization to the caller.
+    """The startup stack propagates failed initialization to the caller.
 
-    Require the closed contextmanager, the ExitStack registration/removal
+    Require the exact staged context, the ExitStack registration/removal
     around the exact unpack and the two matching cleanup receivers. Only the
     later effect callback may rebind the factory and store, never the token.
     """
@@ -3829,20 +3831,20 @@ def _startup_payload_scope(owner, resolver):
         return None
     methods = _function_index((resolver.unit,))
     for symbol, digest in (
-        ("_source_payloads", "4619179c505fd3e9ae0089ec64897a76f25b749d368c5663f53e8a749985b38a"),
+        ("_payload_context", "1f3154e436408cc8a881138145e909fec22b6d9bdd7caa384aa70b0e74675df0"),
         ("_release_startup_seat", "4960e43aebe48c836755bc8c61f85591891735407fcbfdb7f3b9bbf3e2c45338"),
         ("_seat_kept_during_activation", "af44a7ea09b546e29e532343a12e9a775789161e5dad50a54ef181d00d92a34f"),
-        ("run.begin_plugin_effects", "3e8ddfb1d907b221af7ca63a9581db356a81fce1ba1066906c503924b2f0e756"),
+        ("run.begin_plugin_effects", "389760b41aa162f58ce3dfe091390a830a2b60d8b88eb198212504bdade1788e"),
     ):
         target = methods.get((path, f"RunLifecycleCoordinator.{symbol}"))
         if target is None or hashlib.sha256(_finalization_recipe_dump(target).encode()).hexdigest() != digest:
             return None
-    source = methods[path, "RunLifecycleCoordinator._source_payloads"]
+    activation = methods[path, "RunLifecycleCoordinator._seat_kept_during_activation"]
     callback = methods[path, "RunLifecycleCoordinator.run.begin_plugin_effects"]
     initialize = methods.get((path, "RunLifecycleCoordinator.initialize_database_phase"))
     if (
         initialize is None
-        or resolver.qualified_name(source.decorator_list[0], use=source) != "contextlib.contextmanager"
+        or resolver.qualified_name(activation.decorator_list[1], use=activation) != "contextlib.contextmanager"
         or [n for n in ast.walk(owner) if isinstance(n, (ast.Nonlocal, ast.Global))] != [callback.body[0]]
         or not any(
             isinstance(n, ast.Try)
@@ -3856,8 +3858,18 @@ def _startup_payload_scope(owner, resolver):
         if (
             isinstance(statement, ast.With)
             and hashlib.sha256(stable_ast_dump(statement).encode()).hexdigest()
-            == "8726998fc6e566efde73159d5c4fc8ddc664309f8acad6e6fe0a678052dec26d"
+            == "914801800cb68090e5c8f8f4c609448f15049ade6adb505732be5f79d6045313"
             and resolver.qualified_name(statement.items[0].context_expr.func, use=statement) == "contextlib.ExitStack"
+            and all(
+                resolver.qualified_name(node, use=node) == expected
+                for name, expected in (
+                    ("replace", "dataclasses.replace"),
+                    ("check_source_payloads", "elspeth.core.payload_ledger.inheritance.check_source_payloads"),
+                    ("matches_admission_on", "elspeth.core.payload_ledger.admission.matches_admission_on"),
+                )
+                for node in ast.walk(statement)
+                if isinstance(node, ast.Name) and node.id == name
+            )
         ):
             return statement
     return None
@@ -3877,6 +3889,8 @@ def test_startup_payload_scope_preserves_the_exact_token_and_both_release_routes
         ("with ExitStack() as startup_failure:", "with other() as startup_failure:"),
         ("from contextlib import ExitStack,", "from foreign import ExitStack\nfrom contextlib import"),
         ("lambda: self._payload_context(", "lambda: other("),
+        ("context.store is not payload_store", "False"),
+        ("from dataclasses import replace", "from foreign import replace"),
         ("payload_context = staged", "payload_context = other"),
         ("replace(staged.store, source_run_id=source_run_id)", "replace(staged.store, source_run_id=other)"),
         ("lambda: check_source_payloads(self._db, binding=admission.binding, source_run_id=source_run_id)", "lambda: None"),
@@ -6389,7 +6403,7 @@ def _refusal_opener_is_proven(units: tuple[SourceUnit, ...]) -> bool:
     # lost result. The transaction and the event it writes are unchanged.
     # A wait for a held lock that the stop of the run ended is one more declared lost result.
     if definition is None or hashlib.sha256(_finalization_recipe_dump(definition).encode()).hexdigest() != (
-        "7bf7e0b641ed084d57d261e97bf4b30fd635d2032b8230b157c72baf14b2b71d"
+        "95fe8921e470eb17c8a1fdb0ab84013f7d9f546f6e970d5fb8445bd446f42581"
     ):
         return False
     resolver = _resolver_for_unit(owner)
@@ -11190,13 +11204,13 @@ _reserve_SINK_OWNER_DIGESTS = {
     # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
     # A node state takes its attempt with the place where its claim began, and superseded_call_ids reads the calls that a
     # later claim made again. No sink effect use changed.
-    "ExecutionRepository": "4b7df44c11ee9f6b4c3f5fb905616a003f84a05553cc2779810aeae0583183f8",
+    "ExecutionRepository": "0fdf153ea26ba11ae7649496e5f98973722638de17f3debea1cfa8a9b1899c73",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
     "SinkEffectRepository": "bc30c281486e42197713bd09ca77ca28a536f92649aa7e832ff295c5d4b31052",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
-    "SinkEffectReservation": "9221fcba6e9a6f2e904f463e57abcb04a38584c377b40a4a4e6100638c7bec65",
+    "SinkEffectReservation": "d71007d23a46fb5d92e8428f98e95cd94abe3f625bb792d9213f6313d916c94b",
     # Reviewed: _check_wait_interruptions asks the caller's authority before it reads the stop, and _prepare and
     # _plan_and_execute end the lease renewal through stop_at_the_end_of_its_work. No member, receiver or reserve call
     # changed.
@@ -11946,25 +11960,23 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            # Reviewed: journal_holds acquires the payloads of one write together. A payload staged by this
-            # writer is asked for its file before a publication; the owner's transaction asks the ledger.
-            # The checks that write nothing go through one repeated transaction.
-            "5a749623d3e5689bcd8655bfeae17afc6558d07763fda3974badc799a75f4279",
+            # Preparation checks files separately. Registration uses the current worker's fenced settlement.
+            "88b3d624008cfd948a2b762e3fc02adb66b32811b8d8a952d9b6d96f3e29ef9e",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadContext",
-            "a25f7df48d08c1429d77c4ab8793c3183d268f455b51fcc5b5d538f8c664270a",
+            "3bcd636043420e253c38408d82294d979b723cfb53c047ba68ad4d9314390af2",
         ),
         (
             "src/elspeth/core/payload_ledger/permit.py",
             "stage_for_permit",
-            "0ee29ea64996738ad73db0a7765d8c32e466876d4c295b569aa2d0cb36b3a8f9",
+            "e09873d5dc11918f063eb4b2d70efe35ba97977dc2170dd13a818eaa9a53c084",
         ),
         (
             "src/elspeth/web/execution/service.py",
             "_stage_web_payloads",
-            "b3e3c88245ccaebced412555eeab212e15f61eb764936a805e8cc17e4c0a0a28",
+            "6774aeba561fe067953ad8cc395e0c0cdc5e2c79acd5c68dc2b4f190d67643ae",
         ),
         (
             "src/elspeth/web/execution/service.py",
@@ -11976,13 +11988,13 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "SinkPayloads",
-            # Reviewed: the new payloads of one write are acquired together through journal_holds.
-            "20b9a4f8112c4ffa95a42267857783a529eb207c0d03b25aeec23d1488884518",
+            # Check prior member sites before acquisition and again inside the locked reservation.
+            "039fe13d74ac480756508380e8d5a041fbd88e81b10f46f59e86734bfacd6887",
         ),
         (
             "src/elspeth/core/landscape/execution/result_payloads.py",
             "hold_sink_member",
-            "89fdc22c6d704490c8a50e1d13dc15ccfce8305f8304269ac9c2ef72ce224aed",
+            "278cbf67325800103110a1aadbdc04d8ca048fc35e3dff5cf0a90d5a2a9da522",
         ),
         (
             "src/elspeth/engine/orchestrator/export_renewal.py",
@@ -11997,12 +12009,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/resume.py",
             "ResumeCoordinator._resume_payload_binding",
-            "a0fa4331ca62145f4d3c39269a70a2917d6d2f73a2b43cbec3c4d700ff255221",
+            "13a1a8b790ab6f616996d33748e224acaed1c0964760c1fa8a3e240df77f5b8b",
         ),
         (
             "src/elspeth/core/payload_store.py",
             "FilesystemPayloadStore",
-            "c49c40a7b7bd3489a650e67e809d2a2a13eced2d13a8bfb6deac5808153a9d02",
+            "525578502f597fbbac5d03b9a694051cb351c9a8378c2ac81b572b7e854f5638",
         ),
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
@@ -12191,7 +12203,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         len(handoff) != 1
         or not isinstance(handoff[0], ast.FunctionDef)
         or hashlib.sha256(stable_ast_dump(handoff[0]).encode("utf-8")).hexdigest()
-        != "3e8ddfb1d907b221af7ca63a9581db356a81fce1ba1066906c503924b2f0e756"
+        != "389760b41aa162f58ce3dfe091390a830a2b60d8b88eb198212504bdade1788e"
     ):
         return ["sink-effect prepared payload handoff changed"], {}
     callback_nodes.add((run_path, id(handoff[0])))
@@ -15939,7 +15951,10 @@ def _read_only_statement_relay(node: ast.Call, resolver: _Resolver) -> bool:
 _GRANT_QUERY_PATH = f"{_PAYLOAD_LEDGER_PREFIX}grants.py"
 _SOURCE_QUERY_PATH = f"{_PAYLOAD_LEDGER_PREFIX}rejections.py"
 _CURRENT_QUERY_PATH = f"{_PAYLOAD_LEDGER_PREFIX}store.py"
-_LEDGER_QUERY_MODULES = {_GRANT_QUERY_PATH: "PENDING", _SOURCE_QUERY_PATH: "PENDING"}
+_LEDGER_QUERY_MODULES = {
+    _GRANT_QUERY_PATH: "a8196c56181df2945d7774a2f956442a56aef3e311d06d7d5b06060b4009653e",
+    _SOURCE_QUERY_PATH: "f2e31121baf9e48d118ee2852575a5fcab6493312dcd73f32e6030594f2603dd",
+}
 
 
 def _ledger_snapshot_reads(units: tuple[SourceUnit, ...]) -> set[ast.Call]:
@@ -16230,7 +16245,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # run_sources.cut_short_error_id joins the required entries with its foreign key and its check.
     # Two more engine listeners, and a shorter lock request of a stopped run that writes its end.
     # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "025714cbe665707551ba548ed7f1555e71adf08563b292f6f3ceab85e0ea89b4",
+    # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
+    "src/elspeth/core/landscape/database.py": "6923bf0b74994424297f903ffa338bb4c2ab40b0d85c18ae82c4b5920cc4e5e8",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16728,6 +16744,16 @@ def _cross_database_violations(units: Iterable[SourceUnit]) -> tuple[str, ...]:
                     helper_keys_by_terminal=index_keys_by_terminal,
                 )
             )
+            if (
+                key == (_SOURCE_QUERY_PATH, "record_refused_references")
+                and isinstance(child.func, ast.Name)
+                and child.func.id == "plan"
+                and hashlib.sha256(_registry_executable_ast(unit.source).encode()).hexdigest() == _LEDGER_QUERY_MODULES[unit.path]
+                and stable_ast_dump(unit.tree) == stable_ast_dump(ast.parse(unit.source))
+            ):
+                # The three calls resolve to the reviewed nested function. Follow
+                # its body too, including _decode, instead of unrelated .plan methods.
+                selected = {(unit.path, "record_refused_references.plan")}
             if not selected and isinstance(child.func, ast.Name):
                 terminals = {
                     terminal
@@ -16749,6 +16775,29 @@ def _cross_database_violations(units: Iterable[SourceUnit]) -> tuple[str, ...]:
             node = index[(path, symbol)]
             violations.append(f"{path}:{node.lineno} {symbol} crosses into Sessions database through helper closure")
     return tuple(violations)
+
+
+def test_refusal_planner_must_remain_the_reviewed_local_function() -> None:
+    caller = _parse_source(
+        _DATA_FLOW_PATH,
+        "from elspeth.core.payload_ledger.rejections import record_refused_references\n"
+        "class DataFlowRepository:\n"
+        "    def fork_token(self):\n"
+        "        record_refused_references(ledger)\n",
+    )
+    sessions = _parse_source(
+        "src/elspeth/web/sessions/pending_interpretation.py",
+        "class Planner:\n    def plan(self):\n        return self.repo.run()\n",
+    )
+    source = (_repo_root() / _SOURCE_QUERY_PATH).read_text(encoding="utf-8")
+    original = _parse_source(_SOURCE_QUERY_PATH, source)
+    assert not _cross_database_violations((caller, original, sessions))
+    call = "plan(digest, refused)"
+    assert source.count(call) == 1
+    changed = _parse_source(_SOURCE_QUERY_PATH, source.replace(call, "plan = external.plan\n        plan(digest, refused)"))
+    assert _cross_database_violations((caller, changed, sessions)) == (
+        f"{_DATA_FLOW_PATH}:3 DataFlowRepository.fork_token crosses into Sessions database through helper closure",
+    )
 
 
 def _function_owned_attribute_and_call_nodes(
@@ -17209,7 +17258,7 @@ def _graded_run_stamp(expression: ast.expr, construction: ast.Call, resolver: _R
         or ast.unparse(expression)
         != (
             "stamp.where(runs_table.c.run_id == run_id).where(runs_table.c.status.notin_(terminal_values))"
-            ".where(grade_allowed).where(*quiescence_clauses).values(llm_call_count=state_llm_calls + operation_llm_calls)"
+            ".where(*quiescence_clauses).values(llm_call_count=state_llm_calls + operation_llm_calls)"
         )
     ):
         return False
@@ -17226,11 +17275,7 @@ def _graded_run_stamp(expression: ast.expr, construction: ast.Call, resolver: _R
         and _is_descendant(expression, executed)
         and ast.unparse(initial) == "stamp = runs_table.update().values(status=status.value, completed_at=timestamp)"
         and ast.unparse(conditional)
-        == (
-            "if reproducibility_grade is not None:\n"
-            "    stamp = stamp.values(reproducibility_grade=reproducibility_grade)\n"
-            "    grade_allowed = _grade_write_allowed(reproducibility_grade)"
-        )
+        == "if reproducibility_grade is not None:\n    stamp = stamp.values(reproducibility_grade=reproducibility_grade)"
         and isinstance(executed, ast.Assign)
         and isinstance(executed.value, ast.Call)
         and executed.value.args == [expression]
@@ -18284,7 +18329,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # The journal opener hands off the verified descriptor to the stream constructor.
     # The outbox stays in the deciding transaction. Check durable delivery,
     # rollback and the deferred drain after resource release independently.
-    "src/elspeth/core/landscape/journal.py": "52034fdbf1fdecb371f7e59b5bb2ba5a2b7aa394ed18b8cc6c15334a4f17d70c",
+    "src/elspeth/core/landscape/journal.py": "4f4dd20ab4ab872ed4a54b3ee68d6cc1d163a969ac7acb199e447a98e6cb1cdc",
     # Installation in both engine constructors and bare-engine begin_write;
     # transaction ownership and engine/Connection event setup are also bound.
     # a41206e2… -> d9712b63… on the first 0.8.0 integration: release 9768ede9d
@@ -18367,7 +18412,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # stop: both writable constructors install these two listeners after keep_connections_alive.
     # begin_write notes how long a run holds the lock itself, and a stopped run that writes its end
     # asks with a shorter limit. Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "a09bf7e5a9120484be63c4b85bc385095718b02e4f4e79c014876d0fcc6041e4",
+    "src/elspeth/core/landscape/database.py": "6fd67c305ce7870b468e7e4a8e93f415ab9e1b21a5f6aa4309205995fe3bcec0",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -18378,7 +18423,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # they were, and a failure at or after the commit is still never repeated.
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
-    _PAYLOAD_DURABILITY_PATH: "fa8272c93cfb162938b33f66b21d0d9ba00811277f3521a193a21c71e60f55c5",
+    _PAYLOAD_DURABILITY_PATH: "f55aaab498502248bd532654420e547dea8eb412f1a5cff9568ee0db54fdf756",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
@@ -18411,7 +18456,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # difference; the openers and "never repeat after COMMIT was sent" are unchanged.
     # In dd2f85fa24, PhaseWaits.absorb records exhaustion and re-raises the lock error
     # without retrying when the stopped run asks for the lock only once (asks_once).
-    _PAYLOAD_ARBITRATION_PATH: "ff6a793a98f2b4eab0d73cfaa6d5c7555b9dfeb7d67eedc048a5d2b6658606d3",
+    _PAYLOAD_ARBITRATION_PATH: "510f931dca746c86e6b75039938480e3cb7545fb53b51cfea8f82ed9ef4a82fc",
     # The rule for a session that no server judged, which the arbitration digest held until it moved
     # here. Reviewed: a connect error with no statement counts only when the failed connection reports
     # no backend, no password used and none asked for; psycopg2 reads that at connect, psycopg from
@@ -19398,10 +19443,21 @@ def _deadline_lock_scope_preserves_transaction(scope, resolver, proof, parameter
 # reads. Pin those reviewed SELECT-only helpers (including their imports) here
 # rather than assuming loops or an arbitrary callback preserve a transaction.
 _PENDING_CLAIM_READS = {
-    f"{_LANDSCAPE_PREFIX}scheduler/pending_decisions.py": "58c54fd56d55ac8c1e28942d56f325efa24bf82a29f6f849920327258796aa79",
+    f"{_LANDSCAPE_PREFIX}scheduler/payloads.py": "4f00a678949c141de7249d741c8cbd52ef2ddb64510e2972e85ad32e8692c749",
+    f"{_LANDSCAPE_PREFIX}scheduler/pending_decisions.py": "67c05490e7dee1dfecc70d4ae2e9b8ba913fdccb1848fd621a740a01086154a0",
     f"{_LANDSCAPE_PREFIX}scheduler/pending_transform.py": "d656ab5144958f38a347d2268a0f086577bf0048ebeba728f3935d1990d34bb4",
     f"{_LANDSCAPE_PREFIX}scheduler/pending_routing.py": "0d5e779e1933aa426449137ec8f73a5f6e5162849deb0f8c582376c6a2ac7689",
 }
+
+
+def _claim_read_sources_proven(proof, paths):
+    for path in paths:
+        matches = [unit for unit in proof.units if unit.path == path]
+        if len(matches) != 1 or stable_ast_dump(matches[0].tree) != stable_ast_dump(ast.parse(matches[0].source)):
+            return False
+        if hashlib.sha256(_registry_executable_ast(matches[0].source).encode()).hexdigest() != _PENDING_CLAIM_READS[path]:
+            return False
+    return True
 
 
 def _pending_claim_read_proven(predecessors, function, resolver, proof):
@@ -19410,17 +19466,20 @@ if locked_row is None:
     raise AuditIntegrityError(
         f"Scheduler claim_pending_sink: candidate disappeared before locking run_id={run_id!r} work_item_id={candidate_id!r}."
     )
+if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+    raise AuditIntegrityError("Scheduler claim order changed during preparation")
 row = locked_row
 parked = None
 if row["status"] == TokenWorkStatus.PENDING_SINK.value:
     if not row["_pending_sink_bundle_complete"]:
         raise _incomplete_pending_sink_bundle_error(run_id=run_id, work_item_id=candidate_id)
+    self._payloads.existing_on(conn, (row,))
     parked = item_from_mapping(row)
     validate_pending_decisions(conn, (parked,), sink_ids=sink_ids, edge_ids=edge_ids)
 """)
-    if len(predecessors) < 5 or stable_ast_dump(ast.Module(body=list(predecessors[-4:]), type_ignores=[])) != stable_ast_dump(expected):
+    if len(predecessors) < 6 or stable_ast_dump(ast.Module(body=list(predecessors[-5:]), type_ignores=[])) != stable_ast_dump(expected):
         return False
-    lock = predecessors[-5]
+    lock = predecessors[-6]
     if not isinstance(lock, ast.Assign) or len(lock.targets) != 1 or ast.unparse(lock.targets[0]) != "locked_row":
         return False
     imports = {
@@ -19433,13 +19492,7 @@ if row["status"] == TokenWorkStatus.PENDING_SINK.value:
             return False
     if any(resolver.parameter(name, predecessors[-1]) is None or _parameter_rebound(function, name) for name in ("sink_ids", "edge_ids")):
         return False
-    for path, digest in _PENDING_CLAIM_READS.items():
-        matches = [unit for unit in proof.units if unit.path == path]
-        if len(matches) != 1 or stable_ast_dump(matches[0].tree) != stable_ast_dump(ast.parse(matches[0].source)):
-            return False
-        if hashlib.sha256(_registry_executable_ast(matches[0].source).encode()).hexdigest() != digest:
-            return False
-    return True
+    return _claim_read_sources_proven(proof, _PENDING_CLAIM_READS)
 
 
 def _deadline_target_lock_before(use, function, resolver, proof, parameters, *, expected_connection, table, expected_keys, seen):
@@ -19458,6 +19511,31 @@ def _deadline_target_lock_before(use, function, resolver, proof, parameters, *, 
             return False
         # Only the last, fully reviewed validation branch has been discharged.
         # Prove the completed lock and every other intervening statement below.
+        predecessors = predecessors[-6:-1]
+    elif (resolver.unit.path, _symbol(function)) == (
+        f"{_LANDSCAPE_PREFIX}scheduler/leases.py",
+        "SchedulerLeaseRepository.claim_ready_row",
+    ):
+        expected = ast.parse("""
+if locked_row is None:
+    return None
+if row["row_id"] != locked_row["row_id"] or row["ingest_sequence"] != locked_row["ingest_sequence"]:
+    raise AuditIntegrityError("Scheduler claim order changed during preparation")
+row = locked_row
+if membership_fenced and row["status"] == TokenWorkStatus.READY.value:
+    self._payloads.existing_on(conn, (row,))
+""")
+        if (
+            len(predecessors) < 5
+            or stable_ast_dump(ast.Module(body=list(predecessors[-4:]), type_ignores=[])) != stable_ast_dump(expected)
+            or not isinstance(predecessors[-5], ast.Assign)
+            or [ast.unparse(target) for target in predecessors[-5].targets] != ["locked_row"]
+            or not _claim_read_sources_proven(proof, (f"{_LANDSCAPE_PREFIX}scheduler/payloads.py",))
+        ):
+            return False
+        read = predecessors[-1].body[0].value
+        if _deadline_lock_term(read.args[0], resolver, read, parameters) != expected_connection:
+            return False
         predecessors = predecessors[-5:-1]
     for statement in reversed(predecessors):
         # Inspect transitive helper effects and fail closed on unknown calls
@@ -19570,6 +19648,12 @@ def test_pending_sink_uses_one_captured_candidate_for_lock_and_issuance() -> Non
 
     assert proven(source, reads)
     assert not proven(source, {})
+    binding = "scheduler.pending_decisions import validate_pending_decisions"
+    assert source.count(binding) == 1
+    assert not proven(source.replace(binding, "scheduler.other import validate_pending_decisions"), reads)
+    owner = _function_index((_parse_source(path, source),))[path, "SchedulerLeaseRepository.claim_pending_sink"]
+    pending = ast.get_source_segment(source, owner)
+    assert pending is not None
     for before, after in (
         ('candidate_id = row["work_item_id"]', 'candidate_id = row["run_id"]'),
         ('candidate_id = row["work_item_id"]', 'if flag:\n                candidate_id = row["work_item_id"]'),
@@ -19579,16 +19663,35 @@ def test_pending_sink_uses_one_captured_candidate_for_lock_and_issuance() -> Non
         (".with_for_update(of=token_work_items_table)", ".with_for_update(read=True)"),
         (".one_or_none()", ".mappings()"),
         ("parked = None", "parked = None\n            conn.rollback()"),
+        ('row["ingest_sequence"] != locked_row["ingest_sequence"]', "False"),
+        ("self._payloads.existing_on(conn, (row,))", "self._payloads.existing_on(other, (row,))"),
         ("parked = item_from_mapping(row)", "parked = item_from_mapping(other)"),
         ("validate_pending_decisions(conn, (parked,)", "validate_pending_decisions(other, (parked,)"),
         ("sink_ids=sink_ids, edge_ids=edge_ids", "sink_ids=edge_ids, edge_ids=sink_ids"),
-        ("scheduler.pending_decisions import validate_pending_decisions", "scheduler.other import validate_pending_decisions"),
     ):
-        assert before in source, before
-        assert not proven(source.replace(before, after), reads), before
+        assert before in pending, before
+        changed = source.replace(pending, pending.replace(before, after, 1), 1)
+        assert not proven(changed, reads), before
     for helper, text in reads.items():
-        assert "conn.execute(query)" in text
-        assert not proven(source, {**reads, helper: text.replace("conn.execute(query)", "conn.commit()", 1)}), helper
+        read = (
+            "conn.execute(select(scheduler_events_table).join(latest, latest.c.seq == events.seq))"
+            if helper == f"{_LANDSCAPE_PREFIX}scheduler/payloads.py"
+            else "conn.execute(query)"
+        )
+        assert read in text
+        assert not proven(source, {**reads, helper: text.replace(read, "conn.commit()", 1)}), helper
+
+
+def test_ready_claim_checks_the_locked_image_on_the_issuing_connection() -> None:
+    path = f"{_LANDSCAPE_PREFIX}scheduler/leases.py"
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+    helpers = tuple(_read_source(_repo_root() / p, anchor=_repo_root()) for p in (*_PENDING_CLAIM_READS, *_REVIEWED_REGISTRY_MODULES))
+    assert not _deadline_issuance_violations((_parse_source(path, source), *helpers))
+    read = "self._payloads.existing_on(conn, (row,))"
+    for replacement in ("self._payloads.existing_on(other, (row,))", "conn.commit()"):
+        changed = _parse_source(path, source.replace(read, replacement, 1))
+        problems = _deadline_issuance_violations((changed, *helpers))
+        assert len(problems) == 1 and f"{path}:claim_ready_row:" in problems[0], problems
 
 
 def _deadline_executed_writes(function, resolver):
@@ -19708,8 +19811,8 @@ _PAYLOAD_CONTRACTS = {
     # the texts a run ends with when it waited for a removal that nobody works on, and PayloadUnderRemovalError,
     # a PayloadAttemptError that adds no field and no check. No other class, field or check changed.
     # Then RunTakenOverError, a PayloadAuthorityError with a fixed text. Nothing else changed.
-    "src/elspeth/contracts/payload_identity.py": "bdc3f912aa4dd42743e293217294ce5950282c8aa51dc578a813591f5f988a1e",
-    "src/elspeth/contracts/payload_admission.py": "8550b50cae7381369fecd312479f7a513bc07c299ce9f8191cbba90c4a161fff",
+    "src/elspeth/contracts/payload_identity.py": "f51675f3d86998b2974071f89938a672c812e15c787e00cf7214efde8192a134",
+    "src/elspeth/contracts/payload_admission.py": "f635d24168229e43db6828f05ba5a5e2a152e8cc8b4e587378f5338d3055e6fa",
     # 506712bb… -> the value below: ArbitrationLimits gains confirmation_timeout_ms and the
     # shipped lock, statement, idle and operation limits are longer. No field that names
     # an authority, a holder or a storage class changed.
@@ -19720,18 +19823,18 @@ _PAYLOAD_CONTRACTS = {
     # 7f0cd485… -> the value below: adds OperationDeadline, a deadline that waiting for others and own
     # work can move, and own_work. The budget of a step that reads a whole manifest grows with its
     # pages. No field that names an authority, a holder or a storage class changed.
-    "src/elspeth/contracts/payload_policy.py": "d5e93d3f09b28ba25085328ae1d0211c075c95fec08f8925203da8d0d91fb463",
-    "src/elspeth/contracts/row_data.py": "d961f98aaea1a8c8cb8fd932addf0dafc3b35aa845e83d518537bf55ef5b3ea3",
+    "src/elspeth/contracts/payload_policy.py": "03141a6227ac90872ce21aa2860b9db2fc6637d4b247e7ae0c780114ae248557",
+    "src/elspeth/contracts/row_data.py": "38c2bea4e32d1a4d8c1ab7604e1c6efd2236b47c3eb8742106478fa73e75c36d",
 }
 
 
 _FINALIZATION_PAYLOAD_MODULES = {
     **_PAYLOAD_CONTRACTS,
     # Header identity, prior-run membership and active writer authority.
-    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "fa716c3562b075ea3431b730eb5d245b4de72cf4aa3c2986cc53bd180afd8a19",
-    f"{_PAYLOAD_LEDGER_PREFIX}inheritance.py": "PENDING",
-    f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "PENDING",
-    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "PENDING",
+    f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "115ba400689f645873235de955bdc6f906ae4e37dd0b03677a496753e9b08608",
+    f"{_PAYLOAD_LEDGER_PREFIX}inheritance.py": "04b7becd38f0e344dca2de104db79c8621a660975001c1acf8a8eaf59f4483f2",
+    f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "018cb4735f57c312e50705122a5e1a6e220cfe5a782605ca0b6a97a0aed29c9d",
+    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "f5b5bd2f77717ba3a045ef318a920f2b338a5ca15e630ae5fb1cc2c39590feac",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
 
@@ -19839,17 +19942,47 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
     def postponed_annotation(node, reference, unit):
         # A tuple slice in an unevaluated generic annotation never stores a
         # class in a runtime container. Defaults and ordinary values still do.
-        if reference not in {
-            "elspeth.contracts.payload_identity.PayloadAssociation",
-            "elspeth.contracts.payload_identity.PayloadBinding",
-            "elspeth.contracts.payload_identity.PayloadRunMode",
-            "elspeth.core.payload_ledger.uses.PayloadUse",
-        } or not isinstance(node, ast.Tuple):
+        if not isinstance(node, ast.Tuple):
             return False
         parent = next(_ancestors(node), None)
         if not isinstance(parent, ast.Subscript) or parent.slice is not node:
             return False
         declaration = next(_ancestors(parent), None)
+        # The type statement is lazy. An ordinary assignment of this same
+        # expression, even under future annotations, is a runtime escape.
+        if isinstance(declaration, ast.TypeAlias):
+            return (
+                unit.path == f"{_PAYLOAD_LEDGER_PREFIX}row_references.py"
+                and reference == "elspeth.core.payload_ledger.uses.PayloadUse"
+                and declaration in unit.tree.body
+                and ast.unparse(declaration) == "type Uses = tuple[PayloadUse, ...]"
+            )
+        if reference == "elspeth.core.landscape.database.LandscapeDB":
+            if not (
+                unit.path == "src/elspeth/cli_payload.py"
+                and _symbol(node) == "payload_policy"
+                and ast.unparse(parent) == "tuple[LandscapeDB, str]"
+                and isinstance(declaration, ast.BinOp)
+                and isinstance(argument := next(_ancestors(declaration), None), ast.arg)
+                and argument.arg == "continuation"
+            ):
+                return False
+        elif reference == "elspeth.contracts.payload_identity.ShareGrant":
+            if not (
+                unit.path == _GRANT_QUERY_PATH
+                and isinstance(declaration, ast.FunctionDef)
+                and declaration.name == "_grant_on"
+                and declaration.returns is parent
+                and ast.unparse(parent) == "tuple[ShareGrant, datetime | None]"
+            ):
+                return False
+        elif reference not in {
+            "elspeth.contracts.payload_identity.PayloadAssociation",
+            "elspeth.contracts.payload_identity.PayloadBinding",
+            "elspeth.contracts.payload_identity.PayloadRunMode",
+            "elspeth.core.payload_ledger.uses.PayloadUse",
+        }:
+            return False
         # An iterator can yield the annotated tuple. Follow only enclosing
         # type arguments, then require the same deferred declaration below.
         while True:
@@ -20734,7 +20867,7 @@ def _cancelled_caller_payload_is_proven(unit: SourceUnit, outer: ast.AsyncFuncti
 def _failed_web_stage_is_proven(unit: SourceUnit) -> bool:
     """Follow the same lease guard and exact stage through a confirmed pre-handoff failure."""
     if unit.path != "src/elspeth/web/execution/service.py" or not _payload_value_consumer(
-        unit, "_dispose_failed_web_stage", "a113b053b4edc6e8dd28b14629c554eee11f9fa8cd4c57cb495e2e695ac77520"
+        unit, "_dispose_failed_web_stage", "a0ba326537916142f015413a88ddd87e5877893fd6980731195c75e6d553a318"
     ):
         return False
     resolver = _resolver_for_unit(unit)
@@ -21328,10 +21461,17 @@ def test_finalization_binds_admission_membership_and_writer(finalization_source_
         ("admission", "active_workers is not None", "False"),
         ("admission", "supplied=keys,", "supplied=(),"),
         ("admission", "web_run=web,", "web_run=False,"),
-        ("admission", "write_uses_on(conn, facts)", "write_uses_on(other, facts)"),
+        ("admission", "write_uses_on(conn, facts, new_run=True)", "write_uses_on(other, facts, new_run=True)"),
+        ("admission", "new_run=True", "new_run=False"),
+        ("admission", "_source_on(conn, admission.binding, admission.source_run_id)", "pass"),
+        ("inheritance", "conn.scalar(mode) != PayloadRunMode.RUNNABLE", "False"),
         ("inheritance", "u.owner_id == parent", "True"),
         ("inheritance", "missing = source.except_(copied)", "missing = copied.except_(source)"),
         ("uses", "options[WRITE_INTENT_OPTION] is not True", "False"),
+        ("uses", "if written != wanted:", "if False:"),
+        ("store", "self._locked_worker_run().scalar_subquery() if token is not None", "self.authority.run_id if token is not None"),
+        ("store", "live = live.where(r.run_id == self._locked_worker_run().scalar_subquery())", "pass"),
+        ("store", ".correlate(None)\n            .with_for_update()", ".correlate(None)"),
         ("store", "verify_membership_fence(conn, member_token=member,", "verify_membership_fence(other, member_token=member,"),
         ("store", "verify_and_extend_leader_fence(conn, token=token,", "verify_and_extend_leader_fence(other, token=token,"),
         ("store", "op.run_id == token.run_id", "True"),
@@ -21422,6 +21562,26 @@ def test_portable_payload_classes_require_the_reviewed_consumers() -> None:
             changed = _parse_source(path, unit.source.replace(before, after, 1))
             findings = _deadline_dependency_mutation_violations((*contracts, changed), _DEADLINE_FINALIZATION_DEPENDENCIES)
             assert any(path in issue and "escape" in issue for issue in findings), before
+
+
+@pytest.mark.parametrize(
+    ("path", "annotation", "value"),
+    [
+        ("src/elspeth/cli_payload.py", "continuation: tuple[LandscapeDB, str] | None = None", "continuation=tuple[LandscapeDB, str]"),
+        (_GRANT_QUERY_PATH, " -> tuple[ShareGrant, datetime | None]:", ":\n    exposed = tuple[ShareGrant, datetime | None]"),
+        (f"{_PAYLOAD_LEDGER_PREFIX}row_references.py", "type Uses = tuple[PayloadUse, ...]", "Uses = tuple[PayloadUse, ...]"),
+    ],
+)
+def test_payload_type_references_cannot_be_evaluated_as_values(path, annotation, value):
+    root = _repo_root()
+    owners = tuple(_read_source(root / p, anchor=root) for p in (*_FINALIZATION_PAYLOAD_MODULES, *_REVIEWED_REGISTRY_MODULES))
+    protected = _DEADLINE_REGISTRY_NAMESPACES | _DEADLINE_FINALIZATION_DEPENDENCIES
+    original = _read_source(root / path, anchor=root)
+    assert original.source.count(annotation) == 1
+    changed = _parse_source(path, original.source.replace(annotation, value))
+    for unit, escaped in ((original, False), (changed, True)):
+        problems = _deadline_dependency_mutation_violations((*owners, unit), protected)
+        assert any(f"container/choice escape: {path}:" in issue for issue in problems) is escaped, problems
 
 
 @pytest.mark.parametrize(
@@ -22101,21 +22261,21 @@ _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/queue.py", "Schedu
 def enqueue_ready(self, *, member_token: WorkerMembershipToken, token_id: str, row_id: str, node_id: str | None, step_index: int, ingest_sequence: int, row_payload_json: str, attempt: int=1, queue_key: str | None=None, barrier_key: str | None=None, on_success_sink: str | None=None, join_group_id: str | None=None, lineage_path: tuple[LineageFrame, ...]=(), coalesce_node_id: str | None=None, coalesce_name: str | None=None, row_union_name: str | None=None, collector_name: str | None=None) -> TokenWorkItem:
     run_id = member_token.run_id
     work_item_id = make_work_item_id(run_id, token_id, node_id, attempt)
-    prepared = self._payloads.for_member(member_token).prepare(run_id=run_id, token_id=token_id, row_id=row_id, node_id=node_id, step_index=step_index, row_payload_json=row_payload_json, attempt=attempt, on_success_sink=on_success_sink)
+    prepared = self._payloads.for_member(member_token).prepare(cursor=(ingest_sequence, join_group_id, lineage_path_to_json(lineage_path), coalesce_node_id, coalesce_name, row_union_name, collector_name), run_id=run_id, token_id=token_id, row_id=row_id, node_id=node_id, step_index=step_index, row_payload_json=row_payload_json, attempt=attempt, on_success_sink=on_success_sink)
     with fenced_member_transaction(self._engine, member_token=member_token, verb='enqueue_ready') as conn:
         available_at = read_landscape_transaction_time(conn)
         values = ready_work_item_values(run_id=run_id, token_id=token_id, row_id=row_id, node_id=node_id, step_index=step_index, ingest_sequence=ingest_sequence, row_payload_json=row_payload_json, available_at=available_at, attempt=attempt, queue_key=queue_key, barrier_key=barrier_key, on_success_sink=on_success_sink, join_group_id=join_group_id, lineage_path=lineage_path, coalesce_node_id=coalesce_node_id, coalesce_name=coalesce_name, row_union_name=row_union_name, collector_name=collector_name)
         validate_work_item_references(conn, run_id=run_id, token_id=token_id, row_id=row_id, ingest_sequence=ingest_sequence, node_id=node_id, coalesce_node_id=coalesce_node_id)
         inserted = insert_work_item_idempotent(conn, values=values, operation='enqueue READY scheduler work')
-        if inserted:
-            self._events.record(conn, event_type=SchedulerEventType.ENQUEUE, run_id=run_id, token_id=token_id, work_item_id=work_item_id, node_id=node_id, from_status=None, to_status=TokenWorkStatus.READY, from_lease_owner=None, to_lease_owner=None, from_attempt=None, to_attempt=attempt, recorded_at=available_at)
         row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
-        self._payloads.publish_on(conn, prepared, work_item=row, replay=not inserted)
+        image_hash = self._payloads.publish_on(conn, prepared, work_item=row, replay=not inserted)
+        if inserted:
+            self._events.record(conn, event_type=SchedulerEventType.ENQUEUE, image_hash=image_hash, run_id=run_id, token_id=token_id, work_item_id=work_item_id, node_id=node_id, from_status=None, to_status=TokenWorkStatus.READY, from_lease_owner=None, to_lease_owner=None, from_attempt=None, to_attempt=attempt, recorded_at=available_at)
     return item_from_mapping(row)
 """
 
 _NULL_DEADLINE_RECIPES[("src/elspeth/core/landscape/scheduler/queue.py", "SchedulerQueueRepository.enqueue_ready_claimed_on")] = r"""
-def enqueue_ready_claimed_on(self, conn: Connection, *, prepared_scheduler: RunPayloadPublication | None, run_id: str, token_id: str, row_id: str, node_id: str | None, step_index: int, ingest_sequence: int, row_payload_json: str, lease_owner: str, lease_seconds: int, attempt: int=1, queue_key: str | None=None, barrier_key: str | None=None, on_success_sink: str | None=None, join_group_id: str | None=None, lineage_path: tuple[LineageFrame, ...]=(), coalesce_node_id: str | None=None, coalesce_name: str | None=None, row_union_name: str | None=None, collector_name: str | None=None, worker_id: str | None=None) -> RowMapping:
+def enqueue_ready_claimed_on(self, conn: Connection, *, prepared_scheduler: PreparedImage | None, run_id: str, token_id: str, row_id: str, node_id: str | None, step_index: int, ingest_sequence: int, row_payload_json: str, lease_owner: str, lease_seconds: int, attempt: int=1, queue_key: str | None=None, barrier_key: str | None=None, on_success_sink: str | None=None, join_group_id: str | None=None, lineage_path: tuple[LineageFrame, ...]=(), coalesce_node_id: str | None=None, coalesce_name: str | None=None, row_union_name: str | None=None, collector_name: str | None=None, worker_id: str | None=None) -> RowMapping:
     work_item_id = make_work_item_id(run_id, token_id, node_id, attempt)
     available_at = read_landscape_transaction_time(conn)
     values = ready_work_item_values(run_id=run_id, token_id=token_id, row_id=row_id, node_id=node_id, step_index=step_index, ingest_sequence=ingest_sequence, row_payload_json=row_payload_json, available_at=available_at, attempt=attempt, queue_key=queue_key, barrier_key=barrier_key, on_success_sink=on_success_sink, join_group_id=join_group_id, lineage_path=lineage_path, coalesce_node_id=coalesce_node_id, coalesce_name=coalesce_name, row_union_name=row_union_name, collector_name=collector_name)
@@ -22125,14 +22285,14 @@ def enqueue_ready_claimed_on(self, conn: Connection, *, prepared_scheduler: RunP
             raise RunWorkerEvictedError(worker_id=worker_id, run_id=run_id)
     validate_work_item_references(conn, run_id=run_id, token_id=token_id, row_id=row_id, ingest_sequence=ingest_sequence, node_id=node_id, coalesce_node_id=coalesce_node_id)
     inserted = insert_work_item_idempotent(conn, values=values, operation='enqueue and claim READY scheduler work')
-    if inserted:
-        self._events.record(conn, event_type=SchedulerEventType.ENQUEUE, run_id=run_id, token_id=token_id, work_item_id=work_item_id, node_id=node_id, from_status=None, to_status=TokenWorkStatus.READY, from_lease_owner=None, to_lease_owner=None, from_attempt=None, to_attempt=attempt, recorded_at=available_at)
     row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
+    image_hash = self._payloads.publish_on(conn, prepared_scheduler, work_item=row, replay=not inserted)
+    if inserted:
+        self._events.record(conn, event_type=SchedulerEventType.ENQUEUE, image_hash=image_hash, run_id=run_id, token_id=token_id, work_item_id=work_item_id, node_id=node_id, from_status=None, to_status=TokenWorkStatus.READY, from_lease_owner=None, to_lease_owner=None, from_attempt=None, to_attempt=attempt, recorded_at=available_at)
     if row['status'] == TokenWorkStatus.READY.value:
         claimed = self._leases.claim_ready_row(conn, row=row, run_id=run_id, lease_owner=lease_owner, lease_seconds=lease_seconds, strict_membership_fenced=worker_id is not None)
         if claimed is not None:
             row = claimed
-    self._payloads.publish_on(conn, prepared_scheduler, work_item=row, replay=not inserted)
     return row
 """
 
@@ -22151,17 +22311,13 @@ def _transition_with_ready_children(self, *, work_item_id: str, emitted_ready: S
             children = [self._prepare_ready_emission_on(conn, parent_work_item_id=work_item_id, run_id=member_token.run_id, emission=emission) for emission in emitted_ready]
             inserted_ids = insert_work_items_idempotent(conn, values=[values for values, _event in children], operation=f'atomic child enqueue for parent work_item_id={work_item_id!r}')
             events_by_id = {event.work_item_id: event for _values, event in children}
-            self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
             persisted_children = [row for chunk in bind_budget_chunks(tuple(events_by_id)) for row in conn.execute(select(token_work_items_table).where(checked_only(token_work_items_table.c.run_id == member_token.run_id), token_work_items_table.c.work_item_id.in_(chunk))).mappings().all()]
             rows_by_id = {row['work_item_id']: row for row in persisted_children}
             child_rows = tuple((rows_by_id[event.work_item_id] for _values, event in children))
             for prepared, child in zip(prepared_children, child_rows, strict=True):
                 scoped.publish_on(conn, prepared, work_item=child, replay=child['work_item_id'] not in inserted_ids)
-            if parent is not None:
-                parent.publish_on(conn)
-            parent_row = self._transition_on(conn, work_item_id=work_item_id, status=status, image=image, expected_lease_owner=expected_lease_owner, group_losses=group_losses, member_token=member_token, require_complete_pending_sink_bundle=require_complete_pending_sink_bundle)
-            if isinstance(image, BlockedImage | PendingSinkImage):
-                scoped.check_on(conn, parent, work_item=parent_row)
+            self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
+            parent_row = self._transition_on(conn, prepared=parent, work_item_id=work_item_id, status=status, image=image, expected_lease_owner=expected_lease_owner, group_losses=group_losses, member_token=member_token, require_complete_pending_sink_bundle=require_complete_pending_sink_bundle)
         return (item_from_mapping(parent_row), tuple((item_from_mapping(row) for row in child_rows)))
 """
 
@@ -22237,7 +22393,8 @@ def complete_barrier(self, *, barrier_key: str, consumed_token_ids: Sequence[str
             existing_terminal_rows = [row for chunk in bind_budget_chunks(sorted_terminal_token_ids, binds_per_item=1) for row in conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.run_id == coordination_token.run_id).where(token_outcomes_table.c.token_id.in_(chunk)).where(token_outcomes_table.c.completed == 1)).all()]
             if existing_terminal_rows:
                 raise AuditIntegrityError(f'Scheduler barrier completion for run_id={run_id!r} barrier_key={barrier_key!r} would duplicate terminal outcomes for token_ids={sorted((str(row.token_id) for row in existing_terminal_rows))!r}.')
-        blocked_rows = conn.execute(select(token_work_items_table.c.work_item_id, token_work_items_table.c.token_id, token_work_items_table.c.node_id, token_work_items_table.c.attempt, token_work_items_table.c.lease_owner, token_work_items_table.c.lease_expires_at).where(*blocked_predicates).order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.step_index, token_work_items_table.c.work_item_id)).mappings().all()
+        blocked_rows = conn.execute(select(token_work_items_table).where(*blocked_predicates).order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.step_index, token_work_items_table.c.work_item_id)).mappings().all()
+        self._payloads.existing_on(conn, blocked_rows)
         blocked_by_token: dict[str, list[RowMapping]] = {}
         for row in blocked_rows:
             blocked_by_token.setdefault(row['token_id'], []).append(row)
@@ -22394,7 +22551,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='elspeth.contracts.enums', names=[alias(name='RoutingMode'), alias(name='TerminalOutcome'), alias(name='TerminalPath')], level=0)",
         "ImportFrom(module='elspeth.contracts.errors', names=[alias(name='AuditIntegrityError'), alias(name='RunWorkerEvictedError')], level=0)",
         "ImportFrom(module='elspeth.contracts.hashing', names=[alias(name='is_lower_sha256_hex')], level=0)",
-        "ImportFrom(module='elspeth.contracts.identity', names=[alias(name='LineageFrame')], level=0)",
+        "ImportFrom(module='elspeth.contracts.identity', names=[alias(name='LineageFrame'), alias(name='lineage_path_to_json')], level=0)",
         "ImportFrom(module='elspeth.contracts.pending_decision', names=[alias(name='PendingDecisionKind'), alias(name='PendingDecisionRef')], level=0)",
         "ImportFrom(module='elspeth.contracts.scheduler', names=[alias(name='BarrierEmission'), alias(name='SchedulerEventType'), alias(name='SourceIngestSpec'), alias(name='TokenWorkItem'), alias(name='TokenWorkStatus')], level=0)",
         "ImportFrom(module='elspeth.core.landscape.database', names=[alias(name='Tier1Engine')], level=0)",
@@ -23213,13 +23370,16 @@ _PREPARATION_TRANSACTIONS = {
     # the rest of each function, including callbacks and returns after exit.
     (f"{_LANDSCAPE_PREFIX}scheduler/leases.py", "SchedulerLeaseRepository._prepare_candidate"): (
         "read_only_connection",
-        "d1e870bf8c01c4979266df893d98249ca3ed3695aa1ccf5553d367a69e5f0f97",
+        "d54230c14f6d41c11c15e65339f800787459c7f7bf71a0f5fc5a6ca389be6201",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check"): (
         "_transaction",
-        "1da898a17fdb8b32d3d36dd5cf5273955fb189e9f90eef40c089b9919c78c84c",
+        "820cc87aba7314c638f508a2a13498ceb78f55ac7526ec9a3eefe4ea91a5669f",
     ),
-    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.settle"): ("durable_phase", "PENDING"),
+    (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.settle"): (
+        "durable_phase",
+        "c9c41c92627f07690d0cff3eea0257275332d11655826e2039f21a06a17d6058",
+    ),
 }
 
 
@@ -23995,6 +24155,19 @@ def _transaction_order_violations(
         if caller_key not in index:
             return "is unresolved"
         coordination_path = "src/elspeth/core/landscape/run_coordination_repository.py"
+        if helper_key == (coordination_path, "_check_run_payloads"):
+            # Only the four reviewed establishment bodies call this readback.
+            # The closed recipes require existing=True and the original conn.
+            expected_callers = Counter(
+                (coordination_path, f"RunCoordinationRepository.{method}")
+                for method in ("acquire_run_leadership", "acquire_export_leadership", "acquire_reconciliation_leadership", "admit_follower")
+            )
+            actual_callers = Counter(
+                (edge.caller_path, edge.caller_symbol) for edge in edges if (edge.helper_path, edge.helper_symbol) == helper_key
+            )
+            if not deadline_sources_proven or actual_callers != expected_callers or caller_key not in expected_callers:
+                return "lacks the exact stored admission readback graph"
+            return None
         if helper_key == (coordination_path, "_renew_leader_deadline_on") and caller_key in {
             (coordination_path, "verify_and_extend_leader_fence"),
             (coordination_path, "fenced_leader_transaction"),
@@ -29925,12 +30098,12 @@ def test_payload_uses_require_direct_execution_on_both_dialects() -> None:
     source = (_repo_root() / path).read_text(encoding="utf-8")
     unit = _parse_source(path, source)
     writes = scan_dml_identities((unit,))
-    assert [(site.symbol, site.table, site.operation) for site in writes] == [("write_uses_on", "payload_uses", "insert")] * 2
+    assert [(site.symbol, site.table, site.operation) for site in writes] == [("write_uses_on", "payload_uses", "insert")] * 3
     assert not _unknown_or_raw_execution_violations((unit,))
     from tests.unit.architecture._payload_transaction_owners import _unit_problems
 
     assert not _unit_problems(unit)
-    for statement in ("conn.execute(stmt,", "conn.execute(uses.insert(),"):
+    for statement in ("conn.execute(uses.insert().returning(uses),", "conn.execute(stmt,", "conn.execute(uses.insert(),"):
         assert source.count(statement) == 1
         changed = _parse_source(path, source.replace(statement, statement.replace("conn.", "foreign.")))
         assert _canonical_digest(scan_dml_identities((changed,))) == _canonical_digest(writes)

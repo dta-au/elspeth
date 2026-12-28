@@ -1997,82 +1997,36 @@ def test_scheduler_claim_ready_two_workers_claim_distinct_items() -> None:
 
 
 def test_scheduler_claim_ready_tiebreaks_by_work_item_id_on_same_tick() -> None:
-    """Regression: cross-source same-tick collisions must order by ``work_item_id``.
-
-    When two rows share ``(ingest_sequence, step_index, created_at)``
-    (cross-source ingests in the same monotonic tick), the ORDER BY appended
-    ``work_item_id`` as the final tiebreaker (elspeth-6cb89db535). Without it,
-    SQLite ordering is implementation-defined for the tied prefix, and a
-    downstream observer that hashes the order of emitted RowResults would see
-    a non-deterministic sequence across re-runs.
-
-    The test forces the tie by writing two ``token_work_items`` rows directly
-    with identical ordering columns and asserts ``claim_ready`` returns the
-    lex-min ``work_item_id`` first.
-    """
+    """Sibling tokens share one ingest sequence. The lower work item ID wins a tie even when inserted last."""
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
-    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository, TokenWorkStatus
+    from elspeth.core.landscape.scheduler.work_items import work_item_id
+    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 
     engine = _make_tier1_engine()
     metadata.create_all(engine)
     repo = TokenSchedulerRepository(engine)
-    now = landscape_database_now(engine)
     payload = repo.serialize_row_payload(PipelineRow({"id": 1}, SchemaContract(mode="OBSERVED", fields=(), locked=True)))
-    _insert_scheduler_owner_records(
-        engine,
-        token_specs=(("token-1", "row-1", 0), ("token-2", "row-2", 1)),
-        node_ids=("normalize",),
-    )
-    # Force identical ordering columns on the work items themselves. Rows from
-    # different sources can produce work items sharing
-    # ``(ingest_sequence, step_index, created_at)`` after upstream
-    # coalescing/forking even though the underlying ``rows`` records carry
-    # distinct ``ingest_sequence`` values (one per source). ``work_item_id`` is
-    # the only discriminator left.
+    _insert_scheduler_owner_records(engine, token_specs=(("token-1", "row-1", 0), ("token-2", "row-1", 0)))
+    producer = _scheduler_member(engine, "producer")
+    siblings = sorted((work_item_id("run-1", token, "normalize", 1), token) for token in ("token-1", "token-2"))
+    for _, token in reversed(siblings):
+        repo.enqueue_ready(
+            member_token=producer,
+            token_id=token,
+            row_id="row-1",
+            node_id="normalize",
+            step_index=1,
+            ingest_sequence=0,
+            row_payload_json=payload,
+        )
+    now = landscape_database_now(engine)
     with engine.begin() as conn:
-        conn.execute(
-            token_work_items_table.insert().values(
-                work_item_id="wi-zzz",
-                run_id="run-1",
-                token_id="token-2",
-                row_id="row-2",
-                node_id="normalize",
-                step_index=1,
-                ingest_sequence=0,
-                row_payload_json=payload,
-                status=TokenWorkStatus.READY.value,
-                attempt=0,
-                available_at=now,
-                created_at=now,
-                updated_at=now,
-                lineage_path_json="[]",
-            )
-        )
-        conn.execute(
-            token_work_items_table.insert().values(
-                work_item_id="wi-aaa",
-                run_id="run-1",
-                token_id="token-1",
-                row_id="row-1",
-                node_id="normalize",
-                step_index=1,
-                ingest_sequence=0,
-                row_payload_json=payload,
-                status=TokenWorkStatus.READY.value,
-                attempt=0,
-                available_at=now,
-                created_at=now,
-                updated_at=now,
-                lineage_path_json="[]",
-            )
-        )
+        assert conn.execute(token_work_items_table.update().values(created_at=now, available_at=now)).rowcount == 2
 
     first = repo.claim_ready(member_token=_scheduler_member(engine, "worker-a"), lease_owner="worker-a", lease_seconds=30)
     second = repo.claim_ready(member_token=_scheduler_member(engine, "worker-b"), lease_owner="worker-b", lease_seconds=30)
     assert first is not None and second is not None
-    # Lex-min wins the tie.
-    assert first.work_item_id == "wi-aaa"
-    assert second.work_item_id == "wi-zzz"
+    assert [(first.work_item_id, first.token_id), (second.work_item_id, second.token_id)] == siblings
 
 
 def _apply_scheduler_transition(

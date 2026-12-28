@@ -38,6 +38,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     RunCoordinationRepository,
     verify_and_extend_leader_fence,
 )
+from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     active_worker_fence_clause,
@@ -148,7 +149,7 @@ def _seed_ready_item(db: LandscapeDB, run_id: str, *, sequence: int = 0) -> str:
     with db.engine.begin() as conn:
         conn.execute(
             insert(token_work_items_table).values(
-                work_item_id=f"work-{token_id}",
+                work_item_id=work_item_id(run_id, token_id, NODE_ID, 1),
                 run_id=run_id,
                 token_id=token_id,
                 row_id=row_id,

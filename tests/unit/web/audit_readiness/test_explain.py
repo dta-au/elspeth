@@ -161,7 +161,7 @@ def test_no_source_explains_incomplete():
 def test_closes_with_evidence_promise():
     text = build_narrative(_state())
     assert "evidence" in text.lower() or "answer" in text.lower()
-    assert text.endswith("Purged payload contents may no longer be available.")
+    assert text.endswith("A missing payload file leaves its recorded hash available.")
 
 
 def test_calls_out_dataverse_sink_as_boundary():

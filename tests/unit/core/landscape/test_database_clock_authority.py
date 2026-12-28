@@ -183,7 +183,11 @@ def test_export_clock_requires_locked_deadline_pair_and_fresh_confirmation() -> 
         ("_live_export(token, read_landscape_decision_time(conn))", "_live_export(token, expires)"),
         ("_export_worker(token)).with_for_update()", "_export_worker(token))"),
         ("leader_heartbeat_expires_at == expires,", "leader_heartbeat_expires_at > expires,"),
-        ("_confirmed_seat(conn, token, expires, export=True)\n", "_confirmed_seat(conn, token, expires, export=False)\n"),
+        # Acquisition also confirms the export seat. Mutate renewal alone.
+        (
+            "_confirmed_seat(conn, token, expires, export=True)\n\n        seat, worker =",
+            "_confirmed_seat(conn, token, expires, export=False)\n\n        seat, worker =",
+        ),
         ("confirm=confirm, reserved=reserved", "confirm=confirm, reserved=other"),
         ("from elspeth.core.payload_ledger.durability import", "from foreign import"),
     ):
@@ -3337,7 +3341,7 @@ def test_connection_context_provenance_rejects_dependency_mutations(mutation: st
             "SchedulerLeaseRepository._candidate_on",
             "query = query.where(",
             "query = query.add_columns(",
-            ("waiting_work_clause", "pending_sink_bundle_clause"),
+            ("waiting_work_clause", "pending_sink_bundle_clause", "rows_table"),
         ),
         (
             "payloads",
@@ -3359,7 +3363,13 @@ def test_scheduler_clock_requires_the_exact_discovery_select_in_both_branches(
         return {row.kind for row in _scan_sources({path: candidate, _DECISION_CLOCK_MODULE: clock}) if row.symbol == symbol}
 
     assert not findings(source)
-    for before in ("query = select(token_work_items_table)", first, second):
+    bindings = ("query = select(token_work_items_table", first, second)
+    if module == "leases":
+        bindings += ("query = query.order_by(",)
+        for before in ("rows.row_id == items.row_id", 'row["ingest_sequence"] != row["source_sequence"]'):
+            assert source.count(before) == 1
+            assert "dynamic-authority-raw-sql" in findings(source.replace(before, "False"))
+    for before in bindings:
         assert before in source
         changed = source.replace(before, before.replace("query = ", "query = other if flag else "))
         assert "dynamic-authority-raw-sql" in findings(changed)
@@ -3499,9 +3509,10 @@ def test_call_created_at_admission_withdraws_when_reviewed_audit_seam_changes(mu
         )
         ast.parse(sources[paths[0]])
     elif mutation == "journal_transfer":
-        marker = "token=coordination_token, journal_hold=journal_hold"
-        assert sources[paths[0]].count(marker) == 1
-        sources[paths[0]] = sources[paths[0]].replace(marker, "token=coordination_token, journal_hold=created_at", 1)
+        prefix, definition, operation = sources[paths[0]].partition("    def record_operation_call(")
+        marker = "journal_call=self._prepare_journal_call(prepared, materialized)"
+        assert definition and operation.count(marker) == 1
+        sources[paths[0]] = prefix + definition + operation.replace(marker, marker.replace("materialized", "created_at"))
     else:
         before = "created_at=created_at,"
         assert before in sources[paths[1]]

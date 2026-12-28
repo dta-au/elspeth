@@ -1,211 +1,166 @@
 """Web retries distinguish Sessions visibility, registration and actual byte supply."""
 
-from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
+from typing import Any
 
 import pytest
+from sqlalchemy import Connection, event
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.landscape.bind_budget import BIND_BUDGET_PER_STATEMENT
-from elspeth.core.payload_ledger.uses import PayloadUse, membership_uses, web_eligible
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import PayloadUse, membership_uses, registered_on, web_eligible
+from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
+from tests.fixtures.run_payload_admission import active_run_payload
 
 _SHARED = sha256(b"SESSION-FILE").hexdigest()
 _UNKNOWN = sha256(b"unknown").hexdigest()
 _POLICY = RunPayloadPolicy(read_user_id="reader", read_auth_provider_type="local")
-_SUPPLY = PayloadUse("ns", "RUN", "source", "SUPPLIED", "", _SHARED)
 type Hit = tuple[str, str, str, str]
-type Joined = tuple[PayloadUse, str, str, str]
 
 
-def _no_query(namespace: str, user: str, provider: str, page: Sequence[str]) -> Iterable[Joined]:
-    pytest.fail(f"Unexpected lookup of {len(page)} files")
+@pytest.fixture
+def supplier(ledger_db: LandscapeDB, tmp_path: Path) -> RunPayloadStore:
+    return active_run_payload(ledger_db, tmp_path / "payload", "source", policy=_POLICY)
 
 
-def test_borrowed_digest_needs_current_visibility_and_registration() -> None:
+def _lookup_pages(conn: Connection) -> list[tuple[str, ...]]:
+    pages: list[tuple[str, ...]] = []
+
+    def observe(_conn: Connection, _cursor: Any, statement: str, parameters: tuple[str, ...], *_: Any) -> None:
+        if "run_attributions" in statement:
+            pages.append(tuple(value for value in parameters if len(value) == 64))
+
+    event.listen(conn, "before_cursor_execute", observe)
+    return pages
+
+
+def test_borrowed_digest_needs_current_visibility_and_registration(supplier: RunPayloadStore) -> None:
+    ns = supplier.binding.namespace
     ready = replace(_POLICY, read_content_hashes=frozenset({_SHARED, _UNKNOWN}))
     cache: set[Hit] = set()
-    assert web_eligible(
-        namespace="ns",
-        policy=ready,
-        requested=(_SHARED, _UNKNOWN),
-        registered={_SHARED},
-        verified_supply=set(),
-        positive_hits=cache,
-        lookup=_no_query,
-    ) == {_SHARED}
-    assert not cache
-    borrowed = membership_uses(
-        namespace="ns", owner_kind="RUN", owner_id="reader-run", content=(_SHARED,), supplied=(), web_run=True, snapshot=None
-    )
-    assert borrowed == (PayloadUse("ns", "RUN", "reader-run", "CONTENT", "", _SHARED),)
+    borrowed = membership_uses(namespace=ns, owner_kind="RUN", owner_id=supplier.run_id, content=(_SHARED,), web_run=True)
+    assert borrowed == (PayloadUse(ns, "RUN", supplier.run_id, "CONTENT", "", _SHARED),)
+    supplier._ledger.register(borrowed)
+    with supplier.db.read_only_connection() as conn:
+        registered = registered_on(conn, ns, (_SHARED, _UNKNOWN))
+        pages = _lookup_pages(conn)
+        assert web_eligible(conn, ns, ready, registered, cache) == {_SHARED}
+        assert not cache and not pages
 
 
-def test_retry_without_the_only_sessions_entitlement_treats_foreign_like_unknown() -> None:
-    def foreign(namespace: str, user: str, provider: str, page: Sequence[str]) -> Iterable[Joined]:
-        assert tuple(page) == (_SHARED,)
-        return ((_SUPPLY, "source", "owner", provider),)
-
+def test_retry_without_the_only_sessions_entitlement_treats_foreign_like_unknown(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    owner = active_run_payload(ledger_db, tmp_path / "payload", "source", policy=replace(_POLICY, read_user_id="owner"))
+    assert owner.store(b"SESSION-FILE") == _SHARED
+    ns = owner.binding.namespace
     cache: set[Hit] = set()
     ready = replace(_POLICY, read_content_hashes=frozenset({_SHARED}))
-    assert web_eligible(
-        namespace="ns",
-        policy=ready,
-        requested=(_SHARED,),
-        registered={_SHARED},
-        verified_supply=set(),
-        positive_hits=cache,
-        lookup=_no_query,
-    ) == {_SHARED}
-    assert not web_eligible(
-        namespace="ns",
-        policy=_POLICY,
-        requested=(_SHARED, _UNKNOWN),
-        registered={_SHARED},
-        verified_supply=set(),
-        positive_hits=cache,
-        lookup=foreign,
-    )
-    assert not cache
+    with ledger_db.read_only_connection() as conn:
+        registered = registered_on(conn, ns, (_SHARED, _UNKNOWN))
+        pages = _lookup_pages(conn)
+        assert web_eligible(conn, ns, ready, registered, cache) == {_SHARED}
+        assert not pages
+        assert not web_eligible(conn, ns, _POLICY, registered, cache)
+        assert pages == [(_SHARED,)]
+        assert not cache
 
 
 @pytest.mark.parametrize("payload", [b"current run content", b"current run journal content"])
-def test_equal_bytes_survive_dedup_and_later_adoption_on_a_fresh_worker(payload: bytes) -> None:
+def test_equal_bytes_survive_dedup_and_later_adoption_on_a_fresh_worker(payload: bytes, supplier: RunPayloadStore) -> None:
     digest = sha256(payload).hexdigest()
-    assert web_eligible(
-        namespace="ns",
-        policy=_POLICY,
-        requested=(digest,),
-        registered=set(),
-        verified_supply={digest},
-        positive_hits=set(),
-        lookup=_no_query,
-    ) == {digest}
-    supplied = membership_uses(
-        namespace="ns", owner_kind="RUN", owner_id="source", content=(digest,), snapshot=None, supplied=(digest, digest), web_run=True
+    ns = supplier.binding.namespace
+    supplied = supplier.verify((digest,), content={digest: payload})
+    assert supplied == (PayloadUse(ns, "RUN", supplier.run_id, "SUPPLIED", "", digest),)
+    adopted = membership_uses(namespace=ns, owner_kind="RUN", owner_id=supplier.run_id, content=(digest,), web_run=True)
+    combined = membership_uses(
+        namespace=ns, owner_kind="RUN", owner_id=supplier.run_id, content=(digest,), supplied=(digest, digest), web_run=True
     )
-    adopted = membership_uses(
-        namespace="ns", owner_kind="RUN", owner_id="source", content=(digest,), snapshot=None, supplied=(), web_run=True
-    )
-    assert set(supplied) | set(adopted) == {
-        PayloadUse("ns", "RUN", "source", "CONTENT", "", digest),
-        PayloadUse("ns", "RUN", "source", "SUPPLIED", "", digest),
-    }
-    assert len(supplied) == 2
-
-    def cold(namespace: str, user: str, provider: str, page: Sequence[str]) -> Iterable[Joined]:
-        return ((use, "source", "reader", "local") for use in (*supplied, *adopted))
-
-    assert web_eligible(
-        namespace="ns", policy=_POLICY, requested=(digest,), registered={digest}, verified_supply=set(), positive_hits=set(), lookup=cold
-    ) == {digest}
+    assert len(combined) == 2 and set(combined) == set(supplied + adopted)
+    supplier._ledger.register(combined)
+    supplier._ledger.register(adopted)
+    with supplier.db.read_only_connection() as conn:
+        registered = registered_on(conn, ns, (digest,))
+        assert web_eligible(conn, ns, _POLICY, registered, set()) == {digest}
 
 
-def test_supply_without_registration_and_registration_without_supply_are_insufficient() -> None:
-    supply_only = membership_uses(
-        namespace="ns", owner_kind="RUN", owner_id="source", content=(), snapshot=None, supplied=(_SHARED,), web_run=True
-    )
-    assert supply_only == (_SUPPLY,)
-    assert not web_eligible(
-        namespace="ns",
-        policy=_POLICY,
-        requested=(_SHARED,),
-        registered=set(),
-        verified_supply=set(),
-        positive_hits={("ns", "reader", "local", _SHARED)},
-        lookup=_no_query,
-    )
-    inherited = membership_uses(
-        namespace="ns", owner_kind="RUN", owner_id="replay", content=(_SHARED,), snapshot=None, supplied=(), web_run=True
-    )
-    assert not web_eligible(
-        namespace="ns",
-        policy=_POLICY,
-        requested=(_SHARED,),
-        registered={_SHARED},
-        verified_supply=set(),
-        positive_hits=set(),
-        lookup=lambda *_: [(inherited[0], "replay", "reader", "local")],
-    )
+def test_supply_without_registration_and_registration_without_supply_are_insufficient(supplier: RunPayloadStore) -> None:
+    ns = supplier.binding.namespace
+    supply_only = membership_uses(namespace=ns, owner_kind="RUN", owner_id=supplier.run_id, content=(), supplied=(_SHARED,), web_run=True)
+    assert supply_only == (PayloadUse(ns, "RUN", supplier.run_id, "SUPPLIED", "", _SHARED),)
+    supplier._ledger.register(supply_only)
+    inherited = membership_uses(namespace=ns, owner_kind="RUN", owner_id=supplier.run_id, content=(_UNKNOWN,), web_run=True)
+    supplier._ledger.register(inherited)
+    with supplier.db.read_only_connection() as conn:
+        registered = registered_on(conn, ns, (_SHARED, _UNKNOWN))
+        assert registered == {_UNKNOWN}
+        pages = _lookup_pages(conn)
+        assert not web_eligible(conn, ns, _POLICY, registered, {(ns, "reader", "local", _SHARED)})
+        assert pages == [(_UNKNOWN,)]
 
 
-def test_five_rows_use_one_lookup_and_only_unresolved_hashes_are_paged() -> None:
-    pages: list[tuple[str, ...]] = []
+def test_five_rows_use_one_lookup_and_only_unresolved_hashes_are_paged(supplier: RunPayloadStore) -> None:
+    ns = supplier.binding.namespace
     cache: set[Hit] = set()
-
-    def lookup(namespace: str, user: str, provider: str, page: Sequence[str]) -> Iterable[Joined]:
-        assert (namespace, user, provider) == ("ns", "reader", "local")
-        pages.append(tuple(page))
-        return [(_SUPPLY._replace(digest=digest), "source", user, provider) for digest in page]
-
-    for _ in range(5):
-        assert web_eligible(
-            namespace="ns",
-            policy=_POLICY,
-            requested=(_SHARED,),
-            registered={_SHARED},
-            verified_supply=set(),
-            positive_hits=cache,
-            lookup=lookup,
-        ) == {_SHARED}
-    assert pages == [(_SHARED,)]
-    ready, verified = "e" * 64, "f" * 64
+    ready = "e" * 64
+    assert supplier.store(b"SESSION-FILE") == _SHARED
     pending = [f"{index:064x}" for index in range(BIND_BUDGET_PER_STATEMENT + 1)]
-    requested = [*reversed(pending), _SHARED, ready, verified, pending[0]]
+    requested = [*reversed(pending), _SHARED, ready, pending[0]]
+    facts = membership_uses(
+        namespace=ns, owner_kind="RUN", owner_id=supplier.run_id, content=requested, supplied=(*pending, _SHARED), web_run=True
+    )
+    supplier._ledger.register(facts)
     policy = replace(_POLICY, read_content_hashes=frozenset({ready}))
-    assert web_eligible(
-        namespace="ns",
-        policy=policy,
-        requested=requested,
-        registered=set(requested),
-        verified_supply={verified},
-        positive_hits=cache,
-        lookup=lookup,
-    ) == set(requested)
-    assert pages[1:] == [tuple(pending[:-1]), (pending[-1],)]
+    with supplier.db.read_only_connection() as conn:
+        registered = registered_on(conn, ns, requested)
+        assert registered == set(requested)
+        pages = _lookup_pages(conn)
+        for _ in range(5):
+            assert web_eligible(conn, ns, _POLICY, {_SHARED}, cache) == {_SHARED}
+        assert pages == [(_SHARED,)]
+        assert cache == {(ns, "reader", "local", _SHARED)}
+        assert web_eligible(conn, ns, policy, registered, cache) == registered
+        assert pages[1:] == [tuple(pending[:-1]), (pending[-1],)]
 
+    # A current input is verified locally before the attribution lookup for borrowed bytes.
+    supplied = b"new supply"
+    verified = sha256(supplied).hexdigest()
+    supplier._ledger.register(membership_uses(namespace=ns, owner_kind="RUN", owner_id=supplier.run_id, content=(verified,)))
+    lookups = []
 
-def test_cold_lookup_and_positive_hits_require_the_same_attribution() -> None:
-    cache: set[Hit] = {("ns", "reader", "local", _SHARED)}
-    changed = replace(_POLICY, read_auth_provider_type="external")
-    operator = membership_uses(
-        namespace="ns", owner_kind="RUN", owner_id="operator", content=(_SHARED,), supplied=(_SHARED,), snapshot=None, web_run=False
-    )
-    assert operator == (PayloadUse("ns", "RUN", "operator", "CONTENT", "", _SHARED),)
+    def observe(_conn: Connection, _cursor: Any, statement: str, parameters: tuple[str, ...], *_: Any) -> None:
+        if "run_attributions" in statement and "payload_uses" in statement:
+            lookups.append(tuple(value for value in parameters if len(value) == 64))
 
-    def misses(namespace: str, user: str, provider: str, page: Sequence[str]) -> Iterable[Joined]:
-        assert tuple(page) == (_SHARED,)
-        return [
-            (_SUPPLY, "source", "reader", "local"),
-            (_SUPPLY, "source", "other", provider),
-            (_SUPPLY, "different-run", user, provider),
-            (_SUPPLY._replace(namespace="other"), "source", user, provider),
-            (_SUPPLY._replace(owner_kind="IMPORT"), "source", user, provider),
-            (_SUPPLY._replace(purpose="CONTENT"), "source", user, provider),
-            (operator[0], "operator", user, provider),
-        ]
-
-    assert not web_eligible(
-        namespace="ns",
-        policy=changed,
-        requested=(_SHARED,),
-        registered={_SHARED},
-        verified_supply=set(),
-        positive_hits=cache,
-        lookup=misses,
-    )
-    assert cache == {("ns", "reader", "local", _SHARED)}
-    for namespace, policy in (("other", _POLICY), ("ns", replace(_POLICY, read_user_id="other"))):
-        assert not web_eligible(
-            namespace=namespace,
-            policy=policy,
-            requested=(_SHARED,),
-            registered={_SHARED},
-            verified_supply=set(),
-            positive_hits=cache,
-            lookup=lambda *_: (),
+    event.listen(supplier.db.engine, "before_cursor_execute", observe)
+    try:
+        assert supplier.verify((_SHARED, verified), content={verified: supplied}) == (
+            PayloadUse(ns, "RUN", supplier.run_id, "SUPPLIED", "", verified),
         )
+    finally:
+        event.remove(supplier.db.engine, "before_cursor_execute", observe)
+    assert lookups == [(_SHARED,)]
+
+
+def test_cold_lookup_and_positive_hits_require_the_same_attribution(supplier: RunPayloadStore, tmp_path: Path) -> None:
+    ns = supplier.binding.namespace
+    assert supplier.store(b"SESSION-FILE") == _SHARED
+    changed = replace(_POLICY, read_auth_provider_type="oidc")
+    other = active_run_payload(supplier.db, tmp_path / "payload", "other", policy=replace(changed, read_user_id="other"))
+    assert other.store(b"SESSION-FILE") == _SHARED
+    borrower = active_run_payload(supplier.db, tmp_path / "payload", "borrower", policy=changed)
+    borrower._ledger.register(membership_uses(namespace=ns, owner_kind="RUN", owner_id="borrower", content=(_SHARED,), web_run=True))
+    operator = membership_uses(namespace=ns, owner_kind="RUN", owner_id="operator", content=(_SHARED,), supplied=(_SHARED,), web_run=False)
+    assert operator == (PayloadUse(ns, "RUN", "operator", "CONTENT", "", _SHARED),)
+    cache: set[Hit] = set()
+    with supplier.db.read_only_connection() as conn:
+        assert web_eligible(conn, ns, _POLICY, {_SHARED}, cache) == {_SHARED}
+        for namespace, policy in ((ns, changed), ("other", _POLICY), (ns, replace(_POLICY, read_user_id="other"))):
+            assert not web_eligible(conn, namespace, policy, {_SHARED}, cache)
+        assert cache == {(ns, "reader", "local", _SHARED)}
 
 
 def test_grant_snapshot_and_attachment_can_have_equal_bytes() -> None:

@@ -25,8 +25,6 @@ class TestPostgresDiscrepancy(DiscrepancyCases):
     @pytest.mark.parametrize(
         "table,change",
         [
-            ("run_attributions", "NEW.initiated_by_user_id := 'different'"),
-            ("run_attributions", "NEW.auth_provider_type := 'oidc'"),
             ("payload_uses", "NEW.digest := repeat('a',64)"),
             ("payload_uses", "RETURN NULL"),
         ],

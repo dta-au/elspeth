@@ -141,7 +141,7 @@ def seeded_run(tmp_path: Path) -> Generator[_SeededRun, None, None]:
 def test_state_engine_table_inventory_covers_every_run_owned_table() -> None:
     assert set(EXCLUDED_STATE_ENGINE_TABLES) <= set(metadata.tables)
     assert set(STATE_ENGINE_TABLES) == set(metadata.tables) - set(EXCLUDED_STATE_ENGINE_TABLES)
-    assert len(STATE_ENGINE_TABLES) == 61
+    assert len(STATE_ENGINE_TABLES) == 53
 
 
 def test_canonicalize_state_value_normalizes_temporal_enum_and_binary_values() -> None:
