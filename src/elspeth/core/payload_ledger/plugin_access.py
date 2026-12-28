@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from threading import Lock
 
 from elspeth.contracts.errors import PayloadNotYetVisibleError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
-from elspeth.contracts.payload_dependencies import DependencyFailure
+from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyManifest, PayloadDependency
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
@@ -25,7 +26,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadStore
 class PluginPayloadStore:
     """Read eligible registered payloads and store new ones."""
 
-    __slots__ = ("_node_id", "_row_ids", "_run", "_state")
+    __slots__ = ("_declaration_lock", "_declared", "_node_id", "_row_ids", "_run", "_state")
 
     def __init__(self, run: RunPayloadStore) -> None:
         if not isinstance(run, RunPayloadStore):
@@ -34,6 +35,8 @@ class PluginPayloadStore:
         self._node_id: str | None = None
         self._row_ids: tuple[str, ...] = ()
         self._state: tuple[str, PipelineRow] | None = None
+        self._declared: dict[str, list[PayloadDependency]] | None = None
+        self._declaration_lock = Lock()
 
     @property
     def run(self) -> RunPayloadStore:
@@ -47,12 +50,14 @@ class PluginPayloadStore:
 
         ``state`` gives the node state ID and the input of a call that works on one row.
         """
-        previous = self._row_ids, self._node_id, self._state
-        self._row_ids, self._node_id, self._state = row_ids, node_id, state
+        with self._declaration_lock:
+            previous = self._row_ids, self._node_id, self._state, self._declared
+            self._row_ids, self._node_id, self._state, self._declared = row_ids, node_id, state, None
         try:
             yield
         finally:
-            self._row_ids, self._node_id, self._state = previous
+            with self._declaration_lock:
+                self._row_ids, self._node_id, self._state, self._declared = previous
 
     @contextmanager
     def _row_error(self, content_hash: str) -> Iterator[None]:
@@ -70,22 +75,20 @@ class PluginPayloadStore:
 
     def _late(self, content_hash: str) -> Exception:
         """Record the late read as this step's refusal, so a resume and a replay give the step the same answer."""
-        plan = self._run.dependencies
-        if plan is None or self._state is None or self._node_id is None:
+        if self._state is None or self._declared is None or content_hash not in self._declared:
             return PayloadNotYetVisibleError(content_hash)
         (row_id,), (state_id, row) = self._row_ids, self._state
-        declared = plan.classify(row, node_id=self._node_id).refuse({content_hash: DependencyFailure.NOT_YET_VISIBLE})
-        own = tuple(r for r in declared.rejections if r.node_id == self._node_id)
-        if own:
-            record_refused_references(
-                self._run._ledger,
-                row_id=row_id,
-                unreadable={},
-                further_steps={content_hash: own},
-                owner_table="node_states",
-                owner_key=state_id,
-                envelope_sha256=stable_hash(row.to_dict()),
-            )
+        declared = DependencyManifest(tuple(self._declared[content_hash]))
+        own = declared.refuse({content_hash: DependencyFailure.NOT_YET_VISIBLE}).rejections
+        record_refused_references(
+            self._run._ledger,
+            row_id=row_id,
+            unreadable={},
+            further_steps={content_hash: own},
+            owner_table="node_states",
+            owner_key=state_id,
+            envelope_sha256=stable_hash(row.to_dict()),
+        )
         return PayloadNotYetVisibleError(content_hash, fields=tuple(sorted({r.field for r in own})))
 
     def _check(self, content_hash: str) -> bool:
@@ -96,10 +99,18 @@ class PluginPayloadStore:
             # No payload can be stored under this name. Row data supplied it.
             raise PayloadNotFoundError(content_hash or "(empty reference)")
         plan = self._run.dependencies
-        if plan is None or self._state is None or self._node_id is None:
-            return False
-        manifest = plan.classify(self._state[1], node_id=self._node_id)
-        return any(entry.node_id == self._node_id and entry.sha256 == content_hash for entry in manifest.entries)
+        with self._declaration_lock:
+            if plan is None or self._state is None or self._node_id is None:
+                return False
+            if self._declared is None:
+                # The PipelineRow is frozen. Share its declarations across this
+                # call's readers, retaining every location for late refusals.
+                declared: dict[str, list[PayloadDependency]] = {}
+                for entry in plan.classify(self._state[1], node_id=self._node_id).entries:
+                    if entry.node_id == self._node_id:
+                        declared.setdefault(entry.sha256, []).append(entry)
+                self._declared = declared
+            return content_hash in self._declared
 
     def _read(self, key: str, *, max_bytes: int | None = None, collect: bool = True) -> bytes | None:
         declared = self._check(key)

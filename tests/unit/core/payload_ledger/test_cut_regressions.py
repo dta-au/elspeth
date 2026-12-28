@@ -455,6 +455,88 @@ def test_plugin_read_sql_budget(db: LandscapeDB, tmp_path: Path) -> None:
     assert (len(declared), len(first), len(again)) == (9, 21, 8)
 
 
+@pytest.mark.parametrize("count", [16, 64, 128, 256])
+def test_multipart_reads_check_each_part_once_per_scope(
+    db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    from elspeth.contracts.call_data import MultipartPart, encode_multipart_form, multipart_min_body_size
+    from elspeth.plugins.transforms.web_scrape import _parse_multipart_parts
+
+    graph = _graph()
+    graph.add_node(
+        "upload", node_type=NodeType.TRANSFORM, plugin_name="web_scrape", config={"method": "POST", "request_multipart_field": "files"}
+    )
+    graph.add_edge("plain", "upload", label="continue")
+    supplier = _start(db, tmp_path, "supplier")
+    run = replace(_start(db, tmp_path), dependencies=PayloadDependencyPlan.from_graph(graph))
+    leader = run.authority.token
+    assert leader
+    bodies = [str(i).encode() for i in range(count)]
+    data = {
+        "files": [
+            {"name": "file", "filename": f"{i}.txt", "content_type": "text/plain", "blob_ref": supplier.store(body)}
+            for i, body in enumerate(bodies)
+        ]
+    }
+    row, _ = RecorderFactory(db, payload_store=run).data_flow.create_row_with_token(
+        "plain", 0, data, source_row_index=0, ingest_sequence=0, coordination_token=leader
+    )
+    reader = PluginPayloadStore(run)
+    payload = PipelineRow(data, _CONTRACT)
+    parts = _parse_multipart_parts(payload.to_dict()["files"])
+    limit = 1024 * 1024
+    remaining = limit - multipart_min_body_size(parts, max_body_bytes=limit)
+    blobs = {}
+    checked = 0
+    validate = MultipartPart.__post_init__
+
+    def counted(part: MultipartPart) -> None:
+        nonlocal checked
+        checked += 1
+        validate(part)
+
+    # Count only the reader's validation, after ingestion and parsing the request.
+    with monkeypatch.context() as patch, _statements(db) as sql:
+        patch.setattr(MultipartPart, "__post_init__", counted)
+        with reader.reading_rows((row.row_id,), node_id="upload", state=("state", payload)):
+            for part, body in zip(parts, bodies, strict=True):
+                assert part.blob_ref
+                result = reader.retrieve_bounded(part.blob_ref, max_bytes=remaining)
+                assert result == body
+                blobs[part.blob_ref] = result
+                remaining -= len(body)
+    encode_multipart_form(parts, blobs, max_body_bytes=limit)
+    print(f"{count} files: {checked} part checks, {len(sql)} statements")
+    assert checked == count
+    # Declared reads reuse the row's sites without acquiring independent membership.
+    with db.read_only_connection() as conn:
+        assert not recorded_on(conn, [PayloadUse(run.binding.namespace, "RUN", run.run_id, "CONTENT", "", key) for key in blobs])
+
+
+@pytest.mark.parametrize("change", ["row", "node", "no_state"])
+def test_declared_file_does_not_carry_over_to_another_scope(db: LandscapeDB, tmp_path: Path, change: str) -> None:
+    key = _start(db, tmp_path, "supplier").store(_BLOB)
+    run = _start(db, tmp_path)
+    src = _create(run, key=key)
+    reader = PluginPayloadStore(run)
+    state = ("first", PipelineRow(dict(src.data), _CONTRACT))
+    membership = PayloadUse(run.binding.namespace, "RUN", run.run_id, "CONTENT", "", key)
+    with reader.reading_rows((src.row_id,), node_id="read", state=state):
+        assert reader.retrieve(key) == _BLOB
+    with db.read_only_connection() as conn:
+        assert not recorded_on(conn, [membership])
+
+    # The second read must acquire independent membership. The upstream node
+    # sees the downstream declaration in its plan but cannot use it as its own.
+    node = "out" if change == "node" else "read"
+    if change == "row":
+        state = ("first", PipelineRow({"blob_ref": "invalid"}, _CONTRACT))
+    with reader.reading_rows((src.row_id,), node_id=node, state=None if change == "no_state" else state):
+        assert reader.retrieve(key) == _BLOB
+    with db.read_only_connection() as conn:
+        assert recorded_on(conn, [membership]) == {membership}
+
+
 @pytest.mark.parametrize("purpose", ["resume", "export", "reconciliation"])
 def test_postgres_takeover_during_member_registration_has_no_lock_cycle(db: LandscapeDB, tmp_path: Path, purpose: str) -> None:
     from elspeth.core.checkpoint.recovery import NonResumableRunError
