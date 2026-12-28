@@ -7,7 +7,7 @@
 #   source ─(raw)─> [fork_gate] ─┬─ path_a ─> truncate(20) ─(trunc_a)─┐
 #                                 └─ path_b ─> truncate(50) ─(trunc_b)─┤
 #                                                                       ├─ [merge_results]
-#                                                            (merged)──> [route_output] ─> output
+#                                                            (merge_results)──> [route_output] ─> output
 #
 # With `first_wins`, path_a's 20-char truncation appears in the merged
 # output. The audit trail records both contributing branch names in

@@ -9,12 +9,13 @@ This is **not a runnable pipeline example**. For pipelines that use ChaosLLM, se
 
 ## What is ChaosLLM?
 
-ChaosLLM is ELSPETH's built-in LLM fault injection server. It serves an OpenAI-compatible API that can inject configurable failures (rate limits, timeouts, malformed JSON, content filtering) to test pipeline resilience without requiring real API keys.
+ChaosLLM is the LLM fault injection server supplied by `errorworks`. It serves an OpenAI-compatible API that can inject configurable failures (rate limits, timeouts, malformed JSON, content filtering) to test pipeline resilience without requiring real API keys.
 
 ```bash
-# Start the server
-chaosllm serve --port 8199 --preset=realistic
+# Start the server in a separate terminal
+chaosllm serve --port 8199 --preset=realistic --workers=1 --no-burst
 
-# Then run a pipeline that points to it
+# In the pipeline terminal, set up audit fingerprinting first
+source examples/chaosllm_env.sh
 elspeth run --settings examples/chaosllm_sentiment/settings.yaml --execute
 ```

@@ -5,10 +5,9 @@
 # - ~3% malformed response injection (non-retryable, quarantined)
 # - Fast latency (15ms base) to keep throughput high
 # - NO burst mode (AIMD backoff recovery is too slow for practical tests)
-# - Preset responses cycling through assessment scores
+# - Preset responses chosen at random from the assessment scores
 #
-# NOTE: Connection-level errors (timeout, connection_reset) are disabled
-# because they cause unrecoverable pool failures in the multi-query plugin.
+# Connection-level errors (timeout, connection_reset) are disabled.
 
 server:
   host: "127.0.0.1"

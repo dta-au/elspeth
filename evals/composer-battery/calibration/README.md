@@ -11,7 +11,7 @@ Substrate for every block below: `elspeth-web.service` restarted 2026-08-17
 
 | case | pre floor | post floor | surface observed | data path observed | decision |
 | --- | --- | --- | --- | --- | --- |
-| canary | 2 | 2 (reached in 10/30 runs across three blocks) | `compose_loop` 30/30 | blob + one interpretation-review round, 30/30 — **never** `source.inline_blob` | oracle rewritten twice; threshold question OPEN (Decision 3) |
+| canary | 2 | not set (floor 2 reached in 10/30 runs across three blocks) | `compose_loop` 30/30 | blob + one interpretation-review round, 30/30 — **never** `source.inline_blob` | oracle rewritten twice; threshold settled in Decision 3 |
 | field_drop (new case) | 2 | not set — 2 is not reachable as authored | `compose_loop` 10/10 | blob + review; `create_blob` detour in 2/10 | KEEP as a case: it is the strongest kit signal in the corpus so far |
 | (remaining 18) | | | | | not yet fired |
 
@@ -79,7 +79,7 @@ what the battery exists to measure — but it means the spec's canary rule
 ("expect ≥ 9/10 optimal; otherwise the instrument is wrong") does not hold
 for any canary design tried, and would fire as a false instrument alarm.
 
-Prompt tightened after block 3 (not yet re-fired): the input format is now
+Prompt tightened after block 3 (re-fired in block 4): the input format is now
 stated ("sitting in a JSON file"), which should remove the csv/json source
 variance seen in run 10.
 
@@ -155,7 +155,7 @@ The tripwire is therefore RED, and the corpus firing may still proceed —
 the tripwire measures the planner surface, the corpus measures the loop, and
 the loop's 10/10 clean 200s are direct evidence the edge does not touch it.
 
-Probe reading (§7): (not yet fired — `--probe`).
+The probe (§7) was not run in this block.
 
 ## Block 5 — full round (`2026-08-17-calib5`): ABORTED by the instrument rule after 5 of 19 corpus cases
 
@@ -171,7 +171,7 @@ and the abort is attributable to the substrate, not to us.
 evidence at all this round (contrast block 4, where `fork_coalesce` got far
 enough to return an origin terminal).
 
-**Corpus: 2 measurements from 19 attempted.**
+**Corpus: 2 measurements from 5 attempted, 14 never fired.**
 
 | case | elapsed | status | verdict |
 | --- | --- | --- | --- |

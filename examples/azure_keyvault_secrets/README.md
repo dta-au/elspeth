@@ -27,7 +27,7 @@ az keyvault create \
 
 ### 2. Azure Authentication
 
-ELSPETH uses Azure's **DefaultAzureCredential**, which checks credentials in this order:
+ELSPETH uses Azure's **DefaultAzureCredential**, which supports these authentication methods:
 
 1. **Environment variables** (service principal)
 2. **Azure CLI login** (recommended for development)
@@ -38,9 +38,6 @@ ELSPETH uses Azure's **DefaultAzureCredential**, which checks credentials in thi
 ```bash
 # Login with Azure CLI
 az login
-
-# Verify you can access your vault
-az keyvault secret show --vault-name YOUR-VAULT-NAME --name test-secret
 ```
 
 **For production**, use service principal environment variables:
@@ -200,13 +197,12 @@ secrets:
 
 ### Supported Secret Names
 
-Map any environment variable name to any Key Vault secret name:
+Map environment variables to existing Key Vault secret names:
 
 - **Standard format**: `azure-openai-api-key` (hyphens, lowercase)
-- **Underscores**: `my_secret_name` (also supported)
 - **Mixed case**: `MySecretName` (Key Vault is case-insensitive)
 
-Environment variables must follow shell variable naming rules (uppercase, underscores, alphanumeric).
+Environment variable names start with an ASCII letter or underscore and may also contain digits after the first character.
 
 ## Security Considerations
 
@@ -223,6 +219,7 @@ ELSPETH **never stores plaintext secrets** in the audit trail:
 ```python
 import hmac
 import hashlib
+import os
 
 # From audit trail (fingerprint only, safe to store)
 recorded_fingerprint = "abc123..."
@@ -283,8 +280,7 @@ echo $AZURE_CLIENT_SECRET
 # List your vaults
 az keyvault list --output table
 
-# Update settings.yaml with correct URL
-vault_url: https://YOUR-VAULT-NAME.vault.azure.net
+# Update secrets.vault_url in settings.yaml with the correct URL.
 ```
 
 ### "ResourceNotFoundError: The specified secret does not exist"
@@ -323,76 +319,6 @@ az keyvault set-policy \
   --secret-permissions get
 ```
 
-## Migration Guide: From Old ELSPETH_KEYVAULT_URL
-
-This example uses the new **settings.yaml-based secret loading**, which is different from the old `ELSPETH_KEYVAULT_URL` environment variable approach.
-
-### Old Approach (Deprecated)
-
-```bash
-export ELSPETH_KEYVAULT_URL="https://my-vault.vault.azure.net"
-export ELSPETH_KEYVAULT_SECRET_NAME="elspeth-fingerprint-key"
-# Only the fingerprint key was loaded
-```
-
-### New Approach (Recommended)
-
-```yaml
-# settings.yaml
-secrets:
-  source: keyvault
-  vault_url: https://my-vault.vault.azure.net
-  mapping:
-    ELSPETH_FINGERPRINT_KEY: elspeth-fingerprint-key
-    # Can load any other secrets too:
-    AZURE_OPENAI_KEY: azure-openai-api-key
-    CUSTOM_API_KEY: my-custom-secret
-```
-
-### Benefits of New Approach
-
-| Aspect | Old | New |
-|--------|-----|-----|
-| **Multiple secrets** | No, only fingerprint key | Yes, unlimited secrets |
-| **Configuration** | Environment variables | Pipeline config (settings.yaml) |
-| **Flexibility** | Fixed secret names | Custom mapping |
-| **Audit trail** | No recording | Full resolution audit trail |
-| **Development** | ENV fallback only | ENV fallback option |
-
-### Migration Steps
-
-1. **Option A: Minimal (fingerprint only)**
-   ```yaml
-   secrets:
-     source: keyvault
-     vault_url: https://my-vault.vault.azure.net
-     mapping:
-       ELSPETH_FINGERPRINT_KEY: elspeth-fingerprint-key
-   ```
-
-2. **Option B: Comprehensive (all secrets)**
-   ```yaml
-   secrets:
-     source: keyvault
-     vault_url: https://my-vault.vault.azure.net
-     mapping:
-       ELSPETH_FINGERPRINT_KEY: elspeth-fingerprint-key
-       AZURE_OPENAI_KEY: azure-openai-api-key
-       AZURE_OPENAI_ENDPOINT: azure-openai-endpoint
-   ```
-
-3. **Option C: Development with ENV fallback**
-   ```yaml
-   secrets:
-     source: env  # Uses environment variables
-     # mapping is optional when source is 'env'
-   ```
-   Then:
-   ```bash
-   export ELSPETH_FINGERPRINT_KEY="dev-key-12345"
-   uv run elspeth run -s examples/azure_keyvault_secrets/settings.yaml --execute
-   ```
-
 ## Audit Trail
 
 The pipeline records all secret resolution events in the audit trail. Query them with the Landscape MCP tools:
@@ -401,7 +327,7 @@ The pipeline records all secret resolution events in the audit trail. Query them
 # Run the MCP server
 uv run elspeth-mcp --database sqlite:///examples/azure_keyvault_secrets/runs/audit.db
 
-# In the MCP prompt:
+# In an MCP client connected to this server:
 > list_operations(run_id="<run-id>", operation_type="source_load")
 
 # Or query directly for secret resolution events
@@ -420,7 +346,7 @@ uv run elspeth-mcp --database sqlite:///examples/azure_keyvault_secrets/runs/aud
 
 ## Next Steps
 
-- **Integrate with LLM transforms**: Add `azure_openai` transform that uses the loaded API key
+- **Integrate with LLM transforms**: Add an `llm` transform with `provider: azure` that uses the loaded API key
 - **Custom secret mappings**: Add your own secrets to Key Vault and configure mappings
 - **Production deployment**: Use Managed Identity instead of CLI login
 - **Verify audit trail**: Use Landscape MCP tools to inspect secret resolution records

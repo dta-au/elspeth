@@ -3,10 +3,10 @@
 One lookup, two consumers.
 
 ```
-tickets.csv ──> [enrich: reference_join] ──> [fork_gate] ─┬─ path_triage ──> [llm: triage] ─┐
-                                                          └─ path_reply  ──> [llm: reply ] ─┤
-                                                                                            ├─ [merge_branches]
-                                                                                 (merged) ──> [route_output] ──> handled_tickets.json
+tickets.csv ──> [enrich: reference_join] ──> [fork_gate] ─┬─ path_triage ──> [llm: triage] ──────┐
+                                                          └─ path_reply  ──> [llm: draft_reply] ─┤
+                                                                                                 ├─ [merge_branches]
+                                                                                 (merge_branches) ──> [route_output] ──> handled_tickets.json
 ```
 
 A support ticket arrives with a product key and a customer message. The
@@ -20,9 +20,9 @@ original words.
 ./examples/reference_join_fork_llm/run.sh
 ```
 
-Ends SUCCESS, exit 0: 5 tickets in, 5 merged rows out. The script starts two
+Ends COMPLETED, exit 0: 5 tickets in, 5 merged rows out. The script starts two
 local ChaosLLM servers (ports 8201 and 8202), runs the pipeline, and stops them
-on exit. No credentials, no network.
+on exit. No real credentials or external network.
 
 ## Enrich BEFORE you fan out
 

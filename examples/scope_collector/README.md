@@ -3,8 +3,8 @@
 Demonstrates `scopes:` and `collectors:` — the barrier that closes a multi-row
 expansion, and the `policy` knob that decides what an incomplete group means.
 
-Two configs ship here. Diff them: `policy` and the two output paths are the
-only differences.
+Two configs ship here. Diff them: Only `policy`, the sink path, the audit database URL
+and the payload directory differ in the settings.
 
 | Config | Policy | DOC-2 (one page lost) | Output rows |
 |--------|--------|-----------------------|-------------|
@@ -34,12 +34,12 @@ elspeth run --settings examples/scope_collector/settings_best_effort.yaml --exec
 both. The exit code does not distinguish the policies — the output rows do:
 
 ```console
-$ cat output/require_all.jsonl
+$ cat examples/scope_collector/output/require_all.jsonl
 {"batch_size": 3, "count": 3, "mean": 15, "sum": 45}     # DOC-1, whole
 {"batch_size": 2, "count": 2, "mean": 10, "sum": 20}     # DOC-3, whole
                                                           # DOC-2: nothing
 
-$ cat output/best_effort.jsonl
+$ cat examples/scope_collector/output/best_effort.jsonl
 {"batch_size": 3, "count": 3, "mean": 15, "sum": 45}     # DOC-1, whole
 {"batch_size": 2, "count": 2, "mean": 20, "sum": 40}     # DOC-2, 2 of 3 pages
 {"batch_size": 2, "count": 2, "mean": 10, "sum": 20}     # DOC-3, whole

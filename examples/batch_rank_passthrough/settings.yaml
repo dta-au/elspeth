@@ -4,8 +4,8 @@
 #       ─(ranked)─> [shortlist_gate: rank <= 2] ─┬─ true  ─> shortlist
 #                                                └─ false ─> remaining
 #
-# Twelve candidate responses to three prompts arrive four per prompt, each with
-# a judge score. The aggregation flushes every 4 rows, so each batch is one
+# Twelve candidate responses to three prompts arrive four per prompt, one with
+# a null judge score. The aggregation flushes every 4 rows, so each batch is one
 # prompt's candidates. batch_rank adds score_rank, score_percentile,
 # score_ranked_count and score_batch_size to every row and emits all four rows
 # of the batch, in order.

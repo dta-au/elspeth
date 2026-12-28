@@ -1115,6 +1115,11 @@ any required input, including `deploy/third-party-licences/`,
 `deploy/compiled-licences/` or `gateway/compiled_notices/`. The 0.8.20
 archive lacks all three.
 
+This build serves the acceptance run only. To return a deployment to 0.8.20,
+use the image that was built and stored for 0.8.20, with that version's own
+databases and payload files, either left unchanged or restored from their
+common [backup](backup-and-recovery.md). Never open 0.8.21 databases with 0.8.20.
+
 ```bash
 set -Eeuo pipefail
 test -n "${ROLLBACK_BASELINE_SHA:?restore the Plan 10 baseline SHA}"

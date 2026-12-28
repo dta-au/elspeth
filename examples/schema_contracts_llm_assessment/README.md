@@ -31,6 +31,8 @@ The pipeline automatically:
 
 ## Prerequisites
 
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
+
 ```bash
 export OPENROUTER_API_KEY="your-openrouter-api-key"
 ```
@@ -57,9 +59,9 @@ After running, explore the schema contract:
   "fields": [
     {
       "normalized_name": "user_id",
-      "original_name": "'User ID #'",
+      "original_name": "User ID #",
       "python_type": "str",
-      "required": true,
+      "required": false,
       "source": "inferred"
     },
     {
@@ -79,13 +81,10 @@ Trace a specific field's journey:
 > explain_field("<run_id>", "cs1_symptoms_signs")
 {
   "normalized_name": "cs1_symptoms_signs",
-  "original_name": "'CS1: Symptoms & Signs'",
+  "original_name": "CS1: Symptoms & Signs",
   "python_type": "str",
   "source": "inferred",
-  "provenance": {
-    "discovered_at": "source",
-    "schema_mode": "OBSERVED"
-  }
+  "contract_mode": "OBSERVED"
 }
 ```
 
@@ -98,7 +97,7 @@ Input CSV (crazy headers)
 ┌─────────────────────────────┐
 │ CSVSource                   │
 │ - field normalization (auto) │
-│ - Creates SchemaContract    │  ──► Audit: runs.schema_contract_json
+│ - Creates SchemaContract    │  ──► Audit: run_sources.schema_contract_json
 │   with field resolution     │
 └─────────────────────────────┘
     │
@@ -122,7 +121,7 @@ Input CSV (crazy headers)
 
 The Landscape database stores:
 
-1. **Run Contract** (`runs.schema_contract_json`)
+1. **Run Contract** (`run_sources.schema_contract_json`)
    - Complete field mapping table
    - Version hash for integrity verification
 
@@ -141,7 +140,7 @@ In healthcare AI systems:
 
 - **Compliance**: Auditors can trace "Which field in the original EMR export became `cs1_symptoms_signs`?"
 - **Debugging**: When LLM assessment fails, you can see exact field provenance
-- **Reproducibility**: Contract hashes verify data didn't change between runs
+- **Reproducibility**: Contract hashes let you compare schemas across runs
 - **Multi-system integration**: Different EMR systems have different header conventions - contracts normalize them
 
 ## Key Files
@@ -150,6 +149,6 @@ In healthcare AI systems:
 |------|---------|
 | `input.csv` | Medical case studies with crazy headers |
 | `settings.yaml` | Pipeline with schema validation |
-| `criteria_lookup.yaml` | Assessment criteria definitions |
+| `criteria_lookup.yaml` | Optional weights and guidance, unused by this pipeline |
 | `output/results.csv` | LLM assessment results |
 | `runs/audit.db` | Full audit trail with contracts |

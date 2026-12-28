@@ -7,7 +7,7 @@ This example demonstrates ELSPETH's support for external template files and YAML
 1. **External Template File** (`template_file`) - Load Jinja2 templates from separate files
 2. **External Lookup File** (`lookup_file`) - Load YAML data for use in templates
 3. **Two-Dimensional Lookups** - Use `lookup.X[row.Y]` to map row values to lookup data
-4. **Audit Metadata** - Template and lookup sources are tracked in output for traceability
+4. **Audit Metadata** - Template and lookup sources are tracked in Landscape for traceability
 
 ## Use Case: Customer Support Ticket Classification
 
@@ -33,7 +33,8 @@ template_lookups/
 │   ├── classify.j2         # External Jinja2 template
 │   └── categories.yaml     # Lookup data (categories, priorities)
 ├── output/
-│   └── results.csv         # Sequential mode results
+│   ├── results.json        # JSON Lines results
+│   └── quarantine.json     # Rows routed on error
 └── runs/
     └── audit.db            # Sequential mode audit trail
 ```
@@ -47,7 +48,7 @@ In the template, you can access lookup data using row values as keys:
 Category: {{ lookup.categories[row.category_id].name }}
 
 {# lookup.priorities maps priority_id to handling instructions #}
-Instructions: {{ lookup.priorities[row.priority_id] }}
+Instructions: {{ lookup.priorities[row.priority_id].instructions }}
 ```
 
 This pattern is powerful for:
@@ -57,11 +58,11 @@ This pattern is powerful for:
 
 ## Audit Trail
 
-The output includes audit metadata:
-- `llm_response_template_source`: Path to template file
-- `llm_response_template_hash`: SHA-256 of template content
-- `llm_response_lookup_source`: Path to lookup file
-- `llm_response_lookup_hash`: SHA-256 of canonical JSON lookup data
+The output adds `classification`, `classification_usage` and `classification_model`. Landscape records the following audit metadata:
+- `classification_template_source`: Path to template file
+- `classification_template_hash`: SHA-256 of template content
+- `classification_lookup_source`: Path to lookup file
+- `classification_lookup_hash`: SHA-256 of canonical JSON lookup data
 
 This ensures every classification can be traced back to the exact template and lookup data used.
 
@@ -76,9 +77,8 @@ export ELSPETH_ALLOW_RAW_SECRETS=true  # For development only
 uv run elspeth run -s examples/template_lookups/settings.yaml --execute --verbose
 
 # Check results
-cat examples/template_lookups/output/results.csv
+cat examples/template_lookups/output/results.json
 
 # Check landscape database
 sqlite3 examples/template_lookups/runs/audit.db "SELECT run_id, status FROM runs;"
-sqlite3 examples/template_lookups/runs/audit_batched.db "SELECT run_id, status FROM runs;"
 ```

@@ -6,7 +6,7 @@
 #   source ─(raw)─> [fork_gate] ─┬─ path_a ─> truncate(20) ─(trunc_a)─┐
 #                                 └─ path_b ─> truncate(50) ─(trunc_b)─┤
 #                                                                       ├─ [merge_results]
-#                                                            (merged)──> [route_output] ─> output
+#                                                            (merge_results)──> [route_output] ─> output
 #
 # Both branches emit the same set of fields (id, product, price, category,
 # description). Every field collides on union merge because both branches

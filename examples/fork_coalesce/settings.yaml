@@ -5,7 +5,7 @@
 #   source ─(raw)─> truncate ─(preprocessed)─> [fork_gate] ─┬─ path_a ─┐
 #                                                             └─ path_b ─┤
 #                                                                        ├─ [merge_results]
-#                                                              ─(merged)─> [route_output] ─> output
+#                                                              ─(merge_results)─> [route_output] ─> output
 #
 # Each input row is duplicated into two tokens (one per fork path).
 # The coalesce waits for both to arrive, then merges them using the

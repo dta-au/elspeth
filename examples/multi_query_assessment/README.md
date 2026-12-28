@@ -31,9 +31,11 @@ Original columns plus 20 assessment columns (5 criteria × 2 case studies × 2 f
 - `cs2_diagnosis_score`, `cs2_diagnosis_rationale`
 - ... (same pattern for cs2)
 
-Plus metadata columns per query (usage, model, template_hash, etc.)
+Each query also adds `<query>_llm_response`, `<query>_llm_response_usage` and `<query>_llm_response_model`. Landscape records the template hash in the audit trail.
 
 ## Running
+
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
 
 ```bash
 # Set Azure OpenAI credentials
@@ -49,31 +51,17 @@ uv run elspeth run -s examples/multi_query_assessment/settings.yaml --execute
 
 ### Adding More Case Studies
 
-Add entries to `case_studies` in settings.yaml:
-```yaml
-case_studies:
-  - name: cs3
-    input_fields: [cs3_background, cs3_symptoms, cs3_history]
-```
+Add the new columns to the input CSV and source schema. Under `transforms[0].options.queries`, copy each `cs2_` entry to a `cs3_` entry and map its `input_fields` to the new columns.
 
 ### Adding More Criteria
 
-Add entries to `criteria` in settings.yaml:
-```yaml
-criteria:
-  - name: safety
-    code: SAFE
-    description: "Assess patient safety considerations"
-    subcriteria:
-      - Medication interactions
-      - Fall risk
-```
+Add a named query for each case study under `queries`, for example `cs1_safety` and `cs2_safety`. Copy the corresponding diagnosis query and change its `template` to describe the new criterion.
 
 ### Using Lookup Data
 
 The `criteria_lookup.yaml` file contains weights and guidance for each criterion.
-You can reference this in your template:
+To use it, set `lookup_file: criteria_lookup.yaml` in the LLM options. For example, in a diagnosis query template:
 ```jinja2
-Guidance: {{ lookup[criterion.code].guidance }}
-Weight: {{ lookup[criterion.code].weight }}
+Guidance: {{ lookup.DIAG.guidance }}
+Weight: {{ lookup.DIAG.weight }}
 ```

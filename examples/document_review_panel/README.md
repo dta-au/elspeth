@@ -9,8 +9,9 @@ its subject is what one lost token costs at each level above it.
 ## The Three Levels
 
 ```
-docs.jsonl ─(rows)─> [explode_pages]  ◄── SCOPE OPENER, one token per page
-                          │
+documents.jsonl
+         └─(rows)─> [explode_pages]  ◄── SCOPE OPENER, one token per page
+                          ├─> [flatten_page]
                           ├─> [panel_fork] ─┬─ arm_a ─> review_a  (reviewer-strict)
                           │                  └─ arm_b ─> need_evidence ─> review_b  (reviewer-lenient)
                           │                        ↓
@@ -49,7 +50,7 @@ asserted:
 |--------|--------|------|-----------|
 | `settings.yaml` | 4 docs, 12 pages, all complete | COMPLETED, exit 0 | summary over **4** documents |
 | `settings_incomplete.yaml` | identical, but ONE page lacks ONE field | PARTIAL, **exit 1 by design** | summary over **3** documents |
-| `settings_run_as_row.yaml` | the same loss, run encapsulated as one row | PARTIAL, **exit 1 by design** | **nothing at all** |
+| `settings_run_as_row.yaml` | SUB-02 lacks `assurance`, run encapsulated as one row | PARTIAL, **exit 1 by design** | **nothing at all** |
 
 The two corpora differ only in that `documents_incomplete.jsonl` omits the
 `evidence` key from SUB-02 page 2. One key.
@@ -76,7 +77,7 @@ sqlite3 examples/document_review_panel/runs/incomplete.db \
   "SELECT closer_name, reason, COUNT(*) FROM group_losses GROUP BY 1, 2"
 ```
 
-Every level records its own loss under its own closer. The unroll is
+The page and document levels each record a loss under their own closer. The unroll is
 reconstructable after the fact; nothing is absorbed silently.
 
 **And note what level 3 does not say.** `{"count": 3}` is a true statement about
@@ -128,8 +129,7 @@ at exit 0 — a real trap, hit while building this example.
 
 **`coalesce`, not `row_union`.** A collector requires one token per member, and
 `row_union` preserves cardinality (it would release two tokens per page).
-Placing a `row_union` here currently reaches a Tier-1 audit-integrity error
-rather than a build-time rejection — `elspeth-9db785ace7`.
+The graph builder rejects a `row_union` here before execution.
 
 **`on_error: discard`, never a sink, inside a merge branch.** A sink route there
 builds a DIVERT edge that the builder warns about by name; the group fails

@@ -7,9 +7,9 @@ Demonstrates explicit `on_success` / `on_error` wiring across a multi-gate pipel
 A deal processing pipeline where a content filter diverts blocked rows to a quarantine sink, then amount-based and category-based gates split surviving rows across three output sinks.
 
 ```
-source ─(raw)─> content_filter ─┬─(clean)─> truncate ─(trimmed)─> [amount_gate] ─┬─ high_value ─> [category_gate] ─┬─ enterprise
-                                │                                                  │                                 └─ commercial
-                                │                                                  └─ standard
+source ─(raw)─> content_filter ─┬─(clean)─> truncate_notes ─(trimmed)─> [amount_gate] ─┬─ high_value ─> [category_gate] ─┬─ enterprise
+                                │                                                      │                                 └─ commercial
+                                │                                                      └─ standard
                                 └─(on_error)─> quarantine
 ```
 

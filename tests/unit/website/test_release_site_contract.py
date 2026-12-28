@@ -340,9 +340,9 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert "Preserve the old store" in current_text
     assert "There is no migration" in current_text
     assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the version of the credential check as 3" in current_text
-    assert "Epoch 84 records the operation that every completed web Composer tool call was admitted as" in current_text
-    assert "Epoch 83 records the tools required by each post-call hint" in current_text
-    assert "Epoch 82 records shared pipeline imports, their files and publication attempts" in current_text
+    assert "Epoch 84 introduced a record of the operation that every completed web Composer tool call was admitted as" in current_text
+    assert "Epoch 83 introduced a record of the tools required by each post-call hint" in current_text
+    assert "Epoch 82 introduced records of shared pipeline imports, their files and publication attempts" in current_text
     assert "two indexed keys for replaying private Composer evidence introduced in epoch 81" in current_text
     assert "retains the Composer tool effect receipt table introduced in epoch 80" in current_text
     assert "refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds" in current_text
@@ -356,7 +356,7 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert "preserved and refused before incompatible writes" in current_text
     assert "Do not recreate, delete, restamp or migrate them" in current_text
     assert "ordinary freeform composition" in current_text
-    assert "older readers ignore those completion blockers" in current_text
+    assert "older readers ignored those completion blockers" in current_text
     assert "Preserve epoch-75 stores" in current_text
     assert f"explicitly new epoch-{SESSION_SCHEMA_EPOCH} target" in current_text
     assert "both distinct epoch-76 contracts" in current_text
@@ -370,7 +370,7 @@ def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     assert len(release_082) == 1
     historical_082_text = release_082[0].get_text(" ", strip=True)
     assert "Sessions epoch 71" in historical_082_text and "Landscape epoch 49" in historical_082_text
-    assert "Upgrades from 0.8.1 keep both database epochs unchanged" in historical_082_text
+    assert "Upgrades from 0.8.1 kept both database epochs unchanged" in historical_082_text
     predecessor = soup.select('[data-release="0.8.1"]')
     assert len(predecessor) == 1
     predecessor_text = predecessor[0].get_text(" ", strip=True)

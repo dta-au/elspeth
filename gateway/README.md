@@ -98,8 +98,9 @@ wire. Two rules follow:
   notion of "the client sent this" that governs every unsupported field.
 - The configured `ELSPETH_LLM_GATEWAY_MAX_MAX_TOKENS` bound applies
   identically to either spelling; the cap is not escapable by choosing the
-  other name. Its default is **64,000 completion tokens**, matching the
-  operator's `COMPOSER_PLANNER_MAX_COMPLETION_TOKENS=64000` ceiling. This
+  other name. Its default is **64,000 completion tokens**. The separate
+  `ELSPETH_WEB__COMPOSER_PLANNER_MAX_COMPLETION_TOKENS` setting defaults
+  to **16,384**. This
   completion budget includes generated reasoning tokens as well as visible
   output. A lower configured gateway bound still rejects larger requests;
   the gateway forwards an admitted value unchanged and does not clamp it.
@@ -119,7 +120,7 @@ real agency credentials are required.
 
 ```bash
 cd gateway
-../.venv/bin/python -m mock.stack
+uv run --frozen python -m mock.stack
 ```
 
 Once it prints its ready message, it echoes a ready-to-paste `curl`
@@ -139,6 +140,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 auth) are also available on the same port.
 
 ## Running the tests
+
+From the repository root:
 
 ```bash
 uv sync --project gateway --frozen --extra test --no-default-groups
@@ -226,14 +229,15 @@ validate its own targets does not qualify.
 
 ## The container image
 
-`gateway/Dockerfile` is a multi-stage, frozen build:
+`gateway/Dockerfile` is a multi-stage build with frozen Python dependencies:
 
 - **builder** — copies `gateway/pyproject.toml` and `gateway/uv.lock`, takes
   `uv` from an immutable image digest, installs the locked build group into a
   separate build venv, builds the wheel without isolation, then installs only
   the frozen runtime graph and that exact wheel into `/venv`.
 - **final** — `FROM` the same digest-pinned `python:3.14-alpine` base,
-  copies `/venv` only (no `pip install`, no `ADD`, in this stage), runs as
+  upgrades selected Alpine packages, copies `/venv` and the compiled
+  notices, removes the system `pip`, runs as
   the fixed non-root UID/GID `65532:65532`, and starts with an absolute,
   shell-free entrypoint:
 
@@ -434,13 +438,14 @@ variable:
 - **image-qualification** — set `GATEWAY_CONFORMANCE_URL` to a running
   gateway's base URL (e.g. a container under test, wired to a reachable
   instance of this repo's mock OAuth + mock upstream stack, or your own
-  staging equivalent):
+  staging equivalent). Run from the repository root:
 
   ```bash
   GATEWAY_CONFORMANCE_URL=http://127.0.0.1:8787 \
-  GATEWAY_CONFORMANCE_BEARER=<the inbound bearer that deployment expects> \
-  GATEWAY_CONFORMANCE_MODEL_ALIAS=<a model alias that deployment has mapped> \
-    ../.venv/bin/python -m pytest conformance -q
+  GATEWAY_CONFORMANCE_BEARER="<the inbound bearer that deployment expects>" \
+  GATEWAY_CONFORMANCE_MODEL_ALIAS="<a model alias that deployment has mapped>" \
+    uv run --project gateway --frozen --extra test --no-default-groups \
+      pytest gateway/conformance -q
   ```
 
   `GATEWAY_CONFORMANCE_BEARER` / `GATEWAY_CONFORMANCE_MODEL_ALIAS` default

@@ -8,7 +8,7 @@ This example demonstrates a fully Azure-native ELSPETH pipeline:
 ## What it does
 
 1. Reads customer feedback from Azure Blob Storage (`input/sentiment_data.csv`)
-2. Sends each text through Azure OpenAI for sentiment analysis
+2. Checks keywords, Content Safety and Prompt Shield, then sends passing texts to Azure OpenAI
 3. Gets sentiment classification (positive/negative/neutral) with confidence scores
 4. Writes enriched results back to Azure Blob Storage (`output/{run_id}/results.csv`)
 
@@ -41,6 +41,8 @@ export AZURE_STORAGE_CONTAINER="elspeth-demo"
 
 For the controls in `settings.yaml`, set `AZURE_CONTENT_SAFETY_ENDPOINT` to
 your deployment's endpoint and supply `AZURE_CONTENT_SAFETY_KEY`.
+
+Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints or configure Key Vault as shown below.
 
 ### 3. Upload Input Data
 
@@ -83,10 +85,10 @@ id,text
 ## Running the example
 
 ```bash
-# Sequential execution
+# Keyword, Content Safety and Prompt Shield checks, then an LLM pool of 10
 uv run elspeth run -s examples/azure_blob_sentiment/settings.yaml --execute
 
-# Pooled execution (concurrent)
+# LLM pool of 3 without those checks
 uv run elspeth run -s examples/azure_blob_sentiment/settings_pooled.yaml --execute
 ```
 
@@ -130,7 +132,7 @@ az storage blob download \
 
 ## Authentication Options
 
-The Azure Blob plugins support four authentication methods:
+The Azure Blob plugins support four authentication methods. The fragments below show a source named `source` inside `sources:`. Copy the relevant authentication fields into the example's `sources.primary.options` and sink options.
 
 ### 1. SAS Token (used in this example)
 
@@ -220,20 +222,19 @@ az keyvault set-policy --name my-elspeth-vault \
   --secret-permissions get
 ```
 
-3. Configure ELSPETH:
-```bash
-export ELSPETH_KEYVAULT_URL="https://my-elspeth-vault.vault.azure.net"
-# Optional: custom secret name (default: elspeth-fingerprint-key)
-# export ELSPETH_KEYVAULT_SECRET_NAME="my-custom-secret-name"
+3. Add this section at the top level of each settings file you run:
+
+```yaml
+secrets:
+  source: keyvault
+  vault_url: https://my-elspeth-vault.vault.azure.net
+  mapping:
+    ELSPETH_FINGERPRINT_KEY: elspeth-fingerprint-key
 ```
 
 ### Resolution Order
 
-ELSPETH checks for the fingerprint key in this order:
-1. `ELSPETH_FINGERPRINT_KEY` environment variable (for dev/testing)
-2. Azure Key Vault (if `ELSPETH_KEYVAULT_URL` is set)
-
-This allows local development with env vars while production uses Key Vault.
+A mapped Key Vault value replaces the environment value. Without this mapping, set `ELSPETH_FINGERPRINT_KEY` in the environment before running the pipeline.
 
 ## Supported Formats
 
@@ -246,6 +247,8 @@ Both source and sink support:
 | `jsonl` | Newline-delimited JSON |
 
 ### Example: JSON format
+
+Source fragment inside `sources:`
 
 ```yaml
 source:
@@ -275,11 +278,11 @@ sinks:
 
 Available variables:
 - `{{ run_id }}` - The unique run identifier
-- `{{ timestamp }}` - ISO format timestamp at write time
+- `{{ timestamp }}` - ISO format timestamp at run start
 
 ## Pooled Safety Transforms
 
-Both Content Safety and Prompt Shield support pooled execution:
+Both Content Safety and Prompt Shield support pooled execution. These fragments show the options to add to the existing steps:
 
 ```yaml
 # Content Safety with pooling
@@ -318,16 +321,16 @@ throughput as capacity allows.
 
 ## Audit Trail
 
-The pipeline records full audit data locally to `runs/audit.db`, including:
+The default settings record the audit trail in `runs/audit.db` and the pooled variant uses `runs/audit_pooled.db`. Each database references its own payload directory under `runs/payloads/`. Together they record:
 - Every input row processed
 - The full LLM request (prompt, parameters)
 - The full LLM response (content, tokens, latency)
 - Content hashes for verification
 - Source and sink blob paths
 
-Query the audit trail:
+Query the default run and its payloads:
 ```bash
-uv run elspeth explain --run latest --database examples/azure_blob_sentiment/runs/audit.db
+uv run elspeth explain --run latest --settings examples/azure_blob_sentiment/settings.yaml --database examples/azure_blob_sentiment/runs/audit.db
 ```
 
 ## Troubleshooting

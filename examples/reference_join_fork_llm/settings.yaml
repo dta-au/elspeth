@@ -1,9 +1,9 @@
 # reference_join + fork + two LLM calls + coalesce
 #
-#   tickets.csv ─(raw)─> [enrich: reference_join] ─(enriched)─> [fork_gate] ─┬─ path_triage ─> [llm triage] ─(triaged)─┐
-#                                                                            └─ path_reply  ─> [llm reply ] ─(drafted)─┤
-#                                                                                                                      ├─ [merge_branches]
-#                                                                                                          ─(merged)──> [route_output] ─> output
+#   tickets.csv ─(raw)─> [enrich: reference_join] ─(enriched)─> [fork_gate] ─┬─ path_triage ─> [llm triage] ─(triaged)──────┐
+#                                                                            └─ path_reply  ─> [llm draft_reply] ─(drafted)─┤
+#                                                                                                                           ├─ [merge_branches]
+#                                                                                                          ─(merge_branches)──> [route_output] ─> output
 #
 # The point of the shape: ONE lookup, TWO consumers. The product's description,
 # category, support tier and warranty are joined onto the ticket exactly once,

@@ -5,7 +5,7 @@
 #   source ─(raw)─> [fork_gate] ─┬─ path_a ─> truncate ─(truncated_a)─┐
 #                                 └─ path_b ─> field_mapper ─(mapped_b)─┤
 #                                                                        ├─ [merge_results]
-#                                                             (merged)──> [route_output] ─> output
+#                                                             (merge_results)──> [route_output] ─> output
 #
 # NEW in ARCH-15: Dict syntax for coalesce branches maps branch identity
 # to input connection name. This allows transforms to run on each branch

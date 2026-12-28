@@ -8,7 +8,7 @@ A design system for **ELSPETH** — *Extensible Layered Secure Pipeline Engine f
 >   - Layout & component structure read from `src/elspeth/web/frontend/src/App.tsx`, `LoginPage.tsx`, and the chat / sidebar / catalog component trees.
 > - A test deployment of the Web Composer (credentials supplied by the project owner) was referenced for UX behaviour.
 >
-> If you have access, explore the repository directly — especially the `web/frontend` tree — to build richer, more accurate ELSPETH designs than this distilled system can capture.
+> If you have access, explore the repository directly — especially the `src/elspeth/web/frontend` tree — to build richer, more accurate ELSPETH designs than this distilled system can capture.
 
 ---
 
@@ -135,20 +135,20 @@ Root files:
 - `guidelines/` — foundation specimen cards (Colors, Type, Spacing, Brand, Iconography) that populate the Design System tab.
 - `components/` — reusable React primitives (see below).
 - `ui_kits/composer/` — the Web Composer recreation (login + composer shell + catalog).
-- `ui_kits/website/` — a public-facing marketing **site** for ELSPETH (net-new; the product has no site today, only the GitHub README). A few short pages — Home, Authoring, Assurance, Use cases, Get started — sharing `site.css` + `site.js`, built entirely from the brand foundations, with a working light/dark toggle.
+- `ui_kits/website/` — the design kit for the ELSPETH public site in `website/`. A few short pages — Home, Authoring, Assurance, Use cases, Get started — sharing `site.css` + `site.js`, built entirely from the brand foundations, with a working light/dark toggle.
 - The agent-skill wrapper lives at `.agents/skills/elspeth-design/SKILL.md` (Claude Code reads it through the `.claude/skills/elspeth-design` symlink); this `design/` tree is the product asset it points at.
 
-**Components** (`window.ELSPETHDesignSystem_85edbb.*`): `Button`, `TypeBadge`, `StatusBadge`, `Input`, `Textarea`, `Card`, `Tabs`, `AlertBanner`, `ChatBubble`, `PluginCard`, `Toolbar`, `WordMark`.
+**Components** (`window.ELSPETHDesignSystem_85edbb.*`): `Button`, `TypeBadge`, `StatusBadge`, `Input`, `Textarea`, `Card`, `Tabs`, `AlertBanner`, `ChatBubble`, `PluginCard`, `CardHeader`, `WordMark`.
 
 **UI kits:**
 - `ui_kits/composer/` — `index.html` (interactive: login → composer → run), plus `LoginScreen`, `ComposerShell`, `ChatPanel`, `SideRail`, `CatalogDrawer`, `PipelineGraph` JSX.
 - `ui_kits/website/` — a multi-page marketing **site**: `index.html` (Home), `authoring.html`, `assurance.html`, `use-cases.html`, `get-started.html`, plus shared `site.css` and `site.js`. Static HTML on the token system; no bundle dependency; light/dark toggle in the nav.
 
-> **Note:** the website is a *new* surface designed in-brand, not a recreation — ELSPETH ships no public site, so this proposes one rather than copying an existing design.
+> **Note:** GitHub Pages publishes `website/`. The files in `ui_kits/website/` are design examples.
 
 ---
 
 ## Caveats & substitutions
-- **Fonts:** Inter and JetBrains Mono are loaded from Google Fonts (exactly as the product does). No local font binaries are shipped.
+- **Fonts:** The design kit loads Inter and JetBrains Mono from Google Fonts. The public site and Web Composer serve fonts locally.
 - **Icons:** the product's icons are bespoke inline SVGs; this system supplies a small matching set and recommends **Lucide** as the closest CDN-available equivalent. Flag any place a specific product glyph is needed.
-- This system is **distilled from the frontend source**, not an exhaustive export. The repository remains the source of truth — explore `web/frontend` for anything not captured here.
+- This system is **distilled from the frontend source**, not an exhaustive export. The repository remains the source of truth — explore `src/elspeth/web/frontend` for anything not captured here.

@@ -3,7 +3,7 @@
 # Demonstrates writing pipeline results to a relational database:
 #
 #   source ─(validated)─> [value_gate] ─┬─ database (high-value deals)
-#                                        └─ standard.csv (everything else)
+#                                        └─ standard_deals.csv (everything else)
 #
 # The database sink is a durable, exactly-once publisher: it appends to a target
 # table you own and fences each committed batch in a target-side `_elspeth_*`

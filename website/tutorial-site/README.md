@@ -16,11 +16,11 @@ site (`.github/workflows/pages.yaml` serves this tree at the site root, so
   section count so a `require_all` collector losing a section is observable.
   The array is nested under a top-level `documents` key (alongside the
   `_notice` marker), so a `json` source reading it needs `data_key: documents`
-  — with the default it fails on "expected array, got object".
+  — without it the source stops with `Expected JSON array, got dict`.
 
 The base is `https://dta-au.github.io/elspeth` by default; a fork republishing
-its own copy overrides it with `ELSPETH_WEB__TUTORIAL_SAMPLE_BASE_URL` (see the
-top-level README, "Web Composer" notes).
+its own copy overrides it with `ELSPETH_WEB__TUTORIAL_SAMPLE_BASE_URL` (see
+`src/elspeth/web/composer/tutorial_sample.py`).
 
 These files are NOT copied into `src/elspeth/web/frontend/public/tutorial-site/`
 — the tutorial deliberately fetches a public, operator-controlled origin rather
