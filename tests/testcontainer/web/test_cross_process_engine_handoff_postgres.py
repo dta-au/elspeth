@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import func, select, update
 from tests.e2e.recovery.harness import spawn_database_process_at_seam, spawn_database_process_with_pause
 from tests.fixtures.landscape import expire_leader_seat
+from tests.fixtures.run_payload_admission import WEB_POLICY
 from tests.testcontainer.web.test_cross_process_run_control_postgres import _prepare
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import recovery_databases as recovery_databases
 from tests.testcontainer.web.test_global_run_recovery_postgres import _expire_fence, _expire_instance, _register_live_instance
@@ -172,12 +173,18 @@ def _run_to_seam(
     )
     try:
         with seam_patch:
+            # Before the header commits, the new process must stage the same request locally.
+            stage = stage_for_permit(db, root=payload.binding.root, permit=binding, policy=WEB_POLICY)
+            assert stage.admission == payload
             orchestrator.run(
                 config,
                 graph,
                 settings=settings,
-                payload_store=FilesystemPayloadStore(payload.binding.root),
-                payload_admission=payload,
+                payload_store=stage.store,
+                payload_context=stage,
+                payload_policy=WEB_POLICY,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
                 shutdown_event=threading.Event(),
                 run_start_permit=binding,
                 openrouter_catalog_sha256="0" * 64,
@@ -212,6 +219,7 @@ def _recover(db: LandscapeDB, base_path: str, binding: RunStartPermitBinding, pa
             graph,
             settings=settings,
             payload_store=store,
+            payload_policy=WEB_POLICY,
             shutdown_event=threading.Event(),
             # The process that recovers here stands for the service that admitted the run.
             resumed_by_admitting_service=True,
@@ -223,6 +231,9 @@ def _recover(db: LandscapeDB, base_path: str, binding: RunStartPermitBinding, pa
             settings=settings,
             payload_store=store,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             shutdown_event=threading.Event(),
             run_start_permit=binding,
             openrouter_catalog_sha256="0" * 64,
@@ -236,7 +247,7 @@ def _initialize(landscape_url: str, base: Path) -> tuple[RunStartPermitBinding, 
     (base / "input.jsonl").write_text('{"id":1}\n{"id":2}\n{"id":3}\n')
     binding = RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "a" * 64)
     with LandscapeDB.from_url(landscape_url) as db:
-        return binding, stage_for_permit(db, root=base / "payloads", permit=binding).admission
+        return binding, stage_for_permit(db, root=base / "payloads", permit=binding, policy=WEB_POLICY).admission
 
 
 def _effect_snapshot(db: LandscapeDB, run_id: str):

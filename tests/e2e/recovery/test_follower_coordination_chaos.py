@@ -313,7 +313,8 @@ class TestFollowerIsolation:
         token_b, _wid_b = _seed_ready_row_direct(crashed, ingest_sequence=31)
 
         # Follower-A claims one row.
-        claimed_a = crashed.scheduler_for(follower_a).claim_ready(
+        scheduler_a = crashed.scheduler_for(follower_a)
+        claimed_a = scheduler_a.claim_ready(
             lease_owner=follower_a,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_a),
@@ -323,7 +324,8 @@ class TestFollowerIsolation:
         assert claimed_a.attempt == 1
 
         # Follower-B claims the remaining row.
-        claimed_b = crashed.scheduler_for(follower_b).claim_ready(
+        scheduler_b = crashed.scheduler_for(follower_b)
+        claimed_b = scheduler_b.claim_ready(
             lease_owner=follower_b,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_b),
@@ -333,12 +335,12 @@ class TestFollowerIsolation:
         assert claimed_b.attempt == 1
 
         # Mark both terminal.
-        crashed.repo.mark_terminal(
+        scheduler_a.mark_terminal(
             work_item_id=claimed_a.work_item_id,
             expected_lease_owner=follower_a,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_a),
         )
-        crashed.repo.mark_terminal(
+        scheduler_b.mark_terminal(
             work_item_id=claimed_b.work_item_id,
             expected_lease_owner=follower_b,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_b),
@@ -403,7 +405,8 @@ class TestFollowerChaos:
         token_y, _wid_y = _seed_ready_row_direct(crashed, ingest_sequence=41)
 
         # Leader claims first.
-        leader_claim = crashed.scheduler_for(leader_id).claim_ready(
+        leader_scheduler = crashed.scheduler_for(leader_id)
+        leader_claim = leader_scheduler.claim_ready(
             lease_owner=leader_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=leader_id),
@@ -411,7 +414,8 @@ class TestFollowerChaos:
         assert leader_claim is not None, "leader must claim one of the READY rows"
 
         # Follower claims next (the remaining READY row).
-        follower_claim = crashed.scheduler_for(follower_id).claim_ready(
+        follower_scheduler = crashed.scheduler_for(follower_id)
+        follower_claim = follower_scheduler.claim_ready(
             lease_owner=follower_id,
             lease_seconds=_DEFAULT_LEASE_SECONDS,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
@@ -423,12 +427,12 @@ class TestFollowerChaos:
         assert {leader_claim.token_id, follower_claim.token_id} == {token_x, token_y}
 
         # Mark both terminal.
-        crashed.repo.mark_terminal(
+        leader_scheduler.mark_terminal(
             work_item_id=leader_claim.work_item_id,
             expected_lease_owner=leader_id,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=leader_id),
         )
-        crashed.repo.mark_terminal(
+        follower_scheduler.mark_terminal(
             work_item_id=follower_claim.work_item_id,
             expected_lease_owner=follower_id,
             member_token=member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id),
