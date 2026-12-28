@@ -72,8 +72,8 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     assert "Remove `landscape.export.serialization_version` or set it to `audit-export-v4`" in upgrade
     assert "`default_requests_per_minute`" in upgrade
     assert "`default_limiter_wait_seconds`" in upgrade
-    assert "Start a new session if the server refuses an earlier tool history, automatic control review or contract card" in upgrade
-    assert "On 409 `session_conversation_earlier_release` export YAML" in upgrade
+    assert "Before stopping Web, export readable drafts that pass export checks" in upgrade
+    assert "import the YAML in a new session, recreate proposals and answer any reopened review cards" in upgrade
     current_heading = f"\n## {CURRENT_VERSION} - "
     assert changelog.count(current_heading) == 1
     current_release = changelog.split(current_heading, maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
