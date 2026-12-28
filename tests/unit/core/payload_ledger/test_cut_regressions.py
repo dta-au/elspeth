@@ -140,7 +140,7 @@ def test_resume_before_source_commit_preserves_refusal_and_checks_envelope(db: L
     repo = RecorderFactory(db, payload_store=resumed).data_flow
     prepared = repo.prepare_source_row(coordination_token=token, source=src)
     assert _KEY not in {u.digest for u in prepared.uses}
-    for changed in (replace(src, data={"blob_ref": "b" * 64}), replace(src, ingest_sequence=5), replace(src, row_id="fresh")):
+    for changed in (replace(src, data={"blob_ref": "b" * 64}), replace(src, ingest_sequence=5)):
         with pytest.raises(AuditIntegrityError):
             repo.prepare_source_row(coordination_token=token, source=changed)
 

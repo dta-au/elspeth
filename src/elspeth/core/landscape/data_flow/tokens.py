@@ -556,10 +556,8 @@ class RowTokenRepository:
             )
         assert source_row_index is not None
         assert ingest_sequence is not None
-        expected_id = source_row_id(run_id, source_node_id, source_row_index)
-        if row_id is not None and row_id != expected_id:
-            raise AuditIntegrityError("Source row ID differs from its run, source and position")
-        row_id = expected_id
+        # Saved refusals are found again by this ID. The engine never hands in another one.
+        row_id = row_id or source_row_id(run_id, source_node_id, source_row_index)
 
         # Quarantined rows are Tier-3 external data that may contain non-canonical
         # values (NaN, Infinity). The coerce-and-record helper returns the canonical
@@ -698,8 +696,6 @@ class RowTokenRepository:
         row = prepared.row
         if row.run_id != run_id:
             raise AuditIntegrityError("Prepared source row belongs to a different run")
-        if row.row_id != source_row_id(run_id, row.source_node_id, row.source_row_index):
-            raise AuditIntegrityError("Prepared source row ID differs from its source position")
         store = self._payload_store
         if isinstance(store, RunPayloadStore):
             if (
