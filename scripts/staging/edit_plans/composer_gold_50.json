@@ -774,6 +774,11 @@
           "value": "region_code"
         }
       ],
+      "may_change": [
+        "/nodes/battery_totals/expected_output_count",
+        "/nodes/battery_totals/options/schema/required_fields",
+        "/nodes/battery_totals/options/required_input_fields"
+      ],
       "tools_any": [
         "patch_node_options",
         "upsert_node"
@@ -1058,6 +1063,9 @@
           "equals": "/sources/battery_ideas/options/prompt_template",
           "value": "Name one test city."
         }
+      ],
+      "may_change": [
+        "/sources/battery_ideas/options/system_prompt"
       ],
       "tools_any": [
         "patch_source_options",
