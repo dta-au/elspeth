@@ -1,8 +1,8 @@
 # 04 — Threat model
 
 **Status:** product threat model and method complete; deployment decisions and
-risk acceptance open · **Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) · **Owner:**
+risk acceptance open · **Product source reviewed against:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:**
 DTA Cloud Engineering
 
 Identifies what is worth protecting, who controls each input, where an
@@ -141,7 +141,7 @@ controls on this channel are in [09](09-secure-development-lifecycle.md) and
   where required; ELSPETH does not read IdP group or role claims
   ([06 § 1.1](06-identity-and-access.md#11-providers)).
 - Operators hold the keys in § 2 and do not expose them to users.
-- Unattended machine-to-Web-API access is excluded from the 0.8.1 assessed
+- Unattended machine-to-Web-API access is excluded from the 0.8.21 assessed
   use case. The reserved `service` identity kind has no credential or
   service-authenticated route, and a human bearer token is not treated as a
   service credential [EV-104].

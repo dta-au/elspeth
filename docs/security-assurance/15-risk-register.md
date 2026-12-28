@@ -1,8 +1,8 @@
 # 15 — Risk register
 
 **Status:** public schema complete — populated register held in the controlled
-deployment copy · **Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) · **Owner:**
+deployment copy · **Product source reviewed against:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:**
 DTA Cloud Engineering
 
 > **Do not populate this file in the public repository.** Open risks,
@@ -160,7 +160,7 @@ scope or evidence differs.
 |---|---|---|
 | Configured pending-identity retention had no production invocation path | Closed at the reviewed product baseline | Admin-only explicit purge applies configured retention, returns and audits the exact bounded deletion result, and has unit and PostgreSQL contention evidence [EV-812] |
 | Active identities could author or run without the intended `user` role | Closed at the reviewed product baseline | Live same-provider human unscoped `user` authority is required at owner workload routes and re-proved at chargeable and ticket boundaries; reserved roles remain non-authorising [EV-104] |
-| Unattended machine-to-Web-API access | Resolved by explicit 0.8.1 assessed-use-case exclusion | `service` remains reserved and unimplemented. No service credential is claimed, and a human bearer token is not a service credential. A future in-scope machine integration requires a new control and risk assessment [EV-104] |
+| Unattended machine-to-Web-API access | Resolved by explicit 0.8.21 assessed-use-case exclusion | `service` remains reserved and unimplemented. No service credential is claimed, and a human bearer token is not a service credential. A future in-scope machine integration requires a new control and risk assessment [EV-104] |
 | Optional reference gateway dependency and release boundary | Source remediation closed; operating evidence conditional on scope | The gateway now has a frozen lock/update path, required dependency, licence, image and conformance checks, and an exact-digest publication contract. An in-scope deployment still needs the successful GitHub/publication and registry evidence named in documents 10 and 14 [EV-722] |
 | Unmatched PyJWT audit exception | Closed at the reviewed product baseline | The stale exception was removed; the frozen audit has no PyJWT finding. The dated ChromaDB exceptions that remained at the reviewed baseline were removed with the chromadb dependency in 0.8.18, so the root audit takes no exceptions [EV-708] |
 | Credential material at Web and Composer control boundaries | Product remediation closed for the defined control plane; `R-008` remains applicable to excluded data-plane content | A versioned bounded detector and admission guards cover the documented Web request, Composer state/tool/provider/publication/approval/execution surfaces. Plain reasoning-only hits withhold the affected field with value-free stored evidence and retain the turn. Final replies with credential-shaped native thinking withhold the complete block list with a value-free stored event. Native thinking required by an active tool loop still refuses on readable hits; opaque encrypted reasoning data, signatures and redacted-thinking data are not pattern-scanned. It is not universal DLP and excludes pipeline rows, inline blob bodies, runtime model data, telemetry content and sink output [EV-227] |

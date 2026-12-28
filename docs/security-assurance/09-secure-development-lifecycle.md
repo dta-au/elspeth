@@ -2,8 +2,8 @@
 
 **Status:** product process baseline complete; independent assessment and
 deployment change control open · **Product source reviewed against:**
-`release/0.8.1` @ `e1075e93a791711a5280821a57e21d9d796b381c`
-(2026-10-01) · **Owner:** DTA Cloud Engineering
+ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
+(2026-12-28) · **Owner:** DTA Cloud Engineering
 
 Shows how code is written, reviewed, tested and gated before it reaches a
 release. For each gate it records what the gate checks, where it runs, and
@@ -123,8 +123,8 @@ corresponding governance and repository-setting risks are handled through the
 - **Repository Actions settings** (measured): SHA pinning of actions is
   required; the default workflow token is read-only; workflows cannot approve
   pull requests [EV-602].
-- **Pinned actions.** On 2026-12-07, recursive YAML parsing found 115 `uses:`
-  references in eight workflow files. All 114 third-party references are
+- **Pinned actions.** On 2026-12-28, recursive YAML parsing found 118 `uses:`
+  references in eight workflow files. All 117 third-party references are
   pinned to a full 40-character commit SHA, covering 19 distinct actions.
   The remaining reference calls a local reusable workflow. There are no
   local composite or `docker://` action references. The classifier accepted
@@ -222,6 +222,7 @@ the following jobs [EV-604].
 | `Frontend E2E (Playwright)` | Browser journeys against a real backend and Chromium |
 | `Frontend unit (vitest + typecheck)` | TypeScript type check and vitest |
 | `Integration Tests` | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards |
+| `Isolated lean profile install` | Installs the lean dependency profile in a separate environment when the release gate selects it |
 
 The ruleset requires the aggregate alongside the checks listed in § 1.3.
 The workflow tests verify that the aggregate reads every producer result and
@@ -256,9 +257,9 @@ checks are described in § 6.2 [EV-625].
 | State-engine catalog and selector validation | Proof catalogues, evidence selectors, plugin lifecycle matrix and state-engine documentation links | CI `State-engine catalog and selector validation`, after `Static analysis` | Yes (`State-engine catalog and selector validation`, `CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-601] [EV-604] |
 | Python tests (default selection) | Unit, integration, property, invariant and end-to-end tests (§ 3), on Python 3.14 | CI `Test` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] [EV-618] |
 | Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after the eight Python 3.14 test shards, the proof job and the timing-sensitive job | Yes (`Combined coverage`, `CI Success`) | as above [EV-621] |
-| PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (660 tests, § 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
+| PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (2,625 tests, § 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
 | Integration tests | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards | CI `Integration Tests` on eligible pushes and PRs (§ 2.1) | Yes (`Integration Tests`, `CI Success`). It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
-| Frontend unit and types | `tsc` over two projects; 238 vitest files | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
+| Frontend unit and types | `tsc` over two projects; 298 vitest files | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Frontend end-to-end | Playwright browser journeys | CI `Frontend E2E` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Dependency audit (`pip-audit`) | Known vulnerabilities in the separately locked root and standalone gateway Python graphs, `--strict`, with each root exception justified in the workflow | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] |
 | Dependency audit (`npm audit`) | Known vulnerabilities in the frontend and root npm lockfiles, any severity | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] [EV-720] |
@@ -281,7 +282,7 @@ checks are described in § 6.2 [EV-625].
 ELSPETH-specific CI invariant must be a rule in it, which the rule
 `meta.no-new-bespoke-cicd-enforcer` enforces
 ([ADR-043](../architecture/adr/043-project-tooling.md)). The live registry at
-`49c184508` holds **24 rules in 10 families** (instrument: load
+`bf594c407` holds **26 rules in 11 families** (instrument: load
 `DEFAULT_REGISTRY` from `elspeth_lints.core.registry`, call
 `DEFAULT_REGISTRY.load_builtin_rules()`, list `ids()`; the imported module
 resolved to this checkout) [EV-608].
@@ -353,27 +354,27 @@ editing YAML without a test failing [EV-617]:
 
 ### 3.1 Python tests by tier
 
-Measured at `487ac85a3`. File counts filter `git ls-files tests/<tier>` for
+Measured at `bf594c407`. File counts filter `git ls-files tests/<tier>` for
 `test_*.py`, which includes files directly under each tier as well as nested
 files; the unit result was controlled against
-`find tests/unit -name 'test_*.py'` (1,736 both ways). Item counts come from
-`pytest tests/ --collect-only -q -n 0` (exit 0), counting collected node ids
+an independent tracked-file classification (2,784 both ways). Item counts come from
+`pytest tests/ --collect-only -n 0` (exit 0), counting collected node ids
 by top-level directory [EV-618].
 
 | Tier | Directory | Test files | Items in default selection |
 |---|---|---|---|
-| Unit | `tests/unit` | 1,736 | 55,518 |
-| Integration | `tests/integration` | 241 | 3,425 |
-| Property-based (Hypothesis) | `tests/property` | 74 | 1,154 |
-| Invariants | `tests/invariants` | 20 | 676 |
-| End-to-end | `tests/e2e` | 40 | 223 |
+| Unit | `tests/unit` | 2,784 | 100,893 |
+| Integration | `tests/integration` | 479 | 8,074 |
+| Property-based (Hypothesis) | `tests/property` | 75 | 1,140 |
+| Invariants | `tests/invariants` | 20 | 728 |
+| End-to-end | `tests/e2e` | 68 | 418 |
 | Fixture self-tests | `tests/fixtures` | 2 | 40 |
 | Gateway runtime | `tests/gateway_runtime` | 1 | 3 |
-| PostgreSQL testcontainer | `tests/testcontainer` | 88 | 0 (deselected) |
+| PostgreSQL testcontainer | `tests/testcontainer` | 203 | 0 (deselected) |
 | Performance | `tests/performance` | 18 | 0 (deselected) |
-| **Total** | | **2,220** | **61,039** of 61,841 collected |
+| **Total** | | **3,650** | **111,296** of 114,496 collected |
 
-Hypothesis is imported by 112 files under `tests/`, 75 of them under
+Hypothesis is imported by 124 files under `tests/`, 76 of them under
 `tests/property` (`git grep -l 'from hypothesis\|import hypothesis'`).
 
 ### 3.2 What the default selection leaves out
@@ -384,21 +385,21 @@ not testcontainer and not live_provider and not timing_sensitive"` and
 separate CI job (§ 2.1) or with `pytest tests/ -m testcontainer -n 0`.
 It also excludes `timing_sensitive` tests: a green `pytest tests/` does NOT
 cover them. Run `pytest tests/ -m timing_sensitive -n 0` serially, as the
-separate required `timing-sensitive` CI job does. The measured counts below
-predate that partition.
+separate required `timing-sensitive` CI job does.
 
 | Marker | Tests (whole tree) | Where they run |
 |---|---|---|
-| `testcontainer` | 660 | CI `Testcontainer` job, required |
-| `live_provider` | 56 | Operator-gated (`--run-live-provider`) and the manual `state-engine-live-provider.yml` workflow; no automatic CI job |
-| `performance` | 51 | On demand |
-| `slow` | 37 | On demand |
+| `testcontainer` | 2,625 | CI `Testcontainer` job, required |
+| `timing_sensitive` | 302 | CI `Timing-sensitive tests` job, required |
+| `live_provider` | 52 | Operator-gated (`--run-live-provider`) and the manual `state-engine-live-provider.yml` workflow; no automatic CI job |
+| `performance` | 81 | On demand |
+| `slow` | 189 | On demand |
 | `stress` | 30 | On demand (needs the ChaosLLM server) |
 
 Counts are from one controlled collection that enumerated every collected
 item's markers before applying the default expression. The same collection
-computed the 802-item distinct union; marker populations overlap. A separate
-default `pytest tests/ --collect-only -q -n 0` collection confirmed 802
+computed the 3,200-item distinct union; marker populations overlap. A separate
+default `pytest tests/ --collect-only -n 0` collection confirmed 3,200
 deselected items [EV-619]. The repository sets `strict_markers` and
 `strict_config` as ini options in `pyproject.toml`. The tests in
 `tests/unit/cicd/test_pytest_strictness.py` verify that an unregistered marker
@@ -408,8 +409,8 @@ fails collection and an unknown configuration option is rejected.
 
 | Kind | Count | Where it runs |
 |---|---|---|
-| vitest test files (`src/elspeth/web/frontend/src/**/*.test.ts(x)`) | 238 (tracked; same count from `find`) | CI `Frontend unit` [EV-620] |
-| Playwright spec files (`src/elspeth/web/frontend/tests/e2e/*.spec.ts`) | 25 | CI `Frontend E2E` (default configuration) [EV-620] |
+| vitest test files (the two configured include patterns) | 298 tracked | CI `Frontend unit` [EV-620] |
+| Playwright spec files (`src/elspeth/web/frontend/tests/e2e/*.spec.ts`) | 30 | CI `Frontend E2E` (default configuration) [EV-620] |
 
 ### 3.4 Test discipline
 
@@ -490,7 +491,7 @@ independent human review and testing ([14](14-security-testing.md)).
 
 | Failure mode | Controls |
 |---|---|
-| Code that looks right but is wrong | Strict mypy; 61,039 default tests plus 660 PostgreSQL tests; property-based tests; coverage floors; CodeQL (§ 2.2, § 3) [EV-612] [EV-618] [EV-619] [EV-621] |
+| Code that looks right but is wrong | Strict mypy; 111,296 default tests plus 2,625 PostgreSQL tests; property-based tests; coverage floors; CodeQL (§ 2.2, § 3) [EV-612] [EV-618] [EV-619] [EV-621] |
 | Defensive code that hides errors instead of surfacing them | Trust-tier model with judge-reviewed, operator-signed exceptions (§ 2.4); masquerade gate on attribute probes; `validation_theatre` rule; [ADR-032 validate by trust domain](../architecture/adr/032-validate-by-trust-domain.md) [EV-609] [EV-610] |
 | A change that is green locally but breaks a whole-tree property | Whole-tree gates pin exact site sets, output bytes and plugin source hashes ([CONTRIBUTING.md](../../CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit)) |
 | Tests that pass for the wrong reason | Red-team agent charter (§ 4.3); anti-inert gate design (§ 2.3); positive and negative controls required for every measurement (§ 3.4) [EV-609] [EV-622] [EV-624] |

@@ -1,8 +1,8 @@
 # 13 — Incident response and continuity
 
 **Status:** generic response and continuity method complete; deployment records
-open · **Product source reviewed against:** `release/0.8.1` @
-`e1075e93a791711a5280821a57e21d9d796b381c` (2026-10-01) ·
+open · **Product source reviewed against:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
 This document defines the reusable security-incident and continuity method for

@@ -1,8 +1,8 @@
 # Security assurance pack
 
 **Product baseline:** reviewed · **Product source reviewed against:**
-`release/0.8.1` @ `487ac85a377f135e012bb206e3769cd65f6fadb8`
-(2026-10-01) · **Deployment template:** ready · **Deployment
+ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
+(2026-12-28) · **Deployment template:** ready · **Deployment
 record:** unpopulated by design · **Owner:** DTA Cloud Engineering
 
 This folder is ELSPETH's public, reusable security-assurance baseline. It
