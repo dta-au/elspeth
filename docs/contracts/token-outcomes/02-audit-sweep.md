@@ -7,8 +7,7 @@ target the ADR-019 two-axis token outcome model.
 
 ## Preconditions
 
-- The run is no longer actively processing.
-- End-of-source aggregation and coalesce flushes have run.
+- The run has finished and cannot resume. A resumable run can still have undecided tokens.
 - Use `completed`, not the retired `is_terminal` column.
 - Join `nodes` with both `node_id` and `run_id`.
 
@@ -32,7 +31,7 @@ WHERE t.run_id = :run_id
   AND abandoned.token_id IS NULL;
 ```
 
-This should be empty after a run is terminal. A completed run decides every
+This should be empty once the run cannot resume. A completed run decides every
 token; a non-resumable failed or interrupted run may instead explain an
 undecided token with `(NULL, abandoned)`.
 
@@ -145,7 +144,10 @@ WHERE o.run_id = :run_id
   );
 ```
 
-## 7. Completed Sink State Without Success Outcome
+## 7. Completed Sink State Without Sink Outcome
+
+A completed write can also deliver a failed row to an error or quarantine sink,
+or record a fallback to a failsink.
 
 ```sql
 SELECT DISTINCT ns.token_id
@@ -157,7 +159,11 @@ LEFT JOIN token_outcomes o
   ON o.run_id = ns.run_id
  AND o.token_id = ns.token_id
  AND o.completed = 1
- AND o.outcome = 'success'
+ AND (
+   o.outcome = 'success'
+   OR (o.outcome = 'failure' AND o.path IN ('on_error_routed', 'quarantined_at_source'))
+   OR (o.outcome = 'transient' AND o.path = 'sink_fallback_to_failsink')
+ )
  AND o.sink_name IS NOT NULL
 WHERE ns.run_id = :run_id
   AND n.node_type = 'sink'

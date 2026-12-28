@@ -3,8 +3,8 @@
 The [v3 catalog](v3/catalog.json) is the current finite proof universe for
 state-engine assessments: catalog schema 2 with assessment schema 3. It keeps
 the 73 stable legs and ten dimensions, replaces shared applicability profiles
-with an explicit policy for every case/profile/dimension cell (7,130 required
-executable cells), names every PB-09 first-party plugin and provider/auth
+with an explicit policy for every case/profile/dimension cell (7,290 required
+executable cells across 71 legs, with RM-09 and RM-10 retired), names every PB-09 first-party plugin and provider/auth
 variant as its own case, and records per-evidence runner, exact argv, and
 provenance. The committed [evidence selector manifest](v3/evidence_selectors.json)
 partitions every executable required cell exactly once across the closed lane

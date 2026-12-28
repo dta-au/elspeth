@@ -2,14 +2,13 @@
 
 **Date:** 2026-06-11
 **Audience:** anyone fixing a bug in, or extending, aggregation or coalesce
-**Source:** the fork/coalesce architectural misfit assessment,
-`notes/fork-coalesce-architecture-assessment-2026-06-10.md` (finding F3)
+**Source:** [ADR-029](adr/029-journal-is-barrier-buffer-truth.md)
 
 ## The twin structure
 
-ELSPETH has two barrier machineries: **aggregation** (buffer tokens at a
+Two of ELSPETH's barriers are **aggregation** (buffer tokens at a
 node until a trigger fires, then flush the batch through a batch-aware
-transform) and **coalesce** (hold fork-sibling tokens of one `row_id` until
+transform) and **coalesce** (hold sibling tokens of one `fork_group_id` until
 the merge policy is satisfied, then emit one merged token). Both were born
 in the same change on 2026-01-12 and were split into separate files on
 2026-02-12. They have never been re-unified: each carries its own complete,
@@ -21,8 +20,7 @@ The practical consequence is that **every barrier-class fix must be made
 twice**, and the two halves drift when it is made once. A worked example
 (since fixed by F1 — see below): `AggregationExecutor.restore_from_checkpoint`
 rebuilt restored tokens with the default `resume_attempt_offset=0`, while
-the incomplete-token resume path had learned to derive `max_attempt + 1`
-(`processor.py:2323`). The assessment's bug-family evidence includes
+the incomplete-token resume path had learned to derive `max_attempt + 1`. The assessment's bug-family evidence includes
 elspeth-262911c26b (that drift), elspeth-7294de558e (`rows_coalesce_failed`
 had no audit re-derivation arm), elspeth-e1dd5e1303 (`rows_buffered`
 live-vs-derive off-by-one) and elspeth-ce3adfb7b7 (resume-only FAILED
@@ -43,7 +41,7 @@ before you ship. File paths are relative to `src/elspeth/`.
 |---|---|---|
 | Executor | `engine/executors/aggregation.py` — `AggregationExecutor` | `engine/coalesce_executor.py` — `CoalesceExecutor` |
 | In-memory pending state | `_AggregationNodeState` (buffers, tokens, `batch_id`, `member_count`, `accepted_count_total`, trigger) | `_PendingCoalesce` / `_BranchEntry` |
-| Buffer/accept entry point | `AggregationExecutor.buffer_row` | `CoalesceExecutor.accept` |
+| Buffer/accept entry point | `AggregationExecutor.accept_adopted_row` | `CoalesceExecutor.accept` |
 | Release decision | `should_flush` / `check_flush_status` (trigger evaluator) | `_should_merge` (merge policy / quorum) |
 | Release execution | `execute_flush` | `_execute_merge` (driven from `accept`) and `_resolve_pending` |
 | Time-based release state | trigger timing restored in `restore_from_journal` (`first_accept_time` ← min journal `barrier_blocked_at`; `count_fire_offset`/`condition_fire_offset` latches from checkpoint scalars) | `check_timeouts`; per-branch `arrival_time` ← journal `barrier_blocked_at` on restore |
@@ -51,7 +49,7 @@ before you ship. File paths are relative to `src/elspeth/`.
 | Barrier-scalars contract | `contracts/barrier_scalars.py` — `AggregationNodeScalars` (the two trigger latches) | same module — `CoalescePendingScalars` (`lost_branches`); shared top-level `BarrierScalars` |
 | Scalar write (checkpoint) | `AggregationExecutor.get_barrier_scalars` | `CoalesceExecutor.get_barrier_scalars` |
 | Journal restore | `AggregationExecutor.restore_from_journal`; validation/hydration in `engine/journal_restore.py` — `AggregationJournalRestorer` | `CoalesceExecutor.restore_from_journal`; validation/hydration in the same module — `CoalesceJournalRestorer` |
-| Journal read on resume | `engine/processor.py` — `_restore_barriers_from_journal` partitions BLOCKED rows on `barrier_key` (aggregation node-id keys) | the same method — coalesce-name keys; one read, both halves restored |
+| Journal read on resume | `engine/barrier_coordination.py` — `BarrierRecoveryCoordinator.restore_from_journal` partitions BLOCKED rows (aggregation node IDs) | the same method — coalesce names |
 | Post-completion arrival handling | `AggregationJournalRestorer._reconcile_journal_batch_members` (audit trail advanced beyond the restored journal rows) | late-arrival rejection in `accept`, backed by `_completed_keys`, `_mark_completed`, `_check_landscape_for_completion`; restore seeding via `CoalesceJournalRestorer._reconstruct_completed_keys_from_landscape` |
 | Failure arm | flush failure paths inside `execute_flush` | `_fail_pending`, `notify_branch_lost`, `_evaluate_after_loss` |
 | Counter bookkeeping | `rows_buffered` — incremented once per hold (one member accepted by one aggregation) in `engine/orchestrator/outcomes.py`, re-derived in `engine/orchestrator/run_status.py` | `rows_coalesce_failed` — incremented in `engine/orchestrator/outcomes.py`, re-derived from audit in `run_status.py` (`count_failed_coalesce_barrier_rows`) |
@@ -81,19 +79,19 @@ token-anchor (finding F2), so it no longer appears above.
 4. Changing the shape of buffered state? The buffered payload IS the
    journal row (`row_payload_json`, round-tripped through
    `deserialize_row_payload`), so the sites are: both executors'
-   `restore_from_journal`, the `_restore_barriers_from_journal` partition
-   in `processor.py`, and — for underivable scalars only — both contract
+   `restore_from_journal`, the `BarrierRecoveryCoordinator.restore_from_journal` partition
+   in `barrier_coordination.py`, and — for underivable scalars only — both contract
    families in `contracts/barrier_scalars.py`.
 5. Attempt-offset discipline: any path that re-drives a restored token must
    derive `resume_attempt_offset` from the existing `node_states` rows
-   (`max_attempt + 1`, as at `processor.py:2323`), never the default `0`.
+   (`max_attempt + 1`), using `0` only when the token has no recorded attempt.
    The journal restore path does this for both halves
-   (`_restore_barriers_from_journal`; ADR-029 D5) — keep any new restore or
+   (`BarrierRecoveryCoordinator.restore_from_journal`, ADR-029 D5) — keep any new restore or
    re-drive path consistent with it.
 6. Touching a counter (`rows_buffered`, `rows_coalesce_failed`,
    `rows_aggregated` family)? Update both the live increment **and** the
    audit re-derivation arm in `run_status.py`
-   (`derive_resume_terminal_status_from_audit`), or the two bookkeepers
+   (`derive_terminal_status_from_audit`), or the two bookkeepers
    will disagree after a resume. There is no resume-time graft any more —
    resume counters come from audit.
 7. Add or extend tests on both sides, including a resume-path test if the
@@ -147,9 +145,7 @@ the checkpoint carries only scalar barrier metadata
 (`barrier_scalars_json`). The table and checklist above already reflect
 the post-F1 surfaces. The remaining shrink is the longer-term Barrier
 abstraction (F3-long-term), which would collapse the executor pairs into
-one machinery — a separate, sequenced effort (see
-`notes/fork-coalesce-architecture-assessment-2026-06-10.md`; F1 landed
-first by design, never together with the Barrier abstraction). Until that
+one machinery — a separate effort. Until that
 work happens, the table and checklist above are the contract.
 
 ## Related
@@ -162,5 +158,3 @@ work happens, the table and checklist above are the contract.
   abstraction work happens.
 - [ADR-026](adr/026-durable-token-scheduler.md) — the durable token
   scheduler whose journal F1 promoted to the single source of truth.
-- `notes/fork-coalesce-architecture-assessment-2026-06-10.md` — the
-  assessment this document implements the near-term recommendation of.

@@ -22,7 +22,7 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
 
 **Statically enforced (by `trust_tier.tier_model`):**
 
-- L0–L3 layer-import direction. Upward imports fail the build, with
+- L0–L3 layer-import direction. The rule reports upward imports, with
   per-file and per-finding allowlist exemptions for documented boundary
   cases.
 - Defensive-pattern detection in code that handles ELSPETH-owned data:
@@ -111,8 +111,7 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
   runtime contract.)
 - *Whether the audit primacy order was honoured at runtime
   (audit-fires-first then telemetry then log).* The analyzer cannot
-  observe call order. (Pipeline integration tests; telemetry-emission
-  hooks fail the run if the audit write didn't precede them.)
+  observe call order. (Pipeline integration tests check execution order.)
 - *Whether a Tier-1 read guard caught a corrupted row at runtime.* The
   analyzer enforces guard symmetry (read side mirrors write side); the
   runtime guard's actual behaviour on corrupt data is the runtime check
@@ -126,7 +125,8 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
 
 - Declared metadata shape on plugin classes (component type, options
   metadata schema, source-hash declarations).
-- Pluggy hook signatures match the protocol expected by the registry.
+- `plugin_contract.plugin_hashes` recomputes `source_file_hash` and
+  compares it with the declaration.
 
 **Not statically enforced:**
 
@@ -136,12 +136,8 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
   runtime. (Catalog ingestion-time validation when the registry is built;
   runtime checks in `RowProcessor` and `Orchestrator` per the
   `engine-patterns-reference` skill.)
-- *Whether the declared `source_hash` matches the file content.* The
-  declaration is text; the analyzer cannot recompute the hash without
-  reading the source bytes — and even if it did, this would be a
-  manifest-style check (and the manifest family covers exactly that
-  recompute-and-compare pattern). (The `plugin_contract.plugin_hashes`
-  `elspeth-lints` rule recomputes source hashes and covers the static side.)
+- *Whether Pluggy accepts a hook implementation.* The plugin manager
+  registers implementations against the hook specifications at runtime.
 
 ## Composer
 
@@ -161,7 +157,7 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
   third-party code or external systems. A `LiteLLM` call could raise
   `RateLimitError` instead of `ToolArgumentError`, and the analyzer
   cannot model that. (Composer integration tests; runtime exception
-  classification in the orchestrator's retry manager.)
+  classification in the composer.)
 - *Whether the exception's recovery path actually surfaces to the
   operator.* Statics see the catch; they cannot observe whether the
   composer's session-state machinery transitions correctly. (Playwright
@@ -198,20 +194,18 @@ proposals to add them should be redirected:
   runtime property dependent on data shape and host. Covered by the
   benchmark suite and `pytest-benchmark`.
 - **Concurrency and async invariants.** Race conditions, deadlocks,
-  task-cancellation correctness. Covered by `axiom-determinism-and-replay`
-  and the project's chaos-engineering harness in `tests/`.
+  task-cancellation correctness. Covered by concurrency and recovery
+  tests in `tests/`.
 - **Cross-process invariants.** Anything that requires observing two
   processes communicate (e.g., the composer-MCP handshake). Covered by
   integration tests.
 - **LLM prompt invariants.** Skill content, system-prompt construction,
-  expected-output shape. Per memory `feedback_no_tests_for_skill_prompts`:
-  skills are LLM prompts, not code; the verification is re-running the
+  expected-output shape. Skills are LLM prompts, not code; the verification is re-running the
   LLM, not grepping the prompt text.
-- **Database schema migrations.** Covered by Alembic; the analyzer has
-  no model of the runtime DB shape.
+- **Database schema migrations.** Landscape and Sessions check schema epochs
+  at runtime and refuse incompatible stores.
 - **Network and external-API contracts.** Status codes, response shapes,
-  rate limits. Covered by integration tests and the verifier plugin
-  family.
+  rate limits. Covered by integration tests.
 
 ## How to Use This Boundary in Practice
 

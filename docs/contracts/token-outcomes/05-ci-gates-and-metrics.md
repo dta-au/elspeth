@@ -8,12 +8,13 @@ disagreement.
 
 ## Required Gates
 
-1. No token in a terminal run is missing a completed outcome.
+1. Each token in a completed run has a completed outcome. In a non-resumable
+   failed or interrupted run, each undecided token has one `abandoned` record.
 2. No token has more than one completed outcome.
-3. No non-terminal outcome uses anything except `(NULL, buffered, completed=0)`.
+3. Non-terminal outcomes have `outcome IS NULL`, `completed=0` and path `buffered` or `abandoned`.
 4. No completed outcome uses an illegal `(outcome, path)` pair.
 5. No pair-specific required discriminator field is missing.
-6. Sink success outcomes and completed sink node states agree.
+6. Sink successes have completed sink states. Completed writes also allow error, quarantine and failsink outcomes.
 7. Parent/delegation paths have corresponding child or batch evidence.
 
 ## Suggested CI Stages
@@ -29,16 +30,16 @@ disagreement.
 
 | Metric | Target |
 |--------|--------|
-| Missing completed outcomes / total tokens | 0 |
+| Missing final decisions or abandonment records / total tokens | 0 |
 | Duplicate completed outcomes | 0 |
 | Illegal pair count | 0 |
 | Required-field violations | 0 |
-| Sink success mismatch count | 0 |
+| Sink outcome mismatch count | 0 |
 | Parent/delegation evidence gaps | 0 |
 
 ## Enforcement Notes
 
-- Apply completeness checks only after the run is terminal.
+- Apply completeness checks only after the run has finished and cannot resume.
 - `buffered` rows may exist during an active run; they must resolve before
   completion.
 - Treat any non-zero gate result as a blocking audit-integrity failure.

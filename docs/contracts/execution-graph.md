@@ -1,75 +1,77 @@
 # ELSPETH Execution Graph Contract
 
 > **Status:** FINAL (v1.2)
-> **Last Updated:** 2026-08-03
+> **Last Updated:** 2026-12-28
 > **Authority:** This document is the master reference for DAG construction, validation, and traversal.
 > **Companions:** [Plugin Protocol](plugin-protocol.md) (Source/Transform/Sink), [System Operations](system-operations.md) (Gates/Forks/Coalesces).
 
 ## Overview
 
-Every ELSPETH pipeline compiles to a **Directed Acyclic Graph (DAG)** before execution. The DAG is the single source of truth for how data flows — every edge, every routing decision, every schema contract is materialized in the graph at construction time, not discovered at runtime.
+Every ELSPETH pipeline compiles to a **Directed Acyclic Graph (DAG)** before execution. The DAG is the single source of truth for how data flows — every edge, the available routes and static field declarations are established at construction. Observed contracts are inferred at runtime.
 
 ```
 Pipeline YAML              Execution Graph              Row Processing
 ─────────────              ───────────────              ──────────────
 
-source:                    ┌────────┐
-  plugin: csv         ──►  │ source │
+sources:                   ┌────────┐
+  input: {plugin: csv, …}  │ source │
                            └───┬────┘
-transforms:                    │ (continue)
-  - plugin: enrich    ──►  ┌───┴────────┐
-                           │ transform_0 │
-gates:                     └───┬─────────┘
-  - name: quality     ──►     │ (continue)
+transforms:                    │
+  - plugin: passthrough    ┌───┴────────┐
+                           │ transform  │
+gates:                     └───┬────────┘
+  - name: quality              │
     routes:                ┌───┴──────┐
-      true: continue       │ gate_0   │
-      false: review        └─┬─────┬──┘
+      "true": output       │ gate     │
+      "false": review      └─┬─────┬──┘
     on_error: discard        │     │
-sinks:                  (continue)(review)
-  output: ...         ──►    │     │
-  review: ...         ──►  ┌─┴──┐ ┌┴──────┐
-                           │sink│ │sink    │
-                           │out │ │review  │
-                           └────┘ └────────┘
+sinks:                     ┌─┴──┐ ┌┴──────┐
+  output: ...              │sink│ │sink   │
+  review: ...              │out │ │review │
+                           └────┘ └───────┘
 ```
 
 ### Why a DAG?
 
-1. **Deterministic execution** — Topological sort guarantees consistent processing order across runs and resumes.
+1. **Dependency order** — Topological sort places each producer before its consumers.
 2. **Pre-flight validation** — Schema compatibility, reachability, and routing completeness are checked before any rows flow.
-3. **Audit completeness** — Every routing path is an edge in the graph. If it is not in the graph, it cannot happen.
+3. **Audit completeness** — Edges identify destinations. A virtual discard has no outgoing edge.
 4. **Checkpoint/resume** — Deterministic node IDs (hash-based) ensure resumed runs reconnect to the same graph structure.
 
 ---
 
 ## Node Types
 
-The graph contains six node types, each with specific roles and schema semantics.
+The graph contains nine node types, each with specific roles and schema semantics.
 
 ### NodeInfo Contract
 
 ```python
-@dataclass
-class NodeInfo:
-    node_id: NodeID                             # Deterministic hash-based ID
-    node_type: str                              # "source", "transform", "gate", "aggregation", "coalesce", "sink"
-    plugin_name: str                            # Plugin or operation name
-    config: dict[str, Any]                      # Raw configuration
-    input_schema: type[PluginSchema] | None     # What this node accepts
-    output_schema: type[PluginSchema] | None    # What this node produces
-    input_schema_config: SchemaConfig | None    # For contract validation
-    output_schema_config: SchemaConfig | None   # For contract validation
+from elspeth.core.dag.models import NodeInfo
+```
+
+`NodeInfo` is a frozen dataclass with a `NodeID`, a `NodeType`, the plugin name,
+node configuration, input and output schemas and schema configurations,
+field declarations, forwarding flags and rename mappings.
+```text
+NodeInfo(node_id, node_type, plugin_name, config=..., input_schema=None,
+         output_schema=None, input_schema_config=None, output_schema_config=None, ...)
 ```
 
 ### NodeType Enum
 
 ```python
+from enum import StrEnum
+
 class NodeType(StrEnum):
     SOURCE = "source"
+    QUEUE = "queue"
     TRANSFORM = "transform"
     GATE = "gate"
     AGGREGATION = "aggregation"
     COALESCE = "coalesce"
+    ROW_UNION = "row_union"
+    COLLECTOR = "collector"
     SINK = "sink"
 ```
 
@@ -77,18 +79,23 @@ class NodeType(StrEnum):
 
 | Type | Count | Input Schema | Output Schema | Modifies Row Data? | Stateful? |
 |------|-------|-------------|---------------|-------------------|-----------|
-| **Source** | Exactly 1 | N/A | Yes (declared) | N/A (produces rows) | No |
+| **Source** | 1+ | N/A | Yes (declared) | N/A (produces rows) | No |
+| **Queue** | 0+ | Multiple inputs | Pass-through | No | No |
 | **Transform** | 0+ | Yes | Yes | Yes | No (except aggregation) |
 | **Gate** | 0+ | Yes | Pass-through | No | No |
 | **Aggregation** | 0+ | Yes | Yes | Yes (batch processing) | Yes (buffer) |
 | **Coalesce** | 0+ | Yes (multi-branch) | Pass-through (merged) | Yes (merge strategy) | Yes (pending tokens) |
+| **Row union** | 0+ | Fork siblings | Branch rows | No | Yes |
+| **Collector** | 0+ | Group members | Batch result | Yes | Yes |
 | **Sink** | 1+ | Yes | N/A | N/A (consumes rows) | No |
 
-**Pass-through semantics:** Gates and coalesces do not declare their own output schema. Instead, they inherit the schema from upstream. For coalesces, the effective schema is the intersection (union merge) or branch-specific (nested/select merge) of incoming branch schemas.
+**Pass-through semantics:** Gates inherit the upstream schema. Coalesce derives its output from the branch schemas, merge strategy and policy.
 
 ### Semantic Type Aliases
 
 ```python
+from typing import NewType
+
 NodeID = NewType("NodeID", str)
 CoalesceName = NewType("CoalesceName", str)
 BranchName = NewType("BranchName", str)
@@ -103,15 +110,19 @@ These `NewType` aliases provide mypy-enforced type safety — you cannot acciden
 
 ## Edge Types
 
-Edges represent the routing paths between nodes. The graph uses NetworkX `MultiDiGraph` to support multiple edges between the same node pair (e.g., a gate routing both "continue" and "review" to different sinks, or a fork creating multiple COPY edges from one gate).
+Edges represent the routing paths between nodes. The graph uses NetworkX `MultiDiGraph` to support multiple edges between the same node pair (e.g., a gate routing both "high" and "medium" to the same sink, or a fork creating multiple COPY edges from one gate).
 
 ### EdgeInfo Contract
 
 ```python
-@dataclass(frozen=True)
+from dataclasses import dataclass
+from elspeth.contracts.enums import RoutingMode
+from elspeth.contracts.types import NodeID
+
+@dataclass(frozen=True, slots=True)
 class EdgeInfo:
-    from_node: str
-    to_node: str
+    from_node: NodeID
+    to_node: NodeID
     label: str           # Route label ("continue", sink name, branch name, error label)
     mode: RoutingMode    # MOVE, COPY, or DIVERT
 ```
@@ -120,21 +131,23 @@ class EdgeInfo:
 
 | Mode | Semantics | Created By |
 |------|-----------|------------|
-| `MOVE` | Token exits current path, goes to destination only | `continue` edges, `route` edges |
+| `MOVE` | Token exits current path, goes to destination only | Sequential, success and gate route edges |
 | `COPY` | Token is cloned to destination (fork semantics) | Fork edges (gate → branch paths) |
-| `DIVERT` | Token diverted to error/quarantine sink | Source `on_validation_failure`, transform `on_error`, config-gate `on_error` naming a sink, aggregation `on_error` |
+| `DIVERT` | Token diverted to error/quarantine sink | Source `on_validation_failure`, transform `on_error`, config-gate `on_error` naming a sink, aggregation `on_error`, sink `on_write_failure` naming a failsink |
 
 ### Edge Label Conventions
 
 | Edge Type | Label Format | Example |
 |-----------|-------------|---------|
 | Sequential flow | `"continue"` | source → transform_0 |
-| Gate route | Sink name, downstream connection name, `"continue"`, or virtual `"discard"` | gate → high_values_sink |
+| Success to sink | `"on_success"` | transform_1 → sink_output |
+| Sink diversion | `"__failsink__"` | sink_output → failed_writes |
+| Gate route | Route label from `routes` | gate → high_values_sink |
 | Fork branch | Branch name | gate → sentiment_path |
 | Error divert | `"__error_{producer_name}__"` | transform_2, quality_gate or batch_stats aggregation → error_sink |
 | Quarantine divert | `"__quarantine__"` | source → quarantine_sink |
 
-> **Note:** Error and quarantine labels use the double-underscore ("dunder") convention to prevent collisions with user-defined sink names. These labels are generated by `error_edge_label()` in `contracts/enums.py`.
+> **Note:** Error and quarantine labels use the double-underscore ("dunder") convention to prevent collisions with user-defined sink names. Error labels are generated by `error_edge_label()` in `contracts/enums.py`.
 
 ### Edge Uniqueness Constraint
 
@@ -155,43 +168,33 @@ The graph is built by `ExecutionGraph.from_plugin_instances()`, which takes inst
 
 ### Construction Signature
 
-```python
-@classmethod
-def from_plugin_instances(
-    cls,
-    source: SourceProtocol,
-    transforms: list[TransformProtocol],
-    sinks: dict[str, SinkProtocol],
-    aggregations: dict[str, tuple[TransformProtocol, AggregationSettings]],
-    gates: list[GateSettings],
-    coalesce_settings: list[CoalesceSettings] | None = None,
+```text
+ExecutionGraph.from_plugin_instances(
+    *, sources, source_settings_map, transforms=(), sinks=None, aggregations=None,
+    gates=(), coalesce_settings=None, queues=None, row_union_settings=None,
+    collectors=None, scope_settings=None, max_bound_region_depth=5,
 ) -> ExecutionGraph
 ```
+
+`sources` and `source_settings_map` map names to instances and settings.
+`transforms` is a sequence of `WiredTransform` objects.
 
 ### Deterministic Node ID Generation
 
 Node IDs are deterministic hashes of the node's configuration, ensuring that the same pipeline config always produces the same graph (critical for checkpoint/resume).
 
-```python
-def node_id(prefix: str, name: str, config: dict, sequence: int | None = None) -> NodeID:
-    config_str = canonical_json(config)                              # RFC 8785 deterministic JSON
-    config_hash = hashlib.sha256(config_str.encode()).hexdigest()[:12]  # 48 bits of entropy
-
-    if sequence is not None:
-        return NodeID(f"{prefix}_{name}_{config_hash}_{sequence}")
-    return NodeID(f"{prefix}_{name}_{config_hash}")
-```
+The builder hashes the canonical JSON of `node_identity_config(config, plugin_name=plugin_name)` with SHA-256 and uses the first 12 hexadecimal characters.
 
 | Prefix | Node Type | Example |
 |--------|-----------|---------|
 | `source` | Source | `source_csv_a1b2c3d4e5f6` |
-| `transform` | Transform (row) | `transform_enrich_f6e5d4c3b2a1_0` |
+| `transform` | Transform (row) | `transform_enrich_f6e5d4c3b2a1` |
 | `config_gate` | Config-driven gate | `config_gate_quality_check_1a2b3c4d5e6f` |
 | `aggregation` | Aggregation | `aggregation_batch_stats_abcdef123456` |
 | `coalesce` | Coalesce | `coalesce_merge_results_123abc456def` |
 | `sink` | Sink | `sink_output_fedcba654321` |
 
-The `sequence` suffix (for transforms only) prevents collisions when two transforms have identical configurations.
+The builder uses the configured transform name, without a sequence suffix.
 
 ### Construction Phases
 
@@ -200,20 +203,20 @@ The graph is built in a strict order. Each phase depends on the results of previ
 ```
 Phase 1: Create Nodes
     │
-    ├── Source node (single)
+    ├── Source nodes (one per source)
     ├── Sink nodes (one per named sink)
-    ├── Transform chain (sequential)
+    ├── Queues and named transforms
     ├── Aggregation nodes (with trigger config)
-    └── Coalesce nodes (with policy/strategy config)
+    └── Gates, coalesces, row unions and collectors
     │
     ▼
 Phase 2: Wire Edges
     │
     ├── Sequential "continue" edges (source → transform_0 → transform_1 → ...)
-    ├── Config gate route edges (gate → sink, gate → continue)
+    ├── Config gate route edges (gate → sink, gate → named connection)
     ├── Fork edges (gate → branch paths, COPY mode)
     ├── Coalesce incoming edges (branch paths → coalesce node)
-    ├── Coalesce outgoing edges (coalesce → next node or default sink)
+    ├── Coalesce outgoing edges (coalesce → connected node or named sink)
     └── DIVERT edges (error/quarantine routing)
     │
     ▼
@@ -230,23 +233,23 @@ Phase 4: Structural Validation (called externally by orchestrator)
 
 #### Phase 1 Detail: Node Creation
 
-**Source** (single):
+**Source** (one per name):
 - Extracts `output_schema` from source instance
-- Stores `source_config` dict in node config
+- Adds `source_name` to the source configuration
 
 **Sinks** (one per named destination):
 - Extracts `input_schema` from sink instance
 - Maps `sink_name → node_id` in `_sink_id_map`
 
-**Transforms** (sequential chain):
+**Transforms** (named connections):
 - Iterates through transforms in pipeline order
-- Creates `continue` edges between sequential transforms
+- Registers names and sequence numbers for wiring
 - Maps `transform_seq → node_id` in `_transform_id_map`
 
-**Aggregations** (linked to transforms):
+**Aggregations** (batch-aware transforms):
 - Creates dual-schema nodes (input from upstream, output for downstream)
 - Stores trigger config, output_mode, options
-- Links via `continue` edge to the aggregation transform
+- Runs the transform at the aggregation node
 - `on_error` is NOT part of the aggregation node config, so it never moves a
   node id; a named `on_error` sink is recorded by its DIVERT edge (Phase 2).
   That edge is part of the full topology hash, so naming an `on_error` sink
@@ -263,22 +266,20 @@ Phase 4: Structural Validation (called externally by orchestrator)
 
 **Coalesces** (before connecting gates):
 - Validates branch uniqueness
-- Maps branches → coalesce destinations in `_branch_to_coalesce`
-- Computes insertion point (after latest producing gate)
+- Records branch destinations in `_branch_info`
 
 #### Phase 2 Detail: Edge Wiring
 
 **Fork connections:**
 - Routes fork branches to explicit destinations only
-- No fallback behavior — a branch name that doesn't match a coalesce or sink causes immediate validation error
+- Each branch needs a consumer or sink.
 
 **Gate continue routes:**
-- `"continue"` label routes to the next node in the pipeline chain
-- If the gate is the last gate, `"continue"` routes to the sink specified by the source or terminal transform's `on_success` option
+- Name the next connection or sink in `routes`. The literal destination `continue` is refused.
 
 **DIVERT edges** (structural error/quarantine routing):
 - Source `on_validation_failure` → quarantine sink (if not `"discard"`)
-- Transform `on_error` → error sink (if configured and not `"discard"`)
+- Transform `on_error` → error sink or enclosing closer unless set to `"discard"`
 - Config-gate `on_error` → error sink unless set to `"discard"`
 - Aggregation `on_error` → error sink (if not `"discard"`). An unknown sink is
   a `GraphValidationError` here. Unlike transforms and gates there is no rule-9
@@ -302,10 +303,9 @@ The `ExecutionGraph` maintains several lookup maps for O(1) access during execut
 | `_config_gate_id_map` | `dict[GateName, NodeID]` | Config gate name → node ID |
 | `_aggregation_id_map` | `dict[AggregationName, NodeID]` | Aggregation name → node ID |
 | `_coalesce_id_map` | `dict[CoalesceName, NodeID]` | Coalesce name → node ID |
-| `_branch_to_coalesce` | `dict[BranchName, CoalesceName]` | Fork branch → coalesce destination |
+| `_branch_info` | `dict[BranchName, BranchInfo]` | Fork branch → coalesce destination |
 | `_route_label_map` | `dict[tuple[NodeID, SinkName], str]` | (gate, sink_name) → route_label |
-| `_route_resolution_map` | `dict[tuple[NodeID, str], str]` | (gate, label) → "continue" or sink_name |
-| `_coalesce_gate_index` | `dict[CoalesceName, int]` | Coalesce name → producing gate pipeline index |
+| `_route_resolution_map` | `dict[tuple[NodeID, str], RouteDestination]` | (gate, label) → resolved destination |
 
 ---
 
@@ -323,9 +323,9 @@ Both must pass before any rows flow.
 | Check | Enforces | Error |
 |-------|----------|-------|
 | **Acyclicity** | No cycles in graph (it's a DAG) | `GraphValidationError` |
-| **Single source** | Exactly one node with `node_type="source"` | `GraphValidationError` |
+| **Sources exist** | At least one node with `node_type="source"` | `GraphValidationError` |
 | **Sinks exist** | At least one sink node | `GraphValidationError` |
-| **Reachability** | All nodes reachable from source (no orphans) | `GraphValidationError` |
+| **Reachability** | All nodes reachable from at least one source (no orphans) | `GraphValidationError` |
 | **Unique edge labels** | No duplicate outgoing labels from same node | `GraphValidationError` |
 
 ### Schema Compatibility Validation (`validate_edge_compatibility()`)
@@ -351,7 +351,7 @@ Edge: transform_enrich → gate_quality_check
 **Pass-through schema resolution:**
 - **Gates**: Inherit upstream schema (they don't declare their own output)
 - **Coalesces**: Effective schema depends on merge strategy:
-  - `union`: Intersection of all branch schemas
+  - `union`: Union of guaranteed fields with `require_all`, intersection for partial merges
   - `nested`: New schema with branch names as keys
   - `select`: Selected branch's schema
 
@@ -361,16 +361,26 @@ Beyond type compatibility, the DAG validates that upstream nodes provide the fie
 
 ```yaml
 # Source guarantees these fields
-source:
-  plugin: csv
-  options:
-    schema:
-      guaranteed_fields: [customer_id, amount]
+sources:
+  orders:
+    plugin: csv
+    on_success: validated
+    options:
+      path: orders.csv
+      on_validation_failure: discard
+      schema:
+        mode: observed
+        guaranteed_fields: [customer_id, amount]
 
 # Transform requires these fields
 transforms:
-  - plugin: llm_classifier
+  - name: forward_orders
+    plugin: passthrough
+    input: validated
+    on_success: output
+    on_error: discard
     options:
+      schema: {mode: observed}
       required_input_fields: [customer_id, amount]
 ```
 
@@ -385,7 +395,9 @@ After schema validation, `from_plugin_instances()` calls `warn_divert_coalesce_i
 These produce `GraphValidationWarning` objects (non-fatal) with code `DIVERT_COALESCE_REQUIRE_ALL`. The warnings are logged via structlog and returned to the caller.
 
 ```python
-@dataclass(frozen=True)
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
 class GraphValidationWarning:
     code: str                  # e.g., "DIVERT_COALESCE_REQUIRE_ALL"
     message: str               # Human-readable description
@@ -405,10 +417,14 @@ Both barrier kinds contribute to a single `set_validation_warnings()` call, whic
 ### Schema Modes
 
 ```python
-@dataclass(frozen=True)
+from dataclasses import dataclass
+from typing import Literal
+from elspeth.contracts.schema import AuthoredFieldDefinition
+
+@dataclass(frozen=True, slots=True)
 class SchemaConfig:
     mode: Literal["fixed", "flexible", "observed"]
-    fields: tuple[FieldDefinition, ...] | None
+    fields: tuple[AuthoredFieldDefinition, ...] | None = None
     guaranteed_fields: tuple[str, ...] | None = None
     required_fields: tuple[str, ...] | None = None
     audit_fields: tuple[str, ...] | None = None       # Output fields NOT in the stability contract
@@ -424,24 +440,15 @@ class SchemaConfig:
 
 ## Topological Ordering
 
-The engine processes nodes in topological order — a linearization of the DAG where every node appears after all its predecessors.
-
-```python
-def topological_order(self) -> list[str]:
-    try:
-        return list(nx.topological_sort(self._graph))
-    except nx.NetworkXUnfeasible as e:
-        raise GraphValidationError(f"Cannot sort graph: {e}") from e
-```
+`graph.topological_order()` returns a linearisation of the DAG where every node appears after all its predecessors.
 
 **Properties of topological order:**
-- Source always first
-- Sinks always last
-- Transforms appear in pipeline sequence
+- Sources precede their own descendants.
+- Sinks follow their own ancestors.
 - Parallel branches (fork paths) may interleave, but each path's internal order is preserved
 - Coalesce appears after all its incoming branches
 
-**Why NetworkX?** The DAG uses `networkx.MultiDiGraph` for graph operations. ELSPETH delegates cycle detection, topological sort, and reachability to NetworkX rather than reimplementing these algorithms — where a proven library already solves a well-defined problem, ELSPETH takes the dependency instead of hand-rolling the algorithm. The choice is recorded in ARCHITECTURE.md §Implicit Architectural Decisions.
+**Why NetworkX?** The DAG uses `networkx.MultiDiGraph` for graph operations. ELSPETH delegates cycle detection, topological sort, and reachability to NetworkX rather than reimplementing these algorithms — where a proven library already solves a well-defined problem, ELSPETH takes the dependency instead of hand-rolling the algorithm.
 
 ---
 
@@ -452,72 +459,34 @@ The `RowProcessor` traverses the DAG using a **work queue** model.
 ### Work Queue
 
 ```python
-@dataclass(frozen=True, slots=True)
-class TokenInfo:
-    row_id: str                                  # Stable source row identity
-    token_id: str                                # Instance of row in a specific DAG path
-    row_data: PipelineRow                        # Row data (NOT dict — uses PipelineRow)
-    branch_name: str | None = None               # Which fork path this token is on
-    fork_group_id: str | None = None             # Groups children from a fork operation
-    join_group_id: str | None = None             # Groups tokens merged in a coalesce
-    expand_group_id: str | None = None           # Groups children from a deaggregation expand
+from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.identity import LineageFrame, TokenInfo
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
+
+# Branch, fork and expansion IDs are derived from lineage_path.
+schema = SchemaConfig.from_dict({"mode": "fixed", "fields": ["value: int"]})
+row = PipelineRow({"value": 1}, create_contract_from_config(schema))
+frames = (LineageFrame(FrameKind.FORK, "group-1", "left"),)
+token = TokenInfo(row_id="row-1", token_id="token-2", row_data=row, lineage_path=frames)
 ```
 
 Use `token.with_updated_data(new_data)` to create a new `TokenInfo` with updated `row_data` while preserving all lineage fields.
 
-```python
-@dataclass
-class _WorkItem:
-    token: TokenInfo
-    start_step: int                      # Which step in transforms to start from
-    coalesce_at_step: int | None = None  # Optional coalesce interception point
-    coalesce_name: CoalesceName | None = None
-```
+`WorkItem` in `engine/work_items.py` carries a token, its current node ID,
+optional barrier destinations, success sink, join group and publication flag.
 
 ### Traversal Algorithm
 
 ```
-Source yields row
-    │
-    ▼
-Create initial TokenInfo (row_id, token_id, row_data, ...)
-    │
-    ▼
-Push _WorkItem(token, start_step=0) to work queue
-    │
-    ▼
-While work queue is not empty:
-    │
-    ├── Pop next _WorkItem
-    │
-    ├── For step_index in range(start_step, len(transforms)):
-    │   │
-    │   ├── Is this step an aggregation node?
-    │   │   YES → AggregationExecutor.accept()
-    │   │         If held (buffering): break inner loop
-    │   │         If flushed: handle output tokens
-    │   │
-    │   ├── Is this step a coalesce interception point?
-    │   │   YES → CoalesceExecutor.accept()
-    │   │         If held (waiting): break inner loop
-    │   │         If merged: continue with merged token
-    │   │
-    │   ├── Is this step a config gate?
-    │   │   YES → GateExecutor.execute_config_gate()
-    │   │         │
-    │   │         ├── CONTINUE → continue to next step
-    │   │         ├── ROUTE → record sink_name, break inner loop
-    │   │         └── FORK → push child _WorkItems, break inner loop
-    │   │
-    │   └── Is this step a transform?
-    │       YES → TransformExecutor.execute_transform()
-    │             Update token with result
-    │
-    ├── If sink_name is set:
-    │   └── SinkExecutor.execute_sink(token, sink_name)
-    │
-    └── If no routing (fell through transforms):
-        └── Route to sink specified by source or terminal transform's on_success option
+Admit the source row and enqueue its initial token.
+Claim ready work from the scheduler journal.
+    Transform → process the row and follow its configured connection.
+    Gate → route, discard or fork.
+    Barrier → block the member for leader intake and release.
+    Sink → hand off pending work to SinkExecutor.write().
+Repeat until the journal drains.
 
 Progress guard: every MAX_WORK_QUEUE_ITERATIONS = 100,000 iterations the
 remaining work in the journal must have gone down
@@ -525,41 +494,13 @@ remaining work in the journal must have gone down
 
 ### Fork Handling in the Work Queue
 
-When a gate forks, the engine pushes one `_WorkItem` per child token:
-
-```
-Gate at step S returns FORK_TO_PATHS(["path_a", "path_b"])
-    │
-    ├── Create child tokens (T2 for path_a, T3 for path_b)
-    │
-    ├── For each child, look up coalesce destination and branch routing:
-    │   If identity branch (no transforms) → start_node = coalesce_node (skip to merge)
-    │   If transform branch → start_node = first transform in branch chain
-    │   If no coalesce mapping → start_node = next pipeline node (continue normally)
-    │
-    ├── Push _WorkItem(T2, start_node=first_node_a, coalesce_node=coalesce_node, coalesce_name=...)
-    └── Push _WorkItem(T3, start_node=first_node_b, coalesce_node=coalesce_node, coalesce_name=...)
-```
+A fork creates one child per branch. The branch mapping determines each child's first node or sink.
 
 > **Per-branch transforms (ARCH-15):** Fork branches can have intermediate transforms before reaching coalesce. When `CoalesceSettings.branches` uses dict format (`{branch_name: input_connection}`), the branch routes through the transform chain whose output matches the input connection. Identity branches (`branches: [a, b]`, normalized to `{a: a, b: b}`) skip directly to the coalesce node. See `ExecutionGraph.get_branch_first_nodes()` for the routing lookup.
 
 ### Coalesce Handling in the Work Queue
 
-When a token reaches its `coalesce_at_step`:
-
-```
-_WorkItem has coalesce_at_step == current_step
-    │
-    ▼
-CoalesceExecutor.accept(token, coalesce_name)
-    │
-    ├── held=True → break (token is waiting for siblings)
-    │
-    └── held=False, merged_token returned
-        │
-        ├── Push _WorkItem(merged_token, start_step=coalesce_step+1)
-        └── Merged token continues through remaining pipeline
-```
+The leader calls `CoalesceExecutor.accept(token, coalesce_name, coordination_token=leader)` for an arriving member. A held token waits for siblings. A successful merge releases a new token at the configured destination.
 
 ---
 
@@ -570,18 +511,21 @@ DIVERT edges handle rows that fail validation or processing without crashing the
 ### Source Validation Failures
 
 ```yaml
-source:
-  plugin: csv
-  options:
-    on_validation_failure: quarantine_sink   # Required
+sources:
+  orders:
+    plugin: csv
+    on_success: validated
+    options:
+      path: orders.csv
+      schema: {mode: fixed, fields: ["amount: float"]}
+      on_validation_failure: quarantine_sink
 ```
 
 When a source row fails schema validation:
-1. Source yields `SourceRow.quarantined(row, error, destination)`
-2. Engine creates quarantine token
-3. Token routed via DIVERT edge to `quarantine_sink`
-4. `QuarantineEvent` recorded in audit trail
-5. Pipeline continues with remaining rows
+1. The source records the rejection in `validation_errors`.
+2. For a named destination it yields `SourceRow.quarantined(row, error, destination, source_row_index=index)`.
+3. The engine routes the quarantine token via the DIVERT edge.
+4. Processing continues with the remaining rows.
 
 ### Config-Gate Expression Errors
 
@@ -648,6 +592,9 @@ aggregations:
     input: amounts
     on_success: stats_out
     on_error: quarantine           # Required: a sink name or "discard"
+    options:
+      schema: {mode: observed}
+      value_field: amount
 ```
 
 When a batch transform returns `TransformResult.error(...)` at a flush (any
@@ -733,7 +680,7 @@ The `ExecutionGraph` class provides these methods for querying the graph:
 
 | Method | Returns | Purpose |
 |--------|---------|---------|
-| `get_source()` | `NodeID` | Get the single source node (raises `GraphValidationError` if not exactly one) |
+| `get_sources()` | `list[NodeID]` | Get all source nodes |
 | `get_sinks()` | `list[NodeID]` | Get all sink nodes |
 | `get_node_info(node_id)` | `NodeInfo` | Get metadata for any node |
 | `get_nodes()` | `list[NodeInfo]` | Get all nodes |
@@ -760,25 +707,24 @@ All map accessors return copies to prevent external mutation of graph state.
 | `get_aggregation_id_map()` | `dict[AggregationName, NodeID]` | Aggregation name → node ID |
 | `get_coalesce_id_map()` | `dict[CoalesceName, NodeID]` | Coalesce name → node ID |
 | `get_branch_to_coalesce_map()` | `dict[BranchName, CoalesceName]` | Fork branch → coalesce destination |
-| `get_coalesce_gate_index()` | `dict[CoalesceName, int]` | Coalesce → producing gate pipeline index |
 
 ### Routing Queries
 
 | Method | Returns | Purpose |
 |--------|---------|---------|
-| `get_route_label(gate_id, sink_name)` | `str` | Edge label for gate→sink routing |
+| `get_route_label(from_node_id, sink_name)` | `str` | Edge label for gate→sink routing |
 | `get_route_resolution_map()` | `dict` | All (gate, label) → destination mappings |
 
 ### Graph Operations
 
 | Method | Returns | Purpose |
 |--------|---------|---------|
-| `topological_order()` | `list[str]` | Nodes in execution order |
+| `topological_order()` | `list[str]` | Nodes in topological order |
 | `is_acyclic()` | `bool` | DAG validity check |
 | `validate()` | `None` | Structural validation (raises `GraphValidationError`) |
 | `validate_edge_compatibility()` | `None` | Schema + contract validation (raises `ValueError`) |
 | `warn_divert_coalesce_interactions(...)` | `list[GraphValidationWarning]` | Non-fatal DIVERT + coalesce interaction checks |
-| `get_nx_graph()` | `MultiDiGraph` | Access underlying NetworkX graph |
+| `get_nx_graph()` | `MultiDiGraph` | Get a frozen copy of the NetworkX graph |
 
 ---
 
@@ -790,7 +736,7 @@ A simple pipeline with no gates, forks, or coalesces compiles to a degenerate DA
 source → transform_0 → transform_1 → sink_output
 ```
 
-All edges are `MOVE` mode with `"continue"` labels. This is the common case and benefits from the same validation, deterministic IDs, and audit trail as complex DAGs.
+All edges here use `MOVE`. The processing edges use `"continue"` and the last transform reaches the sink via `"on_success"`. This is the common case and benefits from the same validation, deterministic IDs, and audit trail as complex DAGs.
 
 ---
 
@@ -801,10 +747,14 @@ All edges are `MOVE` mode with `"continue"` labels. This is the common case and 
 **Queries touching `node_states` must use `node_states.run_id` directly:**
 
 ```python
+from sqlalchemy import select
+from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table
+
+run_id = "example"
 # WRONG — Ambiguous join when node_id is reused across runs
 query = (
     select(calls_table)
-    .join(node_states_table, ...)
+    .join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id)
     .join(nodes_table, node_states_table.c.node_id == nodes_table.c.node_id)  # BUG!
     .where(nodes_table.c.run_id == run_id)
 )
@@ -812,7 +762,7 @@ query = (
 # CORRECT — Use denormalized run_id on node_states
 query = (
     select(calls_table)
-    .join(node_states_table, ...)
+    .join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id)
     .where(node_states_table.c.run_id == run_id)  # Direct filter
 )
 ```
@@ -825,13 +775,13 @@ The `node_states` table has a denormalized `run_id` column (schema comment: "Add
 
 1. **Determinism** — Node IDs are deterministic hashes of config (RFC 8785 + SHA-256). Same config → same graph.
 2. **Acyclicity** — The graph never contains cycles (enforced at validation).
-3. **Reachability** — All nodes are reachable from the source (no orphan nodes).
-4. **Single terminal state** — Each token reaches exactly one terminal outcome.
+3. **Reachability** — All nodes are reachable from at least one source (no orphan nodes).
+4. **Single terminal state** — In a completed run each token reaches exactly one terminal outcome.
 5. **Unique edge labels** — From the same node, no duplicate outgoing labels.
 6. **Declared or locked schemas** — A source's contract is inferred and locked on its first valid row and every later row is validated against it. A transform's output contract is DECLARED before the first row (operator type > plugin type > `any`, nullable) and enforced on every emitted value; its field set may evolve, its types never do. Where several producers' rows meet — the sink batch contract and display headers — the contract is an order-independent description (the J1 join: a field typed differently by two producers is `object`). See [ADR-050](../architecture/adr/050-transform-outputs-declare-sources-infer-and-lock.md).
-7. **Atomic fork/coalesce** — Parent outcome recorded atomically with children.
-8. **Audit completeness** — Every routing decision is traceable to an edge in the graph.
-9. **No silent drops** — Every row that enters the pipeline reaches a terminal state.
+7. **Fork/coalesce** — A fork records its parent outcome with the children. Coalesce materialises the merged token before completing the parents together.
+8. **Audit completeness** — Routing to a node follows a graph edge. Virtual discard uses outcome evidence.
+9. **No silent drops** — Undecided tokens in a non-resumable failed or interrupted run are recorded as `abandoned`.
 10. **DIVERT edges are structural** — Error routing paths exist at construction time, not discovered at runtime.
 
 ---

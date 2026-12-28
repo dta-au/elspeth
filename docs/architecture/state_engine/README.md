@@ -6,14 +6,16 @@ current verdict, and historical assessments.
 
 ## Current verdict
 
-| Field | Current value |
+The verdict applies to the August baseline. The [current v3 catalog](proof-catalog/README.md) has 7,290 required executable cells.
+
+| Field | Assessed value |
 | --- | --- |
 | Assessment | [2026-08-15 05:37 AEST](assessments/2026-08-15-0537/README.md) |
 | Code baseline | `codex/state-engine-v3-assessment` at `2b4b04a8a852a839b7b395b0bcdfceb95676606b` |
 | Catalog | `elspeth-state-engine-v3`, catalog schema 2, assessment schema 3, 73 legs, 7,010 required executable cells, per-cell applicability |
 | Landscape schema epoch | 32 at the frozen baseline (SQLite); epoch is not pinned by the catalog |
 | Verdict | **Not complete** |
-| Current observations | 745 reporter-bound nodes across the three local SQLite WAL lanes all pass (712 single-process, 30 same-host follower, 3 web-hosted CLI follower); 489 exact cells are promoted with per-cell node attribution (417 pass, 72 partial after independent evidence review) |
+| Baseline observations | 745 reporter-bound nodes across the three local SQLite WAL lanes all pass (712 single-process, 30 same-host follower, 3 web-hosted CLI follower); 489 exact cells are promoted with per-cell node attribution (417 pass, 72 partial after independent evidence review) |
 | Primary gaps | PostgreSQL 16 AWS composition lane and all 38 protected live provider lanes unexecuted (`elspeth-82592e3aa1`); local cells whose dimensions carry no mapped assertion, including 38 provider-backed PB-09 cases without local internal-composition evidence (`elspeth-efb47cb5fd`) |
 
 This is the first full v3 assessment. It inherits nothing: every promoted cell
@@ -33,7 +35,7 @@ contracts and execution inputs; a dated assessment records evidence at one
 baseline, not a portable execution permit or runtime contract identity.
 
 Do not reuse historical denominators. The v1 68-leg result and the v2 73-leg
-2,040-cell result answer different contracts than v3's 7,010 executable cells.
+2,040-cell result answer different contracts than the first v3 assessment's 7,010 executable cells.
 
 ## Authority and precedence
 
@@ -57,7 +59,7 @@ No other document is canonical for current state-engine status. The deprecated
 
 - [Architecture](architecture.md) — token scheduler, sink-effect, barrier,
   fencing, read-model, and transaction-boundary model.
-- [Proof matrix](proof-matrix.md) — human-readable current result and open proof
+- [Proof matrix](proof-matrix.md) — human-readable August result and open proof
   themes. The JSON catalog and dated manifest remain the machine authorities.
 - [Completeness criteria](completeness-criteria.md) — status vocabulary,
   dimensions, hard gates, and completion tiers.

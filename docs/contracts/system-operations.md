@@ -1,7 +1,7 @@
 # ELSPETH System Operations Contract
 
 > **Status:** FINAL (v1.3)
-> **Last Updated:** 2026-08-03
+> **Last Updated:** 2026-12-28
 > **Authority:** This document is the master reference for all engine-level system operations.
 > **Companion:** [Plugin Protocol Contract](plugin-protocol.md) covers Source, Transform, and Sink plugins.
 
@@ -44,38 +44,33 @@ Before describing individual operations, these are the foundational routing type
 ### RoutingKind
 
 ```python
+from enum import StrEnum
+
 class RoutingKind(StrEnum):
     CONTINUE = "continue"           # Continue to next node in pipeline
-    ROUTE = "route"                 # Route to labeled destination (sink)
+    ROUTE = "route"                 # Route to a named connection or sink
     FORK_TO_PATHS = "fork_to_paths" # Fork to multiple parallel paths
 ```
 
 ### RoutingMode
 
 ```python
+from enum import StrEnum
+
 class RoutingMode(StrEnum):
     MOVE = "move"      # Token exits current path, goes to destination only
-    COPY = "copy"      # Token clones to destination AND continues (fork only)
-    DIVERT = "divert"  # Source quarantine or transform/config-gate/aggregation on_error (structural)
+    COPY = "copy"      # A child token follows each fork branch
+    DIVERT = "divert"  # Quarantine, on_error or failsink edge
 ```
 
 ### RoutingAction
 
 ```python
-@dataclass(frozen=True)
-class RoutingAction:
-    kind: RoutingKind
-    destinations: tuple[str, ...]   # Sink names or branch names
-    mode: RoutingMode
-    reason: RoutingReason | None = None
+from elspeth.contracts.routing import RoutingAction
 
-    # Factory methods:
-    @classmethod
-    def continue_(cls, *, reason=None) -> RoutingAction
-    @classmethod
-    def route(cls, label: str, *, mode=RoutingMode.MOVE, reason=None) -> RoutingAction
-    @classmethod
-    def fork_to_paths(cls, paths: list[str], *, reason=None) -> RoutingAction
+RoutingAction.continue_()
+RoutingAction.route("qualified")
+RoutingAction.fork_to_paths(["left", "right"])
 ```
 
 **Invariants** (enforced by `__post_init__`):
@@ -84,13 +79,16 @@ class RoutingAction:
 |------|-------------|------|------------|
 | `CONTINUE` | Empty | `MOVE` (COPY forbidden) | No destination needed |
 | `ROUTE` | Exactly one | `MOVE` or `DIVERT` (COPY forbidden) | Use `fork_to_paths` for multi-destination |
-| `FORK_TO_PATHS` | One or more | `COPY` only | Path names must be unique, list must not be empty |
+| `FORK_TO_PATHS` | One or more | `COPY` only | Non-empty. The factory also requires unique names |
 
 ### RoutingReason (Audit Metadata)
 
-Every routing decision carries a structured reason for the audit trail:
+A routing decision can carry a structured reason for the audit trail:
 
 ```python
+from typing import NotRequired, TypedDict
+from elspeth.contracts.errors import QuarantineSubstitutionRecord
+
 # Config gate
 class ConfigGateReason(TypedDict):
     condition: str      # The expression evaluated
@@ -109,6 +107,7 @@ class TransformErrorReason(TypedDict):
 # Source quarantine routing
 class SourceQuarantineReason(TypedDict):
     quarantine_error: str   # Description of the validation failure
+    substitutions: NotRequired[list[QuarantineSubstitutionRecord]]
 
 class SinkDiversionReason(TypedDict):
     diversion_reason: str   # Why the sink diverted the row
@@ -196,7 +195,7 @@ Result conversion:
 Route resolution:
     Look up label in gate.routes
     → unknown label: on_error
-    → "continue": token continues to next node
+    → connection name: token goes to the connected node
     → "fork": create child tokens (see Fork section)
     → "discard": token stops with audited gate_discarded terminal outcome
     → sink_name: token routed to sink
@@ -223,6 +222,8 @@ Condition failed or result has no route:
 | Literals | strings, numbers, booleans, `None` | Immutable values |
 | Collections | `[1, 2, 3]`, `{'a': 1}`, `(1, 2)`, `{1, 2}` | Lists, dicts, tuples, sets for membership checks |
 
+Permitted built-ins are `len`, `abs`, `lower`, `upper`, `strip`, `casefold`, `starts_with`, `word_count` and `decimal_within`.
+
 **Forbidden constructs (rejected at parse time):**
 
 | Construct | Why Forbidden |
@@ -233,8 +234,8 @@ Condition failed or result has no route:
 | `await`, `yield` | Control flow hijacking |
 | F-strings with expressions | Arbitrary code execution |
 | Attribute access (except `row.get`) | Object traversal |
-| Names other than `row`, `True`, `False`, `None` | Scope escape |
-| Function calls (except `row.get()`) | Arbitrary execution |
+| Names outside `row`, literals and permitted calls | Scope escape |
+| Function calls except `row.get()` and permitted built-ins | Arbitrary execution |
 | Imports | Module system access |
 | Starred expressions (`*x`, `**x`) | Unpacking abuse |
 | Slice syntax (`[1:3]`) | Index manipulation |
@@ -271,7 +272,7 @@ remains `(success, gate_discarded)`.
 |--------|----------|
 | `node_states` | `state_id`, `token_id`, `node_id`, `status` (`COMPLETED` or handled-error `FAILED`), input/output evidence, duration, and structured error when failed |
 | `routing_events` | `state_id`, `run_id`, `edge_id`, `mode` (`MOVE`, `COPY`, or named-error `DIVERT`), structured reason; error-policy discard reaches no edge and records no routing event |
-| Row modifications | If gate modified the row: `input_hash ≠ output_hash`, delta traceable |
+| Row modifications | A gate passes the row through unchanged |
 
 ---
 
@@ -297,14 +298,7 @@ gates:
       - summary_path
     on_error: discard
 
-# Parallel paths defined separately
-paths:
-  sentiment_path:
-    - transform: sentiment_analyzer
-  entity_path:
-    - transform: entity_extractor
-  summary_path:
-    - transform: summarizer
+# Use these branch names as inputs or as identity branches in coalesce.
 ```
 
 ### Fork Execution Contract
@@ -313,20 +307,21 @@ paths:
 Gate returns RoutingAction.fork_to_paths(["path_a", "path_b"])
     │
     ▼
-GateExecutor creates fork_row (PipelineRow with contract)
+GateExecutor dispatches the fork with the input row
     │
     ▼
-TokenManager.fork_token(parent_token, branches, step_in_pipeline, run_id, row_data=None)
+TokenManager.fork_token(parent_token, branches, node_id, row_data,
+                        member_token=member_token, work_item=work_item)
     │
-    ├── LandscapeRecorder.fork_token()  ← ATOMIC OPERATION
+    ├── DataFlowRepository.fork_token()  ← ATOMIC OPERATION
     │   ├── Creates all child token records in audit DB
-    │   ├── Records parent token outcome: FORKED
+    │   ├── Records parent token outcome/path: transient, fork_parent
     │   └── Returns children with fork_group_id
     │
     ├── For each child:
     │   ├── copy.deepcopy(row_data)  ← CRITICAL: prevents sibling mutation
-    │   ├── Set branch_name from child.branch_name
-    │   └── Set fork_group_id from recorder result
+    │   ├── Read branch_name from the fork frame
+    │   └── Read fork_group_id from the same frame
     │
     └── Returns (child_infos: list[TokenInfo], fork_group_id: str)
 ```
@@ -337,7 +332,7 @@ TokenManager.fork_token(parent_token, branches, step_in_pipeline, run_id, row_da
 Parent Token (T1)
     │ row_id: R1
     │ token_id: T1
-    │ outcome: FORKED (terminal)
+    │ outcome/path: transient, fork_parent (terminal)
     │
     ├──► Child Token (T2)
     │    row_id: R1              ← Same source row
@@ -360,19 +355,19 @@ Parent Token (T1)
 
 ### Fork Invariants
 
-1. **Atomicity** — Child token creation and parent `FORKED` outcome are recorded in a single database operation. No partial forks.
+1. **Atomicity** — Child token creation and parent `(transient, fork_parent)` outcome are recorded in a single database operation. No partial forks.
 2. **Deep copy** — Each child gets an independent `deepcopy` of the row data. Without this, mutations in one branch (e.g., adding a field) would leak to sibling branches via shared mutable objects.
 3. **Contract preservation** — All children share the same `SchemaContract` reference (contracts are immutable frozen dataclasses, safe to share).
-4. **Parent is terminal** — The parent token reaches `FORKED` and never processes further. Only children continue.
-5. **Branch names are unique** — Enforced by `RoutingAction.__post_init__()`.
-6. **All branches must be wired** — If a gate produces a branch name not connected to a coalesce or sink, DAG validation fails at construction time.
+4. **Parent is terminal** — The parent token reaches `(transient, fork_parent)` and never processes further. Only children continue.
+5. **Branch names are unique** — Enforced by `RoutingAction.fork_to_paths()`.
+6. **All branches must be wired** — If a gate produces a branch name without a consumer or sink, DAG validation fails at construction time.
 
 ### Fork Audit Trail
 
 | Record | Contents |
 |--------|----------|
-| `tokens` | One record per child: `token_id`, `row_id`, `fork_group_id` |
-| `token_outcomes` | Parent: `outcome=FORKED`. Children: outcomes determined by their individual journeys |
+| `tokens` | One record per child: `token_id`, `row_id`. The fork group and branch are in `token_lineage_frames` |
+| `token_outcomes` | Parent: `outcome=transient, path=fork_parent`. Children: outcomes determined by their individual journeys |
 | `routing_events` | One per branch: `state_id`, `run_id`, `edge_id`, `mode=COPY` |
 
 ---
@@ -404,7 +399,7 @@ Policies determine **when** to merge.
 | `require_all` | ALL branches arrive | FAIL all pending tokens | FAIL immediately |
 | `quorum` | N branches arrive (`quorum_count`) | FAIL if quorum not met, MERGE if met | FAIL if quorum impossible, MERGE if already met |
 | `best_effort` | All branches accounted for (arrived + lost) | MERGE whatever arrived | MERGE if all accounted for |
-| `first` | ANY branch arrives (first one) | N/A (merges immediately) | N/A |
+| `first` | ANY branch arrives (first one) | FAIL if none arrived | FAIL if all lost |
 
 ### Merge Strategies
 
@@ -412,7 +407,7 @@ Strategies determine **how** to combine row data from branches.
 
 #### Union (Default)
 
-Combine all fields from all branches. Last writer wins on collisions.
+Combine all fields from all branches. `union_collision_policy` defaults to `last_wins` and also accepts `first_wins` or `fail`.
 
 ```
 Branch A: {id: 1, sentiment: "positive"}
@@ -445,7 +440,7 @@ Take output from a specific branch only, discard others.
 coalesce:
   - name: primary_result
     branches: [fast_path, slow_path]
-    policy: first
+    policy: require_all
     merge: select
     select_branch: fast_path
 ```
@@ -456,19 +451,19 @@ coalesce:
 Token arrives at coalesce point
     │
     ▼
-CoalesceExecutor.accept(token, coalesce_name, step)
+CoalesceExecutor.accept(token, coalesce_name, coordination_token=leader)
     │
-    ├── Is (coalesce_name, row_id) already completed?
+    ├── Is (coalesce_name, fork_group_id) already completed?
     │   YES → Record late arrival failure, return
     │   NO  → Continue
     │
-    ├── Create or retrieve _PendingCoalesce for (coalesce_name, row_id)
+    ├── Create or retrieve _PendingCoalesce for (coalesce_name, fork_group_id)
     │
     ├── Validate branch_name is in expected branches
     │
     ├── Record token arrival and begin_node_state(PENDING)
     │
-    ├── Evaluate merge condition via _should_merge(policy, pending)
+    ├── Evaluate merge condition via _should_merge(settings, pending)
     │   │
     │   ├── require_all:  arrived_count == expected_count
     │   ├── first:        arrived_count >= 1
@@ -487,7 +482,8 @@ CoalesceExecutor.accept(token, coalesce_name, step)
         │   │           (policy-aware: collision policy + require-all semantics)
         │   ├── nested: new contract with branch keys as object fields
         │   └── select: use selected branch's contract directly
-        ├── TokenManager.coalesce_tokens(parents, merged_data)
+        ├── TokenManager.coalesce_tokens(parents, merged_data, node_id,
+        │                             parent_completions, coordination_token=leader)
         ├── Record COALESCED outcome for all consumed tokens
         ├── Complete all pending node_states with COMPLETED
         ├── Mark key as completed (for late arrival detection)
@@ -496,34 +492,20 @@ CoalesceExecutor.accept(token, coalesce_name, step)
 
 ### Internal Data Structures
 
-```python
-@dataclass
-class CoalesceOutcome:
-    held: bool                                  # True if waiting for more branches
-    merged_token: TokenInfo | None = None       # The merged result
-    consumed_tokens: list[TokenInfo]             # Tokens that were consumed
-    coalesce_metadata: dict[str, Any] | None     # Audit info (policy, timing)
-    failure_reason: str | None = None            # If merge failed
-    coalesce_name: str | None = None
-    outcomes_recorded: bool = False              # Whether COALESCED outcomes already written
-
-@dataclass
-class _PendingCoalesce:
-    arrived: dict[str, TokenInfo]               # branch_name → token
-    arrival_times: dict[str, float]             # branch_name → monotonic time
-    first_arrival: float                        # For timeout calculation
-    pending_state_ids: dict[str, str]           # branch_name → state_id
-    lost_branches: dict[str, str]               # branch_name → reason
-```
+`CoalesceOutcome` carries `held`, `merged_token`, a tuple of `consumed_tokens`,
+`coalesce_metadata`, `failure_reason`, `coalesce_name`, `late_arrival`,
+`join_group_id`, `first_failure_evidence` and `failed_group_id`.
+`_PendingCoalesce` holds `branches` (branch name to `_BranchEntry`),
+`first_arrival` and `lost_branches`.
 
 ### Timeout Handling
 
 Timeouts are checked at specific points during processing (not via background timers):
 
 ```
-check_timeouts(coalesce_name)
+check_timeouts(coalesce_name, coordination_token=leader)
     │
-    ├── For each pending (coalesce_name, row_id):
+    ├── For each pending (coalesce_name, fork_group_id):
     │   elapsed = now - first_arrival
     │   if elapsed >= timeout_seconds:
     │       process timeout per policy
@@ -548,17 +530,17 @@ A token arriving after its coalesce group has already merged:
 ```
 Token T5 (branch: entity_path) arrives at coalesce
     │
-    ├── Check: Is (merge_results, R1) in _completed_keys?
+    ├── Check: Is (merge_results, FG1) in _completed_keys?
     │   YES → This is a late arrival
     │
     ├── Record failure in audit trail:
     │   failure_reason = "late_arrival_after_merge"
     │
     └── Return CoalesceOutcome with failure_reason
-        (token reaches FAILED terminal state)
+        (failed node state)
 ```
 
-**Memory management:** `_completed_keys` is a FIFO-bounded `OrderedDict` capped at 10,000 entries. After eviction, a late arrival for an ancient row_id creates a new pending entry rather than being detected as late. This is a deliberate trade-off: bounded memory vs perfect late-arrival detection for very old rows.
+**Memory management:** `_completed_keys` is a FIFO-bounded `OrderedDict` with a default limit of 10,000 entries. On a miss the executor checks Landscape for the completed fork group.
 
 ### Branch Loss Notification
 
@@ -568,11 +550,12 @@ When an upstream error routes a token to an error sink instead of the coalesce, 
 def notify_branch_lost(
     self,
     coalesce_name: str,
-    row_id: str,
+    fork_group_id: str,
     lost_branch: str,
     reason: str,
-    step_in_pipeline: int,
-) -> CoalesceOutcome | None
+    *,
+    coordination_token: CoordinationToken,
+) -> CoalesceOutcome | None: ...
 ```
 
 **Policy-specific consequences of branch loss:**
@@ -582,7 +565,7 @@ def notify_branch_lost(
 | `require_all` | Immediate failure — cannot satisfy "all" |
 | `quorum` | Fail if quorum now impossible (remaining + arrived < threshold). Merge if already met. |
 | `best_effort` | Merge if all branches now accounted for (arrived + lost = expected) |
-| `first` | No action (should already have merged on first arrival) |
+| `first` | Fail if all branches are lost before any arrival |
 
 ### Token Lineage After Coalesce
 
@@ -590,11 +573,11 @@ def notify_branch_lost(
 Child Tokens (arriving from branches)
     │
     ├── T2 (sentiment_path): {sentiment: "positive"}
-    │   outcome: COALESCED
+    │   outcome/path: success, coalesced
     ├── T3 (entity_path): {entities: ["ACME"]}
-    │   outcome: COALESCED
+    │   outcome/path: success, coalesced
     └── T4 (summary_path): {summary: "..."}
-        outcome: COALESCED
+        outcome/path: success, coalesced
     │
     ▼ (coalesce with union strategy)
     │
@@ -609,17 +592,17 @@ Merged Token (T5)
 
 ### Coalesce Invariants
 
-1. **Correlation by row_id** — Tokens from the same source row (same `row_id`) are matched across branches. Different source rows never merge. `row_id` is globally unique within a run (PK on the `rows` table); it carries one source's identity via the `source_node_id` it points to. **Cross-source coalesce is not supported by `row_id` correlation** — two rows emitted by two different sources have different `row_id` values even if their `source_row_index` happens to coincide, so the coalesce barrier never matches them. To combine rows from multiple sources into a shared coalesce-able shape, fan in through a `queue` node first (ADR-025 §Decision 9); the `queue` itself does not produce shared `row_id`s — a downstream fork/aggregation/transform is what creates the joinable token set the coalesce then matches by `row_id`.
-2. **Branch uniqueness** — A branch can only contribute one token per row_id. Duplicate arrivals for the same branch raise an error.
-3. **Consumed tokens are terminal** — All tokens consumed in a merge reach `COALESCED` terminal state.
+1. **Correlation by fork group** — The coalesce name and fork group identify siblings. Separate forks of one source row are distinct groups.
+2. **Branch uniqueness** — Each branch can contribute one token per fork group.
+3. **Consumed tokens are terminal** — All tokens consumed in a merge reach `(success, coalesced)` terminal state.
 4. **Merged token is new** — The merged token gets a fresh `token_id` with `join_group_id` linking back to consumed tokens.
-5. **Schema merge follows mode precedence** — When merging contracts: `FIXED > FLEXIBLE > OBSERVED`. The strictest mode wins.
+5. **Schema merge follows the strategy** — `nested` uses a fixed contract, `select` takes the selected contract and `union` combines field declarations.
 6. **End-of-source flush** — When *all* sources in the run have exhausted, all pending coalesces are flushed per their policy. `best_effort` merges what arrived; `require_all` fails remaining. End-of-source on a single source does not flush — multi-source runs wait for the last source to drain before applying the flush rule.
 
 ### Multi-source coalesce
 
 Coalesce is a same-row token-merging primitive: it joins tokens that share
-a `row_id`. In a multi-source pipeline (ADR-025) every row carries a
+a fork group and `row_id`. In a multi-source pipeline (ADR-025) every row carries a
 durable `source_node_id`, but `row_id` remains globally unique within the
 run — two sources never share a `row_id`. Three operational consequences:
 
@@ -646,15 +629,15 @@ run — two sources never share a `row_id`. Three operational consequences:
 | Record | Contents |
 |--------|----------|
 | `node_states` | One per arriving branch (PENDING until merge, then COMPLETED). One for merged output. |
-| `token_outcomes` | Consumed tokens: `outcome=COALESCED`. Merged token: outcome determined by downstream journey. |
+| `token_outcomes` | Consumed tokens: `outcome=success, path=coalesced`. Merged token: outcome determined by downstream journey. |
 | `routing_events` | Edge from coalesce node to next node (MOVE mode) |
-| Metadata | `policy`, `branches_expected`, `branches_arrived`, `arrival_order`, `wait_duration_ms`, `union_collisions` (if any) |
+| Metadata | `policy`, `expected_branches`, `branches_arrived`, `arrival_order`, `wait_duration_ms`, `union_field_collisions` (if any) |
 
 ---
 
 ## Aggregation (Token Batching)
 
-Aggregation collects multiple tokens until a trigger fires, then processes them as a batch. The engine owns the buffer — transforms simply receive `list[dict]` and return a result.
+Aggregation collects multiple tokens until a trigger fires, then processes them as a batch. The engine owns the buffer — transforms simply receive `list[PipelineRow]` and return a result.
 
 ### Configuration
 
@@ -679,7 +662,7 @@ aggregations:
 
 | Mode | Input → Output | Token Handling | While Buffering | Use Case |
 |------|----------------|----------------|-----------------|----------|
-| `transform` | N → M | New tokens created via `expand_token()` | Input tokens: `CONSUMED_IN_BATCH` (terminal) | Classic aggregation (sum, count, mean) |
+| `transform` | N → M | New tokens created via `expand_token()` | `(NULL, buffered)` (non-terminal) | Classic aggregation (sum, count, mean) |
 | `passthrough` | N → N | Same tokens preserved | Tokens: `BUFFERED` (non-terminal) | Batch enrichment |
 
 ### Trigger Types
@@ -688,7 +671,7 @@ aggregations:
 |---------|------------|-------------------|
 | `count` | N tokens accumulated | First trigger to fire wins |
 | `timeout_seconds` | Duration elapsed since batch start | Checked before each row and during source-idle polling |
-| `condition` | Row matches expression | Immediate flush |
+| `condition` | Batch count or age matches expression | Immediate flush |
 | End-of-source | Source exhausted | Always checked (implicit) |
 
 ### Aggregation Execution Flow
@@ -697,17 +680,15 @@ aggregations:
 Token T1 arrives at aggregation node
     │
     ▼
-AggregationExecutor.accept(token, node_id)
+Leader adopts the blocked journal entry
     │
-    ├── Buffer row_data internally
-    ├── Record batch membership in audit trail
-    ├── Token outcome: CONSUMED_IN_BATCH (transform mode)
-    │                  or BUFFERED (passthrough mode)
+    ├── Record batch membership and (NULL, buffered) for both modes
+    ├── AggregationExecutor.accept_adopted_row buffers the input
     │
     ├── Evaluate triggers:
     │   count >= threshold?     → FLUSH
     │   timeout elapsed?        → FLUSH
-    │   condition matches row?  → FLUSH
+    │   batch condition met?    → FLUSH
     │   source exhausted?       → FLUSH
     │
     ├── No trigger → return (token held)
@@ -715,7 +696,7 @@ AggregationExecutor.accept(token, node_id)
     └── Trigger fires → execute_flush()
         │
         ├── Batch state: draft → executing
-        ├── Retrieve buffered rows as list[dict]
+        ├── Retrieve buffered rows as list[PipelineRow]
         ├── Call transform.process(rows, ctx)
         ├── Returned error → the WHOLE batch fails (see Aggregation Invariants 2):
         │   ONE transaction records the verdict — one transform_errors row per
@@ -726,11 +707,11 @@ AggregationExecutor.accept(token, node_id)
         │
         ├── transform mode:
         │   └── Create new tokens via expand_token()
-        │       (parent linkage to triggering token)
+        │       (contributing inputs reach (transient, batch_consumed))
         │
         └── passthrough mode:
             └── Enriched rows continue with original token IDs
-                (BUFFERED → COMPLETED on flush)
+                (the downstream path decides their outcomes)
 ```
 
 ### Crash Recovery
@@ -774,7 +755,7 @@ rows.
 | `batches` | `batch_id`, `trigger_type`, `aggregation_node_id`, `status` (draft/executing/completed/failed) |
 | `batch_members` | Which tokens belong to which batch (ordinal position) |
 | `node_states` | Transform input/output hashes for the batch call; a failed flush stores the scrubbed batch reason in `error_json` |
-| `token_outcomes` | Input tokens: `CONSUMED_IN_BATCH` or `BUFFERED`. Output tokens: determined by downstream journey. Failed batch: every input token `(failure, on_error_routed, <sink>)` or `(failure, quarantined_at_source)`. |
+| `token_outcomes` | Adopted tokens: `(NULL, buffered)`. Contributing inputs on a non-empty transform flush: `(transient, batch_consumed)`. Output tokens: determined by downstream journey. Failed batch: every input token `(failure, on_error_routed, <sink>)` or `(failure, quarantined_at_source)`. |
 | `routing_events` | Failed batch with a named `on_error` sink: ONE DIVERT event on the flush node_state along `__error_<name>__` |
 | `transform_errors` | Failed batch: one row per input token, destination = `on_error` |
 
@@ -787,20 +768,17 @@ Every token carries identity and lineage metadata that tracks its journey throug
 ### TokenInfo Contract
 
 ```python
-@dataclass(frozen=True, slots=True)
-class TokenInfo:
-    row_id: str                         # Stable source row identity
-    token_id: str                       # Instance of row in specific DAG path
-    row_data: PipelineRow               # Data with schema contract
+from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.identity import LineageFrame, TokenInfo
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
 
-    # Flow control lineage
-    branch_name: str | None = None      # Fork path identifier
-    fork_group_id: str | None = None    # Groups siblings from same fork
-    join_group_id: str | None = None    # Groups tokens merged in coalesce
-    expand_group_id: str | None = None  # Groups children from deaggregation
-
-    def with_updated_data(self, new_data: PipelineRow) -> TokenInfo:
-        """Return new TokenInfo with updated row_data, preserving all lineage."""
+# Branch, fork and expansion IDs are derived from lineage_path.
+schema = SchemaConfig.from_dict({"mode": "fixed", "fields": ["value: int"]})
+row = PipelineRow({"value": 1}, create_contract_from_config(schema))
+frames = (LineageFrame(FrameKind.FORK, "group-1", "left"),)
+token = TokenInfo(row_id="row-1", token_id="token-2", row_data=row, lineage_path=frames)
 ```
 
 ### Identity Semantics
@@ -809,59 +787,32 @@ class TokenInfo:
 |-------|--------------|--------------|---------|
 | `row_id` | Fork, coalesce, aggregation | Never (source row identity) | Correlating tokens from same source row |
 | `token_id` | Transform, gate | Fork (new children), coalesce (new merged), expand (new children) | Unique instance in specific DAG path |
-| `branch_name` | Within a branch | Set at fork, cleared at coalesce | Identifying which branch a token is on |
+| `branch_name` | Within a branch | Derived from the current fork frame | Identifying which branch a token is on |
 | `fork_group_id` | Within a branch | Set at fork | Grouping siblings from same fork |
-| `join_group_id` | After coalesce | Set at coalesce | Linking merged token to consumed tokens |
+| `tokens.join_group_id` | After coalesce | Set at coalesce | Linking merged token to consumed tokens |
 | `expand_group_id` | After expand | Set at expand | Linking expanded children to parent |
 
 ### Terminal States from Flow Operations
 
 | Operation | Parent Token State | Child Token State |
 |-----------|-------------------|-------------------|
-| **Fork** | `FORKED` (terminal) | Determined by downstream journey |
-| **Coalesce** | `COALESCED` (terminal) for consumed tokens | Merged token continues |
-| **Aggregation (transform mode)** | `CONSUMED_IN_BATCH` (terminal) | New tokens via `expand_token()` |
-| **Aggregation (passthrough mode)** | `BUFFERED` (non-terminal) → `COMPLETED` on flush | Same tokens continue |
-| **Deaggregation** | `EXPANDED` (terminal) | New tokens via `expand_token()` |
+| **Fork** | `(transient, fork_parent)` (terminal) | Determined by downstream journey |
+| **Coalesce** | `(success, coalesced)` (terminal) for consumed tokens | Merged token continues |
+| **Aggregation (transform mode)** | `(transient, batch_consumed)` (terminal) | New tokens via `expand_token()` |
+| **Aggregation (passthrough mode)** | `(NULL, buffered)` → continue downstream | Same tokens continue |
+| **Deaggregation** | `(transient, expand_parent)` (terminal) | New tokens via `expand_token()` |
 
 ### Complete Token State Diagram
 
 ```
-                         Source creates token
-                                │
-               ┌────────────────┼──────────────────┐
-               │                │                  │
-               ▼                ▼                  ▼
-        ┌─────────────┐  ┌──────────┐       ┌───────────┐
-        │ QUARANTINED │  │ CREATED  │       │(valid row) │
-        └─────────────┘  │(invalid) │       └─────┬─────┘
-        (source validation └──────────┘             │
-         failure)                    ┌──────────────┼───────────────────┐
-                                     │              │                   │
-                                     ▼              ▼                   ▼
-                                ┌────────┐    ┌──────────┐       ┌───────────┐
-                                │ FORKED │    │ BUFFERED │       │ Processing│
-                                └────┬───┘    └────┬─────┘       └─────┬─────┘
-                                     │             │                   │
-                                (children)    (on flush)    ┌──────────┼──────────┬───────────┐
-                                                   │        │          │          │           │
-                                                   ▼        ▼          ▼          ▼           ▼
-                                             ┌─────────┐ ┌──────┐ ┌────────┐ ┌────────────┐ ┌─────────┐
-                                             │COMPLETED│ │ROUTED│ │ FAILED │ │CONSUMED_IN │ │EXPANDED │
-                                             └─────────┘ └──────┘ └────────┘ │   _BATCH   │ └─────────┘
-                                                                              └────────────┘
-
-                                             ┌──────────┐
-                                             │COALESCED │  ← from coalesce merge (consumed branch tokens)
-                                             └──────────┘
+Source token → processing → decision (success, failure or transient)
+                   ↕
+             (NULL, buffered)
 ```
 
-**Terminal states** (all except BUFFERED): COMPLETED, ROUTED, FORKED, FAILED, QUARANTINED, CONSUMED_IN_BATCH, COALESCED, EXPANDED. Every token reaches exactly one terminal state — no silent drops.
-
-**State origins:**
-- `QUARANTINED` — Source validation failure (not from FAILED)
-- `COALESCED` — Consumed in a coalesce merge (not from FAILED)
-- `EXPANDED` — Parent of a deaggregation 1→N expansion
+A completed run decides each token exactly once. A non-resumable failed
+or interrupted run records `(NULL, abandoned)` for undecided tokens.
+See the [legal outcome and path pairs](token-outcomes/00-token-outcome-contract.md#legal-pairs).
 
 ---
 

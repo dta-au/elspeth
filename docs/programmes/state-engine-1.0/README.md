@@ -1,6 +1,6 @@
 # State engine — completion to 1.0
 
-Six contract-closure cohorts plus the final assessment and the maintained gates.
+Five contract-closure cohorts plus the final assessment and the maintained gates.
 
 One GitHub issue points here. This folder is the detail: the programme's scope as it stood in
 the legacy issue tracker on 2026-09-23, captured before those rows were closed. Tool names have since been generalized;
@@ -35,13 +35,12 @@ The epic is already the flattened form of a cancelled milestone/phase/step tree 
 
 The identifiers below are rows from **legacy issue tracker**, the internal tracker ELSPETH used
 before moving to GitHub Issues. They are opaque local ids: they name nothing outside that
-tracker, and the tracker is being retired.
+tracker, and the tracker has been retired.
 
 They are kept here deliberately, because this folder exists to preserve the provenance of
 work whose tracker rows were closed — the id is the link between a closed row and the
 content that replaced it. They should **not** appear in GitHub issue bodies, where they
-would read as a dangling reference to a system a reader cannot see;
-`docs/github-issues/check_issues.py` blocks them there for that reason.
+would read as a dangling reference to a system a reader cannot see.
 
 ## Scope
 

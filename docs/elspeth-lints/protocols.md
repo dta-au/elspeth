@@ -43,6 +43,11 @@ not implicit.
 - `fingerprint`
 - `severity`
 - `suggestion`
+- `symbol_context`
+- `ast_path`
+- `scope_fingerprint`
+- `file_fingerprint`
+- `scope_depth`
 
 The `canonical_key()` helper returns the exact-match key used by the allowlist
 loader:
@@ -57,7 +62,7 @@ Exact allowlist entries accept both the legacy fields and the protocol fields:
 
 ```yaml
 allow_hits:
-  - key: src/example.py:R1:Class.method:fp=abc123
+  - key: src/example.py:R1:Class:method:fp=abc123
     owner: platform
     reason: existing migrated finding
     safety: reviewed before migration
@@ -76,11 +81,9 @@ The public CLI surface for the foundation tranche is:
 
 ```bash
 elspeth-lints check \
-  --rules R1,R2 \
+  --rules composer.catch_order,composer.exception_channel \
   --format text \
-  --root . \
-  --allowlist-dir config/cicd/example \
-  --files src/example.py
+  --root src/elspeth
 
 elspeth-lints dump-edges --root . --format json --output build/elspeth-lints-edges.json
 ```
@@ -97,13 +100,11 @@ selected incremental rule's path filter is rejected with exit code `2` instead
 of being analyzed out of scope. During a full-root scan, files outside a rule's
 path filter are skipped for that rule.
 
-Exit codes:
+`check` exit codes:
 
-- `0`: no findings, command succeeded.
-- `1`: findings were emitted.
-- `2`: bad rule id, invalid command input, or an output mode intentionally not
-  implemented in the current tranche.
+- `0`: command succeeded with no findings above note level.
+- `1`: at least one warning or error was emitted.
+- `2`: bad rule id or invalid command input.
 
-`dump-edges` is intentionally a no-op in the skeleton package. The command name
-is reserved here so the later import-graph work extends a stable interface
-instead of inventing one.
+`dump-edges` renders the import graph for the selected layers (default `L3`).
+It exits `1` for a missing root directory or a missing required output path.

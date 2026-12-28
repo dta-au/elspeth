@@ -34,9 +34,9 @@ The framework deliberately keeps two axes separate:
   functionally complete, reliable, supportable, observable, secure, and
   usable as a product. Their normative definitions are in the
   [completeness criteria](completeness-criteria.md).
-- **11 executable lifecycle cells** are evaluated for every mandatory
+- **10 executable lifecycle cells** are evaluated for every mandatory
   scenario in the manifest: configuration, build, contracts, runtime, audit,
-  recovery, concurrency, freeform authoring, guided authoring, round trip, and
+  recovery, concurrency, freeform authoring, round trip, and
   scale.
 
 The criteria are a product scorecard; the cells are a scenario evidence
@@ -105,7 +105,7 @@ overrides any average and keeps the overall verdict `not_complete`.
 
 Before publishing a reassessment, verify:
 
-- every manifest scenario has exactly the closed 11-dimension inventory;
+- every manifest scenario has exactly the closed 10-dimension inventory;
 - every `pass` cell has applicable executable evidence;
 - every registered harness case has a matching evidence locator;
 - every non-pass applicable cell has live issue ownership and an observable
