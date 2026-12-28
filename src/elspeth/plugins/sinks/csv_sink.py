@@ -23,7 +23,7 @@ from pydantic import Field, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
-from elspeth.contracts.errors import SinkEffectCapabilityError
+from elspeth.contracts.errors import AuditIntegrityError, SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
@@ -32,6 +32,7 @@ from elspeth.contracts.sink_effects import (
     FALLBACK_ROW_FIELDS,
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    FirstPublicationCapability,
     ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
@@ -92,6 +93,7 @@ from elspeth.plugins.sinks._local_file_effects import (
     local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
+    present_before_first_publication,
     reconcile_local_effect,
     target_was_present,
 )
@@ -130,11 +132,10 @@ _NO_CELL_LIMIT = 2**31 - 1
 
 _FALLBACK_SUFFIX = "__fallback"
 _RESERVED_HEADERS = (
-    "Custom CSV headers cannot end in '__fallback' or equal '__diversion_reason', '__diverted_from' or '__diversion_timestamp'."
+    "Do not rename a field to a header ending in '__fallback' or to '__diversion_reason', '__diverted_from' "
+    "or '__diversion_timestamp'. Mapping a field to its own name is allowed."
 )
-_APPEND_GUIDANCE = (
-    "If a new run cannot distinguish direct from fallback columns on append, specify the direct fields in a fixed schema or use a new file."
-)
+_APPEND_GUIDANCE = "When appending to a file already present, direct rows may use existing fallback columns if the schema permits."
 
 
 def _fallback_headers(display_map: dict[str, str]) -> dict[str, str]:
@@ -338,7 +339,7 @@ class CSVSinkConfig(SinkPathConfig):
         headers = self.headers_mapping
         if headers is not None:
             for field, header in headers.items():
-                if header.endswith(_FALLBACK_SUFFIX) or header in FALLBACK_ROW_FIELDS:
+                if field != header and (header.endswith(_FALLBACK_SUFFIX) or header in FALLBACK_ROW_FIELDS):
                     raise ValueError(f"Change headers[{field!r}]. The header {header!r} is reserved for CSV fallback rows.")
         return self
 
@@ -369,7 +370,7 @@ class CSVSinkConfig(SinkPathConfig):
         return self
 
 
-class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCapability):
+class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCapability, FirstPublicationCapability):
     """Write rows to a CSV file.
 
     Returns ArtifactDescriptor with SHA-256 content hash for audit integrity.
@@ -403,7 +404,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e795b46ae474cfe2"
+    source_file_hash: str | None = "sha256:ae9533a36fa8586d"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -488,6 +489,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     _collision_policy: OutputCollisionPolicy | None
 
     @property
+    def needs_first_publication(self) -> bool:
+        return self._mode == "append"
+
+    @property
     def requires_audit_context(self) -> bool:
         return self._include_audit_context
 
@@ -552,8 +557,13 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     def _validate_header(self, existing: list[str]) -> OutputValidationResult:
         from elspeth.contracts.sink import OutputValidationResult
 
-        if len(set(existing)) != len(existing):
-            return OutputValidationResult.failure(message="CSV header names must be unique", target_fields=existing)
+        seen: set[str] = set()
+        for header in existing:
+            if header and header in seen:
+                return OutputValidationResult.failure(
+                    message=f"CSV header names must be unique. Repeated {header!r}.", target_fields=existing
+                )
+            seen.add(header)
 
         # Dynamic schema = no declared fields to check
         if self._schema_config.is_observed:
@@ -761,7 +771,12 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             audit_fields = tuple(self._audit_context_fields())
             columns = _Columns(audit_fields, audit_fields, frozenset(audit_fields))
         else:
-            columns = self._columns(existing_headers, target_snapshot_members, emitted_members)
+            preexisting = has_baseline
+            if self._mode == "append" and predecessor_declared:
+                if request.first_publication is None:
+                    raise AuditIntegrityError("CSV append is missing the first publication plan")
+                preexisting = present_before_first_publication(request.first_publication, target)
+            columns = self._columns(existing_headers, target_snapshot_members, emitted_members, preexisting=preexisting)
         data_fields = columns.data_fields
         display_fields = columns.display_fields
         widening = len(display_fields) != len(existing_headers)
@@ -907,6 +922,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         existing: Sequence[str],
         snapshot: Sequence[SinkEffectMember],
         emitted: Sequence[SinkEffectMember],
+        *,
+        preexisting: bool,
     ) -> _Columns:
         """Keep physical order separate from the fields a direct row may supply.
 
@@ -917,14 +934,11 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         display_map = get_effective_display_headers(self) or {}
         fallback_map = _fallback_headers(display_map)
         by_header = {header: field for field, header in fallback_map.items()}
-        diversion = {display_name_for(fallback_map, field) for field in FALLBACK_ROW_FIELDS}
-        widened = diversion.issubset(existing)
-        prior_count = len(snapshot) - len(emitted)
-        if existing and not widened:
-            # An ordinary append target already establishes its direct columns.
-            direct_map = {header: field for field, header in display_map.items()}
-            direct = [display_name_for(direct_map, header) for header in existing]
-            labels = list(existing)
+        if preexisting and existing and self._schema_config.mode != "fixed":
+            # This stream did not establish the header. Even an unmapped
+            # column or one empty in every earlier record remains usable.
+            labels = [header for header in existing if header]
+            direct = [display_name_for(by_header, header) for header in labels]
         else:
             # Fallback-only batches need no direct-row permissions. Don't
             # walk an ever longer fallback prefix looking for a direct row.
@@ -932,32 +946,6 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             if any(member.primary_effect_id is None for member in emitted):
                 first = next(member for member in snapshot if member.primary_effect_id is None)
             direct, labels = self._get_field_names_and_display(dict(first.row) if first is not None else {})
-            if widened and self._schema_config.mode != "fixed":
-                declared = {display_name_for(display_map, field.name) for field in self._schema_config.fields or ()}
-                if not prior_count:
-                    # With no history, only declared fields and the three
-                    # diversion fields have a known role.
-                    if set(existing) - diversion - declared:
-                        raise ValueError(
-                            "Existing CSV header cannot tell which columns belong only to fallback rows. "
-                            "Use a fixed schema for the direct columns or choose a new output file."
-                        )
-                    direct, labels = self._get_field_names_and_display({})
-                elif first is not None and first.ordinal >= prior_count:
-                    # A pre-run header can also have been widened by this run.
-                    # Only grow it for the first direct row if this run's
-                    # fallback rows and declared fields account for it all.
-                    accounted = declared.copy()
-                    for index in range(prior_count):
-                        accounted.update(display_name_for(fallback_map, field) for field in snapshot[index].row)
-                    if not accounted.issubset(existing):
-                        raise ValueError("Existing CSV header is missing columns of earlier fallback rows")
-                    if set(existing) != accounted:
-                        # The file already had a direct prefix. Appends only
-                        # grow to the right, so it extends at least this far.
-                        end = max(i for i, header in enumerate(existing) if header not in accounted)
-                        labels = list(existing[: end + 1])
-                        direct = [display_name_for(by_header, header) for header in labels]
 
         # Resolve known keys forwards. A literal x__fallback is a real key,
         # never an instruction to strip a suffix from a header.
@@ -980,11 +968,12 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 known.add(field)
 
         # Existing positions are immutable. Append only genuinely new labels.
-        ordered = {header: display_name_for(by_header, header) for header in existing}
-        ordered.update(fields)
-        if len(set(ordered.values())) != len(ordered):
+        positions = set(existing)
+        ordered = (*existing, *(header for header in fields if header not in positions))
+        keys = tuple(fields[header] if header in fields else display_name_for(by_header, header) for header in ordered)
+        if len(set(keys)) != len(positions | fields.keys()):
             raise ValueError("Existing CSV header maps multiple columns to the same field. Choose a new output file.")
-        return _Columns(tuple(ordered.values()), tuple(ordered), frozenset(direct))
+        return _Columns(keys, ordered, frozenset(direct))
 
     def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.

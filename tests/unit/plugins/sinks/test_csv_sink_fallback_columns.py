@@ -20,6 +20,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectCommitResult,
     SinkEffectInspectionRequest,
     SinkEffectPipelineMembersInput,
+    SinkEffectPlan,
     SinkEffectPrepareRequest,
 )
 from elspeth.plugins.sinks.csv_sink import CSVSink, CSVSinkConfig
@@ -46,6 +47,7 @@ class _File:
         self.options = {"path": str(path), "schema": _OBSERVED, **options}
         self._written: list[Any] = []
         self._last: SinkEffectCommitResult | None = None
+        self._first: SinkEffectPlan | None = None
         self._effects = 0
 
     def plan(self, *rows: Row) -> tuple[CSVSink, Any, tuple[Any, ...]]:
@@ -76,6 +78,7 @@ class _File:
                     members=members, target_snapshot_members=snapshot, target_delivered_member_count=len(snapshot)
                 ),
                 inspection=inspection,
+                first_publication=self._first,
             ),
             _CTX,
         )
@@ -85,6 +88,8 @@ class _File:
         """Publish ``rows`` and return the ordinals the file refused."""
         sink, plan, members = self.plan(*rows)
         self._last = sink.commit_effect(plan, _CTX)
+        if self._first is None:
+            self._first = plan
         self._written += [members[ordinal] for ordinal in self._last.accepted_ordinals]
         return list(self._last.diverted_ordinals)
 
@@ -179,8 +184,29 @@ def test_append_keeps_an_existing_direct_prefix_when_a_fallback_arrives_first(tm
     file = _File(tmp_path / "out.csv", mode="append")
     file.path.write_bytes(b"id,name\n0,\n")
     assert file.write(_fallback(id="1", other="x")) == []
-    assert file.write({"id": "2", "name": "c"}, {"id": "3", "other": "no"}) == [1]
-    assert [row["id"] for row in file.rows()] == ["0", "1", "2"]
+    # This output found a file, so the whole current header stays open.
+    # A field outside that header must still be refused.
+    assert file.write({"id": "2", "name": "c"}, {"id": "3", "other": "yes"}, {"id": "4", "absent": "no"}) == [2]
+    assert [(row["id"], row["name"], row["other"]) for row in file.rows()] == [
+        ("0", "", ""),
+        ("1", "", "x"),
+        ("2", "c", ""),
+        ("3", "", "yes"),
+    ]
+
+
+@pytest.mark.parametrize("fallback_first", [False, True])
+def test_existing_flexible_header_limits_new_fields_in_either_order(tmp_path: Path, fallback_first: bool) -> None:
+    file = _File(tmp_path / "out.csv", mode="append", schema=_FLEXIBLE)
+    file.path.write_text("id,name,__diversion_reason,__diverted_from,__diversion_timestamp\n0,,r,out,t\n")
+    fallback = _fallback(id="1")
+    if fallback_first:
+        assert file.write(fallback) == []
+    assert file.write({"id": "2", "name": "a", "extra": "new"}, {"id": "3", "name": "b"}) == [0]
+    if not fallback_first:
+        assert file.write(fallback) == []
+    assert sorted((row["id"], row["name"]) for row in file.rows()) == [("0", ""), ("1", ""), ("3", "b")]
+    assert "extra" not in file.rows()[0]
 
 
 @pytest.mark.parametrize("mode", ["write", "append"])
@@ -381,20 +407,14 @@ def test_second_write_after_widening_a_marked_file(tmp_path: Path, encoding: str
 
 
 @pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED], ids=["observed", "flexible", "fixed"])
-def test_the_next_run_needs_unambiguous_direct_columns_to_append_to_a_widened_file(tmp_path: Path, schema: dict[str, Any]) -> None:
+def test_the_next_run_appends_direct_rows_to_a_widened_file(tmp_path: Path, schema: dict[str, Any]) -> None:
     path = tmp_path / "out.csv"
     first_run = _File(path, mode="append", schema=schema)
     first_run.write({"id": "1", "name": "a"})
     first_run.write(_fallback(id="2", other="x"))
     before = path.read_bytes()
 
-    if schema != _FIXED:
-        ambiguous = _File(path, mode="append", schema=schema)
-        with pytest.raises(ValueError, match=r"cannot tell.*fallback.*fixed"):
-            ambiguous.write({"id": "3", "name": "c"})
-        assert path.read_bytes() == before
-
-    next_run = _File(path, mode="append", schema=_FIXED)
+    next_run = _File(path, mode="append", schema=schema)
     assert CSVSink(next_run.options).validate_output_target().valid
     assert next_run.write({"id": "3", "name": "c"}) == []
 

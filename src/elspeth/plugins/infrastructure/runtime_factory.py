@@ -27,6 +27,7 @@ from elspeth.engine.orchestrator.preflight import (
     validate_audit_export_sink_type_capability,
     validate_sink_effect_type_capability,
 )
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 
 if TYPE_CHECKING:
     from elspeth.core.config import (
@@ -329,7 +330,12 @@ def instantiate_plugins_from_config(
                     http_post_factory = power_automate_sink.make_http_post_factory()
                     sink = power_automate_sink
             else:
-                sink = sink_cls(dict(sink_config.options))
+                try:
+                    sink = sink_cls(dict(sink_config.options))
+                except PluginConfigError as exc:
+                    if sink_config.plugin != "csv":
+                        raise
+                    raise PluginPlacementError(f"Output {sink_name!r}: {exc}", component_id=sink_name, component_type="sink") from exc
             sinks[sink_name] = sink
             sinks[sink_name]._on_write_failure = sink_config.on_write_failure
             resolved_mode = (
@@ -584,7 +590,12 @@ def validate_sink_effect_eligibility_from_raw_config(
         sink_type = manager.get_sink_by_name(plugin_name)
         mode: ResolvedSinkEffectMode | None = None
         if issubclass(sink_type, BaseSink):
-            mode = sink_type._resolve_sink_effect_mode(options, purpose=purpose)
+            try:
+                mode = sink_type._resolve_sink_effect_mode(options, purpose=purpose)
+            except PluginConfigError as exc:
+                if plugin_name != "csv":
+                    raise
+                raise PluginPlacementError(f"Output {sink_name!r}: {exc}", component_id=sink_name, component_type="sink") from exc
             if mode is not None and type(mode) is not ResolvedSinkEffectMode:
                 raise TypeError("Sink _resolve_sink_effect_mode must return ResolvedSinkEffectMode or None")
         validate_sink_effect_type_capability(
