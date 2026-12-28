@@ -1,6 +1,6 @@
 # 00 — Assurance-pack lifecycle and completion plan
 
-**Status:** maintained lifecycle guide · **Product source reviewed against:**
+**Status:** maintained lifecycle guide · **Product source compared with:**
 ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
 (2026-12-28) · **Owner:** DTA Cloud Engineering
 
@@ -265,7 +265,7 @@ capability is outside the submitted scope. Where the capability remains in
 scope, an assessor or accepting authority may make the item release-blocking.
 
 The two High IAM findings from the preceding baseline are resolved at the
-reviewed commit: the configured pending-identity retention now has an explicit
+baseline commit: the configured pending-identity retention now has an explicit
 admin-only purge operation [EV-812], and Web workload admission now requires a
 live unscoped `user` grant at request and durable chargeable boundaries
 [EV-104]. Unattended machine-to-Web-API access is resolved for this assessment

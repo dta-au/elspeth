@@ -1,7 +1,7 @@
 # 09 — Secure development lifecycle
 
 **Status:** product process baseline complete; independent assessment and
-deployment change control open · **Product source reviewed against:**
+deployment change control open · **Product source compared with:**
 ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
 (2026-12-28) · **Owner:** DTA Cloud Engineering
 
@@ -654,4 +654,4 @@ another registry does not copy its signature unless that copy was signed too.
 | Reference gateway Cosign verification output and workflow identity | DEPLOYMENT-TODO: |
 | Reference gateway exact-digest read-only smoke result | DEPLOYMENT-TODO: |
 | Who accepted the release for deployment, and when | DEPLOYMENT-TODO: |
-| Gap between the deployed commit and the commit this pack was reviewed at | DEPLOYMENT-TODO: |
+| Gap between the deployed commit and the commit this pack was compared with | DEPLOYMENT-TODO: |

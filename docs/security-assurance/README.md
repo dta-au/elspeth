@@ -1,6 +1,6 @@
 # Security assurance pack
 
-**Product baseline:** reviewed · **Product source reviewed against:**
+**Product baseline:** compared with the source · **Product source compared with:**
 ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
 (2026-12-28) · **Deployment template:** ready · **Deployment
 record:** unpopulated by design · **Owner:** DTA Cloud Engineering
@@ -10,6 +10,10 @@ describes the product boundary, data flows, security controls and limitations,
 responsibilities, threat and privacy methods, development and supply-chain
 practices, testing, incident and risk methods, and the evidence that supports
 those claims.
+
+The 0.8.21 update compared the documents with the source code using AI tools.
+No person has reviewed or accepted it yet, and GitHub settings and hosted
+evidence keep their earlier dates.
 
 The pack is structured for mapping to the Australian Government Information
 Security Manual (ISM), the Protective Security Policy Framework (PSPF), the

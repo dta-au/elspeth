@@ -2,7 +2,7 @@
 
 **Status:** generic product records, controls and response guidance complete;
 deployment records remain open ·
-**Product source reviewed against:** ELSPETH `0.8.21` @
+**Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
 Engineering
 
@@ -25,7 +25,7 @@ Existing material:
 - [Landscape System](../architecture/landscape.md) and
   [Landscape Entry Points](../architecture/landscape-entry-points.md).
   The inventory figures in `landscape.md` are dated; § 1.2 below is the
-  measured inventory at the reviewed commit.
+  measured inventory at the baseline commit.
 - [ADR-047 Landscape database clock authority](../architecture/adr/047-landscape-database-clock-authority.md)
   and [ADR-048 Required coordination token for Landscape mutations](../architecture/adr/048-required-coordination-token-for-landscape-mutations.md)
 - [Audit Tier-1 violation runbook](../runbooks/audit-tier1-violation.md) and
@@ -140,7 +140,7 @@ print(
 PY
 ```
 
-Expected output at the reviewed commit:
+Expected output at the baseline commit:
 
 ```text
 schema_epoch 57
@@ -184,7 +184,7 @@ five sign-in providers), the principal (`user_id`, `username` and the durable
 is stamped with the deployment's `compartment_id` (when one is configured),
 and callers cannot override it (`src/elspeth/web/auth/audit.py`).
 
-How the product records them at the reviewed commit [EV-303] [EV-304]
+How the product records them at the baseline commit [EV-303] [EV-304]
 [EV-305]:
 
 - **Sign-in.** A successful local sign-in writes `login` and `token_issued`
@@ -511,7 +511,7 @@ Record deployment-specific residual-risk acceptance in
 
 ### 2.7 Database access control and encryption
 
-Product controls at the reviewed commit:
+Product controls at the baseline commit:
 
 - The Landscape and sessions databases are separate stores; for PostgreSQL,
   startup checks that the two URLs are distinct
@@ -659,7 +659,7 @@ The pipeline and Web settings reject a payload retention period [EV-325].
 
 #### Deployment record — retention periods and schedules
 
-| Store | Product behaviour at the reviewed commit | Deployment retention |
+| Store | Product behaviour at the baseline commit | Deployment retention |
 |---|---|---|
 | Landscape rows (metadata, hashes, lineage, security events) | Kept indefinitely. No product command deletes audit rows; the runbook forbids hand deletion and sets out a controlled retention procedure ([Database maintenance § Audit Database Retention](../runbooks/database-maintenance.md#audit-database-retention)) | DEPLOYMENT-TODO: |
 | Payload store (row and call payloads) | Stored payload files cannot currently be removed (§ 4.2) | DEPLOYMENT-TODO: payload storage capacity |

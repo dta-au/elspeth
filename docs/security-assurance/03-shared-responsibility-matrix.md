@@ -1,11 +1,11 @@
 # 03 — Shared responsibility matrix
 
 **Status:** product baseline complete; Deployment record required · **Product
-source reviewed against:** ELSPETH `0.8.21` @
+source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:**
 DTA Cloud Engineering
 
-This matrix separates controls supplied by ELSPETH from decisions and operations owned by a deploying organisation, duties placed on users, and controls owned by an external service provider. It applies to the product at the reviewed commit. A controlled copy must record the actual deployment in the [Deployment record](#deployment-record--additional-shared-controls).
+This matrix separates controls supplied by ELSPETH from decisions and operations owned by a deploying organisation, duties placed on users, and controls owned by an external service provider. It applies to the product at the baseline commit. A controlled copy must record the actual deployment in the [Deployment record](#deployment-record--additional-shared-controls).
 
 The allocation reflects ELSPETH's documented limits in [guarantees.md § 7](../release/guarantees.md#7-what-elspeth-does-not-guarantee), [Platform Architecture — Operational boundaries](../release/platform-architecture.md#operational-boundaries), and [SECURITY.md — Scope](../../SECURITY.md#scope).
 

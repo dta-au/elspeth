@@ -1,7 +1,7 @@
 # 01 — System overview and boundary
 
 **Status:** product baseline complete; Deployment record required ·
-**Product source reviewed against:** ELSPETH `0.8.21` @
+**Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
@@ -18,7 +18,7 @@ other deployment facts to this public baseline.
 
 The target of this public baseline is the ELSPETH product/release surface:
 
-- the source tree at the reviewed commit;
+- the source tree at the baseline commit;
 - official container and release artefacts built from that source; and
 - deployment bundles shipped in `deploy/`.
 
@@ -85,7 +85,7 @@ and Landscape audit model
 
 ### 3.1 Registered plugins
 
-The live product registry at the reviewed commit contains 10 sources, 41
+The live product registry at the baseline commit contains 10 sources, 41
 transforms and 9 sinks. The web plugin policy further limits what web authors
 may select, so a deployment exposes a subset [EV-009], [EV-013].
 
@@ -95,7 +95,7 @@ may select, so a deployment exposes a subset [EV-009], [EV-013].
 | Transforms | 41 | `llm`, `blob_fetch`, `web_scrape`, `azure_ai_search`, `azure_content_safety`, `azure_prompt_shield`, `azure_document_intelligence`, `azure_content_understanding`, `aws_bedrock_content_safety`, `aws_bedrock_prompt_shield`, `aws_textract_document_analysis`, `aws_textract_inline_analysis` |
 | Sinks | 9 | `aws_s3`, `azure_blob`, `database`, `dataverse`, `power_automate` |
 
-The counts are those of the reviewed commit. Two plugins registered there,
+The counts are those of the baseline commit. Two plugins registered there,
 the `rag_retrieval` transform and the `chroma_sink` sink, were removed in
 0.8.18 with the chromadb dependency and are omitted from the lists above.
 
@@ -105,7 +105,7 @@ corresponding boundary crossings.
 
 ### 3.2 Technology baseline
 
-| Layer | Product baseline at the reviewed commit | Evidence |
+| Layer | Product baseline at the baseline commit | Evidence |
 |---|---|---|
 | Language and runtime | Python 3.14 from source; CPython 3.14, shipped with the application, on the distroless `cc-debian13` container runtime | [EV-627] |
 | Web | FastAPI served by uvicorn; React and TypeScript frontend built with Vite | [EV-003] |

@@ -1,7 +1,7 @@
 # 15 — Risk register
 
 **Status:** public schema complete — populated register held in the controlled
-deployment copy · **Product source reviewed against:** ELSPETH `0.8.21` @
+deployment copy · **Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:**
 DTA Cloud Engineering
 

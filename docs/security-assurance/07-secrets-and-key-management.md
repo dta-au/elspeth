@@ -1,7 +1,7 @@
 # 07 — Secrets and key management
 
 **Status:** product control baseline complete; deployment storage, custody and
-rotation records open · **Product source reviewed against:** ELSPETH `0.8.21` @
+rotation records open · **Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
