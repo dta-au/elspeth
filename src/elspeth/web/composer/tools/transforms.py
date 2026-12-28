@@ -2009,6 +2009,10 @@ def _splice_validation_rejection(
     )
 
 
+def _source_route_hint(source_name: str, output_name: str) -> ComposerHint:
+    return ComposerHint(f"Source {source_name!r} still sends rows to {output_name!r}. Only its on_success setting changes that.")
+
+
 def _execute_upsert_edge(
     validated: _UpsertEdgeArgumentsModel,
     state: CompositionState,
@@ -2092,8 +2096,8 @@ def _execute_upsert_edge(
     if old_edge and from_node == old_edge.from_node and from_node in state.sources and to_kind not in (None, "output"):
         route = new_state.sources[from_node].on_success
         if old_edge.to_node == route and any(output.name == route for output in state.outputs):
-            note = f"Source {from_node!r} still sends rows to {route!r}. Only its on_success setting changes that."
-            return replace(result, post_call_hints=(ComposerHint(note),), approval_notes=(note,))
+            hint = _source_route_hint(from_node, route)
+            return replace(result, post_call_hints=(hint,), approval_notes=(hint.text,))
     return result
 
 
