@@ -47,12 +47,15 @@ that Docker can bind-mount for the verification socket. The deployment
 uses a dedicated cluster with Sessions, Landscape and the empty `postgres`
 maintenance database. Include every application writer and keep other
 database clients and scheduled maintenance idle through capture.
+If deployments use different ELSPETH schema versions, run a separate capture
+for each version with its matching Python environment.
 
 Add `--execute` once the plan is right. The tool takes these steps.
 
 1. Takes `<lock-file>` without waiting; if another backup holds it, it stops.
 2. Refuses to continue if any running container carries the judge-metadata
-   HMAC key in its environment. Before archiving anything it measures free
+   HMAC key in its environment. It checks the Python restore dependencies
+   before pausing writers. Before archiving anything it measures free
    space on a fresh Docker volume. The `logical_restore_space` event gives
    available and required bytes per cluster. Allow twice the size of the
    largest non-template database plus 128 MiB for a fresh cluster, indexes
@@ -65,11 +68,15 @@ Add `--execute` once the plan is right. The tool takes these steps.
    pending or running in the Sessions database on any `--postgres` cluster
    (`--drain-timeout-seconds` turns the wait into a failure after that long). It does not cancel work.
 5. Pauses the `--writer` containers, re-reads the activity counts and aborts if
-   the counts changed since the drain check. It reads the WAL insert position
+   the counts changed since the drain check. It reads `pg_current_snapshot()`
    on every cluster, records exact table counts and foreign keys for each
    non-template database, dumps the databases and cluster globals, then
-   reads every WAL position again. Any movement stops the capture. Only
-   then does it take physical base backups with their own checkpoints.
+   reads every snapshot again. Each cluster must match its own starting
+   snapshot, including the list of transactions still open. The manifest
+   records the matching snapshots under `stable_snapshot`. Source queries
+   and dumps allow ten seconds per lock wait. On a snapshot change or
+   lock timeout the tool stops capture and resumes writers. After matching
+   snapshots it takes the physical base backups.
    It archives the other volumes mounted by running containers. It checks
    the counts again and aborts on a change in active work or in the totals
    for states, messages or blobs. Each writer is recorded before its pause
@@ -83,6 +90,8 @@ Add `--execute` once the plan is right. The tool takes these steps.
    image ID, an anonymous data volume and a private Unix socket with no
    network access. It runs `pg_restore --list`, loads `globals.sql` with
    `ON_ERROR_STOP` and restores the dump with `pg_restore --exit-on-error`.
+   After feeding the archive it allows up to one hour for remaining work,
+   including index builds and foreign key checks.
    It opens each restored store with ELSPETH's read-only schema and epoch
    checks, verifies that the maintenance database is empty, and compares
    every table count and validated foreign key definition to the source.
@@ -105,31 +114,38 @@ Every artifact is read back from the destination and its SHA-256 compared
 before it is recorded. A failed archive command leaves its exit code and
 stderr in `failed-command-*.json`. A failed logical dump check writes
 `verification-error-*.json`. After taking the lock, the tool attempts to
-record capture failures in `failure.json`. A failed verification leaves
-the previous pointer in place. Check the named dump and step. If
-`restore_cleanup_failed` appears, check the named disposable container
-and remove it with `docker rm --force --volumes <disposable-container>`
-once Docker is available. Never target the source container.
+record capture failures in `failure.json`. For a refusal, read `reason`.
+A failed verification leaves the previous pointer in place.
+Check the named dump and step. If
+`restore_cleanup_failed` appears, check whether the named container exists.
+Match its `elspeth.restore` label to `restore_owner_label` before running
+`docker rm --force --volumes <disposable-container>`. Never target the source
+container. An `unconfirmed_create` entry names a container for which Docker
+did not confirm creation. The tool checks its ownership label before removal.
+If `physical_cleanup_failed` appears, check the named extraction directory
+on the verification volume and remove only that attempt's scratch copy.
 
 ### Plan the maintenance window
 
-On a freshly initialised PostgreSQL 16.16 fixture with one writer, current
-Sessions and Landscape schemas and an empty maintenance database, the
-capture took 24.6 seconds. Writers were paused for 3.8 seconds. The three
-logical checks took 11.2 seconds combined after the writer resumed. The
-largest database was 11,287,575 bytes. Preflight required 156,792,878 bytes
-on Docker volume storage. The largest data directory measured immediately
-before removal was 43,124 KiB. These figures cover a small local rehearsal.
-Allow more time for real data, table scans, image saves and share readback.
+One local PostgreSQL 16.16 rehearsal used the Compose roles, a single writer,
+1,000,000 Landscape authentication events, a Sessions rate limit bucket and
+event, and an empty maintenance database. Capture took 40.1 seconds. Writers
+were paused for 11.6 seconds, including 0.87 seconds to count every table
+and read foreign keys across all three databases. Logical checks took
+19.8 seconds after resuming writers. The largest database was 186,579,991
+bytes. Preflight required 507,377,710 bytes on Docker volume storage.
+The largest data directory measured just before removal was 297,456 KiB.
+That measurement excludes temporary space released during restoration.
+Allow for the size of your stores, image saves and share readback.
 
-If the tool reports `WAL moved during logical capture`, confirm that
+If the tool reports `snapshot changed during logical capture`, confirm that
 writers resumed. Check for other clients and maintenance, wait for a quiet
 interval and repeat the entire capture. Leave the previous set pinned
-until a new one completes. PostgreSQL background work alone can cause a
-refusal. With no application writes, WAL moved in 8 of 60 ten-second
-windows over ten minutes on that fresh server. Each window included
-three logical dumps and globals. Longer dumps have more opportunity to
-overlap background work.
+until a new one completes. In a separate ten-minute sample on a freshly
+initialised server without application writes, snapshots changed in 3 of
+60 ten-second windows. Two coincided with automatic analysis. Each window
+included three logical dumps and globals. Longer dumps have more opportunity
+to overlap maintenance.
 
 ## Find the recovery set
 
@@ -139,7 +155,7 @@ and the verification results.
 
 * `logical_restores_passed` lists the databases restored for each cluster.
   Check them against the deployment inventory and the manifest's
-  `logical_verification` and `stable_wal_insert_lsn` entries.
+  `logical_verification` and `stable_snapshot` entries.
 * `physical_verification_passed` lists every cluster. Each must pass
   `pg_verifybackup` and its corruption negative control.
   `physical_verification_not_run` must be empty.
