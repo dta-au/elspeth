@@ -912,6 +912,45 @@ def _output_field_state_after(node: NodeSpec, state: _OutputFieldState) -> _Outp
     return _OutputFieldState(state.protected, frozenset(carriers), frozenset(exposed))
 
 
+def _may_write_protected_field(node: NodeSpec, protected: frozenset[str]) -> bool:
+    """A step whose written fields are not known counts as a writer."""
+    if node.plugin is None or any(node_has_capability(node, c) for c in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY)):
+        return False
+    if node_has_capability(node, PluginCapability.LLM):
+        written = _llm_output_fields(node) or None
+    elif node.plugin == "truncate":
+        fields = node.options.get("fields", {})
+        written = frozenset(fields) if isinstance(fields, Mapping) else None
+    elif node.plugin == "field_mapper":
+        mapping = node.options.get("mapping", {})
+        named = isinstance(mapping, Mapping) and all(isinstance(new, str) for new in mapping.values())
+        written = frozenset(new for old, new in mapping.items() if old != new) if named else None
+    else:
+        written = _deterministic_written_fields(node)
+    return written is None or not protected.isdisjoint(written)
+
+
+def _other_union_branch_writes_protected(
+    node: NodeSpec, graph: OutputStreamGraph, incoming_stream: str, protected: frozenset[str], visited: frozenset[str]
+) -> bool:
+    if node.node_type != "coalesce" or node.merge != "union":
+        return False
+    streams = set(_coalesce_branch_connections(node.branches)) - {incoming_stream}
+    frontier = [producer for stream in streams for producer in graph.producers_by_stream.get(stream, ())]
+    seen: set[int] = set()
+    while frontier:
+        producer = frontier.pop()
+        if id(producer) in seen:
+            continue
+        seen.add(id(producer))
+        if producer.id in visited:
+            continue
+        if _may_write_protected_field(producer, protected):
+            return True
+        frontier.extend(way for way in producers_into(producer, graph) if way is not None)
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class InputControlGap:
     """The first input the policy could not prove covered, in the field names at that step."""
@@ -1039,6 +1078,7 @@ def _stream_proves_output_control(
         _consumer_proves_output_control(
             consumer,
             graph,
+            incoming_stream=stream,
             sink_streams=sink_streams,
             visited=visited,
             field_states=field_states,
@@ -1052,6 +1092,7 @@ def _consumer_proves_output_control(
     consumer: NodeSpec,
     graph: OutputStreamGraph,
     *,
+    incoming_stream: str,
     sink_streams: frozenset[str],
     visited: frozenset[str],
     field_states: tuple[_OutputFieldState, ...],
@@ -1081,6 +1122,10 @@ def _consumer_proves_output_control(
             return False
         if (next_state := _output_field_state_after(consumer, _OutputFieldState(protected, carriers, exposed))) is None:
             return False
+        if _other_union_branch_writes_protected(consumer, graph, incoming_stream, next_state.protected, visited):
+            next_state = _OutputFieldState(
+                next_state.protected, next_state.carriers, next_state.exposed | (next_state.carriers - next_state.protected)
+            )
         mapped.append(next_state)
     outputs = _node_output_streams(consumer, graph.joins - sink_streams)
     return bool(outputs) and all(
