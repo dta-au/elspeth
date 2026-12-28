@@ -491,7 +491,7 @@ def test_runbook_pins_core_runtime_and_identity_contracts() -> None:
         "AllowedOAuthFlows",
         "AllowedOAuthScopes",
         "CallbackURLs",
-        "elspeth:ecs-0.8.0-closeout",
+        "elspeth:ecs-0.8.21-closeout",
         "TARGET_PLATFORM",
         "runtimePlatform",
         "linux/amd64",
@@ -859,7 +859,10 @@ def test_rollback_image_packages_baseline_source_with_candidate_docker_contract(
     ]
     assert "'{{.Os}}/{{.Architecture}}'" in publication
     assert 'git archive "$ROLLBACK_BASELINE_SHA" | docker buildx build' not in publication
-    assert "The image still contains the exact rollback source tree" in publication
+    assert "The rollback build takes only `Dockerfile` and `.dockerignore` from the\ncandidate." in publication
+    assert "Check the baseline archive before building. Stop if it lacks\nany required input" in publication
+    for required_input in ("deploy/third-party-licences/", "deploy/compiled-licences/", "gateway/compiled_notices/"):
+        assert f"`{required_input}`" in publication
 
 
 def test_scenario_plan_noop_and_destroy_keep_the_provider_account_binding() -> None:

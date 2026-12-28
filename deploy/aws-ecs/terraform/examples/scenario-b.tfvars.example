@@ -49,7 +49,7 @@ alarm_actions               = []
 # ── Web plugin policy (all optional) ─────────────────────────────────────
 #
 # Leave every setting below commented out to keep the module defaults: the
-# 15-plugin allowlist, both Bedrock controls set to "required", the
+# default plugin allowlist, both Bedrock controls set to "required", the
 # standard/fast profile pair bound to the two Composer models, and Guardrails
 # that screen PROMPT_ATTACK on input and the five harm categories on output.
 #

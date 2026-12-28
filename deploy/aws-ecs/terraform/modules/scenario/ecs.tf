@@ -376,10 +376,9 @@ resource "aws_ecs_task_definition" "runtime_doctor" {
   memory                   = local.bedrock_backend ? 1024 : 2048
   task_role_arn            = aws_iam_role.task.arn
   execution_role_arn       = aws_iam_role.execution.arn
-  # The runtime doctor exercises LLM health, so under custom_gateway it
-  # launches the IDENTICAL pinned sidecar and waits for its readiness — it
-  # must never probe a host-side or substitute gateway. Schema-init and
-  # storage-only tasks make no LLM call and deliberately omit the sidecar.
+  # Under custom_gateway the runtime doctor waits for the pinned sidecar's
+  # static readiness check. It makes no model call. Schema-init and
+  # storage-only tasks deliberately omit the sidecar.
   container_definitions = (
     local.bedrock_backend
     ? jsonencode([local.runtime_doctor_container])

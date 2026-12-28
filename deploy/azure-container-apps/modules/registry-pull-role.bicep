@@ -1,7 +1,6 @@
 // Grants AcrPull on an EXISTING container registry to the workload identity.
 //
-// The registry is the one build-push.yaml publishes to (secrets.ACR_REGISTRY);
-// it lives outside the disposable resource group, so this module is deployed
+// The selected registry lives outside the disposable resource group, so this module is deployed
 // at the registry's own resource-group scope from environment.bicep.
 targetScope = 'resourceGroup'
 

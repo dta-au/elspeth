@@ -60,7 +60,7 @@ Single/sticky remains the operating configuration.
 | `main.acceptance.bicepparam` | | disposable acceptance group: zone redundancy off, purge protection off, Burstable server with public access + operator firewall rule, 30-day retention |
 | `workload.production.bicepparam` | | `Single` mode, `sticky` affinity, 2–4 replicas, ceiling 210 s |
 | `application.example.json` | | operator application input example: required budgets, Entra login, Azure OpenAI roles and pipeline profile; replace placeholders outside Git |
-| `workload.acceptance.bicepparam` | | `Multiple` mode, `none` affinity, 1 replica, `runtimeRoleLabel` a (deploy again with b) |
+| `workload.acceptance.bicepparam` | | Compilation fixture with `Multiple` mode, `none` affinity, 1 replica, `runtimeRoleLabel` a. Use the generated A and B files for deployment |
 | `kql/*.kql` | | doctor report by execution; run sentinel by replica; replica lifecycle; fence-conflict 409s — SHA-256 bound into the receipt; column names verified live, never pinned by a test |
 | `scripts/acceptance.sh` | | the stage driver (environment → image copy → bootstrap → Jobs → PostgreSQL tests → production rollout/receipts → labelled probes → Single-revision probes → evidence → cleanup → bundle validation) |
 
@@ -76,8 +76,8 @@ keys from the runtime vault; web replicas cannot access owner credentials.
 The root `provision-storage` Job has no managed identity. The required
 `identityClientId` sets web `AZURE_CLIENT_ID` for Azure plugin authentication;
 `schemaOwnerIdentityResourceId` selects the schema-init Job identity.
-Existing shared-identity installations need the credential isolation migration
-in the redeploy runbook before using the ordinary image-only path.
+Only fresh stores are supported in 0.8.21. Leave existing installations
+unchanged while the deployment hold in the redeploy runbook applies.
 
 Acceptance parameters carry both roles in `acceptanceRuntimeSecretUrls`:
 `{a: {sessionDbUrl, landscapeUrl}, b: {sessionDbUrl, landscapeUrl}}`.
@@ -92,8 +92,8 @@ JSON from environment outputs, verified image digests and Key Vault version
 IDs captured in `<secret-name>.version` files under `SECRET_VERSION_DIR`,
 plus a flat JSON object of application parameters from `APPLICATION_PARAMETERS`.
 It does not reselect latest secret versions. `scripts/validate-workload-parameters.jq` rejects placeholders before
-what-if. Redeployment reuses the retained file to preserve secret versions and
-configuration. `scripts/run-job.sh` waits on the exact newly started execution.
+what-if. Keep the resolved file to preserve secret versions and configuration.
+`scripts/run-job.sh` waits on the exact newly started execution.
 The acceptance driver uses the landed probe facade; claiming live evidence
 requires an actual operator-run acceptance.
 
@@ -147,7 +147,8 @@ against each parameter file, never on Bicep text.
 - `composerModel` / `composerAdvisorModel` and credentials for both roles.
   Custom endpoint URLs and key references are paired independently per role;
   native Azure uses the `AZURE_API_*` environment values instead.
-- `extraSecrets` — `{name, keyVaultUrl}` entries for SSO/provider secrets;
+- `extraSecrets` — `{name, keyVaultUrl}` entries for SSO, provider credentials
+  and both required Composer prompt guards as in `application.example.json`.
   `extraEnvironment` references these with `secretRef`. Configure pipeline
   `ELSPETH_WEB__LLM_PROFILES` and its standard `ELSPETH_WEB__DEFAULT_LLM_PROFILE`
   separately from Composer roles.
@@ -155,12 +156,12 @@ against each parameter file, never on Bicep text.
   the Container Apps ingress request timeout is a fixed 240 seconds; a Front
   Door or other hop in front lowers it further.
 - `image` — the registry reference **by digest**, a digest-preserving copy of
-  the GitHub Container Registry image (two builds never share a digest).
+  the GitHub Container Registry image. Verify the destination digest after copying.
 - `candidateSourceSha` — the full source commit bound to that image, used by
   membership and operator telemetry. Revision suffixes use `r<sha12>` so a
   hexadecimal SHA beginning with a digit remains a valid Azure suffix.
-- `provisionStorageImage` — a digest-pinned root image; the runtime image is
-  `USER 1654` and the platform offers no `runAsUser`.
+- `provisionStorageImage` — a digest-pinned root image. The runtime image uses
+  `USER elspeth`, UID 1654, and the platform offers no `runAsUser`.
 - Every secret URL — a **versioned** Key Vault reference.
 
 An unsigned RC can use this same bundle: digest identity, the source OCI label

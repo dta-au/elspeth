@@ -26,6 +26,11 @@ zero-overlap, single-task deployment.
 > Preserve existing stores: do not delete, recreate, restamp, migrate, or
 > silently modify them to make the candidate pass.
 
+> **Acceptance stop for 0.8.21.** The required `verify-bedrock` command
+> exits 1 before invoking the model because it cannot record a prompt guard
+> check outside a Composer session. It produces no passing receipt. Stop
+> before provisioning for full acceptance. Keep the check in the sequence.
+
 ---
 
 ## Symptoms
@@ -148,8 +153,8 @@ without creating a tutorial run. `verify-bedrock-guardrails` requires the
 effective policy's `tutorial_profile_ready: true`, `tutorial_ready: false`,
 exact tutorial blocker and `target_llm` selection, plus prompt-shield and
 content-safety entries in `selected_controls` with `required` modes and opaque
-aliases. It privately correlates the tutorial model/region with the live
-Bedrock smoke and verifies the protected policy binding hash. Its sanitized
+aliases. It privately compares the tutorial model and Region with the
+configured Bedrock probe inputs and verifies the protected policy binding hash. Its sanitized
 receipt retains the binding hash and immutable numeric Guardrail versions,
 then sets `landscape_evidence` true only after the atomic
 `run_web_plugin_policy` row is read back unchanged.
@@ -159,7 +164,8 @@ then sets `landscape_evidence` true only after the atomic
 - A database operator has approved the Landscape and session PostgreSQL
   targets and the runtime principal.
 - A release operator has approved an immutable ELSPETH image and an immutable
-  CloudWatch Agent image digest.
+  CloudWatch Agent image digest. Tag the inspected local candidate
+  `elspeth:ecs-0.8.21-closeout` before publication.
 - A telemetry owner has approved the namespace, log group, X-Ray destination,
   retention, alarm actions, and the cost budget below.
 - AWS authentication comes only from the ECS task role/default credential
@@ -911,7 +917,7 @@ remove_local_acceptance_images() {
   local ref
   for ref in \
     elspeth:ecs-rollback-baseline \
-    elspeth:ecs-0.8.0-closeout \
+    elspeth:ecs-0.8.21-closeout \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG" \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG" \
     "$ROLLBACK_BASELINE_IMAGE" \
@@ -992,7 +998,7 @@ BACKEND_STATE_BUCKET="elspeth-acc-${ACCEPTANCE_RUN_ID//-/}"
 export ECR_REGISTRY="${ECR_REGISTRY:?set approved account registry host}"
 export ECR_REPOSITORY="${ECR_REPOSITORY:?set run-scoped ECR repository name}"
 export ROLLBACK_BASELINE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-baseline-${ROLLBACK_BASELINE_SHA}"
-export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.0-${CANDIDATE_SHA}"
+export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.21-${CANDIDATE_SHA}"
 
 test ! -L "$BOOTSTRAP_TF_DIR" && test -d "$BOOTSTRAP_TF_DIR"
 test "$BOOTSTRAP_STATE" = "$BOOTSTRAP_TF_DIR/terraform.tfstate"
@@ -1103,10 +1109,11 @@ The acceptance run uses unique temporary tags for both the Plan 10 rollback
 baseline and the frozen candidate. The control manifest is armed before the
 first push so interruption always routes to cleanup:
 
-The image still contains the exact rollback source tree consumed by the
-runtime. Only `Dockerfile` and `.dockerignore` come from the frozen candidate,
-because those two Plan 10 packaging controls make the qualified pre-Plan-10
-source buildable without changing its application or lock content.
+The rollback build takes only `Dockerfile` and `.dockerignore` from the
+candidate. Check the baseline archive before building. Stop if it lacks
+any required input, including `deploy/third-party-licences/`,
+`deploy/compiled-licences/` or `gateway/compiled_notices/`. The 0.8.20
+archive lacks all three.
 
 ```bash
 set -Eeuo pipefail
@@ -1146,7 +1153,7 @@ test "$(docker image inspect elspeth:ecs-rollback-baseline --format '{{.Os}}/{{.
 export ECR_REGISTRY="${ECR_REGISTRY:?set approved account registry host}"
 export ECR_REPOSITORY="${ECR_REPOSITORY:?set approved repository name}"
 export ROLLBACK_BASELINE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-baseline-${ROLLBACK_BASELINE_SHA}"
-export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.0-${CANDIDATE_SHA}"
+export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.21-${CANDIDATE_SHA}"
 
 test "$(aws_capture aws sts get-caller-identity --query Account --output text)" = "$AWS_ACCOUNT_ID"
 REPOSITORY_IDENTITY="$(aws_capture aws ecr describe-repositories \
@@ -1170,7 +1177,7 @@ arm_external_cleanup
   aws_ecr_login "$ECR_REGISTRY" "$AWS_REGION"
   docker tag elspeth:ecs-rollback-baseline \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG"
-  docker tag elspeth:ecs-0.8.0-closeout \
+  docker tag elspeth:ecs-0.8.21-closeout \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG"
   docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG"
   docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG"
@@ -2082,7 +2089,7 @@ loop rather than readiness.
 
 ## Packaging and platform identity
 
-Task 4's inspected `elspeth:ecs-0.8.0-closeout` image is the only candidate.
+The inspected `elspeth:ecs-0.8.21-closeout` image is the only candidate.
 The earlier fresh-account publication step binds that exact local image to its
 registry digest before either scenario apply; do not rebuild or retag a second
 candidate here. Validate the approved platform mapping only:
@@ -2287,9 +2294,9 @@ because Textract reads `DocumentLocation.S3Object` under the task role's own
 credentials and can therefore only analyse objects already inside this run's
 prefix. The role needs `s3:GetObject` on that prefix and, whenever the transform
 configures `version_field`, `s3:GetObjectVersion` on the same scope; the
-reference task policy and permissions boundary grant both. No Textract
-environment variable exists — the plugin is configured per node and
-authenticates through the default credential chain. Omitting either required
+reference task policy and permissions boundary grant both. For web authoring,
+configure `ELSPETH_WEB__AWS_TEXTRACT_PROFILES` and a supported AWS Region.
+The plugin authenticates through the default credential chain. Omitting either required
 grant is a late failure: the pipeline composes and validates cleanly, then fails
 at run time with `AccessDenied` or `InvalidS3ObjectException`, because
 authorization is not checked until the job is submitted.
@@ -3094,16 +3101,7 @@ set_traffic_action forward
 verify_public_probes
 ```
 
-> **Known issue (elspeth-9a78b3a02f):** the `verify-s3` collision re-drive
-> currently fails deterministically because of a pre-existing sink
-> publication-protocol defect, unrelated to IAM or the deployment package.
-> Until that issue closes, S3-path qualification evidence is the raw
-> task-role S3 sequence — put/head/get/overwrite/delete → clean
-> 200s/204/404 with correct 404-vs-403 discrimination. A `verify-s3`
-> failure matching that signature (sanitized `s3_collision`
-> `AcceptanceCheckError`) does not gate release admission; any other
-> `verify-s3` failure signature still gates. Keep running the check in
-> sequence below — do not remove it from the acceptance program.
+Require a passing `verify-s3` receipt, including the collision check.
 
 #### Persistence, replacement, task-role, and local-auth sequence
 
