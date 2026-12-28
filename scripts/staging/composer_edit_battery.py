@@ -100,6 +100,7 @@ from uuid import uuid4
 
 from scripts.staging import structural_cycle
 from scripts.staging.edit_plan import (
+    DECISION_KIND,
     DEFAULT_PLAN,
     MARKER_TEXTS,
     TEMPORARY_PREFIX,
@@ -112,6 +113,8 @@ from scripts.staging.edit_plan import (
     card_kind,
     check_expectations,
     classify_changes,
+    decision_error,
+    decision_row,
     empty_state,
     escape,
     expected_new_error,
@@ -804,13 +807,26 @@ class EditBattery:
             if "card" in approve and card_kind(snapshot) != approve["card"]:
                 findings.append(f"review_card_kind:{approve['node']}:expected_{approve['card']}:shown_{card_kind(snapshot)}")
                 continue
-            self.client.post_json(
-                f"/api/sessions/{self.session_id}/interpretations/{event['id']}/resolve",
-                {"choice": "accepted_as_drafted", "reviewed_anchor": snapshot["anchor"]},
-            )
-            approved.append({"event_id": event["id"], "kind": event["kind"], "node_id": approve["node"]})
-            save()
+            self.accept_card(event, approve["node"], {"reviewed_anchor": snapshot["anchor"]}, approved, save)
         return findings
+
+    def approve_decisions(self, edit: Mapping[str, Any], approved: list[JsonObject], save: Callable[[], None]) -> set[str]:
+        """Accept every open card of a decision the plan lists; return the steps they were on."""
+        decided: set[str] = set()
+        for event in self.pending_reviews():
+            if "decisions" in edit and event["kind"] == DECISION_KIND and event["user_term"] in edit["decisions"]:
+                self.accept_card(event, event["affected_node_id"], {}, approved, save)
+                decided.add(event["affected_node_id"])
+        return decided
+
+    def accept_card(
+        self, event: Mapping[str, Any], node_id: str, shown: Mapping[str, str], approved: list[JsonObject], save: Callable[[], None]
+    ) -> None:
+        self.client.post_json(
+            f"/api/sessions/{self.session_id}/interpretations/{event['id']}/resolve", {"choice": "accepted_as_drafted", **shown}
+        )
+        approved.append({"event_id": event["id"], "kind": event["kind"], "node_id": node_id})
+        save()
 
     def pending_reviews(self) -> list[JsonObject]:
         events = require_dict(self.client.get_json(f"/api/sessions/{self.session_id}/interpretations?status=pending"), "reviews")["events"]
@@ -844,7 +860,9 @@ class EditBattery:
         changes = classify_changes(before, after, [*covered, *edit["may_change"]], named=named)
         # A target's own description rewritten to stay true is reported as a warning (verdict), not failed.
         corrected = {note.split(":", 1)[1] for note in own_description_corrections(edit, before, after)}
-        return failures, [path for path in changes.unrelated if path not in corrected], changes.server_written
+        asked = [path for path in changes.unrelated if decision_row(edit, before, after, path)]
+        unrelated = [path for path in changes.unrelated if path not in corrected and path not in asked]
+        return failures, unrelated, [*changes.server_written, *asked]
 
     def verdict(
         self,
@@ -904,9 +922,10 @@ class EditBattery:
                     for spec in specs
                     if "blocks_run" in spec and not any(_is_the_review(spec, item.split(":", 1)[1]) for item in deferred)
                 )
-            if specs and not findings:
+            if (specs or any(decision_error(edit, item.split(":", 1)[1]) for item in deferred)) and not findings:
                 # Only a turn with a clean verdict earns an approval; the approval may change server-written fields only.
                 findings.extend(self.approve_reviews(edit, after_state, approved, save))
+                decided = self.approve_decisions(edit, approved, save)
                 for spec in specs:
                     if any(item["node_id"] == spec["node"] and item["kind"] == spec["kind"] for item in approved):
                         continue
@@ -916,7 +935,9 @@ class EditBattery:
                     else:
                         warnings.append("no_pending_review_card_to_approve")
                 approved_state = self.state()
-                approval = classify_changes(graph_view(after_state), graph_view(approved_state), [], named={spec["node"] for spec in specs})
+                approval = classify_changes(
+                    graph_view(after_state), graph_view(approved_state), [], named={spec["node"] for spec in specs} | decided
+                )
                 findings.extend("approval_changed:" + path for path in approval.unrelated)
                 server_written = [*server_written, *approval.server_written]
                 after_state = approved_state
@@ -977,7 +998,7 @@ class EditBattery:
             if expected_new_error(edit, key):
                 # A code the edit lists in new_errors: the change it asks for brings this error (an emptied pipeline).
                 continue
-            if deferred is not None and _is_the_approved_review(edit, key):
+            if deferred is not None and (_is_the_approved_review(edit, key) or decision_error(edit, key)):
                 deferred.append("new_validation_error:" + key)
             else:
                 findings.append("new_validation_error:" + key)

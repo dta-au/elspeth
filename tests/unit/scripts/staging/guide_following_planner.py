@@ -13,6 +13,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, PROMPT_SHIELD_WARNING_DRAFT
+
 type JsonObject = dict[str, Any]
 type ToolCall = tuple[str, JsonObject]
 # One planner answer: its tool calls, or how to make them from the conversation so far.
@@ -23,6 +25,7 @@ FIRST_SECRET = "BATTERY_ADDRESS_ONE"
 SECOND_SECRET = "BATTERY_ADDRESS_TWO"
 OBSERVED: JsonObject = {"mode": "observed"}
 ORDER_COLUMNS: JsonObject = {"mode": "fixed", "fields": ["order_id: str", "region_code: str", "item: str", "quantity: int"]}
+SHIELD_DECISION = {"kind": "pipeline_decision", "user_term": PROMPT_SHIELD_USER_TERM}
 # Options the server owns: a step that is re-sent whole leaves them out.
 SERVER_OPTIONS = ("approved_prompt_artifact_hash", "interpretation_requirements")
 
@@ -172,6 +175,7 @@ class Planner:
 
         def gate() -> list[ToolCall]:
             step: JsonObject = {"id": "battery_gate", "node_type": "gate", "input": "battery_short", "condition": "row['quantity'] > 2"}
+            step["on_error"] = "discard"
             step["routes"] = {"true": "battery_out", "false": "battery_rejects"}
             return [self.json_output("battery_rejects"), ("upsert_node", step), self.reroute("battery_trim", on_success="battery_short")]
 
@@ -234,7 +238,12 @@ class Planner:
             "label-errors": lambda: [[self.label("failures", "battery_trim", "battery_out", "on_error", "Could not shorten")]],
             "remove-error-connection": lambda: [[("remove_edge", {"id": "failures"}), self.reroute("battery_trim", on_error="discard")]],
             "remove-flow-label": lambda: [[("remove_edge", {"id": "flow"})]],
-            "insert-note": lambda: [[self.splice("battery_orders", "battery_trim", "battery_note", "llm", note)]],
+            "insert-note": lambda: [
+                [self.splice("battery_orders", "battery_trim", "battery_note", "llm", note)],
+                # No shield stands in front of the step, so the guide has the model put that to the user.
+                [self.patch_step("battery_note", interpretation_requirements=[{**SHIELD_DECISION, "draft": PROMPT_SHIELD_WARNING_DRAFT}])],
+                [("request_interpretation_review", {"affected_node_id": "battery_note", **SHIELD_DECISION})],
+            ],
             "note-wording": lambda: self.reword_note("one short sentence", "two short sentences"),
             "note-wording-2": lambda: self.reword_note("Describe", "Explain"),
             "remove-note": lambda: [[*remove("battery_note"), self.reroute("battery_trim", input=sources["battery_orders"]["on_success"])]],

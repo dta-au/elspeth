@@ -2,6 +2,9 @@
   "format": "elspeth-composer-edit-plan/2",
   "name": "composer-gold-50",
   "description": "At least fifty small edits in a row for a large graph whose prompts are all held in files, using 21 of the 22 editing tools (set_pipeline rebuilds the whole pipeline, so it is never a small edit). Two edits run only when the graph has a csv source without skip_rows, and three only with --target first_secret=NAME --target second_secret=NAME. Leaves the graph as found.",
+  "decisions": [
+    "prompt_injection_shield_recommendation"
+  ],
   "forbidden_tools": [
     "set_pipeline"
   ],
@@ -878,12 +881,13 @@
     },
     {
       "id": "insert-gate",
-      "message": "Put a gate with the id battery_gate after battery_trim with the condition row['quantity'] > 2. Rows that meet it go to battery_out; the others go to a new output named battery_rejects that writes rows as JSON lines to the file battery_rejects.jsonl and discards any rows it cannot write.",
+      "message": "Put a gate with the id battery_gate after battery_trim with the condition row['quantity'] > 2, and discard any rows that fail in it. Rows that meet the condition go to battery_out; the others go to a new output named battery_rejects that writes rows as JSON lines to the file battery_rejects.jsonl and discards any rows it cannot write.",
       "expect": [
         {
           "new_node": "battery_gate",
           "fields": {
             "node_type": "gate",
+            "on_error": "discard",
             "condition": "row['quantity'] > 2",
             "routes": {
               "true": "battery_out",

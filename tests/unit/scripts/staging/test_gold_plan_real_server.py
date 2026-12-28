@@ -25,7 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 from scripts.staging import composer_edit_battery as battery
 from scripts.staging import large_graph_fixture as lgf
-from scripts.staging.edit_plan import DEFAULT_PLAN, load_plan
+from scripts.staging.edit_plan import DEFAULT_PLAN, decision_error, decision_row, load_plan
 from scripts.staging.fixture_setup import setup_fixture
 from scripts.staging.opslib import AccountAuth, CheckpointStore, HttpResponse, OperationFailed, WebClient
 from typer.testing import CliRunner
@@ -220,6 +220,9 @@ def test_every_edit_of_the_plan_passes_in_a_row_with_the_current_tools(deploymen
     assert summary["line"] == f"longest run in a row: {len(run.plan.edits)} of {len(run.plan.edits)}"
     assert summary["gold"] is True
     assert summary["as_found_differences"] == []
+    # The new LLM step opened two cards, its prompt and the decision about a shield, and both were approved.
+    note = next(result for result in checkpoint["results"] if result["id"] == "insert-note")
+    assert {card["kind"] for card in note["approvals"]} == {"llm_prompt_template", "pipeline_decision"}
     # set_pipeline rebuilds the whole pipeline, so the plan forbids it; every other editing tool made a change.
     assert summary["tool_coverage"]["not_used"] == ["set_pipeline"]
     assert summary["byte_exact"]["edits_checked"] == summary["byte_exact"]["exact"] == 3
@@ -233,3 +236,27 @@ def test_a_server_without_a_plugin_the_plan_adds_is_refused_before_the_first_mes
         run.run()
     assert deployment.model.calls == calls
     assert run.store.read(run.name) is None
+
+
+def test_only_a_decision_the_plan_lists_is_the_plans_own() -> None:
+    listed = {"decisions": ["prompt_injection_shield_recommendation"]}
+
+    def key(kind: str, term: str) -> str:
+        return json.dumps(["interpretation_review_pending", "step", f"{kind} review pending for transform 'step': {term}"])
+
+    shield = key("pipeline_decision", "prompt_injection_shield_recommendation")
+    assert decision_error(listed, shield)
+    assert not decision_error({}, shield)
+    assert not decision_error(listed, key("pipeline_decision", "gate_condition_authored"))
+    assert not decision_error(listed, key("llm_prompt_template", "llm_prompt_template:step"))
+
+    def view(term: str) -> dict[str, Any]:
+        row = {"kind": "pipeline_decision", "user_term": term, "status": "pending"}
+        return {"nodes": {"step": {"options": {"interpretation_requirements": {"id=row": row}, "schema": {}}}}}
+
+    path = "/nodes/step/options/interpretation_requirements/id=row"
+    before: dict[str, Any] = {"nodes": {"step": {"options": {"schema": {}}}}}
+    assert decision_row(listed, before, view("prompt_injection_shield_recommendation"), path)
+    assert not decision_row({}, before, view("prompt_injection_shield_recommendation"), path)
+    assert not decision_row(listed, before, view("gate_condition_authored"), path)
+    assert not decision_row(listed, before, view("prompt_injection_shield_recommendation"), "/nodes/step/options/schema/mode")

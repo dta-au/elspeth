@@ -94,6 +94,11 @@ file), ``unchanged`` expectations (above), an ``approve`` that lists several car
 per step, for a message that changes two steps), and an approve ``blocks_run`` flag (the
 step's ``interpretation_review_pending`` error must be on the graph before the battery
 approves the card: the run stays blocked until the card is approved).
+
+A plan may list ``decisions``: user terms of questions the Composer may put to the user on
+any LLM step beside a change, such as a step without a prompt shield. The model decides
+whether to ask, and the server asks again when a decided step is gone, so a card is
+approved where it opens and none is expected.
 """
 
 from __future__ import annotations
@@ -131,6 +136,9 @@ TARGET_KINDS = frozenset(
     }
 )
 REVIEW_KINDS = frozenset({"llm_prompt_template"})
+# Decisions the Composer may put to the user on any LLM step beside a change (a plan's ``decisions``), by user term.
+DECISION_KIND = "pipeline_decision"
+DECISION_TERMS = frozenset({"prompt_injection_shield_recommendation"})
 # The two prompt review card kinds the Composer shows: every prompt slot bound to a file the
 # user uploaded (``promptReviewIsUserSuppliedFiles`` in the frontend's promptTemplateDisplay.ts),
 # or anything else (inline text, a file the Composer wrote).
@@ -210,7 +218,7 @@ _ROUTING_FIELDS = ("id", "input", "on_success")
 _NAME = re.compile(r"\{([a-z][a-z0-9_]*)\}")
 _MESSAGE_FIELD = re.compile(r"\{was:((?:[^{}]|\{[a-z][a-z0-9_]*\})+)\}|\{([a-z][a-z0-9_]*)\}")
 _PLAN_KEYS = frozenset({"format", "name", "description", "forbidden_tools", "targets", "edits"})
-_OPTIONAL_PLAN_KEYS = frozenset({"start", "pass_rule"})
+_OPTIONAL_PLAN_KEYS = frozenset({"start", "pass_rule", "decisions"})
 _EDIT_KEYS = frozenset(
     {"id", "message", "expect", "may_change", "edges_touching", "tools_any", "tools_all", "approve", "attach", "new_errors"}
 )
@@ -355,6 +363,8 @@ def load_plan(path: Path) -> Plan:
         raise UsageError(f"plan start must be one of {list(PLAN_STARTS)}")
     if "pass_rule" in raw and raw["pass_rule"] not in PASS_RULES:
         raise UsageError(f"plan pass_rule must be one of {list(PASS_RULES)}")
+    if "decisions" in raw and (type(raw["decisions"]) is not list or not set(raw["decisions"]) <= DECISION_TERMS):
+        raise UsageError(f"plan decisions must be a list with entries from {sorted(DECISION_TERMS)}")
     if type(raw["name"]) is not str or not raw["name"]:
         raise UsageError("plan name must be a non-empty string")
     forbidden = raw["forbidden_tools"]
@@ -377,7 +387,7 @@ def load_plan(path: Path) -> Plan:
         sha256=_plan_sha256(data, attachments),
         forbidden_tools=tuple(forbidden),
         targets=targets,
-        edits=tuple(edits),
+        edits=tuple({**edit, "decisions": raw["decisions"]} for edit in edits) if "decisions" in raw else tuple(edits),
         start=raw["start"] if "start" in raw else None,
         pass_rule=raw["pass_rule"] if "pass_rule" in raw else "gold",
         attachments=attachments,
@@ -876,7 +886,7 @@ def resolve_edits(plan: Plan, targets: Mapping[str, str], baseline_state: Mappin
                 "approve": _fill(edit["approve"], targets, pointer=False) if "approve" in edit else None,
             }
         )
-        for key in ("attach", "new_errors"):
+        for key in ("attach", "new_errors", "decisions"):
             if key in edit:
                 resolved[-1][key] = list(edit[key])
         if "order" in edit:
@@ -1609,6 +1619,28 @@ def new_validation_errors(before_state: Mapping[str, Any], after_state: Mapping[
             # Reported as the server stored it, so a finding still shows the full message.
             added.append(json.dumps([error["error_code"], component(error["component"]), error["message"]]))
     return added
+
+
+def decision_error(edit: Mapping[str, Any], key: str) -> bool:
+    """Whether a ``new_validation_errors`` key is the open card of a decision the plan lists."""
+    code, _, message = json.loads(key)
+    return (
+        "decisions" in edit
+        and code == _REVIEW_PENDING_CODE
+        and type(message) is str
+        and message.startswith(DECISION_KIND + " review pending")
+        and message.rsplit(": ", 1)[-1] in edit["decisions"]
+    )
+
+
+def decision_row(edit: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any], path: str) -> bool:
+    """Whether a difference path lies in the review row of a decision the plan lists."""
+    parts = _segments(path)
+    if "decisions" not in edit or len(parts) < 5 or parts[0] != "nodes" or parts[2:4] != ["options", "interpretation_requirements"]:
+        return False
+    pointer = "/" + "/".join(path.split("/")[1:6])
+    rows = [value for found, value in (value_at(after, pointer), value_at(before, pointer)) if found]
+    return bool(rows) and all(row["kind"] == DECISION_KIND and row["user_term"] in edit["decisions"] for row in rows)
 
 
 def expected_new_error(edit: Mapping[str, Any], key: str) -> bool:
