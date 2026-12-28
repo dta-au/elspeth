@@ -8,7 +8,7 @@ The full history is in the repository's releases and commit history.
 
 ---
 
-## 0.8.21 - Unreleased
+## 0.8.21 - 2026-12-28
 
 Upgrading from 0.8.20 requires new databases and a new payload directory.
 Every gate needs an error route. Runs report when a source stopped short,
@@ -105,6 +105,8 @@ fresh message responses with tool rows for new evaluations.
 #### Databases and storage
 
 From 0.8.20 replace **Sessions epoch 79 with 85** and **Landscape epoch 51 with 57**.
+0.8.21 refuses every run database that an earlier release or an earlier
+0.8.21 build wrote. It opens only Landscape epoch 57.
 Choose empty stores and a separate empty or absent payload directory for
 each Landscape database. The CLI defaults to `sqlite:///./data/audit.db`
 and `.elspeth/payloads`. Set `landscape.url` and `payload_store.base_path`
@@ -370,6 +372,8 @@ Remove `payload_store.retention_days` from pipeline YAML,
 `payload_store_retention_days` from Web settings and
 `ELSPETH_WEB__PAYLOAD_STORE_RETENTION_DAYS` from the environment.
 Even the old default of 90 is refused. Disable scheduled cleanup jobs.
+**0.8.21 removes no stored files.** The payload directory only grows, so plan
+disk space for it. Do not delete files from it by hand.
 `elspeth purge` and `elspeth reconcile-payloads` now refuse with exit 2,
 including with `--managed`. The old flags no longer produce a preview or
 report. Remove calls to `PurgeManager` and payload store deletion methods

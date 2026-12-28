@@ -561,6 +561,8 @@ async def test_web_run_reads_stored_content_that_belongs_to_its_user(tmp_path: P
                     assert response.status_code == 200, response.text
                 view = await client.get("/api/workflow/audit-view", headers=reader_auth)
                 assert view.status_code == 409, view.text
+                refusal = view.json()
+                assert refusal["detail"].pop("request_id")
                 assert status.json()["status"] == "completed_with_failures"
                 failures = {}
                 for name, reader in _readers(denied).items():
@@ -597,7 +599,7 @@ async def test_web_run_reads_stored_content_that_belongs_to_its_user(tmp_path: P
                 summary.pop("latest_activity_at")
                 answers.append(
                     _replace_digests(
-                        [failures, summary, stable_status, stable_story, view.json(), artifacts, export.json()], frozenset(denied.values())
+                        [failures, summary, stable_status, stable_story, refusal, artifacts, export.json()], frozenset(denied.values())
                     )
                 )
             assert answers[0] == answers[1]

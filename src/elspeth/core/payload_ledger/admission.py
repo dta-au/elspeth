@@ -205,6 +205,10 @@ def admit_run_on(
     if isinstance(admission, RunPayloadAdmission):
         if admission.staging.run_id != run_id or admission.staging.staging_permit != permit:
             raise PayloadAdmissionError("Expected the exact RUN and start permit")
+        if admission.source_run_id is not None and conn.dialect.name == "postgresql":
+            # The new header shares its parent's key. Take that before the namespace,
+            # as an export of the parent does.
+            conn.execute(select(runs.c.run_id).where(runs.c.run_id == admission.source_run_id).with_for_update(read=True, key_share=True))
         recheck_payload_binding(conn, admission.binding)
     elif type(admission) is not AuditOnlyAdmission or permit is not None:
         raise PayloadAdmissionError("Expected a typed RUN admission")

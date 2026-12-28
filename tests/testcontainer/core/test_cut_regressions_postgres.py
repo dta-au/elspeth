@@ -8,21 +8,23 @@ from time import sleep
 from typing import Any
 
 import pytest
-from sqlalchemy import Connection, event
+from sqlalchemy import Connection, event, select
 from sqlalchemy.engine import ExceptionContext
 from tests.fixtures import payload_postgres
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.payload_postgres import postgres_url as postgres_url
+from tests.fixtures.run_payload_admission import completed_source, promoted, staged
 from tests.testcontainer.core.test_coordination_deadline_finalization_postgres import _wait_for_blocker
 from tests.unit.core.payload_ledger.test_cut_regressions import _enqueue, _start, _statements
 
-from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
+from elspeth.core.landscape.schema import payload_namespaces_table, runs_table
 from elspeth.core.payload_ledger.member import for_member
 from elspeth.core.payload_ledger.uses import PayloadUse, sites_on, write_uses_on
 
@@ -112,6 +114,32 @@ def test_a_leader_and_its_own_claim_register_without_a_lock_cycle(ledger_db: Lan
         event.remove(ledger_db.engine, "handle_error", refuse)
     # A retry would hide the cycle, so count what the database refused.
     assert fenced.is_set() and refused == []
+
+
+def test_a_replay_start_waits_for_its_parent_before_the_namespace(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    completed_source(ledger_db, tmp_path, payloads=1)
+    child = staged(ledger_db, tmp_path, run_id="child", source_run_id="origin")
+    pids: Queue[int] = Queue()
+
+    def starts(conn: Connection, cursor: object, sql: str, *args: object) -> None:
+        text = " ".join(sql.split())
+        if text.startswith("SELECT runs.run_id FROM runs WHERE") and text.endswith("FOR KEY SHARE"):
+            pids.put(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+
+    with ledger_db.engine.connect() as export, ledger_db.engine.connect() as other, ThreadPoolExecutor(max_workers=1) as pool:
+        holder = export.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+        export.execute(select(runs_table.c.run_id).where(runs_table.c.run_id == "origin").with_for_update())
+        event.listen(ledger_db.engine, "before_cursor_execute", starts)
+        try:
+            pending = pool.submit(promoted, child, mode=RunMode.REPLAY)
+            _wait_for_blocker(ledger_db, waiter=pids.get(timeout=10), blocker=holder)
+            # An export of the parent holds the run and asks for the namespace next.
+            assert len(other.execute(select(payload_namespaces_table.c.namespace).with_for_update(nowait=True)).all()) == 1
+            other.rollback()
+        finally:
+            event.remove(ledger_db.engine, "before_cursor_execute", starts)
+            export.rollback()
+        pending.result(timeout=15)
 
 
 @pytest.mark.parametrize("purpose", ["export", "reconciliation"])
