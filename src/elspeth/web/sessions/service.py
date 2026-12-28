@@ -10324,7 +10324,8 @@ class SessionServiceImpl:
                 )
                 if changed.rowcount != 1:
                     raise AuditIntegrityError("Recovery proposal disposition lost its pending authority")
-                proposal_notice = " The pending pipeline proposal was closed without approval."
+                subject = "proposals were" if proposal_notice else "proposal was"
+                proposal_notice = f" The pending pipeline {subject} closed without approval."
             self._insert_composition_checkpoint(
                 conn,
                 session_id=sid,

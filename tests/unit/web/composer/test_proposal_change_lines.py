@@ -143,6 +143,29 @@ def test_merge_approval_matches_generated_settings() -> None:
     assert _changes(draft, _draft(replace(merge, input="other", on_error="failures"))) == ()
 
 
+def test_edges_compare_drawings_including_multiplicity() -> None:
+    edge = EdgeSpec("feed", "source", "g", "on_success", None)
+    twin = replace(edge, id="other")
+    before = replace(_draft(), edges=(edge, twin))
+    renamed = replace(before, edges=(replace(edge, id="copy"), replace(edge, id="new")))
+    assert _changes(before, renamed) == ()
+    one = replace(before, edges=(edge,))
+    assert _changes(before, one) == ('Edge "other" from "source" to "g" is removed.',)
+    assert _changes(one, before) == ('Edge "other" from "source" to "g" is added.',)
+    relabelled = replace(edge, label="Orders")
+    # The original drawing survives as "other". Only the labelled copy is new.
+    assert _changes(one, replace(before, edges=(relabelled, twin))) == ('Edge "feed" labelled "Orders" from "source" to "g" is added.',)
+
+
+@pytest.mark.parametrize("change", [{"to_node": "main"}, {"from_node": "new"}, {"edge_type": "on_error"}])
+def test_same_id_can_join_different_endpoints(change: dict[str, Any]) -> None:
+    edge = EdgeSpec("feed", "source", "g", "on_success", None)
+    before = replace(_draft(), edges=(edge,))
+    removed, added = _changes(before, replace(before, edges=(replace(edge, **change),)))
+    assert removed == 'Edge "feed" from "source" to "g" is removed.'
+    assert added.endswith("is added.") and added != removed.replace("removed", "added")
+
+
 def test_only_the_label_changes() -> None:
     edge = EdgeSpec("feed", "source", "g", "on_success", "Before")
     before = replace(_state(_gate()), edges=(edge,))

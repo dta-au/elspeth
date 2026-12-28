@@ -962,10 +962,13 @@ def _resolve_source_blob(
             config = {**deep_thaw(_source_options_for_prevalidation(merged_options)), "on_validation_failure": on_validation_failure}
             if file_layout == "delimiter":
                 sample = FileSample(data[:_INSPECT_SOURCE_MAX_BYTES], blob["filename"], blob["mime_type"], len(data))
-                misfit = "delimiter" in csv_rebind_fit(CSVSourceConfig.from_dict(config), sample).misfits
+                fit = csv_rebind_fit(CSVSourceConfig.from_dict(config), sample, require_split=True)
+                keep = fit.checked and not fit.misfits
             else:
-                misfit = json_format_misfit(JSONSourceConfig.from_dict(config), data) is not None
-            if misfit:
+                needed = "not_one_document" if config["format"] == "jsonl" else "one_document"
+                config["format"] = _type_implied_options(plugin, blob["mime_type"]).get("format")
+                keep = config.get("data_key") is None and json_format_misfit(JSONSourceConfig.from_dict(config), data) == needed
+            if not keep:
                 remaining = {k: v for k, v in merged_options.items() if k != file_layout}
                 defaults = _file_implied_options(plugin, mime_type=blob["mime_type"], filename=blob["filename"], caller_options=remaining)
                 merged_options = {**remaining, **defaults}
@@ -1440,7 +1443,7 @@ def _check_kept_options(
         advice = ""
         if "delimiter" in fit.misfits:
             delimiter = delimiter_for_filename(sample.filename) or ","
-            advice = f" The records split with {delimiter!r}, so send options with delimiter {delimiter!r}."
+            advice = f" To split the columns, send options with delimiter {delimiter!r}."
         return refuse(
             f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
             f"Nothing was changed. Look at the new file, then call again and send options for it.{advice}",

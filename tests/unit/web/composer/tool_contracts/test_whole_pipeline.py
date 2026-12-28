@@ -466,6 +466,7 @@ def display(staged: Row, seeded: bool) -> Row:
         lines.append(f'Node "{node["id"]}" is added: {", ".join(fields)}.')
     for sink in visible["outputs"]:
         lines.append(f'Output "{sink["sink_name"]}" is added: plugin "json", on_write_failure "discard", options (values not shown).')
+    lines.append('Edge "link" from "describe" to "combine" is added.')
     lines.append("The name or description of the pipeline changes (values not shown).")
     visible["metadata"] = "<metadata-patch:description,name>"
     for part in (*visible["sources"].values(), *visible["nodes"], *visible["outputs"]):

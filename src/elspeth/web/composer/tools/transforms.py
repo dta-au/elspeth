@@ -16,6 +16,7 @@ from elspeth.contracts.composer_state import EdgeType, NodeType
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.core.config import RuntimeNodeName
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
 from elspeth.web.composer._producer_resolver import source_producer_id
@@ -2063,7 +2064,7 @@ def _execute_upsert_edge(
     # Atomic commit: the visual edge and its scalar mirror derive from one
     # model. Replacing an edge id first releases the route the old edge
     # expressed (unless another edge still draws it), then writes the
-    # route the new edge expresses — no ordering leaves a stale mirror.
+    # route the new edge expresses. A source retains its required route until explicitly redirected.
     old_edge = next((candidate for candidate in state.edges if candidate.id == edge.id), None)
     new_state = state.with_edge(edge)
     if (
@@ -2086,7 +2087,13 @@ def _execute_upsert_edge(
     reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
-    return _mutation_result(cast(CompositionState, reconciled), (from_node, to_node))
+    result = _mutation_result(cast(CompositionState, reconciled), (from_node, to_node))
+    if old_edge and from_node == old_edge.from_node and from_node in state.sources and to_kind not in (None, "output"):
+        route = new_state.sources[from_node].on_success
+        if old_edge.to_node == route and any(output.name == route for output in state.outputs):
+            note = f"Source {from_node!r} still sends rows to {route!r}. Use set_source to change on_success."
+            return replace(result, post_call_hints=(ComposerHint(note),), approval_notes=(note,))
+    return result
 
 
 def _reconcile_graph_mutation_reviews(

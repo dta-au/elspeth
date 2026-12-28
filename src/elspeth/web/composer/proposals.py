@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final
@@ -12,7 +13,7 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
-from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tools._common import _validate_mutation_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
 from elspeth.web.interpretation_state import strip_authoring_options
@@ -162,15 +163,28 @@ def _draft_changes(before: CompositionState, after: CompositionState, *, name_op
                 yield f"{component.title}, {name}: {was} becomes {now}."
         if name_options and earlier.options_hash != component.options_hash:
             yield f"{component.title}: options change (values not shown)."
-    edges = {edge.id: edge for edge in after.edges}
-    for edge in before.edges:
-        if edge.id not in edges:
-            yield f"Edge {_shown(edge.id)} from {_shown(edge.from_node)} to {_shown(edge.to_node)} is removed."
+    unchanged = set(before.edges).intersection(after.edges)
+    descriptions: dict[EdgeSpec, str] = {}
+    for left, right in ((before, after), (after, before)):
+        matches = Counter(replace(e, id="") for e in right.edges if e not in unchanged)
+        for edge in (e for e in left.edges if e not in unchanged):
+            drawing = replace(edge, id="")
+            matches[drawing] -= 1
+            if matches[drawing] < 0:
+                kind = "" if edge.edge_type == "on_success" else f" ({edge.edge_type})"
+                title = "" if edge.label is None else f" labelled {_shown(edge.label)}"
+                descriptions[edge] = f"Edge {_shown(edge.id)}{kind}{title} from {_shown(edge.from_node)} to {_shown(edge.to_node)}"
+    edges = {edge.id: edge for edge in after.edges if edge in descriptions}
+    for edge in (e for e in before.edges if e in descriptions):
+        if edge.id not in edges or replace(edges[edge.id], label=edge.label) != edge:
+            yield f"{descriptions[edge]} is removed."
         elif edge.label != edges[edge.id].label:
-            label = edges[edge.id].label
+            label = edges.pop(edge.id).label
             was = _shown(edge.label) if edge.label is not None else "not set"
             now = _shown(label) if label is not None else "not set"
             yield f"Edge {_shown(edge.id)}, label: {was} becomes {now}."
+    for edge in edges.values():
+        yield f"{descriptions[edge]} is added."
     # The order of the sources is the order in which a run reads them.
     kept_before = tuple(name for name in before.sources if name in after.sources)
     kept_after = tuple(name for name in after.sources if name in before.sources)

@@ -96,14 +96,14 @@ def _only_the_header_splits(config: CSVSourceConfig, sample: FileSample, delimit
     """Whether the delimiter occurs in the one column's name alone: there are records, and it splits none."""
     try:
         text = decode_leading_text(sample.content, config.encoding, complete=sample.size_bytes == len(sample.content))
-        rows = [row for row in csv.reader(io.StringIO(text), delimiter=delimiter) if row]
+        rows = list(csv.reader(io.StringIO(text), delimiter=delimiter))
     except (UnicodeError, csv.Error):
         return False
-    records = rows[config.skip_rows + 1 :]
+    records = [row for row in rows[config.skip_rows :] if row][1:]
     return bool(records) and all(len(row) == 1 for row in records)
 
 
-def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
+def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample, *, require_split: bool = False) -> RebindFit:
     """Check kept CSV settings against the new file's header, or its first record when ``columns`` is set."""
     usual_delimiter = delimiter_for_filename(sample.filename) or ","
 
@@ -121,6 +121,10 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
 
     kept = read(config.delimiter)
     usual = read(usual_delimiter)
+    if require_split:
+        split = len(usual.observed_headers or ()) == 1 and len(kept.runtime_headers or ()) > 1
+        if not split or not kept.sample_row_count or any(w.startswith("csv_jagged_rows:") for w in kept.warnings):
+            return _UNCHECKED
     if kept.observed_headers is None:
         # Nothing is left to read. Only a kept skip_rows can hide a header that is there.
         hidden = config.skip_rows > 0 and read(config.delimiter, skip_rows=0).runtime_headers is not None

@@ -460,3 +460,12 @@ def test_a_kept_delimiter_stands_only_where_no_record_splits(kept: str, content:
     )
     raw = content.encode()
     assert ("delimiter" in csv_rebind_fit(config, FileSample(raw, "new.csv", "text/csv", len(raw))).misfits) is is_misfit
+
+
+def test_blank_lines_before_the_header_hide_no_record() -> None:
+    """``skip_rows`` counts blank lines too, so the first record after the header is looked at."""
+    config = CSVSourceConfig.from_dict(
+        {"path": "new.csv", "delimiter": ";", "skip_rows": 2, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+    )
+    raw = b"title\n\nid,qty\n1,2\n3\n"
+    assert "delimiter" in csv_rebind_fit(config, FileSample(raw, "new.csv", "text/csv", len(raw))).misfits

@@ -981,39 +981,70 @@ def test_rebind(blob_env: Any, kind: str) -> None:
     assert option.items() <= facts._options(rebound).items()
 
 
-@pytest.mark.parametrize("setting", ["delimiter", "format"])
-@pytest.mark.parametrize("derived", [False, True], ids=["kept", "dropped"])
-@pytest.mark.parametrize("reads", [False, True], ids=["misfit", "fits"])
-def test_rebind_table(blob_env: Any, setting: str, derived: bool, reads: bool) -> None:
+@pytest.mark.parametrize(
+    ("setting", "derived", "second", "expected"),
+    [
+        ("delimiter", False, b"id\tqty\n3\t4\n", "keep"),
+        ("delimiter", False, b"id,qty\n3,4\n", "send options with delimiter ','"),
+        ("delimiter", True, b"id\tqty\n3\t4\n", "keep"),
+        ("delimiter", True, b"id,qty\n3,4\n", "default"),
+        ("format", False, b'{"id":2}\n{"id":3}\n', "keep"),
+        ("format", False, b'[{"id":2}]', "Send format 'json'"),
+        ("format", True, b'{"id":2}\n{"id":3}\n', "keep"),
+        ("format", True, b'[{"id":2}]', "default"),
+        pytest.param(
+            "format",
+            True,
+            json.dumps({"orders": [{"id": i} for i in range(3)], "total": 3}, indent=2).encode(),
+            "Send data_key",
+            id="export",
+        ),
+        pytest.param("format", True, b'{"rows": [\n{"id": 3},\n{"id": 4}\n]}', "Send data_key", id="wrapped"),
+        pytest.param("format", True, b'{"rows":[{"id":3}]}', "data_key", id="one-line-object"),
+        pytest.param("format", True, b"[]", "default", id="empty-list"),
+        pytest.param("format", True, b'[\n{"id":3}\n{"id":4}\n]', "would lose rows", id="damaged"),
+        pytest.param("delimiter", True, b"id,note\there,qty\n3,x,4\n", "default", id="tab-in-header"),
+        pytest.param("delimiter", True, b"id,qty\t\n3,4\n5,6\n", "default", id="trailing-tab"),
+        pytest.param("delimiter", True, b"id\tqty\n3\n", "default", id="tab-only-in-header"),
+        pytest.param("json", True, b'{"id":3\n', "default", id="damaged-line"),
+        pytest.param("json", True, b'[{"id":3},{"id":4}]', "keep", id="array-typed-lines"),
+    ],
+)
+def test_rebind_table(blob_env: Any, setting: str, derived: bool, second: bytes, expected: str) -> None:
     if setting == "delimiter":
         name, mime, other, replacement = "a.tsv" if derived else "a.csv", "text/csv", "b.csv", "text/csv"
         old, new = "\t", ","
-        first, second = b"id\tqty\n1\t2\n", b"id\tqty\n3\t4\n" if reads else b"id,qty\n3,4\n"
+        first = b"id\tqty\n1\t2\n"
+    elif setting == "json":
+        setting, old, new = "format", "json", "jsonl"
+        name, mime, other, replacement, first = "a.json", "application/json", "b.jsonl", "text/jsonl", b'[{"id":1}]'
     else:
         name, mime, other, replacement = "a.json", "text/jsonl" if derived else "application/json", "b.json", "application/json"
         old, new = "jsonl", "json"
-        first, second = b'{"id":1}\n', b'{"id":2}\n{"id":3}\n' if reads else b'[{"id":2}]'
+        first = b'{"id":1}\n'
     with blob_env["engine"].begin() as c:
         upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], ORIGINAL, name, mime, first)
         upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], TABLE, other, replacement, second)
     bound = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=edits.OBSERVED | {setting: old})
     assert facts._options(bound)[setting] == old
     result = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, bound.updated_state, blob_env)
-    if not reads and not derived:
+    if expected not in ("keep", "default"):
         assert not result.success and result.updated_state is bound.updated_state
         (error,) = [entry for entry in result.validation.errors if entry.error_code == "source_options_file_mismatch"]
         assert setting in error.message
-        advice = f"send options with delimiter {new!r}" if setting == "delimiter" else f"Send format {new!r}"
-        assert advice in error.message
+        assert expected in error.message
         return
     assert result.success and facts._options(result)["blob_ref"] == TABLE
     notice = f"Source 'source' changed {setting} from {old!r} to {new!r}."
     hints = [hint.text for hint in result.post_call_hints]
-    if reads:
+    if expected == "keep":
         assert facts._options(result)[setting] == old
         assert notice not in hints and notice not in result.approval_notes
     else:
-        assert setting not in facts._options(result)
+        if new == "jsonl":
+            assert facts._options(result)[setting] == new
+        else:
+            assert setting not in facts._options(result)
         assert notice in hints and notice in result.approval_notes
         assert not any(setting in text and "kept its stored options" in text for text in hints)
 

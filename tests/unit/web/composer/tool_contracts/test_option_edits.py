@@ -312,6 +312,14 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
         'on_error "discard", description "Keep rows.", options (values not shown).',
         'Node "after", input: "middle" becomes "inserted_out".',
     ]
+    if start == "drawn":
+        detail.extend(
+            [
+                'Edge "before-after" labelled "Rows to check" from "before" to "after" is removed.',
+                'Edge "before-after" labelled "Rows to check" from "before" to "inserted" is added.',
+                f'Edge "{BRIDGE}" from "inserted" to "after" is added.',
+            ]
+        )
     message = (
         "The proposal is recorded and awaits human approval; it has not been applied. This result's "
         "validation describes the unchanged current pipeline and does not validate the proposed change. "

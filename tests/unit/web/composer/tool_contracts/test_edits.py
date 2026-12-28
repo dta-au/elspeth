@@ -176,7 +176,11 @@ Node "prep": options change (values not shown).""".splitlines(),
         'Edge "feed" from "source" to "prep" is removed.',
         'Edge "link" from "prep" to "step" is removed.',
     ),
-    "upsert_edge": ('Node "step", on_success: "main" becomes "other".', 'Edge "send", label: not set becomes "Orders".'),
+    "upsert_edge": (
+        'Node "step", on_success: "main" becomes "other".',
+        'Edge "send" from "step" to "main" is removed.',
+        'Edge "send" labelled "Orders" from "step" to "other" is added.',
+    ),
     "remove_edge": ('Node "step", on_success: "main" becomes not set.', 'Edge "send" from "step" to "main" is removed.'),
 }
 EXAMPLE = {
@@ -246,6 +250,31 @@ def test_source_route_takes_its_drawn_sink_edge(target: str, live: Any) -> None:
     bare = execute_tool("set_source", args, replace(state, edges=tuple(other)), live[1], plugin_snapshot=live[1].snapshot)
     assert bare.success and bare.updated_state.edges == tuple(other)
     assert not bare.post_call_hints
+
+
+@pytest.mark.asyncio
+async def test_source_edge_to_step_reports_unchanged_route(live: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = draft("upsert_edge")
+    args = dict(asdict(state.edges[0]), to_node="prep")
+    result = execute_tool("upsert_edge", args, state, live[1], plugin_snapshot=live[1].snapshot)
+    assert result.success and result.validation.is_valid
+    assert result.updated_state.sources == state.sources
+    assert result.updated_state.edges[0].to_node == "prep"
+    notice = "Source 'orders' still sends rows to 'archive'. Use set_source to change on_success."
+    assert result.approval_notes == (notice,)
+    assert result.to_dict()["post_call_hints"][0]["text"] == notice
+    monkeypatch.setattr(routes, "create_catalog_service", lambda: live[1]._full)
+    async with approval.approval_session(tmp_path, ToolContractDialect.NONE, state) as s:
+        seed(s)
+        call = await send(s, "upsert_edge", "stage", {"edit": args}, monkeypatch)
+        assert call["edit"][3]["data"]["summary"] == f"Apply composer tool upsert_edge. {notice}"
+        with s.sessions._engine.connect() as c:
+            proposal = c.execute(select(models.composition_proposals_table)).one()
+        assert proposal.summary.splitlines() == [
+            f"Apply composer tool upsert_edge. {notice}",
+            'Edge "side" from "orders" to "archive" is removed.',
+            'Edge "side" from "orders" to "prep" is added.',
+        ]
 
 
 def test_remove_source_edge_keeps_required_route(live: Any) -> None:
