@@ -630,8 +630,13 @@ def test_interrupt_between_writers_is_deferred_until_both_resume(tmp_path: Path)
             yield self[0]
 
     host = FakeHost(paused={WEB, GATEWAY})
-    with pytest.raises(KeyboardInterrupt):
-        make_capture(tmp_path, host).unpause(InterruptBetweenWriters([WEB, GATEWAY]))
+    # A shell starts background jobs with SIGINT ignored, and pytest inherits that.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            make_capture(tmp_path, host).unpause(InterruptBetweenWriters([WEB, GATEWAY]))
+    finally:
+        signal.signal(signal.SIGINT, previous)
     assert not host.paused
     assert [name for event, name in host.events if event == "unpause"] == [GATEWAY, WEB]
 
