@@ -1134,6 +1134,15 @@ needs at the right of the header (its own fields, `__diversion_reason`,
 `__diverted_from` and `__diversion_timestamp`), and all other records have
 empty cells there, including those of an earlier file in `mode: append`.
 
+When an output appends to a file that already exists, a direct row may
+use an existing fallback column if its schema permits that field. This also
+applies when another output created the file in the same run. A fixed schema
+limits direct rows to its declared fields.
+
+In a CSV `headers` mapping, do not rename a field to a name ending in
+`__fallback` or to any of the three diversion names above. Settings checks
+identify the output and the header to change. A field may keep its own name.
+
 A failsink's own `on_write_failure` is always `discard`. A row that it cannot
 write either, or that lacks a field its schema requires, is dropped and counted
 as failed. The audit record holds the reason of both sinks, and the run goes on.

@@ -69,6 +69,7 @@ def _prepare(
     effect_id: str,
     rows: list[dict[str, object]],
     predecessor=None,
+    first_publication=None,
     predecessor_rows: list[dict[str, object]] | None = None,
 ):
     members = tuple(_member(index, row) for index, row in enumerate(rows))
@@ -94,6 +95,7 @@ def _prepare(
                 members=members, target_snapshot_members=snapshot, target_delivered_member_count=len(snapshot)
             ),
             inspection=inspection,
+            first_publication=first_publication,
         ),
         _CTX,
     )
@@ -612,6 +614,7 @@ def test_append_successor_effects_preserve_pre_run_baseline(tmp_path: Path) -> N
         effect_id="ab" * 32,
         rows=[{"id": 2}],
         predecessor=first_result.descriptor,
+        first_publication=first,
         predecessor_rows=[{"id": 1}],
     )
     second_sink.commit_effect(second, _CTX)
