@@ -4,10 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
 from threading import Event
+from time import sleep
 from typing import Any
 
 import pytest
 from sqlalchemy import Connection, event
+from sqlalchemy.engine import ExceptionContext
 from tests.fixtures import payload_postgres
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.payload_postgres import postgres_url as postgres_url
@@ -68,6 +70,48 @@ def test_postgres_takeover_during_member_registration_has_no_lock_cycle(ledger_d
         finally:
             event.remove(ledger_db.engine, "after_cursor_execute", locked)
         pending.result(timeout=15)
+
+
+def test_a_leader_and_its_own_claim_register_without_a_lock_cycle(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    run = _start(ledger_db, tmp_path)
+    leader = run.authority.token
+    assert leader
+    member = for_member(run, member_token=leader.membership)
+    fenced, member_pid = Event(), Queue[int]()
+    refused: list[str] = []
+
+    def refuse(context: ExceptionContext) -> None:
+        refused.append(str(context.original_exception))
+
+    def registers() -> None:
+        assert fenced.wait(timeout=8)
+        member.store(b"member")
+
+    def between(conn: Connection, cursor: object, sql: str, *args: object) -> None:
+        text = " ".join(sql.split())
+        if not text.startswith("SELECT runs.run_id FROM runs WHERE") or "FOR " not in text:
+            return
+        pid = conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+        if "FROM run_workers" not in text:
+            member_pid.put(pid)
+        elif not fenced.is_set():
+            # The seat is renewed. The claim writer now holds the worker row and asks for the run.
+            fenced.set()
+            member_pid.get(timeout=5)
+            sleep(0.5)
+
+    event.listen(ledger_db.engine, "before_cursor_execute", between)
+    event.listen(ledger_db.engine, "handle_error", refuse)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(registers)
+            run.store(b"leader")
+            pending.result(timeout=15)
+    finally:
+        event.remove(ledger_db.engine, "before_cursor_execute", between)
+        event.remove(ledger_db.engine, "handle_error", refuse)
+    # A retry would hide the cycle, so count what the database refused.
+    assert fenced.is_set() and refused == []
 
 
 @pytest.mark.parametrize("purpose", ["export", "reconciliation"])

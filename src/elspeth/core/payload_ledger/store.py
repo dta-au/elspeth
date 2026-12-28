@@ -129,7 +129,9 @@ class LedgerStore:
         if locked:
             r = runs.c
             owner = self._locked_worker_run().scalar_subquery() if token is not None else self.authority.run_id
-            if conn.scalar(select(r.run_id).where(r.run_id == owner).with_for_update()) is None:
+            # Writers still exclude each other. Renewing the seat already shares
+            # this run's key, and a full update lock would wait for that share.
+            if conn.scalar(select(r.run_id).where(r.run_id == owner).with_for_update(key_share=True)) is None:
                 raise PayloadAuthorityError("Worker no longer owns this RUN")
             recheck_payload_binding(conn, self.binding)
         if not self._current_on(conn, binding_locked=locked):

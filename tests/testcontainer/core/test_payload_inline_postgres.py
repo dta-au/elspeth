@@ -36,7 +36,8 @@ def _lock_order(db: LandscapeDB, take: Callable[[Connection], None], rows: dict[
 
     For each row in turn: another session holds it, ``take`` runs until it waits
     for that row, and a third session tries every other row. The rows it cannot
-    have are the ones ``take`` locked before the row it is waiting for.
+    have are the ones ``take`` locked before the row it is waiting for. A foreign
+    key only shares its parent's key; that keeps no writer out and is not counted.
     """
     earlier: dict[str, set[str]] = {}
     for name, target in rows.items():
@@ -46,7 +47,7 @@ def _lock_order(db: LandscapeDB, take: Callable[[Connection], None], rows: dict[
             db.engine.connect() as prober,
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
-            assert len(holder.execute(target.with_for_update()).all()) == 1
+            assert len(holder.execute(target.with_for_update(key_share=True)).all()) == 1
             # The checks under measurement accept only a transaction opened for writing.
             waiter.execution_options(**{WRITE_INTENT_OPTION: True})
             pid = waiter.scalar(text("SELECT pg_backend_pid()"))
@@ -62,7 +63,7 @@ def _lock_order(db: LandscapeDB, take: Callable[[Connection], None], rows: dict[
             for other, probe in rows.items():
                 if other != name:
                     try:
-                        assert len(prober.execute(probe.with_for_update(nowait=True)).all()) == 1
+                        assert len(prober.execute(probe.with_for_update(nowait=True, key_share=True)).all()) == 1
                     except OperationalError:
                         held.add(other)
                     prober.rollback()
