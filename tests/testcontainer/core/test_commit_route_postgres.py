@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import Connection, create_engine, event, literal, make_url, select
 from tests.helpers.payload_writes import _leader, owner_uses
 from tests.helpers.postgres_target import postgres_test_target, provisioned_postgres_url
-from tests.unit.core.payload_ledger.test_durability import _INSERT, create_cases, exact_readback
+from tests.unit.core.payload_ledger.test_durability import _INSERT, _PROFILE_COLUMNS, create_cases, exact_readback
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -208,7 +208,7 @@ def test_the_profile_columns_serve_a_larger_statement(cluster: str, recognised: 
     engine = create_engine(_database(cluster, marker=recognised))
     try:
         with engine.connect() as conn:
-            row = conn.execute(select(literal(1).label("one"), *durability.POSTGRES_DURABILITY_COLUMNS)).one()
+            row = conn.execute(select(literal(1).label("one"), *_PROFILE_COLUMNS)).one()
             assert tuple(row)[1:] == tuple(conn.exec_driver_sql(durability.POSTGRES_DURABILITY_SQL).one())
             assert row.aurora is recognised
     finally:

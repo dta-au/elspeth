@@ -424,11 +424,6 @@ class RunPayloadStore:
             _receipts=_Receipts(accepted_before_batch=self._receipts.accepted_before_batch),
         )
 
-    def disallowed_user_digests(self, content_hashes: Collection[str]) -> frozenset[str]:
-        """Check policy and registration before any file access, including cache hits."""
-        self._active_only()
-        return self._check(content_hashes)[0]
-
     def read_registered(
         self,
         key: str,

@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import Connection, event, select
+from sqlalchemy import Connection, event, func, or_, select
 from sqlalchemy.dialects import postgresql
 
 from elspeth.core.landscape.database import LandscapeDB
@@ -19,7 +19,6 @@ from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, Le
 from elspeth.core.payload_ledger import arbitration
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.durability import (
-    POSTGRES_DURABILITY_COLUMNS,
     POSTGRES_DURABILITY_SQL,
     PayloadCommitUnknown,
     PayloadDurabilityError,
@@ -427,8 +426,21 @@ def test_postgres_refusal_names_the_setting_and_value(settings: tuple[object, ..
     assert "Commit requirements" in observed
 
 
+_PROFILE_COLUMNS = (
+    func.pg_catalog.current_setting("fsync").label("fsync"),
+    func.pg_catalog.current_setting("full_page_writes").label("pages"),
+    func.pg_catalog.current_setting("synchronous_commit").label("sync"),
+    func.pg_catalog.current_setting("synchronous_standby_names").label("standbys"),
+    func.pg_catalog.pg_is_in_recovery().label("recovery"),
+    or_(
+        func.pg_catalog.to_regprocedure("pg_catalog.aurora_version()").is_not(None),
+        func.pg_catalog.current_setting("apg_enable_batch_mode_function_execution", True).is_not(None),
+    ).label("aurora"),
+)
+
+
 def test_the_fixed_profile_statement_selects_exactly_the_shared_columns() -> None:
-    compiled = select(*POSTGRES_DURABILITY_COLUMNS).compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    compiled = select(*_PROFILE_COLUMNS).compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
     assert " ".join(str(compiled).split()) == POSTGRES_DURABILITY_SQL
     assert re.findall(r"(?<!pg_catalog\.)\b\w+\(", POSTGRES_DURABILITY_SQL.replace("'pg_catalog.aurora_version()'", "''")) == []
 

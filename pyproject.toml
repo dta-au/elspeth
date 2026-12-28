@@ -506,9 +506,9 @@ addopts = [
     "-m", "not slow and not stress and not performance and not testcontainer and not live_provider and not timing_sensitive",  # Remote-provider evidence is separately operator-gated
     # The default selection is the ordinary pre-merge gate (AGENTS.md), so it has to be
     # a run somebody can actually sit through. The marker expression above
-    # selects 48,675 of the 49,121 collected tests (measured 2026-09-08 via
-    # `pytest tests/ --collect-only -q`); serial, that is many hours. At -n 12
-    # it is ~20 minutes. A gate nobody can run is not a gate, so parallelism is the
+    # selects 111,296 of the 114,496 collected tests (measured 2026-12-28 via
+    # `pytest tests/ --collect-only -q`); serial, that is many hours.
+    # A gate nobody can run is not a gate, so parallelism is the
     # default rather than a flag each caller has to remember.
     #
     # Override for a single test or a debugger with `-n 0`, which runs

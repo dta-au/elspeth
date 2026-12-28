@@ -93,7 +93,7 @@ AUTH_EVENT_CONSOLE_REQUEST_ID_KEY: Final = "console_request_id"
 The reserved future organisation-console design acts through a ``service``
 identity on behalf of a person, and the row must say so at the moment it is
 written: a row written without these keys is permanently anonymous, because
-nothing later can reconstruct who asked.  0.8.1 ships no service credential
+nothing later can reconstruct who asked.  ELSPETH ships no service credential
 or service-authenticated Web route.  Pinned here, at L0, so the writer and
 every reader name the same keys; the writer records both on every admin
 mutation, ``None`` when the actor is a human administrator acting for

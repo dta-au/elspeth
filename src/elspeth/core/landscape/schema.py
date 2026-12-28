@@ -1882,11 +1882,11 @@ run_coordination_events_table = Table(
     Column("leader_epoch", Integer),
     Column("recorded_at", DateTime(timezone=True), nullable=False),  # forensic wall-clock; NOT the replay order
     Column("context_json", Text, nullable=False, server_default=text("'{}'")),
-    # All 10 event types from the design DDL (§A.2), including the slice-4
-    # producers worker_stalled and heartbeat_degraded — pinned into the
-    # epoch-21 CHECK now so slice 4 needs no schema change — plus epoch 48's
-    # resume_refused: the resuming leader's value-free record of a run whose
+    # The 10 event types of the design DDL (§A.2), and three later ones:
+    # resume_refused is the resuming leader's value-free record of a run whose
     # tokens resume cannot account for (SchedulerLeaseRepository.verify_resume_coverage).
+    # payload_missing and payload_damaged record a stored payload file that a
+    # run could not read, once per run, file and kind.
     CheckConstraint(
         "event_type IN ('worker_register', 'worker_depart', 'worker_evict', 'worker_stalled', "
         "'leader_acquire', 'leader_release', 'leadership_lost', "

@@ -218,7 +218,7 @@ class RuntimeCases:
         event.listen(ledger_db.engine, "before_cursor_execute", count)
         try:
             for _ in range(5):
-                assert reader.disallowed_user_digests(keys) == frozenset()
+                assert reader._check(keys)[0] == frozenset()
             assert len(observed) == 1
         finally:
             event.remove(ledger_db.engine, "before_cursor_execute", count)
@@ -226,7 +226,7 @@ class RuntimeCases:
             ("other", replace(WEB_POLICY, read_user_id="other")),
             ("provider", replace(WEB_POLICY, read_auth_provider_type="oidc")),
         ):
-            assert active_run_payload(ledger_db, root, run, policy=policy).disallowed_user_digests(keys) == keys
+            assert active_run_payload(ledger_db, root, run, policy=policy)._check(keys)[0] == keys
 
     def test_verified_supply_is_private_until_orderly_settlement(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         context = staged(ledger_db, tmp_path, policy=WEB_POLICY)
