@@ -19836,7 +19836,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "4f8a2c8b1d2f68229c881ae045a939ad61dfe86a11ce1f578f19c02289ab60ed",
     f"{_PAYLOAD_LEDGER_PREFIX}inheritance.py": "04b7becd38f0e344dca2de104db79c8621a660975001c1acf8a8eaf59f4483f2",
     f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "b422dc5e78b8aacec406aa091694ab1e79adc304c4cd254ad8f5c2276ee73e4f",
-    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "1e48edec6cd10796046b41738ccce1f0c1ab962e9108fc028d3388b5c5b7d97a",
+    # 1e48edec… -> the value below: LedgerStore.lost_run_on chooses the error of a worker that no longer
+    # owns the run, for the write check and the read of a snapshot. What is refused did not change.
+    f"{_PAYLOAD_LEDGER_PREFIX}store.py": "fee1fa66c7a479f94d903df29735cb478f0b8782da10b5f79de446fce2a167da",
 }
 _FINALIZATION_PAYLOAD_PATHS = frozenset({_PAYLOAD_DURABILITY_PATH, _PAYLOAD_ARBITRATION_PATH, *_FINALIZATION_PAYLOAD_MODULES})
 
@@ -23380,7 +23382,7 @@ _PREPARATION_TRANSACTIONS = {
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}runtime.py", "RunPayloadStore._check"): (
         "_transaction",
-        "820cc87aba7314c638f508a2a13498ceb78f55ac7526ec9a3eefe4ea91a5669f",
+        "78548a9cb211e3657dd354bc6909d76f6a21b9b02b6452e8482edf16783a5ebc",
     ),
     (f"{_PAYLOAD_LEDGER_PREFIX}store.py", "LedgerStore.settle"): (
         "durable_phase",

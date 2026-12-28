@@ -66,7 +66,7 @@ _SHAPES = {
     "grants.ShareGrants.close": "ef194e0e0281e4188ead1b2c",
     "grants.ShareGrants._decision": "354c3e3641b4093f4db1501e",
     "grants.ShareGrants._transaction": "84dd16fbf759856543927aa1",
-    "store.LedgerStore._authorize": "db44133eb3fa2f532e6b1164",
+    "store.LedgerStore._authorize": "9ce048d93362c3938563ef4b",
     "store.LedgerStore._locked_worker_run": "b7ed084887d232026b14c2e9",
     "store.LedgerStore._current_query": "c325091b8483e2ceedc692bc",
     "store.LedgerStore.register": "bebd4b34eafaf9cb603cf911",
