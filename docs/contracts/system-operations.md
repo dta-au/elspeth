@@ -79,11 +79,13 @@ RoutingAction.fork_to_paths(["left", "right"])
 |------|-------------|------|------------|
 | `CONTINUE` | Empty | `MOVE` (COPY forbidden) | No destination needed |
 | `ROUTE` | Exactly one | `MOVE` or `DIVERT` (COPY forbidden) | Use `fork_to_paths` for multi-destination |
-| `FORK_TO_PATHS` | One or more | `COPY` only | Non-empty. The factory also requires unique names |
+| `FORK_TO_PATHS` | One or more | `COPY` only | Path names must be unique, list must not be empty |
+
+**Not yet met in 0.8.21:** `__post_init__` does not check that fork path names are unique. `RoutingAction.fork_to_paths()`, which the engine uses, does.
 
 ### RoutingReason (Audit Metadata)
 
-A routing decision can carry a structured reason for the audit trail:
+Every routing decision carries a structured reason for the audit trail:
 
 ```python
 from typing import NotRequired, TypedDict
@@ -359,7 +361,8 @@ Parent Token (T1)
 2. **Deep copy** — Each child gets an independent `deepcopy` of the row data. Without this, mutations in one branch (e.g., adding a field) would leak to sibling branches via shared mutable objects.
 3. **Contract preservation** — All children share the same `SchemaContract` reference (contracts are immutable frozen dataclasses, safe to share).
 4. **Parent is terminal** — The parent token reaches `(transient, fork_parent)` and never processes further. Only children continue.
-5. **Branch names are unique** — Enforced by `RoutingAction.fork_to_paths()`.
+5. **Branch names are unique** — Enforced by `RoutingAction.__post_init__()`.
+   **Not yet met in 0.8.21:** `RoutingAction.fork_to_paths()` enforces it instead.
 6. **All branches must be wired** — If a gate produces a branch name without a consumer or sink, DAG validation fails at construction time.
 
 ### Fork Audit Trail
@@ -593,7 +596,7 @@ Merged Token (T5)
 ### Coalesce Invariants
 
 1. **Correlation by fork group** — The coalesce name and fork group identify siblings. Separate forks of one source row are distinct groups.
-2. **Branch uniqueness** — Each branch can contribute one token per fork group.
+2. **Branch uniqueness** — A branch can only contribute one token per fork group. Duplicate arrivals for the same branch raise an error.
 3. **Consumed tokens are terminal** — All tokens consumed in a merge reach `(success, coalesced)` terminal state.
 4. **Merged token is new** — The merged token gets a fresh `token_id` with `join_group_id` linking back to consumed tokens.
 5. **Schema merge follows the strategy** — `nested` uses a fixed contract, `select` takes the selected contract and `union` combines field declarations.
@@ -671,8 +674,10 @@ aggregations:
 |---------|------------|-------------------|
 | `count` | N tokens accumulated | First trigger to fire wins |
 | `timeout_seconds` | Duration elapsed since batch start | Checked before each row and during source-idle polling |
-| `condition` | Batch count or age matches expression | Immediate flush |
+| `condition` | Row matches expression | Immediate flush |
 | End-of-source | Source exhausted | Always checked (implicit) |
+
+**Not yet met in 0.8.21:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
 
 ### Aggregation Execution Flow
 
@@ -688,7 +693,7 @@ Leader adopts the blocked journal entry
     ├── Evaluate triggers:
     │   count >= threshold?     → FLUSH
     │   timeout elapsed?        → FLUSH
-    │   batch condition met?    → FLUSH
+    │   condition matches row?  → FLUSH
     │   source exhausted?       → FLUSH
     │
     ├── No trigger → return (token held)

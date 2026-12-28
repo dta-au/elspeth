@@ -22,9 +22,11 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
 
 **Statically enforced (by `trust_tier.tier_model`):**
 
-- L0–L3 layer-import direction. The rule reports upward imports, with
+- L0–L3 layer-import direction. Upward imports fail the build, with
   per-file and per-finding allowlist exemptions for documented boundary
   cases.
+  **Not yet met in 0.8.21:** a pre-commit hook and the operator run this
+  rule. CI does not.
 - Defensive-pattern detection in code that handles ELSPETH-owned data:
   `.get()` on typed dataclasses, `getattr(...)` fallbacks, `hasattr(...)`,
   `isinstance()` used as a guard rather than as a Tier-3 boundary check.
@@ -111,7 +113,9 @@ of disciplines that are deliberately out of scope for the analyzer entirely.
   runtime contract.)
 - *Whether the audit primacy order was honoured at runtime
   (audit-fires-first then telemetry then log).* The analyzer cannot
-  observe call order. (Pipeline integration tests check execution order.)
+  observe call order. (Pipeline integration tests; telemetry-emission
+  hooks fail the run if the audit write didn't precede them.)
+  **Not yet met in 0.8.21:** only the integration tests check the order.
 - *Whether a Tier-1 read guard caught a corrupted row at runtime.* The
   analyzer enforces guard symmetry (read side mirrors write side); the
   runtime guard's actual behaviour on corrupt data is the runtime check
